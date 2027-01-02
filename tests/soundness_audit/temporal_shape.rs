@@ -2311,14 +2311,10 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
         let (p, c) = write_spec(dir.path(), "M", &tla, &cfg);
         for backend in ["interp"].into_iter().chain(BACKENDS) {
             let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".into()]);
-            // no compiled value holds a set of an integer and a string, and no compiled search
-            // checks a safety-temporal PROPERTY under a VIEW
-            if view.is_empty() && matches!(backend, "jit" | "rustc") {
-                use super::evaluation_order::{Decline, assert_declined};
-                assert_declined(backend, code, &v, Decline::RuntimeSort);
-                continue;
-            }
-            let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
+            // no compiled search checks a safety-temporal PROPERTY under a VIEW
+            let Some(exit) =
+                exit.filter(|_| view.is_empty() || !matches!(backend, "jit" | "rustc"))
+            else {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;
             };

@@ -12,14 +12,8 @@ use crate::evaluation_order::{Answer, Decline, assert_answer, check_all_modes_de
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
 
-/// `@@` on keys the syntax tells, whose comparison depends on which key TLC asks
-const MERGE: Decline = Decline::Receiver("merge the domains of");
-/// [`MERGE`] on keys the run builds
-const RUNTIME_MERGE: Decline = Decline::RuntimeReceiver("merge the domains of");
 /// An equality whose answer or error depends on which value TLC asks
 const EQUALITY: Decline = Decline::Receiver("check equality of");
-/// [`EQUALITY`] of values the run builds
-const RUNTIME_EQUALITY: Decline = Decline::RuntimeReceiver("check equality of");
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`
 fn check(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option<i32>, Value) {
@@ -90,12 +84,11 @@ fn merging_keys_tlc_cannot_compare_is_its_error() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let flip = |name, inv| spec(name, "b", "b = FALSE", "b' = ~b", inv);
     let both = |name, inv| spec(name, "b", r"b \in BOOLEAN", r"b' \in BOOLEAN", inv);
-    for (name, tla, why, totals, b) in [
+    for (name, tla, totals, b) in [
         // constant keys
         (
             "ClashConst",
             flip("ClashConst", "((TRUE :> 1) @@ (7 :> 2))[7] = 2"),
-            MERGE,
             (1, 1, 1),
             "FALSE",
         ),
@@ -103,7 +96,6 @@ fn merging_keys_tlc_cannot_compare_is_its_error() {
         (
             "ClashRuntime",
             flip("ClashRuntime", "((b :> 1) @@ (7 :> 2))[7] = 2"),
-            RUNTIME_MERGE,
             (1, 1, 1),
             "FALSE",
         ),
@@ -111,14 +103,15 @@ fn merging_keys_tlc_cannot_compare_is_its_error() {
         (
             "ClashMixed",
             both("ClashMixed", r"((K :> 4) @@ (1 :> 5))[1] \in {4, 5}"),
-            RUNTIME_MERGE,
             (2, 2, 1),
             "TRUE",
         ),
     ] {
         let trace = [json!({"b": b})];
         let want = Answer::invariant_error(75, "Inv", totals, &trace);
-        check_all_modes_declined(dir.path(), name, &tla, cfg, why, want);
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_answer(at, code, v, &want)
+        });
     }
     // a LET TLC never evaluates builds nothing
     let name = "ClashUnused";
@@ -153,24 +146,12 @@ fn described_sets_tlc_cannot_compare_are_its_error() {
     for (name, inv) in [
         ("SetKeyRuntime", r"DOMAIN ((K :> x) @@ (B :> x)) # {}"),
         ("SetKeyConst", r"DOMAIN ((A :> x) @@ (B :> x)) # {}"),
+        ("SetEqRuntime", "K # B"),
     ] {
-        check_all_modes_declined(
-            dir.path(),
-            name,
-            &spec(name, inv),
-            cfg,
-            RUNTIME_MERGE,
-            error,
-        );
+        check_all_modes(dir.path(), name, &spec(name, inv), cfg, |at, code, v| {
+            assert_answer(at, code, v, &error)
+        });
     }
-    let name = "SetEqRuntime";
-    check_all_modes(
-        dir.path(),
-        name,
-        &spec(name, "K # B"),
-        cfg,
-        |at, code, v| assert_answer(at, code, v, &error),
-    );
     for b in BACKENDS {
         for (name, assumption, exit) in [
             ("FcnSets", r"[1..1 -> 0..1] # [1..1 -> BOOLEAN]", 10),
@@ -353,13 +334,13 @@ fn described_sets_compare_in_tlcs_order() {
         (
             "SetDomainClash",
             "[1..2 -> {0}] # [BOOLEAN -> BOOLEAN]",
-            Some(EQUALITY),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "SetSameClash",
             "[a: {TRUE, 0}] = [a: {TRUE, 0}]",
-            Some(Decline::Incomparable),
+            None,
             Outcome::StopsOnState,
         ),
     ]);
@@ -375,79 +356,79 @@ fn merge_keys_compare_in_tlcs_direction() {
         (
             "EagerTupleRecord",
             "Len(<< (<<0, 0>> :> x) @@ ([a |-> 0] :> x) >>) = 1",
-            Some(MERGE),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "EagerRecordTuple",
             "Len(<< ([a |-> 0] :> x) @@ (<<0, 0>> :> x) >>) = 1",
-            Some(MERGE),
+            Some(Decline::Incomparable),
             Outcome::Passes,
         ),
         (
             "EagerFcnRecord",
             "Len(<< ((2 :> 0) :> x) @@ ([a |-> 0] :> x) >>) = 1",
-            Some(MERGE),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "EagerRecordFcn",
             "Len(<< ([a |-> 0] :> x) @@ ((2 :> 0) :> x) >>) = 1",
-            Some(MERGE),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "KeyRecordTuple",
             "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
-            Some(MERGE),
+            Some(Decline::Incomparable),
             Outcome::StopsOnState,
         ),
         (
             "KeyTupleRecord",
             "DOMAIN ((<<0, 0>> :> x) @@ ([a |-> 0] :> x)) # {}",
-            Some(MERGE),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "KeyFcnRecord",
             "DOMAIN (((1 :> 0) :> x) @@ ([a |-> 0] :> x)) # {}",
-            Some(MERGE),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "KeyRecordFcn",
             "DOMAIN (([a |-> 0] :> x) @@ ((1 :> 0) :> x)) # {}",
-            Some(MERGE),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "KeySetBad",
             "DOMAIN (({TRUE, 0} :> x) @@ ({TRUE, 0} :> x)) # {}",
-            Some(Decline::Incomparable),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "KeyNestedBad",
             "DOMAIN ((<<{TRUE, 0}>> :> x) @@ (<<{TRUE, 0}>> :> x)) # {}",
-            Some(Decline::Incomparable),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "KeySetRange",
             "DOMAIN (([1..2 -> {0}] :> x) @@ ([BOOLEAN -> BOOLEAN] :> x)) # {}",
-            Some(MERGE),
+            Some(Decline::Receiver("check equality of")),
             Outcome::StopsOnState,
         ),
         (
             "EagerSetDomain",
             "Len(<< ([1..2 -> {0}] :> x) @@ ([BOOLEAN -> BOOLEAN] :> x) >>) = 1",
-            Some(MERGE),
+            Some(Decline::Receiver("check equality of")),
             Outcome::StopsOnState,
         ),
         (
             "EagerSetSame",
             "Len(<< ({TRUE, 0} :> x) @@ ({TRUE, 0} :> x) >>) = 1",
-            Some(Decline::Incomparable),
+            None,
             Outcome::StopsOnState,
         ),
     ]);
@@ -724,7 +705,7 @@ fn runtime_function_forms_and_domain_errors() {
             false,
             "",
             "~((IF x = 0 THEN <<0>> ELSE <<1>>) = (m :> 0))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
@@ -732,7 +713,7 @@ fn runtime_function_forms_and_domain_errors() {
             false,
             "",
             r"~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE [i \in 2..2 |-> 1]) = (m :> 0))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
@@ -741,7 +722,7 @@ fn runtime_function_forms_and_domain_errors() {
             r#"F0 == CHOOSE f \in [{"a"} -> {0}] : TRUE
 F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             "~((IF x = 0 THEN F0 ELSE F1) = <<0, 1>>)",
-            Some(RUNTIME_EQUALITY),
+            None,
             Passes((2, 4, 1)),
         ),
         (
@@ -749,7 +730,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             false,
             "",
             "Len(<< DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) >>) = 1",
-            Some(RUNTIME_MERGE),
+            Some(Decline::RuntimeSort),
             InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
@@ -757,7 +738,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             false,
             "",
             "Len(<< DOMAIN (([a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x)) >>) = 1",
-            Some(RUNTIME_MERGE),
+            Some(Decline::RuntimeSort),
             InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
@@ -773,7 +754,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             false,
             "",
             "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
-            Some(RUNTIME_MERGE),
+            Some(Decline::RuntimeSort),
             InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
@@ -781,7 +762,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             true,
             "",
             r#"x = 1 \/ (LET s == IF x = 0 THEN {1, "a"} ELSE {2} IN LET t == {s, h} IN Len(<<t>>) = 1)"#,
-            Some(Decline::SetOrder),
+            None,
             Passes((4, 6, 2)),
         ),
         (
@@ -789,7 +770,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             true,
             "",
             r"x = 1 \/ (LET f == [i \in 2..2 |-> 0] IN ~((IF x = 0 THEN f ELSE h) = (m :> 0)))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 1, 1), json!([{"x":"0","h":"{}"}])),
         ),
         (
@@ -797,7 +778,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             true,
             "",
             r"x = 1 \/ (LET f == [i \in 1..0 |-> i] IN ~([a |-> 0] = (IF x = 0 THEN f ELSE h)))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 2, 1), json!([{"x":"0","h":"{}"}])),
         ),
     ] {
@@ -866,7 +847,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Some(MERGE),
+            Some(Decline::Receiver("function application")),
             InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         // SelectSeq and operator call memoization must distinguish structurally equal values
@@ -905,7 +886,7 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
 "
             .to_string(),
             cfg_inv,
-            Some(RUNTIME_MERGE),
+            Some(Decline::RuntimeReceiver("function application")),
             Passes((2, 4, 1)),
         ),
         (
@@ -960,7 +941,7 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(IF x = 1 THEN DOMAIN f /= {} ELSE DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            Some(Decline::SetOrder),
+            Some(Decline::Receiver("function application")),
             Passes((2, 4, 1)),
         ),
         (
@@ -982,7 +963,7 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(IF x = 1 THEN DOMAIN f /= {} ELSE TRUE) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            Some(MERGE),
+            Some(Decline::Receiver("function application")),
             Passes((1, 2, 1)),
         ),
         (
@@ -993,7 +974,7 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(IF x = 1 THEN DOMAIN f /= {} ELSE TRUE) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            Some(MERGE),
+            Some(Decline::Receiver("function application")),
             InvStops((2, 2, 1), json!([{"x":"2"}])),
         ),
         (
@@ -1109,7 +1090,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Some(MERGE),
+            Some(Decline::Receiver("function application")),
             Passes((2, 4, 1)),
         ),
         (
@@ -1176,7 +1157,7 @@ Next == TRUE /\ \E f \in { ([a |-> 1] :> 1) @@ (<<>> :> 2) } :
 "
             .to_string(),
             cfg_next,
-            Some(MERGE),
+            None,
             Passes((4, 8, 1)),
         ),
         (
@@ -1230,7 +1211,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Some(MERGE),
+            Some(Decline::SetOrder),
             Passes((2, 4, 1)),
         ),
         (
@@ -1263,7 +1244,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Some(MERGE),
+            Some(Decline::Receiver("function application")),
             InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
@@ -1280,7 +1261,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Some(MERGE),
+            None,
             Passes((2, 4, 1)),
         ),
         (
@@ -1310,7 +1291,7 @@ Inv == LET s == {[a |-> 1], <<>>} IN [i \in 1..0 |-> x] \in s
 "
             .to_string(),
             cfg_inv,
-            Some(Decline::Incomparable),
+            Some(Decline::Receiver("test membership of")),
             InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (

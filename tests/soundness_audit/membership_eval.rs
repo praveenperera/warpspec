@@ -5,7 +5,9 @@
 
 use serde_json::json;
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_verdict_declined};
+use crate::evaluation_order::{
+    Answer, Decline, assert_answer, assert_verdict_answered, assert_verdict_declined,
+};
 use crate::membership::{EMPTY_INTERVAL, MIXED};
 use crate::support::{BACKENDS, Verdict, assert_verdict, check_modes};
 
@@ -43,7 +45,7 @@ fn membership_errors_as_tlc_does() {
         "\\A s \\in {{0, TRUE}, {0, TRUE}} : 0 \\in s",
         "\\E s \\in {{0, TRUE}, {1, TRUE}} : x \\in s",
     ] {
-        initial_error(inv, &spec(inv), CFG, Decline::Incomparable);
+        initial_error_answered(inv, &spec(inv), CFG);
     }
     let inv = "<<Seq({1})>> \\notin {<<Seq({TRUE})>>}";
     initial_error(inv, &spec(inv), CFG, Decline::InfiniteSet);
@@ -63,6 +65,15 @@ fn initial_error(name: &str, tla: &str, cfg: &str, why: Decline) {
         tla,
         cfg,
         why,
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
+    );
+}
+
+fn initial_error_answered(name: &str, tla: &str, cfg: &str) {
+    assert_verdict_answered(
+        name,
+        tla,
+        cfg,
         Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
     );
 }
@@ -180,11 +191,10 @@ fn packed_sequence_membership_tests_only_reached_elements() {
     assert_verdict("empty sequence in Seq", empty, cfg, &[], Verdict::Ok(2, 4));
     let model = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES s\nCONSTANTS a_A, u\nInit == s = <<u>>\nNext == s' = IF Len(s) = 1 THEN Append(s, a_A) ELSE s\nInv == s \\notin Seq(Nat)\n====\n";
     let model_cfg = "INIT Init\nNEXT Next\nCONSTANTS a_A = a_A u = u\nINVARIANT Inv\n";
-    assert_verdict_declined(
+    assert_verdict_answered(
         "untyped model value first in Seq(Nat)",
         model,
         model_cfg,
-        Decline::Runner("unsupported construct in compiled model"),
         Answer::passed((2, 3, 2)),
     );
 }
@@ -270,7 +280,7 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         "[i \\in 2..1 |-> x] \\notin {[a |-> 0]}",
         "{[a |-> 0]} # {[i \\in 2..1 |-> 0]}",
     ] {
-        initial_error(inv, &two(inv), cfg, Decline::Receiver("check equality of"));
+        initial_error_answered(inv, &two(inv), cfg);
     }
     let inv = "[i \\in 2..3 |-> x] \\notin Seq({0})";
     assert_verdict_declined(
@@ -285,13 +295,7 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         "[a |-> 0] # <<>>",
         "<<0, 1>> # [a |-> 0]",
     ] {
-        assert_verdict_declined(
-            inv,
-            &two(inv),
-            cfg,
-            Decline::Receiver("check equality of"),
-            Answer::passed((2, 3, 2)),
-        );
+        assert_verdict_answered(inv, &two(inv), cfg, Answer::passed((2, 3, 2)));
     }
     let inv = "[i \\in 2..3 |-> x] \\notin ({0} \\X {0})";
     assert_verdict_declined(
@@ -412,13 +416,7 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
     };
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
     let reached = r"x = 1 \/ {} \in SUBSET {1, TRUE}";
-    assert_verdict_declined(
-        reached,
-        &spec(reached),
-        cfg,
-        Decline::Incomparable,
-        Answer::passed((1, 2, 1)),
-    );
+    assert_verdict_answered(reached, &spec(reached), cfg, Answer::passed((1, 2, 1)));
     // TLC searches a literal as it was written, meeting `{}` or `1` first
     for inv in [
         r"{{}} \in SUBSET (SUBSET {1, TRUE})",
@@ -429,11 +427,10 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
         assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Ok(1, 2));
     }
     for inv in [r"{2} \in SUBSET {1, TRUE}", r"{} \in {{TRUE, 1}, {}}"] {
-        assert_verdict_declined(
+        assert_verdict_answered(
             inv,
             &spec(inv),
             cfg,
-            Decline::Incomparable,
             Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x": "0"})]),
         );
     }
@@ -460,14 +457,13 @@ fn set_filter_normalization_and_union_membership_match_tlc() {
             r"{} \subseteq ({i \in {0, TRUE} : x = x} \X {})",
         ),
     ] {
-        initial_error(what, &model("", inv), cfg, Decline::Incomparable);
+        initial_error_answered(what, &model("", inv), cfg);
     }
     let inv = r"{} \in {i \in SUBSET {0, TRUE} : x = x}";
-    assert_verdict_declined(
+    assert_verdict_answered(
         "filter_over_lazy_subset_stays_lazy",
         &model("", inv),
         cfg,
-        Decline::Incomparable,
         Answer::passed((2, 3, 2)),
     );
     for (what, extra, inv, want) in [
@@ -662,11 +658,10 @@ fn a_union_through_a_conditional_let_or_name_stays_lazy() {
 #[test]
 fn membership_in_a_constant_set_of_one_shape_matches_tlc() {
     let inv = r"(x = x) /\ ([a |-> TRUE] \notin T)";
-    initial_error(
+    initial_error_answered(
         "record_wrong_kind",
         &r20_model("T == {[a |-> 1], [a |-> 2]}", inv),
         R20_CFG,
-        Decline::SetOrder,
     );
     for (what, extra, inv, want) in [
         (
@@ -702,11 +697,10 @@ fn nested_model_values_keep_their_comparison_kind() {
         ))
     };
     assert_verdict("u", &module("u"), CFG, &[], Verdict::Ok(1, 2));
-    assert_verdict_declined(
+    assert_verdict_answered(
         "a_A",
         &module("a_A"),
         CFG,
-        Decline::Receiver("test membership of"),
         Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x": "0"})]),
     );
 }

@@ -11,8 +11,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Answer, Decline, Refusals, assert_answer, assert_declined, check_all_modes_declined,
-    forces_compiled,
+    Answer, Decline, Refusals, assert_answer, assert_declined, assert_verdict_answered,
+    check_all_modes_declined, forces_compiled,
 };
 use crate::harness::{counts, json, run};
 use crate::support::{
@@ -65,7 +65,6 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
             | "ApplyLazyRecordFcnKey"
             | "NestedExceptDiscarded"
             | "NestedExceptAtOneKey" => UNBUILT,
-            "ApplyLazyMultiComparability" => Decline::RuntimeSort,
             _ => {
                 steps_follow_tlc(dir, &[case]);
                 continue;
@@ -1482,16 +1481,11 @@ fn cardinality_forces_mixed_literals_in_invariants() {
             assert_eq!(code, Some(75), "{case}");
             assert_eq!(v["result"], "error", "{case}");
             assert!(v["stats"].is_null(), "{case}");
-            if v["cpu_backend"] == "interp" {
-                assert_eq!(v["error"]["kind"], "evaluation", "{case}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{case}");
-                if names_state {
-                    assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
-                } else {
-                    assert!(v["trace"].is_null(), "{case}");
-                }
+            assert_eq!(v["error"]["kind"], "evaluation", "{case}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{case}");
+            if names_state {
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
             } else {
-                assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
                 assert!(v["trace"].is_null(), "{case}");
             }
         }
@@ -1927,24 +1921,14 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
 /// `TRUE` first and stops with TLC's evaluation error (exit 75)
 #[test]
 fn lazy_apply_mixed_domain_follows_written_order() {
-    let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let pass_tla = "---- MODULE LazyMixedDom ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {1, TRUE} |-> i][1] = v\n====\n";
-    check_all_modes_declined(
-        dir.path(),
-        "LazyMixedDom",
-        pass_tla,
-        cfg,
-        Decline::Incomparable,
-        Answer::passed((1, 2, 1)),
-    );
-    let err_tla = "---- MODULE LazyMixedDomRev ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
-    check_all_modes_declined(
-        dir.path(),
+    let pass_tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {1, TRUE} |-> i][1] = v\n====\n";
+    assert_verdict_answered("LazyMixedDom", pass_tla, cfg, Answer::passed((1, 2, 1)));
+    let err_tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
+    assert_verdict_answered(
         "LazyMixedDomRev",
         err_tla,
         cfg,
-        Decline::Incomparable,
         Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v": "1"})]),
     );
 }
@@ -2524,7 +2508,6 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         let (why, prints): (_, &[&str]) = match name {
             "PrintReturn" => (Decline::SetOrder, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
             "PrintTArgLazy" => (Decline::SetOrder, &["({} :> 0 @@ {1} :> 0)"]),
-            "FuncDomainNorm" | "SubsetFirstHitNorm" => (Decline::SetOrder, &[]),
             _ => (UNBUILT, &[]),
         };
         let trace = [json!({"v":"0"}), json!({"v":"1"})];
@@ -2642,7 +2625,7 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
         let (code, v) =
             crate::support::check(&spec, &config, backend, &["--threads".into(), "1".into()]);
         if forces_compiled(backend) {
-            assert_declined(backend, code, &v, Decline::Incomparable);
+            assert_declined(backend, code, &v, Decline::Effects);
         } else {
             assert_answer(
                 backend,
@@ -2726,14 +2709,7 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         ("SortFnTupleAfter", "{f, <<1>>}"),
         ("SortFnModelThenTuple", "{f, m, <<1>>}"),
     ] {
-        let why = match name {
-            "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
-                compiled: Decline::SetOrder,
-                ..WRONG_WIDTH
-            },
-            _ => WRONG_WIDTH,
-        };
-        why.check(dir.path(), name, &module(name, set), cfg);
+        WRONG_WIDTH.check(dir.path(), name, &module(name, set), cfg);
     }
 }
 
@@ -2991,7 +2967,8 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
 fn mixed_domains_stay_lazy_until_a_function_is_listed() {
     // equality forces both domains before it checks their sizes, then visits
     // corresponding compound keys only until the first difference
-    let merge = Some(Decline::Receiver("merge the domains of"));
+    // keys that compare in one direction only, which a constant function has to list
+    let merge = Some(Decline::Incomparable);
     for (inv, exit, decline) in [
         (r#"~((<<1>> :> 1) = (<<"a">> :> 1))"#, 75, None),
         (r#"~(([a |-> 1] :> 1) = ([a |-> "x"] :> 1))"#, 75, None),
@@ -3002,11 +2979,7 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
         (r"~(f = [i \in {} |-> 1])", 75, merge),
         (r"~(f = [i \in {j \in {1, 2}: j <= x} |-> 0])", 75, merge),
         ("PrintT(([a |-> 1] :> x) @@ (<<1, 2>> :> 1))", 75, merge),
-        (
-            r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#,
-            0,
-            Some(Decline::Receiver("check equality of")),
-        ),
+        (r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#, 0, None),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Naturals\nVARIABLE x\nf == ([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)\nInit == x = 1\nNext == x' = x\nInv == {inv}\n===="
@@ -3169,15 +3142,7 @@ Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for b in BACKENDS.into_iter().chain(["interp"]) {
-        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
-            if forces_compiled(b) {
-                assert_declined(&at, code, &v, Decline::Incomparable);
-                continue;
-            }
-            assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
-        }
-    }
+    assert_verdict_answered("DOMAIN in a target", tla, cfg, Answer::passed((1, 2, 1)));
 }
 
 /// Outside an application TLC sorts the mixed domain even when a sequence
@@ -3218,19 +3183,9 @@ Inv == {inv}
 "#
         );
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-        for b in BACKENDS.into_iter().chain(["interp"]) {
-            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
-                let at = format!("{inv} on {at}");
-                if forces_compiled(b) {
-                    assert_declined(&at, code, &v, Decline::Incomparable);
-                    continue;
-                }
-                let trace = [json!({"x": "0"})];
-                let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
-                assert_answer(&at, code, &v, &want);
-                assert!(v["stats"].is_null(), "{at}: {v}");
-            }
-        }
+        let trace = [json!({"x": "0"})];
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+        assert_verdict_answered(inv, &tla, cfg, want);
     }
 }
 

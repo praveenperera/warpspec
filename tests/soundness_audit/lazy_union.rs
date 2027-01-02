@@ -1528,17 +1528,7 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
     ];
     for (name, vars, defs, cfg_src, want) in passing {
         let (tla, cfg) = write_spec(dir.path(), name, &spec(name, vars, defs), cfg_src);
-        let op = if name == "UnusedLazyDiff" {
-            r"\"
-        } else {
-            r"\cap"
-        };
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::Receiver(op)),
-            Answer::passed(want),
-        );
+        verify(&tla, &cfg, Some(Decline::MemberOrder), Answer::passed(want));
     }
 
     let failing_75 = [
@@ -1574,7 +1564,7 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
         let x = [json!({"x":"{}"})];
         let xy = [json!({"x":"{}","y":"0"})];
         let init = [json!({"x":r"{{}, {0}} \cap {<<0, 0>>}"})];
-        let why = (name != "BuiltCapDeadGuarded").then_some(Decline::Receiver(r"\cap"));
+        let why = (name != "BuiltCapDeadGuarded").then_some(Decline::MemberOrder);
         let answer = match name {
             "InitLazyCap" => Answer::error(75, "init_evaluation", (0, 1, 1), &init),
             "BuiltCapDeadGuarded" => Answer::error(75, "next_evaluation", (1, 1, 1), &xy),
@@ -2559,7 +2549,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval({y, \"a\"}))".into(),
             boolean_error,
-            Some(Decline::Incomparable),
+            Some(Decline::MemberOrder),
         ),
         (
             "RecSetRepeat",
@@ -2687,7 +2677,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = (1 \\in TLCEval({1, \"a\"}))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         // an uncached walk TLC never sorts keeps members that do not compare
         (
@@ -2695,42 +2685,42 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval(UNION (({1..y}) \\cup (SUBSET {1..y}))))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "RecSetIncomparable",
             "x = FALSE".into(),
             "x' = ([a |-> 1] \\in TLCEval([a : UNION (({1..y}) \\cup (SUBSET {1..y}))]))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "CupIncomparable",
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval((1..y) \\cup (SUBSET {y})))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::MemberOrder),
+            None,
         ),
         (
             "ProductIncomparable",
             "x = FALSE".into(),
             "x' = (<<1, 1>> \\in TLCEval((1..y) \\X (UNION (({1..y}) \\cup (SUBSET {1..y})))))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "FunSetRangeIncomparable",
             "x = FALSE".into(),
             "x' = ([i \\in {1} |-> 1] \\in TLCEval([{1} -> UNION (({1..y}) \\cup (SUBSET {1..y}))]))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "DiffIncomparableEmpty",
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval(((1..y) \\cup (SUBSET {y})) \\ {}))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::MemberOrder),
+            None,
         ),
         (
             "FilterIncomparable",
@@ -2746,28 +2736,28 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = ([i \\in {1} |-> 1] \\in TLCEval([(UNION (({1..y}) \\cup (SUBSET {1..y}))) -> {1}]))".into(),
             boolean_error,
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "SubsetIncomparable",
             "x = FALSE".into(),
             "x' = ({1} \\in TLCEval(SUBSET ((1..y) \\cup (SUBSET {y}))))".into(),
             boolean_error,
-            Some(Decline::MemberOrder),
+            None,
         ),
         (
             "EnumInnerIncomparable",
             "x = FALSE".into(),
             "x' = ({2} \\in TLCEval({{1, {y}}} \\cup {{2}}))".into(),
             boolean_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         (
             "EnumOuterIncomparable",
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval({{1, {y}}, 1}))".into(),
             boolean_error,
-            Some(Decline::Incomparable),
+            Some(Decline::MemberOrder),
         ),
         // a cached conversion is normalized, which fails on members that do not compare
         (
@@ -2775,42 +2765,42 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = (1 \\in TLCEval(UNION (({1..1}) \\cup (SUBSET {1..1}))))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "CachedCupIncomparable",
             "x = (1 \\in TLCEval((1..1) \\cup (SUBSET {1})))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            None,
         ),
         (
             "CachedEnumIncomparable",
             "x = (1 \\in TLCEval({1, {1}}))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         (
             "CachedRecSetIncomparable",
             "x = ([a |-> 1] \\in TLCEval([a : UNION (({1..1}) \\cup (SUBSET {1..1}))]))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "CachedProductIncomparable",
             "x = (<<1, 1>> \\in TLCEval((1..1) \\X UNION (({1..1}) \\cup (SUBSET {1..1}))))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "CachedFunSetIncomparable",
             "x = ([i \\in {1} |-> 1] \\in TLCEval([{1} -> UNION (({1..1}) \\cup (SUBSET {1..1}))]))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         // TLC lists `S \\ T` and `S \\cap T` only when it must, where its membership test meets
         // members that do not compare (exit 75); the interpreter lists them as it builds them

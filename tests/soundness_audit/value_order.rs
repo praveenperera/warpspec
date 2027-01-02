@@ -1,12 +1,10 @@
 //! TLC orders sets by size and members, and functions by their current domain order
 
-use crate::evaluation_order::{
-    Answer, Decline, assert_answer, assert_declined, assert_verdict_declined,
-};
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined};
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
-    BACKENDS, Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check,
-    check_every_run, check_modes_with_args, stopped_counts, write_spec,
+    BACKENDS, Expect, Run, Tlc, Verdict, assert_report, assert_verdict, check, check_every_run,
+    check_modes_with_args, stopped_counts, write_spec,
 };
 use serde_json::{Value, json};
 
@@ -50,13 +48,10 @@ fn answer_or_declined(
     }
 }
 
-/// Asserts as [`verify`] does, where the forced compiled backends decline for `why`
-fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
-    let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC, {body}\n====\n");
-    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{config}\n");
-    for (run, code, report) in check_every_run(&tla, &cfg, &[], &[]) {
-        let at = format!("{run:?} {body}");
-        answer_or_declined(&at, run, code, &report, why, &want);
+/// Asserts that every backend gives `want`
+fn answered(tla: &str, cfg: &str, want: Answer) {
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        assert_answer(&format!("{run:?} {tla}"), code, &v, &want);
     }
 }
 
@@ -65,6 +60,8 @@ fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
 enum DeclinedAt {
     Generation,
     Runner,
+    /// At a result the program was built without an answer for
+    Trap,
 }
 
 fn fallback(tla: &str, cfg: &str, want: Answer, stage: DeclinedAt) {
@@ -76,6 +73,7 @@ fn fallback(tla: &str, cfg: &str, want: Answer, stage: DeclinedAt) {
                 let (kind, reason) = match stage {
                     DeclinedAt::Generation => ("generation", "unsupported"),
                     DeclinedAt::Runner => ("runner", "unsettled"),
+                    DeclinedAt::Trap => ("runner", "unsupported"),
                 };
                 assert_eq!(code, Some(1), "{at}: {v}");
                 assert_eq!(v["result"], "stopped", "{at}: {v}");
@@ -410,7 +408,7 @@ fn a_smaller_described_set_precedes_a_larger_interval() {
         json!({"s": "{{[a |-> 1, b |-> 1], [a |-> 1, b |-> 2]}, 1..3}"}),
     ];
     let want = Answer::violated("Inv", (2, 2, 2), &trace);
-    fallback(
+    answered(
         r"---- MODULE M ----
 EXTENDS Naturals, TLC, FiniteSets
 VARIABLE s
@@ -422,7 +420,6 @@ Inv == Cardinality(s) = 1
 ====",
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
         want,
-        DeclinedAt::Runner,
     );
 }
 
@@ -513,7 +510,7 @@ Inv == TRUE
         );
         for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
             let at = format!("{init} {run:?}");
-            let why = Decline::Receiver("merge the domains of");
+            let why = Decline::Incomparable;
             let want = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
             answer_or_declined(&at, run, code, &v, why, &want);
         }
@@ -607,11 +604,10 @@ Inv == x # 0 \/ {inv}
         "H[<<x + 5, 0, 0>>] = 0",
         "H[(5 :> 3 @@ 6 :> 0)] = 1",
     ] {
-        fallback(
+        answered(
             &module(inv),
             cfg,
             Answer::violated_initially("Inv", &[json!({"x": "0"})]),
-            DeclinedAt::Runner,
         );
     }
 }
@@ -643,12 +639,16 @@ Inv == {inv}
     ] {
         // only the state that selects Bad fails
         let trace = [json!({"x":"0"})];
-        for (skip, want) in [
-            (0, Answer::passed((2, 4, 1))),
-            (1, Answer::invariant_error(75, "Inv", (1, 2, 1), &trace)),
+        for (skip, want, stage) in [
+            (0, Answer::passed((2, 4, 1)), DeclinedAt::Trap),
+            (
+                1,
+                Answer::invariant_error(75, "Inv", (1, 2, 1), &trace),
+                DeclinedAt::Runner,
+            ),
         ] {
             let inv = format!("x = {skip} \\/ {lookup} = 0");
-            fallback(&module(&inv), cfg, want, DeclinedAt::Runner);
+            fallback(&module(&inv), cfg, want, stage);
         }
     }
 }
@@ -656,9 +656,8 @@ Inv == {inv}
 /// TLC sorts a set from the order it holds the members in, and a record only compares itself
 /// with a tuple as the receiver of a smaller one's comparison, so whether the sort stops
 /// depends on that order: `{[a |-> 0], <<0, 0>>}` passes and `{<<0, 0>>, [a |-> 0]}` raises,
-/// as does the domain of a merge that holds the record first. A literal and a merged
-/// function keep their construction order. A runtime set can lose that order, so the
-/// generator refuses it when the order decides the result
+/// as does the domain of a merge that holds the record first or a literal of run-time members. A literal and a merged
+/// function keep their construction order
 #[test]
 fn a_set_sort_follows_the_order_it_holds_members_in() {
     let module = |init: &str, inv: &str| {
@@ -678,20 +677,19 @@ fn a_set_sort_follows_the_order_it_holds_members_in() {
         "{<<0, 0>>, [a |-> 0]} # {}",
         "{<<0, 0>>, [a |-> 0], <<1, 1>>} # {}",
     ] {
-        fallback(
+        answered(
             &module("x = 0", inv),
             cfg,
             Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
-            DeclinedAt::Generation,
         );
     }
-    for (inv, tier0) in [
+    for (inv, verdict) in [
         ("{[a |-> x], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
         ("{<<x, 0>>, [a |-> x]} # {}", Verdict::Error(75)),
         ("{[a |-> 0], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
     ] {
         let tla = module(r"x \in {0, 1}", inv);
-        assert_verdict_past(inv, &tla, cfg, &[], Verdict::Refused, tier0);
+        assert_verdict(inv, &tla, cfg, &[], verdict);
     }
     let inv = "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}";
     fallback(
@@ -830,39 +828,32 @@ Inv == {inv}
         (r#"Cardinality({{1, "a"}, {1}}) = 2"#, 1),
         (r#"{{1, "a"}} = {{1, "a"}}"#, 2),
     ] {
-        assert_verdict_declined(
-            inv,
+        answered(
             &module(inv),
             cfg,
-            Decline::Incomparable,
             Answer::invariant_error(75, "Inv", (1, generated, 1), &trace),
         );
     }
     let injective = r#"IsInjective(<<{1, "a"}, {1}>>)"#;
-    assert_verdict_declined(
-        injective,
+    answered(
         &module(injective),
         cfg,
-        Decline::Incomparable,
         Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
     );
-    // the interned arena would sort `{x, "a"}` as it builds it, which TLC does only where it
-    // compares it, so the generator refuses
-    for (inv, tier0) in [
+    // TLC sorts `{x, "a"}` only where it compares it
+    for (inv, verdict) in [
         (r#"LET s == {{x, "a"}} IN s = s"#, Verdict::Error(75)),
         (r#"LET s == {{x, "a"}} IN s # {}"#, Verdict::Ok(2, 4)),
     ] {
-        assert_verdict_past(inv, &module(inv), cfg, &[], Verdict::Refused, tier0);
+        assert_verdict(inv, &module(inv), cfg, &[], verdict);
     }
 }
 
-/// Arena operations TLC answers but the compiled models cannot: TLC holds `1 :> 1` as the
-/// tuple `<<1>>` it equals and orders it against `0 :> 1` by converting either receiver, and
-/// finds `(0 :> 1 @@ 1 :> 2)` unequal to `<<1, 2>>` the same way, while the value core keeps
-/// tuples and other functions in sorts it does not prove comparable; and TLC compares a
-/// `SUBSET` of 21 members without listing it, which compiled runs bound before listing. The
-/// compiled code must give no verdict rather than TLC's evaluation error, and the default
-/// backend hands the check to the interpreter. Each case holds TLC 2026.11.28's answer
+/// TLC holds `1 :> 1` as the tuple `<<1>>` it equals and orders it against `0 :> 1` by
+/// converting either receiver, and finds `(0 :> 1 @@ 1 :> 2)` unequal to `<<1, 2>>` the same
+/// way. TLC also compares a `SUBSET` of 21 members without listing it, which compiled runs
+/// bound before listing. There the compiled code must give no verdict rather than TLC's
+/// evaluation error, and the default backend hands the check to the interpreter. Each case holds TLC 2026.11.28's answer
 /// (`-workers 1`)
 #[test]
 fn an_arena_operation_with_no_proven_answer_gives_no_verdict() {
@@ -879,19 +870,18 @@ Inv == {inv}
 ===="
         )
     };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    answered(
+        &spec(3, "(n :> 1)", "Cardinality(s) >= 0"),
+        cfg,
+        Answer::passed((4, 4, 4)),
+    );
+    answered(
+        &spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>"),
+        cfg,
+        Answer::passed((2, 2, 2)),
+    );
     let cases = [
-        // a union the value core declines
-        (
-            spec(3, "(n :> 1)", "Cardinality(s) >= 0"),
-            (4, 4, 4),
-            "runner",
-        ),
-        // an equality the value core declines
-        (
-            spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>"),
-            (2, 2, 2),
-            "runner",
-        ),
         // a compiled set-charge stop: compiled code traps before listing SUBSET past -maxSetSize
         (
             spec(
@@ -903,7 +893,6 @@ Inv == {inv}
             "runner",
         ),
     ];
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     for (tla, counts, stop_kind) in &cases {
         for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
             let at = format!("{run:?} {tla}");
@@ -977,8 +966,8 @@ Inv == \A f \in s : f # "a"
 
 /// `SetOfFcnsValue.member` asks the required domain whether it equals the domain of a function
 /// it lists, so a record there stops on a tuple key while a tuple there is only unequal to a
-/// record key. Each case holds TLC 2026.11.28's answer (`-workers 1`); a domain whose members
-/// are known only at run time may meet keys of either form, which the compiled models refuse
+/// record key. Each case holds TLC 2026.11.28's answer (`-workers 1`), where
+/// the members of the domain are known at compile time or only at run time
 #[test]
 fn a_function_set_asks_its_domain_about_the_function_keys() {
     let defs = "Sequences
@@ -1000,36 +989,28 @@ T == <<x, 2>>";
             Answer::violated_initially("Inv", &trace),
         ),
     ] {
-        verify_declined(
-            &format!("{defs}\nInv == {inv}"),
-            "INVARIANT Inv",
+        answered(
+            &format!("---- MODULE M ----\nEXTENDS Naturals, TLC, {defs}\nInv == {inv}\n====\n"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
             tlc,
-            Decline::Receiver("check equality of"),
         );
     }
-    for (inv, tlc, compiled) in [
-        (r"(T :> 1) \in [{<<0, 2>>} -> {1}]", pass, pass),
-        (r"(R :> 1) \in [{[a |-> 1]} -> {1}]", pass, pass),
-        (r"(T :> 1) \in [{R} -> {1}]", Tlc::Evaluation, Tlc::Refused),
+    for (inv, tlc) in [
+        (r"(T :> 1) \in [{<<0, 2>>} -> {1}]", pass),
+        (r"(R :> 1) \in [{[a |-> 1]} -> {1}]", pass),
+        (r"(T :> 1) \in [{R} -> {1}]", Tlc::Evaluation),
         (
             r"(R :> 1) \in [{T} -> {1}]",
             Tlc::Violated("Inv", &violated),
-            Tlc::Refused,
         ),
     ] {
-        verify(
-            &format!("{defs}\nInv == {inv}"),
-            "INVARIANT Inv",
-            tlc,
-            compiled,
-        );
+        verify(&format!("{defs}\nInv == {inv}"), "INVARIANT Inv", tlc, tlc);
     }
 }
 
 /// Probing a set or function whose members or keys share the probe's outer kind must not
-/// inspect the container as if it were a member: non-clashing probes decline on forced
-/// compiled backends and return TLC's answer under the default backend, while true
-/// top-level kind clashes still raise TLC's evaluation error on every backend
+/// inspect the container as if it were a member: probes that do not clash give TLC's answer,
+/// and true top-level kind clashes raise TLC's evaluation error, on every backend
 #[test]
 fn probes_never_pair_member_sort_with_container_value() {
     let defs = "VARIABLE x\nInit == x = 0\nNext == x' = x";
@@ -1039,46 +1020,28 @@ fn probes_never_pair_member_sort_with_container_value() {
     let passed = Answer::passed((1, 2, 1));
     let inv_err = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
 
-    for (inv, why, want) in [
-        (
-            r#"x = 1 \/ ({1, 2} \in {{"a"}, {"b"}})"#,
-            Decline::Receiver("check equality of"),
-            violated,
-        ),
-        (
-            r#"x = 1 \/ ({{1}, {2}} \in {{{"a"}}})"#,
-            Decline::Receiver("check equality of"),
-            violated,
-        ),
-        (
-            r#"x = 1 \/ ({1, 2} \in {{}, {"a"}})"#,
-            Decline::Receiver("check equality of"),
-            violated,
-        ),
-        (
-            r#"x = 1 \/ ((0 :> "a") \in {(1 :> 2)})"#,
-            Decline::Receiver("check equality of"),
-            violated,
-        ),
+    for (inv, want) in [
+        (r#"x = 1 \/ ({1, 2} \in {{"a"}, {"b"}})"#, violated),
+        (r#"x = 1 \/ ({{1}, {2}} \in {{{"a"}}})"#, violated),
+        (r#"x = 1 \/ ({1, 2} \in {{}, {"a"}})"#, violated),
+        (r#"x = 1 \/ ((0 :> "a") \in {(1 :> 2)})"#, violated),
         (
             r#"x = 0 => [((0 :> 10) :> "ok") EXCEPT ![(2 :> "bad")] = "z"] = ((0 :> 10) :> "ok")"#,
-            Decline::Receiver("EXCEPT"),
             passed,
         ),
         (
             r#"x = 0 => ((0 :> 10) :> "ok")[(2 :> "bad")] = "ok""#,
-            Decline::Receiver("function application"),
             inv_err,
         ),
     ] {
         let tla =
             format!("---- MODULE M ----\nEXTENDS Naturals, TLC\n{defs}\nInv == {inv}\n====\n");
         for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
-            answer_or_declined(&format!("{run:?} {inv}"), run, code, &v, why, &want);
+            assert_answer(&format!("{run:?} {inv}"), code, &v, &want);
         }
     }
 
-    // true top-level kind clashes classify as TLC evaluation errors rather than receiver declines
+    // true top-level kind clashes classify as TLC evaluation errors
     for inv in [
         r#"x = 0 => 1 \in {"a"}"#,
         r"x = 0 => {1} \in {1}",
@@ -1092,8 +1055,7 @@ fn probes_never_pair_member_sort_with_container_value() {
         }
     }
 
-    // runtime arena probe over a state-held set whose length matches the probe's: declines
-    // cleanly on compiled runners (never a false TLC KindClash) and matches TLC under auto/interp
+    // runtime arena probe over a state-held set whose length matches the probe's
     let runtime_set_probe = r#"---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE s, n
@@ -1103,32 +1065,20 @@ Inv == ~({1, 2} \in s)
 ===="#;
     for (run, code, v) in check_every_run(runtime_set_probe, cfg, &[], &[]) {
         let at = format!("{run:?} runtime set probe");
-        match run {
-            Run::Interp | Run::AutoCold | Run::AutoWarm => {
-                assert_report(&at, code, v, &Tlc::Passed((2, 2, 2)));
-            }
-            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
-                let report = assert_report(&at, code, v, &Tlc::Stopped("runner"));
-                assert_eq!(report["error"]["reason"], "unsettled", "{at}: {report}");
-                let msg = report["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    msg.contains("the value core declined an operation: cannot test membership of"),
-                    "{at}: {report}"
-                );
-                assert!(
-                    report["stats"].is_null()
-                        && report["trace"].is_null()
-                        && report["violation"].is_null(),
-                    "{at}"
-                );
-            }
-        }
+        assert_report(&at, code, v, &Tlc::Passed((2, 2, 2)));
     }
 
     // default auto mode with a compiled-only storage flag (`--compact`) must keep the runner's
     // `unsettled` reason instead of downgrading it to `unsupported` via the interpreter gate
+    let unsettled = r"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE s, n
+Init == s = {<<0>>, <<5>>} /\ n = 0
+Next == n < 1 /\ n' = n + 1 /\ s' = s \cup {<<n, n>>}
+Inv == ~([a |-> n, b |-> 0] \in s)
+====";
     let dir = tempfile::tempdir().expect("tempdir");
-    let (tla_path, cfg_path) = crate::support::write_spec(dir.path(), "M", runtime_set_probe, cfg);
+    let (tla_path, cfg_path) = crate::support::write_spec(dir.path(), "M", unsettled, cfg);
     let out = crate::harness::run(&[
         "check",
         crate::support::arg(&tla_path),

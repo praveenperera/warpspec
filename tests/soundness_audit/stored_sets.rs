@@ -777,27 +777,26 @@ fn a_stored_interval_on_the_right_of_a_union_is_compared() {
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
-            Decline::SetOrder,
         ),
         (
             "StoredIntervalUnionLeft",
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE Cardinality(f \cup {TRUE}) = 3",
-            Decline::SetOrder,
         ),
         (
             "StoredIntervalUnionDynamic",
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ f' = 1..(v + 2)
 Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
-            Decline::RuntimeReceiver(r"\cup"),
         ),
     ];
     let trace = ["0", "1"].map(|v| json!({"v": v, "f": "1..2"}));
-    for (name, body, why) in cases {
+    for (name, body) in cases {
         let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
-        check_all_modes_declined(dir.path(), name, &module(name, body), CFG, why, want);
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_answer(at, code, v, &want)
+        });
     }
     let name = "StoredIntervalUnionNext";
     let body = r"Init == v = 0 /\ f = 1..2
@@ -806,7 +805,9 @@ Inv == TRUE";
     let trace = [json!({"v": "0", "f": "1..2"})];
     let want = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
     let tla = module(name, body);
-    check_all_modes_declined(dir.path(), name, &tla, CFG, Decline::SetOrder, want);
+    check_all_modes(dir.path(), name, &tla, CFG, |at, code, v| {
+        assert_answer(at, code, v, &want)
+    });
 }
 
 /// TLC 2026.11.28 keeps `SUBSET {1}` a `SubsetValue` wherever a state stores it, so testing
