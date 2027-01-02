@@ -9,9 +9,9 @@ Mode: 1 "permissionMode":"auto"
 
 **Replaces `72747061`:** there `package-check`, which CI runs, `package-smoke` and `publish` refused the unpublished `warpspec-reference`. `a2413b17` leaves it out of a release by name; any other crate marked unpublished still stops one.
 
-**Checks:** `cargo fmt` and clippy `-D warnings` for `xtask` at this commit and for the workspace at `72747061` (only `xtask`, two crate READMEs and `docs/releasing.md` changed since), `package-check` and `publish-order` at this commit, `check-arch` and `check-internal-ids` at `72747061`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 43 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules. One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
+**Checks at this commit:** `cargo fmt`, `check-arch`, `check-internal-ids`, `package-check`, clippy `-D warnings` and all 528 unit tests of `xtask`. Clippy for the workspace passed at `72747061`; since then only `xtask`, two crate READMEs and `docs/releasing.md` changed. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 44 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules. One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
 
-**Still missing:** the other 19 selected audit modules, 40 of 40 further modules that start the program themselves, the corpus tests and `xtask package-smoke`. These runs are going on. No known defect of this branch is open.
+**Still missing:** the other 18 selected audit modules, 40 of 40 further modules that start the program themselves, the corpus tests and `xtask package-smoke`. These runs are going on. No known defect of this branch is open.
 
 **For whoever merges:**
 - A test from another branch that starts `warpspec` itself with `rustc` fails loudly after the merge with "`--cpu-backend rustc` was removed in 0.5.0". It is never a silently weaker check. Route it: `.cpu_backend_env(backend)` for `.env("WARPSPEC_CPU_BACKEND", backend)`, `.cpu_backend_arg(backend)` or `.args_on(args)` for `--cpu-backend` (trait `SelectCpu` in `tests/support/harness.rs`), or `harness::program(backend)` in place of `env!("CARGO_BIN_EXE_warpspec")`. `harness::warpspec` already routes.
@@ -73,6 +73,7 @@ Mode: 1 "permissionMode":"auto"
 | `soundness_audit.skipped_liveness` | 727470614 | 1 passed, 0 failed, 0 ignored | 61s |
 | `soundness_audit.standard_replacement` | 727470614 | 2 passed, 0 failed, 0 ignored | 260s |
 | `soundness_audit.membership` | a2413b173 | 31 passed, 0 failed, 0 ignored | 3264s |
+| `soundness_audit.startup_checks` | a2413b173 | 13 passed, 1 failed, 0 ignored | 445s |
 <!--/run-->
 
 ## Commits (base `7e32ce302792ae7a87953215552dada455f66dd8`)
@@ -94,6 +95,11 @@ Mode: 1 "permissionMode":"auto"
 | `b732d92c` Name the rustc reference in two comments | comments only |
 | `bfcec8f5` Run a tool frame test's rustc half on the reference | `tests/tool_frames.rs` |
 | `aebaa757` Stand in for the reference in fuzz report tests | `xtask/tests/fuzz_diff.rs` |
+| `6b13db2b` Run simulation checks on the rustc reference | `tests/generate_mode.rs` |
+| `c3d611ef` Rewrap a build script's comment | comment only |
+| `3257b10a` Drop the removed lease type from docs and tests | `docs/architecture.md`, `check-arch` fixture |
+| `72747061` Build the reference on the suite's own toolchain | `tests/support/reference.rs` |
+| `a2413b17` Leave the reference out of a release's crates | `xtask/src/publish.rs`, `docs/releasing.md`, two crate READMEs |
 
 ## What changed
 - `crates/reference` builds `warpspec-reference`, unpublished and in no product dependency (`check-arch` enforces it). It mounts the product's `src/` and swaps one module, `src/engine.rs`, for one that compiles the verified package with rustc and decodes the same typed claim. All test binaries and the fuzzer share its runners under `target/reference`; the key covers the package, the runner crates' sources, `rustc -vV` and the cargo configuration that reaches the build.
@@ -223,7 +229,7 @@ Each restored process test was shown to fail with its behavior removed (six muta
 | Check | Result |
 |---|---|
 | `cargo fmt --check` | workspace at `bfcec8f5`, `xtask` at `aebaa757` |
-| clippy `-D warnings`, workspace and `xtask` | passed before the last test edits; repeat (step 6) |
+| clippy `-D warnings`, workspace and `xtask` | passed (this session, see "Ready to merge") |
 | `check-arch`, `check-internal-ids`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed before the last test edits; repeat the first two |
 | `warpspec` unit tests | 193 |
 | Root suites, first part | `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `dfid` 42, `integer_policy`, `perf_temp_set_masks_cli`, `progress` 20, `tier0` 41, `tlc` 126, `trap_reasons` 4, `varying_maps` 19, `runner_wire` 23, `rustc_package` 22, `effect_grants` 4, `dispatch_faults` 3 |
