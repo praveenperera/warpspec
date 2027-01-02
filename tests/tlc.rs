@@ -7010,9 +7010,33 @@ fn symmetry_liveness_is_checked_over_every_state() {
         .map(str::to_string)
         .collect();
     assert_eq!(said, Vec::<String>::new());
-    // the option that asked for the sound check is gone, as the check is always sound
-    let removed = tlc(&["--sound-symmetry-liveness", "specs/regress/SymEdges"]);
-    assert_eq!(removed.status.code(), Some(1), "{}", stdout(&removed));
+    // the option that asked for the sound check changes nothing, as the check is always sound
+    let sound = "--sound-symmetry-liveness";
+    for (spec, exit) in [
+        ("specs/regress/SymFairExit", 0),
+        ("specs/regress/SymEdges", 13),
+    ] {
+        let untimed = |o: &std::process::Output| {
+            frames(&stdout(o))
+                .into_iter()
+                .map(|(code, class, text)| match text.contains(" at ") {
+                    // a clock time or a rate
+                    true => (code, class, String::new()),
+                    false => (code, class, text),
+                })
+                .filter(|(c, ..)| ![2185, 2186].contains(c))
+                .collect::<Vec<_>>()
+        };
+        let (asked, plain) = (tlc(&["-tool", sound, spec]), tlc(&["-tool", spec]));
+        assert_eq!(
+            asked.status.code(),
+            Some(exit),
+            "{spec}: {}",
+            stdout(&asked)
+        );
+        assert_eq!(untimed(&asked), untimed(&plain), "{spec}");
+        assert_eq!(asked.stderr, plain.stderr, "{spec}");
+    }
 
     // TLC's own verdict over the orbits, with its warning, when TLC is at hand
     let Some(jar) = tlc_jar() else {

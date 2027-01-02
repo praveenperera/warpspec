@@ -7953,15 +7953,104 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Flip", "{v}");
 }
 
+/// A temporal check under SYMMETRY searches every state and says so, with the PROPERTIES that
+/// need a tableau. In OrbitConstraint the ACTION_CONSTRAINT names one of the permuted values:
+/// TLC 2026.11.28 (`-workers 1`) reports a lasso through `x = a, phase = "R"`, a state the
+/// constraint prunes, and without SYMMETRY the lasso asserted here (exit 13 both times)
 #[test]
-fn orbit_liveness_flag_is_unknown() {
-    let out = run(&[
-        "check",
-        "specs/regress/SymEdges.tla",
-        "--unsafe-symmetry-liveness",
-    ]);
+fn a_temporal_check_under_symmetry_searches_every_state_and_says_so() {
+    let orbit = "tests/specs/OrbitConstraint.tla";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let plain = dir.path().join("Plain.cfg");
+    let cfg = std::fs::read_to_string(repo().join("tests/specs/OrbitConstraint.cfg")).unwrap();
+    std::fs::write(&plain, cfg.replace("SYMMETRY Sym\n", "")).unwrap();
+    let state = |state: u32, x: &str, phase: &str, action: &str| {
+        serde_json::json!({
+            "state": state,
+            "action": action,
+            "vars": {"phase": phase, "x": x},
+            "tla": {"phase": format!("{phase:?}"), "x": x},
+        })
+    };
+    let lasso = serde_json::json!({
+        "stem": [state(1, "a", "start", "Initial predicate")],
+        "cycle": [
+            state(2, "b", "R", "EnterR"),
+            state(3, "b", "S", "StepR"),
+            state(4, "b", "L", "StepS"),
+        ],
+        "back_to": {"state": 2, "action": "StepL"},
+    });
+    for backend in ["interp", "jit", "auto"] {
+        let check = |args: &[&str]| {
+            let fixed = ["check", "--cpu", "--json", "--cpu-backend", backend];
+            let out = run(&[&fixed, args].concat());
+            (out.status.code(), json(&out))
+        };
+        for (args, want) in [
+            (vec![orbit], (4, 7, 3)),
+            (vec![orbit, plain.to_str().unwrap()], (7, 11, 3)),
+        ] {
+            for traced in [true, false] {
+                let flag: &[&str] = if traced { &[] } else { &["--no-trace"] };
+                let (code, v) = check(&[&args, flag].concat());
+                assert_eq!(code, Some(13), "{backend} {args:?}: {v}");
+                assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
+                assert_eq!(counts(&v), want, "{backend} {args:?}");
+                let expected = if traced { &lasso } else { &Value::Null };
+                assert_eq!(v["lasso_trace"], *expected, "{backend} {args:?}: {v}");
+            }
+        }
+
+        for (spec, cfg, tableau) in [
+            ("SymFairExit", "SymFairExit", &[][..]),
+            ("SymMutex", "SymMutexSFStarve", &["Starve"]),
+            ("SymTableau", "SymTableau", &["Prop"]),
+        ] {
+            let (tla, cfg) = (
+                format!("specs/regress/{spec}.tla"),
+                format!("specs/regress/{cfg}.cfg"),
+            );
+            let (_, v) = check(&[&tla, &cfg]);
+            let how = serde_json::json!({
+                "mode": "unreduced",
+                "sound": true,
+                "tableau_properties": tableau,
+            });
+            assert_eq!(v["symmetry_liveness"], how, "{backend} {cfg}: {v}");
+            // a check with no temporal part has nothing to say about it
+            let (code, v) = check(&[&tla, &cfg, "--skip-liveness"]);
+            assert_eq!(code, Some(0), "{backend} {cfg}: {v}");
+            assert!(v["symmetry_liveness"].is_null(), "{backend} {cfg}: {v}");
+        }
+    }
+}
+
+/// The retired option stays a usage error, which says that it can be dropped
+#[test]
+fn the_retired_orbit_liveness_option_can_be_dropped() {
+    let flag = "--unsafe-symmetry-liveness";
+    let out = run(&["check", "specs/regress/SymEdges.tla", flag]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument"));
+    assert!(out.stdout.is_empty());
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    let out = run(&["check", "specs/regress/SymEdges.tla", "--json", flag]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "usage", "{v}");
+    for said in [text.as_str(), v["error"]["message"].as_str().unwrap()] {
+        assert!(
+            said.contains(&format!("unexpected argument '{flag}'")),
+            "{said}"
+        );
+        assert!(said.contains("use the full state graph"), "{said}");
+        assert!(said.contains("can be dropped"), "{said}");
+        assert!(!said.contains(&format!("-- {flag}")), "{said}");
+    }
+    // an option no release had gets no such advice
+    let out = run(&["check", "specs/regress/SymEdges.tla", "--unsafe-symmetry"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("dropped"));
 }
 
 /// SYMMETRY over a sparse set, whose permuted members' keys the image sorts again, and over

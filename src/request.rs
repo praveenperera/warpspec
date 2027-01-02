@@ -104,11 +104,34 @@ pub(crate) fn show_usage_error(err: &UsageError) -> ExitCode {
     ExitCode::from(StopKind::Usage.exit_code())
 }
 
+/// Options earlier releases had, with what their users need to know
+const RETIRED: &[(&str, &str)] = &[(
+    "--unsafe-symmetry-liveness",
+    "temporal checks under SYMMETRY now use the full state graph, so this option can be dropped",
+)];
+
+/// Replace clap's guess at a retired option with what became of it
+fn explain_retired(mut err: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue};
+    let given = match err.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(given)) => given.clone(),
+        _ => return err,
+    };
+    if let Some((_, advice)) = RETIRED.iter().find(|(flag, _)| *flag == given) {
+        err.remove(ContextKind::SuggestedArg);
+        err.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![(*advice).into()]),
+        );
+    }
+    err
+}
+
 pub(crate) fn parse() -> Result<Cmd, ExitCode> {
     let args = pcal::rewrite_java_options(env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
     let json = has_json_flag(&args);
-    match Cli::try_parse_from(passed_whole(args.clone())) {
+    match Cli::try_parse_from(passed_whole(args.clone())).map_err(explain_retired) {
         Ok(cli) => Ok(cli.cmd),
         Err(e) => {
             let _ = e.print();

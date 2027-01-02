@@ -32,6 +32,7 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -depth N  -aril N  (ignored outside simulation and generation)
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
+  --sound-symmetry-liveness  (always on: check temporal properties on every state)
   -coverage MIN  -dump FILE  -dump dot[,actionlabels][,colorize] FILE
   -postCondition MOD!OP  (evaluated after the check; repeatable)
   -dumpTrace json|tla FILE  -difftrace
@@ -366,6 +367,8 @@ fn parse(
                 opts.generate_spec_te = false;
             }
             "-nowarning" => opts.after_assigned = AfterAssigned::Walk,
+            // what every check does, so there is nothing to record
+            "--sound-symmetry-liveness" => {}
             "--cpu-backend" => {
                 let v = value("--cpu-backend")?;
                 cpu = Some(

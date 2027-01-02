@@ -6,7 +6,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 ### Upgrading from 0.4.0
 
-- `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts.
+- `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts, so drop the option. `warpspec tlc` checks them this way too, as it did with `--sound-symmetry-liveness`, which it still accepts.
 - A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
