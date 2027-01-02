@@ -1259,12 +1259,18 @@ fn a_selected_function_over_no_set_fails_where_tlc_converts_it() {
                 "SetAgainstEntries",
                 r"{} = [k \in 1..2 |-> [j \in V |-> 0]]",
             ),
-            (
-                "DroppedEntry",
-                r"Len(<<[i \in (IF x < 9 THEN {1} ELSE V) |-> 1 \div 0]>>) = 1",
-            ),
         ],
     );
+    // the error of an entry TLC builds, which it reports with no trace for an initial state
+    let (name, entry) = (
+        "DroppedEntry",
+        r"Len(<<[i \in (IF x < 9 THEN {1} ELSE V) |-> 1 \div 0]>>) = 1",
+    );
+    let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &[]);
+    check_model_value(name, entry, "TRUE", want);
+    let both = steps(2);
+    let want = Answer::error(75, "next_evaluation", (2, 2, 2), &both);
+    check_model_value(name, "TRUE", entry, want);
 }
 
 /// The message of a comparison with a function TLC cannot list shows the function as it was
