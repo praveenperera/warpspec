@@ -130,6 +130,8 @@ fn refusal(typed: Option<Outcome>, version: Release, stop: &Stop, build: bool) -
     match (typed, stop.tag) {
         (Some(Outcome::Declined { reason }), StopTag::Declined) => Ok(Cause::Declined(reason)),
         (Some(Outcome::Limit), StopTag::Kind(StopKind::Capacity)) => Ok(Cause::Limit),
+        // a build alone stops as a refusal, whatever kept it from building
+        (Some(Outcome::Limit), StopTag::Declined) if build => Ok(Cause::Limit),
         (None, _) => legacy_decline(version, stop, build).map(Cause::Declined),
         _ => bail!("compile outcome disagrees with forced stop"),
     }
