@@ -9900,8 +9900,8 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
 #[test]
 fn interned_coverage_and_state_graph_match_on_cranelift_and_rustc() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut seen = Vec::new();
-    for backend in ["cranelift", "rustc"] {
+    let mut dumps = Vec::new();
+    for backend in crate::harness::active_backends(&["cranelift", "rustc"]) {
         let dot = dir.path().join(format!("{backend}.dot"));
         let args = [
             "check",
@@ -9925,21 +9925,27 @@ fn interned_coverage_and_state_graph_match_on_cranelift_and_rustc() {
             .filter(|l| l.starts_with("  <"))
             .map(str::to_string)
             .collect();
-        seen.push((
+        assert_eq!(
             coverage,
-            std::fs::read_to_string(&dot).expect("the dot file"),
-        ));
+            [
+                "  <Init line 8, col 1 to line 8, col 4 of module InternShapes>: 1:1",
+                "  <Grow line 11, col 1 to line 11, col 4 of module InternShapes>: 66:66",
+                "  <Prune line 15, col 1 to line 15, col 5 of module InternShapes>: 40:85",
+            ],
+            "{backend}"
+        );
+        // the graph holds the states and steps the coverage counts
+        let dump = std::fs::read_to_string(&dot).expect("the dot file");
+        let graph = parse_dot(&dump);
+        assert_eq!(graph.states.len(), 107, "{backend}: {dump}");
+        assert_eq!(graph.initial.len(), 1, "{backend}: {dump}");
+        for (action, steps) in [("Grow", 66), ("Prune", 85)] {
+            let taken = graph.edges.iter().filter(|(_, _, a)| a == action).count();
+            assert_eq!(taken, steps, "{backend} {action}: {dump}");
+        }
+        dumps.push(dump);
     }
-    assert_eq!(
-        seen[0].0,
-        [
-            "  <Init line 8, col 1 to line 8, col 4 of module InternShapes>: 1:1",
-            "  <Grow line 11, col 1 to line 11, col 4 of module InternShapes>: 66:66",
-            "  <Prune line 15, col 1 to line 15, col 5 of module InternShapes>: 40:85",
-        ],
-        "{seen:?}"
-    );
-    assert_eq!(seen[0], seen[1]);
+    assert!(dumps.iter().all(|dump| *dump == dumps[0]), "{dumps:?}");
 }
 
 /// An interned model stays off the GPU: the report names the variable and where the spec
@@ -12856,7 +12862,7 @@ fn negative_arithmetic_and_initial_states_past_bounds_match_tlc() {
     // each check spends most of its time starting up, so they run side by side
     std::thread::scope(|scope| {
         for c in &cases {
-            for &backend in c.backends {
+            for backend in crate::harness::active_backends(c.backends) {
                 scope.spawn(move || {
                     let spec = format!("specs/regress/{}.tla", c.module);
                     let cfg = format!("specs/regress/{}.cfg", c.cfg);
@@ -14184,7 +14190,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
             "--json",
         ])
     };
-    for saved in ["jit", "rustc"] {
+    for saved in crate::harness::active_backends(&["jit", "rustc"]) {
         let ckpt = dir.join(format!("saved-{saved}"));
         let out = check(saved, "--checkpoint", &ckpt)
             .env("TLAGPU_PAUSE_AT_DEPTH", "3")
@@ -14200,7 +14206,8 @@ fn checkpoints_resume_under_every_cpu_backend() {
             manifest["identity"]["state_words"], 18,
             "{saved}: {manifest}"
         );
-        for (resume, runs) in [("auto", "jit"), ("jit", "jit"), ("rustc", "rustc")] {
+        for resume in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
+            let runs = if resume == "auto" { "jit" } else { resume };
             let copy = dir.join(format!("{saved}-to-{resume}"));
             copy_checkpoint(&ckpt, &copy);
             let out = check(resume, "--recover", &copy)

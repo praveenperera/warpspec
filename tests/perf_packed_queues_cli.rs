@@ -32,7 +32,7 @@ fn parity(
         Kind::View => &["jit", "auto", "rustc", "compact", "spill"],
         Kind::Queue | Kind::Overflow => &["auto", "jit", "rustc", "compact", "spill"],
     };
-    for &mode in modes {
+    for mode in harness::active_backends(modes) {
         let compact = matches!(mode, "compact" | "spill");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.env("CUDA_VISIBLE_DEVICES", "")

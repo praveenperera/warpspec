@@ -218,7 +218,7 @@ fn a_continued_violation_is_aliased_as_tlc_aliases_it() {
     // TLC faafd17: 4 states generated, 4 distinct, depth 4
     let rows = [(0, 1), (1, 2), (2, 3), (3, 3)]
         .map(|(total, next)| serde_json::json!({"total": total, "next": next}));
-    for backend in BACKENDS {
+    for backend in harness::active_backends(&BACKENDS) {
         let v = json(&check(&[
             "check",
             "tests/specs/AliasContinue.tla",
