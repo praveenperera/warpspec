@@ -1164,34 +1164,33 @@ Inv == x /= 15
     .unwrap();
 
     // TLC raises the assertion while building Choose, before checking Inv on any of its states.
+    // A compiled search holds no set of 16,384 members, so one asked for by name stops there
+    let run = |backend: &str| {
+        let args = [
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu-backend",
+            backend,
+        ];
+        dfid(&args, 16)
+    };
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        let (out, report) = dfid(
-            &[
-                spec.to_str().unwrap(),
-                cfg.to_str().unwrap(),
-                "--cpu-backend",
-                backend,
-            ],
-            16,
-        );
+        let (out, report) = run(backend);
         assert_eq!(out.status.code(), Some(1), "{backend}: {report}");
         assert_eq!(report["result"], "stopped", "{backend}: {report}");
         assert_eq!(report["cpu_backend"], backend, "{report}");
-        assert_eq!(report["error"]["kind"], "runner", "{report}");
-        assert!(
-            report["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("incomplete depth-first action vector"),
-            "{report}"
-        );
-        assert_eq!(
-            report["error"]["reason"], "unsupported",
-            "{backend}: {report}"
-        );
+        assert_eq!(report["error"]["kind"], "encoding_overflow", "{report}");
         for key in ["stats", "violation", "trace"] {
             assert!(report[key].is_null(), "{backend}: {report}");
         }
+    }
+    for backend in ["auto", "interp"] {
+        let (out, report) = run(backend);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {report}");
+        assert_eq!(report["error"]["kind"], "assert", "{backend}: {report}");
+        assert_eq!(report["stats"]["generated"], 120, "{backend}: {report}");
+        assert_eq!(report["stats"]["distinct"], 15, "{backend}: {report}");
+        assert_eq!(steps(&report).len(), 15, "{backend}: {report}");
     }
 }
 
