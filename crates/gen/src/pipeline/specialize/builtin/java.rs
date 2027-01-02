@@ -2,6 +2,7 @@
 //! table of Java calls states ([`JavaCall`]), then computed by the [`JavaPlan`] of the method
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::IntegerPolicy;
 use warpspec_sema::hir::{Expr, ExprId};
 use warpspec_sema::overrides::call::{Check, Fails, JavaCall, Wants};
 use warpspec_value::canon::method::ValueMethod;
@@ -811,18 +812,40 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether `n - m > 0`. The run stops where the difference leaves the range of integers,
-    /// which wraps in Java
+    /// but under TLC's own integers it wraps as in Java
     fn exceeds(&mut self, n: CoreVal, m: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let over = |s: &mut Self, lo: CoreVal| s.compare(CoreBinOp::Gt, n.clone(), lo, id);
-        if (self.range_of(&n).lo).is_some_and(|lo| lo >= 0)
-            && (self.range_of(&m).lo).is_some_and(|lo| lo >= 0)
-        {
-            return over(self, m);
+        let (ns, ms) = (self.range_of(&n).lo, self.range_of(&m).lo);
+        if ns.is_some_and(|lo| lo >= 0) && ms.is_some_and(|lo| lo >= 0) {
+            return self.compare(CoreBinOp::Gt, n, m, id);
         }
-        let difference = self.raising(self.raising.entry(), |s| {
-            s.arith(CoreBinOp::Sub, n.clone(), m, id)
-        })?;
+        if self.input.config.integers == IntegerPolicy::Tlc32 {
+            return self.wrapped_exceeds(n, m, id);
+        }
+        let difference =
+            self.raising(self.raising.entry(), |s| s.arith(CoreBinOp::Sub, n, m, id))?;
         self.compare(CoreBinOp::Gt, difference, self.int(0)?, id)
+    }
+
+    /// Whether the 32-bit `n - m`, which wraps, is positive. A difference can only pass the
+    /// largest integer where `m` is negative, and is then no longer positive. It can only pass
+    /// the smallest where `m` is not, and is then positive. Neither bound below overflows
+    fn wrapped_exceeds(&mut self, n: CoreVal, m: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let [least, most] = [i32::MIN, i32::MAX].map(|i| CoreVal::Static(self.tree.int(i.into())));
+        let more = self.compare(CoreBinOp::Gt, n.clone(), m.clone(), id)?;
+        let negative = self.compare(CoreBinOp::Lt, m.clone(), self.int(0)?, id)?;
+        self.cond(
+            negative,
+            |s| {
+                let last = s.arith(CoreBinOp::Add, most, m.clone(), id)?;
+                let fits = s.compare(CoreBinOp::Le, n.clone(), last, id)?;
+                Ok(s.connect(true, more.clone(), fits))
+            },
+            |s| {
+                let first = s.arith(CoreBinOp::Add, least, m.clone(), id)?;
+                let wraps = s.compare(CoreBinOp::Lt, n.clone(), first, id)?;
+                Ok(s.connect(false, more.clone(), wraps))
+            },
+        )
     }
 
     // whole values
