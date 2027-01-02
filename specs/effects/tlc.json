@@ -856,7 +856,7 @@
     ]
   },
   "PrintInSharedName": {
-    "exit": 0, "counts": [11, 3, 2],
+    "exit": 0, "counts": [3, 11, 2],
     "trace": [],
     "prints": [
       "<<\"inv\", 0>>",
