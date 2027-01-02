@@ -56,13 +56,13 @@ pub use obligation::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub use runtime::{Normalization, RuntimeClass, SetSource, module_argument};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Kind, Lazy, LazyEval, LazyFilterId,
-    LazyFunId, LazySet, Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
-    any_lazy_filter, check_diagnostic, cmp, contains_failed_filter, definitely_non_enumerable, eq,
-    failed_filter_error, filter_failure, finite, finite_val, fun_sorted, holds_unlisted_union,
-    holds_unsorted, is_empty_reducible, is_reducible, is_set_enum, is_unlisted, lazy_len,
-    materialize, member, model_type, same, search_set, set_enum_items, set_len, sort_dedup_with,
-    strictly_sorted, subset_at, subseteq, tlc_enumerable, tlc_is_empty, tlc_prints, tlc_size,
-    to_set_enum, try_sort_by, union_finite, union_walk_refused, unprintable_initial, unsorted_enum,
-    unsorted_error, walkable,
+    LazyFunId, LazySet, Listed, Origin, RecordForm, SetCount, TICKS_PER_CLOCK, TICKS_PER_MEMORY,
+    Value, Walk, any_lazy_filter, check_diagnostic, cmp, contains_failed_filter,
+    definitely_non_enumerable, eq, failed_filter_error, filter_failure, finite, finite_val,
+    fun_sorted, holds_unlisted_union, holds_unsorted, is_empty_reducible, is_reducible,
+    is_set_enum, is_unlisted, lazy_count, lazy_len, materialize, member, model_type, same,
+    search_set, set_count, set_enum_items, set_len, sort_dedup_with, strictly_sorted, subset_at,
+    subseteq, tlc_enumerable, tlc_is_empty, tlc_prints, tlc_size, to_set_enum, try_sort_by,
+    union_finite, union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_sema::{Atom, Interner};

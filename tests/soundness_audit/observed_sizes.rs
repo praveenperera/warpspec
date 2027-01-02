@@ -178,3 +178,163 @@ fn a_product_over_a_lazy_union_counts_each_copy_toward_the_limit() {
         }
     }
 }
+
+/// TLC's `CHOOSE x \in S : P` calls `((Enumerable)S).elements(Ordering.NORMALIZED)`.
+/// `SubsetValue` overrides it lazily and `IntervalValue` pre-allocates without `ValueVec`;
+/// every other enumerable set (`[D -> R]`, `[f: S]`, `S \X T`, `A \cup B`, `UNION S`) calls
+/// `toSetEnum()` into a `-maxSetSize`-bounded `ValueVec` and fails with exit 10 in `ASSUME`
+/// even when the set's cardinality exceeds `u64::MAX` or `u128::MAX`
+#[test]
+fn choose_over_oversized_sets_follows_tlc_per_set_form() {
+    use crate::harness::{BACKENDS, check};
+
+    let cases: &[(&str, &str, &[&str], i32, &str)] = &[
+        (
+            "funset_over_u64",
+            "(CHOOSE f \\in [1..80 -> BOOLEAN] : TRUE)[1] = TRUE",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "funset_singleton_range",
+            "(CHOOSE f \\in [1..80 -> {1}] : TRUE)[1] = 1",
+            &[],
+            0,
+            "",
+        ),
+        (
+            "funset_empty_domain",
+            "(CHOOSE f \\in [{} -> Nat] : TRUE) = <<>>",
+            &[],
+            0,
+            "",
+        ),
+        (
+            "recset_over_u64",
+            "(CHOOSE r \\in [a: 1..10000, b: 1..10000, c: 1..10000, d: 1..10000, e: 1..10000] : TRUE).a = 1",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "product_over_u128",
+            "(CHOOSE t \\in (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) \\X (1..10000) : TRUE)[1] = 1",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "subset_lazy_normalized",
+            "(CHOOSE s \\in SUBSET (1..80) : TRUE) = {}",
+            &[],
+            0,
+            "",
+        ),
+        (
+            "interval_past_max_set_size",
+            "(CHOOSE x \\in 1..2000000 : TRUE) = 1",
+            &[],
+            0,
+            "",
+        ),
+        (
+            "interval_32bit_overflow_tlc_ints",
+            "(CHOOSE x \\in 0..2147483647 : TRUE) = 0",
+            &["--tlc-ints"],
+            10,
+            "32bits",
+        ),
+        (
+            "interval_32bit_ok_math",
+            "(CHOOSE x \\in 0..2147483647 : TRUE) = 0",
+            &[],
+            0,
+            "",
+        ),
+        (
+            "cup_subset_over_max_set_size",
+            "(CHOOSE s \\in (SUBSET (1..30)) \\cup {{}} : TRUE) = {}",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "cup_funset_over_u64",
+            "(CHOOSE f \\in ([1..80 -> BOOLEAN]) \\cup {1} : TRUE) = 1",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "union_funset_over_u64",
+            "(CHOOSE f \\in UNION {[1..80 -> BOOLEAN]} : TRUE) = 1",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "union_subset_over_max_set_size",
+            "(CHOOSE s \\in UNION {SUBSET (1..30)} : TRUE) = {}",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "union_powerset_raw_over_max_set_size",
+            "(CHOOSE x \\in UNION (SUBSET (1..25)) : TRUE) = 1",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "funset_bad_range_before_max_set_size",
+            "(CHOOSE f \\in [1..80 -> {1, \"a\"}] : TRUE)[1] = 1",
+            &[],
+            10,
+            "compare",
+        ),
+        (
+            "funset_huge_dom_tlc_ints",
+            "(CHOOSE f \\in [0..2147483647 -> BOOLEAN] : TRUE)[0] = TRUE",
+            &["--tlc-ints"],
+            10,
+            "32bits",
+        ),
+        (
+            "forall_funset_over_u64",
+            "\\A f \\in [1..80 -> BOOLEAN] : TRUE",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+        (
+            "exists_funset_over_u64",
+            "\\E f \\in [1..80 -> BOOLEAN] : TRUE",
+            &[],
+            10,
+            "too many elements (>1000000)",
+        ),
+    ];
+
+    let cfg = "";
+    for &(name, expr, extra, want_code, want_msg) in cases {
+        let tla = format!("---- MODULE M ----\nEXTENDS Integers, Naturals\nASSUME {expr}\n====\n");
+        for backend in BACKENDS {
+            let mut args = vec!["--cpu-backend", backend];
+            args.extend_from_slice(extra);
+            let (code, v) = check(&tla, cfg, &args);
+            assert_eq!(code, want_code, "{name} on {backend}: {v}");
+            if want_code == 0 {
+                assert_eq!(v["outcome"], "passed", "{name} on {backend}: {v}");
+            } else {
+                assert_eq!(v["outcome"], "violation", "{name} on {backend}: {v}");
+                let err = v["error"].as_str().unwrap_or("");
+                assert!(
+                    err.to_lowercase().contains(&want_msg.to_lowercase()),
+                    "{name} on {backend}: expected {want_msg:?} in {err:?} ({v})"
+                );
+            }
+        }
+    }
+}

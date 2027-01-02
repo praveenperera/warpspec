@@ -1203,3 +1203,114 @@ fn sets_of_functions_of_different_sizes_are_ordered_without_listing_either() {
     )));
     assert!(cmp(&mixed, &functions(1, 2), B).is_err());
 }
+
+#[test]
+fn listing_sets_larger_than_u64_raises_max_set_size_when_tlc_grows_a_vector() {
+    use super::size::{SetCount, lazy_count};
+
+    let bools = Value::set_sorted(Items::small(vec![Value::FALSE, Value::TRUE]));
+    let huge_fun = Lazy::FunSet(interval(1, 80), bools.clone());
+    assert_eq!(lazy_count(&huge_fun, B).unwrap(), SetCount::OverU64);
+    let err = materialize(&huge_fun, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let interner = Interner::default();
+    let huge_rec = Lazy::RecSet(
+        ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|k| (interner.atom(k), interval(1, 10_000)))
+            .collect(),
+    );
+    assert_eq!(lazy_count(&huge_rec, B).unwrap(), SetCount::OverU64);
+    let err = materialize(&huge_rec, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let huge_prod = Lazy::Product(vec![interval(1, 10_000); 10]);
+    assert_eq!(lazy_count(&huge_prod, B).unwrap(), SetCount::OverU64);
+    let err = materialize(&huge_prod, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let sub30 = Value::Lazy(LazySet::new(Lazy::Subset(interval(1, 30))));
+    let cup_sub = Lazy::Cup(
+        sub30.clone(),
+        Value::set_sorted(Items::small(vec![Value::empty_set()])),
+        Listed::default(),
+    );
+    let err = materialize(&cup_sub, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let cup_fun = Lazy::Cup(
+        Value::Lazy(LazySet::new(huge_fun.clone())),
+        Value::set_sorted(Items::small(vec![Value::Int(1)])),
+        Listed::default(),
+    );
+    let err = materialize(&cup_fun, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let union_fun = Lazy::Union(Value::set_sorted(Items::small(vec![Value::Lazy(
+        LazySet::new(huge_fun.clone()),
+    )])));
+    let err = materialize(&union_fun, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let union_sub = Lazy::Union(Value::Lazy(LazySet::new(Lazy::Subset(interval(1, 25)))));
+    let err = materialize(&union_sub, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    // Non-enumerable or incomparable parts fail before `-maxSetSize`
+    let cup_nat = Lazy::Cup(
+        Value::Lazy(LazySet::new(huge_fun)),
+        Value::Lazy(LazySet::new(Lazy::Nat)),
+        Listed::default(),
+    );
+    let err = materialize(&cup_nat, B).unwrap_err();
+    assert!(
+        err.to_string().contains("non-enumerable"),
+        "expected non-enumerable before maxSetSize, got {err:?}"
+    );
+
+    let huge_bad_range = Lazy::FunSet(
+        interval(1, 80),
+        Value::enumeration(vec![Value::Int(1), Value::Str(interner.atom("a"))], B).unwrap(),
+    );
+    let err = materialize(&huge_bad_range, B).unwrap_err();
+    assert!(
+        !err.to_string().contains("too many elements"),
+        "expected comparison error before maxSetSize, got {err:?}"
+    );
+
+    // Under --tlc-ints, [0..2147483647 -> BOOLEAN] hits TLC's 32-bit interval size limit first
+    let huge_dom = Lazy::FunSet(interval(0, i32::MAX as i64), bools);
+    let err_tlc = materialize(&huge_dom, Budget::TLC32_TEST).unwrap_err();
+    assert!(
+        err_tlc.to_string().contains("32bits"),
+        "expected 32-bit interval error under Tlc32, got {err_tlc:?}"
+    );
+    let math = Budget::outside_eval(warpspec_sema::IntegerPolicy::Math);
+    let err_math = materialize(&huge_dom, math).unwrap_err();
+    assert!(
+        err_math.to_string().contains("too many elements (>1000000)"),
+        "expected maxSetSize under Math, got {err_math:?}"
+    );
+}

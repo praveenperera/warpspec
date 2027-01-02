@@ -208,16 +208,20 @@ impl Members {
                         )
                         .into());
                     }
-                    if let Ok(exp) = u32::try_from(dom.len())
-                        && let Some(len) = rng.len().checked_pow(exp)
-                    {
-                        return Ok(Self::FunSet {
-                            dom,
-                            dom_form: Dom::of(d),
-                            rng: Box::new(rng),
-                            len,
-                        });
-                    }
+                    let len = if rng.len() <= 1 {
+                        rng.len()
+                    } else {
+                        u32::try_from(dom.len())
+                            .ok()
+                            .and_then(|exp| rng.len().checked_pow(exp))
+                            .unwrap_or(u128::MAX)
+                    };
+                    return Ok(Self::FunSet {
+                        dom,
+                        dom_form: Dom::of(d),
+                        rng: Box::new(rng),
+                        len,
+                    });
                 }
                 Lazy::RecSet(fs) => {
                     if value_is_empty(set, budget, machine)? {
@@ -243,11 +247,9 @@ impl Members {
                     }
                     let len = pairs
                         .iter()
-                        .try_fold(1u128, |acc, (_, s)| acc.checked_mul(s.len()));
-                    if let Some(len) = len {
-                        let (fields, sets) = pairs.into_iter().unzip();
-                        return Ok(Self::RecSet { fields, sets, len });
-                    }
+                        .fold(1u128, |acc, (_, s)| acc.saturating_mul(s.len()));
+                    let (fields, sets) = pairs.into_iter().unzip();
+                    return Ok(Self::RecSet { fields, sets, len });
                 }
                 Lazy::Cup(a, b, _) => {
                     let ma = Self::walk_in(a, budget, fresh_unions, machine)?;
@@ -366,10 +368,7 @@ impl Members {
         }
         let len = sets
             .iter()
-            .try_fold(1u128, |n, m| n.checked_mul(m.len()))
-            .ok_or_else(|| {
-                Fault::unsupported("enumerating a Cartesian product larger than u128")
-            })?;
+            .fold(1u128, |n, m| n.saturating_mul(m.len()));
         Ok(Self::Product { sets, len })
     }
 
@@ -444,7 +443,13 @@ impl Members {
     pub(crate) fn normalized(set: &Value, budget: value::Budget<'_>) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
-                Lazy::Interval(..) | Lazy::Subset(_) => return Self::of(set, budget),
+                Lazy::Interval(..) => {
+                    if budget.integers == warpspec_sema::IntegerPolicy::Tlc32 {
+                        value::tlc_size(set, budget)?;
+                    }
+                    return Self::of(set, budget);
+                }
+                Lazy::Subset(_) => return Self::of(set, budget),
                 Lazy::Product(ss) => {
                     // toSetEnum walks every tuple before sorting. Asking a union for
                     // its size here would wrap a later predicate error too early
@@ -464,9 +469,12 @@ impl Members {
                 Lazy::FunSet(..) | Lazy::RecSet(..) => {
                     // TLC's `toSetEnum` appends raw elements into a `ValueVec` before sorting
                     // and deduplicating, so `-maxSetSize` bounds the raw element count (`m.len()`),
-                    // not only the deduplicated `lazy_len`.
-                    if let Some(n) = value::lazy_len(l, budget)? {
-                        budget.check_set_size(n)?;
+                    // not only the deduplicated `lazy_count`. Oversized sets fall through to
+                    // `set.members` (`toSetEnum`), the single owner of enumerator-init and
+                    // `-maxSetSize` checks.
+                    if let value::SetCount::Exact(n) = value::lazy_count(l, budget)?
+                        && n <= warpspec_value::kind::value_vec_limit(budget.max_set_size)
+                    {
                         let m = Self::of(set, budget)?;
                         budget.check_set_size(m.len().min(u64::MAX as u128) as u64)?;
                         if m.sorted() {

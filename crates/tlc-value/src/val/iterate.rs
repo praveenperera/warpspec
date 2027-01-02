@@ -131,7 +131,7 @@ fn funset_domain_len(dom: &Value, budget: Budget<'_>) -> R<u64> {
 /// members their constructor already normalized, and an odometer or union only steps the
 /// enumerators of its parts. The interpreter has met every member an [`Lazy::Unreduced`] set
 /// stands for, and keeps a filter whose predicate has effects as [`Lazy::Filter`]
-fn steps_cannot_fail(set: &Value, budget: Budget<'_>) -> R<bool> {
+pub(super) fn steps_cannot_fail(set: &Value, budget: Budget<'_>) -> R<bool> {
     let l = match set {
         Value::Set(_) => return Ok(true),
         Value::Lazy(l) => l,

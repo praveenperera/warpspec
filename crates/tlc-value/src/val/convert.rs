@@ -13,12 +13,12 @@ use super::classify::{
 };
 use super::identity::interval_len;
 use super::items::{Items, no_values};
-use super::iterate::{first_empty, step_odometer, walk};
+use super::iterate::{check_enumerator_init, first_empty, step_odometer, steps_cannot_fail, walk};
 use super::lazy::{Lazy, LazySet, Origin, Walk};
 use super::member::{member, walkable};
 use super::receiver::Raised;
 use super::report::{contains_failed_filter, filter_failure};
-use super::size::{lazy_len, tlc_is_empty};
+use super::size::{SetCount, lazy_count, lazy_len, set_count, tlc_is_empty, tlc_size};
 use super::{Dom, RecordForm, Value};
 
 impl Value {
@@ -303,6 +303,49 @@ fn product_repeats<'a>(
     Ok(())
 }
 
+/// Validates that TLC's `elements()` constructor opens cleanly for a compound set before
+/// `toSetEnum()` starts appending to its `-maxSetSize`-bounded `ValueVec`
+fn check_compound_opens(l: &Lazy, budget: Budget<'_>) -> R<()> {
+    match l {
+        Lazy::FunSet(d, r) => {
+            if matches!(d, Value::Lazy(dl) if matches!(&**dl, Lazy::Interval(..))) {
+                tlc_size(d, budget)?;
+            } else {
+                d.members(budget)?;
+            }
+            check_enumerator_init(r, budget)
+        }
+        Lazy::RecSet(fs) => {
+            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (_, s) in ordered {
+                check_enumerator_init(s, budget)?;
+            }
+            Ok(())
+        }
+        Lazy::Product(ss) => {
+            for s in ss {
+                check_enumerator_init(s, budget)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks whether walking `set` alone adds enough elements to exceed `-maxSetSize` after
+/// `already` entries, when `set` is known to yield all its elements without raising an error
+fn check_added_bound(already: u64, set: &Value, budget: Budget<'_>) -> R<()> {
+    if !steps_cannot_fail(set, budget)? {
+        return Ok(());
+    }
+    match set_count(set, budget)? {
+        SetCount::Exact(n) => budget.check_set_size(already.saturating_add(n)),
+        SetCount::OverU64 => budget.check_set_size(u64::MAX),
+        SetCount::Unknown => Ok(()),
+    }
+}
+
 pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
     if matches!(l, Lazy::Any) {
         return Err(Fault::eval("cannot enumerate ANY"));
@@ -432,9 +475,18 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 budget,
             ));
         }
-        // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
-        // repeats included
+        // SetCupValue.toSetEnum opens both enumerators, then adds every entry each side's
+        // walk meets (nested union repeats included) into a -maxSetSize-bounded ValueVec
+        if check_bound {
+            check_enumerator_init(a, budget)?;
+            check_enumerator_init(b, budget)?;
+            check_added_bound(0, a, budget)?;
+        }
         let ma = walk(a, budget)?;
+        if check_bound {
+            budget.check_set_size(ma.len() as u64)?;
+            check_added_bound(ma.len() as u64, b, budget)?;
+        }
         let mb = walk(b, budget)?;
         let total = (ma.len() as u64).saturating_add(mb.len() as u64);
         if check_bound {
@@ -462,6 +514,24 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 "Attempted to enumerate the non-enumerable set UNION {s}"
             )));
         }
+        // `UNION (SUBSET B)` walks `|B| * 2^(|B| - 1)` raw entries into ValueVec without needing
+        // to materialize all 2^|B| subsets when that count already exceeds `-maxSetSize`
+        if check_bound
+            && let Value::Lazy(sl) = s
+            && let Lazy::Subset(base) = &**sl
+            && steps_cannot_fail(base, budget)?
+        {
+            let base_items = base.members(budget).map_err(|f| sl.caught(f, budget))?;
+            let k = base_items.len() as u64;
+            let raw = if k == 0 {
+                0u128
+            } else if k >= 64 {
+                u128::MAX
+            } else {
+                u128::from(k).saturating_mul(1u128 << (k - 1))
+            };
+            budget.check_set_size(raw.min(u64::MAX as u128) as u64)?;
+        }
         let ms = walk(s, budget)?;
         let mut xs = Vec::new();
         for m in ms.iter() {
@@ -471,6 +541,10 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                     "Attempted to enumerate UNION(s), but some element of s is nonenumerable."
                         .into(),
                 ));
+            }
+            if check_bound {
+                check_enumerator_init(m, budget)?;
+                check_added_bound(xs.len() as u64, m, budget)?;
             }
             let mm = walk(m, budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);
@@ -508,12 +582,25 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
     {
         return Ok(Value::empty_set());
     }
-    match lazy_len(l, budget)? {
-        Some(n) => {
+    match lazy_count(l, budget)? {
+        SetCount::Exact(n) => {
             // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
             // exact size, bypassing ValueVec.ensureCapacity and therefore -maxSetSize
-            if check_bound && !matches!(l, Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_)) {
-                budget.check_set_size(n)?;
+            if check_bound {
+                match l {
+                    Lazy::Interval(..)
+                        if budget.integers == warpspec_sema::IntegerPolicy::Tlc32 =>
+                    {
+                        tlc_size(&Value::Lazy(LazySet::new(l.clone())), budget)?;
+                    }
+                    Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_) => {}
+                    _ => {
+                        if n > value_vec_limit(budget.max_set_size) {
+                            check_compound_opens(l, budget)?;
+                        }
+                        budget.check_set_size(n)?;
+                    }
+                }
             }
             if n > LIST_LIMIT {
                 return Err(Fault::unsupported(format!(
@@ -521,7 +608,28 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 )));
             }
         }
-        None => {
+        SetCount::OverU64 => {
+            if check_bound {
+                match l {
+                    Lazy::Interval(..)
+                        if budget.integers == warpspec_sema::IntegerPolicy::Tlc32 =>
+                    {
+                        tlc_size(&Value::Lazy(LazySet::new(l.clone())), budget)?;
+                    }
+                    Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_) => {}
+                    _ => {
+                        check_compound_opens(l, budget)?;
+                        budget.check_set_size(u64::MAX)?;
+                    }
+                }
+            }
+            let mut s = String::new();
+            l.write_unlisted(&mut s);
+            return Err(Fault::unsupported(format!(
+                "listing the non-enumerable or very large set {s}"
+            )));
+        }
+        SetCount::Unknown => {
             // written unlisted, as writing it listed would list it again
             let mut s = String::new();
             l.write_unlisted(&mut s);

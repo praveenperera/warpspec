@@ -76,7 +76,7 @@ pub use report::{
     check_diagnostic, contains_failed_filter, failed_filter_error, filter_failure,
     holds_unlisted_union, holds_unsorted, tlc_prints, unprintable_initial, unsorted_error,
 };
-pub use size::{lazy_len, set_len, tlc_is_empty, tlc_size};
+pub use size::{SetCount, lazy_count, lazy_len, set_count, set_len, tlc_is_empty, tlc_size};
 pub use sort::{ModelUpdate, sort_dedup_with, strictly_sorted, try_sort_by};
 pub(crate) use sort::{concrete, unsorted, untyped_model};
 pub use write::TLC_LISTED_SUBSET_BASE;

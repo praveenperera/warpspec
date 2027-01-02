@@ -17,17 +17,58 @@ use super::member::member;
 use super::receiver::{Raised, raise, unrecorded};
 use super::report::filter_failure;
 
-/// How many members `v` has, or `None` when infinite or too many to count; raises TLC's
-/// evaluation error when `v` is not a set
-pub fn set_len(v: &Value, budget: Budget<'_>) -> R<Option<u64>> {
+/// Exact cardinality of a set when countable without walking it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetCount {
+    /// Exact cardinality that fits in `u64`
+    Exact(u64),
+    /// Known finite set whose cardinality exceeds `u64::MAX` (and therefore every `-maxSetSize`)
+    OverU64,
+    /// Infinite, non-enumerable, or uncountable without walking (e.g. a filter, intersection, or difference)
+    Unknown,
+}
+
+impl SetCount {
+    pub fn exact(self) -> Option<u64> {
+        match self {
+            Self::Exact(n) => Some(n),
+            Self::OverU64 | Self::Unknown => None,
+        }
+    }
+
+    fn checked_mul_exact(self, k: u64) -> Self {
+        match self {
+            Self::Exact(a) => a.checked_mul(k).map_or(Self::OverU64, Self::Exact),
+            Self::OverU64 => Self::OverU64,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    fn mul_over(self) -> Self {
+        match self {
+            Self::Exact(_) | Self::OverU64 => Self::OverU64,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// How many members `v` has, distinguishing finite sets above `u64::MAX` from uncountable sets;
+/// raises TLC's evaluation error when `v` is not a set
+pub fn set_count(v: &Value, budget: Budget<'_>) -> R<SetCount> {
     match v {
-        Value::Set(xs) => Ok(Some(xs.len() as u64)),
-        Value::Lazy(l) => lazy_len(l, budget),
+        Value::Set(xs) => Ok(SetCount::Exact(xs.len() as u64)),
+        Value::Lazy(l) => lazy_count(l, budget),
         _ => Err(Fault::eval(format!(
             "Attempted to enumerate {} {v}, which is not a set",
             v.describe()
         ))),
     }
+}
+
+/// How many members `v` has, or `None` when infinite or too many to count; raises TLC's
+/// evaluation error when `v` is not a set
+pub fn set_len(v: &Value, budget: Budget<'_>) -> R<Option<u64>> {
+    set_count(v, budget).map(SetCount::exact)
 }
 
 /// How many members TLC's `size()` counts in the set `v`, raising the errors it raises: an
@@ -290,31 +331,41 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
 
 /// How many members a lazy set has, or None when infinite or too many to count
 pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
+    lazy_count(l, budget).map(SetCount::exact)
+}
+
+/// How many members a lazy set has, distinguishing finite counts above `u64::MAX` from
+/// infinite or uncountable sets
+pub fn lazy_count(l: &Lazy, budget: Budget<'_>) -> R<SetCount> {
     Ok(match l {
-        Lazy::Any => None,
-        Lazy::Perms(base) => (1..=tlc_size(base, budget)?).try_fold(1u64, u64::checked_mul),
-        Lazy::Interval(a, b) if *a == i64::MIN && *b == i64::MAX => None,
-        Lazy::Interval(a, b) => Some(interval_len(*a, *b)),
+        Lazy::Any => SetCount::Unknown,
+        Lazy::Perms(base) => (1..=tlc_size(base, budget)?)
+            .try_fold(1u64, u64::checked_mul)
+            .map_or(SetCount::OverU64, SetCount::Exact),
+        Lazy::Interval(a, b) if *a == i64::MIN && *b == i64::MAX => SetCount::OverU64,
+        Lazy::Interval(a, b) => SetCount::Exact(interval_len(*a, *b)),
         Lazy::Cup(..) => {
             if is_unlisted(l) {
-                None
+                SetCount::Unknown
             } else {
-                Some(materialize(l, budget)?.members(budget)?.len() as u64)
+                SetCount::Exact(materialize(l, budget)?.members(budget)?.len() as u64)
             }
         }
-        Lazy::Unreduced(xs, Walk::Sorted, _) | Lazy::Held(xs, _) => Some(xs.len() as u64),
-        Lazy::Unreduced(_, Walk::Elements, _) => Some(
+        Lazy::Unreduced(xs, Walk::Sorted, _) | Lazy::Held(xs, _) => {
+            SetCount::Exact(xs.len() as u64)
+        }
+        Lazy::Unreduced(_, Walk::Elements, _) => SetCount::Exact(
             materialize_inner(l, budget, false)?
                 .members_for_enum(budget)?
                 .len() as u64,
         ),
         Lazy::Union(_) => {
             if is_unlisted(l) {
-                None
+                SetCount::Unknown
             } else {
                 match materialize_inner(l, budget, false) {
-                    Ok(v) => Some(v.members_for_enum(budget)?.len() as u64),
-                    Err(Fault::Unsupported(_)) => None,
+                    Ok(v) => SetCount::Exact(v.members_for_enum(budget)?.len() as u64),
+                    Err(Fault::Unsupported(_)) => SetCount::Unknown,
                     Err(f) => return Err(f),
                 }
             }
@@ -325,34 +376,45 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
         | Lazy::Seq(_)
         | Lazy::Cap(..)
         | Lazy::Diff(..)
-        | Lazy::Filter(_) => None,
+        | Lazy::Filter(_) => SetCount::Unknown,
         Lazy::FailedFilter(_, _, err) => return Err(err.raise(budget)),
-        Lazy::Subset(s) => match set_len(s, budget)? {
-            Some(n) if n < 63 => Some(1u64 << n),
-            _ => None,
+        Lazy::Subset(s) => match set_count(s, budget)? {
+            SetCount::Exact(n) if n < 63 => SetCount::Exact(1u64 << n),
+            SetCount::Exact(_) | SetCount::OverU64 => SetCount::OverU64,
+            SetCount::Unknown => SetCount::Unknown,
         },
         Lazy::FunSet(d, r) => {
             // TLC's SetOfFcnsValue.elements() checks isEmpty() on domain then range before
             // enumerating, so an invalid domain like `[1 -> {0}]` still raises an error
             if is_empty(r) && !tlc_is_empty(d, budget)? && tlc_is_empty(r, budget)? {
-                return Ok(Some(0));
+                return Ok(SetCount::Exact(0));
             }
-            match set_len(d, budget)? {
+            match set_count(d, budget)? {
                 // empty domain has one function regardless of range, matching TLC's short-circuit
-                Some(0) => Some(1),
-                Some(n) => match set_len(r, budget)? {
-                    Some(0) => Some(0),
-                    Some(1) => Some(1),
-                    Some(m) => u32::try_from(n).ok().and_then(|n| m.checked_pow(n)),
-                    None => None,
+                SetCount::Exact(0) => SetCount::Exact(1),
+                SetCount::Exact(n) => match set_count(r, budget)? {
+                    SetCount::Exact(0) => SetCount::Exact(0),
+                    SetCount::Exact(1) => SetCount::Exact(1),
+                    SetCount::Exact(m) => u32::try_from(n)
+                        .ok()
+                        .and_then(|n| m.checked_pow(n))
+                        .map_or(SetCount::OverU64, SetCount::Exact),
+                    SetCount::OverU64 => SetCount::OverU64,
+                    SetCount::Unknown => SetCount::Unknown,
                 },
-                None => {
+                SetCount::OverU64 => match set_count(r, budget)? {
+                    SetCount::Exact(0) => SetCount::Exact(0),
+                    SetCount::Exact(1) => SetCount::Exact(1),
+                    SetCount::Exact(_) | SetCount::OverU64 => SetCount::OverU64,
+                    SetCount::Unknown => SetCount::Unknown,
+                },
+                SetCount::Unknown => {
                     // TLC checks domain finiteness/enumerability first (e.g. `Nat \ Nat` fails)
                     let _ = finite_val(d, budget)?;
-                    match set_len(r, budget)? {
-                        Some(0) if nonempty(d) => Some(0),
-                        Some(1) => Some(1),
-                        _ => None,
+                    match set_count(r, budget)? {
+                        SetCount::Exact(0) if nonempty(d) => SetCount::Exact(0),
+                        SetCount::Exact(1) => SetCount::Exact(1),
+                        _ => SetCount::Unknown,
                     }
                 }
             }
@@ -364,16 +426,17 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
                 ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
                 for (_, s) in ordered {
                     if tlc_is_empty(s, budget)? {
-                        return Ok(Some(0));
+                        return Ok(SetCount::Exact(0));
                     }
                 }
             }
-            let mut n: Option<u64> = Some(1);
+            let mut n = SetCount::Exact(1);
             for (_, s) in fs {
-                match set_len(s, budget)? {
-                    Some(0) => return Ok(Some(0)),
-                    Some(k) => n = n.and_then(|acc| acc.checked_mul(k)),
-                    None => n = None,
+                match set_count(s, budget)? {
+                    SetCount::Exact(0) => return Ok(SetCount::Exact(0)),
+                    SetCount::Exact(k) => n = n.checked_mul_exact(k),
+                    SetCount::OverU64 => n = n.mul_over(),
+                    SetCount::Unknown => n = SetCount::Unknown,
                 }
             }
             n
@@ -383,16 +446,17 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
             if ss.iter().any(is_empty) {
                 for s in ss {
                     if tlc_is_empty(s, budget)? {
-                        return Ok(Some(0));
+                        return Ok(SetCount::Exact(0));
                     }
                 }
             }
-            let mut n: Option<u64> = Some(1);
+            let mut n = SetCount::Exact(1);
             for s in ss {
-                match set_len(s, budget)? {
-                    Some(0) => return Ok(Some(0)),
-                    Some(k) => n = n.and_then(|acc| acc.checked_mul(k)),
-                    None => n = None,
+                match set_count(s, budget)? {
+                    SetCount::Exact(0) => return Ok(SetCount::Exact(0)),
+                    SetCount::Exact(k) => n = n.checked_mul_exact(k),
+                    SetCount::OverU64 => n = n.mul_over(),
+                    SetCount::Unknown => n = SetCount::Unknown,
                 }
             }
             n
