@@ -1,4 +1,4 @@
-READY: a0bd05c9744edf1015abd99df1a908661a1f8087
+READY: 154d179dd93968883ccc5f3121ae40fd90ad6ff4
 Mode:       1 "permissionMode":"auto"
 
 This tip can be merged now. It closes four of the six rules, this branch's share of a fifth (R10), and one wrong answer that default checks gave.
@@ -12,6 +12,7 @@ This tip can be merged now. It closes four of the six rules, this branch's share
 | Read Java operators' operands from one table; Word failed Java operand checks as TLC does | R09: one table (`crates/sema/src/overrides/call.rs`) gives operand order, checks and errors to the interpreter and the compiler. 9 of 10 rows, with the two commits below |
 | Compile searches that read unchanging files | `ViewSnapshot` (R09): a file an `ASSUME` writes, read in a VIEW, an invariant, a constraint or a property, in place or through a definition. `tests/file_reads.rs` |
 | Compile ToString of any scalar | `ToString(x + 1000)` and any other scalar whose text startup did not see (v0.4.0 answered). It also closes a loss found beside it: a string made in the search, tested for `STRING`, `Seq(STRING)` or `[a : STRING]`, stopped `jit` and default checks. A set of two such strings, `s \cup {ToString(x + 500)}`, still stops; v0.4.0 answered |
+| Check every Java operand from one table; Expect errors the compiler now raises | R09: the bag operators, `Cardinality`, `RandomSubset`, `RandomSetOfSubsets`, `TLCModelValue` and `ToTrace` are in the table too. 41 more accepted stops of forced `jit` in `evaluation_order.rs` and 11 in the `warpspec-gen` tests now give TLC's answer. **It also repairs a loss this branch had made in "Read Java operators' operands from one table", on default checks too:** the interpreter refused a set TLC cannot list as an operand, such as `SetToSeq(UNION {Nat})`, where TLC and the base exit 75. And it corrects an exit code every engine and the base got wrong: `(Nat \cup Nat) \ominus EmptyBag`, and the same with `(+)`, `@@` and `CopiesIn`, exit 255 in TLC, not 75 |
 | Wrap bag differences as TLC's integers do | `\sqsubseteq` under `--tlc-ints` where a difference of counts leaves 32 bits, as `docs/cli.md` promises. I ran 17 cases against TLC and all agree now. v0.4.0 gave a wrong exit code in 4 of the 11 I ran on it. `\ominus` with such counts still stops `jit`; v0.4.0 was wrong there too |
 | Expand a name once in a function kept lazy | `SortSeqRuntime` (R09) on `jit`, `auto`, `--compact` and `--spill`. No limit was raised |
 | Compile powers known only at run time | `DyadicMsgs` (R09) |
@@ -54,7 +55,7 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | The 26 rows, on seven engine and storage modes | as in the table above |
 | 99 cases of `\A` in actions against TLC, on `jit` and partly `--compact`: sets, intervals, tuples, subsets, unions, several bounds, records, strings, 100-member sets, `ENABLED` and Next | agree, except two that stop (a set map of strings) and one where TLC overflows its Java stack (200 members, exit 255) and WarpSpec passes |
 | 62 neighbours of R09 | 59 agree; BothWrong, HalfBad and LcpKinds stop |
-| `tests/java_operators` (14), `tests/powers` (4), `tests/universal_actions` (4) | pass |
+| `tests/java_operators` (15), `tests/powers` (4), `tests/universal_actions` (4) | pass |
 | `warpspec-gen --lib` | 85 pass |
 | `soundness_audit startup_checks` | 14 pass, 1 fails: `a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, prints on forced `jit`. The base fails the same way |
 | 30 comparisons and memberships of module sets against TLC | 29 agree; `\E s \in {Nat, Int} : s = Nat` stops |
@@ -72,12 +73,16 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | `soundness_audit` `bag_order` (23) | pass |
 | clippy, all targets of `warpspec-sema`, `warpspec-interp`, `warpspec-tlc-value`, `warpspec-gen`, `-D warnings` | pass at this tip |
 | A sweep of all 1759 configurations in `specs/`, `tests/specs/` and `crates/ptx/fixtures/` on forced `jit`, debug build, 15 s each | 435 stop or time out. The base stops on the same ones, so this branch loses nothing against it. v0.4.0 answered 327 of them: about 120 need compiled prints, registers or other effects, about 20 action composition, and most of the rest stop on "value core declined", "identity-sensitive" or Java class order. They belong to other branches' rules |
-| The same configurations on `interp`, compared with `jit` | no difference in the 678 compared so far; about 1000 of 1759 done |
+| The same configurations on `interp`, compared with `jit`, counts, exit and trace length | done: 1,311 configurations answered by both, no difference |
 | Compile time and peak memory against the base on six specs | time equal or lower, memory 2 to 8 MB higher |
 | `cargo fmt --check` | pass |
 | `tests/schema` (26) | pass at an earlier commit |
 | `warpspec-value` (51), `warpspec-gen --lib` (85), clippy of both | pass at this tip |
-| Running now | the `interp` sweep, more `warpspec-gen`, `warpspec-tlc-value`, `warpspec-sema` and `warpspec-interp` suites, 25 more `soundness_audit` modules. `tests/tlc` passed its 25-minute limit at this branch's later commits with no failure in the 37 tests it reached; it runs again in parts |
+| 126 operators applied to sets TLC cannot list, against TLC | `interp` agrees on all. `jit` gives no wrong answer and stops on 16, 3 of which v0.4.0 answered. v0.4.0 was wrong on 11 that `jit` now gets right |
+| `tests/java_operators` (16), `tests/module_sets` (5), `warpspec-gen` `--lib`, `pipeline_application` and the two changed tests of `context_matrix`, clippy of `warpspec-sema`, `-interp`, `-tlc-value`, `-gen` | pass at this tip |
+| `warpspec-tlc-value` and `warpspec-sema`, all tests | pass |
+| `warpspec-gen` suites `checkpoint_coordination`, `let_provenance`, `pipeline_e2e`, `pipeline_values` | pass at the commit before |
+| Running now | `soundness_audit evaluation_order` and seven more modules, the rest of the `warpspec-gen` and `warpspec-interp` suites |
 | Not run yet | clippy for the other crates and `xtask`, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, `xtask` fuzz templates, `soundness_audit lazy_set_ops` on the patch (30-minute limit reached with no failure) |
 
 ## For the merge
@@ -91,12 +96,14 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 
 ## Still missing
 
+- **Two commit messages break the rule for subjects.** "Check every Java operand from one table" and "Expect errors the compiler now raises" lack the blank line after the subject, so Git shows their whole first paragraph as the subject. I saw it after the push, and I may not force-push. Whoever merges can reword them.
+
 - **An older exit code difference on every engine, outside these rules.** In two kinds of action that evaluate an error while TLC builds a function it had kept unbuilt, TLC exits 255 and WarpSpec exits 75, with the same error and counts. `interp`, `jit` and v0.4.0 agree with each other. Not changed.
 
-- **Lost answers, next in work.** 23 formulas of `soundness_audit/evaluation_order.rs` that v0.4.0's forced `jit` answered and the base stops on, with accepted stops in the tests: `Cardinality(UNION {Nat})` and its neighbours (75), `BagUnion`, `RandomSubset`, `RandomSetOfSubsets`, `TLCModelValue`, `ToTrace` with wrong arguments (255 or 75) and `TLCSet(TRUE, 0)`. No other branch I could run answers them. Of 226 checked, none is a wrong answer.
+- **Lost answers left of `evaluation_order.rs`:** 5 formulas v0.4.0's forced `jit` answered still stop: `BagCardinality(1 :> ((SUBSET {1}) \cup {TRUE}))`, `printed_sets::singleton_range`, `Len(Append(<<>>, UNION {Nat}))`, `union_module_errors::bad_left_first`, `replay_module_errors::selected_overflow`. Also `(1 :> (Nat \cup Nat)) (+) EmptyBag`, `CopiesIn(1, 1 :> (Nat \cup Nat))` and `<<Nat \cup Nat>> (+) <<1>>`. `interp` gives TLC's answer on all.
 - The 32-bit `IsFiniteSet` cases: the first two are answered by `cloud/union-lazy-operands`. The patch at the end of this report, on top of that branch, answers the other two with and without `--tlc-ints`. `soundness_audit isfiniteset` passes with it.
 - Found beside these rules, v0.4.0 answered, `jit` stops: `m' \in {q \in U : P(q)}` with `U` a union of record sets (`cloud/known-sets` answers it when `U` is written in place), and `m' \in U` where `U` is a constant definition of such a union ("a constant definition whose set may repeat members", the shared-constants work). Both are common patterns.
-- Open items of R09: `Effects`, and a file path passed as an argument; `HalfBad` (TLC's ClassCastException for a non-integer field of a dyadic record); `LcpKinds` (`jit` stops on set order).
+- Open items of R09: `Effects`; a file path passed as an argument; `LcpKinds` (`jit` stops on set order). `Half([num |-> "a", den |-> 2])`, which stops on every engine where TLC exits 75, is fixed and in test, next commit.
 - A variable no path assigns (`Next == (IF y > 1 THEN TRUE ELSE x' = 1) /\ y' = y`) still stops forced `jit`; TLC and v0.4.0 exit 75. Also named in the reports of `default-losses-b` and `graph-recording-c`. Not in this brief's rules.
 - A later member of `\A` that assigns what the first did not is refused by `jit`.
 
