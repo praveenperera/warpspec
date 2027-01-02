@@ -121,6 +121,10 @@ python3 scripts/ci_tests.py run cli 1/4
 python3 scripts/ci_tests.py run soundness_audit 7/18 --full
 ```
 
+`scripts/ci_platform_suites.json` records the suites that run on macOS and Windows in the
+full batch. Preflight fails when one loses its job there, also by moving to another package.
+Give a moved suite a job on both systems, then record its new package.
+
 Preflight runs before the build matrices. Windows separates generator and
 cache-file tests from CLI tests. Full runs balance the shards by the durations in `scripts/ci_test_timings.json`.
 New cases get the suite median weight. Plan totals estimate serial work and

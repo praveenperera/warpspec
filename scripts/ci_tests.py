@@ -54,6 +54,7 @@ Append --full before any -- separator to allow a large local audit selection.
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -75,6 +76,7 @@ from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
+PLATFORM_SUITES_PATH = ROOT / "scripts" / "ci_platform_suites.json"
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in. With the rustc
 # comparison off, check.rs takes 15 minutes on one thread and tlc.rs 6 on four
@@ -392,6 +394,7 @@ def validate():
     validate_test_coverage(ROOT, ci_workflow)
     validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
         (ROOT / ".github/workflows").glob("*.yml"))})
+    validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
@@ -613,6 +616,39 @@ def core_suites(workflow: str) -> set[str]:
     if not listed:
         fail("ci.yml lists no CLI_TESTS_CORE_FAST")
     return set(listed[1].split()) - {"--test"}
+
+
+def platform_suites(workspace: Workspace, workflow: str, job: str) -> set[str]:
+    """The suites, as package/suite, that the hosted macOS or Windows jobs run in the full batch"""
+    blocks = re.split(r"^  ([\w-]+):$", workflow, flags=re.M)
+    block = blocks[blocks.index(job) + 1]
+    variables = dict(re.findall(r"^  (CLI_TESTS_\w+): (.+)$", workflow, re.M))
+    found = {f"{CLI}/tlc"} if f"ci_tests.py run {job}-tlc" in block else set()
+    for step in re.split(r"^      - ", block, flags=re.M):
+        # no hosted runner has the GPU these steps need
+        if "steps.metal.outputs.supported == 'true'" in step:
+            continue
+        for command in re.findall(r"^ +cargo test (.+)$", step, re.M):
+            for name, value in variables.items():
+                command = command.replace(f"${name}", value)
+            words = command.split(" -- ")[0].split()
+            options = list(itertools.pairwise(words))
+            named = {value for option, value in options if option == "--test"}
+            every = not named and not {"--lib", "--bins"} & set(words)
+            found |= {f"{package}/{suite}" for option, package in options if option == "-p"
+                      for suite in workspace.packages[package].suites if every or suite in named}
+    return found
+
+
+def validate_platforms(workspace: Workspace, workflow: str, recorded: dict[str, list[str]]) -> None:
+    """A suite that ran on macOS or Windows still does, in the package that holds it now"""
+    path = PLATFORM_SUITES_PATH.relative_to(ROOT)
+    for job in ("macos", "windows"):
+        runs = platform_suites(workspace, workflow, job)
+        if lost := sorted(set(recorded[job]) - runs):
+            fail(f"{path} says these ran on {job}, and no job runs them there now: {', '.join(lost)}")
+        if new := sorted(runs - set(recorded[job])):
+            fail(f"add the {job} suites to {path}, so that they stay: {', '.join(new)}")
 
 
 def _split_linux_matrix(linux_parts: list[dict[str, object]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:

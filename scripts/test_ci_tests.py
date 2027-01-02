@@ -14,6 +14,7 @@ from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import ci_impact
@@ -781,6 +782,58 @@ class RustcComparison(unittest.TestCase):
                       release=self.workflows["release.yml"].replace(call, ""))
         self.rejected("no scheduled workflow",
                       nightly_soundness=self.workflows["nightly-soundness.yml"].replace(call, ""))
+
+
+class PlatformSuites(unittest.TestCase):
+    """A suite keeps its macOS and Windows jobs when it moves to another package"""
+
+    def setUp(self):
+        self.workspace = ci.workspace_at(ci.ROOT)
+        self.workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        self.recorded = json.loads(ci.PLATFORM_SUITES_PATH.read_text())
+
+    def rejected(self, message, workspace=None, workflow=None, recorded=None):
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_platforms(workspace or self.workspace, workflow or self.workflow,
+                                  recorded or self.recorded)
+        self.assertIn(message, err.getvalue())
+
+    def test_every_recorded_suite_has_its_jobs(self):
+        ci.validate_platforms(self.workspace, self.workflow, self.recorded)
+        for job in ("macos", "windows"):
+            self.assertLessEqual({"warpspec-gen/symmetry", "warpspec/conform", "warpspec/tlc",
+                                  "warpspec/cache_eviction"}, set(self.recorded[job]))
+            self.assertNotIn("warpspec/symmetry", self.recorded[job])
+            self.assertFalse([s for s in self.recorded[job] if s.startswith("warpspec-metal/")])
+
+    def test_a_suite_moved_without_a_job_is_refused(self):
+        packages = dict(self.workspace.packages)
+        for name, change in (("warpspec-gen", frozenset.difference), ("warpspec", frozenset.union)):
+            package = packages[name]
+            packages[name] = replace(package, suites=change(package.suites, {"pipeline_e2e"}))
+        moved = SimpleNamespace(packages=packages)
+        self.rejected("macos, and no job runs them there now: warpspec-gen/pipeline_e2e", moved)
+        now = {job: [s.replace("warpspec-gen/pipeline_e2e", "warpspec/pipeline_e2e") for s in suites]
+               for job, suites in self.recorded.items()}
+        self.rejected("macos, and no job runs them there now: warpspec/pipeline_e2e", moved,
+                      recorded=now)
+        given = self.workflow.replace("CLI_TESTS_CORE_FAST: ", "CLI_TESTS_CORE_FAST: --test pipeline_e2e ")
+        ci.validate_platforms(moved, given, now)
+
+    def test_a_suite_dropped_from_either_platform_is_refused(self):
+        self.rejected("no job runs them there now: warpspec/conform",
+                      workflow=self.workflow.replace(" --test conform", ""))
+        mac, windows = self.workflow.split("\n  windows:\n")
+        line = "-p warpspec-gen --no-fail-fast\n"
+        self.assertIn(line, windows)
+        self.rejected("ran on windows, and no job",
+                      workflow=f"{mac}\n  windows:\n{windows.replace(line, line.replace('-gen', '-gen --lib'))}")
+
+    def test_a_new_platform_suite_has_to_be_recorded(self):
+        self.rejected("add the macos suites to scripts/ci_platform_suites.json, so that they stay: "
+                      "warpspec/alias",
+                      recorded=self.recorded | {"macos": [s for s in self.recorded["macos"]
+                                                         if s != "warpspec/alias"]})
 
 
 class PlantedFailures(unittest.TestCase):
