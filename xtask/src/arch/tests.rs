@@ -8,12 +8,12 @@ use super::check_workspace;
 use super::citations::navigation;
 use super::deps::{DepKind, WorkspaceDeps};
 use super::report::{ArchReport, Found, Location, RuleKind};
-use super::scan::{Omit, production_tokens};
 use super::rules::{
     BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
     OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, SINGLE_OWNERS, SLOT_FUNCTIONS,
     Scope, SingleOwner, TEST_HELPERS, TestHelper,
 };
+use super::scan::{Omit, production_tokens};
 use crate::util;
 
 /// The crates the rules name, with only edges the layering allows
@@ -811,7 +811,11 @@ fn an_inline_module_reads_the_directory_its_path_names() {
     let src = root.join("crates/mount/src");
     let read = production_tokens(&root, &src, Omit::TestsAndProofs, &mut found);
     for file in ["src/mounted.rs", "crates/mount/src/own/inner.rs"] {
-        assert!(read.contains_key(Path::new(file)), "{file}: {:?}", read.keys());
+        assert!(
+            read.contains_key(Path::new(file)),
+            "{file}: {:?}",
+            read.keys()
+        );
     }
 
     // nothing but the reference itself may use it

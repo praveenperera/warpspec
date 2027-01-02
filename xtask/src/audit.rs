@@ -113,6 +113,15 @@ const VALUES: &[&str] = &[
 
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
 const GUARD_WITNESSES: &[&str] = &["multiplicity", "liveness_atoms", "enabled_overflow"];
+// what runs a compiled model on the CPU: the JIT, and the reference's rustc runners
+const RUNNERS: &[&str] = &[
+    "emitted_stop",
+    "trace_rebuild",
+    "tier0_race",
+    "view_symmetry_cmp",
+    "intern_order",
+    "pruned_invariant",
+];
 // the CLI resolves a check and picks who answers it, before and beside the search
 const DISPATCH: &[&str] = &[
     "skipped_liveness",
@@ -697,6 +706,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/pcal/", &["startup_errors"]),
     ("crates/ptx/", ENGINE_TESTS),
     ("crates/ptx/fixtures/", &["liveness_atoms"]),
+    ("crates/reference/", RUNNERS),
     ("crates/sema/", &["operator_scope", "instance_refs"]),
     ("crates/sema/src/actions", &["action_split", "primed_split"]),
     ("crates/sema/src/cfg", &["config_props", "property_setup"]),
@@ -897,17 +907,9 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("src/gen", &["generator_record"]),
     ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
-    (
-        "src/runner",
-        &[
-            "emitted_stop",
-            "trace_rebuild",
-            "tier0_race",
-            "view_symmetry_cmp",
-            "intern_order",
-            "pruned_invariant",
-        ],
-    ),
+    ("src/runner", RUNNERS),
+    ("src/engine", RUNNERS),
+    ("src/engine", &["warm_cache"]),
     (SUITE, SHARED_TESTS),
     ("tests/soundness_audit/fixtures/", &["hostile_text"]),
     ("tests/soundness_audit/support.rs", SHARED_TESTS),
@@ -1181,6 +1183,10 @@ mod tests {
             ("src/main.rs", "runtime_effects"),
             ("src/report.rs", "stop_totals"),
             ("src/runner/jit.rs", "trace_rebuild"),
+            ("src/engine.rs", "warm_cache"),
+            ("src/engine.rs", "pruned_invariant"),
+            ("crates/reference/Cargo.toml", "emitted_stop"),
+            ("crates/reference/src/engine.rs", "trace_rebuild"),
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
             assert!(selected.contains(module), "{path}: {selected:?}");
