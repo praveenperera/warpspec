@@ -7554,9 +7554,7 @@ fn usage_error_with_json_prints_one_object() {
     assert_eq!(v["error"]["kind"], "usage", "{v}");
     let message = v["error"]["message"].as_str().expect("a message");
     assert!(
-        message.starts_with(
-            "the json counterexample and the tla counterexample would both be written to "
-        ),
+        message.starts_with("--dump-trace-json and --dump-trace-tla would both be written to "),
         "{message}"
     );
 }
@@ -14023,8 +14021,9 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     }
 }
 
-/// The JIT runs only the exact code it cached: a file that is cut short, altered by a byte, no
-/// code at all or another model's is compiled again, and the answer stays TLC's
+/// The JIT runs only the exact code it cached: a file that is cut short, altered by a byte or
+/// another model's is compiled again, and one that is no code of warpspec's is left alone. The
+/// answer stays TLC's
 #[test]
 fn the_jit_requires_the_generators_matching_module() {
     let cache = tempfile::tempdir().expect("temp dir");
@@ -14057,8 +14056,6 @@ fn the_jit_requires_the_generators_matching_module() {
     let mut altered = code.clone();
     altered[code.len() / 2] ^= 0xff;
     for (what, bytes) in [
-        ("empty", &[][..]),
-        ("no code", b"not the code"),
         ("cut short", &code[..code.len() - 1]),
         ("altered", &altered),
         ("another model's", &other),
@@ -14069,6 +14066,15 @@ fn the_jit_requires_the_generators_matching_module() {
         assert!(left == code, "{what}: the model's own code is back");
         own(true);
     }
+    for foreign in [&[][..], b"not the code"] {
+        std::fs::write(&path, foreign).expect("put another file there");
+        for _ in 0..2 {
+            own(false);
+            assert_eq!(std::fs::read(&path).expect("the other file"), foreign);
+        }
+    }
+    std::fs::write(&path, &code).expect("put the code back");
+    own(true);
 }
 
 /// Copies the checkpoint directory `from` to a fresh `to`, so each recovery resumes the same
