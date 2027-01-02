@@ -54,6 +54,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** the LIR (`crates/lir/src/verify.rs`), Cranelift, rustc, PTX, CUDA C++ and Metal.
 - **Tests:** `tests/compiled_admission.rs`, `tests/compiled_stop.rs`, `tests/trap_reasons.rs`, `crates/gen/tests/pipeline_parity.rs` and the cases in `specs/completion/cases.toml`.
 
+### Operands of a kind only the run decides
+
+- **Must hold:** TLC tests an operand's kind when the operator runs, so a compiled operator converts the value or gives TLC's error there. It never refuses an operand for its sort alone where TLC's answer is known.
+- **Owners:** `crates/gen/src/pipeline/specialize/operand.rs` for sequences, `Spec::enumerable` in `crates/gen/src/pipeline/specialize/sets.rs` for the sets TLC lists, and `Demand` in `crates/gen/src/pipeline/specialize/value.rs` for what the reader of a value asks of it.
+- **On failure:** a kind TLC fails on is its evaluation error. Where TLC may keep the value unlisted or answer another way, the run traps.
+- **Affects:** the CPU backends. A GPU target and a `VIEW` key hold no value whole, so they refuse one.
+- **Tests:** `tests/soundness_audit/runtime_kinds.rs`.
+
 ### Trace rows and failing successors
 
 - **Must hold:** nothing emitted after the first failure of a parent is read, and a state that trapped has no fingerprint to look up.
