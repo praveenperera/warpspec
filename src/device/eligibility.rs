@@ -466,8 +466,22 @@ pub(super) fn walk_view(input: &CompilerInput<'_>) -> Option<Blocker> {
         .then(|| unsupported(ViewMode::Simulate.why()))
 }
 
-pub(super) fn finalizer_registers() -> Blocker {
+/// A search that sets a register the finalizers read
+pub(super) fn set_registers() -> Blocker {
     unsupported("finalizers need registers")
+}
+
+/// The registers the finalizers read after a GPU search of `package`. The LIR verifier lets only
+/// a module that declares a runtime touch a register, so without one they are startup's
+pub(super) fn finalizer_registers<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &CompilerInput<'_>,
+    package: &CompiledPackage,
+) -> Result<CompiledRegisters<'run>, Blocker> {
+    if package.lir().is_none_or(|m| m.meta.runtime) {
+        return Err(set_registers());
+    }
+    crate::dispatch::startup_registers(ready, input).map_err(unsupported)
 }
 
 pub(super) fn finalizer_seen_states() -> Blocker {
@@ -731,9 +745,6 @@ fn claim<'a>(
     if plan.options.spills_graph(ready.has_liveness()) {
         return Err(Refusal::Declined(live_spill()).into());
     }
-    let registers = ready
-        .prove_unused()
-        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers()))?;
     let seen = ready
         .prove_unused()
         .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states()))?;
@@ -773,6 +784,8 @@ fn claim<'a>(
     if lir.meta.view_init_error() {
         return Err(Refusal::Uncompiled(unsupported(DeviceStop::InitView)).into());
     }
+    let registers = finalizer_registers(ready, &input, &package).map_err(Refusal::Uncompiled)?;
+    let replay = lir.meta.init_replay;
     let bound = bind(ready, &input)?;
     let request = ready.packed_request(&bound, &package).map_err(damaged)?;
     if let Some(settled) = engines.tier0.look(output) {
@@ -796,15 +809,16 @@ fn claim<'a>(
     if let Some((may, why)) = super::before_decode(ready, &package, may) {
         return Err(Unclaimed::Rerun(may, why));
     }
+    let replays = crate::dispatch::replays_registers(replay, claim.outcome());
+    let seen = CompiledSeenStates::Unused(seen);
     let claim = ready
-        .bind_packed_claim(
-            &bound,
-            &package,
-            claim,
-            CompiledRegisters::Unused(registers),
-            CompiledSeenStates::Unused(seen),
-        )
+        .bind_packed_claim(&bound, &package, claim, registers, seen)
         .map_err(damaged)?;
+    // bound first, so a damaged claim never becomes a search on another engine
+    if replays {
+        let why = unsupported(crate::dispatch::REPLAYS_REGISTERS);
+        return Err(Refusal::Declined(why).into());
+    }
     Ok(claim)
 }
 

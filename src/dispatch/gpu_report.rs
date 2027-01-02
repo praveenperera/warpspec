@@ -311,12 +311,8 @@ impl Report<'_> {
             found.push(why.at(at));
         }
         let mut constraints = ConstraintNames::default();
-        // the `_POSSIBLE` predicates above are what adds constraints with no name and has the
-        // finalizers read the registers
+        // the `_POSSIBLE` predicates above are what adds constraints with no name
         if !self.walks && !counted {
-            if ready.prove_unused::<Registers>().is_none() {
-                found.push(eligibility::finalizer_registers());
-            }
             if ready.prove_unused::<SeenStates>().is_none() {
                 found.push(eligibility::finalizer_seen_states());
             }
@@ -330,6 +326,18 @@ impl Report<'_> {
         let package = match survey {
             Survey::Admitted(package) => *package,
             Survey::Refused { first, rest } => {
+                // a register the search sets is no longer the startup's the finalizers could read
+                let sets = |why: &GpuRefusal| {
+                    let set = JavaOverride::TlcSet;
+                    matches!(why, GpuRefusal::Runtime { operator, .. } if *operator == set)
+                };
+                if !self.walks
+                    && !counted
+                    && ready.prove_unused::<Registers>().is_none()
+                    && std::iter::once(&first).chain(&rest).any(sets)
+                {
+                    found.push(eligibility::set_registers());
+                }
                 let refusals = std::iter::once(first).chain(rest);
                 found.extend(
                     refusals
@@ -346,6 +354,11 @@ impl Report<'_> {
         }
         if self.walks
             && let Some(why) = eligibility::walk_runtime(ready)
+        {
+            return Ok(vec![why]);
+        }
+        if !self.walks
+            && let Err(why) = eligibility::finalizer_registers(ready, &input, &package)
         {
             return Ok(vec![why]);
         }

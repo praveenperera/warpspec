@@ -8,8 +8,9 @@ use super::warm::keep::{Candidate, Cold, Searched as Kept};
 use super::widen::{Outgrown, Widening};
 use super::{
     CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
-    InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, tier0,
+    InvariantOverflow, REPLAYS_REGISTERS, Ran, Run, Source, TraceWalks, TrapStage, before_decode,
+    invariant_overflow, prepare, prepare_cached_jit, replays_registers, run, startup_registers,
+    stats_at, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
@@ -20,16 +21,15 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
-use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
+use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };
-use warpspec_lir::ir::InitReplay;
 
 type Outcome = Result<report::Completion, Stop>;
 
@@ -566,26 +566,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
             return self.decline(why);
         }
-        let registers = match (registers, ready.prove_unused()) {
-            (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
-            (Registers::Unchanged {}, None) => {
-                // the search runs with no effects, so the registers are startup's
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .iter()
-                    .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    let why = Fallback::new(
-                        FallbackKind::Unsupported,
-                        "noncanonical startup register".into(),
-                    );
-                    return self.decline(why);
-                };
-                CompiledRegisters::Supplied(entries)
-            }
-            (other, _) => {
+        let registers = match registers {
+            Registers::Unchanged {} => match startup_registers(ready, input) {
+                Ok(registers) => registers,
+                Err(why) => {
+                    return self.decline(Fallback::new(FallbackKind::Unsupported, why.into()));
+                }
+            },
+            other => {
                 return Err(Stop::Fault(format!(
                     "the {} runner changed registers it may not: {other:?}",
                     engine.name()
@@ -612,12 +600,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         // a pass supplies totals directly. verification of a witness repeats Init
         // with effects deferred, so it cannot read even a register fixed at startup.
         // bind first so malformed claims never turn into interpreter retries
-        let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
-            && !matches!(
-                claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
-                    | SearchExit::Dfid(DfidExit::Finished { .. })
-            );
+        let needs_registers = replays_registers(exec_model.init_replay(), claim.outcome());
         let cold = Cold {
             ready,
             input,
@@ -637,7 +620,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if needs_registers {
             return self.decline(Fallback::new(
                 FallbackKind::Unsupported,
-                "verifying this witness requires a TLC register read in Init".into(),
+                REPLAYS_REGISTERS.into(),
             ));
         }
         let (run, verified) = self.ready.accept_claim(bound)?;

@@ -29,7 +29,7 @@ use crate::{
 };
 use std::{borrow::Cow, num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{
-    ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
+    BfsExit, DfidExit, ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
@@ -37,8 +37,8 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
-    self as interp, CompilerInput, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome,
-    Stop,
+    self as interp, CompiledRegisters, CompilerInput, LiveEffects, PackedModel, ReadyRun,
+    RunConfig, StartupOutcome, Stop,
 };
 use warpspec_lir::ir::InitReplay;
 use warpspec_value::canon::MadeStrings;
@@ -358,6 +358,38 @@ fn before_decode(
         let why = "finalizers need the search's string order".into();
         (may, Fallback::new(FallbackKind::Unsettled, why))
     })
+}
+
+/// The TLC registers the finalizers read after a search that performed no register effect, which
+/// are startup's
+pub(crate) fn startup_registers<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &CompilerInput<'_>,
+) -> Result<CompiledRegisters<'run>, &'static str> {
+    if let Some(proof) = ready.prove_unused() {
+        return Ok(CompiledRegisters::Unused(proof));
+    }
+    let registers = input.startup.registers.iter();
+    registers
+        .map(|(key, value)| Ok((key.clone(), value.clone().map_err(drop)?)))
+        .collect::<Result<_, ()>>()
+        .map(CompiledRegisters::Supplied)
+        .map_err(|()| "noncanonical startup register")
+}
+
+pub(crate) const REPLAYS_REGISTERS: &str =
+    "verifying this witness requires a TLC register read in Init";
+
+/// Whether accepting a claim of `outcome` runs an Init that reads registers again. A pass
+/// supplies its totals alone. Verifying a witness runs Init with its effects deferred, which
+/// cannot read even a register startup set
+pub(crate) fn replays_registers(init: InitReplay, outcome: &SearchExit) -> bool {
+    init == InitReplay::LiveRegisters
+        && !matches!(
+            outcome,
+            SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
+                | SearchExit::Dfid(DfidExit::Finished { .. })
+        )
 }
 
 #[derive(Clone)]
