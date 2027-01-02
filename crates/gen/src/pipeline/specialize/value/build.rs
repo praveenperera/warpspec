@@ -607,7 +607,14 @@ impl<'a> Spec<'a> {
                 .checked_mul(rs.len())
                 .is_some_and(|n| n <= FUNC_SET_CASES)
         }) else {
-            return unsupported("a set of functions over a set known only at run time");
+            let CoreVal::Static(dom) = &dom else {
+                return unsupported("a set of functions over a set known only at run time");
+            };
+            let keys = self.set_members(dom, id)?.to_vec();
+            let range = self.factor(rng, r, env, st);
+            return self.dynamic_product(vec![range; keys.len()], id, move |s, members| {
+                s.make_function(keys.into_iter().zip(members).collect(), id)
+            });
         };
         let mut pairs = Vec::with_capacity(ds.len() * rs.len());
         for di in &ds {
