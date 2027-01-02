@@ -25,6 +25,7 @@
 
 mod arms;
 mod binds;
+mod chosen;
 mod filter;
 mod masks;
 mod members;
@@ -44,6 +45,7 @@ use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
+use super::value::{comparable, contains_model};
 use super::varying::varies;
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
@@ -537,6 +539,40 @@ impl<'a> Spec<'a> {
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
         let form = self.inspected(e, env, st, true);
         self.form_val(form, st)
+    }
+
+    /// [`Self::set_val`] of the set a `\cap`, `\` or `\subseteq` tests members against. TLC
+    /// compares each with the members of a written set in their order, so it need not sort them
+    pub(super) fn tested_set(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
+        if let ExprKind::SetEnum(members) = &e.kind
+            && self.never_sorts(e, env, st)?
+        {
+            return Ok(SetVal::Listed(self.each_value(members, env, st)?));
+        }
+        self.set_val(e, env, st)
+    }
+
+    /// Whether `e` writes out members no order of TLC's compares, such as a number and a string
+    pub(super) fn never_sorts(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<bool> {
+        let ExprKind::SetEnum(members) = &e.kind else {
+            return Ok(false);
+        };
+        if members.len() < 2 {
+            return Ok(false);
+        }
+        let values = match self.trial(|s| s.each_value(members, env, st)) {
+            Ok(values) => values,
+            Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(false),
+            Err(halted @ Halt::Halted(_)) => return Err(halted),
+        };
+        if (members.iter().zip(&values)).any(|(x, v)| self.may_be_unlisted(st, x, env, v)) {
+            return Ok(false);
+        }
+        let sorts: Vec<_> = values.iter().map(sorts::of).collect();
+        let told = |sort: &Sort| !sorts::has_dynamic(sort) && !contains_model(sort);
+        Ok((sorts.iter().enumerate()).any(|(i, a)| {
+            (sorts[..i].iter()).any(|b| told(a) && told(b) && !comparable(a, b, self.types))
+        }))
     }
 
     /// How TLC represents the set `e` denotes, evaluated `fresh` or read from a value it kept

@@ -19,7 +19,8 @@ use super::action::ActionLevels;
 use super::outcome::{Fails, declined, judge_prefix, refused, unsupported};
 use super::sites::Raising;
 use super::{
-    LeftByInit, MAX_UNROLL, Mode, NodeBudget, R, RegisterValue, Spec, St, env, static_bool,
+    InitRegisters, LeftByInit, MAX_UNROLL, Mode, NodeBudget, R, RegisterValue, Spec, St, env,
+    static_bool,
 };
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
@@ -95,21 +96,29 @@ fn held(registers: &BTreeMap<RunRegister, RegisterValue>) -> BTreeMap<RunRegiste
 
 impl<'a> Spec<'a> {
     /// The registers startup left that a compiled search can read
-    pub(super) fn startup_registers(&self) -> BTreeMap<RunRegister, RegisterValue> {
+    fn startup_registers(&self) -> BTreeMap<RunRegister, RegisterValue> {
         (self.input.startup.registers.iter())
             .filter_map(|(key, value)| Some((run_register(key)?, value.clone())))
             .collect()
     }
 
+    /// The registers as the walk of `init` finds them
+    pub(super) fn init_registers(&self, init: &'a Expr) -> InitRegisters {
+        InitRegisters {
+            values: self.startup_registers(),
+            change: self.effects_of(init, &None).writes_registers,
+        }
+    }
+
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
-        self.regs = Some(self.startup_registers());
+        self.regs = Some(self.init_registers(init));
         self.phase = EffectPhase::Init;
         let st = St {
             mode: Mode::Init,
             primed: vec![None; self.vars()],
         };
         let r = self.action_root(init, &None, st).map_err(refused);
-        let left = self.regs.take().unwrap_or_default();
+        let left = self.regs.take().map(|r| r.values).unwrap_or_default();
         self.init_left = held(&left);
         r
     }

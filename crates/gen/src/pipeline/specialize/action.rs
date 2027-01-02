@@ -814,18 +814,28 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        let otherwise = |s: &mut Self, k, st| match els {
-            Some(els) => s.act(els, env, k, st),
-            None => s.next_conj(k, st),
-        };
+        self.split(
+            c,
+            |s| s.act(then, env, k.clone(), st.clone()),
+            |s| match els {
+                Some(els) => s.act(els, env, k.clone(), st.clone()),
+                None => s.next_conj(k.clone(), st.clone()),
+            },
+        )
+    }
+
+    /// Walks `yes` where `c` holds and `no` elsewhere
+    pub(super) fn split(
+        &mut self,
+        c: CoreVal,
+        yes: impl Fn(&mut Self) -> A,
+        no: impl Fn(&mut Self) -> A,
+    ) -> A {
         match static_bool(&c) {
-            Some(true) => self.act(then, env, k, st),
-            Some(false) => otherwise(self, k, st),
+            Some(true) => yes(self),
+            Some(false) => no(self),
             None => {
-                let (then, els) = self.either(
-                    |s| s.branch(|s| s.act(then, env, k.clone(), st.clone())),
-                    |s| s.branch(|s| otherwise(s, k.clone(), st.clone())),
-                )?;
+                let (then, els) = self.either(|s| s.branch(&yes), |s| s.branch(&no))?;
                 Ok(Action::If {
                     cond: c,
                     then: Box::new(then),
@@ -847,9 +857,14 @@ impl<'a> Spec<'a> {
     ) -> A {
         match self.target(lhs, env, &st)? {
             Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.value(rhs, env, &st)?;
+                let x = self.held(rhs, env, &st)?;
                 let binding = self.binding(Given::Value, rhs, env, &st);
-                self.assign(v, x, &binding, k, st)
+                let mut st = st;
+                st.primed[v.index()] = Some(super::Assignment {
+                    order: x.order,
+                    ..binding.bind(x.value, self.frames.loops)
+                });
+                self.next_conj(k, st)
             }
             Some(_) | None => self.guard_value(e, env, k, st),
         }
@@ -867,9 +882,10 @@ impl<'a> Spec<'a> {
     ) -> A {
         match self.target(lhs, env, &st)? {
             Some(v) if st.primed[v.index()].is_none() => {
-                let s = self.stream(set, env, &st)?;
                 let binding = self.binding(Given::Part, set, env, &st);
-                self.assign_in(v, s, &binding, k, st)
+                self.streamed(set, env, &st, &|s, members| {
+                    s.assign_in(v, members, &binding, k.clone(), st.clone())
+                })
             }
             Some(_) | None => self.guard_value(e, env, k, st),
         }
@@ -1128,29 +1144,15 @@ impl<'a> Spec<'a> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
                 Some(o) => self.act(o, env, k, st),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to evaluate a CASE with no conditions true".into(),
-                    Some(e.id()),
-                ),
+                None => self.no_case(e),
             };
         };
         let c = self.truth(p, env, &st, "a CASE guard")?;
-        match static_bool(&c) {
-            Some(true) => self.act(x, env, k, st),
-            Some(false) => self.act_case(rest, other, env, k, st, e),
-            None => {
-                let (then, els) = self.either(
-                    |s| s.branch(|s| s.act(x, env, k.clone(), st.clone())),
-                    |s| s.branch(|s| s.act_case(rest, other, env, k.clone(), st.clone(), e)),
-                )?;
-                Ok(Action::If {
-                    cond: c,
-                    then: Box::new(then),
-                    els: Box::new(els),
-                })
-            }
-        }
+        self.split(
+            c,
+            |s| s.act(x, env, k.clone(), st.clone()),
+            |s| s.act_case(rest, other, env, k.clone(), st.clone(), e),
+        )
     }
 
     /// The rest of the path, run only where `ok` holds
@@ -1893,6 +1895,10 @@ impl<'a> Spec<'a> {
     /// then ACTION_CONSTRAINT in order
     fn candidate(&mut self, st: St<'a>) -> A {
         self.charge(st.primed.len())?;
+        // TLC sorts the sets of the state it makes here
+        for given in st.primed.iter().flatten() {
+            given.order.used();
+        }
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
             let site = match st.mode {

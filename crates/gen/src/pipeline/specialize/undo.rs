@@ -141,7 +141,7 @@ impl<'a> Spec<'a> {
         self.evaluations.clone_from(&mark.evaluations);
         let log = self.changes.as_mut().expect("active mark");
         for (key, previous) in log.registers.drain(mark.registers..).rev() {
-            let regs = self.regs.as_mut().expect("Init register write");
+            let regs = &mut self.regs.as_mut().expect("Init register write").values;
             if let Some(value) = previous {
                 regs.insert(key, value);
             } else {
@@ -235,7 +235,7 @@ Inv == x = 1
             let control = Polling::new(&control::Unbounded, &polls);
             let facts = layout.program();
             let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
-            s.regs = Some(s.startup_registers());
+            s.regs = Some(s.init_registers(facts.search.init));
             let before = s.regs.clone();
             let st = St {
                 mode: Mode::Init,
@@ -253,7 +253,7 @@ Inv == x = 1
                             s.action_root(facts.search.init, &None, st).map(Some)
                         })?;
                         assert!(kept.is_some() && s.init_reads);
-                        let regs = s.regs.as_ref().unwrap();
+                        let regs = &s.regs.as_ref().unwrap().values;
                         for index in [1, 2] {
                             let value = regs[&RunRegister::Index(index)].as_ref().unwrap();
                             assert!(matches!(value.node(), Node::Int(1)));

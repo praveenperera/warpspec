@@ -7,8 +7,9 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
 
 use super::env::{Callable, Env};
+use super::order::WalkOrder;
 use super::sets::SetVal;
-use super::value::{Demand, all_static, comparable};
+use super::value::{all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
 use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
@@ -205,6 +206,8 @@ pub(super) struct Evaluated {
     pub reduces: bool,
     /// How TLC holds it where it is a function
     pub func: FuncKind,
+    /// The order TLC walks it in where it is a set
+    pub order: WalkOrder,
 }
 
 #[derive(Clone)]
@@ -255,6 +258,7 @@ impl Evaluated {
             raw,
             reduces: false,
             func: FuncKind::Unknown,
+            order: WalkOrder::Unknown,
         }
     }
 
@@ -267,6 +271,11 @@ impl Evaluated {
 
     pub(super) fn reducible(mut self, reduces: bool) -> Self {
         self.reduces = reduces;
+        self
+    }
+
+    pub(super) fn walked_as(mut self, order: WalkOrder) -> Self {
+        self.order = order;
         self
     }
 
@@ -705,6 +714,7 @@ impl<'a> Spec<'a> {
             raw,
             reduces: a.reduces && b.reduces,
             func: a.func.join(b.func),
+            order: WalkOrder::Unknown,
         })
     }
 
@@ -742,7 +752,7 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Evaluated> {
-        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        let v = self.held(expr, env, st)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
             let bound = match &expr.kind {
@@ -880,9 +890,13 @@ impl<'a> Spec<'a> {
                 self.require_distinct(left, env, st, id)?;
                 self.require_distinct(right, env, st, id)?;
             }
-            return self.narrow_receiver(b, target, (right, env, st), op, id);
+            let acts = !self.effects_of(left, env).only_reads();
+            return self.narrow_receiver(b, (target, acts), (right, env, st), op, id);
         }
         let a = self.operand(left, env, st)?;
+        if op != SetOp::Union && reduces[0] && self.never_sorts(right, env, st)? {
+            return self.narrow_by(a, right, (left, env, st), op, id);
+        }
         let b = self.operand(right, env, st)?;
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
@@ -894,6 +908,11 @@ impl<'a> Spec<'a> {
         if op == SetOp::Union && reduces[0] && empty_set(&a.value) {
             return Ok(b);
         }
+        b.order.used();
+        let eager = reduces == [true, true];
+        if !eager {
+            a.order.used();
+        }
         if op == SetOp::Intersect && ca != Some(true) && cb.is_none() {
             self.require_distinct(right, env, st, id)?;
             let bound = self.most(&b.value).map(u64::from);
@@ -901,9 +920,14 @@ impl<'a> Spec<'a> {
                 self.lists(bound, id)?;
             }
         }
-        self.combine_evaluated(op, [a, b], [ca, cb], known, id, |s| {
+        let built = eager.then(|| [a.clone(), b.clone()]);
+        let combined = self.combine_evaluated(op, [a, b], [ca, cb], known, id, |s| {
             s.form_scope(st).empty_reduces(s.input, right, env)
-        })
+        })?;
+        let order = built.map_or(WalkOrder::Unknown, |[a, b]| {
+            self.combined_order(op, [&a, &b], &combined.value)
+        });
+        Ok(combined.walked_as(order))
     }
 
     /// The combination of two sets whose members TLC may compare, each held as its class in
@@ -1134,6 +1158,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let (_, env, st) = at;
+        let acts = !self.effects_of(other, env).only_reads();
         if let Some([c, yes, no]) = self.unsettled_choice(other, env, st) {
             let c = self.truth(c, env, st, "an IF condition")?;
             let kept = base.clone();
@@ -1143,24 +1168,31 @@ impl<'a> Spec<'a> {
                 |s| s.narrow_by(base, no, at, op, id),
             );
         }
-        let target = self.set_val(other, env, st)?;
-        self.narrow_receiver(base, target, at, op, id)
+        let target = self.tested_set(other, env, st)?;
+        self.narrow_receiver(base, (target, acts), at, op, id)
     }
 
+    /// The members of `base` that `op` keeps against `target`, whose test of each `acts` where it
+    /// prints, draws or writes a register
     fn narrow_receiver(
         &mut self,
         base: Evaluated,
-        target: SetVal<'a>,
+        (target, acts): (SetVal<'a>, bool),
         (expr, env, st): (&'a Expr, &Env<'a>, &St<'a>),
         op: SetOp,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        let shows = acts && !matches!(target, SetVal::Value(_));
+        let walk = match shows {
+            true => self.walked_entries(&base, id)?,
+            false => None,
+        };
         let known = self.computed_val(st, expr, env, &base.value);
         let kind = self.member_func_kind(st, expr, env);
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let result = self.order_free(known, id, |s| {
             s.filter_by_set_val(
-                base.value.clone(),
+                (base.value.clone(), walk),
                 &target,
                 op == SetOp::Intersect,
                 kind,
@@ -1169,7 +1201,14 @@ impl<'a> Spec<'a> {
             )
         });
         self.unlisted = outer;
-        Ok(self.survivors(base, result?, id)?.reducible(true))
+        let result = result?;
+        // a test that sorts the set the walk is in changes the entries still to come
+        if shows {
+            self.walked_entries(&base, id)?;
+        }
+        let order = base.order.kept_in(&result, self.frames.loops);
+        let kept = self.survivors(base, result, id)?;
+        Ok(kept.reducible(true).walked_as(order))
     }
 
     fn survivors(&mut self, base: Evaluated, value: CoreVal, id: Option<ExprId>) -> R<Evaluated> {

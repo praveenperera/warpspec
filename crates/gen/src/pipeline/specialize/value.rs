@@ -52,6 +52,8 @@ enum Made {
 pub(super) enum Demand {
     /// The value as it is
     Value,
+    /// A set TLC lists as soon as it has it, as the domain of a quantifier
+    Listed,
     /// A set whose canonical members must preserve the assignment stream
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
@@ -72,11 +74,15 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            (
+                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Listed,
+            ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
+            (
+                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
+                Self::Truth(_) | Self::Invariant,
+            ) => self == needed || sorts::of(val) == Sort::Bool,
         }
     }
 }
@@ -180,7 +186,7 @@ impl<'a> Spec<'a> {
             ExprKind::SetEnum(xs) => return self.set_literal(xs, env, st, d, id),
             ExprKind::SetFilter(b, p) => {
                 return self
-                    .filter_value(b, p, env, st, e)
+                    .filter_value((b, p), env, st, e, d)
                     .and_then(|v| self.demanded(Evaluated::new(v, RawEntries::Distinct), d, id));
             }
             ExprKind::SetMap(body, binds) => {
@@ -302,7 +308,12 @@ impl<'a> Spec<'a> {
         self.demanded(made?, d, id)
     }
 
-    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St<'a>) -> R<Vec<CoreVal>> {
+    pub(super) fn each_value(
+        &mut self,
+        xs: &'a [Expr],
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<Vec<CoreVal>> {
         xs.iter().map(|x| self.value(x, env, st)).collect()
     }
 
@@ -351,7 +362,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Assignment => Ok(v),
+            Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),

@@ -305,6 +305,11 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         let extra = [&["--continue", "--threads", "1"][..], flags].concat();
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{what} on {run:?}: {v}");
+            // a compact index keeps one state for each view and checks no other
+            if what == "VIEW" && matches!(run, Run::JitCompact | Run::JitSpill) {
+                assert_unsupported(&at, code, &v, "generation");
+                continue;
+            }
             assert_eq!(code, Some(11), "{at}");
             assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
             assert_eq!(trace(&v), want, "{at}");

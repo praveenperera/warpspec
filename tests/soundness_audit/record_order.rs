@@ -400,7 +400,7 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
             totals,
             trace: None,
         },
-        Compiled::Declines(Decline::HeldRecord, 2),
+        Compiled::Declines(Decline::HeldOrder, 2),
     );
     for (name, f, last, first, second) in [
         (
@@ -438,7 +438,7 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
                 totals,
                 trace: None,
             },
-            Compiled::Declines(Decline::HeldRecord, 2),
+            Compiled::Declines(Decline::HeldOrder, 2),
         );
     }
 }
@@ -468,7 +468,7 @@ fn a_state_memo_result_keeps_the_order_a_comparison_left() {
             totals: Some("3 states generated, 2 distinct states found, 0 states left on queue."),
             trace: None,
         },
-        Compiled::Declines(Decline::HeldRecord, 2),
+        Compiled::Declines(Decline::HeldOrder, 2),
     );
 }
 

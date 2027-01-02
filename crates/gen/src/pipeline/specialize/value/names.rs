@@ -11,6 +11,7 @@ use super::super::entries::Evaluated;
 use super::super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
 };
+use super::super::order::WalkOrder;
 use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use super::Demand;
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
@@ -203,7 +204,19 @@ impl<'a> Spec<'a> {
         Some(hit.result.clone())
     }
 
+    /// The value a name stands for, which every use of the name shares and may sort
     pub(super) fn local(
+        &mut self,
+        slot: LocalSlot,
+        env: &Env<'a>,
+        st: &St<'a>,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let shared = self.named_value(slot, env, st, d)?;
+        Ok(shared.walked_as(WalkOrder::Unknown))
+    }
+
+    fn named_value(
         &mut self,
         slot: LocalSlot,
         env: &Env<'a>,
@@ -218,7 +231,7 @@ impl<'a> Spec<'a> {
         };
         if let Bound::Val(v) = b {
             return match d {
-                Demand::Value | Demand::Assignment => Ok(v),
+                Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
                 Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
@@ -250,7 +263,10 @@ impl<'a> Spec<'a> {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
+            (
+                Demand::Value | Demand::Listed | Demand::Truth(_) | Demand::Invariant,
+                Some(frame),
+            ) => Some(frame),
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)

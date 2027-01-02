@@ -8,6 +8,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::env::Env;
 use super::super::sets::TupleWidth;
 use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
@@ -144,7 +145,7 @@ impl<'a> Spec<'a> {
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
             self.func_set(d, r, Some(b.set.id()), env, st, true)?
         } else {
-            self.value(&b.set, env, st)?
+            self.value_by(&b.set, env, st, Demand::Listed)?
         };
         let sets = [self.enumerable(domain, id)?];
         let Some(statics) = all_static(&sets) else {
@@ -214,13 +215,16 @@ impl<'a> Spec<'a> {
     /// neither fail nor perform an effect, when when TLC tests it cannot matter
     pub(super) fn filter_value(
         &mut self,
-        b: &'a Bind,
-        p: &'a Expr,
+        (b, p): (&'a Bind, &'a Expr),
         env: &Env<'a>,
         st: &St<'a>,
         e: &'a Expr,
+        d: Demand,
     ) -> R<CoreVal> {
         let computed = self.form(st, &b.set, env).reduces() == Some(true);
+        if !computed && d != Demand::Listed {
+            self.read_later(p, 1, env)?;
+        }
         self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, e))
     }
 }

@@ -10,6 +10,7 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
+use super::super::order::WalkOrder;
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
@@ -35,8 +36,10 @@ impl<'a> Spec<'a> {
         let vs = self.each_value(xs, env, st)?;
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
+        let order = WalkOrder::written(vs.as_slice().into(), self.frames.loops);
         let set = self.make_set(vs, id)?;
-        self.demanded(Evaluated::new(set, raw).reducible(true), d, id)
+        let built = Evaluated::new(set, raw).reducible(true).walked_as(order);
+        self.demanded(built, d, id)
     }
 
     pub(super) fn record(
@@ -246,6 +249,7 @@ impl<'a> Spec<'a> {
         let raising = if builds {
             self.raising.source_demoted()
         } else {
+            self.read_later(body, 1, env)?;
             self.raising.entry()
         };
         if let [bind] = binds

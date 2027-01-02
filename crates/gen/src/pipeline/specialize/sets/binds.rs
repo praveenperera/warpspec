@@ -5,6 +5,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
+use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
@@ -52,7 +53,9 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
-        self.bound_sets(binds, env, st, id, |s, set| s.value(set, env, st))
+        self.bound_sets(binds, env, st, id, |s, set| {
+            s.value_by(set, env, st, Demand::Listed)
+        })
     }
 
     /// [`Self::bind_sets`] for a quantifier of Init. TLC lists every domain before it binds a
@@ -65,7 +68,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
         self.bound_sets(binds, env, st, id, |s, set| {
-            let whole = match s.attempt(|s| s.value(set, env, st)) {
+            let whole = match s.attempt(|s| s.value_by(set, env, st, Demand::Listed)) {
                 Err(Halt::Decline(whole)) => whole,
                 r => return r,
             };
@@ -144,7 +147,7 @@ impl<'a> Spec<'a> {
                     self.walked_interval(lo, hi, at)?
                 }
                 _ => {
-                    let v = self.value(&b.set, env, st)?;
+                    let v = self.value_by(&b.set, env, st, Demand::Listed)?;
                     Domain::Set(self.enumerable(v, id)?)
                 }
             };

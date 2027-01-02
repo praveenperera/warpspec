@@ -129,9 +129,16 @@ impl<'a> Spec<'a> {
         if !whole {
             return self.as_evaluation(name, next, st, |s| evaluate(s, d));
         }
-        let (result, reads) = self.track_primed_reads(|s| {
-            s.as_evaluation(name, next, st, |s| evaluate(s, Demand::Value))
-        });
+        let asked = match d {
+            Demand::Listed => Demand::Listed,
+            Demand::Value
+            | Demand::Assignment
+            | Demand::Truth(_)
+            | Demand::Invariant
+            | Demand::Injectivity(_) => Demand::Value,
+        };
+        let (result, reads) =
+            self.track_primed_reads(|s| s.as_evaluation(name, next, st, |s| evaluate(s, asked)));
         let result = result?;
         let key = NamedKey {
             frame: id,

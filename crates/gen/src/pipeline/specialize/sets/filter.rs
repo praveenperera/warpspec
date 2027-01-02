@@ -2,6 +2,7 @@
 
 use crate::pipeline::DeclineRule;
 use std::fmt;
+use std::rc::Rc;
 
 use warpspec_lir::budget::NODE_LIMIT;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
@@ -93,10 +94,11 @@ impl From<FilterDecline> for Halt {
 
 impl<'a> Spec<'a> {
     /// Filters a reducible set `base` by membership in a lazy or unknown set `target`, keeping
-    /// members inside (`keep_in == true`, for `\cap`) or outside (`keep_in == false`, for `\`)
+    /// members inside (`keep_in == true`, for `\cap`) or outside (`keep_in == false`, for `\`).
+    /// The test of each member runs for these `entries` in turn where they are given
     pub(in crate::pipeline::specialize) fn filter_by_set_val(
         &mut self,
-        base: CoreVal,
+        (base, entries): (CoreVal, Option<Rc<[CoreVal]>>),
         target: &SetVal<'a>,
         keep_in: bool,
         member_kind: FuncKind,
@@ -104,64 +106,66 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let base = self.enumerable(base, id)?;
-        match base {
-            CoreVal::Static(s) => {
-                let ms = self.set_members(&s, id)?.to_vec();
-                if ms.is_empty() {
-                    return Ok(CoreVal::Static(s));
-                }
-                let mut kept: Vec<CanonValue> = Vec::new();
-                let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
-                for m in ms {
-                    let inside = self.member_of_operand(
-                        CoreVal::Static(m.clone()),
-                        target,
-                        member_kind,
-                        st,
-                        id,
-                    )?;
-                    let keep = if keep_in { inside } else { self.not(inside) };
-                    match static_bool(&keep) {
-                        Some(true) => kept.push(m),
-                        Some(false) => {}
-                        None => maybe.push((keep, m)),
-                    }
-                }
-                let base_set = self.op(self.tree.set(kept), id)?;
-                let mut acc = CoreVal::Static(base_set);
-                let empty = self.op(self.tree.set(Vec::new()), id)?;
-                for (c, m) in maybe {
-                    let one = self.op(self.tree.set(vec![m]), id)?;
-                    let part =
-                        self.select(c, CoreVal::Static(one), CoreVal::Static(empty.clone()))?;
-                    let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
-                    acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
-                }
-                Ok(acc)
+        let entries = match (entries, &base) {
+            (Some(entries), _) => entries,
+            (None, CoreVal::Static(s)) => {
+                let ms = self.set_members(s, id)?;
+                ms.iter().cloned().map(CoreVal::Static).collect()
             }
-            domain @ CoreVal::Dynamic(..) => {
-                let (bound, x) = self.bound(Domain::Set(domain));
-                let elem = bound.sort.clone();
-                let plan = IterPlan {
-                    bounds: vec![bound],
-                };
-                let body = self.looped(|s| {
-                    s.block(|s| {
-                        let inside = s.member_of_operand(x, target, member_kind, st, id)?;
-                        Ok(if keep_in { inside } else { s.not(inside) })
-                    })
-                })?;
-                self.produce(
-                    SetSource::Comprehension {
-                        kind: Collect::Filter,
-                        plan,
-                        body,
-                    },
-                    sorts::set(elem),
-                    id,
-                )
+            (None, CoreVal::Dynamic(..)) => {
+                return self.produce_filter(base, id, |s, x| {
+                    let inside = s.member_of_operand(x, target, member_kind, st, id)?;
+                    Ok(if keep_in { inside } else { s.not(inside) })
+                });
+            }
+        };
+        if entries.is_empty() {
+            return Ok(base);
+        }
+        let mut kept: Vec<CanonValue> = Vec::new();
+        let mut maybe: Vec<(CoreVal, CoreVal)> = Vec::new();
+        for m in entries.iter() {
+            let inside = self.member_of_operand(m.clone(), target, member_kind, st, id)?;
+            let keep = if keep_in { inside } else { self.not(inside) };
+            match (static_bool(&keep), m) {
+                (Some(true), CoreVal::Static(m)) => kept.push(m.clone()),
+                (Some(false), _) => {}
+                (Some(true), CoreVal::Dynamic(..)) | (None, _) => maybe.push((keep, m.clone())),
             }
         }
+        let mut acc = CoreVal::Static(self.op(self.tree.set(kept), id)?);
+        let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        for (c, m) in maybe {
+            let one = self.make_set(vec![m], id)?;
+            let part = self.select(c, one, empty.clone())?;
+            let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
+            acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
+        }
+        Ok(acc)
+    }
+
+    /// The members of `set` that `keep` holds for, in a loop over them
+    fn produce_filter(
+        &mut self,
+        set: CoreVal,
+        id: Option<ExprId>,
+        keep: impl FnOnce(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let (bound, x) = self.bound(Domain::Set(set));
+        let elem = bound.sort.clone();
+        let plan = IterPlan {
+            bounds: vec![bound],
+        };
+        let body = self.looped(|s| s.block(|s| keep(s, x)))?;
+        self.produce(
+            SetSource::Comprehension {
+                kind: Collect::Filter,
+                plan,
+                body,
+            },
+            sorts::set(elem),
+            id,
+        )
     }
 
     /// A lazy product enumerated directly by Init never grows a TLC ValueVec. Stream
