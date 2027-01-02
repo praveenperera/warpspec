@@ -409,8 +409,6 @@ impl<'a> AdmissionContext<'a> {
                 constraint,
                 fault,
             }) => {
-                // DFID counts the action's whole vector, which no walk past the error gives
-                require(self.mode != CheckMode::Dfid)?;
                 builds.incomplete(&mut self.index, occurrence)?;
                 fault.admit(constraint.context())?;
                 require(self.mode.succ_order().contains(&constraint.step()))?;
@@ -449,7 +447,11 @@ impl<'a> AdmissionContext<'a> {
             unchecked == 0
                 || matches!(
                     end,
-                    Some(ExpansionFault::Check(_) | ExpansionFault::SuccessorUnassigned { .. })
+                    Some(
+                        ExpansionFault::Check(_)
+                            | ExpansionFault::Constraint { .. }
+                            | ExpansionFault::SuccessorUnassigned { .. }
+                    )
                 ),
         )?;
         ExpansionDelta::from_visit(

@@ -619,7 +619,8 @@ impl<P: Spec> Expansion<'_, P> {
                     slot: b.slot, copies: b.copies, outcome: b.outcome, state: &b.state, cursor: &b.cursor,
                 });
                 if checked.is_err() && let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
-                    *unchecked += left;
+                    let copies = if matches!(b.outcome, BuildOutcome::Failed { .. }) { b.copies - 1 } else { 0 };
+                    *unchecked += left + u64::from(copies);
                 }
                 checked?;
             }
