@@ -2001,17 +2001,12 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
         ("ViewMerge_SetCupWrongType", Decline::Interned),
         ("ViewMerge_SubsetWrongType", Decline::Interned),
     ];
-    const EXPECTED_STOPPED: &[&str] = &[
-        "InNextPrimed_BigUnionNonSetWrongType",
-        "InNextPrimed_BigUnionWrongType",
-        "PrunedConstraint_BigUnionNonSetWrongType",
-        "PrunedConstraint_BigUnionWrongType",
-    ];
+    const EXPECTED_STOPPED: &[&str] = &[];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, KNOWN_MASTER_BUG_PROBES);
         stats.assert_exact("known_master_bugs", EXPECTED_DECLINED, EXPECTED_STOPPED);
-        assert_eq!(stats.compiled_agreed, 32);
+        assert_eq!(stats.compiled_agreed, 36);
     });
 }
 

@@ -54,6 +54,13 @@ impl<'a> Spec<'a> {
         let mut factors = Vec::with_capacity(parts.len());
         let mut count = 1usize;
         for part in parts {
+            let no_one_value = |part: &SetVal<'a>| matches!(part, SetVal::Listed(_));
+            if no_one_value(part) || matches!(part, SetVal::Doubtful(set) if no_one_value(set)) {
+                return mixed(
+                    id,
+                    "a function domain product with a factor no one value holds".into(),
+                );
+            }
             let (factor, size) = if let SetVal::Interval(lo, hi) = part
                 && let (Some(lo), Some(hi)) = (static_int(lo), static_int(hi))
             {
