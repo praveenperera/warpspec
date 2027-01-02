@@ -166,14 +166,15 @@ impl<'p> Machine<'p> {
         Ok(true)
     }
 
-    pub(super) fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    /// The value of `e` by its form, which may be a [`Value::Misread`]
+    pub(super) fn node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if !cx.primed && matches!(cx.next, St::None) && self.starts_closure_scope(e) {
             return self.scoped_predicate(env, cx, || self.eval_node(e, env, cx));
         }
         if self.can_enter_recursive(e, env)
             && let Some(entry) = self.recursive_entry(e, env, cx)?
         {
-            return self.eval(entry.body, &entry.env, entry.state.context(cx));
+            return self.held(entry.body, &entry.env, entry.state.context(cx));
         }
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.prog.literal(l)),
@@ -208,14 +209,14 @@ impl<'p> Machine<'p> {
                             .missing_variable(self.prog.fresh_name(v.slot), "'")
                     })
                 }
-                _ => self.eval(&v.sub, env, cx),
+                _ => self.held(&v.sub, env, cx),
             },
             ExprKind::Prime(x) => {
                 if cx.primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
                 }
                 let pcx = cx.primed();
-                self.eval(x, env, &pcx)
+                self.held(x, env, &pcx)
             }
             ExprKind::Call(id, args) => self.call_global(*id, args, env, cx),
             ExprKind::CallLocal(s, args) => {
@@ -309,13 +310,13 @@ impl<'p> Machine<'p> {
             }
             ExprKind::Label(_) | ExprKind::If(..) | ExprKind::Case(..) | ExprKind::Let(..) => {
                 match self.branch(e, env, cx)? {
-                    Branch::Into { expr, env: None } => self.eval(expr, env, cx),
+                    Branch::Into { expr, env: None } => self.held(expr, env, cx),
                     Branch::Into {
                         expr,
                         env: Some(env),
                     } => {
                         let _lazy = self.enter_lazy();
-                        let result = self.eval(expr, &env, cx);
+                        let result = self.held(expr, &env, cx);
                         drop(env);
                         result
                     }
@@ -402,7 +403,7 @@ impl<'p> Machine<'p> {
             ExprKind::Record(fs) => {
                 let fs = fs
                     .iter()
-                    .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
+                    .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.held(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
                 Ok(self.literal(Value::written_record(fs, self.budget())?))
             }
@@ -481,7 +482,7 @@ impl<'p> Machine<'p> {
             ExprKind::Tuple(xs) => {
                 let xs = xs
                     .iter()
-                    .map(|x| self.eval(x, env, cx))
+                    .map(|x| self.held(x, env, cx))
                     .collect::<R<Vec<_>>>()?;
                 Ok(self.literal(Value::seq(xs, self.budget())?))
             }

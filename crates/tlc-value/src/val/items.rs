@@ -44,15 +44,19 @@ impl<T> Items<T> {
 
     /// Copy entries with an unchanged domain, in the order these are held in with a
     /// normalization state of their own (see [`Order::copied`])
-    pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
+    pub fn updated<U: Part>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
         assert_eq!(self.len(), entries.len());
-        b.entries(entries, self.order().copied())
+        Ok(b.entries(entries, self.order().copied())?.noting_misread())
     }
 
     /// [`Self::updated`] where only the entry at storage position `slot` has a new value
-    pub fn updated_at(&self, slot: usize, entries: Vec<T>, b: Budget<'_>) -> R<Self> {
+    pub fn updated_at(&self, slot: usize, entries: Vec<T>, b: Budget<'_>) -> R<Self>
+    where
+        T: Part,
+    {
         assert_eq!(self.len(), entries.len());
-        b.entries(entries, self.order().copied_replacing(slot))
+        Ok(b.entries(entries, self.order().copied_replacing(slot))?
+            .noting_misread())
     }
 
     /// No entries
@@ -88,6 +92,15 @@ impl<T> Items<T> {
 }
 
 impl<T: Part> Items<T> {
+    /// These entries of a new sequence, record or function, each [`Value::Misread`] among them
+    /// noted, so that only what looks into the entries stops on it
+    pub(crate) fn noting_misread(self) -> Self {
+        if self.0.iter().any(Part::part_misread) {
+            self.0.mark_misread();
+        }
+        self
+    }
+
     /// The entries' structural hash, kept once computed
     pub fn content_hash(&self) -> u64 {
         self.0.content_hash()
@@ -147,7 +160,7 @@ impl<T: Part> std::ops::Deref for Items<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        T::read(self.order());
+        T::look_into(&self.0);
         &self.0
     }
 }

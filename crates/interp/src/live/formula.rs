@@ -240,7 +240,7 @@ fn is_concrete_key(v: &Value) -> bool {
         Value::Fun(ps, _) => ps
             .iter()
             .all(|(k, x)| is_concrete_key(k) && is_concrete_key(x)),
-        Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Lazy(_) | Value::LazyFun(_) | Value::Misread(_) => false,
     }
 }
 

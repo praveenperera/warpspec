@@ -179,7 +179,9 @@ pub(crate) fn fun_in_order(
     let n = kv.len();
     if consecutive_from(1) {
         return Ok(Value::Seq(
-            budget.entries_from(n, kv.into_iter().map(|(_, v)| v), order)?,
+            budget
+                .entries_from(n, kv.into_iter().map(|(_, v)| v), order)?
+                .noting_misread(),
             dom,
         ));
     }
@@ -197,14 +199,14 @@ pub(crate) fn fun_in_order(
             }),
             order,
         )?;
-        return Ok(Value::Rec(fields, RecordForm::Function));
+        return Ok(Value::Rec(fields.noting_misread(), RecordForm::Function));
     }
     let dom = match (dom, &kv[0].0) {
         (Dom::Interval, Value::Int(lo)) if consecutive_from(*lo) => Dom::Interval,
         (Dom::Unbuilt, _) => Dom::Unbuilt,
         _ => Dom::Listed,
     };
-    Ok(Value::Fun(budget.entries(kv, order)?, dom))
+    Ok(Value::Fun(budget.entries(kv, order)?.noting_misread(), dom))
 }
 
 /// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval is

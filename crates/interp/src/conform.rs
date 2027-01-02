@@ -1388,6 +1388,7 @@ fn matches_obs(st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<bool> {
 fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
     let decode = |v: &Value| actual(v, budget);
     Ok(match v {
+        Value::Misread(m) => decode(m.look())?,
         Value::Int(i) => Actual::Int(*i),
         Value::Bool(b) => Actual::Bool(*b),
         Value::Str(s) | Value::Model(s) => Actual::Text(s.as_str().to_owned()),

@@ -162,7 +162,7 @@ impl<'p> Machine<'p> {
                 Ok(joined)
             }
             BuiltinId::Append => {
-                let (s, x) = both()?;
+                let (s, x) = (ev(0)?, self.held(&args[1], env, cx)?);
                 self.append(&s, x)
             }
             BuiltinId::Head => self.head(&ev(0)?),
@@ -216,7 +216,7 @@ impl<'p> Machine<'p> {
                 .map_err(|fault| self.leaves_method(fault.wrapped())),
             BuiltinId::TlcGet => self.tlc_get(self.tlc_get_key(args, env, cx)?, cx),
             BuiltinId::TlcSet => {
-                let (key, v) = both()?;
+                let (key, v) = (ev(0)?, self.held(&args[1], env, cx)?);
                 self.tlc_set(key, v)
             }
             BuiltinId::RandomElement => self.random_element(args, env, cx),

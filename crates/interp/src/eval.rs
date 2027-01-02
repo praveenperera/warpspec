@@ -15,6 +15,7 @@ mod made;
 mod member_of;
 mod members;
 mod memo;
+mod misread;
 mod node;
 mod op_cache;
 mod passed;
@@ -88,6 +89,8 @@ pub(crate) struct Machine<'p> {
     pub(crate) search: SearchView,
     pub(crate) startup: StartupState,
     pub(crate) lazy: LazyArena<'p>,
+    /// How the operands of the operator being evaluated are read, where a record may be misread
+    readings: misread::Readings,
     pub(crate) tlc_cache: TlcCache,
     constant_invariants: passed::ConstantInvariants,
     /// Whether a builtin with an effect or a varying value may run where it is evaluated
@@ -154,6 +157,7 @@ impl<'p> Machine<'p> {
             search: SearchView::default(),
             startup: StartupState::default(),
             lazy: LazyArena::default(),
+            readings: Default::default(),
             tlc_cache: TlcCache::default(),
             constant_invariants: passed::ConstantInvariants::new(prog),
             effects: Cell::new(Effects::Run),
@@ -253,21 +257,5 @@ impl<'p> Machine<'p> {
         self.eval(e, env, cx)?
             .as_bool()
             .inspect_err(|f| self.raised_here(f))
-    }
-
-    /// The value of `e`
-    pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        // Tool.eval passes the target's control to every operand, including Java
-        // arguments. Only the target of an application adds KeepLazy
-        let result = self.frame(e, || {
-            if self.lazy.keep.get() {
-                self.eval_component(e, env, cx)
-            } else {
-                let _g = self.enter()?;
-                self.eval_node(e, env, cx)
-            }
-        });
-        self.prog.check_order().map_err(Fault::unsupported)?;
-        result
     }
 }

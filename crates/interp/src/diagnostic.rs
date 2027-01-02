@@ -352,14 +352,18 @@ pub(crate) fn is_built_function(v: &Value) -> bool {
         | Value::Model(_)
         | Value::Set(_)
         | Value::Lazy(_)
-        | Value::LazyFun(_) => false,
+        | Value::LazyFun(_)
+        | Value::Misread(_) => false,
     }
 }
 
 /// Whether neither `v` nor any part of it can hold a source: TLC's evaluator gives one to the
 /// tuples, records and sets it builds, and none to a function
 fn holds_no_source(v: &Value) -> bool {
-    is_scalar(v) || is_built_function(v) && parts_hold_no_source(v)
+    match v {
+        Value::Misread(m) => m.readings().into_iter().all(holds_no_source),
+        v => is_scalar(v) || is_built_function(v) && parts_hold_no_source(v),
+    }
 }
 
 /// Whether no part of `v` can hold a source, whatever `v` itself does
@@ -372,6 +376,7 @@ fn parts_hold_no_source(v: &Value) -> bool {
             .iter()
             .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
         Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Misread(m) => m.readings().into_iter().all(parts_hold_no_source),
     }
 }
 
@@ -413,6 +418,7 @@ fn tracked_without_source(v: &Value) -> bool {
             Value::Fun(kv, _) => kv
                 .iter()
                 .all(|(k, x)| tracked_without_source(k) && tracked_without_source(x)),
+            Value::Misread(m) => m.readings().into_iter().all(tracked_without_source),
             Value::Lazy(_) | Value::LazyFun(_) => false,
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         }
@@ -460,6 +466,7 @@ pub(crate) fn compared_through_source(a: &Value, b: &Value, budget: Budget<'_>) 
 fn formats_without_source(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Misread(m) => formats_without_source(m.look()),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
         Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| formats_without_source(x)),
         Value::Fun(kv, _) => kv
@@ -818,6 +825,11 @@ impl Machine<'_> {
 
     /// Runs `run`, part of a VIEW, on values that hold no source, so its error is raised where
     /// it is
+    /// Runs `run` again where TLC evaluates once, so it pushes no frame
+    pub(crate) fn silently<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.with_sources(ValueSources::None, run)
+    }
+
     fn unsourced<T>(&self, run: impl FnOnce() -> R<T>) -> R<T> {
         self.with_sources(ValueSources::None, run).map_err(|fault| {
             let fault = match fault {
@@ -1181,6 +1193,9 @@ impl Machine<'_> {
                 Value::Fun(kv, _) => kv.iter().all(|(k, x)| {
                     self.converts_without_source(k) && self.converts_without_source(x)
                 }),
+                Value::Misread(m) => {
+                    (m.readings().into_iter()).all(|x| self.converts_without_source(x))
+                }
                 Value::Bool(_)
                 | Value::Int(_)
                 | Value::Str(_)

@@ -255,6 +255,7 @@ pub fn holds_unsized(v: &Value, budget: Budget<'_>) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
+        Value::Misread(m) => holds(m.look()),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds),
         Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds(x)),
         Value::Fun(kv, _) => kv.iter().any(|(k, x)| holds(k) || holds(x)),

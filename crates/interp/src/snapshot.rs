@@ -230,12 +230,12 @@ fn constant_form(value: &Value) -> ConstantForm {
 fn lists_every_set(value: &Value) -> bool {
     match value {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(lists_every_set),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().all(lists_every_set),
         Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| lists_every_set(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .all(|(k, x)| lists_every_set(k) && lists_every_set(x)),
-        Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Fun(kv, _) => {
+            (kv.stored().iter()).all(|(k, x)| lists_every_set(k) && lists_every_set(x))
+        }
+        Value::Lazy(_) | Value::LazyFun(_) | Value::Misread(_) => false,
     }
 }
 

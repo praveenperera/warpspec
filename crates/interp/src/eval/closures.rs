@@ -355,13 +355,14 @@ impl Reachable<'_> {
         self.walked += 1;
         match v {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+            Value::Misread(m) => self.values(m.readings().into_iter()),
             Value::LazyFun(id) => {
                 self.mark(Handle::Function(*id));
                 Ok(())
             }
             Value::Seq(xs, _) | Value::Set(xs) => {
                 if self.first_items(xs)? {
-                    self.values(xs.iter())?;
+                    self.values(xs.stored().iter())?;
                 }
                 Ok(())
             }
@@ -373,7 +374,7 @@ impl Reachable<'_> {
             }
             Value::Fun(kv, _) => {
                 if self.first_items(kv)? {
-                    for (k, v) in kv.iter() {
+                    for (k, v) in kv.stored() {
                         self.value(k)?;
                         self.value(v)?;
                     }

@@ -125,7 +125,7 @@ impl Items<(Value, Value)> {
     pub fn lookup_slot(&self, key: &Value, b: Budget<'_>) -> R<Option<usize>> {
         Search {
             snapshot: self.order().visiting(),
-            key: |i: usize| Cow::Borrowed(&self[i].0),
+            key: |i: usize| Cow::Borrowed(&self.stored()[i].0),
             arg: key,
             budget: b,
         }
@@ -309,6 +309,7 @@ impl Value {
             Self::Lazy(l) if matches!(**l, Lazy::Any) => Top::Any,
             Self::Set(_) | Self::Lazy(_) => Top::Set,
             Self::Seq(..) | Self::Rec(..) | Self::Fun(..) | Self::LazyFun(_) => Top::Fcn,
+            Self::Misread(m) => m.look().top(),
         }
     }
 
@@ -486,6 +487,7 @@ impl Value {
             Self::Bool(x) => x.hash(state),
             Self::Int(x) => x.hash(state),
             Self::Str(x) | Self::Model(x) => x.hash(state),
+            Self::Misread(m) => m.look().hash_runtime_identity(state),
             Self::Set(xs) | Self::Seq(xs, _) => {
                 xs.len().hash(state);
                 for x in xs.snapshot_iter() {

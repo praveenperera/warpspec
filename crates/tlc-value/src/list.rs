@@ -25,9 +25,19 @@ pub trait Part {
     fn part_needs_fp(&self) -> bool {
         false
     }
-    /// Notes that the parts of a list TLC holds in `order` are read, where that can matter
+    /// Whether the part is itself a [`crate::Value::Misread`]
     #[inline(always)]
-    fn read(_order: &crate::order::Order) {}
+    fn part_misread(&self) -> bool {
+        false
+    }
+
+    /// Notes that the parts of `list` are looked into, where an answer may not rest on them
+    #[inline(always)]
+    fn look_into(_list: &List<Self>)
+    where
+        Self: Sized,
+    {
+    }
 }
 
 /// A shared, immutable list of parts: one allocation holding a header and the parts after
@@ -64,6 +74,8 @@ struct Header {
     needs_fp: Cell<Flag>,
     // a literal the call-stack tool made can be a part deep inside a function
     sourced: Cell<Flag>,
+    /// Whether a part is a [`crate::Value::Misread`] itself
+    misread: Cell<bool>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -128,6 +140,7 @@ impl<T> List<T> {
                 model: Cell::new(Flag::Unknown),
                 needs_fp: Cell::new(Flag::Unknown),
                 sourced: Cell::new(Flag::Unknown),
+                misread: Cell::new(false),
             });
         }
         Some(ptr)
@@ -489,8 +502,20 @@ impl<T> List<T> {
     }
 
     /// The order TLC holds the parts in
+    #[inline]
     pub(crate) fn order(&self) -> &crate::order::Order {
         self.header().order.get()
+    }
+
+    /// Whether a part is a [`crate::Value::Misread`] itself, as [`Self::mark_misread`] said
+    #[inline]
+    pub(crate) fn holds_misread(&self) -> bool {
+        self.header().misread.get()
+    }
+
+    /// Notes that a part is a [`crate::Value::Misread`]
+    pub(crate) fn mark_misread(&self) {
+        self.header().misread.set(true);
     }
 
     /// This freshly built list, held in `order`

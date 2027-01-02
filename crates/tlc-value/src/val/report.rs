@@ -26,6 +26,7 @@ pub fn may_print_described(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
         Value::LazyFun(_) | Value::Lazy(_) => true,
+        Value::Misread(m) => may_print_described(m.look()),
         Value::Set(xs) => {
             is_consecutive(xs)
                 || is_power_set(xs)
@@ -107,9 +108,10 @@ fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
         Value::LazyFun(_) => matches!(query, LazyQuery::Opaque),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains),
+        Value::Misread(m) => m.either(contains),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().any(contains),
         Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| contains(x)),
-        Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
+        Value::Fun(kv, _) => (kv.stored().iter()).any(|(k, x)| contains(k) || contains(x)),
         Value::Lazy(l) => match &**l {
             Lazy::Union(_) if matches!(query, LazyQuery::UnlistedUnion) && is_unlisted(l) => true,
             Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => contains(s),
@@ -164,6 +166,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
         Value::LazyFun(_) => Err(opaque()),
+        Value::Misread(m) => check_diagnostic(m.look()),
         Value::Set(xs) => {
             // staged sets may have been ordered structurally, without TLC's
             // type checks. Printing them forces comparisons, even inside Seq
@@ -223,6 +226,7 @@ pub fn tlc_prints(v: &Value, budget: Budget<'_>) -> bool {
     let all = |xs: &[&Value]| xs.iter().all(|x| tlc_prints(x, budget));
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Misread(m) => tlc_prints(m.look(), budget),
         // `FcnLambdaValue.toString` catches any failure in `toFcnRcd().toString()` and falls
         // back to `params.toString()`, which prints each domain set
         Value::LazyFun(id) => budget
@@ -284,11 +288,12 @@ pub fn holds_unsorted(v: &Value) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unsorted),
+        Value::Misread(m) => m.either(holds_unsorted),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().any(holds_unsorted),
         Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| holds_unsorted(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| holds_unsorted(k) || holds_unsorted(x)),
+        Value::Fun(kv, _) => {
+            (kv.stored().iter()).any(|(k, x)| holds_unsorted(k) || holds_unsorted(x))
+        }
         Value::Lazy(l) => match &**l {
             Lazy::Unreduced(_, _, Origin::Enum) => l
                 .sorted_literal()
@@ -321,6 +326,7 @@ fn listing_failure<'a, T>(v: &'a Value, check: &impl Fn(&'a LazySet) -> Option<T
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             None
         }
+        Value::Misread(m) => visit(m.look()),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(visit),
         Value::Rec(fs, _) => fs.stored().iter().find_map(|(_, x)| visit(x)),
         Value::Fun(kv, _) => kv.iter().find_map(|(k, x)| visit(k).or_else(|| visit(x))),

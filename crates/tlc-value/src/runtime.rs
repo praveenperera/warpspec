@@ -147,6 +147,7 @@ impl Value {
             Self::Int(_) => C::Int,
             Self::Str(_) => C::String,
             Self::Model(_) => C::Model,
+            Self::Misread(m) => m.look().runtime_class(),
             Self::Seq(_, Dom::Tuple) => C::Tuple,
             Self::Rec(_, RecordForm::Record) => C::Record,
             Self::Rec(xs, RecordForm::Function) if xs.order().is_unbuilt() => C::FcnLambda,
@@ -268,7 +269,7 @@ impl Value {
     ) -> R<Self> {
         if fields.len() <= 1 {
             return Ok(Self::Rec(
-                b.entries(fields, Order::Sorted)?,
+                b.entries(fields, Order::Sorted)?.noting_misread(),
                 RecordForm::Record,
             ));
         }
@@ -283,7 +284,10 @@ impl Value {
         let slots = Slots::invert(&indices, b)?;
         let sorted = b.collect(indices.into_iter().map(|i| fields[i].clone()))?;
         let order = order(slots, &sorted);
-        Ok(Self::Rec(b.entries(sorted, order)?, RecordForm::Record))
+        Ok(Self::Rec(
+            b.entries(sorted, order)?.noting_misread(),
+            RecordForm::Record,
+        ))
     }
 
     /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
@@ -352,7 +356,8 @@ impl Value {
             | Self::Model(_)
             | Self::Set(_)
             | Self::LazyFun(_)
-            | Self::Lazy(_) => None,
+            | Self::Lazy(_)
+            | Self::Misread(_) => None,
         }
     }
 
@@ -385,10 +390,11 @@ impl Value {
             return true;
         }
         match self {
-            Self::Set(xs) | Self::Seq(xs, _) => xs.iter().any(Self::contains_mutable_order),
+            Self::Set(xs) | Self::Seq(xs, _) => {
+                xs.stored().iter().any(Self::contains_mutable_order)
+            }
             Self::Rec(fs, _) => fs.stored().iter().any(|(_, v)| v.contains_mutable_order()),
-            Self::Fun(kv, _) => kv
-                .iter()
+            Self::Fun(kv, _) => (kv.stored().iter())
                 .any(|(k, v)| k.contains_mutable_order() || v.contains_mutable_order()),
             Self::Lazy(l) => match &**l {
                 Lazy::Perms(base) | Lazy::Subset(base) | Lazy::Union(base) | Lazy::Seq(base) => {
@@ -425,6 +431,7 @@ impl Value {
             Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
                 false
             }
+            Self::Misread(m) => m.either(Self::contains_mutable_order),
         }
     }
 
@@ -433,17 +440,18 @@ impl Value {
     fn has_shared_mutable_order(&self) -> bool {
         match self {
             Self::Set(_) | Self::Lazy(_) => self.contains_mutable_order(),
-            Self::Seq(xs, _) => xs.iter().any(Self::has_shared_mutable_order),
+            Self::Seq(xs, _) => xs.stored().iter().any(Self::has_shared_mutable_order),
             Self::Rec(fs, _) => fs
                 .stored()
                 .iter()
                 .any(|(_, v)| v.has_shared_mutable_order()),
-            Self::Fun(kv, _) => kv.iter().any(|(k, v)| {
+            Self::Fun(kv, _) => kv.stored().iter().any(|(k, v)| {
                 (kv.len() > 1 && k.contains_mutable_order()) || v.has_shared_mutable_order()
             }),
             Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
                 false
             }
+            Self::Misread(m) => m.either(Self::has_shared_mutable_order),
         }
     }
 
@@ -522,6 +530,7 @@ impl Value {
                 Shown::Opaque => {}
             },
             Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) => {}
+            Self::Misread(m) => visit(m.look())?,
         }
         Ok(changed)
     }
