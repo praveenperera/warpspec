@@ -155,6 +155,10 @@ PREBUILT_CONSUMER_PARTS = frozenset({"cli", "cache_eviction", "check", "tlc", "s
 # fuzz_diff.rs)
 XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 
+# the contract suites that take less than a few seconds, by package
+RATCHETS = {"warpspec-gen": ("gpu_eligibility_ratchet", "refusal_neighbors"),
+            "warpspec-interp": ("metamorphic_laws",)}
+
 # what `xtask verify kept-tests` reads besides the tests and their manifests
 KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "specs/regress/manifest.json")
 
@@ -801,19 +805,18 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
 
 
 def ratchet_checks(claim: Claim | None) -> Iterator[Check]:
-    """The sub-second contract suites of the packages a change builds into, all without a claim"""
-    def built(package: str) -> bool:
-        return claim is None or package in claim.linked or Target(package, None) in claim.whole
+    """The sub-second contract suites of the packages a change builds into, all without a claim
 
-    def check(name: str, crate: str, suite: str) -> Check:
-        return Check(name, f"crates/{crate}/tests/{suite}", (
-            "cargo", "test", "--locked", *profile_args(), "-p", f"warpspec-{crate}", "--test", suite))
-
-    if built("warpspec-gen"):
-        yield check("gpu-ratchet", "gen", "gpu_eligibility_ratchet")
-        yield check("refusal-ratchet", "gen", "refusal_neighbors")
-    if built("warpspec-interp"):
-        yield check("metamorphic-ratchet", "interp", "metamorphic_laws")
+    They share one command, since cargo gives shared dependencies the features of the packages it
+    builds together: a command for each package would compile most of the workspace again.
+    """
+    suites = {package: names for package, names in RATCHETS.items()
+              if claim is None or package in claim.linked or Target(package, None) in claim.whole}
+    if suites:
+        yield Check("ratchets", ", ".join(f"crates/{package.removeprefix('warpspec-')}" for package in suites), (
+            "cargo", "test", "--locked", "--no-fail-fast", *profile_args(),
+            *(arg for package in suites for arg in ("-p", package)),
+            *(arg for names in suites.values() for suite in names for arg in ("--test", suite))))
 
 
 def quick_checks(workspace: Workspace, changed: set[str]) -> Iterator[Check]:
@@ -1920,8 +1923,7 @@ def fast_local(argv: list[str]) -> None:
         stamp.unlink(missing_ok=True)
         valid = run_checks([preflight])
         if not valid:
-            checks = [c for c in checks if c.name not in {"slice", "test", "audit", "fast-audit",
-                                                          "gpu-ratchet", "metamorphic-ratchet"}]
+            checks = [c for c in checks if c.name not in {"slice", "test", "audit", "fast-audit", "ratchets"}]
         passed = run_checks(checks) and valid
         if valid:
             require_answer(paths, found, checks)

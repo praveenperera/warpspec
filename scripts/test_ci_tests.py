@@ -299,13 +299,12 @@ class FastLocal(unittest.TestCase):
         ])
         self.assertEqual([c.command[2:] for c in checks if c.name == "audit"],
                          [("audit-modules", "lazy_apply", "membership")])
-        self.assertIn("gpu-ratchet", [c.name for c in checks])
-        self.assertIn("metamorphic-ratchet", [c.name for c in checks])
+        self.assertIn("ratchets", [c.name for c in checks])
         # a file that reaches every job must not hide the contracts of the source beside it
-        wide = {c.name for c in ci.impact({"docs/schema/check-v1.json", "crates/gen/src/act.rs"})}
-        self.assertLessEqual({"gpu-ratchet", "refusal-ratchet", "metamorphic-ratchet"}, wide)
+        wide = [c for c in ci.impact({"docs/schema/check-v1.json", "crates/gen/src/act.rs"}) if c.name == "ratchets"]
+        self.assertEqual([c.owner for c in wide], ["crates/gen, crates/interp"])
         script = {c.name for c in ci.impact({"scripts/ci_tests.py"})}
-        self.assertFalse({name for name in script if name.endswith("-ratchet")})
+        self.assertFalse({name for name in script if name == "ratchets"})
         quick = list(ci.impact({
             "crates/host/tests/model_abi.rs",
             "crates/gen/src/pipeline/specialize.rs",
@@ -1083,6 +1082,22 @@ class Impact(unittest.TestCase):
         self.assertEqual(tested, {names[f"crates/{crate}/"] for crate in crates}
                          - {"warpspec-host"})
         self.assertLessEqual({"warpspec-cuda", "warpspec-metal"}, tested)
+
+    def test_the_contract_suites_share_one_build(self):
+        """Apart, the packages' features differ, and cargo compiles the crates they share twice"""
+        [everything] = ci.ratchet_checks(None)
+        self.assertEqual(everything.command[-10:], (
+            "-p", "warpspec-gen", "-p", "warpspec-interp", "--test", "gpu_eligibility_ratchet",
+            "--test", "refusal_neighbors", "--test", "metamorphic_laws"))
+        # one failed suite must not hide the others
+        self.assertIn("--no-fail-fast", everything.command)
+        for package, suites in ci.RATCHETS.items():
+            [alone] = ci.ratchet_checks(ci_impact.Claim(frozenset(), frozenset({package})))
+            self.assertEqual([arg for arg in alone.command if arg in {*ci.RATCHETS, *sum(ci.RATCHETS.values(), ())}],
+                             [package, *suites])
+            for suite in suites:
+                self.assertTrue((ci.ROOT / f"crates/{package.removeprefix('warpspec-')}/tests/{suite}.rs").is_file())
+        self.assertEqual([*ci.ratchet_checks(ci_impact.Claim(frozenset(), frozenset()))], [])
 
 
 class RustcComparison(unittest.TestCase):
