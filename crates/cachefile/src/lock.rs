@@ -28,6 +28,15 @@ pub struct ExclusiveLock {
     _held: Held,
 }
 
+/// What taking a lock that may not exist gave
+pub enum ExistingHold {
+    /// No lock file is there, so nobody holds it. A foreign path, which no holder could have
+    /// opened, is no lock either
+    NoLock,
+    Busy,
+    Held(ExclusiveLock),
+}
+
 /// What stands at a lock path beneath a cache root
 #[derive(Debug)]
 pub(crate) enum ExistingLock {
@@ -66,10 +75,19 @@ impl CacheDir {
     /// Whether anyone holds the lock file `name` in this directory, without creating it. A
     /// missing lock is not held, nor is a foreign path, which no holder could have opened
     pub fn is_locked(&self, name: impl AsRef<Path>) -> io::Result<bool> {
-        match self.open_existing_lock(name.as_ref())? {
-            ExistingLock::Absent | ExistingLock::Foreign => Ok(false),
-            ExistingLock::Opened(file) => Ok(try_lock(file)?.is_none()),
-        }
+        Ok(matches!(self.try_lock_existing(name)?, ExistingHold::Busy))
+    }
+
+    /// Holds the lock file `name` in this directory exclusively if there is one, without
+    /// creating it or waiting
+    pub fn try_lock_existing(&self, name: impl AsRef<Path>) -> io::Result<ExistingHold> {
+        Ok(match self.open_existing_lock(name.as_ref())? {
+            ExistingLock::Absent | ExistingLock::Foreign => ExistingHold::NoLock,
+            ExistingLock::Opened(file) => match try_lock(file)? {
+                Some(lock) => ExistingHold::Held(lock),
+                None => ExistingHold::Busy,
+            },
+        })
     }
 
     pub(crate) fn open_or_create_lock(&self, name: &Path) -> io::Result<File> {

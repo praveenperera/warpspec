@@ -25,7 +25,7 @@ mod staged;
 mod tests;
 
 pub use dir::{CacheDir, ExistingDir};
-pub use lock::{ExclusiveLock, SharedLock};
+pub use lock::{ExclusiveLock, ExistingHold, SharedLock};
 pub use replace::Replace;
 pub use staged::{StagedFile, partial_of};
 
