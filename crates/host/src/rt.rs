@@ -621,12 +621,31 @@ pub(crate) fn start_level(depth: u64) {
 /// `row`, which expands a state for a depth-first search. What it printed goes where `cut` says
 /// that it left an action before its last successor, as the check then makes the row's effects
 pub(crate) fn cut_row<T>(row: impl FnOnce() -> T, cut: impl FnOnce(&T) -> bool) -> T {
-    let before = with_owner(|o| o.lines.len());
+    let before = LineMark::here();
     let row = row();
     if cut(&row) {
-        with_owner(|o| o.lines.truncate(before));
+        before.drop_later();
     }
     row
+}
+
+/// A place among the lines the search proposes, none in a search that has no effects
+pub(crate) struct LineMark(Option<usize>);
+
+impl LineMark {
+    pub(crate) fn here() -> Self {
+        Self(thread(|t| match &t.authority {
+            Authority::Owner(owner) => Some(owner.lines.len()),
+            Authority::None | Authority::Reader(_) => None,
+        }))
+    }
+
+    /// Drops the lines proposed after it
+    pub(crate) fn drop_later(self) {
+        if let Some(lines) = self.0 {
+            with_owner(|o| o.lines.truncate(lines));
+        }
+    }
 }
 
 /// Expands a state for a search that takes the checks of a successor as `taking` says, not as the

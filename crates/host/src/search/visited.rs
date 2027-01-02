@@ -55,14 +55,15 @@ pub(crate) enum Admitted {
 #[must_use = "finish the admission before continuing the search"]
 pub(super) enum Pending {
     Stored(Admitted),
-    PastSlots,
+    /// It has no slot. Its checks still run, as a failure found there is an answer
+    PastSlots { before_checks: crate::rt::LineMark },
 }
 
 impl Pending {
     pub(super) fn admission(&self) -> Admitted {
         match self {
             Self::Stored(admitted) => *admitted,
-            Self::PastSlots => Admitted::New,
+            Self::PastSlots { .. } => Admitted::New,
         }
     }
 
@@ -70,11 +71,15 @@ impl Pending {
         self.admission()
     }
 
-    /// A passing state needs a slot before the search can take another step
+    /// A passing state needs a slot before the search can take another step. TLC checks a state
+    /// it has put in the set, so the lines its checks printed go where there was no slot
     pub(super) fn finish(self) -> Result<(), IndexStop> {
         match self {
             Self::Stored(_) => Ok(()),
-            Self::PastSlots => Err(IndexStop::PastSlots),
+            Self::PastSlots { before_checks } => {
+                before_checks.drop_later();
+                Err(IndexStop::PastSlots)
+            }
         }
     }
 }
@@ -86,7 +91,7 @@ impl<P: Spec> Discoveries<P> {
             Err(IndexStop::PastSlots) => {
                 // the key already has its discovery number. Keep its state for replay, too
                 self.states.push(&state)?;
-                Ok(Pending::PastSlots)
+                Ok(Pending::PastSlots { before_checks: crate::rt::LineMark::here() })
             }
             Err(stop) => Err(stop),
         }
