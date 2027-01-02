@@ -241,16 +241,11 @@ fn full_stops_halts_level_cleanly_under_symmetry_view_and_runtime() {
                 assert_table_full(&format!("{name} {b} t={threads}"), code, &v, full);
             }
             if name == "SymTblDl" && forced(b) {
+                // y's proven bound keeps its 7 bits past a narrower --int-bits
                 let (code, v) =
                     check_threads(spec, conf, b, "1", &["--no-auto-widen", "--int-bits", "5"]);
-                assert_eq!(code, Some(1), "{name} {b}: {v}");
-                assert_eq!(v["error"]["kind"], "encoding_overflow", "{name} {b}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "int", "{name} {b}: {v}");
-                assert_eq!(v["error"]["cause"]["at"], "y", "{name} {b}: {v}");
-                assert!(
-                    v["trace"].is_null() && v["violation"].is_null(),
-                    "{name} {b}: {v}"
-                );
+                assert_eq!(code, Some(12), "{name} {b}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{name} {b}: {v}");
             }
             // without --slots the same spec finds TLC's Inv violation cleanly
             let (code, v) = check_threads(spec, conf, b, "1", &[]);

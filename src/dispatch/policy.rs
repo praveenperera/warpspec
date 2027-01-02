@@ -8,11 +8,7 @@ use crate::{progress, report, request::Cpu};
 use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
 use warpspec_abi::TrapClass;
-use warpspec_gen::pipeline::{
-    DeclineReason,
-    lower::LowerError,
-    types::{GenerationLimit, LimitSource},
-};
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError, types::GenerationLimit};
 use warpspec_interp::{LiveEffects, ReadyRun, Stop};
 
 type Outcome = Result<Completion, Stop>;
@@ -237,8 +233,7 @@ impl Policy {
                     return AfterDecline::Stop(Err(Stop::Limit(stop.to_string())));
                 }
             },
-            DeclineReason::Encoding { .. }
-            | DeclineReason::Budget { .. }
+            DeclineReason::Budget { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
             | DeclineReason::StateArithmetic
@@ -259,22 +254,10 @@ impl Policy {
         }
     }
 
-    /// The stop of a model past a limit that no other engine may answer past: an encoding the
-    /// command line asked for, or that nothing else may replace, and a requested budget
+    /// The stop of a model past a budget the command line set, which no other engine may
+    /// answer past
     pub(super) fn limited(self, reason: &DeclineReason) -> Option<Outcome> {
         match reason {
-            DeclineReason::Encoding { name, limit } => {
-                let stands = match limit.source() {
-                    LimitSource::Requested => true,
-                    LimitSource::Default => self.may_interpret().is_none(),
-                };
-                stands.then(|| {
-                    Ok(Completion::Encoding {
-                        name: name.clone(),
-                        limit: limit.clone(),
-                    })
-                })
-            }
             DeclineReason::Budget { limit, .. } => match limit {
                 GenerationLimit::Requested(_) => Some(Err(Stop::Limit(reason.to_string()))),
                 GenerationLimit::Automatic(_) => None,

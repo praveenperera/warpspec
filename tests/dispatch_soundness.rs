@@ -428,80 +428,96 @@ fn aliases_cannot_reconstruct_string_ranks_from_a_partial_trace() {
     }
 }
 
+/// Nothing proves a bound of these variables, so a value outgrows the room a flag or a default
+/// gives it. The default check goes on to the interpreter, whoever chose the room, and only a
+/// forced engine or compiled storage stops. TLC reaches each violation and each total
 #[test]
-fn automatic_search_can_leave_a_default_layout_but_never_a_requested_limit() {
-    for (body, cfg, flag, kind, totals) in [
+fn automatic_search_leaves_a_layout_that_an_open_bound_outgrows() {
+    for (body, cfg, flag, exit, totals) in [
         (
-            r"EXTENDS Naturals, FiniteSets
-VARIABLE s
-Init == s = {}
-Next == s' = {i * 100000 : i \in 1..17}
-Inv == Cardinality(s) <= 17",
-            "INVARIANT Inv",
-            "--set-cap",
-            "set_cap",
-            (2, 3, 2),
+            r"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 1
+Next == x + y < 81 /\ x' = y /\ y' = x + 2",
+            "CHECK_DEADLOCK FALSE",
+            ["--int-bits", "1"],
+            0,
+            (41, 41, 41),
         ),
         (
             r"EXTENDS Naturals, Sequences
-VARIABLE s
-Init == s = <<0,0,0,0,0,0,0,0,0,0,0,0>>
-Next == s' = Append(s, 1023)
-TypeOK == s \in Seq(0..1023)
-Cap == Len(s) <= 12",
-            "CONSTRAINT Cap\nINVARIANT TypeOK",
-            "--seq-words",
-            "seq_len",
-            (1, 2, 1),
+VARIABLES s, t
+Init == s = <<>> /\ t = <<>>
+Next == s' = Append(t, Len(s) % 4) /\ t' = Append(s, 3)
+Inv == Len(s) # 40",
+            "INVARIANT Inv",
+            ["--seq-words", "1"],
+            12,
+            (41, 41, 41),
         ),
         (
             r"EXTENDS Naturals
-VARIABLE x
-Init == x = 0
-Next == x < 100 /\ x' = x + 1",
-            "CHECK_DEADLOCK FALSE",
-            "--int-bits",
-            "int",
-            (101, 101, 101),
+VARIABLE s
+Init == s = {}
+Next == \E i \in 0..19 : (\A j \in s : j < i * 500) /\ (\A k \in 0..19 : k < i => k * 500 \in s)
+        /\ s' = s \cup {i * 500}
+TypeOK == s \subseteq 0..9999
+Inv == 19 * 500 \notin s",
+            "INVARIANT TypeOK Inv\nCHECK_DEADLOCK FALSE",
+            ["--set-cap", "1"],
+            12,
+            (21, 21, 21),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
-        for cpu in [AUTO_COLD, "auto"] {
-            let v = check(dir.path(), body, cfg, cpu, &["--no-auto-widen"], 0);
-            assert_eq!(v["cpu_backend"], "interp");
-            assert_eq!(counts(&v), totals);
+        let default_room = if flag[0] == "--seq-words" {
+            &flag[..]
+        } else {
+            &[]
+        };
+        for (cpu, flags) in [
+            (AUTO_COLD, &[][..]),
+            ("auto", &[]),
+            (AUTO_COLD, &flag),
+            ("auto", &flag),
+        ] {
+            let flags = [&["--no-auto-widen"][..], flags].concat();
+            let v = check(dir.path(), body, cfg, cpu, &flags, exit);
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(counts(&v), totals, "{v}");
         }
         for (cpu, flags) in [
-            ("jit", &[][..]),
-            ("rustc", &[]),
-            ("auto", &["--compact", "32"]),
-            ("auto", &["--spill", spill.to_str().unwrap()]),
-            ("auto", &[flag, "1"]),
-            (AUTO_COLD, &[flag, "1"]),
+            ("jit", default_room),
+            ("rustc", default_room),
+            ("jit", &flag),
+            ("auto", &["--compact", "32", flag[0], flag[1]]),
+            (
+                "auto",
+                &["--spill", spill.to_str().unwrap(), flag[0], flag[1]],
+            ),
         ] {
             let flags = [&["--no-auto-widen"][..], flags].concat();
             let v = check(dir.path(), body, cfg, cpu, &flags, 1);
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
-            assert_eq!(v["error"]["cause"]["kind"], kind, "{v}");
         }
     }
 }
 
 #[test]
-fn automatic_integer_overflow_reuses_startup_but_respects_explicit_limits() {
+fn automatic_integer_overflow_reuses_startup() {
     let body = r#"EXTENDS Naturals, TLC, CSV
-VARIABLE x
+VARIABLES x, y
 ASSUME PrintT("begin") /\ CSVWrite("%1$s", <<1>>, "events.csv")
-Init == x = 0
-Next == x < 40 /\ x' = x + 1
+Init == x = 0 /\ y = 1
+Next == x + y < 81 /\ x' = y /\ y' = x + 2
 Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")"#;
     let cfg = "CHECK_DEADLOCK FALSE\nPOSTCONDITION Post";
     for (cpu, flags, exit) in [
         (AUTO_COLD, &["--no-auto-widen"][..], 0),
+        (AUTO_COLD, &["--no-auto-widen", "--int-bits", "5"], 0),
         ("jit", &["--no-auto-widen"], 1),
         ("rustc", &["--no-auto-widen"], 1),
-        ("auto", &["--no-auto-widen", "--int-bits", "5"], 1),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let v = check(dir.path(), body, cfg, cpu, flags, exit);
@@ -516,7 +532,6 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
         } else {
             assert_eq!(v["prints"], json!([r#""begin""#]));
             assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["kind"], "int");
             assert_eq!(rows, "1\n");
         }
     }

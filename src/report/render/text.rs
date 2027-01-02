@@ -60,7 +60,6 @@ impl Render for Text<'_> {
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
             | StopCause::Config { .. }
-            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::FullTable(_) => None,

@@ -405,7 +405,6 @@ impl<'a> StopTranscript<'a> {
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
             | StopCause::Config { .. }
-            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::Overflow(_) => (self.startup, &[][..]),

@@ -11,7 +11,6 @@ use super::{
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
-use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
 
 /// What a report says of the check, with all of the run it may carry. Only an answer comes with
@@ -140,7 +139,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::Other
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
-        | StopCause::Encoding { .. }
         | StopCause::RunnerEncoding(_)
         | StopCause::Checks(_)
         | StopCause::Overflow(_)
@@ -160,15 +158,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         | StopCause::FullTable(_) => {}
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
-        StopCause::Encoding { name, limit } => {
-            let kind = match limit {
-                EncodingLimit::Integer { .. } => "int",
-                EncodingLimit::Sequence { .. } => "seq_len",
-                EncodingLimit::Set { .. } => "set_cap",
-            };
-            out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
-        }
         StopCause::RunnerEncoding(reason) => {
             out["error"]["invariant"] = Value::Null;
             out["error"]["cause"] = trap_cause(*reason);

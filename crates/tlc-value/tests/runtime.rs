@@ -946,7 +946,9 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
     // sorting one record in place would put the other's values under the wrong names where
     // TLC's Java built both on one array of names. Only that is refused: a print sorts a copy
     let (a, b) = (i.atom("a"), i.atom("b"));
-    let fields = |names: [&warpspec_sema::Atom; 2]| vec![(names[0].clone(), Int(1)), (names[1].clone(), Int(2))];
+    let fields = |names: [&warpspec_sema::Atom; 2]| {
+        vec![(names[0].clone(), Int(1)), (names[1].clone(), Int(2))]
+    };
     let shared = Value::shared_names_record(fields([&b, &a]), B).unwrap();
     assert!(matches!(
         shared.normalize_order_in(B),

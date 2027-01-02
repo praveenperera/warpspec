@@ -16,20 +16,13 @@ pub struct CompileOptions {
     pub set_cap: Option<u32>,
     /// Reserve an extra entry for a constrained sequence
     pub seq_cap_room: bool,
-    /// Refuse a proven width beyond the requested room rather than enlarge it
+    /// Give an open sequence fixed slots, which the search may overflow, where a handle to the
+    /// whole value would hold any length
     pub no_auto_widen: bool,
     /// Largest allowed generated model, in bytes
     pub max_code_bytes: Option<NonZeroU64>,
     /// Largest allowed number of core temporaries
     pub max_temps: Option<GenerationLimit>,
-}
-
-impl CompileOptions {
-    /// A probe without a layout cannot enforce a user-selected capacity.
-    pub fn locks_capacity(&self) -> bool {
-        self.no_auto_widen
-            && (self.int_bits.is_some() || self.seq_words.is_some() || self.set_cap.is_some())
-    }
 }
 
 /// How the runner consumes one parent's emitted successors
@@ -87,22 +80,6 @@ impl GenerationLimit {
     pub(super) fn ceiling(self) -> NonZeroU64 {
         match self {
             Self::Automatic(n) | Self::Requested(n) => n,
-        }
-    }
-}
-
-/// Who chose the compiled layout's capacity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LimitSource {
-    Requested,
-    Default,
-}
-
-impl LimitSource {
-    pub(super) fn of(capacity: Option<u32>) -> Self {
-        match capacity {
-            Some(_) => Self::Requested,
-            None => Self::Default,
         }
     }
 }

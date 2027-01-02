@@ -24,58 +24,7 @@ use warpspec_value::error::ResourceStop;
 pub use warpspec_abi::TrapReason;
 
 use super::core_ir::{CoreVal, FaultSiteId};
-use super::options::{GenerationLimit, LimitSource};
-
-/// A proved storage need beyond the room the caller permitted
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EncodingLimit {
-    /// Bits needed for a state integer
-    Integer {
-        bits: u32,
-        available: u32,
-        source: LimitSource,
-    },
-    /// Entries needed for a state sequence
-    Sequence {
-        len: u32,
-        available: u32,
-        source: LimitSource,
-    },
-    /// Members needed by a kept set
-    Set {
-        len: u32,
-        available: u32,
-        source: LimitSource,
-    },
-}
-
-impl EncodingLimit {
-    pub fn source(&self) -> LimitSource {
-        match self {
-            Self::Integer { source, .. }
-            | Self::Sequence { source, .. }
-            | Self::Set { source, .. } => *source,
-        }
-    }
-}
-
-impl fmt::Display for EncodingLimit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Integer {
-                bits, available, ..
-            } => {
-                write!(f, "needs {bits} integer bits, has {available}")
-            }
-            Self::Set { len, available, .. } => {
-                write!(f, "needs {len} set members, has {available}")
-            }
-            Self::Sequence { len, available, .. } => {
-                write!(f, "needs {len} sequence entries, has {available}")
-            }
-        }
-    }
-}
+use super::options::GenerationLimit;
 
 /// The resource measured against a generation limit
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,8 +55,6 @@ pub enum DeclineReason {
     IntegerWidth,
     /// A state check needs an arithmetic diagnostic absent from the invariant code
     StateArithmetic,
-    /// A named slot exceeds its fixed width before the search starts
-    Encoding { name: String, limit: EncodingLimit },
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
     /// caching (Class C)
     IdentitySensitive {
@@ -162,7 +109,6 @@ impl DeclineReason {
             | Self::InitialEvaluation
             | Self::IntegerWidth
             | Self::StateArithmetic
-            | Self::Encoding { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
@@ -203,7 +149,6 @@ impl fmt::Display for DeclineReason {
             Self::IntegerWidth => {
                 f.write_str("integer outside the compiled signed 32-bit representation")
             }
-            Self::Encoding { name, limit } => write!(f, "encoding overflow: {name} {limit}"),
             Self::IdentitySensitive { why, .. } => write!(f, "identity-sensitive: {why}"),
             Self::StartupAdmission { slot, err } => {
                 write!(f, "startup {slot} is not canonical: {err}")
@@ -288,7 +233,6 @@ impl DeclineReason {
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::StateArithmetic
-            | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::InternedHandle { .. }
@@ -399,7 +343,6 @@ impl Decline {
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
             | DeclineReason::StateArithmetic
-            | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnboundedRecursion { .. }

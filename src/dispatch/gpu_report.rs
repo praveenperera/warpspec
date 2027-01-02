@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::survey::{JavaOverride, OpId, OverrideEffect};
-use warpspec_gen::pipeline::types::{Budget, EncodingLimit};
+use warpspec_gen::pipeline::types::Budget;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
 };
@@ -409,8 +409,7 @@ impl Report<'_> {
             DeclineReason::DeviceLiveness(_) => return eligibility::compile_error(reason),
             DeclineReason::InternedHandle {
                 variable: Some((_, name)),
-            }
-            | DeclineReason::Encoding { name, .. } => places.variable(name),
+            } => places.variable(name),
             DeclineReason::IdentitySensitive { op: Some(op), .. }
             | DeclineReason::UnsupportedEffect { op: Some(op), .. } => {
                 let name = op_name(input, *op);
@@ -542,15 +541,6 @@ fn hint(reason: &DeclineReason) -> String {
         DeclineReason::Budget { what, size, .. } => match what {
             Budget::CodeBytes => format!("raise --max-code-mb to {}", size.div_ceil(1 << 20)),
             Budget::Temporaries => format!("raise --max-temps to {size}"),
-        },
-        DeclineReason::Encoding { limit, .. } => match limit {
-            EncodingLimit::Integer { bits, .. } if *bits <= 32 => {
-                format!("raise --int-bits to {bits}")
-            }
-            EncodingLimit::Sequence { .. } => "raise --seq-words".into(),
-            EncodingLimit::Set { len, .. } if *len <= 64 => format!("raise --set-cap to {len}"),
-            // past the widest room the flags give
-            EncodingLimit::Integer { .. } | EncodingLimit::Set { .. } => String::new(),
         },
         DeclineReason::InternedHandle { variable: None }
         | DeclineReason::Expansion(_)
@@ -709,30 +699,5 @@ mod tests {
         };
         assert_eq!(needs(3 << 20), "raise --max-code-mb to 3");
         assert_eq!(needs((3 << 20) + 1), "raise --max-code-mb to 4");
-    }
-
-    /// A flag's room ends at its widest value, past which no hint can name one that works
-    #[test]
-    fn an_encoding_hint_stays_within_its_flag() {
-        let needs = |limit| {
-            hint(&DeclineReason::Encoding {
-                name: "x".into(),
-                limit,
-            })
-        };
-        let int = |bits| EncodingLimit::Integer {
-            source: warpspec_gen::pipeline::types::LimitSource::Requested,
-            bits,
-            available: 8,
-        };
-        assert_eq!(needs(int(32)), "raise --int-bits to 32");
-        assert_eq!(needs(int(33)), "");
-        let set = |len| EncodingLimit::Set {
-            source: warpspec_gen::pipeline::types::LimitSource::Requested,
-            len,
-            available: 4,
-        };
-        assert_eq!(needs(set(64)), "raise --set-cap to 64");
-        assert_eq!(needs(set(65)), "");
     }
 }

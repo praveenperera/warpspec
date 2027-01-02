@@ -13,9 +13,9 @@ use warpspec_value::canon::{CanonValue, Tree};
 
 use super::sort::{Bounds, Sort, VarRepr, Width};
 use super::stored::WORD_MEMBERS;
-use crate::pipeline::admission::{DeclineReason, EncodingLimit};
+use crate::pipeline::admission::DeclineReason;
 use crate::pipeline::analysis::MAX_SET_BITS;
-use crate::pipeline::options::{CompileOptions, LimitSource};
+use crate::pipeline::options::CompileOptions;
 use crate::pipeline::symmetry::Group;
 
 /// A sequence length or set cardinality no fact bounds
@@ -275,66 +275,6 @@ fn open_seq_len(elem: Width, opts: &CompileOptions) -> u32 {
     };
     let words = opts.seq_words.unwrap_or(if per_word < 8 { 2 } else { 1 });
     per_word.saturating_mul(words).max(1)
-}
-
-/// Check a fixed compiled layout before packing any state.
-pub(super) fn admit(
-    name: &str,
-    bounds: &Bounds,
-    repr: &VarRepr,
-    opts: &CompileOptions,
-    integers: IntegerPolicy,
-) -> Result<(), DeclineReason> {
-    if !opts.no_auto_widen {
-        return Ok(());
-    }
-    let limit = match (bounds, repr) {
-        (
-            Bounds::IntRange {
-                open_low: false,
-                open_high: false,
-                ..
-            },
-            VarRepr::Int { bits, .. },
-        ) if integers == IntegerPolicy::Math => {
-            let available = opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS);
-            (bits.bits() > available).then_some(EncodingLimit::Integer {
-                source: LimitSource::of(opts.int_bits),
-                bits: bits.bits(),
-                available,
-            })
-        }
-        (Bounds::SeqLen { max_len, .. }, VarRepr::Seq { word_bits, .. })
-            if *max_len != OPEN_LEN =>
-        {
-            let available =
-                open_seq_len(*word_bits, opts).saturating_add(u32::from(opts.seq_cap_room));
-            (*max_len > available).then_some(EncodingLimit::Sequence {
-                source: LimitSource::of(opts.seq_words),
-                len: *max_len,
-                available,
-            })
-        }
-        (Bounds::SetCap { max_len, .. }, VarRepr::SparseSet { .. }) if *max_len != OPEN_LEN => {
-            let len = *max_len;
-            let available = opts.set_cap.unwrap_or(DEFAULT_SET_CAP);
-            (len > available).then_some(EncodingLimit::Set {
-                source: LimitSource::of(opts.set_cap),
-                len,
-                available,
-            })
-        }
-        // a budget bounds what a variable itself is, not what a function's values are
-        (Bounds::Map { .. }, _) | (_, VarRepr::Map { .. }) => None,
-        _ => None,
-    };
-    match limit {
-        Some(limit) => Err(DeclineReason::Encoding {
-            name: name.to_owned(),
-            limit,
-        }),
-        None => Ok(()),
-    }
 }
 
 /// An integer's storage: its inferred range, with room past an open side

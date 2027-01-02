@@ -1037,20 +1037,12 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
 
 #[test]
 fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
-    use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit, LimitSource};
+    use warpspec_gen::pipeline::types::{Budget, GenerationLimit};
     let n = |n| NonZeroU64::new(n).unwrap();
     let budget = |limit| DeclineReason::Budget {
         what: Budget::Temporaries,
         size: 6,
         limit,
-    };
-    let encoding = |source| DeclineReason::Encoding {
-        name: "x".into(),
-        limit: EncodingLimit::Integer {
-            source,
-            bits: 9,
-            available: 8,
-        },
     };
     for policy in [
         Policy::PreferJit(may_interpret()),
@@ -1065,14 +1057,6 @@ fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
             policy
                 .limited(&budget(GenerationLimit::Automatic(n(5))))
                 .is_none()
-        );
-        assert!(matches!(
-            policy.limited(&encoding(LimitSource::Requested)),
-            Some(Ok(report::Completion::Encoding { name, .. })) if name == "x"
-        ));
-        assert_eq!(
-            policy.limited(&encoding(LimitSource::Default)).is_some(),
-            policy.may_interpret().is_none()
         );
         assert!(policy.limited(&DeclineReason::IntegerWidth).is_none());
     }

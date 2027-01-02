@@ -717,7 +717,6 @@ impl Render for Tlc<'_> {
             | StopCause::NoEngine
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
-            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::Overflow(_)

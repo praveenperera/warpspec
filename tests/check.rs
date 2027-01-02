@@ -1895,17 +1895,14 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             let at = format!("{backend} {extra:?}");
             assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
         }
-        // a limit under the bound's room stops before the search and names the field
-        let extra = ["--no-auto-widen", "--set-cap", "16"];
-        let (out, v) = check("SparseOverflowBounded", backend, &extra);
-        let why = ("encoding_overflow", "s needs 18 set members, has 16");
-        assert_stopped(backend, &out, &v, why);
-
-        let (out, v) = check("SparseOverflowBounded", backend, &[]);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(v["cpu_backend"], backend, "{v}");
-        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        // the proven Cardinality bound keeps its room past a smaller selected capacity
+        for extra in [&[][..], &["--no-auto-widen", "--set-cap", "16"]] {
+            let (out, v) = check("SparseOverflowBounded", backend, extra);
+            assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(v["result"], "ok", "{backend} {extra:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{extra:?}: {v}");
+            assert_eq!(counts(&v), tlc, "{backend} {extra:?}: {v}");
+        }
     }
     // the default check goes on to the interpreter, which has no such layout
     let (out, v) = check("SparseOverflow", "auto", &[]);
