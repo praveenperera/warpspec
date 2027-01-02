@@ -42,7 +42,7 @@ pub(crate) use visited::{Numbering, Visited};
 
 use crate::Storage;
 use crate::check_order::walk;
-use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
+use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, replays_registers, rt_begin};
 use crate::init_order::claim_progress;
 use crate::liveness::claim::Recorder;
 use evidence::refused;
@@ -268,6 +268,9 @@ fn begin<P: Spec>(
         return Ok(refusal("depth-first initial states exceed max-set-size", Progress::Unavailable));
     }
     rt_begin::<P>(1, if batch { InitEffects::InitFirst } else { InitEffects::InOrder })?;
+    if resume.is_some() && replays_registers::<P>() {
+        return refused(crate::HostStop::unsupported(crate::checkpoint::REGISTERS).into());
+    }
     let mut rows = Rows {
         mode,
         deadlock: request.deadlock,

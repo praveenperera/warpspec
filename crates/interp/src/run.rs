@@ -97,7 +97,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::{ProposedEffects, claim};
+use warpspec_abi::wire::{ProposedEffects, ProposedPrints, claim};
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
@@ -763,7 +763,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let alias = |id| (self.prog.uses.op(id)).any_of(crate::uses::Uses::WRITES_REGISTERS);
         self.prog.continue_search.is_some()
             && (!self.prog.prop_parts.is_empty()
-                || self.prog.plan.alias.as_ref().is_some_and(|a| a.op().is_none_or(alias))
+                || self
+                    .prog
+                    .plan
+                    .alias
+                    .as_ref()
+                    .is_some_and(|a| a.op().is_none_or(alias))
                 || self.transcript_needs_interpreter())
     }
 
@@ -1227,6 +1232,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .map_err(Stop::Unsupported)?;
         }
         self.complete(SearchInput::Compiled(exit.evidence), |_| {})
+    }
+
+    /// Ends the run where a compiled search paused, having proposed `prints`: no verdict follows,
+    /// and the lines happen now. Everything the run printed, startup's lines first
+    pub fn pause(self, prints: ProposedPrints) -> Result<PrintLog, Stop> {
+        if !prints.is_empty() && !crate::par::search_uses_impure(&self.m) {
+            return Err(self.rejected());
+        }
+        self.m
+            .print_proposed(prints.past_init())
+            .map_err(|f| after_startup(&self.m, stop(f)))?;
+        Ok(self.startup_prints())
     }
 
     fn decoder(

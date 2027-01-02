@@ -9,7 +9,7 @@
 //! compiled once here. Without the `sweep` feature the library lists the repository's
 //! models (model/gen) itself, as [`generated::Models`], when it is built in a checkout
 
-pub use checkpoint::CheckpointArgs;
+pub use checkpoint::{CheckpointArgs, lines_shown};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -1032,10 +1032,8 @@ impl HostExit {
         use color_eyre::eyre::ensure;
         use warpspec_abi::search_counts::ClosingTotals;
         use warpspec_abi::wire::claim::{BfsExit, SearchExit};
-        let stopped = matches!(
-            claim.outcome(),
-            SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Bfs(BfsExit::Paused(_))
-        );
+        let stopped = matches!(claim.outcome(), SearchExit::Startup(_) | SearchExit::Stopped(_));
+        let paused = matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_)));
         ensure!(
             matches!(registers, Registers::Unavailable {}) == stopped,
             "wrong register provenance"
@@ -1048,7 +1046,7 @@ impl HostExit {
         }
         let walk = matches!(claim.outcome(), SearchExit::Simulate(_));
         ensure!(
-            matches!(seen_states, SeenStates::Unavailable {}) == stopped
+            matches!(seen_states, SeenStates::Unavailable {}) == (stopped || paused)
                 && matches!(seen_states, SeenStates::NotTracked {}) == walk,
             "wrong seen-state provenance"
         );

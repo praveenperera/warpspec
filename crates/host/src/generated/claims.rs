@@ -115,14 +115,14 @@ impl WithModel for ClaimSearch<'_> {
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
-        if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
-                .with_state(arena, checkpoint));
-        }
         let registers = match crate::rt::finish() {
             Some(effects) if meta.runtime.is_some() => Registers::Recorded(effects),
             Some(_) | None => Registers::Unchanged {},
         };
+        if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+            return Ok(HostExit::admit(claim, registers, SeenStates::Unavailable {})?
+                .with_state(arena, checkpoint));
+        }
         let index = seen.index;
         let liveness = seen.liveness.take();
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {

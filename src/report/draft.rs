@@ -94,14 +94,14 @@ pub(super) fn answered<'a>(
     envelope(output, Kind::Answer(kind, evidence), code, prints)
 }
 
-/// A search saved in the checkpoint `saved` before it ended
+/// A search saved in the checkpoint `saved` before it ended, once the check had printed `prints`
 pub(super) fn paused(
     output: &Output,
     saved: &CheckpointReport,
     code: u8,
-    startup: &[Vec<String>],
+    prints: &[Vec<String>],
 ) -> Value {
-    envelope(output, Kind::Paused(saved), code, startup)
+    envelope(output, Kind::Paused(saved), code, prints)
 }
 
 /// A model compiled into the cache with no search run

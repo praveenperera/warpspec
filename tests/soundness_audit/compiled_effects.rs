@@ -145,18 +145,17 @@ fn a_trace_init_does_not_give_again_is_the_search_s_own() {
     }
 }
 
-/// A chain of states whose every step prints and adds to a register
+/// A chain of states whose every step prints
 const CHAIN: &str = r#"---- MODULE Chain ----
 EXTENDS Naturals, TLC
 CONSTANT Last
 VARIABLE x
-Init == x = 0 /\ TLCSet(1, 0) /\ PrintT("init")
+Init == x = 0 /\ PrintT("init")
 Next ==
   /\ x < Last
-  /\ TLCSet(1, TLCGet(1) + 1)
-  /\ PrintT(<<"step", x, TLCGet(1)>>)
+  /\ PrintT(<<"step", x, TLCGet("level")>>)
   /\ x' = x + 1
-Inv == TLCGet(1) = x
+Inv == x <= Last
 ====
 "#;
 
@@ -169,44 +168,96 @@ fn chain(dir: &Path, last: u64) -> [String; 2] {
     [tla, cfg].map(|p| arg(&p).to_owned())
 }
 
-/// Asserts `v` is the whole answer to a [`chain`] of `last` steps
-fn assert_whole_chain(at: &str, last: u64, code: Option<i32>, v: &Value) {
+/// The line of each of a [`chain`]'s `steps`
+fn step_lines(steps: std::ops::Range<u64>) -> Vec<String> {
+    steps
+        .map(|x| format!("<<\"step\", {x}, {}>>", x + 1))
+        .collect()
+}
+
+/// What a [`chain`] prints as far as its first `steps` steps
+fn chain_lines(steps: u64) -> Vec<String> {
+    [vec!["\"init\"".to_owned()], step_lines(0..steps)].concat()
+}
+
+/// Asserts `v` is the answer to a [`chain`] of `last` steps that printed `lines`
+fn assert_chain(at: &str, last: u64, lines: &[String], code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(0), "{at}: {v}");
-    let steps = (0..last).map(|x| format!("<<\"step\", {x}, {}>>", x + 1));
-    let lines: Vec<String> = std::iter::once("\"init\"".to_owned())
-        .chain(steps)
-        .collect();
     assert_eq!(v["prints"], value!(lines), "{at}");
     let counts = ["distinct", "generated", "depth"].map(|k| v["stats"][k].as_u64());
     assert_eq!(counts, [Some(last + 1); 3], "{at}: {v}");
 }
 
-/// A search paused at a checkpoint shows none of its lines. The one that recovers it shows them
-/// all, once, and reads the registers it left
+/// A search paused at a checkpoint shows its lines, and every one that recovers it shows only the
+/// rest, as TLC does
 #[test]
-fn a_recovered_search_prints_what_the_paused_one_held() {
+fn a_recovered_search_prints_what_follows_the_paused_one() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let files = chain(dir.path(), 20);
     for backend in ["jit", "rustc"] {
-        for depth in ["1", "2", "11", "21"] {
+        for depth in [1, 2, 11, 21] {
             let saved = dir.path().join(format!("{backend}-{depth}"));
             let backend = ["--cpu-backend", backend];
             let save = ["--checkpoint", arg(&saved), "--checkpoint-interval", "0"];
             let at = format!("{backend:?} paused at depth {depth}");
             let (code, v) = report(
                 warpspec(&arguments(&files, &[&backend[..], &save].concat()))
-                    .env("TLAGPU_PAUSE_AT_DEPTH", depth),
+                    .env("TLAGPU_PAUSE_AT_DEPTH", depth.to_string()),
             );
             assert_eq!(
                 (code, v["result"].as_str()),
                 (Some(3), Some("paused")),
                 "{at}: {v}"
             );
-            assert_eq!(v["prints"], value!([]), "{at}: {v}");
+            assert_eq!(v["prints"], value!(chain_lines(depth - 1)), "{at}: {v}");
+
+            let recover = [&backend[..], &["--recover", arg(&saved)]].concat();
+            for time in ["once", "again"] {
+                let (code, v) = report(&mut warpspec(&arguments(&files, &recover)));
+                let at = format!("{at}, recovered {time}");
+                assert_chain(&at, 20, &step_lines(depth - 1..20), code, &v);
+            }
+        }
+    }
+}
+
+/// A checkpoint holds no registers, so the check that resumes a model that writes one stops, as
+/// TLC stops with an error at the first read of it
+#[test]
+fn a_model_that_writes_a_register_does_not_resume() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, init, next) in [
+        ("SetsInInit", "TLCSet(1, 7)", "TLCGet(1) = 7"),
+        ("SetsInNext", "TRUE", "TLCSet(1, x)"),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+             Init == x = 0 /\\ {init}\nNext == x < 20 /\\ {next} /\\ x' = x + 1\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let (tla, cfg) = write_spec(dir.path(), name, &spec, cfg);
+        let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
+        for backend in ["auto", "jit"] {
+            let saved = dir.path().join(format!("{name}-{backend}"));
+            let backend = ["--cpu-backend", backend];
+            let save = ["--checkpoint", arg(&saved), "--checkpoint-interval", "0"];
+            let (code, v) = report(
+                warpspec(&arguments(&files, &[&backend[..], &save].concat()))
+                    .env("TLAGPU_PAUSE_AT_DEPTH", "5"),
+            );
+            assert_eq!(code, Some(3), "{name} {backend:?}: {v}");
 
             let recover = [&backend[..], &["--recover", arg(&saved)]].concat();
             let (code, v) = report(&mut warpspec(&arguments(&files, &recover)));
-            assert_whole_chain(&at, 20, code, &v);
+            let at = format!("{name} {backend:?}: {v}");
+            assert_eq!(
+                (code, v["result"].as_str()),
+                (Some(1), Some("stopped")),
+                "{at}"
+            );
+            assert!(v["error"]["message"].as_str().is_some_and(|m| m.contains(
+                "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one"
+            )), "{at}");
         }
     }
 }
@@ -276,7 +327,24 @@ fn a_killed_search_loses_and_repeats_no_line() {
         assert!(running, "the check ended before depth {depth}");
     }
     let (code, v) = recover(&saved);
-    assert_whole_chain("killed between two checkpoints", LAST, code, &v);
+    assert_chain(
+        "killed between two checkpoints",
+        LAST,
+        &chain_lines(LAST),
+        code,
+        &v,
+    );
+
+    // the lines up to the last checkpoint were shown with the rest
+    let depth = saved_depth(&saved).expect("a checkpoint");
+    let (code, v) = recover(&saved);
+    assert_chain(
+        "recovered again",
+        LAST,
+        &step_lines(depth - 1..LAST),
+        code,
+        &v,
+    );
 }
 
 /// A check stopped by a signal without a checkpoint gives no part of an answer

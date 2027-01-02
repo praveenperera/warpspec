@@ -1,5 +1,5 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
-use super::effects::searched;
+use super::effects::{proposed, searched};
 use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
@@ -338,12 +338,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
 
     fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
         if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            return match exit.checkpoint() {
-                Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
-                }
-                Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
-            };
+            return self.paused(exit);
         }
         let arena = exit.take_arena();
         let claim = exit.claim();
@@ -358,6 +353,19 @@ impl<'a, 'run> Attempt<'a, 'run> {
             return self.overflow(search, claim, overflow, arena.as_deref());
         }
         self.verify(search, exit)
+    }
+
+    fn paused(self, exit: HostExit) -> Outcome {
+        let saved = match exit.checkpoint() {
+            Some(saved) if self.plan.options.storage.checkpoint.active() => saved.clone(),
+            Some(_) | None => return Err(Stop::Fault("missing checkpoint evidence".into())),
+        };
+        let (_, registers, _) = exit.into_parts();
+        let effects = proposed(registers, self.engine())?;
+        Ok(report::Completion::Paused {
+            saved,
+            prints: self.ready.pause(effects.prints)?,
+        })
     }
 
     fn stopped(

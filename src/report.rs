@@ -37,7 +37,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PostconditionHeld, PrintLog, ReadyRun, Stop};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -52,8 +52,11 @@ pub(crate) struct SearchEvidence {
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
-    /// The search was saved here before it ended
-    Paused(CheckpointReport),
+    /// The search was saved here before it ended, and the check had printed these lines
+    Paused {
+        saved: CheckpointReport,
+        prints: PrintLog,
+    },
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
@@ -558,13 +561,10 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
+            Ok(Completion::Paused { saved, prints }) => {
+                let code = self.renderer().paused(&saved, &prints.into_values());
+                lines_shown(Some(&saved));
+                code
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
@@ -642,7 +642,7 @@ impl Output {
             Ok(dump) => dump,
             Err(error) => return stop::fault(self, error, startup),
         };
-        self.renderer().answer(&Finished {
+        let code = self.renderer().answer(&Finished {
             transcript: &transcript,
             display: self.trace_display(answer.trace_states()),
             diagnostics: Diagnostics {
@@ -652,7 +652,9 @@ impl Output {
             },
             resolved: &resolved,
             evidence,
-        })
+        });
+        lines_shown(evidence.checkpoint.as_ref());
+        code
     }
 
     /// The one renderer of this check's report
@@ -662,6 +664,19 @@ impl Output {
             None if self.json => Box::new(Json(self)),
             None => Box::new(Text(self)),
         }
+    }
+}
+
+/// Tells the checkpoint of a search whose lines are on standard output that they are, so the run
+/// that recovers it prints only what follows
+fn lines_shown(checkpoint: Option<&CheckpointReport>) {
+    if let Some(saved) = checkpoint
+        && let Err(e) = warpspec_host::lines_shown(saved)
+    {
+        eprintln!(
+            "warpspec: recovering {} will print its lines again: {e}",
+            saved.dir.as_str()
+        );
     }
 }
 

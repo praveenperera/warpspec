@@ -1,5 +1,7 @@
 //! `warpspec check` for people
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
+use super::{
+    Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals,
+};
 use crate::dispatch::Path;
 use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
@@ -9,6 +11,7 @@ use crate::report::transcript::{Behavior, Failure, Item, Message, StopTranscript
 use crate::report::{Output, TraceDisplay};
 use std::process::ExitCode;
 use warpspec_abi::check_order::ContinueExitPolicy;
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{
     ContinueFailure, ContinueKind, PostconditionHeld, PostconditionOutcome, Pruner, Simulation,
     Stats, Verdict,
@@ -36,6 +39,12 @@ impl Render for Text<'_> {
         }
         finished.diagnostics.text();
         ExitCode::from(resolved.code)
+    }
+
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        prints.iter().for_each(|p| print(p));
+        println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
+        ExitCode::from(PAUSED)
     }
 
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {

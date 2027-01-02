@@ -522,21 +522,19 @@ pub(crate) fn registers_before(rows: &[u64]) -> Vec<RegisterFile> {
     with_owner(|o| o.writes.before(&o.start, rows))
 }
 
-/// What the search did so far, for the run that recovers it to go on from
-pub(crate) fn save() -> Result<Vec<u8>> {
-    with_owner(|o| {
-        let searched = (&o.registers, &o.start, &o.lines, o.initial, o.writes.save(&o.registers));
-        Ok(serde_json::to_vec(&searched)?)
-    })
+/// The lines of the search so far, for the run that recovers it
+pub(crate) fn save_lines() -> Result<Vec<u8>> {
+    with_owner(|o| Ok(serde_json::to_vec(&(&o.lines, o.initial))?))
 }
 
-/// Makes this thread's search the one that [`save`] kept, which did Init's effects too
-pub(crate) fn recover_search(saved: &[u8]) -> Result<()> {
-    let (registers, start, lines, initial, writes) = serde_json::from_slice(saved)?;
-    with_owner(|o| {
-        (o.registers, o.start, o.lines, o.initial) = (registers, start, lines, initial);
-        o.writes = RowWrites::load(writes);
-    });
+/// Makes this thread's search, whose Init ran again, print after the lines [`save_lines`] kept,
+/// or after none where the check that saved them showed them
+pub(crate) fn recover_lines(saved: Option<&[u8]>) -> Result<()> {
+    let (lines, initial) = match saved {
+        Some(saved) => serde_json::from_slice(saved)?,
+        None => (Vec::new(), Some(0)),
+    };
+    with_owner(|o| (o.lines, o.initial) = (lines, initial));
     Ok(())
 }
 

@@ -772,7 +772,7 @@ impl<P: Spec> Search<'_, P> {
             self.table.save_checkpoint(stage)?;
             stage.lineage(|out| self.lineage.save(out))?;
             if P::meta().runtime.is_some() {
-                stage.effects(&crate::rt::save()?)?;
+                stage.lines(&crate::rt::save_lines()?)?;
             }
             stage.frontier(P::W, |out| {
                 for state in states.range(current) {
@@ -826,7 +826,7 @@ impl<P: Spec> Search<'_, P> {
         }
         self.lineage = lineage;
         if meta.runtime.is_some() {
-            crate::rt::recover_search(&saved.read_effects()?)?;
+            crate::rt::recover_lines(saved.read_lines()?.as_deref())?;
         }
 
         // restore the current frontier level at `level_start..saved.tot.distinct`

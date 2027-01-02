@@ -39,16 +39,6 @@ impl RowWrites {
         self.row = row;
     }
 
-    /// The entries so far and the row of the last one, for [`Self::load`]
-    pub(super) fn save(&mut self, registers: &RegisterFile) -> (&[u8], u64) {
-        self.end_row(registers);
-        (&self.bytes, self.entered)
-    }
-
-    pub(super) fn load((bytes, entered): (Vec<u8>, u64)) -> Self {
-        Self { bytes, entered, row: entered, now: Vec::new() }
-    }
-
     fn end_row(&mut self, registers: &RegisterFile) {
         // one whose write the search took back may be unset again
         self.now.retain(|(key, _)| registers.contains_key(key));

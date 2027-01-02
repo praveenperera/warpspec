@@ -35,6 +35,18 @@ use crate::tlc::tool::UserOutput;
 
 warpspec_abi::effect_io!();
 
+/// What a compiled search proposes to have printed and set
+pub(super) fn proposed(registers: Registers, engine: Engine) -> Result<ProposedEffects, Stop> {
+    match registers {
+        Registers::Unchanged {} => Ok(ProposedEffects::default()),
+        Registers::Recorded(effects) => Ok(effects),
+        Registers::Unavailable {} => Err(Stop::Fault(format!(
+            "the {} runner answered without its registers",
+            engine.name()
+        ))),
+    }
+}
+
 /// What a compiled search proposes to have printed and set, for the machine that checks its claim,
 /// with the registers startup left where a finalizer may read one. A register of a kind the
 /// claim cannot carry declines
@@ -44,16 +56,7 @@ pub(super) fn searched<'run>(
     registers: Registers,
     engine: Engine,
 ) -> Result<Result<(CompiledRegisters<'run>, ProposedEffects), Fallback>, Stop> {
-    let effects = match registers {
-        Registers::Unchanged {} => ProposedEffects::default(),
-        Registers::Recorded(effects) => effects,
-        Registers::Unavailable {} => {
-            return Err(Stop::Fault(format!(
-                "the {} runner answered without its registers",
-                engine.name()
-            )));
-        }
-    };
+    let effects = proposed(registers, engine)?;
     let left = match ready.prove_unused() {
         Some(proof) => CompiledRegisters::Unused(proof),
         None => {

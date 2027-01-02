@@ -1,5 +1,5 @@
 //! The report `docs/schema/check-v1.json` describes
-use super::{Finished, Render, UNREAD, Unread, lines};
+use super::{Finished, PAUSED, Render, UNREAD, Unread, lines};
 use crate::report::answer::{Answer, AnswerKind, CheckTrace, Publication, resolution};
 use crate::report::totals::{self, Search};
 use crate::report::transcript::StopTranscript;
@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::trace_recovery::{RecoveryFailureKind, RecoveryPhase, TraceRecoveryOutcome};
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{
     AliasedTrace, DisplayKind, InitReported, PostconditionHeld, Postconditions, PrintPhase,
     PropertyKind, Trace, Verdict,
@@ -25,6 +26,11 @@ impl Render for Json<'_> {
     fn stop(&self, stop: &StopTranscript<'_>) -> ExitCode {
         println!("{}", draft::close_stop(self.0, stop));
         ExitCode::from(stop.stop.tag.kind().exit_code())
+    }
+
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        println!("{}", draft::paused(self.0, saved, PAUSED, prints));
+        ExitCode::from(PAUSED)
     }
 
     fn unread(&self, what: Unread<'_>, message: &str, startup: &[Vec<String>]) -> ExitCode {
