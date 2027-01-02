@@ -1680,6 +1680,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpspec-reference"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "color-eyre",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "warpspec-abi",
+ "warpspec-cachefile",
+ "warpspec-cranelift",
+ "warpspec-cuda",
+ "warpspec-gen",
+ "warpspec-gpu",
+ "warpspec-host",
+ "warpspec-intern",
+ "warpspec-interp",
+ "warpspec-lir",
+ "warpspec-metal",
+ "warpspec-modules",
+ "warpspec-pcal",
+ "warpspec-store",
+ "warpspec-syntax",
+ "warpspec-tableau",
+ "warpspec-trace",
+ "warpspec-value",
+ "windows-sys",
+]
+
+[[package]]
 name = "warpspec-sema"
 version = "0.5.0"
 dependencies = [

@@ -24,18 +24,18 @@ use crate::{
 };
 
 /// A cold compiled run whose claim is not yet bound
-pub(in crate::dispatch) struct Cold<'a, 'run> {
-    pub(in crate::dispatch) ready: &'a ReadyRun<'run, LiveEffects>,
-    pub(in crate::dispatch) input: &'a CompilerInput<'a>,
-    pub(in crate::dispatch) request: &'a ClaimRequest,
-    pub(in crate::dispatch) model: &'a ExecModel,
+pub(in super::super) struct Cold<'a, 'run> {
+    pub(in super::super) ready: &'a ReadyRun<'run, LiveEffects>,
+    pub(in super::super) input: &'a CompilerInput<'a>,
+    pub(in super::super) request: &'a ClaimRequest,
+    pub(in super::super) model: &'a ExecModel,
     /// The code image the run used, none off the JIT or without a cache
-    pub(in crate::dispatch) image: Option<&'a Key>,
-    pub(in crate::dispatch) searched: Searched<'a>,
+    pub(in super::super) image: Option<&'a Key>,
+    pub(in super::super) searched: Searched<'a>,
 }
 
 /// What only one kind of search must show before a warm run may repeat it
-pub(in crate::dispatch) enum Searched<'a> {
+pub(in super::super) enum Searched<'a> {
     Bfs {
         plan: &'a Plan,
         traces: TraceWalks,
@@ -45,14 +45,14 @@ pub(in crate::dispatch) enum Searched<'a> {
 }
 
 /// A pass whose run was pure up to its claim
-pub(in crate::dispatch) struct Candidate {
+pub(in super::super) struct Candidate {
     image: Key,
     sources: Arc<SourceDeps>,
     meta: WarmStartupMeta,
 }
 
 impl Candidate {
-    pub(in crate::dispatch) fn of(
+    pub(in super::super) fn of(
         cold: &Cold<'_, '_>,
         claim: &ExitClaim,
         output: &report::Output,
@@ -123,7 +123,7 @@ impl Candidate {
     }
 
     /// Writes the entry where `finished` is a plain pass and the check's gate saw no effect
-    pub(in crate::dispatch) fn keep(
+    pub(in super::super) fn keep(
         self,
         finished: &FinalReport,
         effects: &CheckEffects,

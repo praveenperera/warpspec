@@ -28,12 +28,18 @@ enum Layout {
 
 impl Layout {
     fn detect(manifest: PathBuf) -> Self {
-        if manifest.join("crates/host/Cargo.toml").is_file()
-            && manifest.join("crates/gen/Cargo.toml").is_file()
-        {
-            Self::Repository { root: manifest }
-        } else {
-            Self::Packaged { manifest }
+        let is_root = |dir: &Path| {
+            dir.join("crates/host/Cargo.toml").is_file()
+                && dir.join("crates/gen/Cargo.toml").is_file()
+        };
+        // crates/reference compiles the same sources with this script
+        let reference = manifest.ends_with("crates/reference");
+        match manifest.ancestors().nth(2).filter(|_| reference) {
+            Some(root) if is_root(root) => Self::Repository {
+                root: root.to_path_buf(),
+            },
+            _ if is_root(&manifest) => Self::Repository { root: manifest },
+            _ => Self::Packaged { manifest },
         }
     }
 }

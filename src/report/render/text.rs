@@ -14,7 +14,7 @@ use warpspec_interp::{
     Stats, Verdict,
 };
 
-pub(in crate::report) struct Text<'o>(pub(in crate::report) &'o Output);
+pub(in super::super) struct Text<'o>(pub(in super::super) &'o Output);
 
 impl Render for Text<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {

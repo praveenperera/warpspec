@@ -5,6 +5,8 @@
 # warpspec-cuda and warpspec-ptx.
 # Shared runtime and storage use warpspec-abi, warpspec-cachefile, warpspec-store and warpspec-trace.
 # warpspec-pcal translates PlusCal.
+# warpspec-reference checks specs with rustc's build of a model, for differential tests. It is
+# never published, and no other package depends on it.
 # crates/host stays standalone because `warpspec check` builds it against each generated model.
 # xtask is a separate developer tool. `cargo xtask publish-order` prints the crates.io publish order.
 [workspace]
@@ -23,6 +25,7 @@ members = [
     "crates/modules",
     "crates/pcal",
     "crates/ptx",
+    "crates/reference",
     "crates/sema",
     "crates/store",
     "crates/syntax",
