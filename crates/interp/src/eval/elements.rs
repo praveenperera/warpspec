@@ -7,7 +7,7 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::filter::LazyFilterEntry;
-use crate::eval::members::{Members, Walked, value_is_empty};
+use crate::eval::members::{Members, Unions, Walked, value_is_empty};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazyFilterId, LazySet, Value};
 
 /// A walk of a set in the order, and with the predicate runs, of TLC's `ValueEnumeration`
@@ -125,7 +125,7 @@ impl<'p> Elements<'p> {
     pub(crate) fn open(m: &Machine<'p>, set: &Value, fresh_unions: bool) -> Walked<Self> {
         let budget = m.budget();
         let whole = || {
-            Members::walk_in(set, budget, fresh_unions, Some(m))
+            Members::walk_in(set, budget, Unions::built(fresh_unions), Some(m))
                 .map(|members| Self::Members { members, at: 0 })
         };
         let Value::Lazy(l) = set else { return whole() };

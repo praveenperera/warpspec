@@ -167,9 +167,15 @@ fn values_order_as_tlc_orders_them() {
     assert_eq!(chosen, h(&a, set(ints(&[2]))));
     assert_eq!(a.rt_fmt_tlc(sub), "{{}, {1}, {2}, {1, 2}}");
 
-    // a Boolean, integer or string and a value of another kind are TLC's error whichever is
-    // the receiver
-    for (x, y) in [(int(1), s("a")), (b(true), int(1)), (s("a"), set(vec![]))] {
+    // values of two kinds are TLC's error whichever is the receiver
+    for (x, y) in [
+        (int(1), s("a")),
+        (b(true), int(1)),
+        (s("a"), set(vec![])),
+        (set(vec![]), seq(vec![])),
+        (set(ints(&[1])), rec(vec![("a", int(1))])),
+        (set(ints(&[3])), func(vec![(int(3), int(1))])),
+    ] {
         for (p, q) in [(x.clone(), y.clone()), (y, x)] {
             assert!(
                 matches!(
@@ -180,13 +186,12 @@ fn values_order_as_tlc_orders_them() {
             );
         }
     }
-    // other values whose sorts do not join are declined: a sequence and a record, typed model
-    // values of different types or with other values, and a set and a function
+    // other values whose sorts do not join are declined: a sequence and a record, and typed
+    // model values of different types or with other values
     for (x, y) in [
         (seq(ints(&[1])), rec(vec![("a", int(1))])),
         (m("a_1"), int(1)),
         (m("a_1"), m("b_1")),
-        (set(vec![]), seq(vec![])),
     ] {
         assert!(
             matches!(cmp(x.clone(), y.clone()), Err(RtError::Decline(_))),
@@ -641,9 +646,10 @@ fn set_operators() {
     assert_eq!(a.rt_is_subseteq(h(&a, set(ints(&[2, 3]))), x), Ok(true));
     assert_eq!(a.rt_is_subseteq(y, x), Ok(false));
     assert_eq!(a.rt_is_subseteq(a.empty_set(), x), Ok(true));
+    // TLC fails on whichever member it tests first
     assert!(matches!(
         a.rt_is_subseteq(x, h(&a, set(vec![s("a")]))),
-        Err(RtError::Decline(_))
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
     ));
     let sub = a.rt_subset(x).unwrap();
     assert_eq!(a.rt_cardinality(sub), Ok(8));

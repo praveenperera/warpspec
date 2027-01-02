@@ -11,6 +11,7 @@ use warpspec_sema::startup::CompilerInput;
 use super::super::recursion::RecursionPlans;
 use super::class::bound;
 use super::frozen::ConstProps;
+use super::sorts::SlotSorts;
 use super::variables::Given;
 use super::{
     Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, Origin, ShapeFrames, ValueForm, VarForms,
@@ -28,6 +29,9 @@ pub(crate) struct FormScope<'v> {
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
     /// every function and normalizes every enumeration it stores
     pub(super) fingerprinted: bool,
+    /// What the values of unprimed and of primed variables are known to be
+    pub(super) plain: SlotSorts<'v>,
+    pub(super) next: SlotSorts<'v>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,12 +53,23 @@ impl<'v> FormScope<'v> {
             target,
             slots: Slots::Stored,
             fingerprinted: false,
+            plain: SlotSorts::Unknown,
+            next: SlotSorts::Unknown,
         }
     }
 
     pub(crate) fn fingerprinted(self, fingerprinted: bool) -> Self {
         Self {
             fingerprinted,
+            ..self
+        }
+    }
+
+    /// With the sorts of the values unprimed and primed variables are read as
+    pub(crate) fn sorted(self, plain: SlotSorts<'v>, next: SlotSorts<'v>) -> Self {
+        Self {
+            plain,
+            next,
             ..self
         }
     }

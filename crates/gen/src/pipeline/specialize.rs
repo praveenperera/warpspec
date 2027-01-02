@@ -247,6 +247,12 @@ struct WitnessValue<'a> {
     union: Option<WitnessUnion<'a>>,
 }
 
+impl analysis::AssignedSorts for St<'_> {
+    fn assigned_sort(&self, v: VarId) -> Option<Sort> {
+        Some(sorts::of(&self.primed.get(v.index())?.as_ref()?.value))
+    }
+}
+
 impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
         match &self.primed.get(v.index())?.as_ref()?.facts {
@@ -360,6 +366,8 @@ pub(crate) struct Spec<'a> {
     models: Option<CanonValue>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// Whether TLC may not have listed the set a member is being tested against
+    doubted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -435,6 +443,7 @@ impl<'a> Spec<'a> {
             loops: 0,
             depth: 0,
             unlisted: false,
+            doubted: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,
@@ -496,11 +505,46 @@ impl<'a> Spec<'a> {
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
         let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
-            .fingerprinted(self.reads_fingerprinted(st.mode));
+            .fingerprinted(self.reads_fingerprinted(st.mode))
+            .sorted(self.plain_sorts(st), self.primed_sorts(st));
         match st.mode {
             Mode::WitnessPrime => scope.primed(st),
             Mode::Witness => scope.witness(st),
             _ => scope,
+        }
+    }
+
+    /// The sorts of what [`Self::read_var`] reads
+    fn plain_sorts<'s>(&'s self, st: &'s St<'_>) -> analysis::SlotSorts<'s> {
+        match st.mode {
+            Mode::Next if let Some(mid) = &self.intermediate => analysis::SlotSorts::Assigned(mid),
+            Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
+                analysis::SlotSorts::Assigned(st)
+            }
+            Mode::Next
+            | Mode::Post
+            | Mode::Witness
+            | Mode::State
+            | Mode::View
+            | Mode::Step
+            | Mode::Atom
+            | Mode::Edge => analysis::SlotSorts::Stored(&self.layout.schema),
+        }
+    }
+
+    /// The sorts of what [`Self::read_primed`] reads
+    fn primed_sorts<'s>(&'s self, st: &'s St<'_>) -> analysis::SlotSorts<'s> {
+        match st.mode {
+            Mode::Next | Mode::Witness | Mode::Step => analysis::SlotSorts::Assigned(st),
+            Mode::Edge => analysis::SlotSorts::Stored(&self.layout.schema),
+            Mode::Candidate
+            | Mode::Primed
+            | Mode::WitnessPrime
+            | Mode::Post
+            | Mode::Init
+            | Mode::State
+            | Mode::View
+            | Mode::Atom => analysis::SlotSorts::Unknown,
         }
     }
 

@@ -245,6 +245,8 @@ pub enum ArenaOp {
     SetSize,
     /// Exact canonical handle check `v == {}` (true only for the empty set, never faults)
     IsEmptySet,
+    /// Whether the value is a set, which never faults
+    IsSet,
     Card,
     /// The first member of a set in TLC's order, which an empty one fails to give
     First,
@@ -276,9 +278,11 @@ impl ArenaOp {
         const ANY: Sort = Sort::Dynamic;
         match self {
             Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
-            Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
-                (&[ANY], Sort::Bool)
-            }
+            Self::IsABag
+            | Self::InNatSeq
+            | Self::ProductArity(_)
+            | Self::RecordKey
+            | Self::IsSet => (&[ANY], Sort::Bool),
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
@@ -306,6 +310,7 @@ impl ArenaOp {
             | Self::In
             | Self::SubsetEq
             | Self::IsEmptySet
+            | Self::IsSet
             | Self::Combine(_)
             | Self::Flatten
             | Self::Power

@@ -7,7 +7,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::recursion::constant;
-use super::class::{SetClass, bound};
+use super::class::{Basis, SetClass, ValueClass, bound};
 use super::scope::Slots;
 use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
 
@@ -127,7 +127,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             self.vars.recursion.recursive_function(e.id()),
             binds
                 .iter()
-                .map(|b| self.class(&b.set, frames, depth).reduces() == Some(true)),
+                .map(|b| self.value_class(&b.set, frames, depth).always_reduces()),
         )
         .builds(self.vars.target)
     }
@@ -203,20 +203,73 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Record(_) => FuncKind::Record,
             ExprKind::FuncCons(binds, _) => {
                 let built = self.func_cons_builds(e, binds, frames, next);
+                let stays_lazy = self.vars.target
+                    == warpspec_sema::evaluation::FunctionTarget::KeepLazy
+                    || self.vars.recursion.recursive_function(e.id());
                 match binds.as_slice() {
-                    [b] => match (built, self.class(&b.set, frames, next)) {
-                        (true, SetClass::Enumerated) => FuncKind::Listed,
-                        (true, SetClass::Interval) => FuncKind::Interval,
-                        (true, SetClass::Reduced) => FuncKind::Built,
-                        (false, SetClass::Interval) => FuncKind::LazyInterval,
-                        (false, SetClass::Enumerated) if !b.tuple => FuncKind::LazyListed,
-                        (false, SetClass::Enumerated | SetClass::Lazy(_)) => FuncKind::Lazy,
-                        (true, SetClass::Lazy(_))
-                        | (false, SetClass::Reduced)
-                        | (_, SetClass::Unknown) => FuncKind::Unknown,
+                    [b] => match (built, self.value_class(&b.set, frames, next)) {
+                        (
+                            true,
+                            ValueClass {
+                                class: SetClass::Enumerated,
+                                ..
+                            },
+                        ) => FuncKind::Listed,
+                        (
+                            true,
+                            ValueClass {
+                                class: SetClass::Interval,
+                                ..
+                            },
+                        ) => FuncKind::Interval,
+                        (
+                            true,
+                            ValueClass {
+                                class: SetClass::Reduced,
+                                ..
+                            },
+                        ) => FuncKind::Built,
+                        (
+                            false,
+                            ValueClass {
+                                class: SetClass::Interval,
+                                basis,
+                            },
+                        ) if stays_lazy || basis == Basis::Set => FuncKind::LazyInterval,
+                        (
+                            false,
+                            ValueClass {
+                                class: SetClass::Enumerated,
+                                basis,
+                            },
+                        ) if !b.tuple && (stays_lazy || basis == Basis::Set) => {
+                            FuncKind::LazyListed
+                        }
+                        (
+                            false,
+                            ValueClass {
+                                class: SetClass::Lazy(_),
+                                ..
+                            },
+                        ) => FuncKind::Lazy,
+                        (
+                            false,
+                            ValueClass {
+                                class: SetClass::Enumerated,
+                                basis,
+                            },
+                        ) if stays_lazy || basis == Basis::Set => FuncKind::Lazy,
+                        _ => FuncKind::Unknown,
                     },
                     _ if built => FuncKind::Listed,
-                    _ => FuncKind::Lazy,
+                    _ if stays_lazy
+                        || binds
+                            .iter()
+                            .any(|b| self.class(&b.set, frames, next).reduces() == Some(false)) =>
+                    {
+                        FuncKind::Lazy
+                    }
+                    _ => FuncKind::Unknown,
                 }
             }
             ExprKind::Except(f, _) => self.func_kind(f, frames, next),
@@ -485,15 +538,26 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    /// The class of a set taken out of another value
-    pub(super) fn held<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> SetClass {
-        if self.settled_as(Asked::EnumSets, e, frames, depth) {
+    /// The class of a value taken out of another one. What is asked of every set in a value
+    /// holds of one that is no set too, so only its sort tells that it is one
+    pub(super) fn held<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> ValueClass {
+        let class = if self.settled_as(Asked::EnumSets, e, frames, depth) {
             SetClass::Enumerated
         } else if self.settled_as(Asked::Computed, e, frames, depth) {
             SetClass::Reduced
         } else {
             SetClass::Unknown
-        }
+        };
+        let basis = match class.reduces().is_some() && self.only_sets(e, frames, depth) {
+            true => Basis::Set,
+            false => Basis::IfSet,
+        };
+        ValueClass { class, basis }
     }
 
     /// The value of a literal or a name for a constant

@@ -2,23 +2,25 @@
 //! builds none
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
-use super::super::value::mixed;
+use super::super::value::{Demand, may_be_model, mixed};
 use super::super::varying::varies;
 use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
     unsupported,
 };
 use super::SetVal;
+use super::choice::{Arm, Choice};
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
-use crate::pipeline::analysis::{FuncKind, Shape};
+use super::walk::Asked;
+use crate::pipeline::analysis::{FuncKind, LazyForm, SetClass, Shape};
 use crate::pipeline::core_ir::{
-    ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan,
+    ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan, SetOp,
     SetSource, Sort, Stmt,
 };
 
@@ -35,24 +37,193 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let left_val = self.value(left, env, st)?;
+        if let Some(choice) = self.unsettled_choice(left, env, st)? {
+            return self.choice_subset_of(&choice, (right, env), st, id);
+        }
+        self.settled_subset_of((left, env), (right, env), st, id)
+    }
+
+    /// Each branch of an `IF` between sets TLC holds in different forms, tested in its own
+    fn choice_subset_of(
+        &mut self,
+        choice: &Choice<'a>,
+        right: (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.cond(
+                    test,
+                    |s| s.settled_subset_of((set, &choice.env), right, st, id),
+                    |s| s.choice_subset_of(&rest, right, st, id),
+                )
+            }
+            Arm::Other(set) => self.settled_subset_of((set, &choice.env), right, st, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    fn settled_subset_of(
+        &mut self,
+        (left, env): (&'a Expr, &Env<'a>),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let left_val = match self.or_declined(|s| s.listed(left, env, st))? {
+            Some(v) => v,
+            None => {
+                if let Some(set) = self.loose_members(left, env, st)? {
+                    let kind = self.member_func_kind(st, left, env);
+                    let target = self.set_val(right, right_env, st)?;
+                    let Some(xs) = self.listed_loosely(set, Asked::First, id)? else {
+                        return unsupported("a subset test that may end before TLC's error");
+                    };
+                    return self.loose_subset_of(&xs, (&target, kind), st, id);
+                }
+                self.listed(left, env, st)?
+            }
+        };
+        if !self.sorts_when_tested(st, right, right_env) {
+            return self.listed_subset_of((left, env, left_val), (right, right_env), st, id);
+        }
+        self.value_by(right, right_env, st, Demand::Evaluated)?;
+        let left_val = self.enumerable(left_val, id)?;
+        let empty = self.is_empty_set(&left_val, id)?;
+        self.cond(
+            empty,
+            |s| Ok(s.bool(true)),
+            |s| s.listed_subset_of((left, env, left_val.clone()), (right, right_env), st, id),
+        )
+    }
+
+    /// Whether TLC keeps `e` as a `UNION` lazily, whose sets it sorts only once it tests a
+    /// member, where sorting them may fail
+    pub(in crate::pipeline::specialize) fn sorts_when_tested(
+        &self,
+        st: &St,
+        e: &'a Expr,
+        env: &Env<'a>,
+    ) -> bool {
+        self.form(st, e, env) == SetClass::Lazy(LazyForm::BigUnion)
+            && !self.facts.effects.at(e.id()).any()
+    }
+
+    /// [`Self::subset_of`] of the set `left_val` the expression `left` gives
+    fn listed_subset_of(
+        &mut self,
+        (left, env, left_val): (&'a Expr, &Env<'a>, CoreVal),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
-        let target = self.set_val(right, env, st)?;
+        let target = self.set_val(right, right_env, st)?;
+        // TLC evaluates both operands, then fails on a left one it cannot list before any test
+        let left_val = self.enumerable(left_val, id)?;
+        let pure_right = !self.facts.effects.at(right.id()).any();
+        // A set with at most one member has only one enumeration order
+        let single_or_empty =
+            matches!(&left_val, CoreVal::Static(c) if members(c).is_some_and(|xs| xs.len() <= 1));
+        let order_known = known || (single_or_empty && pure_right);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let r = self.order_free(known, id, |s| {
-            // the set on the left tests each member, so its handler wraps what a test raises
-            s.raising(s.raising.source_demoted(), |s| {
-                s.all_members(left_val, &target, elem_kind, st, id)
+        // the set on the left tests each member, so its handler wraps what a test raises
+        let r = self.raising(self.raising.source_demoted(), |s| match &left_val {
+            CoreVal::Static(xs) if !order_known && pure_right => {
+                let xs = s.set_members(xs, id)?;
+                s.scanned(xs.len(), false, id, |s, i| {
+                    s.member(CoreVal::Static(xs[i].clone()), &target, elem_kind, st, id)
+                })
+            }
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => s.order_free(order_known, id, |s| {
+                s.all_members(left_val.clone(), &target, elem_kind, st, id)
+            }),
+        });
+        self.unlisted = outer;
+        r
+    }
+
+    /// Whether each of `xs`, members in no known order, is in `target`
+    fn loose_subset_of(
+        &mut self,
+        xs: &[CanonValue],
+        (target, kind): (&SetVal<'a>, FuncKind),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let outer = std::mem::replace(&mut self.unlisted, true);
+        let r = self.raising(self.raising.source_demoted(), |s| {
+            s.scanned(xs.len(), false, id, |s, i| {
+                s.member(CoreVal::Static(xs[i].clone()), target, kind, st, id)
             })
         });
         self.unlisted = outer;
         r
     }
 
+    /// Whether TLC fails looking for `x` in `set` in whatever order it holds the members: no
+    /// member is of the kind of `x`, and one is neither that nor a model value
+    fn of_another_kind(&self, x: &CoreVal, set: &CoreVal) -> bool {
+        let CoreVal::Static(set) = set else {
+            return false;
+        };
+        let (Some(kind), Some(xs)) = (sorts::kind_of(x), members(set)) else {
+            return false;
+        };
+        let mut kinds = xs.iter().filter_map(sorts::kind_of_value).peekable();
+        kinds.peek().is_some() && kinds.all(|k| k != kind)
+    }
+
+    /// Whether TLC fails looking for `x` among `values` in whatever order it holds them, as
+    /// [`Self::of_another_kind`] tells of a set. Declines where it may fail in some order only
+    fn fails_in_any_order(&self, x: &CoreVal, values: &[CoreVal], id: Option<ExprId>) -> R<bool> {
+        let compares = |v: &CoreVal| match (x, v) {
+            (CoreVal::Static(x), CoreVal::Static(v)) => canon::eq(self.tree, x, v).is_ok(),
+            (CoreVal::Dynamic(..), _) | (_, CoreVal::Dynamic(..)) => {
+                self.settles(&sorts::of(x), &sorts::of(v))
+            }
+        };
+        if values.iter().all(compares) {
+            return Ok(false);
+        }
+        let other = |v: &CoreVal| match (sorts::kind_of(x), v) {
+            (None, _) | (_, CoreVal::Dynamic(..)) => false,
+            (Some(kind), CoreVal::Static(v)) => sorts::kind_of_value(v) != Some(kind),
+        };
+        if values.iter().all(other) {
+            return Ok(true);
+        }
+        mixed(
+            id,
+            "membership in an enumeration of several kinds whose order is not told".into(),
+        )
+    }
+
+    /// Whether every member `op` tests is of another kind than those it tests it against
+    pub(in crate::pipeline::specialize) fn each_of_another_kind(
+        &self,
+        op: SetOp,
+        a: &CoreVal,
+        b: &CoreVal,
+    ) -> bool {
+        match (op, a) {
+            // `SetCupValue` lists its operands and tests nothing
+            (SetOp::Union, _) | (_, CoreVal::Dynamic(..)) => false,
+            (SetOp::Intersect | SetOp::Difference, CoreVal::Static(a)) => {
+                members(a).is_some_and(|xs| {
+                    !xs.is_empty()
+                        && (xs.iter()).all(|x| self.of_another_kind(&CoreVal::Static(x.clone()), b))
+                })
+            }
+        }
+    }
+
     /// Whether `x`, a member of the set a `\cap` or `\` lists, is in the other operand `target`:
     /// the listed set runs the test, so its handler wraps what the test raises
-    pub(super) fn member_of_operand(
+    pub(in crate::pipeline::specialize) fn member_of_operand(
         &mut self,
         x: CoreVal,
         target: &SetVal<'a>,
@@ -175,57 +346,145 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        let xv = self.value(x, env, st)?;
-        self.value_member_of((x, xv), s, env, st)
+        let xv = match self.or_declined(|s| s.value(x, env, st))? {
+            Some(xv) => xv,
+            None if self.converts_candidate(s, env, st)? => {
+                self.value_by(x, env, st, Demand::Normalized)?
+            }
+            None => self.value(x, env, st)?,
+        };
+        self.value_member_of((x, env, xv), s, env, st)
     }
 
-    /// The condition and branches of an `IF` between sets TLC holds in forms that differ in how
-    /// they test a member
+    /// Whether TLC converts a function to test it for membership in `set`, whatever the function
+    /// is, and nothing `set` raises comes first
+    fn converts_candidate(&mut self, set: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if !self.quiet(set, st) {
+            return Ok(false);
+        }
+        let told = |v: &CoreVal| !may_be_model(v);
+        if let ExprKind::SetEnum(items) = &set.kind {
+            for item in items {
+                if self
+                    .or_declined(|s| s.value(item, env, st))?
+                    .as_ref()
+                    .is_some_and(told)
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if matches!(
+            self.form(st, set, env),
+            SetClass::Lazy(LazyForm::Product | LazyForm::Subset)
+        ) || matches!(set.kind, ExprKind::Builtin(BuiltinId::Seq, _))
+        {
+            return Ok(true);
+        }
+        // startup sorts what it keeps, and a sorted set is searched with the candidate as the
+        // receiver, which a model value there does not hide
+        let sorted = matches!(&set.kind, ExprKind::Call(op, args) if args.is_empty()
+            && self.input.program.ops[*op].startup.keeps_value());
+        Ok(match self.or_declined(|s| s.value(set, env, st))? {
+            Some(CoreVal::Static(v)) => match members(&v) {
+                Some(xs) => {
+                    !xs.is_empty()
+                        && (sorted || xs.iter().all(|x| !matches!(x.node(), Node::Model(_))))
+                }
+                None => true,
+            },
+            Some(CoreVal::Dynamic(..)) | None => false,
+        })
+    }
+
+    /// The `IF` or `CASE` the set `s` names between sets TLC holds in forms that differ in how
+    /// they test a member, or that may
     pub(in crate::pipeline::specialize) fn unsettled_choice(
-        &self,
+        &mut self,
         s: &'a Expr,
         env: &Env<'a>,
         st: &St,
-    ) -> Option<[&'a Expr; 3]> {
-        if let ExprKind::Label(x) = &s.kind {
-            return self.unsettled_choice(x, env, st);
-        }
-        let ExprKind::If(c, yes, no) = &s.kind else {
-            return None;
+    ) -> R<Option<Choice<'a>>> {
+        let Some((s, env)) = self.unwrap_set_tracked(st, s, env) else {
+            return Ok(None);
         };
-        let settled = self.form(st, s, env).reduces().is_some();
-        (!settled).then_some([&**c, &**yes, &**no])
+        let Some(choice) = Choice::of(s, env) else {
+            return Ok(None);
+        };
+        if self.form(st, s, &choice.env).reduces().is_none() {
+            return Ok(Some(choice));
+        }
+        for set in choice.sets() {
+            if self.may_stay_lazy(set, &choice.env, st)? {
+                return Ok(Some(choice));
+            }
+        }
+        Ok(None)
     }
 
-    /// [`Self::member_of`] for the value `xv` of `x`
+    fn member_of_choice(
+        &mut self,
+        (x, x_env, xv): (&'a Expr, &Env<'a>, CoreVal),
+        choice: &Choice<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.cond(
+                    test,
+                    |s| s.value_member_of((x, x_env, xv.clone()), set, &choice.env, st),
+                    |s| s.member_of_choice((x, x_env, xv.clone()), &rest, st),
+                )
+            }
+            Arm::Other(set) => self.value_member_of((x, x_env, xv), set, &choice.env, st),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    /// [`Self::member_of`] for the value `xv` of `x` in `x_env`
     fn value_member_of(
         &mut self,
-        (x, xv): (&'a Expr, CoreVal),
+        (x, x_env, xv): (&'a Expr, &Env<'a>, CoreVal),
         s: &'a Expr,
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        if let Some([c, yes, no]) = self.unsettled_choice(s, env, st) {
-            let c = self.truth(c, env, st, "an IF condition")?;
-            return self.cond(
-                c,
-                |sp| sp.value_member_of((x, xv.clone()), yes, env, st),
-                |sp| sp.value_member_of((x, xv.clone()), no, env, st),
-            );
+        if let Some(choice) = self.unsettled_choice(s, env, st)? {
+            return self.member_of_choice((x, x_env, xv), &choice, st);
         }
         let id = Some(s.id());
+        // TLC compares the first member it listed whatever the others are, and a function it keeps
+        // unbuilt is converted to be compared with anything
+        if let ExprKind::SetEnum(items) = &s.kind
+            && let [first, ..] = items.as_slice()
+            && self.constructor(first, env).is_some()
+            && items.iter().all(|x| self.quiet(x, st))
+            && self.or_declined(|s| s.value(first, env, st))?.is_none()
+        {
+            for item in items {
+                self.value_by(item, env, st, Demand::Evaluated)?;
+            }
+            self.value_by(first, env, st, Demand::Normalized)?;
+        }
         let form = self.inspected(s, env, st);
-        let x_kind = self.func_kind(st, x, env);
+        let x_kind = self.func_kind(st, x, x_env);
         // a fresh enumeration has not been normalized. TLC evaluates all
         // elements, then tests them left to right until the first hit
         if let ExprKind::SetEnum(items) = &s.kind
             && items.len() <= MAX_UNROLL
             && !super::super::value::contains_model(&sorts::of(&xv))
-            && !self.may_be_unlisted(st, x, env, &xv)
+            && !self.may_be_unlisted(st, x, x_env, &xv)
         {
             let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                values.push(self.comparison_value(item, env, st)?);
+            for (i, item) in items.iter().enumerate() {
+                // the first member is compared whatever the others are
+                let asked = match i == 0 && items[1..].iter().all(|x| self.quiet(x, st)) {
+                    true => Demand::SameKind,
+                    false => Demand::Value,
+                };
+                values.push(self.comparison_value(item, env, st, asked)?);
             }
             let mut found = self.bool(false);
             for item in values {
@@ -233,9 +492,9 @@ impl<'a> Spec<'a> {
             }
             return Ok(found);
         }
-        let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
+        let known = !form.tests_subsets() || self.computed_val(st, x, x_env, &xv);
         let sv = self.form_val(form, st)?;
-        let unlisted = self.may_be_unlisted(st, x, env, &xv);
+        let unlisted = self.may_be_unlisted(st, x, x_env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
         let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
         self.unlisted = outer;
@@ -340,8 +599,16 @@ impl<'a> Spec<'a> {
         self.charge(1)?;
         match s {
             SetVal::Value(set) => {
-                if self.unlisted {
+                if self.doubted {
                     self.tested(&x, set, id)?;
+                } else if let CoreVal::Static(set) = set
+                    && members(set).is_some_and(|xs| xs.is_empty())
+                {
+                    return Ok(self.bool(false));
+                } else {
+                    let unlisted = self.unlisted;
+                    let member = sorts::elem(&sorts::of(set));
+                    self.compared(&sorts::of(&x), &member, id, |_| unlisted)?;
                 }
                 self.contains(x, set.clone(), id)
             }
@@ -350,9 +617,40 @@ impl<'a> Spec<'a> {
                 "membership in a set whose lazy TLC form the syntax does not tell".into(),
             ),
             SetVal::Doubtful(set) => {
-                let outer = std::mem::replace(&mut self.unlisted, true);
-                let r = self.order_free(false, id, |s| s.member(x, set, x_kind, st, id));
-                self.unlisted = outer;
+                let unlisted = std::mem::replace(&mut self.unlisted, true);
+                let doubted = std::mem::replace(&mut self.doubted, true);
+                let r = if let SetVal::Union(parts) = &**set {
+                    // UnionValue.member tests the sets in the order TLC lists them
+                    self.scanned(parts.len(), true, id, |s, i| {
+                        s.member(x.clone(), &parts[i], x_kind, st, id)
+                    })
+                } else {
+                    let fails = match &**set {
+                        SetVal::Value(v) => self.of_another_kind(&x, v),
+                        SetVal::Listed(values) => self.fails_in_any_order(&x, values, id)?,
+                        SetVal::Opaque
+                        | SetVal::Doubtful(_)
+                        | SetVal::Nat
+                        | SetVal::Int
+                        | SetVal::Strings
+                        | SetVal::Interval(..)
+                        | SetVal::Sequences(_)
+                        | SetVal::Subset(_)
+                        | SetVal::FuncSet(..)
+                        | SetVal::Union(_)
+                        | SetVal::Either { .. }
+                        | SetVal::Intersect(..)
+                        | SetVal::Difference(..)
+                        | SetVal::RecordSet(_)
+                        | SetVal::Product(_)
+                        | SetVal::Filter { .. }
+                        | SetVal::Sourced(_) => false,
+                    };
+                    self.walked(false, fails, id, |s| {
+                        s.member(x.clone(), set, x_kind, st, id)
+                    })
+                };
+                (self.unlisted, self.doubted) = (unlisted, doubted);
                 r
             }
             SetVal::Sourced(inner) => self.raising(self.raising.source_demoted(), |s| {
@@ -378,7 +676,8 @@ impl<'a> Spec<'a> {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
                 },
-                Sort::Symbol | Sort::Dynamic => {
+                // a mixed set or function has no sort of its own
+                Sort::Symbol | Sort::Dynamic if sorts::kind_of(&x).is_none() => {
                     unsupported("a STRING membership of a value of varying shape")
                 }
                 Sort::Bottom
@@ -389,7 +688,9 @@ impl<'a> Spec<'a> {
                 | Sort::Tuple(_)
                 | Sort::Variants(_)
                 | Sort::Record(_)
-                | Sort::Function { .. } => self.fail(
+                | Sort::Function { .. }
+                | Sort::Symbol
+                | Sort::Dynamic => self.fail(
                     FaultCause::ModuleError,
                     format!(
                         "Attempted to check if a value of sort {:?} is in STRING",
@@ -423,6 +724,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::Union(_)
+                    | SetVal::Either { .. }
                     | SetVal::Intersect(..)
                     | SetVal::Difference(..)
                     | SetVal::RecordSet(_)
@@ -514,11 +816,34 @@ impl<'a> Spec<'a> {
                 (_, Sort::Set(_) | Sort::Dynamic) | (CoreVal::Static(_), _) => {
                     self.all_members(x, base, FuncKind::Unknown, st, id)
                 }
-                (CoreVal::Dynamic(..), _) => {
-                    unsupported("membership in a powerset of a value that may be no set")
+                (
+                    CoreVal::Dynamic(..),
+                    Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Symbol
+                    | Sort::Model
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. },
+                ) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a non-enumerable value is in a powerset".into(),
+                    id,
+                ),
+                (CoreVal::Dynamic(..), Sort::Bottom) => {
+                    unsupported("membership in a powerset of a value with no sort")
                 }
             },
             SetVal::FuncSet(d, r) => {
+                // SetOfFcnsValue.member asks whether `x` is a function before it reads the
+                // domain or the range
+                let whole = matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic));
+                if !whole && !self.function_like(&x, id)? {
+                    return Ok(self.bool(false));
+                }
                 let dom = match &**d {
                     SetVal::Value(dom) => dom.clone(),
                     // an interval equals the enumeration of its members
@@ -534,6 +859,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::Union(_)
+                    | SetVal::Either { .. }
                     | SetVal::Intersect(..)
                     | SetVal::Difference(..)
                     | SetVal::RecordSet(_)
@@ -543,31 +869,32 @@ impl<'a> Spec<'a> {
                     }
                 };
                 let keys = match &dom {
-                    CoreVal::Static(c) => match members(c) {
-                        Some(keys) => Some(keys),
-                        None => {
-                            return self.fail(
-                                FaultCause::EvalError,
-                                format!("the domain {c} of a function set is no set"),
-                                id,
-                            );
-                        }
-                    },
+                    CoreVal::Static(c) => members(c),
                     CoreVal::Dynamic(..) => None,
                 };
-                if matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic)) {
-                    return self.unless_model(&x, id, |s| {
-                        let have = s.domain(x.clone(), id)?;
-                        let same = s.eq(have, dom.clone(), id)?;
-                        s.short(true, same, |s| s.ranged(&x, keys, dom.clone(), r, st, id))
-                    });
+                // TLC compares the function's domain with any value, and no function has one
+                // that is no set
+                let no_set = matches!(&dom, CoreVal::Static(_)) && keys.is_none();
+                let ranged = |s: &mut Self, x: CoreVal| {
+                    let have = s.domain(x.clone(), id)?;
+                    let same = s.eq(have, dom.clone(), id)?;
+                    s.short(true, same, |s| match no_set {
+                        true => Ok(s.bool(false)),
+                        false => s.ranged(&x, keys, dom, r, st, id),
+                    })
+                };
+                match whole {
+                    true => self.unless_model(&x, id, |s| ranged(s, x.clone())),
+                    false => ranged(self, x),
                 }
-                if !self.function_like(&x, id)? {
-                    return Ok(self.bool(false));
-                }
-                let have = self.domain(x.clone(), id)?;
-                let dom_ok = self.eq(have, dom.clone(), id)?;
-                self.short(true, dom_ok, |s| s.ranged(&x, keys, dom, r, st, id))
+            }
+            SetVal::Either { test, yes, no } => {
+                let other = x.clone();
+                self.cond(
+                    test.clone(),
+                    |s| s.member(x, yes, x_kind, st, id),
+                    |s| s.member(other, no, x_kind, st, id),
+                )
             }
             SetVal::Union(parts) => {
                 // SetCupValue.member tests its operands in order, stopping at one that holds
@@ -883,7 +1210,8 @@ impl<'a> Spec<'a> {
                 Some(false) => Ok(None),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Symbol | Sort::Dynamic => {
+            // a mixed set or function has no sort of its own
+            Sort::Symbol | Sort::Dynamic if sorts::kind_of(x).is_none() => {
                 unsupported("an integer membership of a value of varying shape")
             }
             Sort::Bottom
@@ -894,7 +1222,9 @@ impl<'a> Spec<'a> {
             | Sort::Tuple(_)
             | Sort::Variants(_)
             | Sort::Record(_)
-            | Sort::Function { .. } => self.fail(
+            | Sort::Function { .. }
+            | Sort::Symbol
+            | Sort::Dynamic => self.fail(
                 cause,
                 format!(
                     "Attempted to check if a value of sort {:?} is in a set of integers",

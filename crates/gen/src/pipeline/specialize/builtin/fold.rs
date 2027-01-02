@@ -6,6 +6,7 @@ use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, Repeats};
 use super::super::env::{Bound, Env};
+use super::super::value::Demand;
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
 use super::sequence::is_sequence;
 use crate::pipeline::analysis::{
@@ -65,13 +66,18 @@ impl<'a> Spec<'a> {
         let [op, rest @ ..] = args else {
             return unsupported("a fold without an operator");
         };
+        let Some((_, source, _)) = method.operands(rest) else {
+            return unsupported("invalid fold arity");
+        };
         let values = rest
             .iter()
-            .map(|a| self.operand(a, env, st))
+            .map(|a| {
+                let lists = method == FoldMethod::Set && std::ptr::eq(a, source);
+                let demand = if lists { Demand::Listed } else { Demand::Value };
+                self.operand_by(a, env, st, demand)
+            })
             .collect::<R<Vec<_>>>()?;
-        let (Some((base, input, keys)), Some((_, source, _))) =
-            (method.operands(&values), method.operands(rest))
-        else {
+        let Some((base, input, keys)) = method.operands(&values) else {
             return unsupported("invalid fold arity");
         };
         let (seed, input, keys) = (&base.value, &input.value, keys.map(|k| &k.value));

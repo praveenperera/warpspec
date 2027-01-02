@@ -1048,7 +1048,7 @@ impl<'a> Spec<'a> {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
-            let sets = self.bind_sets(binds, env, &st, id)?;
+            let sets = self.bind_sets(binds, env, &st, Demand::Listed, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
         let statics = if st.mode.action() {
@@ -1115,9 +1115,11 @@ impl<'a> Spec<'a> {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
-            (self.bind_sets(binds, env, &st, id)?.into_iter())
-                .map(Domain::Set)
-                .collect()
+            (self
+                .bind_sets(binds, env, &st, Demand::Listed, id)?
+                .into_iter())
+            .map(Domain::Set)
+            .collect()
         };
         let Some(statics) = static_domains(&domains) else {
             if self.intermediate.is_some() {

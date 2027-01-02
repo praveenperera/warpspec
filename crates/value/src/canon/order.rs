@@ -248,9 +248,86 @@ pub fn cmp<'s, S: Store + ?Sized>(
     Ok(ComparablePair::new(s, "compare", a, b)?.cmp())
 }
 
+/// What TLC's `compareTo` gives for `a` and `b` alone. It ends at their first difference, so it
+/// tells them apart where [`cmp`] declines for parts that come after that, whose order with a
+/// third value may be TLC's error
+pub fn compare_to<'s, S: Store + ?Sized>(
+    s: &'s S,
+    a: S::Ref<'s>,
+    b: S::Ref<'s>,
+) -> Result<Ordering, CheckError> {
+    match cmp(s, a, b) {
+        Err(err @ CheckError::Decline(Decline::Incomparable { .. })) => {
+            told_order(s, a, b).unwrap_or(Err(err))
+        }
+        told => told,
+    }
+}
+
+/// What TLC's `compareTo` gives for `a` and `b`, whichever is the receiver, where it ends before
+/// it compares two parts [`cmp`] cannot. Two powersets compare by their bases, so of two sets of
+/// one size only scalars tell
+fn told_order<'s, S: Store + ?Sized>(
+    s: &'s S,
+    a: S::Ref<'s>,
+    b: S::Ref<'s>,
+) -> Option<Result<Ordering, CheckError>> {
+    let first = |x: &'s S::Child, y: &'s S::Child| {
+        let (x, y) = (s.child(x), s.child(y));
+        (!s.identical(x, y)).then_some((x, y))
+    };
+    let by_size = |x: usize, y: usize| Some(x.cmp(&y)).filter(|o| o.is_ne()).map(Ok);
+    match (s.node(a), s.node(b)) {
+        (Node::Model(_), Node::Model(_)) => None,
+        (Node::Model(_), _) if s.sort(a) == SortId::UNTYPED_MODEL => Some(Ok(Ordering::Less)),
+        (_, Node::Model(_)) if s.sort(b) == SortId::UNTYPED_MODEL => Some(Ok(Ordering::Greater)),
+        (Node::Set(xs), Node::Set(ys)) => by_size(xs.len(), ys.len()).or_else(|| {
+            let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
+            scalars(s, x, y).then(|| compare_to(s, x, y))
+        }),
+        (Node::Seq(xs), Node::Seq(ys)) => by_size(xs.len(), ys.len()).or_else(|| {
+            let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
+            Some(compare_to(s, x, y))
+        }),
+        (Node::Rec(xs), Node::Rec(ys)) => by_size(xs.len(), ys.len()).or_else(|| {
+            let mut fields = xs.iter().zip(ys);
+            if !(fields.clone()).all(|((m, _), (n, _))| s.str_cmp(m, n).is_eq()) {
+                return None;
+            }
+            let (x, y) = fields.find_map(|((_, x), (_, y))| first(x, y))?;
+            Some(compare_to(s, x, y))
+        }),
+        // a record fails on a tuple, and a tuple compares its length and then an index with a name
+        (Node::Seq(xs), Node::Rec(ys)) | (Node::Rec(ys), Node::Seq(xs))
+            if !xs.is_empty() && xs.len() == ys.len() =>
+        {
+            let [a, b] = [a, b].map(|x| node_string(s, s.node(x)));
+            Some(Err(CheckError::Tlc(OpFault::KindClash {
+                op: "compare",
+                a,
+                b,
+            })))
+        }
+        (Node::Seq(xs), Node::Fun(ys)) => by_size(xs.len(), ys.len()),
+        (Node::Fun(xs), Node::Seq(ys)) => by_size(xs.len(), ys.len()),
+        (Node::Fun(xs), Node::Fun(ys)) => by_size(xs.len(), ys.len()),
+        _ => None,
+    }
+}
+
+/// Whether TLC compares `x` and `y` whatever set each comes from: an untyped model value and
+/// any other value, or two scalars of one kind
+fn scalars<'s, S: Store + ?Sized>(s: &'s S, x: S::Ref<'s>, y: S::Ref<'s>) -> bool {
+    match (s.sort(x), s.sort(y)) {
+        (SortId::UNTYPED_MODEL, _) | (_, SortId::UNTYPED_MODEL) => true,
+        (x, y) => x == y && matches!(x, SortId::BOOL | SortId::INT | SortId::STR),
+    }
+}
+
 /// TLC's equality (`=`) on `a` and `b`: TLC's error where their kinds clash, such as
 /// `1 = "a"`, and declined where the pair is otherwise not proven comparable, such as a record
-/// and a tuple, which TLC fails on only as the record's comparison
+/// and a tuple, which TLC fails on only as the record's comparison. Two sets of one size differ
+/// where the first members they do not share do, whatever kinds come after them
 pub fn eq<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
@@ -259,7 +336,28 @@ pub fn eq<'s, S: Store + ?Sized>(
     if s.same(a, b) && s.owns(a) {
         return Ok(true);
     }
-    Ok(ComparablePair::new(s, "check equality of", a, b)?.eq())
+    match ComparablePair::new(s, "check equality of", a, b) {
+        Ok(pair) => Ok(pair.eq()),
+        Err(CheckError::Decline(Decline::Incomparable { .. })) if told_apart(s, a, b) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the first members the sets `a` and `b` of one size do not share are unequal to TLC
+/// whichever is the receiver: an untyped model value and any other value, or two scalars of one
+/// kind. TLC compares two products, powersets or sets of functions by their parts instead, but
+/// no such set holds a scalar
+fn told_apart<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> bool {
+    let (Node::Set(xs), Node::Set(ys)) = (s.node(a), s.node(b)) else {
+        return false;
+    };
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let apart = (xs.iter().zip(ys))
+        .map(|(x, y)| (s.child(x), s.child(y)))
+        .find(|(x, y)| !s.identical(*x, *y));
+    apart.is_some_and(|(x, y)| scalars(s, x, y))
 }
 
 /// The order of kinds this module falls back to on a pair no proof reaches, so the order stays
@@ -388,8 +486,8 @@ pub(crate) struct Probe<'s, S: Store + ?Sized> {
 impl<'s, S: Store + ?Sized> Probe<'s, S> {
     /// `x` as a probe of a collection `of` whose members or keys join to `members`; when `x`
     /// is not comparable with them, TLC's error naming `op` and `of` only if their top-level
-    /// kinds clash (`Sorts::clash`), since TLC compares `x` with a member whatever form it
-    /// holds `of` in, and a decline otherwise
+    /// kinds clash (`Sorts::clash_among`), since TLC compares `x` with such a member
+    /// whatever form it holds `of` in, and a decline otherwise
     pub(crate) fn check(
         store: &'s S,
         op: &'static str,
@@ -417,7 +515,7 @@ impl<'s, S: Store + ?Sized> Probe<'s, S> {
         if store.sorts().join(sx, members).is_some() {
             return Ok(Probe { store, x });
         }
-        let clashes = store.sorts().clash(sx, members);
+        let clashes = store.sorts().clash_among(sx, members);
         let (a, b) = (
             node_string(store, store.node(x)),
             node_string(store, store.node(of)),

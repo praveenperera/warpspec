@@ -116,11 +116,11 @@ impl<'p> Machine<'p> {
             BuiltinId::SetMinus => self.set_minus(args, env, cx),
             BuiltinId::Intersect => {
                 let (a, b) = both()?;
-                let sources = [
-                    self.receiver(&args[0], &a, env, cx),
-                    self.receiver(&args[1], &b, env, cx),
+                let built = [
+                    self.operand(&args[0], &a, env, cx),
+                    self.operand(&args[1], &b, env, cx),
                 ];
-                self.builtin_intersect_vals(a, b, sources)
+                self.builtin_intersect_vals(a, b, built)
             }
             BuiltinId::Subseteq => {
                 let (a, b) = both()?;
@@ -128,6 +128,7 @@ impl<'p> Machine<'p> {
                     self.receiver(&args[0], &a, env, cx),
                     self.receiver(&args[1], &b, env, cx),
                 ];
+                let b = self.tested_here(&args[1], b, env, cx)?;
                 self.subseteq(&a, &b, sources).map(Value::Bool)
             }
             BuiltinId::Subset => subset_of(ev(0)?),
