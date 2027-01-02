@@ -1,4 +1,17 @@
-HANDOVER: 682b93c8656600398966be7071ce923efefcdcf8
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+A third session took this branch over at `682b93c8` and finishes the checks that the second one had to stop. Nothing of the code is open.
+
+| Setup of this VM | Result |
+| --- | --- |
+| clone, push of this report | works |
+| toolchain | rustc 1.100.1 |
+| TLC | built from `faafd175` with Ant 1.10.15 and Java 21, CommunityModules jar with the pinned hash |
+| v0.4.0 binary | downloaded from the release |
+| `corpus/examples` | cloned at `286420be1` |
+| free disk | 60 GB |
+| `cargo check --locked -p warpspec --tests`, cold | 1m1.744s |
 
 This report is for a session that takes over `cloud/default-losses-b`. It needs no memory of the one that wrote it.
 
