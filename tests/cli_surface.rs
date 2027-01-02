@@ -2368,6 +2368,9 @@ fn restored_option_conflicts_limits_and_dfid() {
         &["--dfid", "3"][..],
         &["--checkpoint", "c"],
         &["--recover", "c"],
+        &["--coverage"],
+        &["--dump-dot", "g.dot"],
+        &["--dump-states", "s.dump"],
     ] {
         let mut args = vec!["--generate"];
         args.extend_from_slice(other);
@@ -2391,6 +2394,21 @@ fn restored_option_conflicts_limits_and_dfid() {
     assert_eq!(jit_env["cpu_backend"], "jit", "{jit_env}");
     assert_eq!(jit_env["stats"]["distinct"], 3, "{jit_env}");
     assert_eq!(jit_env["stats"]["generated"], 4, "{jit_env}");
+    for (variable, flag) in [
+        ("Interp", None),
+        ("tier0", None),
+        ("jit", Some("interp")),
+        ("bad", Some("interp")),
+    ] {
+        let mut command = check(&dir);
+        command.arg("--cpu").env("WARPSPEC_CPU_BACKEND", variable);
+        if let Some(flag) = flag {
+            command.args(["--cpu-backend", flag]);
+        }
+        let r = run(&mut command, 0);
+        assert_eq!(r["cpu_backend"], "interp", "{variable} {flag:?}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{variable} {flag:?}: {r}");
+    }
     let bad_env = run(check(&dir).arg("--cpu").env("WARPSPEC_CPU_BACKEND", "c"), 1);
     assert_eq!(bad_env["result"], "stopped", "{bad_env}");
     assert_eq!(bad_env["error"]["kind"], "usage", "{bad_env}");
