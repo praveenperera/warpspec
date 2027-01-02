@@ -19,8 +19,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use warpspec_abi::FaultKind;
@@ -466,22 +466,45 @@ struct JitModel {
     pruned: OnceLock<Result<Decoder, String>>,
 }
 
-/// The time a run spends compiling what its search calls for
+/// The time in which a run compiles what its search calls for. Workers that wait for one compile,
+/// or compile at the same time, count that time once, as it passes for the search
 #[derive(Default)]
-struct OnDemand(AtomicU64);
+struct OnDemand(Mutex<Compiling>);
+
+#[derive(Default)]
+struct Compiling {
+    /// How many callers compile or wait now
+    callers: usize,
+    /// When the first of them came
+    since: Option<Instant>,
+    total: Duration,
+}
 
 impl OnDemand {
     fn time<T>(&self, compile: impl FnOnce() -> T) -> T {
-        let began = Instant::now();
+        {
+            let mut now = self.now();
+            now.callers += 1;
+            now.since.get_or_insert_with(Instant::now);
+        }
         let made = compile();
-        let took = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let add = |total: u64| Some(total.saturating_add(took));
-        let _ = self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        let mut now = self.now();
+        now.callers -= 1;
+        if now.callers == 0
+            && let Some(since) = now.since.take()
+        {
+            now.total += since.elapsed();
+        }
         made
     }
 
     fn total(&self) -> Duration {
-        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+        self.now().total
+    }
+
+    /// No compile runs under the lock, so a panic in one leaves the count whole
+    fn now(&self) -> MutexGuard<'_, Compiling> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
