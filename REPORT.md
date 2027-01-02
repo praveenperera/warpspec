@@ -1,7 +1,9 @@
-READY: 60384a363aa28c21263dfc74e02a23ae272f3338
+READY: 7d11a1f869b39ef6b8de626019fe5cd40cefa514
 Mode:       1 "permissionMode":"auto"
 
-This tip can be merged now. It closes four of the six rules, part of a fifth, and one wrong answer that default checks gave. Work goes on with the rest of R10 and the 32-bit `IsFiniteSet` cases.
+This tip can be merged now. It closes four of the six rules, this branch's share of a fifth (R10), and one wrong answer that default checks gave.
+
+**A wrong answer on `cloud/union-lazy-operands`, for whoever owns it.** `Inv == IsFiniteSet([{a \in SUBSET {x} : 1 \div 0 = 0} -> {x}])` with `x = 1`: TLC exits 75, 1/1. Forced `jit` at `2f5163a9` says "No error", 2/1. `isfiniteset_order::isfiniteset_forces_setpred_emptiness_in_funcset_domain` fails for it. In `sets/finite.rs`, `finite_product` takes an emptiness it could not tell as harmless, but TLC runs the filter's test to tell it. A fix is in the patch below the checks, being tested now.
 
 ## What it closes
 
@@ -13,6 +15,8 @@ This tip can be merged now. It closes four of the six rules, part of a fifth, an
 | Walk \A in an action in TLC's order | R67: `SearchOrder`, and the wrong answer below |
 | Assign where no path to an equation has | A loss found beside R67: `(c => x' = 1) /\ x' = 2` stopped forced `jit`; v0.4.0 answered |
 | Compare and test sets of standard modules | R22: all 3 rows, and comparisons of `Nat`, `Int`, `STRING`, `Seq(S)`, `Any` with each other and with other values |
+| Value a set an empty part makes finite | R10: `EmptyFactors`, and `[x -> Seq(0..2147483647)] = {<<>>}` with an empty `x`, whose accepted stop is gone from `isfiniteset_order.rs` |
+| Expect TLC's error from SortSeq in ENABLED; Expect TLC's answers from the Java operators | 19 accepted stops of forced `jit` in `soundness_audit` that now give TLC's answer |
 | Test a record once against a union of sets; Write out only a listed record's own shape | R10: `SymShapes`, `SymShapeSet`. The accepted stop in `tests/check.rs` is gone. No limit was raised |
 
 **Wrong answer, in the base and in default checks.** `\A i \in S : IF i = 3 THEN <<TRUE>>[i] ELSE i # 2` in an action, with `S = {1, 2, 3}` known only at run time: TLC takes member 1, then 3, and exits 75. The compiled loop went 1, 2, stopped at the false member and reported "No error". `jit` and `auto` were both wrong; v0.4.0 was right. Compiled loops now walk in TLC's order. Where that order is not known, they test every member and stop on an error.
@@ -24,7 +28,7 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | Rule | Agree on every mode | Still stop on `jit`, `--compact`, `--spill` |
 | --- | --- | --- |
 | R09 | DyadicMsgs, LcpSeq, SetToSeqStrings, CcOk, CcBad, Components, Dyadic | SortSeqRuntime, Effects, ViewSnapshot |
-| R10 | SymShapes, SymShapeSet (`jit` only so far) | EmptyDomainOrderCycle, SubsetBaseCheck, ViewEvalErrorNat: answered by `cloud/union-lazy-operands`, left to it. EmptyFactors: in work |
+| R10 | EmptyFactors, SymShapes, SymShapeSet (`jit` only so far) | EmptyDomainOrderCycle, SubsetBaseCheck, ViewEvalErrorNat: answered by `cloud/union-lazy-operands`, left to it |
 | R20 | all 4 | none |
 | R22 | all 3 (AnyToString: `jit`, `interp`, `auto` so far) | none |
 | R38 | none | both, answered by `cloud/enabled-in-instances` |
@@ -48,14 +52,17 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | 62 neighbours of R09 | 59 agree; BothWrong, HalfBad and LcpKinds stop |
 | `tests/java_operators` (13), `tests/powers` (4), `tests/universal_actions` (4) | pass |
 | `warpspec-gen --lib` | 85 pass |
-| `soundness_audit startup_checks` | 14 pass, 1 fails: `a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, prints on forced `jit`. Being run on the base to see whether it is older |
+| `soundness_audit startup_checks` | 14 pass, 1 fails: `a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, prints on forced `jit`. The base fails the same way |
 | 30 comparisons and memberships of module sets against TLC | 29 agree; `\E s \in {Nat, Int} : s = Nat` stops |
 | Nine unions and nine specs of records with 4 to 65 shapes, also in functions and tuples, under `SYMMETRY` and `VIEW` | agree |
-| `tests/module_sets` (3), `tests/unions` (3) | pass |
+| `tests/module_sets` (4), `tests/unions` (3) | pass |
 | `tests/tlc` (126), `soundness_audit successor_order` (18), `warpspec-sema`, `warpspec-tlc-value` | pass, at earlier commits of this branch |
-| `soundness_audit membership_eval` (16) | 4 pass, the rest is running |
+| `soundness_audit membership_eval` (16) | 6 pass so far. `membership_errors_as_tlc_does` failed because `jit` now gives TLC's error; expectation fixed, the rest runs again |
+| `soundness_audit` filter `assigned` (17) | 16 pass; the 17th expected a stop that is an answer now |
+| The symmetry tests of `tests/check` | 5 pass |
+| `warpspec-gen` suite `pipeline_parity` (13) | pass |
 | `cargo fmt --check` | pass |
-| Running now | the symmetry tests of `tests/check`, `warpspec-gen --lib` at this tip, `soundness_audit` `membership_eval` and `assigned`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
+| Running now | `tests/tlc`, `tests/schema` and `warpspec-gen --lib` at this tip, `soundness_audit` `isfiniteset_order` and `membership_eval`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
 | Not run yet | clippy, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, compile time and memory against the base |
 
 ## For the merge
@@ -69,7 +76,8 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 
 ## Still missing
 
-- R10: `EmptyFactors`. Of the 32-bit `IsFiniteSet` cases, the first two are answered by `cloud/union-lazy-operands`; the other two are open on both branches.
+- **Lost answers, next in work.** 26 formulas of `soundness_audit/evaluation_order.rs` that v0.4.0's forced `jit` answered and the base stops on, with accepted stops in the tests: `Cardinality(UNION {Nat})` and its neighbours (75), `BagUnion`, `RandomSubset`, `RandomSetOfSubsets`, `TLCModelValue`, `ToTrace` with wrong arguments (255 or 75), `TLCSet(TRUE, 0)`, and `\sqsubseteq` whose counts wrap in 32 bits. No other branch I could run answers them. Of 226 checked, none is a wrong answer.
+- The 32-bit `IsFiniteSet` cases: the first two are answered by `cloud/union-lazy-operands`. A patch on top of that branch answers the other two with and without `--tlc-ints`; it is being tested and will be in this report.
 - `ToString` of a value whose text startup does not know (`ToString(x + 1000)`) still stops `jit`; v0.4.0 answered for scalars.
 - Found beside these rules, v0.4.0 answered, `jit` stops: `m' \in {q \in U : P(q)}` with `U` a union of record sets (`cloud/known-sets` answers it when `U` is written in place), and `m' \in U` where `U` is a constant definition of such a union ("a constant definition whose set may repeat members", the shared-constants work). Both are common patterns.
 - Open items of R09: the three rows above; `HalfBad` (TLC's ClassCastException for a non-integer field of a dyadic record); `LcpKinds` (`jit` stops on set order).
