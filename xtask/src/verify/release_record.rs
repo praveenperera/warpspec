@@ -594,8 +594,22 @@ impl SuiteEngines {
 
     /// What a command says of the tests it runs without [`SuiteEngines::require`]
     pub(crate) const NOT_REQUIRED: &str = "compare with the rustc runner only if \
-        WARPSPEC_TEST_RUSTC=1 is set; without it a test of that runner alone passes with nothing \
-        compared";
+        WARPSPEC_TEST_RUSTC=1 is set; without it the tests of that runner alone are skipped";
+
+    /// Whether this process's environment asks the tests to cover the rustc runner
+    pub(crate) fn asks_for_rustc() -> bool {
+        std::env::var(Self::TEST_RUSTC).is_ok_and(|asked| asked == "1")
+    }
+
+    /// The last arguments of a `cargo test` without [`SuiteEngines::require`]. A test of the
+    /// rustc runner alone panics unless the environment asks for that runner
+    pub(crate) fn without_require(rustc: bool) -> &'static [&'static str] {
+        if rustc {
+            &[]
+        } else {
+            &["--", "--skip", "_on_rustc"]
+        }
+    }
 
     /// Has the tests `cmd` runs cover these engines, whatever this process's environment
     /// says

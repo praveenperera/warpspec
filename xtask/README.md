@@ -125,8 +125,9 @@ is on `PATH`, `cargo fmt --check`, `cargo xtask check-internal-ids`, clippy with
 `crates/host` and `xtask`, `--bin` for the root binary). Integration tests do not run
 automatically: changed files under `tests/` or a package's own `tests/` are listed as notes,
 and `--audit <filter>` (repeatable) runs that `soundness_audit` filter. A note
-says that the audits cover the rustc runner only with `WARPSPEC_TEST_RUSTC=1`. `crates/host`'s lint
-has known failures, so it runs only with `--clippy-host`. A test step passes only when it
+says that the audits cover the rustc runner only with `WARPSPEC_TEST_RUSTC=1`, and without it they
+skip the tests of that runner alone. `crates/host`'s lint has known failures, so it runs only
+with `--clippy-host`. A test step passes only when it
 exits 0 and libtest reports at least one executed test, so a filter that matches nothing
 fails. It refuses a dirty tree unless `--allow-dirty`, `--jobs N` sets `CARGO_BUILD_JOBS`
 for every cargo command, and `--dry-run` prints the plan without running it. The summary
@@ -467,7 +468,8 @@ python3 scripts/ci_tests.py affected-audit modules.txt
 
 With `--run-parity`, changes to Rust emission, symmetry or direct lowering also run
 the Cranelift differential and direct lowering parity suites. A note says that they cover
-the rustc runner only with `WARPSPEC_TEST_RUSTC=1`.
+the rustc runner only with `WARPSPEC_TEST_RUSTC=1`, without which they skip the tests of that runner
+alone.
 The selector compares the base commit with HEAD, including both paths of renames.
 Each changed or deleted source file selects the tests from all matching path
 rules. Changes to value evaluation, formatting and staging share a set of tests

@@ -1140,6 +1140,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
             }
             let status = cmd
                 .args(["-p", package, "--test", test])
+                .args(SuiteEngines::without_require(SuiteEngines::asks_for_rustc()))
                 .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()?;
             ensure!(status.success(), "{test} failed");
