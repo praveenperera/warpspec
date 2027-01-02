@@ -1,5 +1,8 @@
 //! The states the search keeps, told apart by their keys, and the memory they may take
 
+use std::num::NonZeroU64;
+
+use warpspec_abi::CapacityKind;
 use warpspec_abi::wire::claim;
 
 use crate::action::{Label, LabelArgs};
@@ -13,6 +16,7 @@ use crate::value::{Budget, Dom, Items, Value};
 use warpspec_tlc_value::order;
 
 use crate::check::judge::Checks;
+use crate::check::limits::{Room, Slots};
 use crate::check::liveness_step::Unrecorded;
 use crate::check::search::Search;
 use crate::check::witness::Evidence;
@@ -94,6 +98,42 @@ pub(super) fn kept_state(t: &List<Value>, b: Budget<'_>) -> R<List<Value>> {
         Ok(kept.unwrap_or_else(|| v.clone()))
     });
     Ok(List::from(values.collect::<R<Vec<_>>>()?))
+}
+
+/// How many of the kept states share the last one's level and its parent
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Newest {
+    level: u64,
+    parent: Option<u32>,
+    on_level: u64,
+    from_parent: u64,
+}
+
+impl Newest {
+    /// The states kept so far on the level of `node`
+    fn on_level(&self, node: &Node) -> u64 {
+        match node.level == self.level {
+            true => self.on_level,
+            false => 0,
+        }
+    }
+
+    /// The states kept so far from the parent of `node`, which Init's have none of
+    fn from_parent(&self, node: &Node) -> u64 {
+        match node.level == self.level && node.parent == self.parent {
+            true => self.from_parent,
+            false => 0,
+        }
+    }
+
+    fn keep(&mut self, node: &Node) {
+        *self = Newest {
+            level: node.level,
+            parent: node.parent,
+            on_level: self.on_level(node) + 1,
+            from_parent: self.from_parent(node) + 1,
+        };
+    }
 }
 
 /// Where [`Search::admit`] put a state: kept as the state with this id, or seen before as it
@@ -290,48 +330,76 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok(Admitted::New(id))
     }
 
-    /// Keeps `node`, a distinct state. Where `--slots` has no slot left for it, the compiled
-    /// checker's fixed table is full: the search stops at once ([`OnFull::Stop`]), or keeps
+    /// The bound of the search's [`Room`] that has no place left for `node`, if one has none
+    fn no_place(&self, node: &Node) -> Option<CapacityKind> {
+        let Room {
+            slots,
+            compact,
+            frontier,
+            growth: _,
+        } = self.limits.room;
+        let full = |most: Option<NonZeroU64>, kept| most.is_some_and(|most| kept >= most.get());
+        let on_level = self.newest.on_level(node);
+        let slots = match slots {
+            None => false,
+            Some(Slots::Search(n)) => {
+                self.props.bounded_by_slots() && full(Some(n), self.stats.distinct)
+            }
+            Some(Slots::Level(n)) => full(Some(n), on_level),
+            Some(Slots::Expansion(n)) => full(Some(n), self.newest.from_parent(node)),
+        };
+        if slots {
+            Some(CapacityKind::TableFull)
+        } else if full(compact, self.stats.distinct) {
+            Some(CapacityKind::CompactSetFull)
+        } else if full(frontier, on_level) {
+            Some(CapacityKind::FrontierFull)
+        } else {
+            None
+        }
+    }
+
+    /// Keeps `node`, a distinct state. Where the search's [`Room`] has no place left for it, the
+    /// compiled checker's table is full: the search stops at once ([`OnFull::Stop`]), or keeps
     /// the state, which the level's end never expands, to check the level in TLC's order
     /// ([`OnFull::EndOfLevel`])
     pub(super) fn keep(&mut self, node: Node) -> R<u32> {
         let index = self.nodes.len();
         if E::LIVE
-            && let Some(bound) = self.prog.slots
-            && self.props.bounded_by_slots()
-            && self.stats.distinct >= bound.max
+            && let Some(bound) = self.no_place(&node)
         {
             // the table the search by orbits filled no further is the compiled checker's,
             // whose liveness pass keeps the states of every orbit apart from it
-            if self.checks == Checks::Temporal {
+            if self.checks == Checks::Temporal && bound == CapacityKind::TableFull {
                 return Err(Fault::unsupported(
                     "--slots with temporal PROPERTIES under a SYMMETRY, whose search over every \
                      state keeps more states than the table holds",
                 ));
             }
-            match bound.on_full {
-                OnFull::Stop => return Err(self.table_full()),
-                OnFull::EndOfLevel => self.past_slots = true,
+            match self.prog.on_full {
+                OnFull::Stop => return Err(self.stop_full(bound)),
+                OnFull::EndOfLevel => self.past = self.past.or(Some(bound)),
             }
         }
         let id = node_id(index)?;
         self.stats.admit(self.m, self.checks, node.level)?;
+        self.newest.keep(&node);
         self.nodes.push_within_capacity(node);
         Ok(id)
     }
 
-    /// Stops the search with `table full`
-    fn table_full(&mut self) -> Fault {
-        self.full = true;
-        Fault::Unsupported("table full".into())
+    /// Stops the search at `bound`
+    fn stop_full(&mut self, bound: CapacityKind) -> Fault {
+        self.full = Some(bound);
+        Fault::Unsupported("the search found more states than it may keep".into())
     }
 
-    /// Stops the search with `table full` at the end of a level, Init's included, that kept
-    /// a state past the `--slots` bound and found no failure
+    /// Stops the search at the end of a level, Init's included, that kept a state past a bound
+    /// of its [`Room`] and found no failure
     pub(super) fn end_of_level(&mut self) -> R<()> {
-        match self.past_slots {
-            true => Err(self.table_full()),
-            false => Ok(()),
+        match self.past {
+            Some(bound) => Err(self.stop_full(bound)),
+            None => Ok(()),
         }
     }
 

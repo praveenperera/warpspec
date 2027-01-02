@@ -287,7 +287,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
         Stop::MissingNext => config(ConfigFault::MissingNext),
         Stop::ConfigFile(kind, _) => config(ConfigFault::File(*kind)),
         Stop::Config(e) => config(ConfigFault::Spec(e.fault)),
-        Stop::TableFull(printed) => (
+        Stop::Full(_, printed) => (
             StopTag::Kind(StopKind::Capacity),
             StopCause::FullTable(printed),
         ),

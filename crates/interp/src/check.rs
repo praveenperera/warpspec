@@ -29,9 +29,9 @@ use crate::load::Program;
 use crate::startup::{Begun, StartupMode, run_startup};
 use crate::value::Cutoff;
 
-pub use crate::memory::MemoryLimit;
+pub use crate::memory::{Growth, MemoryLimit};
 pub use crate::value::Cancel;
-pub use limits::{Limits, Progress};
+pub use limits::{Limits, Progress, Room, Slots};
 pub use report::{
     CheckMessages, InitCount, InitialAction, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
     PrintAt, PrintEntry, PrintLog, PrintPhase, RecoveredTrace, Report, Stats, Trace,

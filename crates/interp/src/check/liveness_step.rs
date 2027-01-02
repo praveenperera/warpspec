@@ -30,7 +30,7 @@ use crate::check::recovery::view::ViewReplay;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
-use crate::check::store::{Pool, Seen};
+use crate::check::store::{Newest, Pool, Seen};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
 use crate::check::witness::SearchTotals;
@@ -73,8 +73,9 @@ pub(super) fn unreduced_liveness<'p>(
         limits,
         start,
         limit: None,
-        full: false,
-        past_slots: false,
+        full: None,
+        past: None,
+        newest: Newest::default(),
         since_measured: 0,
         live: Some(Recorder::new(plan, false, &exec)),
         unrecorded: None,
@@ -97,6 +98,9 @@ pub(super) fn unreduced_liveness<'p>(
     m.search.distinct.set(was_distinct);
     m.search.diameter.set(prev_diameter);
     drop(deferred);
+    if let Some(bound) = s.full {
+        return Err(Stop::Full(bound, m.output.prints.take()));
+    }
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }

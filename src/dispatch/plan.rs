@@ -8,8 +8,9 @@ use crate::request::settings::{GraphBudget, LiveSpillRam};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use warpspec_abi::CapacityKind;
 use warpspec_gen::pipeline::types::GenerationLimit;
-use warpspec_host::Memory;
+use warpspec_host::{Memory, MemorySnapshot};
 use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
 
 pub(super) enum Refusal {
@@ -37,33 +38,163 @@ pub(super) fn tlc_flag(flag: &'static str) -> &'static str {
     }
 }
 
-/// Proof that the interpreter has every search feature a check's options ask for
+/// The options that make a compiled search keep its states another way than the interpreter
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MayInterpret(());
+pub(crate) enum StorageOption {
+    Compact,
+    Frontier,
+    /// `--spill` with no `--spill-ram`
+    Spill,
+    SpillRam,
+    AutoRam,
+}
 
-impl MayInterpret {
-    /// Random walks keep no table of states, so no storage option bars the interpreter from one
-    pub(super) fn walks() -> Self {
-        Self(())
+/// The least resident memory an option that states bytes holds the interpreter to. Every engine
+/// takes 20 to 37 MiB before it keeps a state, so `--spill-ram 0` would admit no search
+const FLOOR: u64 = 64 << 20;
+
+/// What the options let the interpreter keep where it answers in a compiled search's place
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Room {
+    limits: interp::Room,
+    /// The option that set the bytes
+    bytes_by: Option<StorageOption>,
+}
+
+impl Room {
+    /// The room `storage` leaves. A compact set that spills has no size of its own
+    fn of(storage: &Storage) -> Self {
+        let spills = matches!(storage.memory, Memory::Spill { .. });
+        let (compact, slots) = match (storage.table, spills) {
+            (Keys::Compact(buckets), false) => (
+                Some(buckets.capacity()),
+                storage.slots.map(interp::Slots::Level),
+            ),
+            (Keys::Compact(_), true) => (None, storage.slots.map(interp::Slots::Expansion)),
+            (Keys::Automatic | Keys::Exact | Keys::Wide, _) => {
+                (None, storage.slots.map(interp::Slots::Search))
+            }
+        };
+        let bytes = match storage.memory {
+            Memory::Automatic => None,
+            Memory::AutoRam(ram) => Some((ram, StorageOption::AutoRam)),
+            Memory::Spill { ram: Some(ram), .. } => Some((ram, StorageOption::SpillRam)),
+            Memory::Spill { ram: None, .. } => MemorySnapshot::capture()
+                .half()
+                .map(|half| (half, StorageOption::Spill)),
+        };
+        Self {
+            limits: interp::Room {
+                slots,
+                compact,
+                frontier: storage.frontier,
+                growth: bytes.map(|(asked, _)| asked.max(FLOOR)),
+            },
+            bytes_by: bytes.map(|(_, by)| by),
+        }
+    }
+
+    pub(crate) fn limits(self) -> interp::Room {
+        self.limits
+    }
+
+    /// What lets the search go on that stopped with `stop` at the end of this room
+    pub(super) fn hint(self, stop: &Stop) -> Option<&'static str> {
+        match stop {
+            Stop::Startup { stop, .. } => self.hint(stop),
+            Stop::Full(CapacityKind::TableFull, _) => Some("Raise --slots N."),
+            Stop::Full(CapacityKind::CompactSetFull, _) => Some(
+                "Raise --compact BUCKETS. The interpreter keeps whole states, as many as the \
+                 buckets would hold.",
+            ),
+            Stop::Full(CapacityKind::FrontierFull, _) => Some("Raise --frontier N."),
+            Stop::Memory(_) => match self.bytes_by? {
+                StorageOption::AutoRam => Some(
+                    "The interpreter keeps whole states in memory and writes no file. Raise \
+                     --auto-ram BYTES.",
+                ),
+                StorageOption::Spill | StorageOption::SpillRam => Some(
+                    "The interpreter keeps whole states in memory and writes no file. Raise \
+                     --spill-ram BYTES.",
+                ),
+                StorageOption::Compact | StorageOption::Frontier => None,
+            },
+            Stop::Full(CapacityKind::FrontierOverflow | CapacityKind::CandidateOverflow, _)
+            | Stop::Limit(_)
+            | Stop::MaybeEval(_)
+            | Stop::Unsupported(_)
+            | Stop::Fault(_)
+            | Stop::InvariantLevel { .. }
+            | Stop::Tautology
+            | Stop::Spec(_)
+            | Stop::NumberTooBig { .. }
+            | Stop::OversizedCfgSet(_)
+            | Stop::Config(_)
+            | Stop::ConfigFile(..)
+            | Stop::MissingNext
+            | Stop::ConstantCheck { .. } => None,
+        }
     }
 }
 
-/// The option that only a compiled search has, which bars the interpreter from the check
+/// Proof that the interpreter may search for a check, and within what
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MayInterpret {
+    room: Room,
+}
+
+impl MayInterpret {
+    /// Random walks keep no table of states, so no storage option bounds the interpreter's
+    pub(super) fn walks() -> Self {
+        Self {
+            room: Room::default(),
+        }
+    }
+
+    pub(crate) fn room(self) -> Room {
+        self.room
+    }
+}
+
+/// Why only a compiled search may answer, which bars the interpreter from the check
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NeedsCompiled {
     Checkpoint,
-    /// A compact table, a spill budget or a fixed frontier
-    Storage,
+    /// A compact table, a spill budget or a fixed frontier for the interpreter the command names
+    Named,
+    /// A compact table for a temporal check, whose graph needs the states it drops
+    CompactLiveness,
 }
 
 impl NeedsCompiled {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::Checkpoint => "checkpoint recovery requires a compiled CPU search",
-            Self::Storage => {
+            Self::Named => {
                 "compact tables, spill budgets and fixed frontiers require a compiled CPU search"
             }
+            Self::CompactLiveness => {
+                "--compact with temporal properties requires a compiled CPU search"
+            }
         }
+    }
+}
+
+/// The option that makes a compiled search keep its states another way than the interpreter does
+fn stores(asked: &Asked<'_>) -> Option<StorageOption> {
+    let Features {
+        auto_ram, frontier, ..
+    } = asked.features;
+    match asked.storage.table {
+        Table::Compact { .. } => Some(StorageOption::Compact),
+        Table::Fixed(_) | Table::Growing => match &asked.storage.spill {
+            Some(spill) if spill.ram.is_some() => Some(StorageOption::SpillRam),
+            Some(_) => Some(StorageOption::Spill),
+            None if auto_ram.is_some() => Some(StorageOption::AutoRam),
+            None => frontier
+                .is_some_and(|states| states > 0)
+                .then_some(StorageOption::Frontier),
+        },
     }
 }
 
@@ -72,24 +203,16 @@ fn needs_compiled(asked: &Asked<'_>) -> Option<NeedsCompiled> {
     let Features {
         checkpoint,
         recover,
-        auto_ram,
-        frontier,
         ..
     } = asked.features;
-    let compact = match asked.storage.table {
-        Table::Compact { .. } => true,
-        Table::Fixed(_) | Table::Growing => false,
+    let named = match asked.backend {
+        Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu == Cpu::Interp,
+        Backend::Gpu { .. } => false,
     };
     if checkpoint.is_some() || recover.is_some() {
         Some(NeedsCompiled::Checkpoint)
-    } else if compact
-        || asked.storage.spill.is_some()
-        || auto_ram.is_some()
-        || frontier.is_some_and(|states| states > 0)
-    {
-        Some(NeedsCompiled::Storage)
     } else {
-        None
+        (named && stores(asked).is_some()).then_some(NeedsCompiled::Named)
     }
 }
 
@@ -108,6 +231,8 @@ pub(crate) enum Unprobed {
     /// The command compiles or reports, and searches nothing
     NoSearch,
     Barred(NeedsCompiled),
+    /// An option that would seldom take effect beside a probe that answers first
+    Stored,
 }
 
 impl Unprobed {
@@ -128,6 +253,8 @@ impl Unprobed {
             Some(Self::TraceFile)
         } else if let Some(barred) = needs_compiled(asked) {
             Some(Self::Barred(barred))
+        } else if stores(asked).is_some() {
+            Some(Self::Stored)
         } else if matches!(compile.max_temps, Some(GenerationLimit::Requested(_)))
             || compile.locks_capacity()
             || compile.max_code_bytes.is_some()
@@ -150,6 +277,7 @@ impl Unprobed {
             }
             Self::NoSearch => "this command searches nothing",
             Self::Barred(barred) => barred.why(),
+            Self::Stored => "a storage option is for the compiled search",
         }
     }
 }
@@ -162,8 +290,8 @@ pub(super) struct Plan {
     /// The option that bars the interpreter whatever the spec
     pub(super) barred: Option<NeedsCompiled>,
     pub(super) live_spill_ram: LiveSpillRam,
-    /// Whether the command names the interpreter as its engine
-    pub(super) asks_interpreter: bool,
+    /// What the options let the interpreter keep
+    pub(super) room: Room,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -222,11 +350,16 @@ impl CpuOnly {
 }
 
 impl Plan {
+    /// What a probe beside the check may keep, none where no probe runs
+    pub(super) fn probe(&self) -> Option<Room> {
+        self.probes.then_some(self.room)
+    }
+
     /// Whether the interpreter has what the options ask for whatever the spec
     fn interpreter(&self) -> Result<MayInterpret, NeedsCompiled> {
         match self.barred {
             Some(barred) => Err(barred),
-            None => Ok(MayInterpret(())),
+            None => Ok(MayInterpret { room: self.room }),
         }
     }
 
@@ -244,15 +377,6 @@ impl Plan {
             self.spills_graph(has_liveness)
                 .then_some(GraphBudget::Environment)
         }
-    }
-
-    /// Whether `--spill` bars only the interpreter's own choice of it. A temporal check may
-    /// still fall back to the interpreter, as one without a budget does
-    fn spills_graph_alone(&self) -> bool {
-        !self.asks_interpreter
-            && matches!(self.storage.memory, Memory::Spill { .. })
-            && !matches!(self.storage.table, Keys::Compact(_))
-            && self.storage.frontier.is_none()
     }
 
     /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
@@ -292,13 +416,11 @@ impl Plan {
             return Err(invalid.to_string());
         }
         let graph_budget = self.graph_budget(ready.has_liveness());
-        let interpreter = match (self.interpreter(), graph_budget) {
-            (Err(NeedsCompiled::Storage), Some(GraphBudget::Spill))
-                if self.spills_graph_alone() =>
-            {
-                Ok(MayInterpret(()))
+        let interpreter = match self.storage.table {
+            Keys::Compact(_) if ready.has_liveness() => {
+                Err(self.barred.unwrap_or(NeedsCompiled::CompactLiveness))
             }
-            (interpreter, _) => interpreter,
+            Keys::Compact(_) | Keys::Automatic | Keys::Exact | Keys::Wide => self.interpreter(),
         };
         Ok(DispatchPlan {
             options: self,
@@ -466,17 +588,11 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
     .admit()
     .map_err(|e| Refusal::Storage(e.to_string()))?;
     Ok(Plan {
+        room: Room::of(&storage),
         storage,
         depth,
         barred: needs_compiled(&r.asked()),
         live_spill_ram: r.storage.live_spill_ram.clone(),
-        asks_interpreter: matches!(
-            r.backend,
-            Backend::Automatic {
-                cpu: Cpu::Interp,
-                ..
-            } | Backend::Cpu(Cpu::Interp)
-        ),
         cpu_only,
         graph,
         draws_graph: r
@@ -501,6 +617,6 @@ pub(crate) mod test_support {
 
     /// The proof options that bar nothing give
     pub(crate) fn may_interpret() -> MayInterpret {
-        MayInterpret(())
+        MayInterpret::walks()
     }
 }

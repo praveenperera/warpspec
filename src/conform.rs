@@ -280,7 +280,7 @@ impl From<Stop> for Failure {
             | Stop::ConstantCheck { .. } => StopKind::Config,
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
             Stop::Tautology => StopKind::Tautology,
-            Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
+            Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) => StopKind::Capacity,
             Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
         };
         Self {

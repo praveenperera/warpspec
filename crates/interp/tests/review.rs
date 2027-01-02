@@ -2,12 +2,13 @@
 //! reports for it: a verdict, TLC's counts, or the cfg error TLC stops with
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
-use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::ReplayCheck;
+use warpspec_abi::{CapacityKind, RaisedKind};
 
 #[path = "support/effects.rs"]
 mod effects;
@@ -15,7 +16,7 @@ mod effects;
 use warpspec_interp::{
     AfterAssigned, Cancel, ConfigError, ConfigFault, InitCount, InitStep, InitTotals,
     IntegerPolicy, InvariantErrorAt, Limits, NextCause, Options, PossibleRegisters, PropertyKind,
-    Pruner, Replay, Report, SpecError, Stop, Verdict, check,
+    Pruner, Replay, Report, Room, Slots, SpecError, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -29,6 +30,15 @@ fn cfg(name: &str) -> PathBuf {
 /// Checks `module` under `config` with no limits
 fn run_with(module: &str, config: &str, opts: &Options) -> Result<Report, Stop> {
     check(&spec(module), &cfg(config), opts, Limits::default())
+}
+
+/// The check of `name` with its own cfg, which may keep what `room` admits
+fn check_within(name: &str, room: Room) -> Result<Report, Stop> {
+    let limits = Limits {
+        room,
+        ..Limits::default()
+    };
+    check(&spec(name), &cfg(name), &Options::default(), limits)
 }
 
 fn run(name: &str) -> Result<Report, Stop> {
@@ -301,12 +311,12 @@ fn a_search_its_caller_gives_up_stops_with_its_limit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_search_stops_short_of_the_memory_it_may_hold() {
-    use warpspec_interp::MemoryLimit;
+    use warpspec_interp::{Growth, MemoryLimit};
     // InitFan's billion initial states pass the 64 MiB the search may add to its resident set
     let limits = Limits {
         memory: MemoryLimit {
             address_space: None,
-            resident_growth: Some(64 << 20),
+            resident: Some(Growth::from_now(64 << 20)),
         },
         ..Limits::default()
     };
@@ -896,11 +906,14 @@ fn a_symmetry_set_is_checked_for_functions_before_its_size() {
 fn slots_fill_where_the_compiled_checkers_table_does() {
     // x = 5 fails Inv as the sixth distinct state, which five slots cannot hold, but its
     // level is checked to the end, so the failure is TLC's with TLC's totals
-    let with = |slots| Options {
-        slots: Some(slots),
-        ..Options::default()
+    let with = |slots| {
+        let room = Room {
+            slots: Some(Slots::Search(NonZeroU64::new(slots).unwrap())),
+            ..Room::default()
+        };
+        check_within("SlotsFull", room)
     };
-    let r = run_with("SlotsFull", "SlotsFull", &with(5)).expect("a report");
+    let r = with(5).expect("a report");
     assert_eq!(
         r.verdict,
         Verdict::Violated {
@@ -911,14 +924,11 @@ fn slots_fill_where_the_compiled_checkers_table_does() {
         (r.stats.distinct, r.stats.generated, r.stats.depth),
         (6, 6, 6)
     );
-    assert_eq!(
-        violated(run_with("SlotsFull", "SlotsFull", &with(6))),
-        "Inv"
-    );
+    assert_eq!(violated(with(6)), "Inv");
     // x = 3 has no slot and passes Inv, so the table is full at its level's end
     assert_eq!(
-        run_with("SlotsFull", "SlotsFull", &with(3)),
-        Err(Stop::TableFull(Default::default()))
+        with(3),
+        Err(Stop::Full(CapacityKind::TableFull, Default::default()))
     );
 }
 

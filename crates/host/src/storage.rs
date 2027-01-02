@@ -18,6 +18,12 @@ pub struct BucketCount(u64);
 impl BucketCount {
     /// Number of buckets to allocate
     pub fn get(self) -> u64 { self.0 }
+
+    /// The most states these buckets hold
+    pub fn capacity(self) -> std::num::NonZeroU64 {
+        let geo = crate::cset::Geo::new(self.0);
+        std::num::NonZeroU64::new(geo.nb * u64::from(geo.per)).unwrap_or(std::num::NonZeroU64::MIN)
+    }
 }
 
 impl TryFrom<u64> for BucketCount {

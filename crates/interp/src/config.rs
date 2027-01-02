@@ -43,10 +43,14 @@ pub(crate) struct AdmittedStack {
 }
 
 impl AdmittedStack {
-    /// The stack a run under `limit` gets, once the gate admits it
+    /// The stack a run under `limit` gets, once the gate admits it. It is address space until
+    /// the run touches it, so a limit on resident memory counts it page by page as it does
     pub(crate) fn admit(limit: MemoryLimit) -> Result<Self, Stop> {
         let bytes = crate::eval::stack_for(limit.address_space);
-        let gate = Gate::new(limit);
+        let gate = Gate::new(MemoryLimit {
+            resident: None,
+            ..limit
+        });
         match gate.admit(bytes as u64, || {
             format!("no room for the interpreter's {} MiB stack", bytes >> 20)
         }) {

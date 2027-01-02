@@ -46,10 +46,11 @@ use std::time::{Duration, Instant};
 use warpspec_abi::ProbeLedger;
 use warpspec_gen::pipeline::control::{CompileControl, Halt};
 use warpspec_interp::{
-    Cancel, Limits, MemoryLimit, NoEffects, ProbeAnswer, ProbeFailure, RunConfig, SourceDeps, Stop,
+    Cancel, Growth, Limits, MemoryLimit, NoEffects, ProbeAnswer, ProbeFailure, RunConfig,
+    SourceDeps, Stop,
 };
 
-use crate::dispatch::plan::{MayInterpret, NeedsCompiled, Unprobed};
+use crate::dispatch::plan::{MayInterpret, NeedsCompiled, Room, Unprobed};
 use crate::dispatch::{CheckEffects, Path};
 use crate::report::{
     self, CompareCounts, CompareMismatch, CompareReport, CompareStatus, CompileDeadline,
@@ -252,7 +253,8 @@ impl Plan {
 fn memory_limit(share: (u64, u64)) -> MemoryLimit {
     MemoryLimit {
         address_space: MemoryLimit::process().address_space,
-        resident_growth: warpspec_store::memory::available().map(|a| a / share.1 * share.0),
+        resident: warpspec_store::memory::available()
+            .map(|a| Growth::from_now(a / share.1 * share.0)),
     }
 }
 
@@ -330,7 +332,7 @@ impl Found {
             // past a limit of its own, or short of what the interpreter evaluates, the probe
             // knows nothing of TLC's answer, which the compiled pipeline or the check's own
             // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
+            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::Full(..) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
             Stop::Fault(_) => None,
@@ -352,7 +354,7 @@ impl Found {
 fn outrun(why: &ProbeFailure) -> Outrun {
     fn limit(stop: &Stop) -> bool {
         match stop {
-            Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
+            Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
             | Stop::MaybeEval(_)
@@ -512,11 +514,10 @@ impl Race {
     /// The probe of `r` where its options `admit` one, as the dispatch plan decides, and its
     /// race policy lets tier 0 run. It starts after the check's options are final and before the
     /// check's own run, which performs its effects through `effects`, loads the spec
-    pub(crate) fn begin(r: &Request, admit: bool, effects: &Arc<CheckEffects>) -> Starting {
-        let probe = admit
-            .then(|| Plan::of(r.race_policy, r.settings.tier0))
-            .flatten()
-            .and_then(|plan| Running::start(effects.probe_ledger(), r, plan))
+    pub(crate) fn begin(r: &Request, room: Option<Room>, effects: &Arc<CheckEffects>) -> Starting {
+        let plan = || Plan::of(r.race_policy, r.settings.tier0);
+        let probe = room
+            .and_then(|room| Running::start(effects.probe_ledger(), r, room, plan()?))
             .map(Box::new);
         Starting {
             policy: r.race_policy,
@@ -932,7 +933,7 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         Stop::Limit(_)
         | Stop::Memory(_)
         | Stop::Unsupported(_)
-        | Stop::TableFull(_)
+        | Stop::Full(..)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
         | Stop::Tautology
@@ -950,7 +951,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
     match stop {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
-        Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
+        Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) => Tier0CompareOutcome::Limit,
         Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
@@ -1250,12 +1251,13 @@ pub(crate) type Settled = Result<Completion, Stop>;
 impl Running {
     /// The probe of `r` under `plan`, reporting its refusals to `ledger`, none where its thread
     /// cannot start
-    fn start(ledger: ProbeLedger, r: &Request, plan: Plan) -> Option<Self> {
+    fn start(ledger: ProbeLedger, r: &Request, room: Room, plan: Plan) -> Option<Self> {
         let cancel = Cancel::default();
         let limits = match plan.reach {
             Reach::Race => Limits {
                 memory: memory_limit((1, 2)),
                 cancel: Some(cancel.clone()),
+                room: room.limits(),
                 ..Limits::default()
             },
             Reach::Bounded { states, elapsed } => Limits {
@@ -1263,6 +1265,7 @@ impl Running {
                 max_elapsed: Some(elapsed),
                 memory: memory_limit((1, 2)),
                 cancel: Some(cancel.clone()),
+                room: room.limits(),
             },
         };
         let config = RunConfig {
@@ -1468,7 +1471,10 @@ mod tests {
             },
             Stop::Fault("fault".into()),
             Stop::MissingNext,
-            Stop::TableFull(warpspec_interp::PrintLog::default()),
+            Stop::Full(
+                warpspec_abi::CapacityKind::TableFull,
+                warpspec_interp::PrintLog::default(),
+            ),
             Stop::Spec("spec".into()),
             Stop::Config("cfg".into()),
         ] {

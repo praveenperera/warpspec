@@ -52,7 +52,7 @@ pub use function::{
     SelectMiss,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
-pub use memory::{ADMIT_FROM, BudgetedDeque, BudgetedVec, Gate, Held, MemoryLimit, held};
+pub use memory::{ADMIT_FROM, BudgetedDeque, BudgetedVec, Gate, Growth, Held, MemoryLimit, held};
 pub use obligation::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub use runtime::{Normalization, RuntimeClass, SetSource, module_argument};
 pub use val::{

@@ -106,6 +106,7 @@ use warpspec_syntax::ReadPolicy;
 use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
+use crate::check::Room;
 use crate::check::{
     BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
@@ -115,6 +116,7 @@ use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
+use crate::memory::Growth;
 
 use crate::load::{LoadMode, Options, Program, SourceDeps, load, load_under};
 use crate::reach;
@@ -821,11 +823,25 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.search_with(|_| {})
     }
 
-    /// [`Self::search`], giving `progress` the counts it has accepted as it goes on
-    pub fn search_with(
-        self,
+    /// [`Self::search`] within `room`, for a search the options bound
+    pub fn search_within(
+        mut self,
+        room: Room,
         progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.limits.room = room;
+        self.search_with(progress)
+    }
+
+    /// [`Self::search`], giving `progress` the counts it has accepted as it goes on
+    pub fn search_with(
+        mut self,
+        progress: impl FnMut(crate::Progress),
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        if let Some(most) = self.limits.room.growth {
+            self.m.limits.memory.narrow(Growth::from_now(most));
+            self.limits.memory = self.m.limits.memory.limit();
+        }
         match self.prog.dfid {
             Some(depth) => {
                 self.admit_dfid()?;

@@ -6,6 +6,8 @@ use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::UnderSymmetry;
 
+use warpspec_abi::CapacityKind;
+
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
 use crate::finalize::LassoStates;
@@ -26,7 +28,7 @@ use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::Trace;
 use crate::check::stop::{Stop, stop};
-use crate::check::store::{Node, Pool, Seen};
+use crate::check::store::{Newest, Node, Pool, Seen};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{NextCause, PropertyKind, Verdict};
 use crate::check::witness::SearchTotals;
@@ -51,12 +53,13 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) start: Instant,
     /// The limit the search passed
     pub(super) limit: Option<String>,
-    /// Whether the search kept as many states as `--slots` allows and met another, and
-    /// stopped on it
-    pub(super) full: bool,
-    /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
-    /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
-    pub(super) past_slots: bool,
+    /// The bound of [`Room`] the search met another distinct state at, and stopped on
+    pub(super) full: Option<CapacityKind>,
+    /// The bound of [`Room`] the search kept a distinct state past, which it checks as TLC does
+    /// to the level's end before it stops ([`OnFull::EndOfLevel`])
+    pub(super) past: Option<CapacityKind>,
+    /// How many states it kept of the newest level and from the newest parent
+    pub(super) newest: Newest,
     /// States kept since the memory the process holds was last read
     pub(super) since_measured: u32,
     /// The state graph the liveness checks search, recorded when the program has any
@@ -275,8 +278,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         limits: limits.clone(),
         start,
         limit: None,
-        full: false,
-        past_slots: false,
+        full: None,
+        past: None,
+        newest: Newest::default(),
         since_measured: 0,
         live,
         unrecorded: unreduced.map(|p| Unrecorded::Symmetry(Box::new(p))),
@@ -301,11 +305,11 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     }
     // a full table stops the search as the compiled checker's does, which keeps what it
     // printed before then
-    if s.full {
+    if let Some(bound) = s.full {
         if !E::LIVE {
             return Err(stop(mismatch()));
         }
-        return Err(Stop::TableFull(m.output.prints.take()));
+        return Err(Stop::Full(bound, m.output.prints.take()));
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {

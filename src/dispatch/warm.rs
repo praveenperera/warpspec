@@ -334,7 +334,6 @@ impl<'a> Eligible<'a> {
             libs: _,
             skip_liveness: _,
             no_deadlock: _,
-            slots: _,
             after_assigned: _,
             max_set_size: _,
             counterexample: _,
@@ -360,7 +359,7 @@ impl<'a> Eligible<'a> {
             // a warm run answers before the interpreter could
             probes: _,
             barred: _,
-            asks_interpreter: _,
+            room: _,
             // `try_run` refuses a graph budget for a temporal check
             live_spill_ram: _,
             streams_from_interpreter: _,

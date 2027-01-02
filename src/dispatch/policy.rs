@@ -21,7 +21,7 @@ type Outcome = Result<Completion, Stop>;
 /// engine the check was given
 pub(super) fn interpret(
     ready: ReadyRun<'_, LiveEffects>,
-    _: MayInterpret,
+    may: MayInterpret,
     fallback: Option<Fallback>,
     output: &mut report::Output,
 ) -> Outcome {
@@ -30,8 +30,14 @@ pub(super) fn interpret(
         output.tlc.as_ref().map(|t| t.framed()),
         output.dfid.is_some(),
     );
-    let searched = ready.search_with(|c| counts.record(&c));
+    let room = may.room();
+    let searched = ready.search_within(room.limits(), |c| counts.record(&c));
     drop(counts);
+    if let Err(stop) = &searched
+        && let Some(hint) = room.hint(stop)
+    {
+        output.hint = Some(hint);
+    }
     let (run, exit) = searched?;
     Ok(Completion::finished(run.finish(exit)?))
 }
@@ -116,7 +122,7 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         | Stop::ConfigFile(..)
         | Stop::MissingNext
         | Stop::ConstantCheck { .. }
-        | Stop::TableFull(_)
+        | Stop::Full(..)
         | Stop::Memory(_) => Err(stop),
     }
 }

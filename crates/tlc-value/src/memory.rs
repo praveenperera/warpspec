@@ -79,8 +79,39 @@ pub const ADMIT_FROM: u64 = 1 << 20;
 pub struct MemoryLimit {
     /// The most address space the process may hold, as `RLIMIT_AS` (`ulimit -v`) caps it.
     pub address_space: Option<u64>,
-    /// The most resident memory the search may add to what the process held as it started.
-    pub resident_growth: Option<u64>,
+    /// The most resident memory the search may add
+    pub resident: Option<Growth>,
+}
+
+/// Resident memory a search may add to what the process held at one moment. Every gate under a
+/// copy counts from that moment, so the threads of one search share it and none gets its own
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Growth {
+    most: u64,
+    from: u64,
+}
+
+impl Growth {
+    /// `most` bytes on top of what the process holds now
+    pub fn from_now(most: u64) -> Self {
+        let from = held().map_or(0, |h| h.resident);
+        Self { most, from }
+    }
+
+    /// The bytes it may add
+    pub fn most(self) -> u64 {
+        self.most
+    }
+
+    fn of(self, resident: u64) -> u64 {
+        resident.saturating_sub(self.from)
+    }
+
+    /// Whichever of the two the process would reach first
+    pub fn sooner(self, other: Self) -> Self {
+        let end = |growth: Self| growth.from.saturating_add(growth.most);
+        if end(other) < end(self) { other } else { self }
+    }
 }
 
 impl MemoryLimit {
@@ -88,7 +119,7 @@ impl MemoryLimit {
     pub fn process() -> Self {
         Self {
             address_space: address_space_limit(),
-            resident_growth: None,
+            resident: None,
         }
     }
 
@@ -96,7 +127,7 @@ impl MemoryLimit {
     /// less where that would pass the eighth of a limit kept free, so what no reading has seen
     /// yet always fits in that eighth
     fn batch(&self) -> u64 {
-        [self.address_space, self.resident_growth]
+        [self.address_space, self.resident.map(Growth::most)]
             .into_iter()
             .flatten()
             .fold(ADMIT_FROM, |batch, max| batch.min(max / 8))
@@ -210,13 +241,11 @@ impl Reservation {
 /// unwinds and the check reports `Stop::Memory`.
 #[derive(Debug)]
 pub struct Gate {
-    limit: MemoryLimit,
-    /// What the process held in its resident set as the check started.
-    resident_base: u64,
+    limit: Cell<MemoryLimit>,
     /// An explicit byte budget for the budgeted containers, for deterministic stops in tests
     byte_cap: Option<ByteCap>,
     /// The growth at which batched admissions take a reading, as [`MemoryLimit::batch`] sets it
-    batch: u64,
+    batch: Cell<u64>,
     /// Growth admitted since the last reading, always less than `batch`
     unread: Cell<u64>,
     /// How many admissions read what the process holds
@@ -226,15 +255,10 @@ pub struct Gate {
 
 impl Gate {
     pub fn new(limit: MemoryLimit) -> Self {
-        let resident_base = match limit == MemoryLimit::default() {
-            true => 0,
-            false => held().map_or(0, |h| h.resident),
-        };
         Gate {
-            limit,
-            resident_base,
+            limit: Cell::new(limit),
             byte_cap: None,
-            batch: limit.batch(),
+            batch: Cell::new(limit.batch()),
             unread: Cell::new(0),
             readings: Cell::new(0),
             stopped: RefCell::new(None),
@@ -250,6 +274,23 @@ impl Gate {
             ledger: Arc::default(),
         });
         g
+    }
+
+    /// Bounds what the process may hold from now on by `growth` too, where that ends sooner
+    pub fn narrow(&self, growth: Growth) {
+        let limit = self.limit.get();
+        let resident = limit.resident.map_or(growth, |held| growth.sooner(held));
+        let limit = MemoryLimit {
+            resident: Some(resident),
+            ..limit
+        };
+        self.batch.set(limit.batch());
+        self.limit.set(limit);
+    }
+
+    /// The process limits it enforces, which a thread of the same search makes its own gate from
+    pub fn limit(&self) -> MemoryLimit {
+        self.limit.get()
     }
 
     /// Why the check stopped short of the memory it may hold, if it did.
@@ -317,11 +358,12 @@ impl Gate {
                 )));
             }
         }
-        if self.limit == MemoryLimit::default() {
+        let limit = self.limit.get();
+        if limit == MemoryLimit::default() {
             return Ok(());
         }
         let unread = self.unread.get().saturating_add(growth);
-        if reading == Reading::Batched && unread < self.batch {
+        if reading == Reading::Batched && unread < self.batch.get() {
             self.unread.set(unread);
             return Ok(());
         }
@@ -332,7 +374,7 @@ impl Gate {
         };
         let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
         let mib = |b: u64| b >> 20;
-        if let Some(max) = self.limit.address_space
+        if let Some(max) = limit.address_space
             && near(held.address_space, max)
         {
             return Err(self.refuse(format!(
@@ -342,8 +384,8 @@ impl Gate {
                 held_by()
             )));
         }
-        let grown = held.resident.saturating_sub(self.resident_base);
-        if let Some(max) = self.limit.resident_growth
+        if let Some(growth) = limit.resident
+            && let (grown, max) = (growth.of(held.resident), growth.most())
             && near(grown, max)
         {
             return Err(self.refuse(format!(
@@ -1172,7 +1214,10 @@ mod tests {
     /// A limit no test process comes near
     const AMPLE: MemoryLimit = MemoryLimit {
         address_space: None,
-        resident_growth: Some(1 << 40),
+        resident: Some(Growth {
+            most: 1 << 40,
+            from: 0,
+        }),
     };
 
     #[test]
@@ -1216,7 +1261,7 @@ mod tests {
         // the process holds far more than 64 KiB, so the first reading stops it
         let gate = Gate::new(MemoryLimit {
             address_space: Some(64 << 10),
-            resident_growth: None,
+            resident: None,
         });
         let admitted = (0..1000)
             .take_while(|_| gate.admit_batched(64, || "pairs".into()).is_ok())

@@ -12,7 +12,7 @@ use crate::error::{Fault, R};
 #[cfg(all(test, target_os = "linux"))]
 pub use warpspec_tlc_value::memory::held;
 pub use warpspec_tlc_value::memory::{
-    BudgetedDeque, BudgetedVec, Gate, MemoryLimit, ReserveFailed,
+    BudgetedDeque, BudgetedVec, Gate, Growth, MemoryLimit, ReserveFailed,
 };
 
 /// A `hashbrown::HashTable<T>` wrapper whose every capacity growth is admitted against a

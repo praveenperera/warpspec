@@ -22,9 +22,6 @@ pub struct Options {
     pub skip_liveness: bool,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
-    /// Keep at most this many distinct states, as a fixed fingerprint table of this many
-    /// slots does, stopping with [`crate::check::Stop::TableFull`] past it (`--slots`)
-    pub slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
@@ -111,7 +108,6 @@ impl Default for Options {
             libs: Vec::new(),
             skip_liveness: false,
             no_deadlock: false,
-            slots: None,
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
             counterexample: false,

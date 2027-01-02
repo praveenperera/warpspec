@@ -332,7 +332,7 @@ pub struct FrozenProgram {
     pub(crate) interned_at_load: usize,
     pub(crate) check_deadlock: bool,
     /// The fixed fingerprint table the compiled checker would fill (`--slots`)
-    pub(crate) slots: Option<SlotBound>,
+    pub(crate) on_full: OnFull,
     /// What Next does with its conjuncts once every variable is assigned
     pub(crate) after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
@@ -368,15 +368,8 @@ pub struct FrozenProgram {
     pub(crate) notes: Vec<String>,
 }
 
-/// The `--slots` bound on the distinct states a fixed fingerprint table holds, and what the
-/// compiled checker does once it is full
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SlotBound {
-    pub(crate) max: u64,
-    pub(crate) on_full: OnFull,
-}
-
-/// What a search does with a distinct state past a full fixed table
+/// What a search does with a distinct state past the ones its [`crate::Room`] admits, as the
+/// compiled checker does once its table is full
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnFull {
     /// Stops at once: a model with runtime operators, whose later prints and register writes

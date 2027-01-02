@@ -249,7 +249,7 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
         let req = args.try_into_request().unwrap();
         let plan = preflight(&req).ok().expect("valid preflight plan");
         let effects = CheckEffects::new().unwrap();
-        let race = tier0::Race::begin(&req, plan.probes, &effects);
+        let race = tier0::Race::begin(&req, plan.probe(), &effects);
         let mut output = report::Output::new(&req);
         let mut startup_prints = Vec::new();
         let run = interp::startup(
@@ -889,15 +889,15 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
         "--cpu",
         "--cpu-backend",
         "auto",
-        "--compact",
-        "64",
+        "--checkpoint",
+        dir.path().join("saved").to_str().unwrap(),
     ])
     .unwrap();
     let crate::request::Cmd::Check(args) = cli.cmd else {
         panic!("expected check");
     };
     let req = args.try_into_request().unwrap();
-    let plan = preflight(&req).ok().expect("valid compact plan");
+    let plan = preflight(&req).ok().expect("valid checkpoint plan");
     assert!(!plan.probes);
 
     let run_decline = |reason: Fallback| {
@@ -917,7 +917,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
                     panic!("expected search");
                 };
                 let plan = plan.load(&ready).expect("options the JIT has");
-                assert_eq!(plan.interpreter(), Err(NeedsCompiled::Storage));
+                assert_eq!(plan.interpreter(), Err(NeedsCompiled::Checkpoint));
                 let policy = Policy::of(Cpu::Auto, plan.interpreter(), false).unwrap();
                 policy.decline(ready, reason, &mut race, &mut output)
             },
@@ -1062,7 +1062,7 @@ fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
     };
     for policy in [
         Policy::PreferJit(may_interpret()),
-        Policy::CompiledOnly(NeedsCompiled::Storage),
+        Policy::CompiledOnly(NeedsCompiled::Checkpoint),
         Policy::Require(Engine::Rustc),
     ] {
         assert!(matches!(
@@ -1100,7 +1100,7 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
         why: "print".into(),
     };
     let feature = || DeclineRule::UnprovenOperation.with_detail("feature");
-    let barred = NeedsCompiled::Storage;
+    let barred = NeedsCompiled::Checkpoint;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),
         (effect(), true, true),

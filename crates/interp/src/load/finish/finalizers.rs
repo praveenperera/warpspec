@@ -13,9 +13,7 @@ use warpspec_syntax::lower::Ast;
 use super::super::effects::is_random_subset;
 use super::super::options::{FinalizerOwner, Options};
 use super::super::possible::ProgramCheck;
-use super::super::program::{
-    FrozenProgram, LoadMode, OnFull, Program, PropPart, SlotBound, SpecInfo,
-};
+use super::super::program::{FrozenProgram, LoadMode, OnFull, Program, PropPart, SpecInfo};
 use super::super::{L, Loader, bindings, sites, unsupported};
 use super::schedule::Scheduled;
 use crate::constraints::WrittenConstraints;
@@ -322,7 +320,6 @@ impl Scheduled<'_> {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,
         };
-        let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         let replay_trace = named || view_trace.is_some();
         let detached_evals = cache_plan
@@ -389,7 +386,7 @@ impl Scheduled<'_> {
             replay_trace,
             uses,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
-            slots,
+            on_full,
             after_assigned: opts.after_assigned,
             integers: opts.integers,
             max_set_size: opts.max_set_size,

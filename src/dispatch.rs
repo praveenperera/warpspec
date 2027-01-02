@@ -127,7 +127,6 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
         }
     }
-    r.options.slots = plan.storage.slots.map(NonZeroU64::get);
     r.options.dfid = plan.depth;
     r.options.continue_search = matches!(r.mode, Mode::Continue);
     if r.options.continue_search
@@ -170,7 +169,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         );
     }
     // tier 0's probe, if any, starts before the check's own run loads the spec
-    let race = tier0::Race::begin(&r, plan.probes, &effects);
+    let race = tier0::Race::begin(&r, plan.probe(), &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);

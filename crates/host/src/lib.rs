@@ -46,7 +46,7 @@ pub mod model_abi;
 mod spill;
 mod storage;
 pub use storage::{BucketCount, ResolvedStorage, Storage, Table as StorageTable};
-pub use warpspec_store::memory::Memory;
+pub use warpspec_store::memory::{Memory, MemorySnapshot};
 pub mod trace;
 
 pub use color_eyre::eyre::Result as ModelResult;

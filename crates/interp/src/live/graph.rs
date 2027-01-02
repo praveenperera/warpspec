@@ -1154,7 +1154,7 @@ mod tests {
     use crate::action::Called;
     use crate::eval::stack_for;
     use crate::load::{LoadMode, Options, Program, load};
-    use crate::memory::{Gate, MemoryLimit};
+    use crate::memory::{Gate, Growth, MemoryLimit};
     use crate::startup::prepare;
 
     /// Module `name` loaded from files only `tag` writes
@@ -1329,14 +1329,16 @@ mod tests {
     }
 
     /// Limits a test process never comes near, so that every reading happens and none stops it
-    const AMPLE: MemoryLimit = MemoryLimit {
-        address_space: None,
-        resident_growth: Some(1 << 40),
-    };
+    fn ample() -> MemoryLimit {
+        MemoryLimit {
+            address_space: None,
+            resident: Some(Growth::from_now(1 << 40)),
+        }
+    }
 
     #[test]
     fn a_liveness_graph_reads_the_process_memory_far_less_than_once_a_pair() {
-        let run = record("readings", Gate::with_byte_cap(AMPLE, 1 << 40));
+        let run = record("readings", Gate::with_byte_cap(ample(), 1 << 40));
         run.result.expect("the grid's graph fits");
         // every state but the corner that satisfies the property has its pair
         assert_eq!((run.states, run.pairs), (10_201, 10_200));
@@ -1351,7 +1353,7 @@ mod tests {
     #[test]
     fn a_liveness_graph_stops_at_a_byte_cap_between_readings() {
         let cap = 512 << 10;
-        let run = record("cap", Gate::with_byte_cap(AMPLE, cap));
+        let run = record("cap", Gate::with_byte_cap(ample(), cap));
         let fault = run.result.expect_err("the grid's graph passes the cap");
         assert!(
             fault

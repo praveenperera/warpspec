@@ -1,5 +1,6 @@
 //! What a search may use, and what it reports while it runs
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use crate::memory::MemoryLimit;
@@ -16,6 +17,32 @@ pub struct Limits {
     pub cancel: Option<Cancel>,
     /// The memory it may hold, past which it stops with [`Stop::Memory`]
     pub memory: MemoryLimit,
+    /// What the options let it keep, past which it stops with [`Stop::Full`] or
+    /// [`Stop::Memory`]
+    pub room: Room,
+}
+
+/// The states and bytes the options let a search keep
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    pub slots: Option<Slots>,
+    /// The most distinct states, as a compact set has entries
+    pub compact: Option<NonZeroU64>,
+    /// The most states found on one level, Init's included
+    pub frontier: Option<NonZeroU64>,
+    /// The resident memory the process may add from the moment the search begins
+    pub growth: Option<u64>,
+}
+
+/// The distinct states `--slots` admits, and what it counts them over
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slots {
+    /// The whole search
+    Search(NonZeroU64),
+    /// Those found on one level
+    Level(NonZeroU64),
+    /// Those found from one state
+    Expansion(NonZeroU64),
 }
 
 impl Limits {

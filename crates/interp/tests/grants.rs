@@ -181,7 +181,7 @@ fn a_stack_the_limits_leave_no_room_for_stops_before_startup() {
     let tight = || Limits {
         memory: MemoryLimit {
             address_space: Some(1 << 20),
-            resident_growth: None,
+            resident: None,
         },
         ..Limits::default()
     };

@@ -2,6 +2,8 @@
 
 use warpspec_sema::plan::ConfigError;
 
+use warpspec_abi::CapacityKind;
+
 use crate::check::PrintLog;
 use crate::error::Fault;
 use crate::eval::{Draws, Machine};
@@ -87,9 +89,9 @@ pub enum Stop {
         /// TLC's message
         message: String,
     },
-    /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
-    /// table of that many slots fills, with what it printed before then
-    TableFull(PrintLog),
+    /// The search found more distinct states than this bound of its [`crate::Room`] admits,
+    /// with what it printed before then
+    Full(CapacityKind, PrintLog),
     /// The search, or a value evaluation builds, would pass the memory its [`MemoryLimit`]
     /// lets it hold, or an allocation for either failed, or the interpreter's thread could not
     /// get its stack
@@ -116,7 +118,7 @@ impl Stop {
             Stop::Tautology => {
                 "Temporal formula is a tautology (its negation is unsatisfiable).".into()
             }
-            Stop::TableFull(_) => "table full".into(),
+            Stop::Full(bound, _) => bound.as_wire().replace('_', " ").into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
             }
@@ -132,7 +134,7 @@ impl Stop {
                 prints: Vec::new(),
                 warned,
             },
-            Stop::TableFull(_) => Stop::TableFull(PrintLog::default()),
+            Stop::Full(bound, _) => Stop::Full(bound, PrintLog::default()),
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
@@ -156,7 +158,7 @@ pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
     let prints: Vec<_> = m.output.prints.log().startup().cloned().collect();
     let messages = m.output.messages.borrow();
     if (prints.is_empty() && messages.constant_invariants.is_empty())
-        || matches!(e, Stop::TableFull(_) | Stop::Startup { .. })
+        || matches!(e, Stop::Full(..) | Stop::Startup { .. })
         || matches!(m.authority, crate::capability::Authority::NoEffects(_))
     {
         return e;
@@ -175,7 +177,7 @@ pub(crate) fn settle_result<T>(
     result: Result<T, Stop>,
 ) -> Result<T, Stop> {
     if let Some(why) = m.limits.memory.stopped()
-        && !matches!(result, Err(Stop::TableFull(_) | Stop::Fault(_)))
+        && !matches!(result, Err(Stop::Full(..) | Stop::Fault(_)))
     {
         return Err(after_startup(m, Stop::Memory(why)));
     }
