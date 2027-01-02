@@ -558,8 +558,16 @@ does not identify the commit that produced the executable.
 
 ## Kept answers and tests
 
-CI fails when a change loses an answer v0.4.0 gave, or a test that checked one. The jobs
-`kept-answers` and `kept-tests` run on every pull request, and `ci-required` needs both.
+These checks fail when a change loses an answer v0.4.0 gave, or a test that checked one:
+
+| Command | Pull request | Nightly and release |
+|---|---|---|
+| `kept-answers check` and `baseline` | Not yet: the build does not give every recorded answer, so each pull request would fail | Job `kept-answers`, every mode |
+| `kept-answers history` | `preflight`, against the merge base | Job `kept-answers-history`, against each commit of `master` that changed the rows |
+| `kept-tests check` | `preflight`, with `--base` | Job `kept-tests`, with `--release` |
+
+`ci-required` needs `preflight`, and a release needs the success of all three jobs. Before you merge
+a change that can lose an answer, run `kept-answers check` yourself.
 
 ### Answers
 
@@ -596,7 +604,7 @@ cargo xtask verify kept-answers baseline             # v0.4.0 still does what th
 cargo xtask verify kept-answers history --base REF   # no row changed without an entry
 ```
 
-Pull requests run every case with `--scope engines`, which has four modes: `interp`, `auto` with
+For a pull request there is `--scope engines`, which no workflow runs yet. It has four modes: `interp`, `auto` with
 and without the interpreter's probe, and `jit`. They cover the answers, the prints, the registers
 and the engine that answers. The scope leaves out a warm cache, the hash table, `--fp128`,
 `--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate` and

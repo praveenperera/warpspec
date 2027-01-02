@@ -58,6 +58,9 @@ pull request, and `ci-required` needs them. See [local audit limits](../xtask/RE
 The interpreter's own unit tests run first and compile it unoptimized, since they take about a
 second at either level and the optimized build takes four times as long. Every suite that searches
 with the interpreter keeps it optimized there, and so do all tests of `ci.yml`.
+The checker that runs the sentinel models is built with the interpreter at level 1. Unoptimized, it
+would hide a slowdown that costs the same at every level, and the largest model would come too near
+its time limit.
 
 On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
 answers on one runner. It builds the product and runs the sentinel models only when the change
@@ -67,7 +70,9 @@ crate it builds from, or the models. `ci.yml` runs the slice's tests again and d
 The job starts from the crates the last push to `master` compiled. Cargo rebuilds a crate whose
 files are newer than its build, and a checkout makes every file new, so `scripts/ci_mtimes.py`
 gives each file whose Git object is in the cached record the time its content first came in. A
-changed or unknown file stays new and its crate is compiled. `ci.yml` does not use this cache.
+changed or unknown file stays new and its crate is compiled. That push compiles the unit tests with
+`ci_tests.py slice-units`, which builds them as the slice does, so that the slice can use them.
+`ci.yml` does not use this cache.
 
 Measured on January 2, 2027, on GitHub's free `ubuntu-24.04` runners: one run for each change, in
 seconds from the start of the run, its queue included.
@@ -117,6 +122,7 @@ does not exist.
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Release archives and packaged install | `build-linux`, `crates-smoke`, `upload-assets` | The change touches the release files, npm packages or manifests | They take about 20 minutes, and `master` checks them before any tag | `release.yml` `build-linux`, `release.yml` `crates-smoke`, `release.yml` `upload-assets`: push to `master` |
 | Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a path the workflow lists | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
+| Answers of the previous release | `check` | Never | The build does not give every recorded answer yet, so each pull request would fail. `preflight` checks that no recorded answer changes | `nightly-soundness.yml` `kept-answers`: nightly on `master`; `release.yml` `kept-answers`: version tag |
 | Sentinel models and their TLC samples | `sentinel` | The change can reach the product, the models or `xtask` | A test, a script or documentation cannot change an answer of the product | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Tests of the sentinel's grader | `sentinel_grader` | The change can reach `xtask`, a crate it builds from, or the models | The grader's tests run on fake checkers, so a change to the product alone cannot fail them | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Generated specs against TLC | `adversarial`, `fuzz_diff`, `random`, `random-cases` | Never | It needs Java and TLC, and new specs each night find more than the same ones per change | `nightly-soundness.yml` `fuzz`: nightly on `master`; `fuzztla-nightly.yml` `adversarial`, `fuzztla-nightly.yml` `random`, `fuzztla-nightly.yml` `random-cases`, `fuzztla-nightly.yml` `tlc-tests`: by hand |

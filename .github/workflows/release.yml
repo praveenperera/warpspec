@@ -52,7 +52,9 @@
 # push to master that follows it is the first to check those, always before a tag.
 #
 # Tag pushes also run all 18 soundness_audit shards (.github/workflows/soundness-audit.yml)
-# beside the archive builds and gate publishing the GitHub release, npm and crates.io on them.
+# beside the archive builds, and check that every answer and test of the previous release is
+# kept (.github/workflows/kept-answers.yml, kept-answers-history and kept-tests). Publishing the
+# GitHub release, npm and crates.io needs the success of each.
 # Both publication paths require release-record.json on the draft or published release.
 # See docs/releasing.md for the handoff after archive upload.
 
@@ -584,14 +586,64 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     uses: ./.github/workflows/soundness-audit.yml
 
+  # every model of results/kept-answers against TLC's answer and the previous release's
+  kept-answers:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    uses: ./.github/workflows/kept-answers.yml
+    with:
+      scope: full
+
+  # the rows at each commit that changed them. The previous release had none to compare with
+  kept-answers-history:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Check that no recorded answer changed without an entry
+        run: |
+          cargo build --locked --profile ci-test --manifest-path xtask/Cargo.toml
+          bases=$(git rev-list --first-parent HEAD -- results/kept-answers)
+          test -n "$bases"
+          for base in $bases; do
+            xtask/target/ci-test/xtask verify kept-answers history --base "$base"
+          done
+
+  kept-tests:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Check that every test of the previous release is kept
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify kept-tests check --release
+
   release-record:
-    needs: [check-versions, upload-assets, attach-linux, upload-install-script, soundness-audit]
+    needs: [check-versions, upload-assets, attach-linux, upload-install-script, soundness-audit,
+            kept-answers, kept-answers-history, kept-tests]
     if: >-
       !cancelled() && needs.check-versions.result == 'success'
       && needs.check-versions.outputs.tested-sha != ''
       && (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'push' && needs.attach-linux.result == 'success' && needs.upload-assets.result == 'success'
-           && needs.upload-install-script.result == 'success' && needs.soundness-audit.result == 'success'))
+           && needs.upload-install-script.result == 'success' && needs.soundness-audit.result == 'success'
+           && needs.kept-answers.result == 'success' && needs.kept-answers-history.result == 'success'
+           && needs.kept-tests.result == 'success'))
     runs-on: ubuntu-24.04
     permissions:
       # GitHub restricts draft release assets to users with push access

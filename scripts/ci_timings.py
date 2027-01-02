@@ -6,8 +6,10 @@
                                            durations in the logs of the jobs PATTERN matches
 
 KEY `cli` or `rustc-cli` records whole suites from libtest's own totals, and `macos-cli` or
-`windows-cli` what each job of that system runs of warpspec. Any other KEY records single tests. libtest prints only when a test finishes, so a start is inferred: THREADS workers
-take the tests in listed order and each one starts its next test when it finishes one.
+`windows-cli` what each job of that system runs of warpspec. Any other KEY records single tests,
+and one that failed keeps the time it had. libtest prints only when a test finishes, so a start is
+inferred: THREADS workers take the tests in listed order and each one starts its next test when it
+finishes one.
 """
 
 from __future__ import annotations
@@ -89,6 +91,12 @@ def test_seconds(log: str, threads: int) -> dict[str, float]:
     return seconds
 
 
+def unmeasured(log: str, recorded: dict[str, float], old: dict[str, float]) -> dict[str, float]:
+    """The `old` times of the tests that ran in `log` without a new one"""
+    ran = (found[1] for _, text in entries(log) if (found := TEST.match(text)))
+    return {name: old[name] for name in ran if name in old and name not in recorded}
+
+
 def github(path: str, *args: str) -> str:
     return subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/{path}", *args],
                           check=True, capture_output=True, text=True).stdout
@@ -124,6 +132,9 @@ def main(args: list[str]) -> None:
     if not recorded:
         fail("the logs hold no test results")
     timings = json.loads(TIMINGS_PATH.read_text())
+    if key not in PLATFORMS and key not in WHOLE_SUITES:
+        for log in logs:
+            recorded |= unmeasured(log, recorded, timings.get(key, {}))
     timings[key] = dict(sorted(recorded.items()))
     TIMINGS_PATH.write_text(json.dumps(timings, indent=2) + "\n")
     print(f"{key}: {len(recorded)} durations, {sum(recorded.values()) / 60:.1f} test minutes")

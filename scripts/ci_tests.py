@@ -51,6 +51,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py script-tests                  runs the tests of scripts/, each class on its own
   ci_tests.py slice-plan [--base REF]       says whether the changes since REF need Rust and the product
   ci_tests.py slice --base REF              runs the tests the changed lines since REF reach
+  ci_tests.py slice-units CRATE...          compiles the crates' unit tests as the slice does
   ci_tests.py fast-audit                    runs fixed soundness regressions
   ci_tests.py audit-matrix FILE             plans workers for the selected audit modules
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
@@ -188,6 +189,13 @@ KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "spe
 
 # what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
 INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
+
+# the jobs that hold a build to the previous release, and the line each has
+KEPT_JOBS = {
+    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: full$",
+    "kept-answers-history": r'^ +xtask/target/ci-test/xtask verify kept-answers history --base "\$base"$',
+    "kept-tests": r"^ +run: cargo run .*-- verify kept-tests check --release$",
+}
 
 # libtest options a shard may pass on, none of which changes which tests run; a filter,
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
@@ -475,8 +483,10 @@ def validate():
     ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
     validate_workflow(ci_workflow)
     validate_test_coverage(ROOT, ci_workflow)
-    validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
-        (ROOT / ".github/workflows").glob("*.yml"))})
+    workflows = {p.name: p.read_text() for p in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+    validate_rustc(workspace_at(ROOT), workflows)
+    validate_callers(workflows)
+    validate_kept(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
@@ -698,6 +708,29 @@ def workflow_job(workflow: str, name: str) -> str:
     """The text of a job, empty when the workflow has none of that name"""
     found = re.search(rf"^  {re.escape(name)}:\n((?:(?:    .*)?\n| *#.*\n)*)", workflow.partition("\njobs:\n")[2], re.M)
     return found[1] if found else ""
+
+
+def validate_callers(workflows: dict[str, str]) -> None:
+    """A reusable workflow that no job calls runs nothing, whatever the documents say of it"""
+    called = {name for text in workflows.values()
+              for name in re.findall(r"^    uses: \./\.github/workflows/(\S+)$", text, re.M)}
+    reusable = {name for name, text in workflows.items() if re.search(r"^  workflow_call:", text, re.M)}
+    if idle := reusable - called:
+        fail(f"no workflow calls {', '.join(sorted(idle))}")
+
+
+def validate_kept(workflows: dict[str, str]) -> None:
+    """The checks against the previous release run nightly, and a release needs each to succeed"""
+    for name in ("nightly-soundness.yml", "release.yml"):
+        for job, command in KEPT_JOBS.items():
+            text = workflow_job(workflows[name], job)
+            if not re.search(command, text, re.M) or "continue-on-error" in text:
+                fail(f"{name} needs a job {job} that can fail and has {command}")
+    gate = workflow_job(workflows["release.yml"], "release-record").partition("    runs-on:")[0]
+    needs, _, condition = gate.partition("    if:")
+    for job in ("soundness-audit", *KEPT_JOBS):
+        if not re.search(rf"[\[ ]{job}[,\]]", needs) or f"needs.{job}.result == 'success'" not in condition:
+            fail(f"release-record must need the success of {job}")
 
 
 def platform_targets(workspace: Workspace, system: str) -> set[Target]:
@@ -1745,6 +1778,17 @@ def unit_test_level(target: Target) -> tuple[str, ...]:
     return ("--config", f"profile.dev.package.{target.package}.opt-level=0")
 
 
+def test_command(target: Target) -> tuple[str, ...]:
+    """How the slice builds and runs one test target"""
+    return ("cargo", "test", *profile_args(), *unit_test_level(target), *target_args(target))
+
+
+def slice_units(crates: list[str]) -> None:
+    """Compile the crates' own unit tests as the slice does, for the cache it starts from"""
+    for crate in crates:
+        cargo(*test_command(Target(crate, None))[1:], "--no-run")
+
+
 def target_owner(target: Target) -> str:
     package = workspace_at(ROOT).packages[target.package]
     if target.suite:
@@ -1792,7 +1836,6 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
         yield Check("workflows", ".github/workflows/", xtask_command("verify", "workflows"))
     if any(p.startswith("scripts/") for p in paths):
         yield Check("scripts", "scripts/", ("python3", "scripts/ci_tests.py", "script-tests"))
-    prof = tuple(profile_args())
     edited = {target for path in paths if (target := edited_target(path))}
     for whole in (*found.handed, *found.unclaimed):
         print(f"slice: all suites, run by ci.yml, because {whole.reason}", file=sys.stderr)
@@ -1822,9 +1865,7 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
         match part:
             case Tests(names=names, reason=reason):
                 print(f"slice: {len(names)} tests of {owner}, reached from {reason}", file=sys.stderr)
-                yield Check("slice", owner, (
-                    "cargo", "test", *prof, *unit_test_level(target), *target_args(target),
-                    "--", "--exact", *names))
+                yield Check("slice", owner, (*test_command(target), "--", "--exact", *names))
             case Suite(reason=reason) if target not in edited:
                 left.append((target.package, reason, target.suite or "unit tests"))
             case Suite() if target == Target(CLI, "soundness_audit"):
@@ -1838,9 +1879,7 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
                     yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
             case Suite(reason=reason):
                 print(f"slice: all tests of {owner}, because of {reason}", file=sys.stderr)
-                yield Check("test", owner, (
-                    "cargo", "test", *prof, *unit_test_level(target), *target_args(target),
-                    *(["--", *idle] if idle else [])))
+                yield Check("test", owner, (*test_command(target), *(["--", *idle] if idle else [])))
     for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
         names = [name for _, _, name in held]
         print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)
@@ -2162,6 +2201,8 @@ def dispatch(argv: list[str]) -> None:
             slice_plan(base)
         case ["slice", "--base", base] if not extra:
             run_slice(base)
+        case ["slice-units", *crates] if crates and not extra:
+            slice_units(crates)
         case ["kani-matrix"] if not extra:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:
