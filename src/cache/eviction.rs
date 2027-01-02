@@ -8,11 +8,15 @@
 use super::{
     entry::{EntryFile, EntryTree, Layout, OldRecord, SHARED_BUILD, owns_shared_build},
     frame::{WARM_HEADER_LEN, paired_code_key},
+    inventory,
     kernel::kernel_place,
     key::Key,
     lease::{ArtifactLease, ExclusiveLayout, OlderHold, OlderLocks},
 };
-use crate::{device::CudaCompiler, runner::runtime::Tree};
+use crate::{
+    device::{Backend, CudaCompiler},
+    runner::runtime::Tree,
+};
 use std::{
     collections::{HashMap, hash_map::Entry as Slot},
     fs,
@@ -34,7 +38,7 @@ pub(crate) enum Area {
     Build,
     /// Runtime sources and modules older releases built runners with
     Runtime,
-    /// CUDA kernels
+    /// CUDA kernels and Metal archives
     Kernels,
     /// Executable digests older releases remembered
     Digests,
@@ -149,13 +153,15 @@ enum Holds {
     Trees(EntryTree),
     Files(EntryFile),
     Kernels,
+    /// Metal binary archives
+    Archives,
     Records(OldRecord),
     /// The one entry is the directory itself ([`SHARED_BUILD`])
     SharedBuild,
 }
 
 /// Every directory under the cache root that this release or an older one writes entries in
-const PLACES: [(&str, Holds, Layout); 21] = {
+const PLACES: [(&str, Holds, Layout); 22] = {
     use {EntryTree::*, Holds::*, Layout::*};
     [
         (Runner.place(), Trees(Runner), Current),
@@ -166,8 +172,17 @@ const PLACES: [(&str, Holds, Layout); 21] = {
         (EntryFile::Code.place(), Files(EntryFile::Code), Current),
         (EntryFile::Meta.place(), Files(EntryFile::Meta), Current),
         (EntryFile::Warm.place(), Files(EntryFile::Warm), Current),
-        (kernel_place(CudaCompiler::DirectPtx), Kernels, Current),
-        (kernel_place(CudaCompiler::Nvrtc), Kernels, Current),
+        (
+            kernel_place(Backend::Cuda(CudaCompiler::DirectPtx)),
+            Kernels,
+            Current,
+        ),
+        (
+            kernel_place(Backend::Cuda(CudaCompiler::Nvrtc)),
+            Kernels,
+            Current,
+        ),
+        (kernel_place(Backend::Metal), Archives, Current),
         (
             OldRecord::Inputs.place(),
             Records(OldRecord::Inputs),
@@ -198,7 +213,10 @@ pub(super) fn written_places() -> impl Iterator<Item = &'static str> {
         .filter(|(_, holds, layout)| {
             *layout == Layout::Current
                 && match holds {
-                    Holds::Trees(Runner | Target) | Holds::Files(_) | Holds::Kernels => true,
+                    Holds::Trees(Runner | Target)
+                    | Holds::Files(_)
+                    | Holds::Kernels
+                    | Holds::Archives => true,
                     Holds::Trees(Nvrtc | Runtime | Bundled)
                     | Holds::Records(_)
                     | Holds::SharedBuild => false,
@@ -281,6 +299,9 @@ fn scan_place(
             Holds::Kernels if kind.is_file() => {
                 kernel_role(dir, &name).map(|role| (Area::Kernels, role))
             }
+            Holds::Archives if kind.is_file() => {
+                archive_role(&name).map(|role| (Area::Kernels, role))
+            }
             Holds::Records(record) => (kind.is_file() && record.owns(dir, &name)).then(|| {
                 let area = match record {
                     OldRecord::Inputs => Area::Models,
@@ -288,7 +309,7 @@ fn scan_place(
                 };
                 (area, Role::Leftover)
             }),
-            Holds::Files(_) | Holds::Kernels | Holds::SharedBuild => None,
+            Holds::Files(_) | Holds::Kernels | Holds::Archives | Holds::SharedBuild => None,
         };
         if let Some((area, role)) = owned {
             entries.extend(Entry::measured(path, area, layout, role)?);
@@ -352,6 +373,19 @@ fn file_role(dir: &CacheDir, file: EntryFile, name: &str) -> Option<Role> {
             .and_then(|head| paired_code_key(&head))
             .map_or(Role::Leftover, Role::WarmOf),
     })
+}
+
+/// What the file `name` among the Metal archives is: one named by the hashes of its machine and
+/// its program, or what a killed writer left of it. None when warpspec did not write it
+fn archive_role(name: &str) -> Option<Role> {
+    let (stem, rest) = name.split_once(".metalarchive")?;
+    if !inventory::is_archive_stem(stem) {
+        return None;
+    }
+    match rest {
+        "" => Some(Role::Whole),
+        rest => rest.starts_with(".partial-").then_some(Role::Leftover),
+    }
 }
 
 fn kernel_role(dir: &CacheDir, name: &str) -> Option<Role> {

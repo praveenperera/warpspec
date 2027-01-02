@@ -9,18 +9,19 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
-use serde_json::Value;
-use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
+use serde_json::{Value, json};
+use warpspec_gpu::compact::{HostCompactOutcome, compact_report, run_host_compact};
 use warpspec_gpu::spill::{SpillAdapter, SpillOutcome, run_spill};
 use warpspec_lir::meta::ViewMode;
 use warpspec_store::spill::Config as SpillConfig;
 
-use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals};
+use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals, search_error};
 use crate::runtime::Gpu;
 use crate::{Model, Stop, cset};
 pub use device::MAX_CANDS;
 use device::Metal;
 
+use warpspec_gpu::{Ended, SearchError, Searched, Seeds};
 pub use warpspec_gpu::{Full, Limit};
 
 /// Where `--spill` keeps what the GPU cannot, and the host memory it may fill first
@@ -84,6 +85,37 @@ pub struct Outcome {
     pub opts: Options,
 }
 
+/// Searches `model` as [`run`] does, with the outcome and the typed errors every GPU search
+/// reports
+pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
+    let out = run(model, opts).map_err(search_error)?;
+    let held = out.stop.is_none().then_some(out.totals.distinct);
+    Ok(Searched {
+        ended: match out.stop {
+            None => Ended::Drained(out.totals),
+            // the compact set and the spill tier count no part of a level they stopped in
+            Some(stop) => Ended::Stopped {
+                stop,
+                partial: None,
+            },
+        },
+        seeds: Seeds::Distinct,
+        device: out.device,
+        setup_s: out.setup_s,
+        seconds: out.seconds,
+        extra: json!({
+            "level_slots": 1u64 << out.opts.level_slots_log2,
+            "chunk": out.opts.chunk,
+            "candidates": out.opts.cands,
+            "compile_s": out.compile_s,
+            "gpu_s": out.gpu_s,
+            "levels": out.per_level,
+            "compact": compact_report(out.geo, held),
+            "spill": out.spill,
+        }),
+    })
+}
+
 /// Compiles `model` with the compact kernels and searches it
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
@@ -133,7 +165,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         }
     };
 
-    let gpu = Gpu::new()?;
+    let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
     let t_compile = Instant::now();
     let lib = gpu.compile_cached(&model.compact_source(), model.pipeline_cache())?;
     let compile_s = t_compile.elapsed().as_secs_f64();
@@ -218,6 +250,7 @@ mod tests {
                 invariant_failed: false,
                 pruned: Default::default(),
                 init_at: Vec::new(),
+                unkeyed_init: Vec::new(),
                 tlc_action_ids: Vec::new(),
                 cursor_words: 1,
                 symmetry: false,

@@ -118,7 +118,7 @@ impl RacePolicy {
                     ));
                 }
             }
-            Some(Self::Named(RaceEngine::Tier0)) if asked.features.gpu_report => {
+            Some(Self::Named(RaceEngine::Tier0)) if asked.features.gpu_report.is_some() => {
                 return Err(format!(
                     "{ENV_POLICY}=tier0-only conflicts with --gpu-report"
                 ));
@@ -1291,8 +1291,8 @@ mod tests {
     use super::*;
     use crate::dispatch::Engine;
     use crate::dispatch::plan::test_support::may_interpret;
-    use crate::request::CudaBackend;
     use crate::request::settings::{Setting, Settings, read_race_policy, tests::env};
+    use crate::request::{Cuda, CudaBackend};
 
     /// The policy of a plain breadth-first check on `backend` under `vars`, and the backend it
     /// leaves
@@ -1333,14 +1333,17 @@ mod tests {
         assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[]), racing);
         let automatic = Backend::Automatic {
             cpu: Cpu::Auto,
-            cuda: Some(CudaBackend::Ptx),
+            cuda: Cuda {
+                compiler: Some(CudaBackend::Ptx),
+                ..Cuda::default()
+            },
         };
         assert_eq!(plan(automatic, &[]), racing);
         assert_eq!(
             plan(
                 Backend::Automatic {
                     cpu: Cpu::Auto,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
                 &[]
             ),
@@ -1350,11 +1353,19 @@ mod tests {
             assert_eq!(plan(Backend::Cpu(explicit), &[]), None);
             let automatic = Backend::Automatic {
                 cpu: explicit,
-                cuda: None,
+                cuda: Cuda::default(),
             };
             assert_eq!(plan(automatic, &[]), None);
         }
-        assert_eq!(plan(Backend::Gpu { cuda: None }, &[]), None);
+        assert_eq!(
+            plan(
+                Backend::Gpu {
+                    cuda: Cuda::default()
+                },
+                &[]
+            ),
+            None
+        );
         for off in ["off", "0", "FALSE", " no "] {
             assert_eq!(
                 plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, off)]),
@@ -1382,7 +1393,7 @@ mod tests {
             Backend::Cpu(Cpu::Auto),
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: None,
+                cuda: Cuda::default(),
             },
         ] {
             assert_eq!(
@@ -2275,7 +2286,9 @@ mod tests {
         );
         assert!(
             resolve(
-                Backend::Gpu { cuda: None },
+                Backend::Gpu {
+                    cuda: Cuda::default()
+                },
                 &[(Setting::Tier0Policy, "tier0-only")]
             )
             .is_err()
@@ -2286,11 +2299,11 @@ mod tests {
             (
                 Backend::Automatic {
                     cpu: Cpu::Auto,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
                 Backend::Automatic {
                     cpu: Cpu::Interp,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
             ),
         ] {

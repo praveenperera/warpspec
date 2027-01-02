@@ -2,8 +2,8 @@
 pub(crate) mod dumps;
 pub(crate) mod limits;
 pub(crate) mod settings;
-use crate::dispatch::tier0::RacePolicy;
-use crate::{pcal, upgrade};
+use crate::dispatch::{eligibility::Platform, tier0::RacePolicy};
+use crate::{nvrtc, pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 pub(crate) use limits::tlc_options;
 use settings::{LiveSpillRam, Note, Setting, Settings};
@@ -59,6 +59,16 @@ pub(crate) enum Cpu {
 pub(crate) enum CudaBackend {
     Ptx,
     Nvrtc,
+}
+
+/// Which NVIDIA GPU a check may run on, and what compiles its kernels
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cuda {
+    /// The compiler `WARPSPEC_CUDA_BACKEND` names
+    pub compiler: Option<CudaBackend>,
+    /// The device `--gpu-device` names, numbered as the driver numbers them
+    pub device: Option<u16>,
+    pub install: nvrtc::Policy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,6 +258,12 @@ pub(crate) struct Check {
     /// Require GPU execution on Metal or CUDA
     #[arg(long)]
     gpu: bool,
+    /// CUDA device index [default: 0]
+    #[arg(long, value_name = "N", value_parser = parse_gpu_device, conflicts_with = "cpu")]
+    gpu_device: Option<u16>,
+    /// Download NVIDIA's NVRTC into the cache without asking when an NVIDIA check needs it
+    #[arg(long, conflicts_with = "cpu")]
+    install_nvrtc: bool,
     /// CPU worker threads, or `auto` for one per core [default: auto]
     #[arg(long, value_name = "N|auto", value_parser = parse_threads)]
     threads: Option<NonZeroU32>,
@@ -364,6 +380,11 @@ fn parse_count(s: &str) -> Result<u64, String> {
     };
     n.filter(|v| *v > 0)
         .ok_or_else(|| "expected a positive count or 2^N".into())
+}
+
+fn parse_gpu_device(s: &str) -> Result<u16, String> {
+    s.parse()
+        .map_err(|_| format!("expected a CUDA device number such as 0 or 1, not {s:?}"))
 }
 
 fn parse_buckets(s: &str) -> Result<BucketCount, String> {
@@ -496,9 +517,9 @@ impl CpuChoice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
-    Automatic { cpu: Cpu, cuda: Option<CudaBackend> },
+    Automatic { cpu: Cpu, cuda: Cuda },
     Cpu(Cpu),
-    Gpu { cuda: Option<CudaBackend> },
+    Gpu { cuda: Cuda },
 }
 
 impl Backend {
@@ -717,18 +738,28 @@ impl Check {
             dfid: self.dfid.is_some(),
         };
         let mut settings = Settings::read(&env);
+        let gpu = Cuda {
+            compiler: None,
+            device: self.gpu_device,
+            install: nvrtc::Policy::of(
+                self.install_nvrtc || settings::installs_nvrtc(&env, &mut settings.notes),
+                !self.json && !self.quiet,
+            ),
+        };
         let backend = if self.gpu {
+            let compiler = settings::read_cuda_backend(&env).map_err(|e| err(e.to_string()))?;
             Backend::Gpu {
-                cuda: settings::read_cuda_backend(&env).map_err(|e| err(e.to_string()))?,
+                cuda: Cuda { compiler, ..gpu },
             }
         } else {
             let cpu = cpu_backend(self.cpu_backend, &env).map_err(err)?;
             if self.cpu {
                 Backend::Cpu(cpu)
             } else {
+                let compiler = settings::cuda_backend(&env, &mut settings.notes);
                 Backend::Automatic {
                     cpu,
-                    cuda: settings::cuda_backend(&env, &mut settings.notes),
+                    cuda: Cuda { compiler, ..gpu },
                 }
             }
         };
@@ -844,10 +875,6 @@ impl Check {
 
 #[derive(Args, Default)]
 pub(crate) struct Features {
-    /// Download NVIDIA NVRTC into the cache without prompting if needed
-    // hidden because preflight refuses it
-    #[arg(long, hide = true, conflicts_with = "cpu")]
-    pub install_nvrtc: bool,
     /// Key the visited set on 128-bit fingerprints instead of 64-bit ones
     #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap", "random_walk"])]
     pub fp128: bool,
@@ -858,10 +885,6 @@ pub(crate) struct Features {
     /// Fixed frontier capacity in states, e.g. 2^24
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub frontier: Option<u64>,
-    /// CUDA device index [default: 0]
-    // hidden because preflight refuses it
-    #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u16), conflicts_with = "cpu")]
-    pub gpu_device: Option<u16>,
     /// Host memory limit for automatic spilling
     #[arg(
         long,
@@ -885,21 +908,25 @@ pub(crate) struct Features {
     /// Generate and compile the model into the cache without running it
     #[arg(long, conflicts_with = "no_cache")]
     pub build_only: bool,
-    /// Report whether this build's GPU backend can check the spec, and why not, without checking it
+    /// Report whether a GPU can check the spec, and why not, without checking it [default: the
+    /// GPU a check here uses]
     #[arg(
         long,
+        value_name = "GPU",
+        require_equals = true,
         conflicts_with_all = [
             "cpu", "cpu_backend", "gpu", "install_nvrtc", "build_only", "dfid", "generate",
             "replay", "checkpoint", "recover", "dump_dot", "dump_states", "coverage",
             "dump_trace_json", "dump_trace_tla", "diff_trace", "no_trace", "trace_limit",
         ]
     )]
-    pub gpu_report: bool,
+    pub gpu_report: Option<Option<Platform>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::Consent;
 
     #[test]
     fn sizes_and_limits_parse() {
@@ -1115,6 +1142,69 @@ mod tests {
         );
     }
 
+    /// `--install-nvrtc` is for checks that may run on a GPU, and only a command line that talks
+    /// to a person ever asks for the download
+    #[test]
+    fn install_nvrtc_is_for_gpu_checks() {
+        let err = Cli::try_parse_from(["warpspec", "check", "S.tla", "--install-nvrtc", "--cpu"])
+            .err()
+            .expect("a usage error");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let install = |args: &[&str], env: Option<&str>| {
+            let vars = env.map(|v| ("WARPSPEC_INSTALL_NVRTC", OsString::from(v)));
+            match try_request(args, vars.as_slice()).unwrap().backend {
+                Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda.install,
+                Backend::Cpu(_) => panic!("{args:?} picked the CPU"),
+            }
+        };
+        for (args, env, consent, announce) in [
+            (&["--install-nvrtc"][..], None, Consent::Granted, true),
+            (&["--gpu", "--install-nvrtc"], None, Consent::Granted, true),
+            (
+                &["--install-nvrtc", "--json"],
+                None,
+                Consent::Granted,
+                false,
+            ),
+            (&[], None, Consent::Ask, true),
+            (&["--gpu"], None, Consent::Ask, true),
+            (&["--json"], None, Consent::Refused, false),
+            (&["--quiet"], None, Consent::Refused, false),
+            (&["--json"], Some("1"), Consent::Granted, false),
+            (&[], Some(" Yes "), Consent::Granted, true),
+            (&["--json"], Some("0"), Consent::Refused, false),
+            (&[], Some("0"), Consent::Ask, true),
+        ] {
+            let policy = nvrtc::Policy { consent, announce };
+            assert_eq!(install(args, env), policy, "{args:?} {env:?}");
+        }
+    }
+
+    /// `--gpu-device` takes a CUDA device number and goes with `--gpu` but not with `--cpu`
+    #[test]
+    fn gpu_device_parses_a_device_number() {
+        let device = |args: &[&str]| match try_request(args, &[]).unwrap().backend {
+            Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda.device,
+            Backend::Cpu(_) => panic!("{args:?} picked the CPU"),
+        };
+        assert_eq!(device(&[]), None);
+        assert_eq!(device(&["--gpu-device", "1"]), Some(1));
+        assert_eq!(device(&["--gpu", "--gpu-device", "7"]), Some(7));
+        let refused = |args: &[&str]| {
+            Cli::try_parse_from([&["warpspec", "check", "S.tla"], args].concat())
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        for bad in ["-1", "one", "1.5", "70000", ""] {
+            // the `=` form reaches the parser even for `-1`, which clap would read as a flag
+            let why = refused(&[&format!("--gpu-device={bad}")]);
+            assert!(why.contains("CUDA device number"), "{bad}: {why}");
+        }
+        let why = refused(&["--cpu", "--gpu-device", "1"]);
+        assert!(why.contains("cannot be used with"), "{why}");
+    }
+
     #[test]
     fn environment_whitespace_is_unset_and_valid_values_are_typed() {
         let blank = try_request(
@@ -1133,7 +1223,10 @@ mod tests {
             blank.backend,
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: None
+                cuda: Cuda {
+                    install: nvrtc::Policy::of(false, true),
+                    ..Cuda::default()
+                },
             }
         );
         assert_eq!(blank.effects.cache, Cache::default());
@@ -1154,7 +1247,11 @@ mod tests {
             set.backend,
             Backend::Automatic {
                 cpu: Cpu::Rustc,
-                cuda: Some(CudaBackend::Ptx),
+                cuda: Cuda {
+                    compiler: Some(CudaBackend::Ptx),
+                    install: nvrtc::Policy::of(false, true),
+                    ..Cuda::default()
+                },
             }
         );
         assert_eq!(
@@ -1186,6 +1283,7 @@ mod tests {
                 Setting::CodeCacheMax,
                 Setting::LiveSpillRam,
                 Setting::CudaBackend,
+                Setting::InstallNvrtc,
                 Setting::CompileMaxMs,
             ] {
                 let key = setting.name();
@@ -1201,7 +1299,10 @@ mod tests {
                     request.backend,
                     Backend::Automatic {
                         cpu: Cpu::Auto,
-                        cuda: None
+                        cuda: Cuda {
+                            install: nvrtc::Policy::of(false, true),
+                            ..Cuda::default()
+                        },
                     },
                     "{key}"
                 );

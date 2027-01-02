@@ -1,6 +1,7 @@
 //! The GPU a check would run on, or why there is none
 
 use super::{Mark, line};
+use crate::cache::Installs;
 use crate::dispatch::eligibility::{Platform, cuda_device, no_gpu_env, probe_device};
 use serde::Serialize;
 use warpspec_cuda::{
@@ -17,7 +18,7 @@ pub(super) struct Gpu {
     arch: Option<String>,
     /// The CUDA driver's API version, for an NVIDIA GPU
     driver: Option<String>,
-    /// NVRTC, which only `WARPSPEC_CUDA_BACKEND=nvrtc` compiles with. None where there is no
+    /// NVRTC, which compiles what warpspec's own PTX does not cover. None where there is no
     /// NVIDIA GPU
     nvrtc: Option<Nvrtc>,
     error: Option<String>,
@@ -42,12 +43,12 @@ struct Nvrtc {
 }
 
 impl Gpu {
-    pub(super) fn here(hints: &mut Vec<String>) -> Self {
+    pub(super) fn here(installs: Option<&Installs>, hints: &mut Vec<String>) -> Self {
         if let Some(off) = no_gpu_env() {
             return Self::none(off.reason);
         }
         if cfg!(target_os = "macos") {
-            return match probe_device(Platform::Metal) {
+            return match probe_device(Platform::Metal, None) {
                 Ok(device) => Self {
                     ok: true,
                     backend: Kind::Metal,
@@ -79,7 +80,7 @@ impl Gpu {
             ok: version.is_ok(),
             backend: Kind::Cuda,
             arch: Some(device.arch()),
-            nvrtc: Some(Nvrtc::for_device(&device, hints)),
+            nvrtc: Some(Nvrtc::for_device(&device, installs, hints)),
             device: Some(device.name),
             error: version.as_ref().err().map(ToString::to_string),
             driver: version
@@ -138,15 +139,23 @@ impl Gpu {
 
 impl Nvrtc {
     /// The NVRTC a check on `device` would compile with
-    fn for_device(device: &DeviceInfo, hints: &mut Vec<String>) -> Self {
+    fn for_device(
+        device: &DeviceInfo,
+        installs: Option<&Installs>,
+        hints: &mut Vec<String>,
+    ) -> Self {
         let (major, minor) = device.cc;
-        let capability = u32::try_from(major * 10 + minor).ok();
-        let found = Self::of(nvrtc::Nvrtc::load_for(&[], capability), &device.arch());
+        let found = match (u32::try_from(major * 10 + minor), installs) {
+            (Ok(capability), Some(installs)) => crate::nvrtc::here(installs, capability),
+            (capability, _) => nvrtc::Nvrtc::load_for(&[], capability.ok()),
+        };
+        let found = Self::of(found, &device.arch());
         let asked = std::env::var_os("WARPSPEC_CUDA_BACKEND").is_some_and(|v| v == "nvrtc");
         if asked && !found.ok {
             hints.push(
                 "WARPSPEC_CUDA_BACKEND=nvrtc needs an NVRTC that compiles for this GPU: install a \
-                 CUDA toolkit that has one or set WARPSPEC_NVRTC to its library, or unset \
+                 CUDA toolkit that has one, set WARPSPEC_NVRTC to its library or pass \
+                 --install-nvrtc to a check, or unset \
                  WARPSPEC_CUDA_BACKEND, as warpspec writes the kernels itself by default"
                     .to_owned(),
             );

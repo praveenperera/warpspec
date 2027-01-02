@@ -48,7 +48,7 @@ pub mod survey;
 mod symmetry;
 pub mod types;
 
-pub use survey::{GpuRefusal, Survey};
+pub use survey::{GpuRefusal, RuntimeUse, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, DeclineRule,

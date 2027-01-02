@@ -119,7 +119,12 @@ fn is_model_file(name: &str) -> bool {
             | "source.txt"
     ) || name
         .strip_suffix(".metalarchive")
-        .and_then(|key| key.split_once('-'))
+        .is_some_and(is_archive_stem)
+}
+
+/// Whether `stem` names a Metal binary archive, by the hashes of its machine and its program
+pub(super) fn is_archive_stem(stem: &str) -> bool {
+    stem.split_once('-')
         .is_some_and(|(env, program)| is_lower_hex(env, 16) && is_lower_hex(program, 24))
 }
 

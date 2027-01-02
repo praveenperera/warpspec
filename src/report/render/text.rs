@@ -306,7 +306,7 @@ impl Text<'_> {
                 file(&r.spec),
                 file(&r.cfg),
                 match self.0.path.as_ref().map(|started| &started.path) {
-                    Some(Path::Device(_, name)) => name.as_str(),
+                    Some(Path::Device(run)) => run.name.as_str(),
                     Some(
                         Path::Compiled(_)
                         | Path::Interpreter

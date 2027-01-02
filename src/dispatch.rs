@@ -45,8 +45,10 @@ use warpspec_value::canon::MadeStrings;
 mod build;
 mod effects;
 mod gpu_report;
+mod places;
 mod simulate;
 mod warm;
+mod withheld;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;
@@ -79,15 +81,15 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut stop = reason.stop(output.tlc.is_some());
+            let mut stop = reason.stop();
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, &stop.message(), &mut output);
             }
             return output.stop(stop);
         }
     };
-    if r.features.gpu_report {
-        return gpu_report::run(r, &plan, output);
+    if let Some(platform) = r.features.gpu_report {
+        return gpu_report::run(r, platform, &plan, output);
     }
     if r.features.build_only {
         let (store, keeping) = crate::cache::Store::for_check(&r, &pinned);
@@ -171,6 +173,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+    };
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -246,7 +253,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     };
                     execute(ready, cpu, &plan, r.compile, engines, &mut output)
                 } else {
-                    eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                    eligibility::dispatch(ready, r.backend, &plan, &model, engines, &mut output)
                 };
                 race.finish_compare(outcome, &mut output)
             }
@@ -370,9 +377,28 @@ fn before_decode(
     })
 }
 
+/// The run of a GPU that answered a check, or that was only built
+#[derive(Clone)]
+pub(crate) struct DeviceRun {
+    pub(crate) backend: crate::device::Backend,
+    /// The device's name
+    pub(crate) name: String,
+    pub(crate) work: DeviceWork,
+    /// Why NVRTC compiled the model in place of direct PTX, when it did
+    pub(crate) instead_of_ptx: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum DeviceWork {
+    /// A search or walks, with the run's own report of its buffers
+    Ran(serde_json::Value),
+    /// Kernels that did not run, and where they are
+    Built(String),
+}
+
 #[derive(Clone)]
 pub(crate) enum Path {
-    Device(crate::device::Backend, String),
+    Device(DeviceRun),
     Compiled(Engine),
     Interpreter,
     Fallback(report::Fallback),
@@ -561,7 +587,6 @@ fn prepare_cached_jit(
         layout: &cached.layout,
         intern: cached.intern.as_ref(),
         init_stop: cached.init_stop.as_ref(),
-        unkeyed_init: &cached.unkeyed_init,
         checks_liveness: cached.checks_liveness,
     };
     let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;

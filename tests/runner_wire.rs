@@ -5,7 +5,7 @@ pub mod runner;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::process::Command;
-use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, InitPrefix, WalkStats};
+use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, InitPrefix, WalkRoots, WalkStats};
 use warpspec_abi::wire::claim::{
     Completion, DfidExit, EngineStop, ExitClaim, Progress, Request, Search, SearchExit,
     SimulationExit, Stop, VERSION as CLAIM_VERSION, WalkEnd, WalkRequest,
@@ -37,7 +37,7 @@ fn walks() -> HostExit {
     }));
     let outcome = SearchExit::Simulate(SimulationExit {
         stats: WalkStats {
-            initial: 2,
+            initial: WalkRoots::all(2),
             generated: 11,
             completed_walks: 3,
             max_depth_reached: 1,

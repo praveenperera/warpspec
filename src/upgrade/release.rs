@@ -2,9 +2,9 @@
 //! downloaded binary passes before anything is replaced
 
 use super::{BIN, REPO, platform, private_dir::ScratchDir, version::Version};
+use crate::download::{Archive, Curl, Digest, Fetch as _};
 use std::{
     collections::BTreeMap,
-    fmt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -85,34 +85,6 @@ impl Target {
     }
 }
 
-/// A SHA-256 digest, parsed from 64 hex digits
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Digest([u8; 32]);
-
-impl Digest {
-    pub(super) fn parse_hex(hex: &str) -> Option<Self> {
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
-        }
-        Some(Self(out))
-    }
-
-    fn of_file(path: &Path) -> Result<Self, String> {
-        let hex = crate::download::sha256_file(path)?;
-        Self::parse_hex(&hex).ok_or_else(|| format!("{hex:?} is not a SHA-256 digest"))
-    }
-}
-
-impl fmt::Display for Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
-    }
-}
-
 /// A checksum file's digests by file name
 pub(super) struct Checksums(BTreeMap<String, Digest>);
 
@@ -160,8 +132,8 @@ pub(super) fn release_tag(url: &str, text: &str) -> Result<String, String> {
 pub(super) struct Source {
     api: String,
     download: String,
-    /// Whether plain HTTP may be used, only for a base set by environment
-    allow_http: bool,
+    /// Plain HTTP may be used only for a base set by environment
+    curl: Curl,
 }
 
 impl Source {
@@ -169,45 +141,22 @@ impl Source {
         let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
         let api = var(API_ENV);
         let download = var(DOWNLOAD_ENV);
-        let allow_http = api.is_some() || download.is_some();
+        let curl = if api.is_some() || download.is_some() {
+            Curl::HttpOrHttps
+        } else {
+            Curl::Https
+        };
         Self {
             api: api.unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}")),
             download: download
                 .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/download")),
-            allow_http,
+            curl,
         }
     }
 
     /// Downloads `url` to `dest`
-    pub(super) fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
-        let protocols = if self.allow_http {
-            "=http,https"
-        } else {
-            "=https"
-        };
-        let out = crate::proc::output(
-            Command::new("curl")
-                .args(["--proto", protocols, "-fsSL", "--retry", "2"])
-                .args(["-w", "%{http_code}", "-o"])
-                .arg(dest)
-                .arg(url),
-        )
-        .map_err(|e| format!("run curl: {e}"))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        // curl exits 22 when -f turns an HTTP error into a failure, and -w still prints the code
-        let http = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u16>()
-            .ok();
-        match (out.status.code(), http) {
-            (Some(22), Some(404)) => Err(format!("download {url}: not found (HTTP 404)")),
-            _ => Err(format!(
-                "download {url}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
-        }
+    fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
+        self.curl.fetch(url, dest)
     }
 
     /// Downloads `url` by way of `dest` and gives its text
@@ -283,7 +232,7 @@ impl Source {
         let unpacked = scratch.path().join(format!("unpacked-{}", version.tag()));
         std::fs::create_dir(&unpacked)
             .map_err(|e| format!("create {}: {e}", unpacked.display()))?;
-        extract(&archive_path, &unpacked)?;
+        Archive(&archive_path).unpack(&unpacked)?;
         let bin = archive_entry(&unpacked, &target.binary(), &archive)?;
         check_runs(&bin, version)?;
         Ok(bin)
@@ -302,29 +251,6 @@ pub(super) fn archive_entry(dir: &Path, name: &str, archive: &str) -> Result<Pat
             Err(format!("{archive} holds no {name}; nothing was replaced"))
         }
         Err(e) => Err(format!("read {}: {e}", path.display())),
-    }
-}
-
-/// Unpacks a release archive; tar on Windows is the system's bsdtar, which reads .zip
-pub(super) fn extract(archive: &Path, into: &Path) -> Result<(), String> {
-    let mut tar = if cfg!(windows) {
-        std::env::var_os("SystemRoot")
-            .map(|root| Path::new(&root).join("System32").join("tar.exe"))
-            .filter(|p| p.is_file())
-            .map_or_else(|| Command::new("tar"), Command::new)
-    } else {
-        Command::new("tar")
-    };
-    tar.arg("-xf").arg(archive).arg("-C").arg(into);
-    let out = crate::proc::output(&mut tar).map_err(|e| format!("run tar: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "unpack {}: {}",
-            archive.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
     }
 }
 
@@ -384,21 +310,6 @@ mod tests {
         assert!(sums.get("three").is_none());
         let clash = format!("{a}  x\n{b}  x\n");
         assert!(Checksums::parse(&clash).is_err());
-    }
-
-    #[test]
-    fn a_digest_is_exactly_64_hex_digits() {
-        let digest = |hex: &str| Digest::parse_hex(hex).map(|d| d.to_string());
-        assert_eq!(digest(&"AB".repeat(32)), Some("ab".repeat(32)));
-        for bad in [
-            "a".repeat(63),
-            "a".repeat(65),
-            "g".repeat(64),
-            format!("+{}", "a".repeat(63)),
-            "é".repeat(32),
-        ] {
-            assert_eq!(digest(&bad), None, "{bad}");
-        }
     }
 
     #[test]

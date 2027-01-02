@@ -162,6 +162,11 @@ const SAVE_NOW_S: f64 = 0.1;
 /// Numbers this process's temporary archive files, so two libraries never share one
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
+/// How many archive files this process has begun to write
+pub fn archive_writes() -> u64 {
+    WRITES.load(Ordering::Relaxed)
+}
+
 impl Drop for Library {
     fn drop(&mut self) {
         if let Some(a) = &self.archive

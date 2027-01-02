@@ -24,6 +24,8 @@ pub(crate) enum Setting {
     CompileMaxMs,
     /// What compiles CUDA kernels
     CudaBackend,
+    /// Whether a check may download NVRTC without asking, as `--install-nvrtc` lets it
+    InstallNvrtc,
     /// Nothing any more: where a search runs was its choice in 0.4.0
     IsolateRunner,
     /// The memory a temporal check's compiled state graph may hold before it goes to files
@@ -51,6 +53,7 @@ impl Setting {
             Self::CodeCacheMax => "WARPSPEC_CODE_CACHE_MAX",
             Self::CompileMaxMs => "WARPSPEC_COMPILE_MAX_MS",
             Self::CudaBackend => "WARPSPEC_CUDA_BACKEND",
+            Self::InstallNvrtc => "WARPSPEC_INSTALL_NVRTC",
             Self::IsolateRunner => "WARPSPEC_ISOLATE_RUNNER",
             Self::LiveSpillRam => "WARPSPEC_LIVE_SPILL_RAM",
             Self::ProgressInterval => "WARPSPEC_PROGRESS_INTERVAL",
@@ -248,8 +251,16 @@ pub(super) fn read_cuda_backend(
     })
 }
 
+/// Whether the environment allows an NVRTC download
+pub(crate) fn installs_nvrtc(
+    env: &impl Fn(&str) -> Option<OsString>,
+    notes: &mut Vec<Note>,
+) -> bool {
+    or_unset(Setting::InstallNvrtc.read(env, parse_switch), notes).unwrap_or(false)
+}
+
 /// What compiles CUDA kernels, for a check the CPU may answer too
-pub(super) fn cuda_backend(
+pub(crate) fn cuda_backend(
     env: &impl Fn(&str) -> Option<OsString>,
     notes: &mut Vec<Note>,
 ) -> Option<CudaBackend> {

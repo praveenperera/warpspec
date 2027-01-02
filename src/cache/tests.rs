@@ -7,7 +7,7 @@ use super::{
     *,
 };
 use crate::{
-    device::{CudaCompiler, cuda::KernelCache},
+    device::{Backend, CudaCompiler, toolchain::KernelCache},
     request::{CacheLimit, CachePolicy},
     runner::runtime::Tree,
 };
@@ -121,13 +121,14 @@ fn only_a_limit_the_user_set_counts_shared_build_directories() {
 }
 
 #[test]
-fn probing_cuda_caches_creates_no_directories() {
+fn probing_kernel_caches_creates_no_directories() {
     let dir = tempfile::tempdir().unwrap();
-    for (compiler, area) in [
-        (CudaCompiler::DirectPtx, "v1/ptx"),
-        (CudaCompiler::Nvrtc, "v1/cuda"),
+    for (backend, area) in [
+        (Backend::Cuda(CudaCompiler::DirectPtx), "v1/ptx"),
+        (Backend::Cuda(CudaCompiler::Nvrtc), "v1/cuda"),
+        (Backend::Metal, "v1/metal"),
     ] {
-        let cache = kernel_dir(dir.path(), compiler);
+        let cache = kernel_dir(dir.path(), backend);
         assert_eq!(cache.path(), dir.path().join(area));
         assert_eq!(
             cache.open_regular("missing.cubin").unwrap_err().kind(),
@@ -141,7 +142,7 @@ fn probing_cuda_caches_creates_no_directories() {
 fn default_limit_evicts_an_oversized_kernel() {
     use std::{fs::File, io::Write};
     let dir = tempfile::tempdir().unwrap();
-    let cache = kernel_dir(dir.path(), CudaCompiler::DirectPtx);
+    let cache = kernel_dir(dir.path(), Backend::Cuda(CudaCompiler::DirectPtx));
     cache.ensure_dir().unwrap();
     let path = cache.path().join(format!("{}.cubin", "c".repeat(64)));
     let mut file = File::create(&path).unwrap();
@@ -157,6 +158,37 @@ fn default_limit_evicts_an_oversized_kernel() {
     assert!(!path.exists());
 }
 
+/// A Metal archive is known by its name, the hashes of its machine and its program, and a
+/// half-written one goes at the next trim whatever the limit
+#[test]
+fn metal_archives_are_trimmed_with_the_kernels() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = kernel_dir(dir.path(), Backend::Metal);
+    cache.ensure_dir().unwrap();
+    let archive = format!("{}-{}.metalarchive", "a".repeat(16), "b".repeat(24));
+    let partial = format!("{archive}.partial-7-0");
+    let foreign = ["notes.metalarchive", "aaaa-bbbb.metalarchive"];
+    for name in [&archive[..], &partial].into_iter().chain(foreign) {
+        std::fs::write(cache.path().join(name), "pipelines").unwrap();
+    }
+    let left = || {
+        let mut names: Vec<String> = std::fs::read_dir(cache.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let trim = |limit| {
+        let hold = SharedLayout::hold(dir.path()).unwrap();
+        Limits::new(limit, None).trim(hold.release());
+    };
+    trim(Some(CacheLimit::Bytes(64)));
+    assert_eq!(left(), [foreign[1], &archive, foreign[0]]);
+    trim(Some(CacheLimit::Bytes(1)));
+    assert_eq!(left(), [foreign[1], foreign[0]]);
+}
+
 #[test]
 fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
     let dir = tempfile::tempdir().unwrap();
@@ -168,11 +200,15 @@ fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
         options: Default::default(),
         limits: Limits::new(Some(CacheLimit::Bytes(0)), None),
     };
-    assert!(store.cuda_session(CudaCompiler::DirectPtx).is_none());
+    assert!(
+        store
+            .kernel_session(Backend::Cuda(CudaCompiler::DirectPtx))
+            .is_none()
+    );
     assert!(!root.join("v1").exists());
     store.limits = Limits::new(None, Some(CacheLimit::Bytes(0)));
     for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let session = store.cuda_session(compiler).unwrap();
+        let session = store.kernel_session(Backend::Cuda(compiler)).unwrap();
         assert!(ExclusiveLayout::try_hold(root).unwrap().is_none());
         let dir = session.directory();
         dir.ensure_dir().unwrap();
@@ -186,10 +222,14 @@ fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
     assert!(entries.iter().all(|e| e.key.is_none() && !e.old));
 
     store.limits = Limits::new(Some(CacheLimit::Bytes(1)), None);
-    let session = store.cuda_session(CudaCompiler::Nvrtc).unwrap();
+    let session = store
+        .kernel_session(Backend::Cuda(CudaCompiler::Nvrtc))
+        .unwrap();
     drop(session);
     assert_eq!(eviction::scan(root).unwrap().len(), 2);
-    let session = store.cuda_session(CudaCompiler::Nvrtc).unwrap();
+    let session = store
+        .kernel_session(Backend::Cuda(CudaCompiler::Nvrtc))
+        .unwrap();
     session
         .directory()
         .write_atomic(

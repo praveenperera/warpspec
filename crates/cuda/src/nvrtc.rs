@@ -39,6 +39,8 @@ pub enum NvrtcError {
         /// The directories looked in that held none of NVRTC's file names
         searched: Vec<PathBuf>,
     },
+    /// The library `WARPSPEC_NVRTC` names is not a usable NVRTC
+    Override { path: PathBuf, why: String },
     /// The library lacks an entry point
     Symbol(String),
     /// An NVRTC call failed outside compilation
@@ -67,6 +69,11 @@ impl fmt::Display for NvrtcError {
                 }
                 Ok(())
             }
+            Self::Override { path, why } => write!(
+                f,
+                "WARPSPEC_NVRTC={} does not load as NVRTC, CUDA's runtime compiler: {why}",
+                path.display()
+            ),
             Self::Symbol(s) => write!(f, "the NVRTC library has no {s}"),
             Self::Call { call, status } => write!(f, "{call}: {status}"),
             Self::Compile { log } => write!(f, "NVRTC could not compile the model:\n{log}"),
@@ -130,7 +137,7 @@ pub struct Loaded {
 /// The first of `candidates` that loads with its builtins and compiles for compute
 /// capability `capability` (such as 120 for sm_120), else the first that loads at all, with
 /// `fits` false. A candidate at a path that does not exist is noted once per directory, and
-/// skipped without loading, except an override, whose failure is the error
+/// skipped without loading, except an override, whose failure is [`NvrtcError::Override`]
 pub fn load_first(
     candidates: impl IntoIterator<Item = Candidate>,
     capability: Option<u32>,
@@ -150,6 +157,9 @@ pub fn load_first(
         }
         let nvrtc = match Nvrtc::open(&path, source) {
             Ok(n) => n,
+            Err(why) if source == Source::Override => {
+                return Err(NvrtcError::Override { path, why });
+            }
             Err(why) => {
                 tried.push(format!("{} ({}): {why}", path.display(), source.name()));
                 continue;

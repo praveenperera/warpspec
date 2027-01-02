@@ -5,6 +5,7 @@
 use super::render::Unread;
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use crate::dispatch::{DeviceWork, Path};
 use crate::runner::rustc::NoCargo;
 use std::process::ExitCode;
 use warpspec_abi::{
@@ -84,9 +85,12 @@ impl Output {
     /// Reports a model compiled into the cache with no search run, which answers nothing about
     /// the spec
     pub(crate) fn built(mut self) -> ExitCode {
+        self.end_progress();
         self.warn_of_cache();
         if self.json {
             println!("{}", super::draft::built(&self));
+        } else if let Some(what) = self.built_on_device() {
+            println!("Compiled the model; no search ran (--build-only).\nnote: {what}");
         } else {
             let kept = match &self.cache {
                 Some(_) => "",
@@ -95,6 +99,19 @@ impl Output {
             println!("Compiled the model; no search ran{kept} (--build-only).");
         }
         ExitCode::SUCCESS
+    }
+
+    /// What a build compiled for a GPU, where it did
+    fn built_on_device(&self) -> Option<&str> {
+        match &self.path.as_ref()?.path {
+            Path::Device(run) => match &run.work {
+                DeviceWork::Built(what) => Some(what),
+                DeviceWork::Ran(_) => None,
+            },
+            Path::Compiled(_) | Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_) => {
+                None
+            }
+        }
     }
 }
 

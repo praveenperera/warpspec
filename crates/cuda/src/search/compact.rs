@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use serde_json::json;
 use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
 use warpspec_gpu::launch::buffer_words;
 use warpspec_gpu::{SearchError, init_pruned_stats};
@@ -255,15 +254,5 @@ pub(super) fn compact(
         levels: opts.levels,
         progress: opts.progress,
     };
-    let out = run_device_compact(&mut dev, model.meta(), &cfg, t_setup)?;
-    let mut extra = out.extra;
-    extra["levels"] = json!(out.per_level);
-    Ok(Searched {
-        totals: out.totals,
-        stop: out.stop,
-        device: out.device,
-        setup_s: out.setup_s,
-        seconds: out.seconds,
-        extra,
-    })
+    run_device_compact(&mut dev, model.meta(), &cfg, t_setup).map(|out| out.into_searched())
 }

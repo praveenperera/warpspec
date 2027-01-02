@@ -28,7 +28,7 @@
 //! - a cache that cannot keep metadata, a warm startup or a trim still answers the check, which
 //!   only loses speed
 //!
-//! A change here reaches the JIT, rustc and CUDA backends through [`Store`], `gen --target
+//! A change here reaches the JIT, rustc, CUDA and Metal backends through [`Store`], `gen --target
 //! wscode` through [`image()`] and `warpspec cache` through [`eviction`]. `tests/cache_eviction.rs`,
 //! `tests/code_cache.rs` and `tests/cache_doctor.rs` check it from outside
 //!
@@ -41,7 +41,7 @@
 //!   checksummed encoding
 //! - `health` finds what would keep a check from using the cache directory
 //! - `survey` lists everything under the cache directory for `warpspec cache status`
-//! - `runner` owns rustc runners and the directory they are built in, `kernel` the CUDA kernels
+//! - `runner` owns rustc runners and the directory they are built in, `kernel` the GPU kernels
 
 mod entry;
 pub(crate) mod eviction;
@@ -55,13 +55,16 @@ pub(crate) mod lease;
 mod lookup;
 mod meta;
 mod model;
+mod nvrtc;
 mod policy;
 mod runner;
 mod startup;
 pub(crate) mod survey;
 
+pub(crate) use kernel::KernelSession;
 pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
 pub(crate) use model::{CachedModel, WarmJit};
+pub(crate) use nvrtc::Installs;
 pub(crate) use policy::{DEFAULT_LIMIT, Limits};
 pub(crate) use runner::RunnerDir;
 pub(crate) use startup::{LoadedWarmStartup, WarmStartupMeta, load_warm_startup};
@@ -213,6 +216,11 @@ impl Store {
             options: options.clone(),
             limits,
         }))
+    }
+
+    /// The NVRTC installs beside this cache's entries
+    pub(crate) fn nvrtc_installs(&self) -> Installs {
+        Installs::under(self.root.clone())
     }
 
     /// Whether JIT `.wscode` images may be read from or written to this cache

@@ -7,7 +7,7 @@ mod gpu;
 
 use super::cache::{Root, Status, human_bytes, print_json};
 use crate::{
-    cache::{self, eviction, health},
+    cache::{self, Installs, eviction, health},
     request::settings::{Setting, read_cache_limit},
     runner::runtime::Tree,
 };
@@ -132,8 +132,9 @@ impl Report {
         let mut hints = vec![];
         let path = std::env::current_exe().ok().map(|p| shown(&p));
         let cpu = Cpu::here(&mut hints);
+        let installs = cache::root(cache_dir.clone()).ok().map(Installs::under);
         let cache = CacheCheck::of(cache_dir, &mut hints);
-        let gpu = Gpu::here(&mut hints);
+        let gpu = Gpu::here(installs.as_ref(), &mut hints);
         Self {
             ok: cache.ok,
             warpspec: Warpspec {

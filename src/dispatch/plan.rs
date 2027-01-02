@@ -4,36 +4,21 @@
 //! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
+use crate::device::{SearchOptions, Spill, TraceLimit, Visited};
 use crate::request::settings::{GraphBudget, LiveSpillRam};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::types::GenerationLimit;
-use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, ReadyRun, Stop};
 
-pub(super) enum Refusal {
-    Storage(String),
-    Feature(&'static str),
-}
+/// Options that no search takes together, and why
+pub(super) struct Refusal(String);
 
 impl Refusal {
-    pub(super) fn stop(self, tlc: bool) -> Stop {
-        let flag = match self {
-            Self::Storage(why) => return Stop::Unsupported(why),
-            Self::Feature(f) => f,
-        };
-        let flag = if tlc { tlc_flag(flag) } else { flag };
-        Stop::Unsupported(format!("option {flag} is not supported"))
-    }
-}
-
-/// How `warpspec tlc` spells `check`'s option `flag`
-pub(super) fn tlc_flag(flag: &'static str) -> &'static str {
-    match flag {
-        "--checkpoint-interval" => "-checkpoint",
-        "--dump-dot" | "--dump-states" => "-dump",
-        _ => flag.strip_prefix('-').unwrap_or(flag),
+    pub(super) fn stop(self) -> Stop {
+        Stop::Unsupported(self.0)
     }
 }
 
@@ -120,7 +105,7 @@ impl Unprobed {
             Mode::Walk(_) => return Some(Self::Walk),
         }
         let compile = asked.compile;
-        if asked.features.build_only || asked.features.gpu_report {
+        if asked.features.build_only || asked.features.gpu_report.is_some() {
             Some(Self::NoSearch)
         } else if asked.dumps.graph_flag().is_some() {
             Some(Self::Graph)
@@ -163,6 +148,8 @@ pub(super) struct Plan {
     live_spill_ram: LiveSpillRam,
     /// Whether the command names the interpreter as its engine
     asks_interpreter: bool,
+    /// The breadth-first search a GPU runs for these options
+    pub(super) gpu: SearchOptions,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -191,13 +178,9 @@ pub(super) enum CpuOnly {
     Graph(&'static str),
     Dfid,
     AutoRam,
+    /// `--spill` with no compact set, which spills the CPU search's own tables
     Spill,
-    Compact,
     Fp128,
-    NoDenseBitmap,
-    Frontier,
-    Slots,
-    Threads,
 }
 
 impl CpuOnly {
@@ -208,12 +191,7 @@ impl CpuOnly {
             Self::Dfid => "--dfid",
             Self::AutoRam => "--auto-ram",
             Self::Spill => "--spill",
-            Self::Compact => "--compact",
             Self::Fp128 => "--fp128",
-            Self::NoDenseBitmap => "--no-dense-bitmap",
-            Self::Frontier => "--frontier",
-            Self::Slots => "--slots",
-            Self::Threads => "--threads",
         }
     }
 }
@@ -328,36 +306,23 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         Mode::Bfs => None,
         Mode::Continue => None,
         Mode::Dfid(n) if n.get() < 2 => {
-            return Err(Refusal::Storage(
-                "DFID needs a depth of at least two states".into(),
-            ));
+            return Err(Refusal("DFID needs a depth of at least two states".into()));
         }
         Mode::Dfid(n) => Some(*n),
         Mode::Walk(_) => None,
     };
     let Features {
-        install_nvrtc,
         fp128,
         no_dense_bitmap,
         frontier,
-        gpu_device,
         auto_ram,
         checkpoint,
         checkpoint_interval,
         recover,
-        // omits long traces from the report, which changes no search
-        trace_limit: _,
+        trace_limit,
         build_only: _,
         gpu_report: _,
     } = &r.features;
-    for (requested, flag) in [
-        (*install_nvrtc, "--install-nvrtc"),
-        (gpu_device.is_some(), "--gpu-device"),
-    ] {
-        if requested {
-            return Err(Refusal::Feature(flag));
-        }
-    }
     let plain = if *fp128 {
         Keys::Wide
     } else if *no_dense_bitmap {
@@ -373,6 +338,27 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         Table::Fixed(n) => (plain, Some(n)),
         Table::Growing => (plain, None),
     };
+    let frontier = frontier.and_then(NonZeroU64::new);
+    let slots = slots.and_then(NonZeroU64::new);
+    let gpu = SearchOptions {
+        visited: match r.storage.table {
+            Table::Compact { buckets, .. } => Visited::Compact {
+                buckets,
+                level_slots: slots,
+                spill: r.storage.spill.as_ref().map(|spill| Spill {
+                    dir: spill.dir.clone(),
+                    ram: spill.ram,
+                }),
+            },
+            Table::Fixed(_) | Table::Growing => Visited::Table {
+                slots,
+                bitmap: !no_dense_bitmap,
+            },
+        },
+        frontier,
+        threads: NonZeroUsize::new(r.options.workers as usize).unwrap_or(NonZeroUsize::MIN),
+        trace_limit: TraceLimit::asked(*trace_limit),
+    };
     let memory = match (&r.storage.spill, auto_ram) {
         (None, None) => Memory::Automatic,
         (None, Some(bytes)) => Memory::AutoRam(*bytes),
@@ -381,7 +367,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             ram: spill.ram,
         },
         (Some(_), Some(_)) => {
-            return Err(Refusal::Storage("--auto-ram conflicts with --spill".into()));
+            return Err(Refusal("--auto-ram conflicts with --spill".into()));
         }
     };
     let workers = if depth.is_some() {
@@ -395,14 +381,9 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         graph.map(CpuOnly::Graph),
         depth.is_some().then_some(CpuOnly::Dfid),
         matches!(memory, Memory::AutoRam(_)).then_some(CpuOnly::AutoRam),
-        matches!(memory, Memory::Spill { .. }).then_some(CpuOnly::Spill),
-        matches!(table, Keys::Compact(_)).then_some(CpuOnly::Compact),
+        (matches!(memory, Memory::Spill { .. }) && !matches!(table, Keys::Compact(_)))
+            .then_some(CpuOnly::Spill),
         matches!(table, Keys::Wide).then_some(CpuOnly::Fp128),
-        matches!(table, Keys::Exact).then_some(CpuOnly::NoDenseBitmap),
-        frontier.is_some().then_some(CpuOnly::Frontier),
-        (slots.is_some() && !matches!(table, Keys::Compact(_))).then_some(CpuOnly::Slots),
-        (workers > 1 && r.options.worker_choice == interp::WorkerChoice::Requested)
-            .then_some(CpuOnly::Threads),
     ]
     .into_iter()
     .flatten()
@@ -413,23 +394,23 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint_interval: *checkpoint_interval,
     };
     if let Err(err) = checkpoint.validate() {
-        return Err(Refusal::Storage(err.to_string()));
+        return Err(Refusal(err.to_string()));
     }
     if depth.is_some() && checkpoint.active() {
-        return Err(Refusal::Storage(
+        return Err(Refusal(
             "checkpoint recovery is not supported with --dfid".into(),
         ));
     }
     if matches!(r.mode, Mode::Walk(_)) && checkpoint.active() {
-        return Err(Refusal::Storage(
+        return Err(Refusal(
             "checkpoint recovery is not supported with simulation".into(),
         ));
     }
     let storage = storage::policy(
         Storage {
             table,
-            slots: slots.and_then(NonZeroU64::new),
-            frontier: frontier.and_then(NonZeroU64::new),
+            slots,
+            frontier,
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,
@@ -446,7 +427,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         },
         memory,
     )
-    .map_err(|e| Refusal::Storage(e.to_string()))?;
+    .map_err(|e| Refusal(e.to_string()))?;
     Ok(Plan {
         storage,
         depth,
@@ -459,6 +440,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
                 ..
             } | Backend::Cpu(Cpu::Interp)
         ),
+        gpu,
         cpu_only,
         graph,
         probes: Unprobed::of(&r.asked()).is_none(),
@@ -467,8 +449,14 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             Backend::Gpu { .. } => false,
         },
         streams_from_interpreter: !matches!(r.mode, Mode::Continue)
-            && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
-                || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+            && (matches!(
+                r.backend,
+                Backend::Cpu(Cpu::Auto | Cpu::Interp)
+                    | Backend::Automatic {
+                        cpu: Cpu::Auto | Cpu::Interp,
+                        ..
+                    }
+            ) || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
     })
 }
 
@@ -479,5 +467,76 @@ pub(crate) mod test_support {
     /// The proof options that bar nothing give
     pub(crate) fn may_interpret() -> MayInterpret {
         MayInterpret(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{Cli, Cmd};
+    use clap::Parser;
+
+    fn gpu(flags: &[&str]) -> SearchOptions {
+        let args = [&["warpspec", "check", "S.tla"], flags].concat();
+        let Cmd::Check(check) = Cli::try_parse_from(args).unwrap().cmd else {
+            panic!("a check")
+        };
+        let request = check.try_into_request().unwrap();
+        let Ok(plan) = preflight(&request) else {
+            panic!("{flags:?} is refused")
+        };
+        assert!(plan.cpu_only.is_empty(), "{flags:?}");
+        plan.gpu
+    }
+
+    #[test]
+    fn sizing_options_reach_the_gpu_search() {
+        let count = NonZeroU64::new;
+        let asked = gpu(&["--frontier", "2^20", "--slots", "1000"]);
+        assert_eq!(asked.frontier, count(1 << 20));
+        assert!(matches!(
+            asked.visited,
+            Visited::Table { slots, bitmap: true } if slots == count(1000)
+        ));
+        assert!(matches!(
+            gpu(&["--no-dense-bitmap"]).visited,
+            Visited::Table {
+                slots: None,
+                bitmap: false
+            }
+        ));
+
+        let asked = gpu(&[
+            "--compact",
+            "4096",
+            "--slots",
+            "2000",
+            "--spill",
+            "runs",
+            "--spill-ram",
+            "64K",
+            "--threads",
+            "3",
+        ]);
+        assert_eq!(asked.threads.get(), 3);
+        let Visited::Compact {
+            buckets,
+            level_slots,
+            spill: Some(Spill { dir, ram }),
+        } = asked.visited
+        else {
+            panic!("a spilled compact search")
+        };
+        assert_eq!((buckets.get(), level_slots), (4096, count(2000)));
+        assert_eq!((dir.to_str(), ram), (Some("runs"), Some(64 << 10)));
+    }
+
+    #[test]
+    fn a_trace_limit_only_raises_how_far_the_gpu_trace_walk_goes() {
+        let states = |flags: &[&str]| gpu(flags).trace_limit.states().get();
+        let default = states(&[]);
+        assert_eq!(default, 1 << 26);
+        assert_eq!(states(&["--trace-limit", "1"]), default);
+        assert_eq!(states(&["--trace-limit", "2^27"]), 1 << 27);
     }
 }

@@ -192,9 +192,9 @@ fn cpu_selection_bypasses_device_admission() {
         assert!(r["gpu_ineligible"].is_null());
         assert_eq!(r["stats"]["generated"], 4);
     }
-    // --cpu-backend auto still tries the GPU first and falls back on decline, which --slots
+    // --cpu-backend auto still tries the GPU first and falls back on decline, which --fp128
     // makes certain on every machine
-    let fallback = check("", &["--cpu-backend", "auto", "--slots", "1024"], None, 0);
+    let fallback = check("", &["--cpu-backend", "auto", "--fp128"], None, 0);
     assert_eq!(fallback["backend"], "cpu");
     assert_eq!(fallback["cpu_backend"], "jit");
     assert_eq!(fallback["gpu_ineligible"]["outcome"], "cpu_fallback");
@@ -387,37 +387,37 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
             .output()
             .unwrap()
     };
-    // only a CPU search takes --slots, so the GPU declines on every machine
-    let fallback = run_text(&["--slots", "1024"]);
+    // only a CPU search takes --fp128, so the GPU declines on every machine
+    let fallback = run_text(&["--fp128"]);
     assert_eq!(fallback.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&fallback.stderr);
     assert!(
-        stderr.contains("GPU ineligible") && stderr.contains("--slots"),
+        stderr.contains("GPU ineligible") && stderr.contains("--fp128"),
         "expected GPU fallback note on stderr: {stderr:?}"
     );
     // fallback note also appears on stderr when the CPU fallback itself stops
-    let fallback_stop = run_text(&["--slots", "1"]);
+    let fallback_stop = run_text(&["--fp128", "--slots", "1"]);
     assert_eq!(fallback_stop.status.code(), Some(1));
     let stop_stderr = String::from_utf8_lossy(&fallback_stop.stderr);
     assert!(
-        stop_stderr.contains("GPU ineligible") && stop_stderr.contains("--slots"),
+        stop_stderr.contains("GPU ineligible") && stop_stderr.contains("--fp128"),
         "expected GPU fallback note on stopped CPU fallback stderr: {stop_stderr:?}"
     );
-    let quiet = run_text(&["--slots", "1024", "--quiet"]);
+    let quiet = run_text(&["--fp128", "--quiet"]);
     assert_eq!(quiet.status.code(), Some(0));
     assert!(
         quiet.stderr.is_empty(),
         "expected --quiet to suppress stderr note: {:?}",
         String::from_utf8_lossy(&quiet.stderr)
     );
-    let refused = run_text(&["--gpu", "--slots", "1024"]);
+    let refused = run_text(&["--gpu", "--fp128"]);
     assert_eq!(refused.status.code(), Some(1));
     let refused_err = String::from_utf8_lossy(&refused.stderr);
     assert!(
         refused_err.contains("hint: run with --cpu"),
         "expected forced refusal hint on stderr: {refused_err:?}"
     );
-    let refused_json = check("", &["--gpu", "--slots", "1024"], None, 1);
+    let refused_json = check("", &["--gpu", "--fp128"], None, 1);
     assert_eq!(refused_json["error"]["hint"], "run with --cpu");
     // preflight refusals that CPU also refuses carry no misleading "run with --cpu" hint
     let no_cpu_hint = check("", &["--gpu", "--continue"], None, 1);
@@ -500,7 +500,7 @@ fn forced_refusal_and_automatic_fallback() {
     // mode flags exclude the GPU before hardware probing in both forced and automatic modes,
     // with or without a usable GPU
     for no_gpu in [false, true] {
-        let r = check_with_gpu_env("", &["--gpu", "--slots", "1024"], no_gpu, 1);
+        let r = check_with_gpu_env("", &["--gpu", "--fp128"], no_gpu, 1);
         assert_eq!(r["result"], "stopped", "{r}");
         for key in [
             "backend",
@@ -516,7 +516,7 @@ fn forced_refusal_and_automatic_fallback() {
         assert_eq!(r["gpu_ineligible"]["outcome"], "refused", "{r}");
         assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "mode", "{r}");
 
-        let fallback = check_with_gpu_env("", &["--slots", "1024"], no_gpu, 0);
+        let fallback = check_with_gpu_env("", &["--fp128"], no_gpu, 0);
         assert_eq!(fallback["backend"], "cpu", "{fallback}");
         assert_eq!(fallback["cpu_backend"], "jit", "{fallback}");
         assert_eq!(

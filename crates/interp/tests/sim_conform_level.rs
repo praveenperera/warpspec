@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
+use warpspec_abi::search_counts::WalkRoots;
 use warpspec_interp::{
     CheckError, ConformOptions, InitStep, InvariantErrorAt, Limits, Options, PropertyKind, Report,
     RunConfig, SimOptions, SimReport, Verdict, check, conform, simulate,
@@ -160,7 +161,11 @@ P == {predicate}"
         );
         let report = model.walk();
         assert_eq!(report.verdict, Verdict::Passed);
-        assert_eq!(report.stats.initial, Some((2, 1)));
+        let roots = WalkRoots {
+            generated: 2,
+            kept: 1,
+        };
+        assert_eq!(report.stats.initial, Some(roots));
         assert_eq!(
             (report.stats.states_generated, report.stats.traces_completed),
             (27, 5)

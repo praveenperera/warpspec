@@ -10,6 +10,7 @@ use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use std::time::Instant;
+use warpspec_abi::search_counts::WalkRoots;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::{Registers, SeenStates};
@@ -31,6 +32,11 @@ pub(super) fn check(
         tlc.simulation_seed = Some(plan.options.startup_seed as i64);
     }
     let mut prints = Vec::new();
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+    };
     let config = RunConfig {
         grant: effects.grant(),
         limits: Default::default(),
@@ -59,7 +65,7 @@ pub(super) fn check(
                 ready,
                 r.backend,
                 cpu_option,
-                r.compile,
+                &model,
                 cache,
                 &mut output,
                 |ready, cpu, output| execute(ready, cpu, r.compile, cache, effects, output),
@@ -202,10 +208,7 @@ fn execute(
             Source::Generated(Box::new(package))
         }
     };
-    let Walkable {
-        init_generated,
-        supported,
-    } = Walkable::of(&source)?;
+    let Walkable { roots, supported } = Walkable::of(&source)?;
     if !supported {
         return decline(
             ready,
@@ -277,7 +280,7 @@ fn execute(
             ExecModel::Cached(c) => &c.meta.invariant_names,
         };
         let which = &fault.which;
-        if fault.generated <= init_generated
+        if fault.generated <= roots.generated
             || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
         {
             return Err(Stop::Fault(
@@ -290,7 +293,7 @@ fn execute(
         } if invariant == which.name.as_str())
             || !finished.simulation.as_ref().is_some_and(|simulation| {
                 let replay = &simulation.stats;
-                replay.initial == Some((init_generated, init_generated))
+                replay.initial == Some(roots)
                     && replay.states_generated == fault.generated
                     && replay.failing_trace == Some(fault.behavior)
             })
@@ -352,7 +355,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, roots, claim)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -365,7 +368,7 @@ fn execute(
 
 /// What a model lets compiled walks do, read the same way from either origin
 struct Walkable {
-    init_generated: u64,
+    roots: WalkRoots,
     /// Whether the walks need no more than safety checks and Init's complete vector
     supported: bool,
 }
@@ -378,14 +381,14 @@ impl Walkable {
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
                 Self {
-                    init_generated: lir.meta.init_generated,
+                    roots: lir.meta.walk_roots(),
                     supported: !package.checks_liveness()
                         && matches!(lir.live, warpspec_lir::ir::Liveness::Off)
                         && lir.meta.walkable_init(),
                 }
             }
             Source::Cached(warm) => Self {
-                init_generated: warm.model.meta.init_generated,
+                roots: warm.model.meta.walk_roots(),
                 supported: !warm.model.checks_liveness
                     && warm.model.meta.liveness.is_none()
                     && warm.artifact.model.meta().walkable_init(),

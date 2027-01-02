@@ -96,7 +96,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use warpspec_abi::search_counts::ClosingTotals;
+use warpspec_abi::search_counts::{ClosingTotals, WalkRoots};
 use warpspec_abi::wire::claim;
 use warpspec_abi::wire::graph::GraphLog;
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
@@ -584,7 +584,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
-        init_generated: u64,
+        roots: WalkRoots,
         claim: claim::ExitClaim,
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
@@ -597,7 +597,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let claim::SearchExit::Simulate(exit) = claim.outcome() else {
             return Err(self.rejected());
         };
-        if init_generated == 0 || exit.stats.initial != init_generated {
+        if roots.generated == 0 || exit.stats.initial != roots {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
@@ -638,13 +638,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         context.seconds = Some(found.stats.seconds as u64);
         m.search.walk.set(Some(context));
         let stats = crate::Stats {
-            init: found
-                .stats
-                .initial
-                .map(|(generated, distinct)| crate::InitCount {
-                    generated,
-                    distinct,
-                }),
+            init: found.stats.initial.map(|roots| crate::InitCount {
+                generated: roots.generated,
+                distinct: roots.kept,
+            }),
             seconds: found.stats.seconds,
             ..Default::default()
         };

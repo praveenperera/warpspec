@@ -5,6 +5,7 @@ use super::{
     inventory,
     key::Key,
     lease::SharedLayout,
+    nvrtc::STAGING,
 };
 use color_eyre::eyre::{Result, ensure};
 use std::{
@@ -189,7 +190,7 @@ pub(super) enum EntryTree {
     Runner,
     /// A directory runners are built in, by the hash of the embedded runtime
     Target,
-    /// An NVRTC install, by its version and platform
+    /// An NVRTC install, by its version and platform, or the one being unpacked
     Nvrtc,
     /// The runtime sources older releases built runners with, by their hash
     Runtime,
@@ -294,6 +295,11 @@ impl EntryTree {
         Marker { file, text }
     }
 
+    /// Whether the marker in `dir` names it as the entry `name`, without reading what it holds
+    pub(super) fn is_marked(self, name: &str, dir: &CacheDir) -> bool {
+        self.marker(name).heads(dir)
+    }
+
     /// Whether `dir`, named `name`, is warpspec's entry of this kind and holds nothing else. A
     /// directory with a file warpspec does not know is somebody's, whatever its marker says
     pub(super) fn owns(self, name: &str, dir: &Path, layout: Layout) -> bool {
@@ -312,6 +318,10 @@ impl EntryTree {
                     && inventory::is_build_tree(dir, marker.file)
             }
             Self::Nvrtc => {
+                // an install being unpacked lists nothing yet
+                if name == STAGING {
+                    return marked();
+                }
                 // a later install set one aside as `.<name>.replaced`
                 let installed = name
                     .strip_prefix('.')
@@ -359,6 +369,14 @@ impl Marker {
         dir.open_regular(self.file)
             .and_then(|file| file.take(self.text.len() as u64 + 1).read_to_end(&mut text))
             .is_ok_and(|_| text == self.text.as_bytes())
+    }
+
+    /// Whether the marker starts as this one does, whatever files it goes on to list
+    fn heads(&self, dir: &CacheDir) -> bool {
+        let mut head = vec![];
+        dir.open_regular(self.file)
+            .and_then(|file| file.take(self.text.len() as u64).read_to_end(&mut head))
+            .is_ok_and(|_| head == self.text.as_bytes())
     }
 
     /// Whether the marker is a manifest that lists exactly what `dir` holds

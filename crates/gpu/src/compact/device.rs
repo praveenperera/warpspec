@@ -8,7 +8,7 @@ use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
 use warpspec_store::cset;
 
 use crate::abi::{ERR_SET_FULL, inv_code, span_full};
-use crate::{Progress, Totals, level_stop};
+use crate::{Ended, Progress, Searched, Seeds, Totals, level_stop};
 
 /// Configuration for [`run_device_compact`].
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +61,22 @@ pub struct DeviceCompactOutcome {
     pub seconds: f64,
     pub per_level: Vec<Value>,
     pub extra: Value,
+}
+
+impl DeviceCompactOutcome {
+    /// The outcome every search reports
+    pub fn into_searched(self) -> Searched {
+        let mut extra = self.extra;
+        extra["levels"] = json!(self.per_level);
+        Searched {
+            ended: Ended::counted(self.totals, self.stop),
+            seeds: Seeds::Distinct,
+            device: self.device,
+            setup_s: self.setup_s,
+            seconds: self.seconds,
+            extra,
+        }
+    }
 }
 
 /// Backend operations for [`run_device_compact`] (all frontiers resident in GPU VRAM).
@@ -214,7 +230,7 @@ pub fn run_device_compact<D: CompactDevice>(
             })?;
             tot.gen_all = st[0].saturating_add(meta.init_generated);
             tot.gen_in = st[1];
-            tot.distinct = distinct;
+            tot.distinct = distinct.saturating_add(n_next);
             let extra = report(&tot);
             return Ok(DeviceCompactOutcome {
                 totals: tot,

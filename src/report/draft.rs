@@ -8,7 +8,7 @@ use super::transcript::StopTranscript;
 use super::{
     Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
 };
-use crate::dispatch::{Engine, Path};
+use crate::dispatch::{DeviceWork, Engine, Path};
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{NumeralSite, PrintPhase};
@@ -284,12 +284,29 @@ fn envelope<'a>(
                 out["timings"]["build_s"] = json!(model.build.as_secs_f64());
             }
             let cpu = match path {
-                Path::Device(backend, name) => {
-                    out["backend"] = json!(match backend {
+                Path::Device(run) => {
+                    match &run.work {
+                        DeviceWork::Ran(search) => {
+                            if halt.is_none() && !search.is_null() {
+                                out["runner"]["extra"] = search.clone();
+                            }
+                        }
+                        DeviceWork::Built(what) => note(&mut out, what.as_str()),
+                    }
+                    if let Some(why) = &run.instead_of_ptx {
+                        note(
+                            &mut out,
+                            format!(
+                                "compiled with NVRTC: the direct PTX backend cannot run this \
+                                 model ({why})"
+                            ),
+                        );
+                    }
+                    out["backend"] = json!(match run.backend {
                         crate::device::Backend::Metal => "metal",
                         crate::device::Backend::Cuda(_) => "gpu",
                     });
-                    out["device"] = json!(name);
+                    out["device"] = json!(run.name);
                     return out;
                 }
                 Path::Compiled(Engine::Jit) => "jit",

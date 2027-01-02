@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 use std::ops::DerefMut;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{ClosingTotals, InitPrefix, WorkerStop};
 use warpspec_abi::wire::NonEmpty;
@@ -29,11 +30,10 @@ use warpspec_abi::{
     classify_site,
 };
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
-use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
 use warpspec_gpu::live::{ProductWalk, Verdict as LiveVerdict};
 use warpspec_gpu::trace::OrderedRecordError;
-use warpspec_gpu::{Inconsistency, LiveError, SearchError, Totals};
-use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, Stop};
+use warpspec_gpu::{Inconsistency, LiveError, SearchEnd, SearchError, Searched, Seeds, Totals};
+use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, ModelMeta, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
     Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, OrderedEnd, OrderedPath,
@@ -49,6 +49,8 @@ use super::{DeviceRequest, Metadata, Mismatch, cpu_blocker};
 pub struct DeviceExit {
     // capacity can stop allocation before the search returns a device name
     pub(crate) device: Option<String>,
+    /// The search's own report of its buffers and levels, null for walks
+    pub(crate) search: Value,
     claim: ExitClaim,
     progress: Option<LevelProgress>,
     /// How long the run built or loaded its kernels before the search
@@ -60,6 +62,7 @@ impl DeviceExit {
     pub(super) fn of_walks(device: String, claim: ExitClaim) -> Self {
         Self {
             device: Some(device),
+            search: Value::Null,
             claim,
             progress: None,
             build: Duration::ZERO,
@@ -109,10 +112,17 @@ impl LevelProgress {
 pub enum DeviceStop {
     /// The GPU lowering cannot represent the verified module
     Lowering(Box<warpspec_lir::Blocker>),
+    /// An option asks for a search this GPU or model does not have, or sizes a buffer past what
+    /// the GPU holds
+    Options(Box<warpspec_lir::Blocker>),
     /// No driver or device to run on
     Device(String),
-    /// The driver would not load the kernels
+    /// The compiler refused the kernels, or the driver would not load them
     Load(String),
+    /// The compiler has no target for the GPU's arch
+    Arch(String),
+    /// NVRTC was to compile the kernels and none could be had
+    Nvrtc(Box<warpspec_lir::Blocker>),
     /// The buffers the options ask for do not fit the device
     Memory(String),
     /// The driver failed mid-run
@@ -210,6 +220,8 @@ impl DeviceStop {
         let reason = match self {
             Self::Device(_)
             | Self::Load(_)
+            | Self::Arch(_)
+            | Self::Nvrtc(_)
             | Self::Memory(_)
             | Self::Driver(_)
             | Self::Evidence(Evidence::TraceLimit(_)) => ClaimStop::Internal { message: text },
@@ -236,13 +248,21 @@ impl DeviceStop {
     /// driver failures, metadata corruption, request mismatches, or contradictory evidence
     /// (which must stop in both forced and automatic modes)
     pub fn decline_blocker(&self) -> Option<warpspec_lir::Blocker> {
-        use warpspec_lir::gpu::Kind;
+        use warpspec_lir::gpu::{Kind, SubjectKind};
         match self {
-            Self::Lowering(b) => Some((**b).clone()),
-            Self::Device(m) => Some(cpu_blocker(Kind::Device, m)),
+            Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => Some((**b).clone()),
+            Self::Device(m) | Self::Arch(m) => Some(cpu_blocker(Kind::Device, m)),
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
-            Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(cpu_blocker(Kind::Capacity, e)),
+            Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(
+                warpspec_lir::Blocker::new(
+                    Kind::Capacity,
+                    e.to_string(),
+                    "raise --trace-limit, which bounds the states the trace search keeps, or \
+                     run with --cpu",
+                )
+                .about(SubjectKind::Flag, "--trace-limit"),
+            ),
             Self::Metadata(Metadata::Checks(checks)) => Some(checks.blocker("GPU")),
             Self::InitView => Some(cpu_blocker(Kind::UnsupportedConstruct, self)),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no
@@ -288,7 +308,6 @@ impl DeviceStop {
                 | Mismatch::Words { .. }
                 | Mismatch::Deadlock { .. }
                 | Mismatch::Liveness
-                | Mismatch::Storage
                 | Mismatch::Backend { .. }
                 | Mismatch::Package
                 | Mismatch::Model
@@ -316,8 +335,10 @@ impl DeviceStop {
 impl fmt::Display for DeviceStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Device(m) | Self::Load(m) | Self::Memory(m) | Self::Driver(m) => f.write_str(m),
-            Self::Lowering(b) => write!(f, "{b}"),
+            Self::Device(m) | Self::Load(m) | Self::Arch(m) | Self::Memory(m) | Self::Driver(m) => {
+                f.write_str(m)
+            }
+            Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => write!(f, "{b}"),
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
             Self::InitView => {
@@ -590,7 +611,7 @@ pub fn live_stop(error: LiveError) -> DeviceStop {
 /// liveness pass, through [`settle_with`]
 pub fn settle<X: Expand>(
     request: &DeviceRequest<'_>,
-    search: Result<PlainOutcome, SearchError>,
+    search: Result<Searched, SearchError>,
     tracer: &mut X,
 ) -> Result<DeviceExit, DeviceStop>
 where
@@ -610,7 +631,7 @@ where
 /// model that has them over the graph of a drained search
 pub fn settle_with<T, O>(
     request: &DeviceRequest<'_>,
-    search: Result<PlainOutcome, SearchError>,
+    search: Result<Searched, SearchError>,
     open: O,
     pass: impl FnOnce(GraphSize) -> Result<PassEnd, DeviceStop>,
 ) -> Result<DeviceExit, DeviceStop>
@@ -629,8 +650,15 @@ where
         Err(e) => return Err(DeviceStop::of_search(e)),
     };
     let mut searched = Duration::try_from_secs_f64(outcome.seconds).unwrap_or_default();
-    let mut exit = match outcome.end(request.meta()).map_err(DeviceStop::of_search)? {
-        PlainEnd::EmptyInit => {
+    // equal keys are one seeded state wherever the search keeps one state of each
+    let one_per_key =
+        outcome.seeds == Seeds::Distinct || request.meta().needs_ordered_representatives();
+    let end = outcome
+        .ended
+        .read(request.meta())
+        .map_err(DeviceStop::of_search)?;
+    let mut exit = match end {
+        SearchEnd::EmptyInit => {
             let totals = InitPrefix {
                 emitted: 0,
                 inserted: 0,
@@ -639,12 +667,11 @@ where
             .ok_or(Evidence::Device(Inconsistency::EmptyStop))?;
             finished(request, totals, 0)
         }
-        PlainEnd::Finished { totals, seeded } => {
+        SearchEnd::Finished { totals, seeded } => {
             // reject contradictory device counts before an unavailable Init stream can hide them
             let meta = request.meta();
             let kept = meta.init_states() as u64;
-            let ordered_reps = meta.needs_ordered_representatives();
-            if seeded > kept || (!ordered_reps && seeded != kept) {
+            if seeded > kept || (!one_per_key && seeded != kept) {
                 return Err(Disagreement::Seeded {
                     device: seeded,
                     ordered: kept,
@@ -662,10 +689,11 @@ where
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             }
             let pass = if meta.live() {
+                let inside = outcome.drained().map_or(0, |t| t.gen_in);
                 let checking = Instant::now();
                 let end = pass(GraphSize {
                     states: totals.distinct,
-                    edges: outcome.totals.gen_in.saturating_sub(kept),
+                    edges: inside.saturating_sub(kept),
                 })?;
                 searched += checking.elapsed();
                 end
@@ -674,7 +702,8 @@ where
             };
             match pass {
                 PassEnd::Holds => {
-                    let roots = ordered_roots(request, &mut *open()?, totals.initial, seeded)?;
+                    let roots =
+                        ordered_roots(&mut *open()?, (totals.initial, seeded), one_per_key)?;
                     finished(request, totals, roots)
                 }
                 PassEnd::Cycle { check, walk } => {
@@ -686,37 +715,29 @@ where
                 }
             }
         }
-        PlainEnd::Capacity { kind, partial } => stopped(
-            request,
-            ClaimStop::Capacity { limit: kind },
-            None,
-            Some(LevelProgress(partial)),
-        ),
-        PlainEnd::Failed { stop, partial } => {
-            let meta = request.meta();
-            let kept = meta.init_states() as u64;
-            let Some(next_gen) = partial.gen_all.checked_sub(meta.init_generated) else {
-                return Err(DeviceStop::Claim(ClaimError::Evidence));
-            };
-            // an ordered seed stop can insert the failing state before updating partial.init
-            let ordered_reps = meta.needs_ordered_representatives();
-            let init_cap = if ordered_reps && partial.init == 0 && partial.depth == 0 {
-                kept
+        SearchEnd::Capacity {
+            kind,
+            failed,
+            partial,
+        } => {
+            let first = if failed && !request.meta().live() {
+                beside_capacity(request, &mut *open()?)?
             } else {
-                partial.init
+                None
             };
-            if partial.init > kept
-                || (!ordered_reps && partial.init != kept)
-                || (partial.init == 0 && (next_gen != 0 || partial.depth != 0))
-                || (kept == 0 && (partial.distinct != 0 || next_gen != 0))
-                || partial.distinct > init_cap.saturating_add(next_gen)
-                || stop.init.is_some_and(|cut| {
-                    cut.generated > meta.init_generated
-                        || cut.distinct > cut.generated
-                        || cut.distinct > init_cap
-                        || cut.distinct > partial.distinct
-                })
-            {
+            match first {
+                Some(path) => ordered(request, None, &path),
+                None => stopped(
+                    request,
+                    ClaimStop::Capacity { limit: kind },
+                    None,
+                    partial.map(LevelProgress),
+                ),
+            }
+        }
+        SearchEnd::Failed { stop, partial } => {
+            let meta = request.meta();
+            if partial.is_some_and(|p| !reachable(meta, stop, &p, one_per_key)) {
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             }
             if stop.err & ERR_INIT_VIEW != 0 {
@@ -735,12 +756,64 @@ where
             }
             let path = reconstruct_ordered(&mut *tracer, request.trace_limit().get())
                 .map_err(trace_error)?;
-            ordered(request, stop, &path)
+            ordered(request, Some(stop), &path)
         }
     }?;
     exit.device = Some(outcome.device);
     exit.claim = exit.claim.with_elapsed(searched);
+    exit.search = outcome.extra;
     Ok(exit)
+}
+
+/// Whether a search of `meta` can have counted `p` when `stop` ended it, where `one_per_key`
+/// says equal initial states count once
+fn reachable(meta: &ModelMeta, stop: Stop, p: &Totals, one_per_key: bool) -> bool {
+    let kept = meta.init_states() as u64;
+    let Some(next_gen) = p.gen_all.checked_sub(meta.init_generated) else {
+        return false;
+    };
+    // an ordered seed stop can insert the failing state before updating p.init
+    let init_cap = if one_per_key && p.init == 0 && p.depth == 0 {
+        kept
+    } else {
+        p.init
+    };
+    let seeds = if one_per_key {
+        p.init <= kept
+    } else {
+        p.init == kept
+    };
+    seeds
+        && (p.init != 0 || (next_gen == 0 && p.depth == 0))
+        && (kept != 0 || (p.distinct == 0 && next_gen == 0))
+        && p.distinct <= init_cap.saturating_add(next_gen)
+        && stop.init.is_none_or(|cut| {
+            cut.generated <= meta.init_generated
+                && cut.distinct <= cut.generated
+                && cut.distinct <= init_cap
+                && cut.distinct <= p.distinct
+        })
+}
+
+/// The ordered walk to the first failure of a search that also filled a buffer. None leaves the
+/// full buffer to stop the run: the walk could not go far enough, or the failure the device
+/// flagged is on a state TLC never checks
+fn beside_capacity<X: Expand>(
+    request: &DeviceRequest<'_>,
+    tracer: &mut X,
+) -> Result<Option<OrderedPath>, DeviceStop>
+where
+    X::Error: TraceExpandError,
+{
+    if tracer.action_ids().is_empty() {
+        return Ok(None);
+    }
+    match reconstruct_ordered(tracer, request.trace_limit().get()).map_err(trace_error) {
+        Ok(path) => Ok(Some(path)),
+        Err(DeviceStop::Evidence(Evidence::Unreached(_))) => Ok(None),
+        Err(stop) if stop.decline_blocker().is_some() => Ok(None),
+        Err(stop) => Err(stop),
+    }
 }
 
 fn trace_error<E: TraceExpandError>(e: TraceError<E>) -> DeviceStop {
@@ -778,6 +851,7 @@ fn finished(
     .map_err(DeviceStop::Claim)?;
     Ok(DeviceExit {
         device: None,
+        search: Value::Null,
         claim,
         progress: None,
         build: Duration::ZERO,
@@ -800,6 +874,7 @@ fn stopped(
     .map_err(DeviceStop::Claim)?;
     Ok(DeviceExit {
         device: None,
+        search: Value::Null,
         claim,
         progress: partial,
         build: Duration::ZERO,
@@ -807,12 +882,12 @@ fn stopped(
 }
 
 /// The distinct roots of a drained search, as the ordered Init stream keys them, which must
-/// hold every state Init generated, fail none, and seed what the device seeded
+/// hold every state Init generated, fail none, and seed what the device seeded, where
+/// `one_per_key` says equal states seed once
 fn ordered_roots<X: Expand>(
-    request: &DeviceRequest<'_>,
     tracer: &mut X,
-    generated: u64,
-    seeded: u64,
+    (generated, seeded): (u64, u64),
+    one_per_key: bool,
 ) -> Result<u64, DeviceStop>
 where
     X::Error: TraceExpandError,
@@ -855,11 +930,7 @@ where
         }
     }
     let roots = keys.len() as u64;
-    let ordered = if request.meta().needs_ordered_representatives() {
-        roots
-    } else {
-        kept
-    };
+    let ordered = if one_per_key { roots } else { kept };
     if ordered != seeded {
         return Err(Disagreement::Seeded {
             device: seeded,
@@ -937,6 +1008,7 @@ where
     .map_err(DeviceStop::Claim)?;
     Ok(DeviceExit {
         device: None,
+        search: Value::Null,
         claim,
         progress: None,
         build: Duration::ZERO,
@@ -1172,17 +1244,20 @@ fn candidate(state: &[u64], admission: ClaimAdmission) -> ClaimCandidate {
     }
 }
 
-/// Resolves a stop at a check through the ordered walk `path`
+/// Resolves a failed check through the ordered walk `path`, which must agree with `stop`. None
+/// is a device that also filled a buffer, whose own stop tells no more than that a check failed
 fn ordered(
     request: &DeviceRequest<'_>,
-    stop: Stop,
+    stop: Option<Stop>,
     path: &OrderedPath,
 ) -> Result<DeviceExit, DeviceStop> {
     let ordered_at = matches!(path.end, OrderedEnd::Init).then_some(InitCutoff {
         generated: path.roots().len() as u64,
         distinct: path.counts.distinct,
     });
-    if ordered_at != stop.init {
+    if let Some(stop) = stop
+        && ordered_at != stop.init
+    {
         return Err(Disagreement::Place {
             device: stop.init,
             ordered: ordered_at,
@@ -1193,7 +1268,9 @@ fn ordered(
         OrderedEnd::Init => init_failure(request, path)?,
         OrderedEnd::Successor | OrderedEnd::Deadlock => expansion_failure(request, path)?,
     };
-    if stop.err & bits == 0 {
+    if let Some(stop) = stop
+        && stop.err & bits == 0
+    {
         return Err(Disagreement::Kind {
             reported: stop.err,
             ordered: bits,
@@ -1245,6 +1322,7 @@ fn ordered(
     }
     Ok(DeviceExit {
         device: None,
+        search: Value::Null,
         claim,
         progress: None,
         build: Duration::ZERO,

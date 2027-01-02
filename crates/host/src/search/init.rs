@@ -6,7 +6,7 @@ use std::mem::take;
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate, InitBatch};
-use warpspec_abi::search_counts::WalkStats;
+use warpspec_abi::search_counts::{WalkRoots, WalkStats};
 use warpspec_abi::wire::claim::{
     Admission, BfsExit, ContinueExit, DfidExit, Event, FatalEvent, Initial, InitExit, InitFault, InitTail,
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, UnkeyedInit, WalkEnd, WalkInit,
@@ -126,7 +126,9 @@ pub(super) fn admit<P: Spec>(
                 let mut padded = vec![0; P::W];
                 padded[..P::words()].copy_from_slice(&state);
                 roots.push_unkeyed(state, Admission::Pruned);
-                (P::load(&padded), None, Fate::Pruned)
+                // a walk checks its invariants before the CONSTRAINT prunes the state
+                let fate = if mode.constraint_before_invariants() { Fate::Pruned } else { Fate::Kept };
+                (P::load(&padded), None, fate)
             }
             ClaimRoot::Unkeyed(UnkeyedInit::Constraint { state, which, fault, .. }) => {
                 if !matches!(meta.init_error, Some(InitStop::Constraint(_)))
@@ -232,7 +234,7 @@ pub(super) fn admit<P: Spec>(
                 Search::Generate(_) | Search::Simulate(_) => {
                     return Ok(Some(SearchExit::Simulate(SimulationExit {
                         stats: WalkStats {
-                            initial: meta.init_generated,
+                            initial: WalkRoots { generated: meta.init_generated, kept: P::init().len() as u64 },
                             generated: meta.init_generated,
                             completed_walks: 0,
                             max_depth_reached: 0,

@@ -221,7 +221,7 @@ fn an_initial_states_failing_view_stops_after_inits_level() {
     }
 }
 
-use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, WorkerStop};
+use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, WalkRoots, WorkerStop};
 use warpspec_abi::wire::claim::{
     BfsExit, ContinueExit, DfidExit, ExitClaim, ExpansionFault, FatalEvent, Request, Search,
     SearchExit, WalkEnd, WalkInit, WalkRequest,
@@ -404,7 +404,7 @@ fn original_init_stops_before_the_next_check() {
         let SearchExit::Simulate(sim) = claim.outcome() else {
             panic!("{claim:?}")
         };
-        assert_eq!(sim.stats.initial, 2);
+        assert_eq!(sim.stats.initial, WalkRoots::all(2));
         assert!(
             matches!(&sim.end,WalkEnd::Init(WalkInit::Check{initial,..}) if initial.ordinal==0 && initial.state==[0])
         );
