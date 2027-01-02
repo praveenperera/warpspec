@@ -37,8 +37,6 @@ pub enum Decline {
     JavaMethod(&'static str),
     /// A Java method the message does not name
     UnnamedJavaMethod,
-    /// A print, a register write or IO during the search
-    Effects,
 }
 
 impl Decline {
@@ -402,10 +400,10 @@ fn breadth_first_past(
 
 #[test]
 fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
-    for (body, init, copies, writes) in [
-        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"Write /\ x = 0", 2, true),
-        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"x = 0 /\ Write", 1, true),
-        (r"TRUE \/ TRUE", r"Write /\ x = 0", 1, false),
+    for (body, init, copies) in [
+        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"Write /\ x = 0", 2),
+        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"x = 0 /\ Write", 1),
+        (r"TRUE \/ TRUE", r"Write /\ x = 0", 1),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nWrite == {body}\nInit == {init}\nNext == UNCHANGED x\n====\n"

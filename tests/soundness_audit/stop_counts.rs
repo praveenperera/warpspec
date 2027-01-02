@@ -11,7 +11,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 

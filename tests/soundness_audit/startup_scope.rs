@@ -9,7 +9,6 @@
 
 use crate::gen_error_class::{Answer, EVERY_BACKEND, transcript};
 use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::startup_checks::assert_unsupported;
 use crate::support::{
     BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
     check_every_run, tlc, write_spec,

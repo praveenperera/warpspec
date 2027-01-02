@@ -7,7 +7,7 @@
 //! Every step TLC recovers by fingerprint is now checked, and a recovery whose outcome is
 //! not known is refused
 
-use crate::gen_error_class::{Answer, Decline};
+use crate::gen_error_class::Answer;
 use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, tlc, write_spec};
 

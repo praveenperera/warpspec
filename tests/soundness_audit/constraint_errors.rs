@@ -6,7 +6,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 

@@ -7,7 +7,6 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline, assert_declined};
 use crate::gen_error_class::{EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, write_spec};

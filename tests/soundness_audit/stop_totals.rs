@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, tlc, write_spec};
 

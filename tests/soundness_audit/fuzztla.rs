@@ -6,10 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::evaluation_order::{
-    Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined, forces_compiled,
+    Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined,
 };
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, tlc, write_spec};

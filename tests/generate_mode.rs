@@ -1795,6 +1795,7 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                     &package,
                     package.lir().unwrap().meta.init_generated,
                     claim,
+                    None,
                 )
             },
         );

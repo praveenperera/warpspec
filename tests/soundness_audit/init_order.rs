@@ -14,7 +14,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{
     AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
 };
