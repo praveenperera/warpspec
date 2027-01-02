@@ -14,13 +14,41 @@ Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faaf
 | `f184d6b4` Narrow a power set by a test of each member | `{E \in SUBSET S : \A e \in E : P}` (`SubsetFilter`, `SubsetFilterEqual`) |
 | `b0d20929` Let a constant sequence grow as large as a set | The limit of 4,096 was for members with code of their own |
 | `473d1260` Give two tests values that still have no room | The two `pipeline_e2e` tests and one `pipeline_init` test whose specs the compiler answers now. The first two specs are answers in `tests/large_values.rs` |
+| `287682bb` Ask whether a bound is a set before walking it | `\E i \in n` over a value that is no set is TLC's exit 75 on `jit` again (`InternActionBadDom`), no longer a typed stop. The expected stop in `tests/check.rs` is gone |
+| `d84e07f8` Assign each subset of a set of up to 16 | `x \in SUBSET S` in an assignment read its own limit of 12. It reads the one owner's limit of 16 now |
 
 - All 17 rows on `47dba732` give TLC's exit, counts and depth on `jit`, `interp` and `auto`.
 - Root suites `widen`, `set_room`, `set_widths`, `slot_widths`, `wide_functions`, `inferred_layouts` passed on `74d73647`. `large_values` passes on `b0d20929`.
-- Running now: the rest of the `warpspec-gen` suites, and release builds to compare time and memory.
+- `warpspec-gen` on the code of `473d1260`: `pipeline_e2e` 18, `pipeline_init` 21 and `context_matrix` 10 passed. All suites run again on the final commit.
+- Running now: `tests/check.rs` in full on `d84e07f8`.
+- In progress: a record is looked up in a set that holds records of two shapes (`UnionGuardedBesideBitset`, a loss against v0.4.0). Two rules:
+  a record with more or fewer fields than a record set fails no test of a field, and a sequence in a record is brought to the form the set holds.
 - **Decision, integers past 32 bits.** `Cardinality(SUBSET (1..31))` is TLC's exit 75, and v0.4.0's. The project's integer policy since then is 64 bits, so the
   interpreter answers it with the number. With `--tlc-ints` forced `jit` gives TLC's exit 75 at the same state. Without it, forced `jit` stops (exit 1), as for
   every other constant past 32 bits. `auto` gives the interpreter's answer.
+
+### v0.4.0's `tests/widen.rs`, 31 tests
+I ran each spec of the 27 CPU tests on both binaries with forced `jit` (`scratch/specs/w4/out.txt`). The 4 Metal tests cannot run here.
+- Equal to v0.4.0, and so to TLC: all but the ones named here.
+- **Better:** `SeqLimit` gives TLC's violation where v0.4.0 stopped. `FamilyCut` prints TLC's trace of one state; v0.4.0 printed two. `IntShrinksSeq` needs no wider search.
+- **Still lost on forced `jit`, answered by `auto`:** `ListedSeqOps`, `ListedSubSeqAlwaysError`, `ListedSubSeqEdgeCases`, `ListedSubSeqError`. The stop is
+  "membership in a set whose lazy TLC form the syntax does not show", a rule on identity, not on size. It belongs to the branch that owns those stops.
+- `UnionGuardedBesideBitset`: fixed in the work in progress.
+
+### Losses against v0.4.0 on forced `jit` still open, for the owner of the project
+| Spec | Stop | Whose |
+| --- | --- | --- |
+| The four `Listed*` above, `SubsetFilterForms` | a set's lazy TLC form | identity rules |
+| `RuntimeTupleModelKey` (exit 75 in v0.4.0) | "an EXCEPT whose key's kind depends on the function's form", on `auto` and `interp` too. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails for it at the base `7e32ce302` already | identity rules |
+| `IvSt5000` | a set of the state that grows past 64 members with no bound known. v0.4.0 kept a handle. `auto` answers | this task, open |
+| `RecDataWalk`, `RecTreeSplit`, `RecRunaway`, `RecCacheGuard`, `DeepRecursion` | depth of recursion; they stop at the base too | recursion, not size |
+| `IntOverflow` | TLC's exit 76 with `--tlc-ints`. By default the 64-bit policy applies and `jit` stops | the integer policy, no fix wanted |
+
+### Defects found beside the task, all at the base already
+- `1 \in (m[1] \cup {1})` where `m[1]` is not always a set: `jit`, and for some specs `auto`, stop with "compiled evidence differs from the started
+  interpreter". TLC answers 3/3/3 (`scratch/specs/bad/U1a`, `U1d`, `U2a`, `U2d`, `DUn`).
+- `[m[1] -> {1}]` with a value of more than one kind stops on `jit` (`bad/DFs`); TLC answers.
+- `bad/U1c`, `U2c`, `U5c` stop by default at "comparing the set"; TLC exits 76.
 
 The sections below are the handover of the first session, corrected as its claims are checked.
 

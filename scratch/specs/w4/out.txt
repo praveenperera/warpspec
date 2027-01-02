@@ -1,0 +1,77 @@
+TraceWideSeq.tla+TraceWideSeqAll.cfg jit       old: exit 0 jit 2999/2402/6 0.7s
+TraceWideSeq.tla+TraceWideSeqAll.cfg jit       dev: exit 0 jit 2999/2402/6 1.0s
+TraceWideSeq.tla jit       old: exit 12 jit 36/35/4 trace4 Bad 0.8s
+TraceWideSeq.tla jit       dev: exit 12 jit 36/35/4 trace4 Bad 2.6s
+AutoDropsStep.tla jit       old: exit 11 jit 3/3/3 trace3 widen[(10, None, None), (10, None, None)] 0.5s
+AutoDropsStep.tla jit       dev: exit 11 jit 3/3/3 trace3 0.4s
+CapRoomDropsBound.tla jit       old: exit 12 jit 3/2/1 trace2 Safe widen[(5, None, None)] 0.4s
+CapRoomDropsBound.tla jit       dev: exit 12 jit 3/2/1 trace2 Safe 0.5s
+ConcatToOther.tla jit       old: exit 11 jit 4/3/2 trace2 0.1s
+ConcatToOther.tla jit       dev: exit 11 jit 4/3/2 trace2 0.5s
+CutDiv.tla jit       old: exit 255 jit 1/1/1 trace1 [next_evaluation: Error: Evaluating Next failed computing a successor with action Next.] 0.2s
+CutDiv.tla jit       dev: exit 255 jit 1/1/1 trace1 [next_evaluation: The second argument of \div is 0.] 0.5s
+CutFirst.tla jit       old: exit 12 jit 2/1/1 trace2 Safe widen[(5, None, None)] 0.5s
+CutFirst.tla jit       dev: exit 12 jit 2/1/1 trace2 Safe 0.1s
+DropAppendFull.tla jit       old: exit 11 jit 4/3/2 trace2 widen[(5, None, None)] 0.3s
+DropAppendFull.tla jit       dev: exit 11 jit 4/3/2 trace2 0.4s
+FamilyCut.tla jit       old: exit 12 jit 2/1/1 trace2 Safe widen[(5, None, None)] 0.5s
+FamilyCut.tla jit       dev: exit 12 jit 2/1/1 trace1 Safe 0.3s
+IntShrinksSeq.tla jit       old: exit 1 None None/None/None [generation: initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 0.0s
+IntShrinksSeq.tla jit       dev: exit 0 jit 3/2/2 0.3s
+ListedSeqOps.tla jit       old: exit 0 jit 3213/1802/13 7.6s
+ListedSeqOps.tla jit       dev: exit 1 None None/None/None [generation: identity-sensitive: membership in a set whose lazy TLC form the syntax does not ] 0.3s
+ListedSubSeqAlwaysError.tla jit       old: exit 255 jit 1/1/1 trace1 [next_evaluation: Error: Evaluating Next failed computing a successor with action Next.] 0.2s
+ListedSubSeqAlwaysError.tla jit       dev: exit 1 None None/None/None [generation: identity-sensitive: membership in a set whose lazy TLC form the syntax does not ] 0.2s
+ListedSubSeqEdgeCases.tla jit       old: exit 0 jit 44/10/4 0.2s
+ListedSubSeqEdgeCases.tla jit       dev: exit 1 None None/None/None [generation: identity-sensitive: membership in a set whose lazy TLC form the syntax does not ] 0.2s
+ListedSubSeqError.tla jit       old: exit 255 jit 7/6/3 trace2 [next_evaluation: Error: Evaluating Next failed computing a successor with action Trim.] 0.9s
+ListedSubSeqError.tla jit       dev: exit 1 None None/None/None [generation: identity-sensitive: membership in a set whose lazy TLC form the syntax does not ] 0.3s
+SeqAppendTail.tla jit       old: exit 12 jit 13/13/13 trace13 Safe 0.2s
+SeqAppendTail.tla jit       dev: exit 12 jit 13/13/13 trace13 Safe 0.5s
+SeqConcatTail.tla jit       old: exit 12 jit 2/2/2 trace2 Safe 0.2s
+SeqConcatTail.tla jit       dev: exit 12 jit 2/2/2 trace2 Safe 0.4s
+SeqLimit.tla jit       old: exit 1 jit 1/1/1 trace1 [encoding_overflow: Encoding overflow computing a successor with action Next: a value fell outside w] widen[] refused:no flag packs a sequence wider than 16 words; bound its leng 0.6s
+SeqLimit.tla jit       dev: exit 12 jit 2/2/2 trace2 Safe 0.5s
+TraceOption.tla jit       old: exit 0 jit 41/41/41 widen[(5, 4, None)] 0.3s
+TraceOption.tla jit       dev: exit 0 jit 41/41/41 0.3s
+UnionGuardedBesideBitset.tla jit       old: exit 0 jit 65/28/7 0.2s
+UnionGuardedBesideBitset.tla jit       dev: exit 1 jit None/None/None [runner: the JIT runner stopped: unsupported construct in compiled model] 0.9s
+UnionLiteralBesideBitset.tla jit       old: exit 0 jit 8/8/3 0.1s
+UnionLiteralBesideBitset.tla jit       dev: exit 0 jit 8/8/3 1.0s
+UnionRecordsBadField.tla jit       old: exit 75 jit 1/1/1 trace1 [next_evaluation: Error: Evaluating Next failed computing a successor with action Step.] 0.1s
+UnionRecordsBadField.tla jit       dev: exit 75 jit 1/1/1 trace1 [next_evaluation: Attempted to compare string "bad" with non-string:
+2] 0.3s
+UnionRecordsBesideBitset.tla jit       old: exit 0 jit 81/28/5 0.1s
+UnionRecordsBesideBitset.tla jit       dev: exit 0 jit 81/28/5 0.4s
+WidenBudget.tla jit       old: exit 0 jit 24341/12341/341 widen[(5, 4, None), (5, 8, None), (10, 8, None)] 1.0s
+WidenBudget.tla jit       dev: exit 0 jit 24341/12341/341 0.4s
+WidenCount.tla jit       old: exit 0 jit 101/101/101 widen[(10, None, None)] 0.3s
+WidenCount.tla jit       dev: exit 0 jit 101/101/101 0.3s
+WidenDfidAfter.tla jit       old: exit 12 jit 2/2/2 trace2 Inv 0.1s
+WidenDfidAfter.tla jit       dev: exit 12 jit 2/2/2 trace2 Inv 0.3s
+WidenFirstInCfg.tla jit       old: exit 12 jit 2/2/2 trace2 A widen[(10, 4, None)] 0.2s
+WidenFirstInCfg.tla jit       dev: exit 12 jit 2/2/2 trace2 A 0.4s
+WidenPast.tla jit       old: exit 12 jit 7/6/3 trace3 Inv widen[(10, None, None)] 0.2s
+WidenPast.tla jit       dev: exit 12 jit 7/6/3 trace3 Inv 0.3s
+WidenSameLevel.tla jit       old: exit 12 jit 3/3/2 trace2 Inv widen[(10, 4, None)] 0.2s
+WidenSameLevel.tla jit       dev: exit 12 jit 3/3/2 trace2 Inv 0.3s
+WidenTooWide.tla jit       old: exit 0 jit 14/14/14 widen[(5, 4, None)] 1.5s
+WidenTooWide.tla jit       dev: exit 0 jit 14/14/14 0.3s
+CutIndex.tla jit       old: exit 12 jit 2/2/2 trace2 Inv widen[(5, None, None)] 0.4s
+CutIndex.tla jit       dev: exit 12 jit 2/2/2 trace2 Inv 0.5s
+CutDynamicIndex.tla jit       old: exit 12 jit 2/2/2 trace2 Inv widen[(5, None, None)] 0.3s
+CutDynamicIndex.tla jit       dev: exit 12 jit 2/2/2 trace2 Inv 0.2s
+WidenBudget.tla jit       old: exit 0 jit 24341/12341/341 widen[(2, 1, None), (4, 1, None), (4, 2, None), (4, 4, None), (8, 4, None), (8, 8, None), (16, 8, None)] 1.8s
+WidenBudget.tla jit       dev: exit 0 jit 24341/12341/341 0.4s
+IntShrinksSeq.tla jit       old: exit 0 jit 3/2/2 widen[(10, 8, None)] 0.5s
+IntShrinksSeq.tla jit       dev: exit 0 jit 3/2/2 0.4s
+WidenTooWide.tla jit       old: exit 0 jit 14/14/14 widen[(5, 4, None)] 0.1s
+WidenTooWide.tla jit       dev: exit 0 jit 14/14/14 0.1s
+WidenFirstInCfg.tla jit       old: exit 12 jit None/None/None trace2 A widen[(10, 4, None)] 0.2s
+WidenFirstInCfg.tla jit       dev: exit 12 jit 3/2/2 trace2 A 0.3s
+WidenSameLevel.tla jit       old: exit 12 jit None/None/None trace2 Inv widen[(10, 4, None)] 0.2s
+WidenSameLevel.tla jit       dev: exit 12 jit 3/3/2 trace2 Inv 0.3s
+WidenDfidAfter.tla jit       old: exit 12 jit None/None/None trace2 Inv 0.1s
+WidenDfidAfter.tla jit       dev: exit 12 jit 2/2/2 trace2 Inv 0.3s
+WidenCount.tla jit       old: exit 0 jit 5151/101/101 widen[(10, None, None)] 0.2s
+WidenCount.tla jit       dev: exit 0 jit 5151/101/101 0.3s

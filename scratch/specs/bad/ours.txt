@@ -1,0 +1,60 @@
+U1a.tla jit       dev: exit 1 jit None/None/None [runner: compiled evidence differs from the started interpreter: witness expansion of failing paren] 1.2s
+U1a.tla auto      dev: exit 0 interp 3/3/3 0.7s
+U1b.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 3 is in integer 7, which is not a set] 1.0s
+U1b.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 3 is in integer 7, which is not a set] 1.1s
+U1c.tla jit       dev: exit 1 jit None/None/None [runner: comparing the set {1} \cup 7 with {1}, which TLC fails to compare or list] 1.0s
+U1c.tla auto      dev: exit 1 jit None/None/None [runner: comparing the set {1} \cup 7 with {1}, which TLC fails to compare or list] 0.7s
+U1d.tla jit       dev: exit 1 jit None/None/None [runner: compiled evidence differs from the started interpreter: witness expansion of failing paren] 1.2s
+U1d.tla auto      dev: exit 0 interp 3/3/3 0.5s
+U1e.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to enumerate integer 7, which is not a set] 1.1s
+U1e.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to enumerate integer 7, which is not a set] 0.5s
+U2a.tla jit       dev: exit 1 jit None/None/None [runner: compiled evidence differs from the started interpreter: witness expansion of failing paren] 1.1s
+U2a.tla auto      dev: exit 1 jit None/None/None [runner: compiled evidence differs from the started interpreter: witness expansion of failing paren] 0.9s
+U2b.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 3 is in integer 7, which is not a set] 1.2s
+U2b.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 3 is in integer 7, which is not a set] 0.7s
+U2c.tla jit       dev: exit 1 jit None/None/None [runner: comparing the set {1} \cup 7 with {1}, which TLC fails to compare or list] 1.2s
+U2c.tla auto      dev: exit 1 None None/None/None [runner: comparing the set {1} \cup 7 with {1}, which TLC fails to compare or list] 0.6s
+U2d.tla jit       dev: exit 1 jit None/None/None [runner: compiled evidence differs from the started interpreter: witness expansion of failing paren] 1.1s
+U2d.tla auto      dev: exit 0 interp 3/3/3 0.6s
+U2e.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to enumerate integer 7, which is not a set] 1.1s
+U2e.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to enumerate integer 7, which is not a set] 0.7s
+U3a.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.5s
+U3a.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.0s
+U3b.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.2s
+U3b.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.4s
+U3c.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.0s
+U3c.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.7s
+U3d.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.2s
+U3d.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.8s
+U3e.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.1s
+U3e.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.5s
+U4a.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.2s
+U4a.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.6s
+U4b.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.3s
+U4b.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.7s
+U4c.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.2s
+U4c.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.6s
+U4d.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.2s
+U4d.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.5s
+U4e.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.1s
+U4e.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.6s
+U5a.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.9s
+U5a.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.9s
+U5b.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 3 is in integer 7, which is not a set] 1.3s
+U5b.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 3 is in integer 7, which is not a set] 0.3s
+U5c.tla jit       dev: exit 1 jit None/None/None [runner: comparing the set 7 \ {1} with {1}, which TLC fails to compare or list] 0.7s
+U5c.tla auto      dev: exit 1 jit None/None/None [runner: comparing the set 7 \ {1} with {1}, which TLC fails to compare or list] 0.7s
+U5d.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.9s
+U5d.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.9s
+U5e.tla jit       dev: exit 12 jit None/None/None trace1 Inv 0.8s
+U5e.tla auto      dev: exit 12 jit None/None/None trace1 Inv 0.7s
+U6a.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.1s
+U6a.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.7s
+U6b.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.0s
+U6b.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.5s
+U6c.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.1s
+U6c.tla auto      dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.0s
+U6d.tla jit       dev: exit 76 jit 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 1.0s
+U6d.tla auto      dev: exit 76 interp 3/3/3 trace3 [evaluation: Attempted to check if integer 1 is in integer 7, which is not a set] 0.6s
+U6e.tla jit       dev: exit 12 jit None/None/None trace1 Inv 0.5s
+U6e.tla auto      dev: exit 12 jit None/None/None trace1 Inv 0.4s

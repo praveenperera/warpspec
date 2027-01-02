@@ -1,0 +1,7 @@
+R1 exit 0 4/4/4 states0 []
+R2 exit 0 4/4/4 states0 []
+R3 exit 0 4/4/4 states0 []
+R4 exit 0 4/4/4 states0 []
+R5 exit 0 4/4/4 states0 []
+R6 exit 0 4/4/4 states0 []
+R7 exit 0 4/4/4 states0 []
