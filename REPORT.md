@@ -16,7 +16,7 @@ Takes over `cloud/default-checks` at `85cc471a`, which has gained no commit sinc
 | 5 CHOOSE over large sets | done; run again here |
 | 6 `RandomElement` | done; run again here |
 | 7 incomparable symmetric states | done; run again here |
-| Final checks | running; the sections below are completed when they end |
+| Final checks | running; results follow
 
 ## What changed on this branch
 
@@ -50,3 +50,61 @@ Exit code, generated, distinct, depth. "All modes" is `interp`, `auto`, forced `
 | the same as `INIT`, `--tlc-ints` | 75, 0, 0, 0 | stop | `interp` and `auto` as TLC; forced `jit` stops |
 | `DynIncomp`, `EqLenFun`, `EqLenTup`, `EqLenTupConst`, `Scalar` | 75 | 75, no counts for the last four | `interp` and `auto` as TLC with counts; forced `jit` stops, as in v0.4.0 |
 | `DiffLenFun` | 0, 4, 1, 1 | same; forced `jit` stopped | same as TLC, all modes |
+
+`TLCGet("stats")`: 84 models (14 fields or whole-record reads, in `ASSUME`, `INIT`, `NEXT`,
+`INVARIANT`, `CONSTRAINT` and `POSTCONDITION`), each as a plain check and with `--simulate`. No
+answer differs from TLC. A field TLC's record lacks gives TLC's error; where the search would
+decide a field's value, the check stops, and v0.4.0 stopped there too.
+
+`SubsetFingerprint` sizes, 30 to 65 elements, and nested, record, tuple, `Nat`, `Int`, `STRING`,
+`Seq` and interval forms: `interp`, `auto` and forced `jit` give TLC's 75 with its totals and
+trace from 31 elements on, and no error of their own at 30. The interval rule was checked at both
+sides of its limit (`0..2147483646`, `0..2147483647`).
+
+`--tlc-ints`: the 23 configurations in `tests/specs/tlc_ints` and 21 more with the overflow behind
+`\/`, `/\`, `=>`, `IF`, a definition, a recursion, a quantifier, a constraint, an action property
+and a temporal one. One difference, older than this branch: forced `jit` stops on
+`TLCGet("level")`. `Cdot` was compared with TLC's own run of `\cdot` by the existing test.
+
+## Decisions
+
+1. **The wrong size rule.** TLC keeps `SUBSET S` unlisted and counts it in 32 bits, so listing
+   fails from 31 elements on under either integer policy. The compiled path gave up at 17 elements
+   instead of asking whether TLC can list the value. `specialize/unlisted.rs` now owns that
+   question for every form of value.
+2. **Order of the error.** TLC counts the successor, asks the constraints, then fingerprints it.
+   An invariant or action property is asked only of a pruned one. The compiled search follows
+   that order. Where such a check may read the unlisted variable it declines, because no stored
+   state can hold the value.
+3. **A new fault variant instead of a reused one.** A constraint's error and a fingerprint error
+   share a site, but a constraint's names the constraint. The claim must say which one it was, so
+   the interpreter's replay can confirm it. The host test that called this site invalid for an
+   evaluation error now expects the new variant.
+4. **Simulation, DFID, `VIEW` and GPU targets keep declining.** A random walk fingerprints
+   nothing, DFID's action vector would be incomplete, a `VIEW` fingerprints its own value, and
+   the GPU path cannot be tested on this machine. `auto` answers all of them through the
+   interpreter.
+5. **A changed expectation.** `lasso_recovery_and_view_successors_follow_tlc` expected a stop for
+   `CounterExample` of a safety-temporal violation under an `ALIAS`. Item 1's commit made that
+   case answer. TLC exits 12 and prints 3, and so does every engine now; the test asserts it.
+6. **A simulated lasso under an `ALIAS` that reads the next state still stops** when a
+   POSTCONDITION reads `CounterExample`: TLC's simulator has no next state for the first row.
+7. **Clock in a test.** The statistics test required a run to end in 60 seconds, which a busy
+   machine breaks. It now compares the value with the time the run took.
+8. **`xtask/src/sentinel.rs`** did not compile its tests with Rust 1.100.1 (a closure argument
+   without a type). One annotation fixes it; clippy for `xtask` needs it.
+
+## Forced `--cpu-backend jit` against v0.4.0
+
+These stop with exit 1 where v0.4.0 answered under the same flag. v0.4.0 handed such models to
+the interpreter even when `jit` was forced; v0.5.0 does not. The default (`auto`) and `interp`
+give TLC's answer for each. None is new on this branch: every one of these stopped at `85cc471a`
+too. **They need the owner's decision if forced `jit` counts as an interface to keep.**
+
+| Model | TLC and v0.4.0 | `auto` | forced `jit` |
+| --- | --- | --- | --- |
+| a pruned successor whose action property reads the set | 75, 5, 4, 4 | same | stops |
+| `Cardinality({x}) = 1` on a pruned successor | 0, 5, 4, 4 | same | stops |
+| `WF_vars(Next)` with a pruned successor | 0, 5, 4, 4 | same | stops |
+| a `VIEW` that leaves the set out | 0, 6, 6, 6 | same | stops |
+| `--simulate` of a model that holds such a set | 11 | same | stops |
