@@ -14,7 +14,8 @@ use warpspec_syntax::lower::{self, Def};
 
 use super::super::effects::{
     expr_calls_op, is_draw_bi, is_effect_bi, makes_strings_bi, op_effectful, op_makes_strings,
-    op_read_vars, op_unevaluated, op_volatile, reaches_expr, refuse_effectful_let_inst_subs,
+    op_read_vars, op_unevaluated, op_volatile, ops_reaching, reaches_expr,
+    refuse_effectful_let_inst_subs,
 };
 use super::super::{
     L, Loader, distinct_declarations, locations, mentions, refused_reference, unsupported,
@@ -66,7 +67,7 @@ impl Resolved<'_> {
 }
 
 impl<'a> Indexed<'a> {
-    pub(super) fn resolve(self, fresh: &HashSet<String>) -> L<Resolved<'a>> {
+    pub(super) fn resolve(self) -> L<Resolved<'a>> {
         let Indexed {
             loader,
             orig_index,
@@ -232,6 +233,7 @@ impl<'a> Indexed<'a> {
         let levels = crate::level::op_levels(&ops, LevelSemantics::TlcBound);
         let sany_levels = crate::level::op_levels(&ops, LevelSemantics::SanyLexical);
         let volatile = op_volatile(&ops);
+        let recomputed_shows = ops_reaching(&ops, |bi| is_effect_bi(bi) || is_draw_bi(bi));
         let effectful = op_effectful(&ops);
         let makes_strings = op_makes_strings(&ops, &loader.interner);
         let read_vars = op_read_vars(&ops);
@@ -269,7 +271,9 @@ impl<'a> Indexed<'a> {
             // eagerly computing its entries. A body that is a bare numeral or string is a
             // `NumeralNode` or `StringNode`, not an `OpApplNode`, so `SpecProcessor.processConstantDefns`
             // leaves it as an `OpDefNode` rather than folding it into `defns` (`-3` is `Neg`
-            // and `TRUE`/`FALSE` are `Bool`, which SANY represents as `OpApplNode` and folds)
+            // and `TRUE`/`FALSE` are `Bool`, which SANY represents as `OpApplNode` and folds).
+            // One copy stands for each of those TLC leaves every use to compute, where
+            // computing it again shows nothing
             let keepable = op.params.is_empty()
                 && !v
                 && !op.body.is_bare_literal()
@@ -277,7 +281,7 @@ impl<'a> Indexed<'a> {
                 && !loader.statement(i)
                 && !copy_ids.contains(&OpId::from_index(i))
                 && !java_clean_ids.contains(&OpId::from_index(i))
-                && (loader.copied[i] || !fresh.contains(&loader.origins[i].0));
+                && (loader.turns[i].is_some() || (loader.copied[i] && !recomputed_shows[i]));
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
             op.startup_reads_state = computed_at_startup(op) && sany_levels[i] > Level::Constant;
             cache_plan[i].substitution = loader.substitutions.contains(&op.name);
@@ -355,7 +359,7 @@ impl<'a> Indexed<'a> {
 
 impl Loader<'_> {
     /// Refuses a spec whose startup would show a definition of `dropped`: TLC computes each
-    /// without parameters at startup whether the spec uses it or not, and one that prints,
+    /// without parameters that its startup reaches, used or not, and one that prints,
     /// draws, makes a string or reaches what the interpreter does not evaluate does more there
     /// than hold a value nothing reads. `g` resolves the definitions compiled into `ops`
     fn check_dropped(&self, g: &Globals<'_>, ops: &[OpDef]) -> L<()> {
@@ -436,7 +440,8 @@ impl Loader<'_> {
             }
         }
         match self.dropped.iter().find(|d| {
-            d.def.params.is_empty()
+            d.turn.is_some()
+                && d.def.params.is_empty()
                 && shown.contains(d.def.name.as_str())
                 && !self.is_statement(&self.modules[d.home], &d.def)
         }) {

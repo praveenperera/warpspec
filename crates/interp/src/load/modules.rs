@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use warpspec_sema::binding::{Binding, DeclSource};
 use warpspec_sema::cfg::cfg_names;
-use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
+use warpspec_sema::scopes::{Scopes, StartupOrder, local_names, parameterized_with, sany_levels};
 use warpspec_sema::shadow::{JAVA_STANDARD, ModuleResolutions, PROOF_OR_REALS as PROOF, STANDARD};
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor, TLC_TRACE_MODULE};
 use warpspec_syntax::cfg;
@@ -413,7 +413,7 @@ pub(crate) fn load_under(
         }
     }
     scope.let_overrides.install(&mut out, checked.root());
-    let scoping = scope.scoping;
+    let mut scoping = scope.scoping;
     let apart = scope.apart;
     let substitutions = scope.substitutions;
     let locals = local_names(&sources, checked.root());
@@ -423,7 +423,11 @@ pub(crate) fn load_under(
             .into_iter()
             .chain(inputs.interned_names(opts)?),
     );
-    let fresh = unkept_modules(&sources);
+    scoping.startup_order = StartupOrder::of(
+        loaded
+            .iter()
+            .filter_map(|name| resolved.modules().find(|m| m.name() == name)),
+    );
     let standard = StandardScope {
         library: resolutions
             .iter()
@@ -445,7 +449,7 @@ pub(crate) fn load_under(
     loader.sany_levels = sany_levels(checked);
     loader.substitutions = substitutions;
     loader.parsed = parsed;
-    let mut program = loader.finish(cfg, opts, mode, &fresh, &bindings)?;
+    let mut program = loader.finish(cfg, opts, mode, &bindings)?;
     program.modules = checked
         .sources()
         .iter()
@@ -524,6 +528,8 @@ pub(super) struct Scoping {
     pub(super) nested: HashMap<String, Vec<(String, String)>>,
     /// The modules only a `-postCondition` loads, which the spec cannot name
     pub(super) option_only: HashSet<String>,
+    /// The definitions startup computes, by what SANY declares for each name
+    pub(super) startup_order: StartupOrder,
 }
 
 /// Loads module `name` and those it extends into `out`, expanding its instances; one that
@@ -566,7 +572,7 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
     let mut copied: Vec<locals::Copies> = Vec::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
-    for (instance_index, mut inst) in m.instances.clone().into_iter().enumerate() {
+    for mut inst in m.instances.clone() {
         let key = if inst.name.is_empty() {
             inst.module.clone()
         } else {
@@ -666,7 +672,6 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                     }
                     *d = Arc::new(d.copied_from(origin));
                 }
-                m.record_instance_order(instance_index, &group, &defs, &prefix);
                 m.defs.extend(defs);
             }
             Err(_) => {

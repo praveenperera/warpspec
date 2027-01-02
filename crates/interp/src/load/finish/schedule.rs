@@ -2,8 +2,7 @@
 //! file-write orderings that diverge from TLC
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use warpspec_sema::binding::{LookupSite, Meaning, Source};
 use warpspec_sema::evaluation::DefinitionSlot;
@@ -14,8 +13,9 @@ use warpspec_sema::plan::{
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::AppliedParameters;
+use warpspec_sema::scopes::StartupTurn;
 use warpspec_syntax::cfg::Config;
-use warpspec_syntax::lower::Ast;
+use warpspec_syntax::lower::{Ast, Module};
 
 use super::super::possible::{POSSIBLE_MODULE, PossibleChecks, ProgramCheck};
 use super::super::program::{InitSource, PropPart, SpecConstant, SpecEntry};
@@ -28,11 +28,13 @@ use crate::eval::CachePlan;
 use crate::reach::ActiveCode;
 
 struct StartupDefinitions<'a> {
-    orig_index: &'a HashMap<String, OpId>,
     ops: &'a [OpDef],
     copies: &'a [Substitution],
     facts: &'a StartupFacts,
 }
+
+/// The definitions startup has yet to compute, in TLC's order
+type Turns = VecDeque<(StartupTurn, OpId)>;
 
 /// What TLC's startup computes in a definition's place ([`Loader::startup_target`])
 #[derive(Clone, Copy, Debug)]
@@ -160,13 +162,11 @@ impl<'a> Checked<'a> {
         let walk = fields.ordered(ops.len(), alias.iter().chain(&postconditions));
         let startup = loader.startup(
             StartupDefinitions {
-                orig_index: &orig_index,
                 ops: &ops,
                 copies: &copies,
                 facts: &facts,
             },
             walk,
-            opts.seed.is_some(),
         )?;
         // TLC keeps the value of a definition reaching an effect only from the step of startup
         // that computes it, so one startup never computes is computed at each use instead of
@@ -310,18 +310,8 @@ impl Loader<'_> {
     /// one that shows when computed again there is refused too ([`StartupFacts::recomputed`]):
     /// one that only reads files nothing that runs may change gives the same value each time, and
     /// tier 0 computes it once
-    fn startup(
-        &self,
-        definitions: StartupDefinitions<'_>,
-        mut walk: ModuleWalk,
-        seeded: bool,
-    ) -> L<StartupPlan> {
-        let StartupDefinitions {
-            orig_index,
-            ops,
-            copies,
-            facts,
-        } = definitions;
+    fn startup(&self, definitions: StartupDefinitions<'_>, mut walk: ModuleWalk) -> L<StartupPlan> {
+        let StartupDefinitions { ops, copies, facts } = definitions;
         let mut at = 0usize;
         // a replaced definition another module wrote runs its replacement once more at
         // startup, in that module's place, which the interpreter does not follow
@@ -347,7 +337,10 @@ impl Loader<'_> {
             .map(|(i, n)| (n, i))
             .collect();
         // expanded inner modules retain their lexical order beside their enclosing module
-        visits.sort_by_key(|(_, m)| order.get(m.name.as_str()).copied().unwrap_or(root));
+        let last = order.len().saturating_sub(1);
+        let place = |m: &Module| order.get(m.name.as_str()).copied().unwrap_or(last);
+        visits.sort_by_key(|(_, m)| place(m));
+        let mut turns = self.startup_definitions();
         for (mi, m) in visits {
             // `_Possible` is TLC's built-in tracking module, loaded after startup when the cfg
             // names a `_POSSIBLE` predicate; its `LOCAL INSTANCE TLCExt` copies are never
@@ -355,11 +348,10 @@ impl Loader<'_> {
             if m.name == POSSIBLE_MODULE {
                 continue;
             }
-            if seeded && m.independent_draws {
-                return Err(unsupported(
-                    "seeded RandomElement in a parameter-free INSTANCE needs TLC’s module-table startup order",
-                ));
-            }
+            // an instantiated module without parameters computes its definitions in a turn of
+            // its own, before the modules that instantiate it
+            let before = turns.partition_point(|(t, _)| t.module < place(m));
+            self.define(&mut turns, before, &definitions, &mut walk, &mut at)?;
             let failed = m.constants.iter().find_map(|name| {
                 let site = LookupSite::Occurrence {
                     module: &m.name,
@@ -426,78 +418,100 @@ impl Loader<'_> {
                 });
                 at += 1;
             }
-            for d in m.startup_defs() {
-                let Some(&id) = orig_index.get(&d.name) else {
-                    continue;
-                };
-                let loaded = self.rewritten.get(&id);
-                let id = id.index();
-                if !Arc::ptr_eq(d, loaded.unwrap_or(&self.defs[id])) {
-                    continue;
-                }
-                // a theorem's or assumption's statement is no operator definition, which alone
-                // TLC computes
-                if self.homes[id] != Some(mi) || !d.params.is_empty() || self.statement(id) {
-                    continue;
-                }
-                // a value the cfg gives the definition is what TLC holds for it, and a
-                // replacement is computed in its place
-                let target = self.startup_target(OpId::from_index(id));
-                let effective = match target {
-                    StartupTarget::Valued => None,
-                    StartupTarget::Own => Some(OpId::from_index(id)),
-                    StartupTarget::Invoked(e) | StartupTarget::Shared(e) => Some(e),
-                };
-                // TLC keeps a replacement's value on the replacing definition alone, so each
-                // use of the replaced name computes that definition's written body anew,
-                // printing again, where a Java method or a table keeps one value for both
-                let replaced_by = match target {
-                    StartupTarget::Shared(e) if e.index() != id => Some(e),
-                    StartupTarget::Shared(_)
-                    | StartupTarget::Valued
-                    | StartupTarget::Own
-                    | StartupTarget::Invoked(_) => None,
-                };
-                if let Some(e) = replaced_by.filter(|&e| facts.order_shows(e)) {
-                    return Err(unsupported(format!(
-                        "the cfg replaces {} by a definition that prints, sets TLC's registers or makes strings ({}), which TLC computes anew at each use of {} while it keeps its first value",
-                        d.name,
-                        ops[e.index()].name,
-                        d.name
-                    )));
-                }
-                if let Some(e) = effective.filter(|&e| facts.computed(e)) {
-                    let destination = if self
-                        .root_definition(&ops[e.index()].name)
-                        .is_some_and(|(id, _)| id == e)
-                    {
-                        Destination::DeclarationAndRoot
-                    } else {
-                        Destination::Declaration
-                    };
-                    let in_place = match facts.placement(e, self.standard.library.contains(&m.name))
-                    {
-                        Placement::InPlace(_) => true,
-                        Placement::Deferrable => false,
-                    };
-                    walk.define(
-                        DefinitionSite {
-                            at,
-                            op: e,
-                            destination,
-                            slot: DefinitionSlot::of(OpId::from_index(id), e),
-                        },
-                        in_place,
-                    );
-                }
-                at += 1;
-            }
         }
+        let rest = turns.len();
+        self.define(&mut turns, rest, &definitions, &mut walk, &mut at)?;
         if let Some(message) = self.cfg_faults.constants.values().next() {
             return Err(unsupported(format!(
                 "a cfg value of a constant no loaded module declares: {message}"
             )));
         }
         Ok(walk.finish(self.plan.clone()))
+    }
+
+    /// The definitions startup computes, in TLC's order. A theorem's or assumption's statement
+    /// is no operator definition, which alone TLC computes, and `_Possible` is TLC's built-in
+    /// tracking module, loaded after startup when the cfg names a `_POSSIBLE` predicate
+    fn startup_definitions(&self) -> Turns {
+        let mut turns: Vec<(StartupTurn, OpId)> = (self.turns.iter().enumerate())
+            .filter_map(|(id, turn)| Some((id, (*turn)?)))
+            .filter(|&(id, _)| self.defs[id].params.is_empty() && !self.statement(id))
+            .filter(|&(id, _)| {
+                self.homes[id].is_some_and(|home| self.modules[home].name != POSSIBLE_MODULE)
+            })
+            .map(|(id, turn)| (turn, OpId::from_index(id)))
+            .collect();
+        turns.sort_unstable_by_key(|&(turn, _)| turn);
+        turns.into()
+    }
+
+    /// Schedules the first `count` definitions of `turns`, at the steps from `at` on
+    fn define(
+        &self,
+        turns: &mut Turns,
+        count: usize,
+        definitions: &StartupDefinitions<'_>,
+        walk: &mut ModuleWalk,
+        at: &mut usize,
+    ) -> L<()> {
+        let StartupDefinitions { ops, facts, .. } = definitions;
+        for (_, id) in turns.drain(..count) {
+            let name = &self.defs[id.index()].name;
+            let home = &self.modules[self.homes[id.index()].expect("startup reaches it in one")];
+            // a value the cfg gives the definition is what TLC holds for it, and a
+            // replacement is computed in its place
+            let target = self.startup_target(id);
+            let effective = match target {
+                StartupTarget::Valued => None,
+                StartupTarget::Own => Some(id),
+                StartupTarget::Invoked(e) | StartupTarget::Shared(e) => Some(e),
+            };
+            // TLC keeps a replacement's value on the replacing definition alone, so each
+            // use of the replaced name computes that definition's written body anew,
+            // printing again, where a Java method or a table keeps one value for both
+            let replaced_by = match target {
+                StartupTarget::Shared(e) if e != id => Some(e),
+                StartupTarget::Shared(_)
+                | StartupTarget::Valued
+                | StartupTarget::Own
+                | StartupTarget::Invoked(_) => None,
+            };
+            if let Some(e) = replaced_by.filter(|&e| facts.order_shows(e)) {
+                return Err(unsupported(format!(
+                    "the cfg replaces {} by a definition that prints, sets TLC's registers or makes strings ({}), which TLC computes anew at each use of {} while it keeps its first value",
+                    name,
+                    ops[e.index()].name,
+                    name
+                )));
+            }
+            if let Some(e) = effective.filter(|&e| facts.computed(e)) {
+                let destination = if self
+                    .root_definition(&ops[e.index()].name)
+                    .is_some_and(|(id, _)| id == e)
+                {
+                    Destination::DeclarationAndRoot
+                } else {
+                    Destination::Declaration
+                };
+                let library = [&home.name, &self.origins[e.index()].0]
+                    .into_iter()
+                    .any(|m| self.standard.library.contains(m));
+                let in_place = match facts.placement(e, library) {
+                    Placement::InPlace(_) => true,
+                    Placement::Deferrable => false,
+                };
+                walk.define(
+                    DefinitionSite {
+                        at: *at,
+                        op: e,
+                        destination,
+                        slot: DefinitionSlot::of(id, e),
+                    },
+                    in_place,
+                );
+            }
+            *at += 1;
+        }
+        Ok(())
     }
 }

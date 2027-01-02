@@ -270,7 +270,11 @@ fn a_repeated_operator_is_one_through_what_it_reads() {
     let itself = run("itself", bound, "INSTANCE Z WITH Most <- Most", bound);
     assert_eq!(counts(itself), (4, 5));
 
+    // TLC computes `Z`'s own `K` at each use alone, and nothing uses it
     let prints = "K == PrintT(1)\nStep(n) == n + 1";
+    let shown = run("startup_shows", prints, "INSTANCE Z", prints).expect("a report");
+    assert_eq!(shown.prints.values(), [["1"]]);
+    assert_eq!(counts(Ok(shown)), (4, 5));
     for (name, root, instance, inner, why) in [
         (
             "read_apart",
@@ -285,13 +289,6 @@ fn a_repeated_operator_is_one_through_what_it_reads() {
             "INSTANCE Z WITH Most <- 2",
             bound,
             "Step in the loaded modules",
-        ),
-        (
-            "startup_shows",
-            prints,
-            "INSTANCE Z",
-            prints,
-            "K in the loaded modules, one of which may show what startup computes of it",
         ),
     ] {
         let want = format!("distinct declarations of {why}");

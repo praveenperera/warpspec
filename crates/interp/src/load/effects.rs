@@ -1,10 +1,10 @@
 //! Reachability analyses over resolved operators for effects, volatility, state reads, string
 //! interning, and random draws
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpDef, OpId, VarId};
-use warpspec_syntax::lower;
+use warpspec_syntax::lower::{self, Module};
 
 use crate::reach::{ActiveCode, callee, mentions, ops_reach};
 pub(super) use crate::reach::{ops_reaching_expr, reaches_expr};
@@ -69,6 +69,70 @@ pub(super) fn is_writer_bi(bi: &BuiltinId) -> bool {
 /// Which definitions may reach an operation the interpreter cannot evaluate
 pub(super) fn op_unevaluated(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching_expr(ops, |e| matches!(e.kind, ExprKind::Unsupported(_)))
+}
+
+/// The names of `modules` whose evaluation may reach a builtin `leaf` picks or a name nothing
+/// loaded defines, before any occurrence is bound: each name stands for every definition of it,
+/// and for the definitions in `replaced` the cfg puts in its place. TLC computes some of what a
+/// `library` module defines in Java
+pub(super) fn names_reaching<'m>(
+    modules: &'m [Module],
+    library: &HashSet<String>,
+    replaced: &HashMap<String, Vec<String>>,
+    leaf: impl Fn(&BuiltinId) -> bool,
+) -> HashSet<&'m str> {
+    let declared: HashSet<&str> = modules
+        .iter()
+        .flat_map(|m| m.constants.iter().chain(&m.variables))
+        .map(String::as_str)
+        .collect();
+    let mut reads: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut found: HashSet<&str> = HashSet::new();
+    for (m, d) in modules
+        .iter()
+        .flat_map(|m| m.defs.iter().map(move |d| (m, d)))
+    {
+        let (module, name) = warpspec_sema::scoped::written_as(m, d);
+        match JavaNative::of(&module, &name).filter(|_| library.contains(&module)) {
+            Some((java, _)) => {
+                reads.entry(&d.name).or_default();
+                if leaf(&BuiltinId::Java(java)) {
+                    found.insert(&d.name);
+                }
+            }
+            None => reads
+                .entry(&d.name)
+                .or_default()
+                .extend(lower::free_names_of(d)),
+        }
+    }
+    let shows = |n: &str| {
+        !reads.contains_key(n)
+            && !declared.contains(n)
+            && match super::bindings::builtin(warpspec_sema::resolve::unqualified(n)) {
+                Some((bi, _)) => leaf(&bi),
+                None => !super::is_symbol(n),
+            }
+    };
+    let with_replaced = |n: &String, hit: &dyn Fn(&str) -> bool| {
+        hit(n) || (replaced.get(n).into_iter().flatten()).any(|by| hit(by))
+    };
+    found.extend(
+        (reads.iter())
+            .filter(|(_, ns)| ns.iter().any(|n| with_replaced(n, &shows)))
+            .map(|(&d, _)| d),
+    );
+    loop {
+        let reached: Vec<&str> = (reads.iter())
+            .filter(|(d, _)| !found.contains(*d))
+            .filter(|(_, ns)| (ns.iter()).any(|n| with_replaced(n, &|n| found.contains(n))))
+            .map(|(&d, _)| d)
+            .collect();
+        if reached.is_empty() {
+            return found;
+        }
+        found.extend(reached);
+    }
 }
 
 /// Operators evaluated at each use even when their arguments are constant

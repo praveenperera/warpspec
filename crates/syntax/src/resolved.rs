@@ -203,6 +203,11 @@ impl<'a> ModuleRef<'a> {
         self.module().is_standard
     }
 
+    /// SANY's `isInstantiated`: whether some INSTANCE of the spec names it
+    pub fn is_instantiated(&self) -> bool {
+        self.module().is_instantiated
+    }
+
     /// The modules named in EXTENDS, in order
     pub fn extends(&self) -> impl Iterator<Item = ModuleRef<'a>> + use<'a> {
         let this = *self;

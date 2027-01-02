@@ -94,6 +94,13 @@ impl<'a> Loader<'a> {
                 },
             );
         }
+        for of in (0..orig_len).map(OpId::from_index) {
+            if self.read_past_startup(of) {
+                let invocation = self.push_invocation(of);
+                copy_ids.insert(invocation);
+                self.at_use.insert(of, invocation);
+            }
+        }
         // TLC computes the definition the cfg substitutes for a declared constant as it reads
         // the cfg, keeping its value on that definition alone
         let mut copies: Vec<Substitution> = plan

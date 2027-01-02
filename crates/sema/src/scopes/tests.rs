@@ -4,11 +4,11 @@ use warpspec_syntax::{Library, check_file, lower};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-fn load_modules(
+fn check_modules(
     root_name: &str,
     root_src: &str,
     extra: &[(&'static str, &'static str)],
-) -> HashMap<String, Result<Module, String>> {
+) -> warpspec_syntax::Checked {
     let dir = std::env::temp_dir().join(format!(
         "warpspec-sema-scopes-{}-{}",
         std::process::id(),
@@ -24,6 +24,33 @@ fn load_modules(
     let checked = check_file(&root_path, &lib);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(checked.accepted(), "{:?}", checked.errors());
+    checked
+}
+
+/// The definitions of the modules TLC's startup reaches, in its order
+fn startup(root_name: &str, root_src: &str, extra: &[(&'static str, &'static str)]) -> Vec<String> {
+    let checked = check_modules(root_name, root_src, extra);
+    let spec = checked.spec().expect("SANY accepted the spec");
+    let order = StartupOrder::of(spec.modules());
+    let mut reached: Vec<_> = spec
+        .modules()
+        .flat_map(|m| m.definitions())
+        .filter_map(|d| {
+            let module = d.defined_in().expect("a module defines it").name();
+            Some((order.turn(d.key())?, format!("{module}:{}", d.name())))
+        })
+        .collect();
+    reached.sort();
+    reached.dedup();
+    reached.into_iter().map(|(_, name)| name).collect()
+}
+
+fn load_modules(
+    root_name: &str,
+    root_src: &str,
+    extra: &[(&'static str, &'static str)],
+) -> HashMap<String, Result<Module, String>> {
+    let checked = check_modules(root_name, root_src, extra);
     let mut out = HashMap::new();
     for f in checked.sources() {
         if !crate::shadow::is_standard_module(&f.name) {
@@ -94,16 +121,17 @@ fn let_instance_cfg_overrides_resolves_inherited_scopes() {
 }
 
 #[test]
-fn parameterized_and_unkept_walk_direct_extends() {
+fn parameters_and_startup_follow_direct_extends() {
     let e = "---- MODULE E ----\nVARIABLE y\nZE == TRUE \\/ TRUE\n====\n";
     let n = "---- MODULE N ----\nEXTENDS E\nZN == TRUE \\/ TRUE\nAN == ZN /\\ y' = y\n====\n";
     let ext = "---- MODULE Ext ----\nVARIABLE x\nI == INSTANCE N WITH y <- x\n====\n";
     let user = load_modules("Ext", ext, &[("E", e), ("N", n)]);
     assert!(parameterized(&user, "E"));
     assert!(parameterized(&user, "N"));
-    let unkept = unkept_modules(&user);
-    assert!(unkept.contains("N"));
-    assert!(!unkept.contains("E"));
+    assert_eq!(
+        startup("Ext", ext, &[("E", e), ("N", n)]),
+        ["E:ZE", "Ext:I!ZE", "Ext:I!AN", "Ext:I!ZN"]
+    );
 
     let e3 = "---- MODULE E3 ----\nZE == TRUE \\/ TRUE\n====\n";
     let n3 = "---- MODULE N3 ----\nEXTENDS E3\nZN == TRUE \\/ TRUE\n====\n";
@@ -111,11 +139,14 @@ fn parameterized_and_unkept_walk_direct_extends() {
     let user3 = load_modules("Ext3", ext3, &[("E3", e3), ("N3", n3)]);
     assert!(!parameterized(&user3, "E3"));
     assert!(!parameterized(&user3, "N3"));
-    assert!(!unkept_modules(&user3).contains("N3"));
+    assert_eq!(
+        startup("Ext3", ext3, &[("E3", e3), ("N3", n3)]),
+        ["E3:ZE", "N3:ZN", "Ext3:I!ZE", "Ext3:I!ZN"]
+    );
 }
 
 #[test]
-fn parameterized_and_unkept_walk_transitive_extends_for_constants_and_variables() {
+fn parameters_and_startup_follow_transitive_extends_for_constants_and_variables() {
     let base_c = "---- MODULE BaseC ----\nCONSTANT C\nFC == C\n====\n";
     let mid_c = "---- MODULE MidC ----\nEXTENDS BaseC\nMC == FC\n====\n";
     let leaf_c = "---- MODULE LeafC ----\nEXTENDS MidC\nLC == MC\n====\n";
@@ -128,10 +159,20 @@ fn parameterized_and_unkept_walk_transitive_extends_for_constants_and_variables(
     assert!(parameterized(&user_c, "BaseC"));
     assert!(parameterized(&user_c, "MidC"));
     assert!(parameterized(&user_c, "LeafC"));
-    let unkept_c = unkept_modules(&user_c);
-    assert!(unkept_c.contains("LeafC"));
-    assert!(!unkept_c.contains("MidC"));
-    assert!(!unkept_c.contains("BaseC"));
+    assert_eq!(
+        startup(
+            "RootC",
+            root_c,
+            &[("BaseC", base_c), ("MidC", mid_c), ("LeafC", leaf_c)]
+        ),
+        [
+            "BaseC:FC",
+            "MidC:MC",
+            "RootC:I!MC",
+            "RootC:I!FC",
+            "RootC:I!LC"
+        ]
+    );
 
     let base_v = "---- MODULE BaseV ----\nVARIABLE v\nFV == v\n====\n";
     let mid_v = "---- MODULE MidV ----\nEXTENDS BaseV\nMV == FV\n====\n";
@@ -145,5 +186,30 @@ fn parameterized_and_unkept_walk_transitive_extends_for_constants_and_variables(
     assert!(parameterized(&user_v, "BaseV"));
     assert!(parameterized(&user_v, "MidV"));
     assert!(parameterized(&user_v, "LeafV"));
-    assert!(unkept_modules(&user_v).contains("LeafV"));
+    assert_eq!(
+        startup(
+            "RootV",
+            root_v,
+            &[("BaseV", base_v), ("MidV", mid_v), ("LeafV", leaf_v)]
+        ),
+        [
+            "BaseV:FV",
+            "MidV:MV",
+            "RootV:I!MV",
+            "RootV:I!FV",
+            "RootV:I!LV"
+        ]
+    );
+}
+
+#[test]
+fn a_bare_instance_shares_the_definitions_of_a_module_without_parameters_alone() {
+    let pure = "---- MODULE Z ----\nLOCAL H == 1\nS == H\n====\n";
+    let state = "---- MODULE Z ----\nVARIABLE x\nLOCAL H == 1\nS == H\n====\n";
+    let root = "---- MODULE M ----\nVARIABLE x\nA == 1\nINSTANCE Z\nB == S\n====\n";
+    assert_eq!(
+        startup("M", root, &[("Z", pure)]),
+        ["Z:H", "Z:S", "M:A", "M:B"]
+    );
+    assert_eq!(startup("M", root, &[("Z", state)]), ["M:A", "M:S", "M:B"]);
 }

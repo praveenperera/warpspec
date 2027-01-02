@@ -7,7 +7,9 @@
 
 mod parameters;
 
-pub use parameters::{local_names, parameterized, parameterized_with, sany_levels, unkept_modules};
+pub use parameters::{
+    StartupOrder, StartupTurn, local_names, parameterized, parameterized_with, sany_levels,
+};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

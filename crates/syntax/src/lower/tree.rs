@@ -321,10 +321,6 @@ pub struct Module {
     pub variables: Vec<String>,
     /// The definitions, in order; a recursive function definition is two (see [`lower`])
     pub defs: Vec<Arc<Def>>,
-    /// Source positions of appended INSTANCE copies, indexed by definition
-    pub instance_order: Vec<Option<(usize, usize)>>,
-    /// A parameter-free instance whose independent startup pass can draw before this module
-    pub independent_draws: bool,
     /// The ASSUMEs, in order
     pub assumes: Vec<Assume>,
     /// Where the right-hand side of each operator definition written in this module is, by

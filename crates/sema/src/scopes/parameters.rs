@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use warpspec_syntax::lower::{Decl, Module};
+use warpspec_syntax::resolved::{DeclKey, ModuleRef};
 
 /// SANY's level of each zero-argument definition in scope of each loaded module, by
 /// `(module_name, def_name)` (0 constant, 1 state, 2 action, 3 temporal), used to identify
@@ -61,21 +62,62 @@ pub fn parameterized(sources: &HashMap<String, Result<Module, String>>, module: 
     )
 }
 
-/// The modules whose definitions TLC computes anew at each use rather than once at startup:
-/// those an `INSTANCE` instantiates that declare or transitively `EXTENDS` a `CONSTANT` or
-/// `VARIABLE` (`ModuleNode.processConstantDefns`), as a module extending them reads their
-/// definitions; the copies an `INSTANCE` makes of them TLC keeps.
-pub fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> HashSet<String> {
-    let instantiated: HashSet<&str> = sources
-        .values()
-        .filter_map(|m| m.as_ref().ok())
-        .flat_map(|m| m.instantiated_modules())
-        .collect();
-    instantiated
-        .into_iter()
-        .filter(|n| parameterized(sources, n))
-        .map(str::to_string)
-        .collect()
+/// Where TLC's startup computes a definition: in the turn of one of the modules it loads, in
+/// that module's order
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StartupTurn {
+    /// The module, by its place in TLC's table of modules
+    pub module: usize,
+    at: usize,
+}
+
+/// The declarations TLC's startup reaches, as `SpecProcessor.processConstantDefns` does: each
+/// definition SANY's context of a module holds, where that module and the one the definition
+/// belongs to are both [processed](Self::processes), then those of the modules nested in it
+///
+/// An INSTANCE of a module without parameters shares that module's definitions, and of any other
+/// makes definitions of its own. The text it copies still reads the instantiated module's, which
+/// startup never reaches where that module declares a parameter
+#[derive(Clone, Debug, Default)]
+pub struct StartupOrder {
+    turns: HashMap<DeclKey, StartupTurn>,
+}
+
+impl StartupOrder {
+    /// The order over `modules`, TLC's table of modules
+    pub fn of<'a>(modules: impl IntoIterator<Item = ModuleRef<'a>>) -> Self {
+        let mut order = Self::default();
+        for (module, m) in modules.into_iter().enumerate() {
+            if Self::processes(m) {
+                order.visit(m, module);
+            }
+        }
+        order
+    }
+
+    /// `ModuleNode.processConstantDefns`: an instantiated module is processed only where neither
+    /// it nor a module it extends declares a constant or a variable
+    fn processes(m: ModuleRef<'_>) -> bool {
+        !m.is_instantiated() || (m.constants().is_empty() && m.variables().is_empty())
+    }
+
+    fn visit(&mut self, m: ModuleRef<'_>, module: usize) {
+        for d in m.definitions() {
+            if d.defined_in().is_none_or(Self::processes) {
+                let at = self.turns.len();
+                (self.turns.entry(d.key())).or_insert(StartupTurn { module, at });
+            }
+        }
+        // TLC asks nothing of a nested module itself
+        for inner in m.inner_modules() {
+            self.visit(inner, module);
+        }
+    }
+
+    /// Where startup reaches the declaration `key`, none where it leaves each use to compute it
+    pub fn turn(&self, key: DeclKey) -> Option<StartupTurn> {
+        self.turns.get(&key).copied()
+    }
 }
 
 /// The names a module other than `root` defines `LOCAL`ly (itself or via a `LOCAL INSTANCE`),

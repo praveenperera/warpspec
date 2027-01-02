@@ -188,6 +188,24 @@ impl<'a> Bindings<'a> {
         reads.collect()
     }
 
+    /// The definitions the cfg puts in the place of each name, by the lowered spelling of both
+    pub(super) fn replacements(&self) -> HashMap<String, Vec<String>> {
+        let plan = self.plan;
+        let declarations = (plan.declarations().iter()).map(|(_, d)| (d.name(), d.binding()));
+        let bodies = plan.bodies().iter().map(|(_, b)| (b.name(), b.binding()));
+        let mut replaced: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, binding) in declarations.chain(bodies) {
+            if let Binding::Definition(w) = binding {
+                let by = lowered(plan.written().get(w).name()).to_owned();
+                replaced
+                    .entry(lowered(name).to_owned())
+                    .or_default()
+                    .push(by);
+            }
+        }
+        replaced
+    }
+
     /// Binds every name occurrence of the loaded definitions and ASSUMEs to what the plan's
     /// lookup of it where it is written means, wherever a cfg binding or a Java method
     /// changes what its module wrote
@@ -368,7 +386,7 @@ impl<'a> Sites<'a> {
             {
                 return self.bind_written(owner, name, resolution);
             }
-            Source::Written if let Some(id) = self.kept_among_distinct(name, resolution) => {
+            Source::Written if let Some(id) = self.told_apart(name, resolution) => {
                 return self.bind_to(name, resolution, Target::Operator(id));
             }
             Source::Builtin | Source::Written | Source::Nothing
@@ -456,7 +474,7 @@ impl<'a> Sites<'a> {
                 Target::Native(bi, k)
             }
             Some((m, n)) if self.written.contains_key(name.as_str()) => {
-                let Some(id) = self.loader.kept(name, m, n) else {
+                let Some(id) = self.reading(name, symbol.key(), m, n) else {
                     self.unloaded = Some(name.to_string());
                     return Ok(());
                 };
@@ -472,17 +490,29 @@ impl<'a> Sites<'a> {
         self.bind_to(name, r, target)
     }
 
-    /// The loaded definition the occurrence `name`, which several distinct declarations share,
-    /// reads as its module wrote it. None leaves the occurrence to the resolver, which refuses
-    /// a shared name where the definition using it is reached
-    fn kept_among_distinct(&self, name: &str, r: Resolution) -> Option<OpId> {
+    /// What computes the declaration `key`, written as `n` of module `m`, for the occurrence
+    /// `name`: the definition loaded for it, or that one's [uncached
+    /// invocation](Loader::at_use) where startup never reaches the declaration
+    fn reading(&self, name: &str, key: DeclKey, m: &str, n: &str) -> Option<OpId> {
+        let id = self.loader.kept(name, m, n)?;
+        let uncached = self.loader.at_use.get(&id).copied();
+        Some(match self.loader.startup_order.turn(key) {
+            None => uncached.unwrap_or(id),
+            Some(_) => id,
+        })
+    }
+
+    /// What the occurrence `name` reads as its module wrote it, where the name alone does not
+    /// say. None leaves the occurrence to the resolver, which refuses a shared name where the
+    /// definition using it is reached
+    fn told_apart(&self, name: &str, r: Resolution) -> Option<OpId> {
         let Meaning::Own(key) = r.meaning else {
             return None;
         };
         let (m, n) = self.bindings.plan.declaration(key).written()?;
-        (self.loader.ambiguous.contains_key(name))
-            .then(|| self.loader.kept(name, m, n))
-            .flatten()
+        let id = self.reading(name, key, m, n)?;
+        (self.loader.ambiguous.contains_key(name) || self.loader.replaced_defs.contains_key(&id))
+            .then_some(id)
     }
 
     /// Whether the definition loaded under `name` is not the one the occurrence `name` reads,
@@ -544,7 +574,7 @@ fn caller_operator(name: &str, arity: usize) -> Ast {
     Ast::Lambda(params, Box::new(Ast::Apply(read, args)))
 }
 
-fn builtin(name: &str) -> Option<(BuiltinId, usize)> {
+pub(super) fn builtin(name: &str) -> Option<(BuiltinId, usize)> {
     match lower::spelling(name) {
         Some("-.") => Some((BuiltinId::Neg, 1)),
         Some(symbol) => BuiltinId::infix(symbol).map(|bi| (bi, 2)),
