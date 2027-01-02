@@ -23,7 +23,7 @@ fn command() -> Command {
 }
 
 fn run(args: &[&str]) -> Output {
-    command().args(args).output().unwrap()
+    command().args_on(args).output().unwrap()
 }
 
 #[derive(Debug, PartialEq, Eq)]
