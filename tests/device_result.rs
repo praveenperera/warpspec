@@ -1479,10 +1479,11 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         },
         Some(Stop::invariant(1)),
     );
-    assert!(matches!(
-        settle_with(&request(&m), Ok(failed), refused, no_pass),
-        Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
-    ));
+    // the search met a failure, which the CPU settles without the trace kernels
+    let left = settle_with(&request(&m), Ok(failed), refused, no_pass).unwrap_err();
+    let (sighting, why) = left_to_cpu(left);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(why.reason, "the trace kernels would not load");
     let drained = outcome(
         Totals {
             init: 1,
@@ -1501,7 +1502,7 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
 
 /// A failure in the level that filled a buffer is TLC's where the ordered walk reaches it, which
 /// needs none of the states the buffer lost. The full buffer stands where the walk finds no
-/// failure or keeps too many states
+/// failure, and the CPU settles the run where the walk keeps too many states
 #[test]
 fn a_failure_beside_a_full_buffer_settles_where_the_walk_reaches_it() {
     fn full(partial: Option<Totals>, seeds: Seeds) -> Searched {
@@ -1538,8 +1539,7 @@ fn a_failure_beside_a_full_buffer_settles_where_the_walk_reaches_it() {
             inv: no_inv,
         };
         let mut tracer = Tracer::new(dev, &m, 2).unwrap();
-        let exit = settle(&limit, Ok(search), &mut tracer).unwrap();
-        exit.into_claim().outcome().clone()
+        settle(&limit, Ok(search), &mut tracer).map(|exit| exit.into_claim().outcome().clone())
     };
     let capacity = SearchExit::Stopped(EngineStop {
         reason: ClaimStop::Capacity {
@@ -1553,7 +1553,7 @@ fn a_failure_beside_a_full_buffer_settles_where_the_walk_reaches_it() {
         (None, Seeds::Distinct),
     ] {
         let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) =
-            settled(failing, full(partial, seeds), request(&m))
+            settled(failing, full(partial, seeds), request(&m)).unwrap()
         else {
             panic!("{partial:?}: the walk reaches the failure")
         };
@@ -1567,12 +1567,13 @@ fn a_failure_beside_a_full_buffer_settles_where_the_walk_reaches_it() {
             exit.failure
         );
         assert_eq!(exit.history.rows.len(), 2);
-        // no failure, and a walk that needs more than the 10 states `admit` keeps
-        assert_eq!(settled(closed, full(partial, seeds), request(&m)), capacity);
-        assert_eq!(
-            settled(endless, full(partial, seeds), admit(&m).unwrap()),
-            capacity
-        );
+        let unfailed = settled(closed, full(partial, seeds), request(&m)).unwrap();
+        assert_eq!(unfailed, capacity);
+        // the walk needs more than the 10 states `admit` keeps
+        let left = settled(endless, full(partial, seeds), admit(&m).unwrap()).unwrap_err();
+        let (sighting, why) = left_to_cpu(left);
+        assert_eq!(sighting, Sighting::Possible);
+        assert_eq!(why.reason, Evidence::TraceLimit(10).to_string());
     }
 }
 
@@ -1741,8 +1742,8 @@ impl Expand for OutOfMemory {
     }
 }
 
-/// A trace walk the device has no memory for stops the run as a search out of memory would,
-/// in a failure's walk and a drained search's ordered Init alike, never as damaged evidence
+/// A trace walk the device has no memory for stops a drained search as a search out of memory
+/// would, and leaves a failure to the CPU for that reason. Neither is damaged evidence
 #[test]
 fn a_trace_walk_out_of_memory_is_a_memory_stop() {
     let m = meta(vec![0], true);
@@ -1766,12 +1767,14 @@ fn a_trace_walk_out_of_memory_is_a_memory_stop() {
         },
         None,
     );
-    for end in [failed, drained] {
-        match settle(&request(&m), Ok(end), &mut OutOfMemory) {
-            Err(DeviceStop::Memory(why)) => assert_eq!(why, OUT_OF_MEMORY),
-            other => panic!("expected a memory stop, got {other:?}"),
-        }
+    match settle(&request(&m), Ok(drained), &mut OutOfMemory) {
+        Err(DeviceStop::Memory(why)) => assert_eq!(why, OUT_OF_MEMORY),
+        other => panic!("expected a memory stop, got {other:?}"),
     }
+    let left = settle(&request(&m), Ok(failed), &mut OutOfMemory).unwrap_err();
+    let (sighting, why) = left_to_cpu(left);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(why.reason, OUT_OF_MEMORY);
 }
 
 /// A device report the ordered walk contradicts settles nothing
@@ -2086,15 +2089,33 @@ fn tracers_decline_a_pruned_init_the_model_does_not_record() {
         next: counter,
         inv: no_inv,
     };
-    for m in [
-        with_pruned_init(meta(vec![], true), vec![], vec![], 1),
-        with_pruned_init(meta(vec![], true), vec![1], vec![0], 1),
-        with_pruned_init(meta(vec![0, 0], true), vec![], vec![0, 2], 3),
-        with_pruned_init(meta(vec![0, 0], true), vec![1], vec![0, 2, 1], 3),
+    for (fails, m) in [
+        (
+            false,
+            with_pruned_init(meta(vec![], true), vec![], vec![], 1),
+        ),
+        (
+            true,
+            with_pruned_init(meta(vec![], true), vec![1], vec![0], 1),
+        ),
+        (
+            false,
+            with_pruned_init(meta(vec![0, 0], true), vec![], vec![0, 2], 3),
+        ),
+        (
+            true,
+            with_pruned_init(meta(vec![0, 0], true), vec![1], vec![0, 2, 1], 3),
+        ),
     ] {
         let stop = run(&m, device(), None).unwrap_err();
-        let (sighting, why) = left_to_cpu(stop);
-        assert_eq!(sighting, Sighting::Certain);
+        let why = if fails {
+            let (sighting, why) = left_to_cpu(stop);
+            assert_eq!(sighting, Sighting::Certain);
+            why
+        } else {
+            assert!(matches!(stop, DeviceStop::Evidence(_)), "{stop:?}");
+            stop.decline_blocker().unwrap()
+        };
         assert_eq!(
             (why.kind, why.reason),
             (
@@ -2379,10 +2400,7 @@ fn symmetric_init_failure_with_unupdated_frontier_count_settles() {
 /// request for the temporal checks
 fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, DeviceStop> {
     let search = level_search(m, &dev, None);
-    let size = GraphSize {
-        states: search.drained().unwrap().distinct,
-        edges: search.drained().unwrap().gen_in,
-    };
+    let drained = search.drained().map(|t| t.distinct);
     let mut tracer = Tracer::new(dev, m, 2).unwrap();
     let claim = Request {
         liveness: true,
@@ -2401,7 +2419,7 @@ fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, Devi
         Ok(search),
         || Ok(&mut tracer),
         |got| {
-            assert_eq!(got.states, size.states);
+            assert_eq!(Some(got.states), drained);
             Ok(pass)
         },
     )
