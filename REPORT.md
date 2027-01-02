@@ -25,7 +25,7 @@ The branch starts at `0fa0f783`, the last commit of `cloud/default-losses`. The 
 | WarpSpec v0.4.0 | release binary, checksum matches, runs |
 | `corpus/examples` | cloned at `286420be1` |
 | `cargo check --locked -p warpspec --tests` | 71 s from an empty target directory |
-| free disk | 59 GB |
+| free disk | 59 GB at the start |
 
 # Report of the earlier session
 
