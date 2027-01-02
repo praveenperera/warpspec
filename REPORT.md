@@ -7,9 +7,24 @@ Written for a reader with the task brief and `AGENTS.md`, and nothing else of th
 
 ## New session, 2027-01-02
 A new session has taken over. Setup on its machine: clone, fetch and push work; rustc 1.100.1; v0.4.0 binary runs
-(tarball checksum matches the release); CommunityModules jar checksum matches; TLC is being built from `faafd1753ce5`
-with Java 21; free disk 60 GB. `cargo check` and a release build run first, then the checkpoint's own tests.
-Everything below is the earlier session's handover until it is replaced.
+(tarball checksum matches the release); CommunityModules jar checksum matches; TLC was built from `faafd1753ce5`
+with Java 21; free disk 59 GB. A release build of the unmodified branch is the baseline.
+
+**In progress, compiles, no test has run on it yet, not pushed to `cloud/known-sets`:**
+- `core_ir/eval.rs`: one evaluator of compiled blocks over canonical values, used by Init's walk and by known rows.
+- `specialize/sets/each.rs`: rows of a known filter or map over more than 4,096 members are evaluated once while
+  generating, in TLC's order, up to the first failing row, whose error is raised at that program point.
+- Lowering: a known set over 4,096 members is a constant table; loops walk it by position, membership is a binary
+  search. A contiguous integer set is walked as an interval and tested with two comparisons.
+
+Decision: tables are filled while generating, not at startup. The evaluator already exists at compile time, a run needs
+no startup path, and every backend reads the same rows. The cost at 1,000,000 rows is still to be measured.
+
+Overlap: `origin/cloud/jit-representation` (47dba732, WIP) also walks integer runs as intervals, and lowers large
+constants as bit masks. Merging both needs one of the two to be dropped.
+
+A survey of 333 specs (nine places a set can stand, 37 forms) against TLC and v0.4.0 is still running.
+"State in short" and everything below it is the earlier session's handover until it is replaced.
 
 ## State in short
 - **No source file was changed and nothing was committed to `cloud/known-sets`.** The SHA above is the commit the
