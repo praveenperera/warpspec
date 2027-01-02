@@ -52,5 +52,9 @@ Counts are generated / distinct states. Time is wall time and memory the peak, w
 | `soundness_audit symmetry_s` (storage, sets, simulation) | 16 passed |
 | `soundness_audit view_symmetry` | 17 passed |
 | `tests/check.rs symmetr` | 5 passed |
-| Root, crate, clippy and architecture checks | running |
-| `xtask fuzz diff --template symmetry` | running |
+| `tests/symmetry.rs`, `tests/symmetry_generated.rs`, `tests/schema.rs` | 38 passed |
+| `warpspec` unit tests | 193 passed |
+| `warpspec-interp`, all targets | 633 passed, 8 failed: each reads a file of `corpus/`, which this clone does not have |
+| `warpspec-gen`, all targets | running |
+| `xtask fuzz diff`, new symmetry shapes only | 596 comparisons match TLC, 0 mismatch |
+| clippy, `abi`, `sema`, `tlc-value`, GPU crates, `check-arch`, `check-internal-ids` | running |
