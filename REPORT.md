@@ -1,4 +1,4 @@
-WORKING
+READY: 2277aac4db3744efae3bd24614462007515e8610
 Mode: 1 "permissionMode":"auto"
 
 # This session (the third part of this work)
@@ -6,6 +6,13 @@ Mode: 1 "permissionMode":"auto"
 Started 15:35 UTC from `2277aac4d`. Works here: the clone, the push, rustc 1.100.1, TLC built from `faafd1753` with Ant 1.10.15 and Java 21, CommunityModules 202612012002, the v0.4.0 binary, the examples at `286420be1`, the MongoDB specification repository. Free disk: 59 GB. `cargo check --locked -p warpspec --tests` took 50 s on a cold target directory.
 
 Next: the checks the earlier session did not finish, then the losses still open (DeepRecursion, MCBinarySearch), then MCOrderedTicketSemaphore (a task received on resuming, text below). None of the losses is accepted.
+
+## READY 1: `2277aac4d`
+
+- Closes on forced JIT: LeastCircularSubstring Small, BufferedRandomAccessFile, RecDataWalk, RecTreeSplit, RecFaultOrder, fixed domains `1..n` up to 4,096 keys, the repeat check; SDP_Attack_Spec and SDP_Attack_New_Solution_Spec with `--seq-words`, and without it once `cloud/jit-representation` is merged too.
+- Checks that ran: the table "Checks" below. No wrong answer is known.
+- Still missing: the rerun of the root suites and `soundness_audit` modules listed below (running now), DeepRecursion, MCBinarySearch, MCOrderedTicketSemaphore. None of these is accepted as a loss.
+- For the merge: the conflicts with `cloud/jit-representation` and what to do with each are under "Trial merge" below.
 
 What follows is the earlier session's report, kept as it was; its hand-over line is replaced by this part.
 
