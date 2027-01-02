@@ -1443,6 +1443,10 @@ impl<'a> Spec<'a> {
                 }
             };
             match (st.primed[slot.index()].clone(), now) {
+                // Tool.enabled evaluates the variable, where Tool.getNextStates looks it up
+                (_, None) if st.mode == Mode::Witness => {
+                    return self.unassigned(slot, e);
+                }
                 (None, now) => st.primed[slot.index()] = now,
                 // TLC compares with no value at all
                 (Some(_), None) => {

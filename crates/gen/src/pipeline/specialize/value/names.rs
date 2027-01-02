@@ -407,7 +407,7 @@ impl<'a> Spec<'a> {
     }
 
     /// TLC's error for a variable the state it is read from leaves unassigned
-    fn unassigned(&mut self, v: VarId, e: &Expr) -> R<CoreVal> {
+    pub(in crate::pipeline::specialize) fn unassigned<T>(&mut self, v: VarId, e: &Expr) -> R<T> {
         let label = format!(
             "In evaluation, the identifier {} is either undefined or not an operator",
             self.slot_name(v)
