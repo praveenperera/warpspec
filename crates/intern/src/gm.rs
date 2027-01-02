@@ -973,16 +973,19 @@ mod tests {
     use crate::value::DynVal;
     use crate::{ArenaConfig, RestoreError};
 
+    /// Every class TLC may hold an operand in
+    const ANY: u32 = warpspec_value::canon::Held::ANY.bits();
+
     #[test]
     fn seeded_ids_survive_a_checkpoint() {
         let seven = seed_op(&InternArena::new(), &SeedOp::Int(7)).unwrap();
         let model = || Model::new(vec![], vec![1, seven, 7], vec![], ArenaConfig::default());
         let m = model();
         let a = m.get();
-        let (s, okay) = set_of(a, &[seven, int(a, 3).0, seven]);
+        let (s, okay) = set_of(a, &[seven, int(a, 3).0, seven], ANY);
         assert!(okay);
         assert_eq!(card(a, s), (2, true));
-        assert_eq!(mem(a, seven, s), (true, true));
+        assert_eq!(mem(a, seven, s, ANY), (true, true));
         let bytes = m.checkpoint().unwrap().to_bytes();
         let restored = model();
         restored.install(&bytes).unwrap();
@@ -1096,13 +1099,13 @@ mod tests {
 
         // every operation on it fails in turn, and none of them reads it as FALSE
         assert_eq!(get_bool(&a, failed), (false, false));
-        assert_eq!(eq(&a, failed, fls), (false, false));
-        assert_eq!(eq(&a, fls, failed), (false, false));
-        assert_eq!(eq(&a, failed, failed), (false, false));
-        assert_eq!(mem(&a, fls, failed), (false, false));
-        assert_eq!(union(&a, failed, failed), (FAILED, false));
-        assert_eq!(apply(&a, failed, one), (FAILED, false));
-        assert_eq!(except(&a, empty, one, failed), (FAILED, false));
+        assert_eq!(eq(&a, failed, fls, ANY), (false, false));
+        assert_eq!(eq(&a, fls, failed, ANY), (false, false));
+        assert_eq!(eq(&a, failed, failed, ANY), (false, false));
+        assert_eq!(mem(&a, fls, failed, ANY), (false, false));
+        assert_eq!(union(&a, failed, failed, ANY), (FAILED, false));
+        assert_eq!(apply(&a, failed, one, ANY), (FAILED, false));
+        assert_eq!(except(&a, empty, one, failed, ANY), (FAILED, false));
         assert_eq!(members(&a, failed), (&[][..], false));
         assert_eq!(card(&a, failed), (0, false));
         assert!(!is_tuple(&a, failed, 0));
@@ -1110,14 +1113,14 @@ mod tests {
 
         // a literal holding it fails without the decline a FALSE beside integers would meet,
         // so the failure stays TLC's error rather than leaving the run unsettled
-        assert_eq!(set_of(&a, &[failed, one]), (FAILED, false));
+        assert_eq!(set_of(&a, &[failed, one], ANY), (FAILED, false));
         assert_eq!(seq_of(&a, &[one, failed]), (FAILED, false));
-        assert_eq!(fun_of(&a, &[(one, failed)]), (FAILED, false));
+        assert_eq!(fun_of(&a, &[(one, failed)], ANY), (FAILED, false));
         assert!(a.unanswered().is_none());
 
         // the same operations on live values still answer
-        assert_eq!(eq(&a, fls, fls), (true, true));
-        assert!(set_of(&a, &[one]).1);
+        assert_eq!(eq(&a, fls, fls, ANY), (true, true));
+        assert!(set_of(&a, &[one], ANY).1);
     }
 
     #[test]
@@ -1187,7 +1190,7 @@ mod tests {
         let a1 = b.intern(&DynVal::Model("a_1".into())).unwrap();
         let a2 = b.intern(&DynVal::Model("a_2".into())).unwrap();
         let b1 = b.intern(&DynVal::Model("b_1".into())).unwrap();
-        let pair = set_of(&b, &[a1.raw(), a2.raw()]).0;
+        let pair = set_of(&b, &[a1.raw(), a2.raw()], ANY).0;
         let id_a1 = match b.get(a1) {
             ArenaVal::Model(id) => *id,
             _ => unreachable!(),

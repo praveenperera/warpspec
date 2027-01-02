@@ -335,7 +335,11 @@ impl Value {
         Ok(Value::tuple(budget.items(xs)?))
     }
 
-    /// Build over an already normalized set enumeration without comparing its keys again
+    /// Build over an already normalized set enumeration
+    ///
+    /// `FcnRcdValue.sort` compares the first key with every other one, though the set's own sort
+    /// compared only some of them: a typed model value sorts before a value of another kind
+    /// where an untyped one stands between the two
     pub fn on_normalized_domain(
         mut kv: Vec<(Value, Value)>,
         dom: Dom,
@@ -345,7 +349,29 @@ impl Value {
             normalize_in_place(k, budget)?;
             normalize_in_place(v, budget)?;
         }
+        if let [(first, _), others @ ..] = &kv[..]
+            && first.holds_typed_model()
+        {
+            for (key, _) in others {
+                budget.tick()?;
+                cmp(first, key, budget)?;
+            }
+        }
         fun_sorted(kv, dom, budget)
+    }
+
+    /// Whether a model value with a type is or is in this value
+    fn holds_typed_model(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
+            Value::Model(m) => compare::model_type(m).is_some(),
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Value::holds_typed_model),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| x.holds_typed_model()),
+            Value::Fun(kv, _) => {
+                (kv.iter()).any(|(k, x)| k.holds_typed_model() || x.holds_typed_model())
+            }
+            Value::LazyFun(_) | Value::Lazy(_) => true,
+        }
     }
 
     /// A function from its graph, keys in any order and distinct, in its canonical form, its

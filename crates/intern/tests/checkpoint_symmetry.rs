@@ -230,6 +230,43 @@ fn damaged_snapshots_that_stay_well_formed_are_refused() {
 }
 
 #[test]
+fn sets_whose_neighbours_do_not_compare_survive_a_checkpoint() {
+    let a = InternArena::new();
+    let all = a.intern(&set(vec![m("a_1"), m("z"), int(1)])).unwrap();
+    let z = a.intern(&set(vec![m("z")])).unwrap();
+    // a_1 and 1 do not compare, but nothing the runtime makes is refused on import
+    let apart = a.rt_diff(all, z).unwrap();
+    assert_eq!(a.rt_fmt_tlc(apart), "{a_1, 1}");
+    let f = a
+        .rt_func_merge(
+            a.intern(&func(vec![(m("a_1"), int(0))])).unwrap(),
+            a.intern(&func(vec![(m("z"), int(0))])).unwrap(),
+        )
+        .unwrap();
+    let snap = a.export_arena();
+    let b = InternArena::import_arena(
+        &Snapshot::from_bytes(&snap.to_bytes()).unwrap(),
+        NameOrder::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b.rt_fmt_tlc(apart), "{a_1, 1}");
+    assert_eq!(b.decode(f), a.decode(f));
+    assert_eq!(b.rt_mem(b.intern_int(1).unwrap(), apart), Ok(true));
+    // a member repeated past a neighbour it does not compare with is still refused
+    let one = a.intern_int(1).unwrap();
+    let a_1 = a.intern_model_named("a_1").unwrap();
+    let mut bad = a.export_arena();
+    let shard = bad
+        .vals
+        .iter_mut()
+        .find(|s| s.iter().any(|v| v == a.get(apart)))
+        .unwrap();
+    let at = shard.iter().position(|v| v == a.get(apart)).unwrap();
+    shard[at] = ArenaVal::Set(vec![one, a_1, one].into());
+    assert!(InternArena::import_arena(&bad, NameOrder::default()).is_err());
+}
+
+#[test]
 fn a_restored_collection_is_checked_as_interning_checks_it() {
     let a = InternArena::new();
     let all = a.intern(&set(vec![m("a_1"), m("z"), m("a_2")])).unwrap();
@@ -254,8 +291,8 @@ fn a_restored_collection_is_checked_as_interning_checks_it() {
         b.rt_mem(b.intern_model_named("a_2").unwrap(), apart),
         Ok(true)
     );
-    // a restored set whose members do not join to one sort is refused, however it is
-    // ordered: an integer beside a typed model value
+    // a snapshot whose set holds other members than it was stored with is refused, members that
+    // do not compare included
     let one = a.intern_int(1).unwrap();
     let a_1 = a.intern_model_named("a_1").unwrap();
     let at = |snap: &mut Snapshot| -> (usize, usize) {
@@ -272,9 +309,12 @@ fn a_restored_collection_is_checked_as_interning_checks_it() {
         let (s, i) = at(&mut bad);
         bad.vals[s][i] = ArenaVal::Set(members.into());
         let Err(err) = InternArena::import_arena(&bad, NameOrder::default()) else {
-            panic!("a set of members of sorts that do not join was restored");
+            panic!("a set of other members was restored");
         };
-        assert!(err.0.contains("cannot build the set"), "{err}");
+        assert!(
+            err.0.contains("its content hashes to") || err.0.contains("is not before"),
+            "{err}"
+        );
     }
 }
 

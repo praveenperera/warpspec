@@ -137,12 +137,11 @@ fn values_order_as_tlc_orders_them() {
         cmp(rec(vec![("a", int(2))]), rec(vec![("b", int(1))])),
         Ok(Ordering::Less)
     );
-    // a tuple and another function on integers compare in TLC only by converting one to the
-    // other's class, which the receiver decides, so the core declines the pair
-    assert!(matches!(
+    // a tuple and another function on integers compare by their keys first
+    assert_eq!(
         cmp(seq(ints(&[5])), func(vec![(int(2), int(0))])),
-        Err(RtError::Decline(Decline::Incomparable { .. }))
-    ));
+        Ok(Ordering::Less)
+    );
     // functions on other integers compare by domain size first
     assert_eq!(
         cmp(
@@ -353,36 +352,23 @@ fn equality_follows_tlc() {
         eq(rec(vec![("a", int(1))]), rec(vec![("b", s("x"))])),
         Ok(false)
     );
-    // a scalar and a value of another kind, or same-class equal-size collections whose first
-    // differing position clashes, are TLC's error whichever is the receiver
+    // sizes that differ decide before members are compared
+    assert_eq!(eq(set(ints(&[1])), set(vec![s("a"), s("b")])), Ok(false));
+    assert_eq!(eq(seq(ints(&[1, 2])), rec(vec![("a", int(1))])), Ok(false));
+    // otherwise values TLC cannot compare are an error
     for (x, y) in [
         (int(1), s("a")),
         (set(vec![]), int(0)),
         (set(ints(&[1])), set(vec![s("a")])),
+        (seq(ints(&[1])), rec(vec![("a", int(1))])),
         (seq(ints(&[1])), seq(vec![s("a")])),
-    ] {
-        assert!(
-            matches!(
-                eq(x.clone(), y.clone()),
-                Err(RtError::Tlc(OpFault::KindClash { .. }))
-            ),
-            "{x:?} {y:?}"
-        );
-    }
-    // any other pair whose sorts do not join is declined, even where TLC answers FALSE
-    // without comparing members, as for sets of different sizes: the core proves an answer
-    // only where it is TLC's whichever operand is the receiver, and leaves the rest to the
-    // reference evaluator
-    for (x, y) in [
-        (set(ints(&[1])), set(vec![s("a"), s("b")])),
-        (seq(ints(&[1, 2])), rec(vec![("a", int(1))])),
         (m("a_1"), int(1)),
         (m("a_1"), m("b_1")),
     ] {
         assert!(
             matches!(
                 eq(x.clone(), y.clone()),
-                Err(RtError::Decline(Decline::Incomparable { .. }))
+                Err(RtError::Tlc(OpFault::KindClash { .. }))
             ),
             "{x:?} {y:?}"
         );
@@ -402,15 +388,13 @@ fn functions_on_different_domains_are_unequal_before_values_are_compared() {
         ),
         Ok(false)
     );
-    // a sequence and a function on other integers: TLC answers FALSE either way, but which
-    // object is the receiver can decide it for other keys, so the core declines the pair
-    assert!(matches!(
+    assert_eq!(
         eq(
             seq(vec![s("x"), int(3)]),
             func(vec![(int(1), int(1)), (int(3), int(3))])
         ),
-        Err(RtError::Decline(_))
-    ));
+        Ok(false)
+    );
     // on one domain, values whose kinds clash raise TLC's error whichever is the receiver
     assert!(matches!(
         eq(rec(vec![("a", int(1))]), rec(vec![("a", s("bad"))])),
@@ -468,35 +452,46 @@ fn strings_are_sequences_to_len_tail_subseq_and_concat() {
 }
 
 #[test]
-fn a_collection_of_members_that_do_not_all_compare_is_declined() {
+fn members_are_found_among_values_that_do_not_all_compare() {
     let a = InternArena::new();
-    // the untyped z compares with every member, but a_1 and 1 do not compare, so no order of
-    // the set is proven TLC's: the set is declined rather than sorted by a search that might
-    // skip the pair TLC compares
+    // the untyped z sorts before 1 and after a_2 by name, so the set is sorted though a_1
+    // and 1 do not compare
     let mixed = vec![m("a_1"), m("a_2"), m("z"), int(1), int(2), int(3)];
+    let set_h = h(&a, set(mixed.clone()));
+    for x in &mixed {
+        assert_eq!(a.rt_mem(h(&a, x.clone()), set_h), Ok(true), "{x:?}");
+    }
     assert!(matches!(
-        a.intern(&set(mixed.clone())),
-        Err(RtError::Decline(Decline::Mixed { .. }))
+        a.rt_mem(h(&a, m("a_3")), set_h),
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
     ));
-    assert!(matches!(
-        a.intern(&func(
+    let f = h(
+        &a,
+        func(
             mixed
                 .iter()
                 .cloned()
                 .zip(ints(&[10, 20, 30, 40, 50, 60]))
                 .collect(),
-        )),
-        Err(RtError::Decline(Decline::Mixed { .. }))
-    ));
-    // typed model values of one type with an untyped one join, so membership is proven
+        ),
+    );
+    assert_eq!(a.rt_apply(f, h(&a, m("a_1"))), a.intern_int(10));
+    assert_eq!(a.rt_apply(f, h(&a, int(3))), a.intern_int(60));
+    let sub = h(&a, set(vec![m("a_1"), m("z"), int(2)]));
+    assert_eq!(a.rt_is_subseteq(sub, set_h), Ok(true));
+}
+
+#[test]
+fn typed_model_values_are_found_beside_an_untyped_one() {
+    let a = InternArena::new();
     let models = h(&a, set(vec![m("a_1"), m("a_2"), m("z")]));
     assert_eq!(a.rt_mem(h(&a, m("a_2")), models), Ok(true));
     assert_eq!(a.rt_mem(h(&a, m("a_3")), models), Ok(false));
     assert_eq!(a.rt_mem(h(&a, m("y")), models), Ok(false));
-    // an integer does not join a typed model value, so testing it is declined
+    // TLC halves the sorted set at `a_2`, which an integer does not compare with
     assert!(matches!(
         a.rt_mem(h(&a, int(1)), models),
-        Err(RtError::Decline(Decline::Incomparable { .. }))
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
     ));
     let sub = h(&a, set(vec![m("a_1"), m("z")]));
     assert_eq!(a.rt_is_subseteq(sub, models), Ok(true));
@@ -643,7 +638,7 @@ fn set_operators() {
     assert_eq!(a.rt_is_subseteq(a.empty_set(), x), Ok(true));
     assert!(matches!(
         a.rt_is_subseteq(x, h(&a, set(vec![s("a")]))),
-        Err(RtError::Decline(_))
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
     ));
     let sub = a.rt_subset(x).unwrap();
     assert_eq!(a.rt_cardinality(sub), Ok(8));

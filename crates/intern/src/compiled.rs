@@ -511,6 +511,9 @@ macro_rules! arena_reader {
 mod tests {
     use super::*;
 
+    /// Every class TLC may hold an operand in
+    const ANY: u32 = warpspec_value::canon::Held::ANY.bits();
+
     #[derive(Default)]
     struct Text(String);
 
@@ -547,7 +550,7 @@ mod tests {
         a.vec_push(v, two);
         a.vec_push(v, one);
         a.vec_push(v, two);
-        let (s, ok) = a.set_of_vec(v);
+        let (s, ok) = a.set_of_vec(v, ANY);
         assert!(ok);
         assert_eq!(a.members(s), ((s, 2), true));
         assert_eq!([a.at(s, 0), a.at(s, 1), a.at(s, 2)], [one, two, FAILED]);
@@ -597,7 +600,7 @@ mod tests {
             let v = arena.vec_new();
             arena.vec_push(v, x);
             arena.vec_push(v, y);
-            assert!(arena.set_of_vec(v).1);
+            assert!(arena.set_of_vec(v, ANY).1);
         };
         make_set(a1, a1);
         make_set(a1, z);
@@ -638,7 +641,7 @@ mod tests {
         let v = arena.vec_new();
         arena.vec_push(v, z);
         arena.vec_push(v, a);
-        assert_eq!(arena.set_of_vec(v), (names, true));
+        assert_eq!(arena.set_of_vec(v, ANY), (names, true));
         assert_eq!([arena.at(names, 0), arena.at(names, 1)], [z, a]);
         assert_eq!(arena.single(z, names), (record, true));
         assert_eq!(arena.field(record, field), (names, true));
@@ -661,7 +664,7 @@ mod tests {
         };
         assert_eq!(a.get().intern_int(2), Err(RtError::Stop(full.clone())));
         assert_eq!(a.int(2), (FAILED, false));
-        assert_eq!(a.eq(FAILED, FAILED), (false, false));
+        assert_eq!(a.eq(FAILED, FAILED, ANY), (false, false));
         assert_eq!(a.append(a.get().empty_seq().raw(), FAILED), (FAILED, false));
         assert_eq!(a.int(1), (one, true));
         assert_eq!(a.get().len(), 5);
@@ -786,7 +789,7 @@ mod tests {
             assert_eq!(a.try_visit(raw, &mut t), Err(bad.clone()));
             assert_eq!(t.0, "");
             assert_eq!(a.unanswered(), Some(&Unanswered::InvalidHandle(h)));
-            assert_eq!(a.eq(raw, raw), (false, false));
+            assert_eq!(a.eq(raw, raw, ANY), (false, false));
             assert_eq!(a.mem_lazy(raw, 0), (false, false));
             assert_eq!(a.orbit_ok(raw), (false, false));
             assert_eq!(a.permute(raw, 0), FAILED);
