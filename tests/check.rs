@@ -11890,9 +11890,9 @@ fn dump_dot_and_coverage_match_tlc() {
         /// TLC 2026.11.28's `-workers 1 -dump dot,actionlabels` of the same model
         oracle: &'static str,
         exit: i32,
-        /// TLC's `-coverage` rows (distinct:generated), with an action's disjuncts summed;
-        /// `None` when the run stops early, where TLC's counts include its trace search
-        coverage: Option<&'static [(&'static str, u64, u64)]>,
+        /// TLC's `-coverage` rows (distinct:generated), with an action's disjuncts summed. A run
+        /// that stops early counts the rebuilding of its trace too
+        coverage: &'static [(&'static str, u64, u64)],
         pruned: u64,
     }
     let cases = [
@@ -11900,7 +11900,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Jugs.tla", "tests/specs/JugsTypeOK.cfg"],
             oracle: "jugs-ok",
             exit: 0,
-            coverage: Some(&[
+            coverage: &[
                 ("Init", 1, 1),
                 ("FillSmall", 3, 16),
                 ("FillBig", 3, 16),
@@ -11908,7 +11908,7 @@ fn dump_dot_and_coverage_match_tlc() {
                 ("EmptyBig", 1, 16),
                 ("SmallToBig", 3, 16),
                 ("BigToSmall", 3, 16),
-            ]),
+            ],
             pruned: 0,
         },
         Case {
@@ -11916,14 +11916,14 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Coverage.tla"],
             oracle: "coverage",
             exit: 0,
-            coverage: Some(&[
+            coverage: &[
                 ("Init", 1, 1),
                 ("Inc", 3, 8),
                 ("Dec", 0, 6),
                 ("Flip", 4, 24),
                 ("Wait", 0, 20),
                 ("Stuck", 0, 0),
-            ]),
+            ],
             pruned: 2,
         },
         Case {
@@ -11931,7 +11931,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["corpus/examples/specifications/transaction_commit/TCommit.tla"],
             oracle: "tcommit",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Prepare", 13, 27), ("Decide", 20, 66)]),
+            coverage: &[("Init", 1, 1), ("Prepare", 13, 27), ("Decide", 20, 66)],
             pruned: 0,
         },
         Case {
@@ -11939,7 +11939,15 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Jugs.tla"],
             oracle: "jugs-notsolved",
             exit: 12,
-            coverage: None,
+            coverage: &[
+                ("Init", 3, 3),
+                ("FillSmall", 2, 24),
+                ("FillBig", 3, 24),
+                ("EmptySmall", 1, 20),
+                ("EmptyBig", 1, 18),
+                ("SmallToBig", 3, 18),
+                ("BigToSmall", 3, 18),
+            ],
             pruned: 0,
         },
         Case {
@@ -11947,7 +11955,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Countdown.tla"],
             oracle: "countdown",
             exit: 11,
-            coverage: None,
+            coverage: &[("Init", 3, 3), ("Next", 3, 9)],
             pruned: 0,
         },
         Case {
@@ -11956,7 +11964,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/DivStep.tla"],
             oracle: "divstep",
             exit: 12,
-            coverage: None,
+            coverage: &[("Init", 2, 2), ("Big", 1, 3), ("Div", 0, 0)],
             pruned: 0,
         },
         Case {
@@ -11965,7 +11973,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/MultiLabel.tla"],
             oracle: "multilabel",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("A", 1, 1), ("B", 0, 3)]),
+            coverage: &[("Init", 1, 1), ("A", 1, 1), ("B", 0, 3)],
             pruned: 0,
         },
         Case {
@@ -11973,7 +11981,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/OnlyPruned.tla"],
             oracle: "onlypruned",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Next", 0, 1)]),
+            coverage: &[("Init", 1, 1), ("Next", 0, 1)],
             pruned: 1,
         },
         Case {
@@ -11981,7 +11989,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/InitRank.tla"],
             oracle: "initrank",
             exit: 0,
-            coverage: Some(&[("Init", 2, 2), ("Next", 1, 1)]),
+            coverage: &[("Init", 2, 2), ("Next", 1, 1)],
             pruned: 0,
         },
         Case {
@@ -11989,7 +11997,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/InitRank.tla", "tests/specs/InitRankDead.cfg"],
             oracle: "initrank-dead",
             exit: 11,
-            coverage: None,
+            coverage: &[("Init", 4, 4), ("Next", 0, 0)],
             pruned: 0,
         },
         Case {
@@ -11998,7 +12006,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/MissingAction.tla"],
             oracle: "missingaction",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Stay", 0, 1), ("Unused", 0, 0)]),
+            coverage: &[("Init", 1, 1), ("Stay", 0, 1), ("Unused", 0, 0)],
             pruned: 0,
         },
     ];
@@ -12044,23 +12052,18 @@ fn dump_dot_and_coverage_match_tlc() {
         );
 
         let rows = coverage_rows(&v);
-        assert_eq!(rows[0].0, "Init", "{}", c.oracle);
-        if let Some(want) = c.coverage {
-            let want: Vec<(String, u64, u64)> = want
-                .iter()
-                .map(|&(a, d, g)| (a.to_string(), d, g))
-                .collect();
-            assert_eq!(rows, want, "{}", c.oracle);
-            assert_eq!(v["coverage_constraint_pruned"], c.pruned, "{}", c.oracle);
+        let want: Vec<(String, u64, u64)> = (c.coverage.iter())
+            .map(|&(a, d, g)| (a.to_string(), d, g))
+            .collect();
+        assert_eq!(rows, want, "{}", c.oracle);
+        assert_eq!(v["coverage_constraint_pruned"], c.pruned, "{}", c.oracle);
+        if c.exit == 0 {
             let (distinct, generated, _) = counts(&v);
             assert_eq!(rows.iter().map(|r| r.1).sum::<u64>(), distinct);
             assert_eq!(rows.iter().map(|r| r.2).sum::<u64>(), generated);
-        } else if c.exit != 75 {
-            assert!(
-                !v["trace"].as_array().expect("a trace").is_empty(),
-                "{}",
-                c.oracle
-            );
+        } else {
+            let trace = v["trace"].as_array().expect("a trace");
+            assert!(!trace.is_empty(), "{}", c.oracle);
         }
     }
 
@@ -12078,7 +12081,8 @@ fn dump_dot_and_coverage_match_tlc() {
     ]);
     assert_eq!(out.status.code(), Some(12));
     let v = json(&out);
-    assert_eq!(coverage_rows(&v)[1], ("Next".to_string(), 1, 1));
+    // TLC generates the three copies again each time it rebuilds the trace
+    assert_eq!(coverage_rows(&v)[1], ("Next".to_string(), 1, 7));
     let g = parse_dot(&std::fs::read_to_string(&dot).expect("the dump"));
     assert_eq!(
         g.edges,
@@ -12207,10 +12211,11 @@ fn dump_dot_and_coverage_match_tlc() {
     // a run that ends in an error still reports what it explored: a step that fails to
     // evaluate stops LiveDiv's search before any state is new, and Prop's conjunct fails to
     // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too
-    for (spec, extra, code, next, graph) in [
+    // TLC counts Init again where it rebuilds a trace, and Next where it replays the error
+    for (spec, extra, code, init, next, graph) in [
         // Next's division by zero, the Integers module's error, exits 255 as in TLC
-        ("LiveDiv", &["--skip-liveness"][..], 255, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 14, (0, 1), (1, 1)),
+        ("LiveDiv", &["--skip-liveness"][..], 255, 2, (0, 0), (1, 0)),
+        ("LiveAssert", &[][..], 14, 1, (0, 5), (1, 1)),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         let mut args = vec![
@@ -12229,7 +12234,7 @@ fn dump_dot_and_coverage_match_tlc() {
         assert_eq!(
             coverage_rows(&v),
             [
-                ("Init".to_string(), 1, 1),
+                ("Init".to_string(), init, init),
                 ("Next".to_string(), next.0, next.1)
             ],
             "{spec}"
