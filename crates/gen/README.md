@@ -6,6 +6,8 @@ Cranelift JIT, the rustc runner, the LIR interpreter, Metal and CUDA.
 What it cannot compile as TLC behaves it declines with a typed reason, and another engine checks
 the model. It never changes an answer to compile more.
 
+This is a library. `warpspec gen` writes what it compiles to files.
+
 ## Entry points
 
 | Call | Owner | Gives |

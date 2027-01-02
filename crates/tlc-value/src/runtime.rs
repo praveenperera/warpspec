@@ -49,7 +49,7 @@ pub enum Normalization {
     Normalized,
 }
 
-impl<T> crate::Items<(Value, T)> {
+impl crate::Items<(Value, Value)> {
     // comparing keys while sorting a domain also normalizes the keys themselves
     fn normalize_keys(&self, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
         if let Some(f) = self.order().sort_fault() {
@@ -191,7 +191,7 @@ impl Value {
     /// canonical fields for lookup and hashing: [`Order::Written`] unless they are given in
     /// TLC's order of their names already
     pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
-        Self::ordered_record(fields, b, |slots| {
+        Self::ordered_record(fields, b, |slots, _| {
             if slots.is_identity() {
                 Order::Sorted
             } else {
@@ -200,10 +200,27 @@ impl Value {
         })
     }
 
+    /// [`Self::insertion_record`] for a record whose names TLC's Java holds in the array
+    /// `names` with those of other records. Once one of those was normalized, the names are
+    /// sorted under the new record too, whose values keep the order `fields` gives them
+    pub fn sharing_record(
+        fields: Vec<(crate::Atom, Self)>,
+        names: &crate::order::SharedNames,
+        b: Budget<'_>,
+    ) -> R<Self> {
+        Self::ordered_record(fields, b, |slots, sorted| {
+            if slots.is_identity() {
+                Order::Sorted
+            } else {
+                Order::written_sharing(slots, sorted, names)
+            }
+        })
+    }
+
     fn ordered_record(
         fields: Vec<(crate::Atom, Self)>,
         b: Budget<'_>,
-        order: impl FnOnce(Slots) -> Order,
+        order: impl FnOnce(Slots, &[(crate::Atom, Self)]) -> Order,
     ) -> R<Self> {
         if fields.len() <= 1 {
             return Ok(Self::Rec(
@@ -220,12 +237,9 @@ impl Value {
             return Err(Fault::unsupported("duplicate record fields"));
         }
         let slots = Slots::invert(&indices, b)?;
-        let sorted = b.entries_from(
-            fields.len(),
-            indices.into_iter().map(|i| fields[i].clone()),
-            order(slots),
-        )?;
-        Ok(Self::Rec(sorted, RecordForm::Record))
+        let sorted = b.collect(indices.into_iter().map(|i| fields[i].clone()))?;
+        let order = order(slots, &sorted);
+        Ok(Self::Rec(b.entries(sorted, order)?, RecordForm::Record))
     }
 
     /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
@@ -328,7 +342,7 @@ impl Value {
         }
         match self {
             Self::Set(xs) | Self::Seq(xs, _) => xs.iter().any(Self::contains_mutable_order),
-            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.contains_mutable_order()),
+            Self::Rec(fs, _) => fs.stored().iter().any(|(_, v)| v.contains_mutable_order()),
             Self::Fun(kv, _) => kv
                 .iter()
                 .any(|(k, v)| k.contains_mutable_order() || v.contains_mutable_order()),
@@ -376,7 +390,10 @@ impl Value {
         match self {
             Self::Set(_) | Self::Lazy(_) => self.contains_mutable_order(),
             Self::Seq(xs, _) => xs.iter().any(Self::has_shared_mutable_order),
-            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.has_shared_mutable_order()),
+            Self::Rec(fs, _) => fs
+                .stored()
+                .iter()
+                .any(|(_, v)| v.has_shared_mutable_order()),
             Self::Fun(kv, _) => kv.iter().any(|(k, v)| {
                 (kv.len() > 1 && k.contains_mutable_order()) || v.has_shared_mutable_order()
             }),
@@ -393,23 +410,33 @@ impl Value {
         log.try_order(|| self.deep_normalize(b.with_mutable_order().with_order_log(log)))
     }
 
-    /// Render a normalized copy without publishing changes to the original function order
+    /// Renders the copy TLC prints, `deepCopy()` then `deepNormalize()`. A tuple, record or
+    /// function is a new object there, so its own order stays as it was. A set is the same
+    /// object, so what it holds stays normalized, for every holder
     pub fn with_print_copy<T>(
         &self,
         b: Budget<'_>,
         render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
     ) -> R<T> {
-        let log = OrderLog::default();
         let copy_b = if self.has_shared_mutable_order() {
-            b.with_order_log(&log)
+            b
         } else {
-            b.with_mutable_order().with_order_log(&log)
+            b.with_mutable_order()
         };
-        log.isolated(|| {
-            let copy = self.copy_for(CopyMode::Print, copy_b)?;
-            copy.deep_normalize(copy_b)?;
-            render(&copy, copy_b)
-        })
+        let copy = self.copy_for(CopyMode::Print, copy_b)?;
+        copy.deep_normalize(copy_b)?;
+        render(&copy, copy_b)
+    }
+
+    /// Compares through a normalized copy where TLC compares nothing, so every order the
+    /// copy or `compare` settles is undone
+    pub fn with_undone_copy<T>(
+        &self,
+        b: Budget<'_>,
+        compare: impl FnOnce(&Self, Budget<'_>) -> R<T>,
+    ) -> R<T> {
+        let log = OrderLog::default();
+        log.isolated(|| self.with_print_copy(b.with_order_log(&log), compare))
     }
 
     /// Read stored entries without publishing the conversion to the search.
@@ -440,7 +467,7 @@ impl Value {
                 }
             }
             Self::Seq(xs, _) | Self::Set(xs) => xs.iter().try_for_each(visit)?,
-            Self::Rec(fs, _) => fs.iter().try_for_each(|(_, v)| visit(v))?,
+            Self::Rec(fs, _) => fs.stored().iter().try_for_each(|(_, v)| visit(v))?,
             Self::Fun(kv, _) => kv.iter().try_for_each(|(k, v)| {
                 visit(k)?;
                 visit(v)
@@ -528,7 +555,8 @@ impl Value {
             Self::Rec(fs, form) => Self::Rec(
                 fs.updated(
                     b.try_collect(
-                        fs.iter()
+                        fs.stored()
+                            .iter()
                             .map(|(n, v)| Ok((n.clone(), v.copy_for(mode, b)?))),
                     )?,
                     b,

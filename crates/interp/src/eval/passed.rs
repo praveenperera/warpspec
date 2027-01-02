@@ -139,7 +139,7 @@ impl Kept {
 fn parts(v: &Value) -> usize {
     1 + match v {
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().map(parts).sum(),
-        Value::Rec(fs, _) => fs.iter().map(|(_, x)| parts(x)).sum(),
+        Value::Rec(fs, _) => fs.stored().iter().map(|(_, x)| parts(x)).sum(),
         Value::Fun(kv, _) => kv.iter().map(|(k, x)| parts(k) + parts(x)).sum(),
         Value::Bool(_)
         | Value::Int(_)

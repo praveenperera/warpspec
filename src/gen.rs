@@ -22,18 +22,12 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
     let pinned = crate::install::Pinned::acquire()?;
     let root = cache::root(args.cache_dir)?;
     let options = Options {
-        integers: warpspec_interp::IntegerPolicy::from_tlc_flag(args.tlc_ints),
+        integers: warpspec_interp::IntegerPolicy::from_tlc_flag(args.limits.tlc_ints),
         libs: args.libs,
         skip_liveness: args.skip_liveness,
         ..Default::default()
     };
-    let flags = CompileOptions {
-        int_bits: args.int_bits,
-        seq_words: args.seq_words,
-        set_cap: args.set_cap,
-        seq_cap_room: args.seq_cap_room,
-        ..CompileOptions::default()
-    };
+    let flags = CompileOptions::from(args.limits);
     // startup is the only reader of the spec and cfg, either of which may be a pipe, so the key
     // hashes what it read
     let (snap, sources) = startup(
@@ -144,12 +138,6 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         let m = package
             .lir()
             .ok_or_else(|| eyre!("expected a verdict module"))?;
-        if let Some(limit) = args.max_temps.filter(|n| *n != 0) {
-            let temps = m
-                .all_funcs()
-                .fold(0u64, |n, f| n.saturating_add(f.locals.len() as u64));
-            ensure!(temps <= limit, "generated temporaries exceed --max-temps");
-        }
         ensure!(
             package.startup() == input.identity,
             "cache input does not identify the verdict package"
@@ -171,15 +159,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         };
         for t in targets {
             let (ext, bytes, target_key) = match t {
-                Target::Rust => {
-                    ensure!(
-                        !args.max_code_mb.is_some_and(
-                            |n| n != 0 && rust.len() as u64 > n.saturating_mul(1 << 20)
-                        ),
-                        "generated Rust exceeds --max-code-mb"
-                    );
-                    ("rs", rust.as_bytes().to_vec(), &package_key)
-                }
+                Target::Rust => ("rs", rust.as_bytes().to_vec(), &package_key),
                 Target::Lir | Target::GpuLir => (
                     "gpu.lir",
                     wire::to_string(m.module(), &rust)?.into_bytes(),

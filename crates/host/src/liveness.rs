@@ -62,8 +62,8 @@ impl LiveSpill {
     /// settles its graph's in [`crate::Storage::resolve`]
     pub fn standalone(dir: Option<std::path::PathBuf>) -> Result<Self> {
         let ram = match std::env::var("WARPSPEC_LIVE_SPILL_RAM") {
-            Ok(v) => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => crate::storage::graph_alone(crate::memory::MemorySnapshot::capture()),
+            Ok(v) if !v.trim().is_empty() => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
+            Ok(_) | Err(std::env::VarError::NotPresent) => crate::storage::graph_alone(crate::memory::MemorySnapshot::capture()),
             Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
         };
         Ok(Self { dir: dir.unwrap_or_else(|| crate::storage::spill_dir(None)), ram })

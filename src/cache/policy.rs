@@ -68,11 +68,14 @@ impl Limits {
     }
 
     pub(crate) fn environment() -> Result<Self> {
-        let get =
-            |key| crate::request::env_cache_limit(&|k| env::var_os(k), key).map_err(|e| eyre!(e));
+        use crate::request::settings::{Setting, read_cache_limit};
+
+        let get = |setting| {
+            read_cache_limit(setting, &|k| env::var_os(k)).map_err(|e| eyre!(e.to_string()))
+        };
         Ok(Self::new(
-            get("WARPSPEC_CACHE_MAX")?,
-            get("WARPSPEC_CODE_CACHE_MAX")?,
+            get(Setting::CacheMax)?,
+            get(Setting::CodeCacheMax)?,
         ))
     }
 

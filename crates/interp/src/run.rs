@@ -452,7 +452,7 @@ where
             let prog = load(&options)?;
             let host = host_of(grant);
             let out = begin(&prog, &host, limits, stack, walk, run)?;
-            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            prog.check_order().map_err(Stop::Unsupported)?;
             Ok(out)
         },
         |stop| stop,
@@ -1196,10 +1196,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         exit: BoundClaim<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         if exit.made_strings == MadeStrings::Some {
-            self.prog
-                .interner
-                .check_order()
-                .map_err(Stop::Unsupported)?;
+            self.prog.check_order().map_err(Stop::Unsupported)?;
         }
         self.complete(SearchInput::Compiled(exit.evidence), |_| {})
     }

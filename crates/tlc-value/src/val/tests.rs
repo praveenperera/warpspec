@@ -117,6 +117,17 @@ fn immutable_order_refuses_observable_normalization() {
     .unwrap();
     assert!(r.force(imm).unwrap_err().is_refusal());
     assert_eq!(r.to_tla_string(imm).unwrap(), "[b |-> 1, a |-> 2]");
+
+    // the copy of a tuple copies the record, while a set is the same object in the copy, so
+    // printing it sorts the record for good. A comparison TLC does not make sorts nothing
+    let text = |v: &Value| v.to_tla_string(B).unwrap();
+    let held = |r: &Value| Value::Set(Items::small(vec![r.clone()]));
+    let tuple = Value::Seq(Items::small(vec![r.clone()]), Dom::Tuple);
+    tuple.with_print_copy(B, |_, _| Ok(())).unwrap();
+    held(&r).with_undone_copy(B, |_, _| Ok(())).unwrap();
+    assert_eq!(text(&r), "[b |-> 1, a |-> 2]");
+    held(&r).with_print_copy(B, |_, _| Ok(())).unwrap();
+    assert_eq!(text(&r), "[a |-> 2, b |-> 1]");
 }
 
 #[test]

@@ -29,7 +29,7 @@ use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::init::InitReplay;
 use crate::check::recovery::render::Head;
 use crate::check::report::Trace;
-use crate::check::search::Search;
+use crate::check::search::{RowCounts, Search};
 use crate::check::store::Admitted;
 use crate::check::verdict::{
     CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
@@ -621,7 +621,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let name = name.clone();
                         let passed = self.evidence.violation(k, &name)?;
                         let f = Failure::Invariant(k, at.clone(), Breach::False);
+                        // the states of Init are counted one by one
+                        self.row = Some(RowCounts {
+                            generated: 0,
+                            queue: level.len() as u64,
+                        });
                         let decision = self.recover(RecoverFrom::Continued(&f, passed))?;
+                        self.row = None;
                         let mut trace = self.render(&self.path(&at), Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         let display = self.take_display();

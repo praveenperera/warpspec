@@ -1,7 +1,7 @@
 //! Spec strings that spell the generator's old stderr control lines: warpspec read the symmetry
 //! liveness mode, notes, `Print` lines, actions, effects and the failure from that stderr, which
 //! carries spec text, so a string could change the verdict. It now reads them from the typed
-//! `--meta-out` record alone
+//! record alone
 
 use serde_json::Value;
 use tempfile::tempdir;

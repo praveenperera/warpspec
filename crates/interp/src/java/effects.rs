@@ -129,6 +129,8 @@ impl<'p> Machine<'p> {
         {
             return refuse("which would run before a write the check holds reaches the disk");
         }
+        // the process must not see an argument no answer may rest on
+        self.prog.check_order().map_err(Fault::unsupported)?;
         Ok((self.host(&op.name(), what)?, grant))
     }
 
@@ -144,7 +146,11 @@ impl<'p> Machine<'p> {
             Context::Running => None,
         };
         match grant {
-            Some(grant) if !self.cancellable() => Ok((self.host(&op.name(), what)?, grant)),
+            Some(grant) if !self.cancellable() => {
+                // nor may a file hold one
+                self.prog.check_order().map_err(Fault::unsupported)?;
+                Ok((self.host(&op.name(), what)?, grant))
+            }
             Some(_) | None => Err(Fault::unsupported(format!(
                 "{} {what}, which cannot run for each state outside ordered evaluation",
                 op.name()

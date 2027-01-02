@@ -886,6 +886,9 @@ pub struct Display<'r, B> {
     trace: FiniteTrace,
     builds: Builds,
     at: At,
+    /// The state the printer threw on, if it did. The schedule goes on over the states after
+    /// it, which TLC neither recovers nor prints, so that a report can still show them
+    threw: Option<usize>,
     rows: B,
     brand: Brand<'r>,
 }
@@ -936,6 +939,7 @@ impl<'r, B: RowSink> Display<'r, B> {
             trace,
             builds,
             at,
+            threw: None,
             rows,
             brand: PhantomData,
         }
@@ -965,8 +969,14 @@ impl<'r, B: RowSink> Display<'r, B> {
         }
     }
 
-    /// The next operation in TLC's order
-    pub fn next(self) -> DisplayNext<'r, B> {
+    /// The next operation in TLC's order, then the states past one the printer threw on, each
+    /// as the search found it
+    pub fn next(mut self) -> DisplayNext<'r, B> {
+        while self.threw.is_some()
+            && let At::Recover(op) = self.at
+        {
+            self.at = self.after_recover(op);
+        }
         match self.at {
             At::Recover(op) => DisplayNext::Recover(PendingRecovery { display: self, op }),
             At::Show(k) => {
@@ -984,12 +994,23 @@ impl<'r, B: RowSink> Display<'r, B> {
                 })
             }
             At::Raw => DisplayNext::Raw(PendingRaw { display: self }),
-            At::Done => DisplayNext::Done(DisplayEnd::Complete(Printed {
-                rows: self.rows,
-                builds: self.builds,
-                trace: self.trace,
-                brand: PhantomData,
-            })),
+            At::Done => DisplayNext::Done(match self.threw {
+                None => DisplayEnd::Complete(Printed {
+                    rows: self.rows,
+                    builds: self.builds,
+                    trace: self.trace,
+                    brand: PhantomData,
+                }),
+                Some(state) => DisplayEnd::Interrupted(
+                    PrintedPrefix {
+                        rows: self.rows,
+                        builds: self.builds,
+                        trace: self.trace,
+                        brand: PhantomData,
+                    },
+                    PrinterFailure::Row { state },
+                ),
+            }),
         }
     }
 
@@ -1039,7 +1060,7 @@ impl<'r, B: RowSink> PendingRecovery<'r, B> {
                     trace: d.trace,
                     brand: PhantomData,
                 },
-                PrinterFailure { op: self.op, kind },
+                PrinterFailure::Recovery { op: self.op, kind },
             )),
             TlcRecoveryEffect::PrintsOther => Err(UnmodeledRecovery(kind)),
         }
@@ -1052,6 +1073,17 @@ impl<'r, B: RowSink> PendingShow<'r, B> {
         self.request
     }
 
+    /// Whether TLC shows this state, rather than having thrown on one before it
+    pub fn printed(&self) -> bool {
+        self.display.threw.is_none()
+    }
+
+    /// The printer threw as it showed the state, whose row for a report is `row`
+    pub fn threw(mut self, row: B::Row) -> Display<'r, B> {
+        self.display.threw.get_or_insert(self.request.state);
+        self.shown(row)
+    }
+
     /// The engine showed the state as `row`, which joins the printed trace
     pub fn shown(mut self, row: B::Row) -> Display<'r, B> {
         self.display.rows.push(row);
@@ -1062,6 +1094,12 @@ impl<'r, B: RowSink> PendingShow<'r, B> {
 }
 
 impl<'r, B: RowSink> PendingRaw<'r, B> {
+    /// The printer threw as it showed the state, whose row for a report is `row`
+    pub fn threw(mut self, row: B::Row) -> Display<'r, B> {
+        self.display.threw = Some(0);
+        self.shown(row)
+    }
+
     /// The engine printed the initial state raw as `row`
     pub fn shown(mut self, row: B::Row) -> Display<'r, B> {
         self.display.rows.push(row);
@@ -1078,7 +1116,8 @@ pub struct Printed<'r, B> {
     brand: Brand<'r>,
 }
 
-/// The rows the printer showed before a failure ended the printing
+/// The rows the printer showed before a failure ended the printing. Where it threw on a row,
+/// that row and those of the states after it follow, which TLC does not print
 pub struct PrintedPrefix<'r, B> {
     rows: B,
     builds: Builds,
@@ -1086,24 +1125,17 @@ pub struct PrintedPrefix<'r, B> {
     brand: Brand<'r>,
 }
 
-/// A recovery failure that ended TLC's printing of the trace, which TLC reports as an
-/// exception and goes on from to the worker's walk
+/// A failure that ended TLC's printing of the trace, which TLC reports as an exception and
+/// goes on from to the worker's walk
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PrinterFailure {
-    op: RecoveryOp,
-    kind: RecoveryFailureKind,
-}
-
-impl PrinterFailure {
-    /// The recovery that failed
-    pub const fn op(&self) -> RecoveryOp {
-        self.op
-    }
-
-    /// How it failed
-    pub const fn kind(&self) -> RecoveryFailureKind {
-        self.kind
-    }
+pub enum PrinterFailure {
+    /// The recovery `op` failed as `kind`
+    Recovery {
+        op: RecoveryOp,
+        kind: RecoveryFailureKind,
+    },
+    /// Java threw as it wrote the state at `state`, which the trace still holds
+    Row { state: usize },
 }
 
 /// A recovery failure on which TLC exits (`System.exit(1)`), running nothing after it
@@ -1123,7 +1155,7 @@ impl ExitFailure {
 pub enum DisplayEnd<'r, B> {
     /// Every state shown
     Complete(Printed<'r, B>),
-    /// A recovery failure ended the printing after these rows
+    /// A failure ended the printing after these rows
     Interrupted(PrintedPrefix<'r, B>, PrinterFailure),
     /// TLC exited in the recovery
     Exited(ExitFailure),
@@ -1309,6 +1341,17 @@ impl<'r, B: RowSink> PendingLassoShow<'r, B> {
 }
 
 impl<'r, B: RowSink> PendingLassoName<'r, B> {
+    /// The rows the printer writes once it named the property
+    pub const fn rows(&self) -> &B {
+        &self.display.rows
+    }
+
+    /// Java threw as the printer wrote one of the rows. The liveness checker has no handler
+    /// that goes on from it, so TLC neither recovers the closing step nor checks anything after
+    pub fn threw(self) -> (B, WitnessEnd<'r, NoValues>) {
+        (self.display.rows, WitnessEnd::NotScheduled)
+    }
+
     /// Whether the trace is a safety-temporal violation's, whose naming TLC's liveness
     /// checker runs over a finite trace rather than a lasso
     pub const fn safety_prefix(&self) -> bool {
@@ -1787,6 +1830,9 @@ pub enum OutputEvent<P> {
     Row,
     /// The printer stopped on the error it prints there, before the worker's walk
     Interrupted,
+    /// The printer threw on the next state. TLC prints neither it nor any after it, whose rows
+    /// follow for a report that shows them
+    Threw,
     /// TLC began its post-search checks: what prints after this the checks print
     Checking,
     /// One check ended
@@ -2146,6 +2192,49 @@ mod tests {
         let (ops, rows) = schedule(two, Some(1));
         assert_eq!(ops, ["S0", "R1"]);
         assert_eq!(rows.0.len(), 1);
+    }
+
+    /// A state the printer throws on ends the recoveries, while the states after it still get
+    /// rows, marked as ones TLC does not print, and the trace ends at that state
+    #[test]
+    fn a_thrown_row_ends_the_recoveries_and_keeps_the_rows() {
+        for (throws_at, ops) in [
+            (0, &["R1", "S0!", "S1", "S2"][..]),
+            (1, &["R1", "S0", "S1!", "S2"]),
+            (2, &["R1", "S0", "S1", "R2", "S2!"]),
+        ] {
+            let three = FiniteTrace::new(3, FiniteEnd::Expanded).unwrap();
+            let mut d = WorkerFailure::new(three).display(Rows::default());
+            let mut seen = Vec::new();
+            let end = loop {
+                match d.next() {
+                    DisplayNext::Recover(r) => {
+                        seen.push(std::format!("R{}", r.op().last()));
+                        d = r.recovered();
+                    }
+                    DisplayNext::Show(s) => {
+                        let (k, paired) = (s.request().state(), s.request().paired());
+                        assert_eq!(s.printed(), k <= throws_at);
+                        seen.push(std::format!(
+                            "S{k}{}",
+                            if k == throws_at { "!" } else { "" }
+                        ));
+                        d = match k == throws_at {
+                            true => s.threw((k, paired, None)),
+                            false => s.shown((k, paired, None)),
+                        };
+                    }
+                    DisplayNext::Raw(_) => panic!("three states"),
+                    DisplayNext::Done(end) => break end,
+                }
+            };
+            assert_eq!(seen, ops);
+            let DisplayEnd::Interrupted(rows, failure) = end else {
+                panic!("a printer that threw")
+            };
+            assert_eq!(rows.rows.0.len(), 3);
+            assert_eq!(failure, PrinterFailure::Row { state: throws_at });
+        }
     }
 
     #[test]

@@ -173,7 +173,7 @@ impl Value {
         {
             return false;
         }
-        fn all<T>(a: &Items<T>, b: &Items<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+        fn all<T: Part>(a: &Items<T>, b: &Items<T>, same: impl Fn(&T, &T) -> bool) -> bool {
             Items::ptr_eq(a, b)
                 || (a.may_equal(b)
                     && a.len() == b.len()
@@ -226,6 +226,12 @@ impl Part for (Atom, Value) {
 
     fn part_needs_fp(&self) -> bool {
         self.1.needs_fingerprint_norm()
+    }
+
+    // a record alone can hold names TLC sorted without its values
+    #[inline]
+    fn read(order: &crate::order::Order) {
+        order.read_fields(None);
     }
 }
 

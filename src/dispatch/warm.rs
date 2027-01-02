@@ -276,6 +276,8 @@ impl<'a> Eligible<'a> {
             // the plan's storage
             storage: _,
             race_policy,
+            // these say how a check runs and shows itself. The report shows their notes
+            settings: _,
         } = r;
         let compiled_may_win = match race_policy {
             RacePolicy::FirstWins | RacePolicy::Named(RaceEngine::Compiled) => true,
@@ -358,6 +360,9 @@ impl<'a> Eligible<'a> {
             // a warm run answers before the interpreter could
             probes: _,
             barred: _,
+            asks_interpreter: _,
+            // `try_run` refuses a graph budget for a temporal check
+            live_spill_ram: _,
             streams_from_interpreter: _,
         } = plan;
         let Storage {

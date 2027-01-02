@@ -52,6 +52,7 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
             OutputEvent::Header
             | OutputEvent::Behavior
             | OutputEvent::Interrupted
+            | OutputEvent::Threw
             | OutputEvent::Checking
             | OutputEvent::Checked => {}
         }

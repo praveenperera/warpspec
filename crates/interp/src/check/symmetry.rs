@@ -141,7 +141,7 @@ impl Permutations {
                 Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
                 Value::Set(xs) => xs.iter().any(|x| self.may_move(x)),
                 Value::Seq(xs, _) => xs.iter().any(|x| self.may_move(x)),
-                Value::Rec(fs, _) => fs.iter().any(|(_, x)| self.may_move(x)),
+                Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| self.may_move(x)),
                 Value::Fun(kv, _) => kv.iter().any(|(k, x)| self.may_move(k) || self.may_move(x)),
                 Value::Lazy(_) | Value::LazyFun(_) => true,
             }
@@ -228,8 +228,12 @@ impl ValShape {
                 Self::Seq(m)
             }
             Value::Rec(fs, _) => {
-                let names: Vec<Atom> = fs.iter().map(|(n, _)| n.clone()).collect();
-                let fields = fs.iter().map(|(n, x)| (n.clone(), Self::of(x))).collect();
+                let names: Vec<Atom> = fs.stored().iter().map(|(n, _)| n.clone()).collect();
+                let fields = fs
+                    .stored()
+                    .iter()
+                    .map(|(n, x)| (n.clone(), Self::of(x)))
+                    .collect();
                 let mut m = BTreeMap::new();
                 m.insert(names, fields);
                 Self::Rec(m)
@@ -339,7 +343,10 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
         Value::Model(_) => !type_changing,
         Value::Set(xs) => !type_changing && !ValShape::all(xs.iter()).bad(),
         Value::Seq(xs, _) => xs.iter().all(|x| value_orbit_safe(x, type_changing)),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| value_orbit_safe(x, type_changing)),
+        Value::Rec(fs, _) => fs
+            .stored()
+            .iter()
+            .all(|(_, x)| value_orbit_safe(x, type_changing)),
         Value::Fun(kv, _) => {
             let keys_move = kv.iter().any(|(k, _)| k.has_model());
             if keys_move && (type_changing || ValShape::all(kv.iter().map(|(_, x)| x)).bad()) {

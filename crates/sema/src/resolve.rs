@@ -15,7 +15,7 @@ mod references;
 
 pub use fresh::{DefScope, FreshScopes, Scope};
 pub use java::{is_java_override_name, java_def_body};
-pub use reads::{read_once, written_operands};
+pub use reads::{names_old_value, read_once, written_operands};
 pub use references::{
     HeldValue, Occurrence, ReferenceError, References, SiteBinding, Target, entry_for,
     root_reference,

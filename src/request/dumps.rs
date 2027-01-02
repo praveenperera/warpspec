@@ -71,15 +71,6 @@ impl Dumps {
         self.command.retain(|c| c.trace_dump().is_none());
     }
 
-    /// The option a search that prints its own traces does not take
-    pub fn trace_flag(&self) -> Option<&'static str> {
-        match self.traces().next().map(|t| &t.format) {
-            Some(TraceFormat::Json) => Some("--dump-trace-json"),
-            Some(TraceFormat::Tla { .. }) => Some("--dump-trace-tla"),
-            None => self.diff_trace.then_some("--diff-trace"),
-        }
-    }
-
     /// Refuses two of these files at one path, which the last writer would overwrite
     pub fn distinct(self) -> Result<Self, String> {
         let resolved = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());

@@ -56,25 +56,11 @@ use crate::report::{
     CompiledCompareOutcome, CompiledCompareSide, Completion, Fallback, Outrun, Tier0CompareOutcome,
     Tier0CompareSide,
 };
+use crate::request::settings::{self, Setting, Tier0};
 use crate::request::{Asked, Backend, Cpu, Request};
 use crate::runner::runtime::Probe;
 
-/// The variable that turns tier 0 off (`off`, `0`, `false` or `no`)
-pub(crate) const ENV: &str = "WARPSPEC_TIER0";
-/// Explicit 3-way race policy override (`first-wins`, `tier0-only`, `compiled-only`, or
-/// `compare-both`); invalid values are rejected explicitly
-pub(crate) const ENV_POLICY: &str = "WARPSPEC_TIER0_POLICY";
-/// The most distinct states a bounded probe keeps
-pub(crate) const ENV_MAX_STATES: &str = "WARPSPEC_TIER0_MAX_STATES";
-/// The probe's head start in milliseconds, and how long a bounded probe searches
-pub(crate) const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
-/// Whether an automatic probe races the native build with no limit: `on` or `off`. Unset, it
-/// races unless [`ENV_MAX_STATES`] or [`ENV_MAX_MS`] asks for a bounded cold check
-pub(crate) const ENV_RACE: &str = "WARPSPEC_TIER0_RACE";
-/// Optional opt-in compile-time ceiling in milliseconds for automatic model compilation while
-/// the probe is still running; unset, `0`, `off`, `none`, `false`, `no` or `unlimited` leaves
-/// compilation unbounded
-pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
+const ENV_POLICY: &str = Setting::Tier0Policy.name();
 
 /// A cold Cranelift check spends roughly 25 to 270 ms compiling before it searches, so a
 /// 25 ms head start lets small specs finish on tier 0 while bounding the wait on fast JIT
@@ -82,25 +68,6 @@ pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 /// caps a bounded probe's memory near 25 MB
 const MAX_STATES: u64 = 25_000;
 const MAX_MS: u64 = 25;
-
-/// The optional opt-in compile-time ceiling read from [`ENV_COMPILE_MAX_MS`], returning `None`
-/// (unbounded) by default or when disabled with `0`, `off`, `none`, `false`, `no` or `unlimited`
-fn compile_ceiling(env: &impl Fn(&str) -> Option<OsString>) -> Option<Duration> {
-    let raw = env(ENV_COMPILE_MAX_MS).and_then(|v| v.into_string().ok())?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "0" | "off" | "none" | "false" | "no" | "unlimited"
-        )
-    {
-        return None;
-    }
-    match trimmed.parse::<u64>() {
-        Ok(0) | Err(_) => None,
-        Ok(ms) => Some(Duration::from_millis(ms)),
-    }
-}
 
 /// The single engine selected when [`RacePolicy::Named`] disables racing
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,40 +100,29 @@ impl RacePolicy {
         }
     }
 
-    /// Parses [`ENV_POLICY`] when set, rejecting any unrecognized value explicitly
-    pub(crate) fn parse_env(
-        env: &impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Option<Self>, String> {
-        let Some(raw) = env(ENV_POLICY) else {
-            return Ok(None);
-        };
-        let text = raw
-            .to_str()
-            .ok_or_else(|| format!("{ENV_POLICY} must be UTF-8"))?
-            .trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
+    /// The policy `text` names
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
         match text.to_ascii_lowercase().as_str() {
-            "first-wins" => Ok(Some(Self::FirstWins)),
-            "tier0-only" => Ok(Some(Self::Named(RaceEngine::Tier0))),
-            "compiled-only" => Ok(Some(Self::Named(RaceEngine::Compiled))),
-            "compare-both" => Ok(Some(Self::CompareBoth)),
+            "first-wins" => Ok(Self::FirstWins),
+            "tier0-only" => Ok(Self::Named(RaceEngine::Tier0)),
+            "compiled-only" => Ok(Self::Named(RaceEngine::Compiled)),
+            "compare-both" => Ok(Self::CompareBoth),
             _ => Err(format!(
-                "{ENV_POLICY}={text:?}: expected first-wins, tier0-only, compiled-only or compare-both"
+                "{text:?} is none of first-wins, tier0-only, compiled-only and compare-both"
             )),
         }
     }
 
-    /// The race policy of the check `asked` for under [`ENV_POLICY`] and legacy [`ENV`], with
+    /// The race policy of the check `asked` for under [`Setting::Tier0Policy`] and `tier0`, with
     /// the backend it leaves. A policy the options cannot keep is refused here, before any engine
     /// is chosen
     pub(crate) fn resolve(
         asked: &Asked<'_>,
+        tier0: Tier0,
         env: &impl Fn(&str) -> Option<OsString>,
     ) -> Result<(Backend, Self), String> {
-        let explicit = Self::parse_env(env)?;
-        let policy = Self::of_backend(asked.backend, explicit, env)?;
+        let explicit = settings::race_policy(env).map_err(|invalid| invalid.to_string())?;
+        let policy = Self::of_backend(asked.backend, explicit, tier0)?;
         match explicit {
             Some(Self::CompareBoth) => {
                 if let Some(unprobed) = Unprobed::of(asked) {
@@ -193,24 +149,12 @@ impl RacePolicy {
         Ok((backend, policy))
     }
 
-    fn of_backend(
-        backend: Backend,
-        explicit: Option<Self>,
-        env: &impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Self, String> {
-        let legacy_off = env(ENV)
-            .and_then(|v| v.into_string().ok())
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "off" | "0" | "false" | "no"
-                )
-            });
+    fn of_backend(backend: Backend, explicit: Option<Self>, tier0: Tier0) -> Result<Self, String> {
         match backend {
             Backend::Cpu(Cpu::Auto) | Backend::Automatic { cpu: Cpu::Auto, .. } => {
                 Ok(match explicit {
                     Some(policy) => policy,
-                    None if legacy_off => Self::Named(RaceEngine::Compiled),
+                    None if tier0.enabled == Some(false) => Self::Named(RaceEngine::Compiled),
                     None => Self::FirstWins,
                 })
             }
@@ -263,7 +207,7 @@ enum Reach {
     Bounded { states: u64, elapsed: Duration },
 }
 
-/// What tier 0 does for a check, read once from its race policy and the environment
+/// What tier 0 does for a check, as its race policy and settings say
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
     head_start: Duration,
@@ -271,8 +215,8 @@ struct Plan {
 }
 
 impl Plan {
-    /// The probe plan for `policy` under the variables `env` reads, none where no probe runs
-    fn of(policy: RacePolicy, env: &impl Fn(&str) -> Option<OsString>) -> Option<Self> {
+    /// The probe plan for `policy` under `settings`, none where no probe runs
+    fn of(policy: RacePolicy, settings: Tier0) -> Option<Self> {
         match policy {
             RacePolicy::Named(_) => None,
             RacePolicy::CompareBoth => Some(Self {
@@ -280,14 +224,13 @@ impl Plan {
                 reach: Reach::Race,
             }),
             RacePolicy::FirstWins => {
-                let text = |key| env(key).and_then(|v| v.into_string().ok());
-                let number = |key| text(key).and_then(|v| v.trim().parse::<u64>().ok());
-                let (states, ms) = (number(ENV_MAX_STATES), number(ENV_MAX_MS));
-                let race = match text(ENV_RACE).as_deref().map(str::trim) {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => states.is_none() && ms.is_none(),
-                };
+                let Tier0 {
+                    enabled: _,
+                    race,
+                    max_states: states,
+                    max_ms: ms,
+                } = settings;
+                let race = race.unwrap_or(states.is_none() && ms.is_none());
                 let head_start = Duration::from_millis(ms.unwrap_or(MAX_MS));
                 let reach = if race {
                     Reach::Race
@@ -480,6 +423,8 @@ pub(crate) struct Starting {
     policy: RacePolicy,
     effects: Arc<CheckEffects>,
     probe: Option<Box<Running>>,
+    /// How long automatic compilation may run while the probe does
+    ceiling: Option<Duration>,
 }
 
 impl Starting {
@@ -489,8 +434,7 @@ impl Starting {
         let mut race = Race::without_probe(&self.effects);
         race.policy = self.policy;
         let deadline = match self.policy {
-            RacePolicy::FirstWins => compile_ceiling(&|key| std::env::var_os(key))
-                .map(|ceiling| Instant::now() + ceiling),
+            RacePolicy::FirstWins => self.ceiling.map(|ceiling| Instant::now() + ceiling),
             RacePolicy::Named(_) | RacePolicy::CompareBoth => None,
         };
         if let (Some(probe), Some(may)) = (self.probe, may) {
@@ -525,6 +469,8 @@ pub(crate) enum Alone {
     Interpreter,
     /// The spec needs what only the compiled search has
     Compiled(NeedsCompiled),
+    /// A temporal check's state graph has a memory budget, which only a compiled search keeps
+    GraphBudget,
 }
 
 impl RacePolicy {
@@ -537,6 +483,9 @@ impl RacePolicy {
                     Alone::Startup => "startup settled the check before either engine searched",
                     Alone::Interpreter => "only the interpreter searches this spec",
                     Alone::Compiled(barred) => barred.why(),
+                    Alone::GraphBudget => {
+                        "only a compiled search keeps the state graph's memory budget"
+                    }
                 };
                 Err(Stop::Unsupported(format!(
                     "{ENV_POLICY}=compare-both cannot compare two engines here: {why}"
@@ -565,7 +514,7 @@ impl Race {
     /// check's own run, which performs its effects through `effects`, loads the spec
     pub(crate) fn begin(r: &Request, admit: bool, effects: &Arc<CheckEffects>) -> Starting {
         let probe = admit
-            .then(|| Plan::of(r.race_policy, &|key| std::env::var_os(key)))
+            .then(|| Plan::of(r.race_policy, r.settings.tier0))
             .flatten()
             .and_then(|plan| Running::start(effects.probe_ledger(), r, plan))
             .map(Box::new);
@@ -573,6 +522,7 @@ impl Race {
             policy: r.race_policy,
             effects: Arc::clone(effects),
             probe,
+            ceiling: r.settings.compile_ceiling,
         }
     }
 
@@ -1348,6 +1298,7 @@ mod tests {
     use crate::dispatch::Engine;
     use crate::dispatch::plan::test_support::may_interpret;
     use crate::request::CudaBackend;
+    use crate::request::settings::{LiveSpillRam, Settings, tests::env};
 
     /// The policy of a plain breadth-first check on `backend`, and the backend it leaves
     fn resolved(
@@ -1361,25 +1312,22 @@ mod tests {
                 storage: &crate::request::Storage {
                     table: crate::request::Table::Growing,
                     spill: None,
-                    live_spill_ram: None,
+                    live_spill_ram: LiveSpillRam::Unset,
                     cache_dir: None,
                 },
                 compile: &warpspec_gen::pipeline::CompileOptions::default(),
                 features: &crate::request::Features::default(),
                 dumps: &crate::request::dumps::Dumps::default(),
             },
+            Settings::read(env).tier0,
             env,
         )
     }
 
-    fn plan(backend: Backend, vars: &[(&str, &str)]) -> Option<Plan> {
-        let env = |key: &str| {
-            vars.iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| OsString::from(v))
-        };
+    fn plan(backend: Backend, vars: &[(Setting, &str)]) -> Option<Plan> {
+        let env = env(vars);
         let (_, policy) = resolved(backend, &env).expect("valid policy");
-        Plan::of(policy, &env)
+        Plan::of(policy, Settings::read(&env).tier0)
     }
 
     #[test]
@@ -1414,11 +1362,17 @@ mod tests {
         }
         assert_eq!(plan(Backend::Gpu { cuda: None }, &[]), None);
         for off in ["off", "0", "FALSE", " no "] {
-            assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, off)]), None);
-            assert_eq!(plan(automatic, &[(ENV, off)]), None);
+            assert_eq!(
+                plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, off)]),
+                None
+            );
+            assert_eq!(plan(automatic, &[(Setting::Tier0, off)]), None);
         }
-        assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, "on")]), racing);
-        assert_eq!(plan(automatic, &[(ENV, "on")]), racing);
+        assert_eq!(
+            plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, "on")]),
+            racing
+        );
+        assert_eq!(plan(automatic, &[(Setting::Tier0, "on")]), racing);
     }
 
     #[test]
@@ -1438,43 +1392,27 @@ mod tests {
             },
         ] {
             assert_eq!(
-                plan(backend, &[(ENV_MAX_STATES, "0")]),
+                plan(backend, &[(Setting::Tier0MaxStates, "0")]),
                 Some(bounded(0, MAX_MS))
             );
             assert_eq!(
-                plan(backend, &[(ENV_MAX_MS, "900")]),
+                plan(backend, &[(Setting::Tier0MaxMs, "900")]),
                 Some(bounded(MAX_STATES, 900))
             );
             assert_eq!(
-                plan(backend, &[(ENV_MAX_STATES, "1"), (ENV_RACE, "on")]),
+                plan(
+                    backend,
+                    &[(Setting::Tier0MaxStates, "1"), (Setting::Tier0Race, "on")]
+                ),
                 Some(Plan {
                     head_start: Duration::from_millis(MAX_MS),
                     reach: Reach::Race,
                 })
             );
             assert_eq!(
-                plan(backend, &[(ENV_RACE, "off")]),
+                plan(backend, &[(Setting::Tier0Race, "off")]),
                 Some(bounded(MAX_STATES, MAX_MS))
             );
-        }
-    }
-
-    #[test]
-    fn compile_ceiling_is_opt_in_and_honors_disable_values() {
-        let ceiling = |raw: Option<&str>| {
-            compile_ceiling(&|key| {
-                (key == ENV_COMPILE_MAX_MS)
-                    .then_some(raw)
-                    .flatten()
-                    .map(OsString::from)
-            })
-        };
-        assert_eq!(ceiling(None), None);
-        assert_eq!(ceiling(Some("   ")), None);
-        assert_eq!(ceiling(Some("2500")), Some(Duration::from_millis(2500)));
-        assert_eq!(ceiling(Some("not-a-number")), None);
-        for off in ["0", "off", "OFF", "none", "false", "no", "unlimited", " 0 "] {
-            assert_eq!(ceiling(Some(off)), None, "{off:?}");
         }
     }
 
@@ -1819,6 +1757,7 @@ mod tests {
                 head_start: Duration::from_millis(MAX_MS),
                 answer,
             })),
+            ceiling: None,
         };
         (
             starting.beside(&loaded(spec, cfg), Some(may_interpret())),
@@ -2216,11 +2155,9 @@ mod tests {
                 .collect();
             move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
         };
-        assert_eq!(RacePolicy::parse_env(&lookup(&[])), Ok(None));
-        assert_eq!(
-            RacePolicy::parse_env(&lookup(&[(ENV_POLICY, "   ")])),
-            Ok(None)
-        );
+        let parse = |vars: &[(&str, &str)]| settings::race_policy(&lookup(vars));
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse(&[(ENV_POLICY, "   ")]), Ok(None));
         for (raw, expected) in [
             ("first-wins", RacePolicy::FirstWins),
             (" FIRST-WINS ", RacePolicy::FirstWins),
@@ -2229,7 +2166,7 @@ mod tests {
             ("compare-both", RacePolicy::CompareBoth),
             ("Compare-Both", RacePolicy::CompareBoth),
         ] {
-            let parsed = RacePolicy::parse_env(&lookup(&[(ENV_POLICY, raw)]));
+            let parsed = parse(&[(ENV_POLICY, raw)]);
             assert_eq!(parsed, Ok(Some(expected)), "{raw:?}");
             // exhaustive check over all 3 policy variants with no wildcard arm
             let wire = match expected {
@@ -2250,9 +2187,8 @@ mod tests {
             "tier0",
             "compiled",
         ] {
-            let err = RacePolicy::parse_env(&lookup(&[(ENV_POLICY, invalid)]))
-                .expect_err("invalid policy must fail");
-            assert!(err.contains(ENV_POLICY), "{invalid}: {err}");
+            let err = parse(&[(ENV_POLICY, invalid)]).expect_err("invalid policy must fail");
+            assert!(err.to_string().contains(ENV_POLICY), "{invalid}: {err}");
         }
     }
 
@@ -2269,7 +2205,7 @@ mod tests {
         let auto_cpu = Backend::Cpu(Cpu::Auto);
         assert_eq!(resolve(auto_cpu, &[]), Ok(RacePolicy::FirstWins));
         assert_eq!(
-            resolve(auto_cpu, &[(ENV, "off")]),
+            resolve(auto_cpu, &[(Setting::Tier0.name(), "off")]),
             Ok(RacePolicy::Named(RaceEngine::Compiled))
         );
         assert_eq!(
@@ -2290,11 +2226,17 @@ mod tests {
         );
         // explicit ENV_POLICY overrides legacy WARPSPEC_TIER0=off
         assert_eq!(
-            resolve(auto_cpu, &[(ENV, "off"), (ENV_POLICY, "compare-both")]),
+            resolve(
+                auto_cpu,
+                &[(Setting::Tier0.name(), "off"), (ENV_POLICY, "compare-both")]
+            ),
             Ok(RacePolicy::CompareBoth)
         );
         assert_eq!(
-            resolve(auto_cpu, &[(ENV, "off"), (ENV_POLICY, "first-wins")]),
+            resolve(
+                auto_cpu,
+                &[(Setting::Tier0.name(), "off"), (ENV_POLICY, "first-wins")]
+            ),
             Ok(RacePolicy::FirstWins)
         );
         // explicit compiled backends map to Named(Compiled) unless compare-both is requested
@@ -2351,7 +2293,7 @@ mod tests {
             RacePolicy::Named(RaceEngine::Compiled),
             RacePolicy::CompareBoth,
         ] {
-            let p = Plan::of(policy, &|_| None);
+            let p = Plan::of(policy, Tier0::default());
             match policy {
                 RacePolicy::FirstWins => assert_eq!(
                     p,

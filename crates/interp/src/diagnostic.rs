@@ -299,7 +299,7 @@ fn formats_without_source(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| formats_without_source(x)),
+        Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| formats_without_source(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .all(|(k, x)| formats_without_source(k) && formats_without_source(x)),

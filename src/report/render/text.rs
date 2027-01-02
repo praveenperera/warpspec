@@ -1,11 +1,13 @@
 //! `warpspec check` for people
 use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
 use crate::dispatch::Path;
-use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
+use crate::report::answer::{Answer, CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
-use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
+use crate::report::transcript::{
+    Behavior, Failure, Item, Message, StopTranscript, TraceRow, diffed_failure,
+};
 use crate::report::{Output, TraceDisplay};
 use std::process::ExitCode;
 use warpspec_abi::check_order::ContinueExitPolicy;
@@ -26,6 +28,7 @@ impl Render for Text<'_> {
         let traced = finished.display == TraceDisplay::Shown
             && (a.alias().is_some() || has_counterexample(a.verdict()) || a.simulation().is_some());
         if let Verdict::Continued(_) = a.verdict() {
+            alias_notices(a);
             self.kinds(finished);
         } else if traced {
             traced_answer(finished);
@@ -81,18 +84,27 @@ impl Render for Text<'_> {
     }
 }
 
+/// What to know of the ALIAS's rows before they are shown
+fn alias_notices(a: &Answer) {
+    let aliased = a.aliased();
+    if let Some(error) = json::alias_error(&aliased) {
+        println!("Error: {error}.");
+    }
+    for warning in json::alias_warnings(&aliased) {
+        println!("Warning: {warning}");
+    }
+}
+
 /// An answer with its counterexample, in TLC's plain wording without its startup messages
 fn traced_answer(finished: &Finished<'_>) {
     let resolved = finished.resolved;
     let a = resolved.answer;
-    for warning in a.alias().map(json::alias_warnings).unwrap_or_default() {
-        println!("Warning: {warning}");
-    }
+    alias_notices(a);
     let plain = tlc::PLAIN;
     // a simulation's error names no initial state, so the state is listed after it
     let mut unnamed = false;
     for item in finished.transcript.items() {
-        match item {
+        match item.told() {
             Item::Print { values, .. } => print(values),
             Item::Message(Message::Failed(failure)) => {
                 pruner(resolved);
@@ -127,11 +139,13 @@ fn traced_answer(finished: &Finished<'_>) {
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
+                | Message::Unwritten { .. }
                 | Message::Walked(_)
                 | Message::Completed
                 | Message::Stack(_)
                 | Message::Outdegree(..),
-            ) => {}
+            )
+            | Item::PastThrow(_) => {}
         }
     }
 }
@@ -161,7 +175,7 @@ impl Text<'_> {
     /// An item of an answer whose counterexample, if any, is one block of text
     fn brief(&self, finished: &Finished<'_>, item: &Item<'_>) {
         let resolved = finished.resolved;
-        match item {
+        match item.told() {
             Item::Print { values, .. } => print(values),
             Item::Message(Message::ComputingInit) => self.depth_first(),
             // what is false beside a temporal property's error is no message of its own
@@ -199,11 +213,13 @@ impl Text<'_> {
                 | Message::LivenessChecked
                 | Message::Found(_)
                 | Message::Unrecovered(_)
+                | Message::Unwritten { .. }
                 | Message::Walked(_)
                 | Message::Completed
                 | Message::Stack(_)
                 | Message::Outdegree(..),
-            ) => {}
+            )
+            | Item::PastThrow(_) => {}
         }
     }
 
@@ -211,15 +227,15 @@ impl Text<'_> {
     fn kinds(&self, finished: &Finished<'_>) {
         for item in finished.transcript.items() {
             if let Item::Message(Message::Found(failures)) = item {
-                self.found(failures, Search::of(finished.resolved.answer.verdict()));
+                self.found(finished.resolved, failures);
             } else {
                 self.brief(finished, item);
             }
         }
     }
 
-    fn found(&self, failures: &[ContinueFailure], search: Search) {
-        let status = match search {
+    fn found(&self, resolved: &Resolved<'_>, failures: &[ContinueFailure]) {
+        let status = match Search::of(resolved.answer.verdict()) {
             Search::Stopped => "stopped",
             Search::Finished => "completed",
         };
@@ -240,7 +256,20 @@ impl Text<'_> {
             } else if display == TraceDisplay::Shown
                 && let Some(t) = &f.trace
             {
-                println!("{}", t.text);
+                let message = continued::message(f, ContinueExitPolicy::RankedPrimary);
+                match (diffed_failure(resolved, f), message) {
+                    (Some(rows), Some(message)) => {
+                        println!("Error: {message}");
+                        tlc::PLAIN.behavior(Behavior::Prefix);
+                        for row in rows {
+                            tlc::PLAIN.row(&TraceRow {
+                                source: None,
+                                ..row
+                            });
+                        }
+                    }
+                    _ => println!("{}", t.text),
+                }
             } else if let Some(message) = continued::message(f, ContinueExitPolicy::RankedPrimary) {
                 println!("Error: {message}");
             }

@@ -2,6 +2,7 @@
 //! of real system states (JSON Lines or JSON array, flat or envelope, full or partial) is a
 //! behavior of a spec, emitting the exact JSON schema that `src/conform.rs` deserializes.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -9,11 +10,11 @@ use std::time::Instant;
 
 use serde_json::{Value as Json, json};
 use warpspec_abi::wire::observe::{
-    Actual, FalsePredicate, LogError, Observation as Obs, RawLog, first_action_note,
-    mixed_violation_note, undecidable_note,
+    Actual, FailedCheck, LogError, Observation as Obs, RawLog, first_action_note,
+    mixed_violation_note, raised_note, temporal_property, undecidable_note,
 };
 
-use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
+use crate::action::{Sink, Succ, enumerate_from, enumerate_init};
 use crate::check::{Breach, Checks, InModel, Limits, Stop, Verdict, first_invariant};
 use crate::early::Known;
 use crate::error::{Fault, R};
@@ -101,7 +102,7 @@ struct Node {
 struct Failed {
     node: usize,
     obs_line: usize,
-    kind: FalsePredicate,
+    kind: FailedCheck,
     name: String,
 }
 
@@ -111,7 +112,7 @@ struct FrontierEntry {
     level: u64,
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    failures: Vec<(FalsePredicate, String)>,
+    failures: Vec<(FailedCheck, String)>,
 }
 
 impl FrontierEntry {
@@ -253,6 +254,17 @@ fn walk<'a>(
 
     let mut notes: Vec<String> = first_action_note(&steps[0]).into_iter().collect();
 
+    // the first error that left out initial states or successors. What was found still shows
+    // that a log conforms, and nothing else follows from it
+    let mut raised: Option<String> = None;
+    let complete = |raised: &Option<String>| match raised {
+        None => Ok(()),
+        Some(why) => Err(ConformStop::Stop(Stop::Unsupported(why.clone()))),
+    };
+    // set where the error is about a state Init or Next gave: TLC cannot fingerprint it, or a
+    // CONSTRAINT raises on an initial state. That stops the run in any case
+    let unprepared = Cell::new(false);
+
     // only the full prepared state can answer observations, even under VIEW or SYMMETRY
     let prepare = |t: Succ<'_>, known: &Known, source: Option<(&[Value], u64)>, level| {
         m.with_levels(level, None, || -> R<Option<Vec<Value>>> {
@@ -263,15 +275,11 @@ fn walk<'a>(
                 .map_err(|(_, f)| f)?
             {
                 InModel::NotBoolean(_, why) => Err(Fault::eval(why.to_string())),
-                InModel::Pruned => {
-                    // a pruned state cannot witness a violation, but TLC still runs its checks
-                    if opts.invariants {
-                        check_predicates(m, &props, source, t.st(), level)?;
-                    }
-                    Ok(None)
-                }
+                // no state of the model, so no behavior a log follows passes through it
+                InModel::Pruned => Ok(None),
                 InModel::Kept => {
-                    let key = fingerprint::state_key(m, prog, &perms, State::Held(t), level)?;
+                    let key = fingerprint::state_key(m, prog, &perms, State::Held(t), level)
+                        .inspect_err(|_| unprepared.set(true))?;
                     Ok(Some(match key.state {
                         Some(state) => state.to_vec(),
                         None => t.iter().cloned().collect(),
@@ -295,7 +303,8 @@ fn walk<'a>(
     m.enter_stage(Stage::Init);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, known: &Known| {
-            let Some(vals) = prepare(t, known, None, 1)? else {
+            let Some(vals) = prepare(t, known, None, 1).inspect_err(|_| unprepared.set(true))?
+            else {
                 return Ok(true);
             };
             let h = hash_state(&vals);
@@ -379,10 +388,14 @@ fn walk<'a>(
     };
     m.enter_stage(Stage::Search);
     if let Err(e) = init_res {
-        return Err(ConformStop::Stop(match e.fault {
-            f if f.is_refusal() => crate::check::stop(f),
-            f => Stop::Unsupported(format!("Init evaluation failed: {}", f.message())),
-        }));
+        if e.fault.is_refusal() {
+            return Err(e.fault.into());
+        }
+        let why = format!("Init evaluation failed: {}", e.fault.message());
+        if unprepared.get() {
+            return Err(ConformStop::Stop(Stop::Unsupported(why)));
+        }
+        raised = Some(why);
     }
     if let Some(why) = limit_stop {
         return Err(ConformStop::Stop(Stop::Limit(why)));
@@ -393,6 +406,7 @@ fn walk<'a>(
     let mut explored: u64 = 0;
 
     if frontier.is_empty() {
+        complete(&raised)?;
         let nearest = rank_init_candidates(
             prog,
             init_missed.as_slice(),
@@ -429,6 +443,7 @@ fn walk<'a>(
 
     let mut frontier_max = frontier.len() as u64;
     if frontier.iter().all(|e| e.clean.is_none()) {
+        complete(&raised)?;
         if let Some(note) = mixed_failures(
             &frontier,
             nodes[frontier[0].rep_node()].line.expect("matched state"),
@@ -678,15 +693,23 @@ fn walk<'a>(
                     Ok(true)
                 };
                 let mut sink = Sink::Succ(&mut emit);
-                if let Err(e) = enumerate_named(m, &src, &mut buf, &mut sink) {
-                    return Err(match e.fault {
-                        f if f.is_refusal() => ConformStop::Stop(crate::check::stop(f)),
-                        f => ConformStop::Stop(Stop::Unsupported(format!(
-                            "action {} raised an error during conformance (incomplete successor expansion): {}",
-                            e.action.as_deref().unwrap_or("Next"),
-                            f.message()
-                        ))),
-                    });
+                let mut action = 0;
+                while let Err((at, e)) = enumerate_from(m, &src, &mut buf, &mut sink, action) {
+                    if e.fault.is_refusal() {
+                        return Err(e.fault.into());
+                    }
+                    let why = format!(
+                        "action {} raised an error during conformance (incomplete successor expansion): {}",
+                        e.action.as_deref().unwrap_or("Next"),
+                        e.fault.message()
+                    );
+                    if unprepared.get() {
+                        return Err(ConformStop::Stop(Stop::Unsupported(why)));
+                    }
+                    raised.get_or_insert(why);
+                    // the actions after it take steps of their own
+                    buf.fill(None);
+                    action = at + 1;
                 }
                 if let Some(why) = limit {
                     return Err(ConformStop::Stop(Stop::Limit(why)));
@@ -750,6 +773,7 @@ fn walk<'a>(
         }
 
         if next_frontier.is_empty() {
+            complete(&raised)?;
             let last_states: Vec<Json> = frontier
                 .iter()
                 .take(opts.nearest)
@@ -808,6 +832,7 @@ fn walk<'a>(
         prev_line = obs.line;
 
         if frontier.iter().all(|e| e.clean.is_none()) {
+            complete(&raised)?;
             if let Some(note) = mixed_failures(
                 &frontier,
                 nodes[frontier[0].rep_node()].line.expect("matched state"),
@@ -846,7 +871,8 @@ fn walk<'a>(
     }
 
     // All observations conformed; note any undecidable checks under partial observations.
-    let mut undecidable: Vec<(FalsePredicate, String)> = Vec::new();
+    notes.extend(raised.as_deref().map(raised_note));
+    let mut undecidable: Vec<(FailedCheck, String)> = Vec::new();
     for fe in frontier.iter() {
         for f in &fe.failures {
             if !undecidable.contains(f) {
@@ -1044,20 +1070,20 @@ impl From<Fault> for ConformStop {
 struct AdvancedPaths {
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    failures: Vec<(FalsePredicate, String)>,
+    failures: Vec<(FailedCheck, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn advance_paths(
     src_clean: Option<usize>,
     src_violated: Option<&(usize, Failed)>,
-    src_failures: &[(FalsePredicate, String)],
+    src_failures: &[(FailedCheck, String)],
     state: &[Value],
     action: &str,
     call: Option<String>,
     node_line: Option<usize>,
     obs_line: usize,
-    step_fail: Option<(FalsePredicate, String)>,
+    step_fail: Option<(FailedCheck, String)>,
     nodes: &mut BudgetedVec<Node>,
     gate: Option<&Gate>,
 ) -> Result<AdvancedPaths, Fault> {
@@ -1127,24 +1153,34 @@ fn check_predicates<'p>(
     source: Option<(&[Value], u64)>,
     state: St<'_>,
     level: u64,
-) -> R<Option<(FalsePredicate, String)>> {
+) -> R<Option<(FailedCheck, String)>> {
     m.with_levels(level, None, || {
         let failed = |kind, name: &str, breach| match breach {
             Breach::False => Ok(Some((kind, name.to_owned()))),
-            Breach::Error { message, .. } => Err(Fault::eval(message.to_string())),
+            Breach::Error { .. } => {
+                let kind = match kind {
+                    FailedCheck::Invariant | FailedCheck::InvariantError => {
+                        FailedCheck::InvariantError
+                    }
+                    FailedCheck::Initial | FailedCheck::Action | FailedCheck::PropertyError => {
+                        FailedCheck::PropertyError
+                    }
+                };
+                Ok(Some((kind, name.to_owned())))
+            }
         };
         if let Some((i, breach)) = first_invariant(m, props, state)? {
-            return failed(FalsePredicate::Invariant, &props.invariants[i].name, breach);
+            return failed(FailedCheck::Invariant, &props.invariants[i].name, breach);
         }
         match source {
             None => {
                 if let Some((i, breach)) = m.init_properties(props, state)? {
-                    return failed(FalsePredicate::Initial, &props.init_props[i].name, breach);
+                    return failed(FailedCheck::Initial, &props.init_props[i].name, breach);
                 }
             }
             Some((parent, level)) => {
                 if let Some((i, breach)) = m.action_properties(props, parent, state, level)? {
-                    return failed(FalsePredicate::Action, &props.action_props[i].name, breach);
+                    return failed(FailedCheck::Action, &props.action_props[i].name, breach);
                 }
             }
         }
@@ -1157,23 +1193,32 @@ fn check_init_state<'p>(
     props: &crate::startup::ResolvedChecks<'p>,
     temporal_plan: Option<&crate::live::Plan<'p>>,
     state: &[Value],
-) -> R<Option<(FalsePredicate, String)>> {
+) -> R<Option<(FailedCheck, String)>> {
     m.with_levels(1, None, || {
-        // TLC adds the initial state to the tableau before the safety checks
-        if let Some(plan) = temporal_plan {
-            for &i in &plan.tableau_atoms {
-                crate::live::eval_state_raw(m, &plan.state[i], state)?;
+        // the property of the first of `atoms` whose evaluation raises an error TLC raises too
+        let raises = |plan: &crate::live::Plan<'p>, atoms: &[usize]| {
+            for &i in atoms {
+                let atom = &plan.state[i];
+                if let Err(fault) = crate::live::eval_state_raw(m, atom, state) {
+                    Breach::raised(fault)?;
+                    let property = atom.label.split(':').next().unwrap_or(&atom.label);
+                    let name = temporal_property(property);
+                    return Ok(Some((FailedCheck::PropertyError, name)));
+                }
             }
+            Ok::<_, Fault>(None)
+        };
+        // TLC adds the initial state to the tableau before the safety checks
+        if let Some(plan) = temporal_plan
+            && let Some(failed) = raises(plan, &plan.tableau_atoms)?
+        {
+            return Ok(Some(failed));
         }
         let failure = check_predicates(m, props, None, St::Full(state), 1)?;
-        if failure.is_none()
-            && let Some(plan) = temporal_plan
-        {
-            for &i in &plan.source_atoms {
-                crate::live::eval_state_raw(m, &plan.state[i], state)?;
-            }
+        match temporal_plan {
+            Some(plan) if failure.is_none() => raises(plan, &plan.source_atoms),
+            _ => Ok(failure),
         }
-        Ok(failure)
     })
 }
 

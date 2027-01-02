@@ -56,9 +56,6 @@ pub(super) enum Demand {
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
-    /// A Boolean invariant, where a non-boolean result declines or traps because the packed
-    /// invariant error bit cannot claim `NotBoolean` during replay
-    Invariant,
     /// IsInjective distinguishes a record set from its enumerated value.
     Injectivity(ExprId),
 }
@@ -72,9 +69,9 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            (Self::Value | Self::Truth(_), Self::Value) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
+            (Self::Value | Self::Truth(_), Self::Truth(_)) => {
                 self == needed || sorts::of(val) == Sort::Bool
             }
         }
@@ -98,15 +95,6 @@ impl<'a> Spec<'a> {
         // no set a test builds outlives it
         let entries = self.entries;
         let v = self.value_by(e, env, st, Demand::Truth(what));
-        self.entries = entries;
-        v
-    }
-
-    /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
-    /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
-    pub(super) fn invariant_truth(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let entries = self.entries;
-        let v = self.value_by(e, env, st, Demand::Invariant);
         self.entries = entries;
         v
     }
@@ -342,7 +330,6 @@ impl<'a> Spec<'a> {
         match d {
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
-            Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }
     }
