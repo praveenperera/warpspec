@@ -33,16 +33,22 @@ with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a vari
 members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
 `pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
 
-Pushed up to `2b113a69`: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
-(section 6). Committed here and in test: one length kept through an update, the bound of a part an update narrows, the
+Pushed up to `6b17bf84`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
+(section 6), one length kept through an update, the bound of a part an update narrows, the
 conversion to a set that never has a member, large literals, functions over more than 64 keys, and constant domains.
+
+**The last seven commits were pushed before their suites ended** (`dedfdac1` to `6b17bf84`), to keep the work safe. The
+`warpspec-gen` suites are running on `1711d2a5` without its test row. One test has failed so far,
+`misguess_context_operator_parity`, because `%` of two known integers is exact now and the seeded mutation hits another
+hint. Its row says so now and it passes, with no wrong answer among the mutations. The root, LIR, PTX and Cranelift suites
+have not run on these commits yet, except for the tests named below. In progress: the sorted list (rows 1 and 2).
 
 | Rows | State on forced `jit` |
 | --- | --- |
 | `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry, pushed |
 | 11, 12, 13 | TLC's counts, pushed |
 | 14, 15 | TLC's counts (82/25/9, 227/137/10), pushed |
-| 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, committed, not pushed yet |
+| 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, pushed |
 | 1, 2, 16 | open, see `DESIGN.md` |
 
 Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
@@ -75,8 +81,14 @@ limit lies between its members and that bound. It never reported TLC's error whe
 Universes of 255, 256, 257 and 1,001 new members give TLC's counts on forced `jit`. At 3,999 the node budget refuses
 the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,001 or 3,999.
 
-`RuntimeFcn` (rows 1, 2) spends its time in `Universes::collect`, which compares every temporary's sort with each of
-10,000 keys. It needs the sorted list of section 4.
+`RuntimeFcn` (rows 1, 2) spent its time in `Universes::collect`, which listed the 3,093 keys again for each of 8,039
+temporaries that have one of two function sorts. `6b17bf84` lists them once for each sort. It ends in 10 s now (debug
+build) with "a function too large to compile in the memory a check may take", since each possible key has its own slot.
+The sorted list of section 4 is what it needs.
+
+`[g EXCEPT ![1] = g[2]]` on a function of functions whose domain is read at run time stops with "unsupported construct in
+compiled model", with 64 keys as with 1,000, and did so at `7e32ce302`. TLC and v0.4.0 answer 49/20/7. It is the same rule
+as `FixInSet` below, not a size.
 
 ## Expectations put back
 - `tests/check.rs`: `a_wide_frontier_spills_within_a_byte_budget` runs `WideFan` on `jit` again, plain and spilled, beside the
