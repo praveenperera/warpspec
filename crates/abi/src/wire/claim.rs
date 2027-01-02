@@ -1485,7 +1485,8 @@ pub enum Visit {
 )]
 pub enum Unchecked {
     Exactly(u64),
-    /// The walk left the action at a check that raised, so the replay counts the rest
+    /// The walk left the action at a check that raised. The run that confirms the claim counts
+    /// the rest and makes every effect of the state's expansion, none of which the claim holds
     AtLeast(u64),
 }
 

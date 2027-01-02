@@ -19,9 +19,9 @@ use crate::check::report::{InitCount, Stats, Trace};
 use crate::check::search::Search;
 use crate::check::store::node_id;
 use crate::check::verdict::{CheckError, NextCause, Replay, Verdict};
-use crate::check::witness::{CUT_ACTION, Evidence, ReplayDepth, RowPlan, mismatch, require};
+use crate::check::witness::{Evidence, ReplayDepth, RowPlan, mismatch, require};
 use warpspec_abi::search_counts::DfidCounts;
-use warpspec_abi::wire::claim::{Admission, DfidExit, SearchExit, Visit};
+use warpspec_abi::wire::claim::{Admission, DfidExit, Emission, SearchExit, Visit};
 
 /// Whether the search totals already include the vectors built during replay
 pub(super) enum ReplayCounts {
@@ -70,6 +70,37 @@ impl Batch {
     }
 }
 
+/// What the rows of a claimed depth-first search came to
+pub(super) struct RowTotals {
+    pub(super) generated: u64,
+    pub(super) distinct: u64,
+    /// The depth of the deepest state they found, the initial states' where they found none
+    pub(super) deepest: u64,
+}
+
+impl RowTotals {
+    pub(super) fn of<'a>(rows: impl Iterator<Item = (Visit, &'a [Emission])>) -> R<Self> {
+        let mut totals = Self {
+            generated: 0,
+            distinct: 0,
+            deepest: 1,
+        };
+        for (visit, emissions) in rows {
+            let Visit::Iteration { depth, .. } = visit else {
+                return Err(mismatch());
+            };
+            let new = |e: &&Emission| e.candidate.admission == Admission::New;
+            let found = emissions.iter().filter(new).count() as u64;
+            totals.generated += emissions.len() as u64;
+            totals.distinct += found;
+            if found > 0 {
+                totals.deepest = totals.deepest.max(depth.get() + 1);
+            }
+        }
+        Ok(totals)
+    }
+}
+
 pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
     let SearchExit::Dfid(end) = claim.outcome() else {
         return Err(mismatch());
@@ -83,19 +114,12 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
                 .iter()
                 .filter(|c| c.admission == Admission::New)
                 .count() as u64;
-            let mut deepest = 1;
-            for row in &e.history.rows {
-                let Visit::Iteration { depth, .. } = row.visit else {
-                    return Err(mismatch());
-                };
-                if row
-                    .emissions
-                    .iter()
-                    .any(|e| e.candidate.admission == Admission::New)
-                {
-                    deepest = deepest.max(depth.get() + 1);
-                }
-            }
+            let rows = e
+                .history
+                .rows
+                .iter()
+                .map(|row| (row.visit, &row.emissions[..]));
+            let deepest = RowTotals::of(rows)?.deepest;
             (roots.len() as u64, distinct, deepest)
         }
     };
@@ -203,19 +227,17 @@ impl<E: Evidence> Search<'_, '_, E> {
                 Ok(0) => {}
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
-                    let named = batch
-                        .states()
-                        .into_iter()
-                        .try_for_each(|(_, act)| self.evidence.dropped(act.split()))
-                        .and_then(|()| self.evidence.generated(f.split));
-                    if named.is_err() && self.evidence.cut()? {
-                        return Err(Fault::unsupported(CUT_ACTION));
+                    let superseded = self.evidence.superseded(f.split)?;
+                    if !superseded {
+                        for (_, act) in batch.states() {
+                            self.evidence.dropped(act.split())?;
+                        }
+                        self.evidence.generated(f.split)?;
                     }
-                    named?;
-                    // a generation fault's claim already counts the earlier vectors twice
                     let counts = match self.evidence.row_plan() {
-                        RowPlan::Claimed(_) => ReplayCounts::Included,
-                        RowPlan::Counted => ReplayCounts::AddVectors,
+                        // a generation fault's claim already counts the earlier vectors twice
+                        RowPlan::Claimed(_) if !superseded => ReplayCounts::Included,
+                        RowPlan::Claimed(_) | RowPlan::Counted => ReplayCounts::AddVectors,
                     };
                     let (message, cause) =
                         CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)?;
@@ -233,13 +255,12 @@ impl<E: Evidence> Search<'_, '_, E> {
             }
             let batch = batch.states();
             self.stats.credit(batch.len() as u64)?;
-            let observable = self.exec.steps_observable();
             let mut left = batch.len() as u64;
             for (values, act) in batch {
                 left -= 1;
                 let Some(t) = Succ::complete(&values) else {
                     self.evidence.generated(Some(act.split()))?;
-                    self.evidence.unchecked(left, observable)?;
+                    self.evidence.unchecked(left)?;
                     let message = CheckError::Incomplete(m.incomplete_successor(&values, &act));
                     let failure = Failure::Next(Broken {
                         from: id,
@@ -264,7 +285,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                     &mut fresh,
                 )?;
                 if let Some(f) = fault {
-                    self.evidence.unchecked(left, observable)?;
+                    self.evidence.unchecked(left)?;
                     return fail(self, f, ReplayCounts::AddVectors, &mut buf);
                 }
                 emitted += 1;

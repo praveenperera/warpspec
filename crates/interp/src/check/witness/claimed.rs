@@ -13,6 +13,7 @@ use crate::live::{AtomFault, Expansion, Plan, Violation, WalkedStates};
 use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
+use crate::check::dfid::RowTotals;
 use crate::check::failure::{FailedPart, Failure};
 use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
@@ -25,8 +26,8 @@ use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
 use crate::check::witness::path::ClaimedLasso;
 use crate::check::witness::{
-    CUT_ACTION, ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure,
-    WitnessMismatch, check, mismatch,
+    ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
+    mismatch,
 };
 
 /// The global count never comes from a local node index, even after path-only replay
@@ -114,6 +115,40 @@ impl WireReplay {
             claim::Visit::Iteration { unchecked, .. } => Ok(unchecked),
             claim::Visit::Dequeue => Err(mismatch()),
         }
+    }
+
+    /// Whether the search left its last row at a check that raised, before the last successor of
+    /// the action. The run makes that row's effects, as the search did not come to all of them
+    pub(super) fn cut(&self) -> R<bool> {
+        Ok(match self.last_row()?.visit {
+            claim::Visit::Iteration { unchecked, .. } => {
+                matches!(unchecked, Unchecked::AtLeast(_))
+            }
+            claim::Visit::Dequeue => false,
+        })
+    }
+
+    /// Ends the claim before the action `split`, in which the run found Next raising
+    fn supersede(&mut self, split: u64) -> R<()> {
+        let history = self.history()?;
+        let row = self.last_row()?;
+        let action = row.emissions.get(self.emitted..).ok_or_else(mismatch)?;
+        let same = |o: &claim::Occurrence| u64::from(o.action) == split;
+        check(action.iter().all(|e| same(&e.occurrence)), || {
+            WitnessMismatch::SupersededAction { split }
+        })?;
+        let (emitted, before) = (row.emissions.len(), row.emissions.len() - action.len());
+        let rows = history.rows.split_last().ok_or_else(mismatch)?.1;
+        let whole = rows.iter().map(|row| (row.visit, &row.emissions[..]));
+        let totals = RowTotals::of(whole.chain([(row.visit, &row.emissions[..before])]))?;
+        let init = (self.expected.init)
+            .ok_or_else(|| WitnessMismatch::MissingInitialTotals.into_fault())?;
+        self.expected.generated = init.generated + totals.generated;
+        self.expected.distinct = init.distinct + totals.distinct;
+        self.expected.depth = totals.deepest;
+        self.emitted = emitted;
+        self.superseded = true;
+        Ok(())
     }
 
     pub(super) fn totals(&self) -> ClaimTotals {
@@ -319,18 +354,20 @@ impl Evidence for Claimed {
         self.0.cursor.advance(split).map(drop)
     }
 
-    fn cut(&self) -> R<bool> {
-        Ok(matches!(self.0.left_unchecked()?, Unchecked::AtLeast(_)))
+    fn superseded(&mut self, split: Option<u64>) -> R<bool> {
+        if !self.0.cut()? {
+            return Ok(false);
+        }
+        let split = split.ok_or_else(|| WitnessMismatch::MissingGenerationSplit.into_fault())?;
+        self.0.supersede(split)?;
+        Ok(true)
     }
 
-    fn unchecked(&mut self, count: u64, observable: bool) -> R<()> {
+    fn unchecked(&mut self, count: u64) -> R<()> {
         let claimed = self.0.left_unchecked()?;
         let missed = claimed
             .missed(count)
             .ok_or_else(|| WitnessMismatch::UncheckedCount { claimed, count }.into_fault())?;
-        if missed > 0 && observable {
-            return Err(Fault::unsupported(CUT_ACTION));
-        }
         self.0.expected.generated += missed;
         Ok(())
     }
@@ -647,6 +684,13 @@ impl WireReplay {
     /// Whether the claim stopped at failure `f`
     fn names(&self, s: &Search<'_, '_, Claimed>, f: &Failure) -> R<()> {
         use claim::{ExpansionFault as X, InitFault, InitialCheck as I, SuccessorCheck as S};
+        if self.superseded {
+            let raised = matches!(f, Failure::Next(b) if !b.cause.constraint() && b.cause != NextCause::Incomplete);
+            return check(raised, || WitnessMismatch::FailureMismatch {
+                expected: "next error".into(),
+                actual: describe_failure(s, f),
+            });
+        }
         let (initial, expansion) = match self.terminal()? {
             Terminal::Init(i) => (Some(&i.failure), None),
             Terminal::Expansion { failure, .. } => (None, Some(failure)),

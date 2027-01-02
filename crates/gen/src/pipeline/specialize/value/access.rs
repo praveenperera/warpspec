@@ -9,6 +9,7 @@ use warpspec_value::canon::{Node, OpError, ops};
 use super::super::apply::Constructor as Lambda;
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Callable, Env};
+use super::super::order::WalkOrder;
 use super::super::varying::varies;
 use super::super::{
     Halt, R, Spec, St, decline, members, model_member, sorts, static_bool, static_int, static_str,
@@ -37,7 +38,10 @@ impl<'a> Spec<'a> {
     ) -> R<Evaluated> {
         let id = Some(e.id());
         match application(self.input, e, Entry::Value)? {
-            Application::Kept(v) => self.demanded(CoreVal::Static(v.clone()).into(), d, id),
+            Application::Kept(v) => {
+                let kept = Evaluated::from(CoreVal::Static(v.clone()));
+                self.demanded(kept.walked_as(WalkOrder::Sorted), d, id)
+            }
             Application::Function(f, args) => self.function_entry(f, args, env, st, d, id),
             Application::KeptDomain {
                 op,
@@ -46,7 +50,14 @@ impl<'a> Spec<'a> {
                 body,
             } => self.kept_value((op, owner), (key, body), env, st, d, id),
             Application::Operator(OperatorCall::Global(op, args)) => {
-                self.call(&Callable::Global(op), args, env, st, d)
+                let value = self.call(&Callable::Global(op), args, env, st, d)?;
+                // TLC sorted every set in a value it computed at startup
+                let sorted = args.is_empty()
+                    && matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
+                Ok(match sorted {
+                    true => value.walked_as(WalkOrder::Sorted),
+                    false => value,
+                })
             }
             Application::Operator(OperatorCall::Local(slot, args)) => {
                 self.call_local(slot, args, env, st, d)

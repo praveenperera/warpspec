@@ -63,8 +63,8 @@ pub(crate) use recursion::STACK;
 pub(crate) use recursion::stack_for;
 pub use registers::Draws;
 pub(crate) use registers::{CacheKey, NAMED_PREFIX, Register, Shared};
-pub(crate) use state::Queue;
 pub use state::Stage;
+pub(crate) use state::{Queue, Rehearsal};
 pub(crate) use state_memo::MemoShape;
 pub(crate) use warpspec_sema::evaluation::Defer;
 

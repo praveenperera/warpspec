@@ -8,7 +8,7 @@ use warpspec_abi::wire::claim;
 use crate::action::{Label, NextFault, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Effects, St};
+use crate::eval::{Effects, Rehearsal, St};
 use crate::fingerprint::{State, StateKey};
 use crate::list::List;
 use crate::live::{self, Plan, Recorder, Violation};
@@ -512,6 +512,9 @@ impl Search<'_, '_, Claimed> {
         let id = parent.ok_or_else(|| WitnessMismatch::EmptyStem.into_fault())?;
         let depth = self.nodes[id as usize].level;
         self.start_row(rows.as_ref().and_then(|rows| rows.last()));
+        if self.evidence.0.cut()? {
+            self.m.output.rehearsal.replace(Rehearsal::Kept(Vec::new()));
+        }
         self.stats.generated(depth);
         *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         if let claim::Search::Dfid { bound, .. } = self.evidence.0.claim.request().search {

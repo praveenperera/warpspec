@@ -8,7 +8,7 @@ use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::{ProposedPrints, claim};
 
 use crate::error::{Fault, R};
-use crate::eval::{Deferral, Machine, St};
+use crate::eval::{Deferral, Machine, Rehearsal, St};
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::par;
@@ -88,7 +88,11 @@ impl Lookups {
     }
 
     pub(super) fn verify(self, s: &Search<'_, '_, Claimed>) -> R<()> {
-        if let Some(regs) = &self.done.registers {
+        let made = s.m.output.rehearsal.replace(Rehearsal::Silent);
+        // the registers of a row the run makes itself are its own
+        if let Some(regs) = &self.done.registers
+            && !matches!(made, Rehearsal::Kept(_))
+        {
             check(*regs == *s.m.registers.values.borrow(), || {
                 WitnessMismatch::RegistersMismatch
             })?;
@@ -106,11 +110,15 @@ impl Lookups {
             )?;
             *s.m.seen_states.borrow_mut() = seen;
         }
-        if let Some(left) = s.m.output.proposed.take() {
-            return check(left.len() == 0, || WitnessMismatch::UnmadePrints {
-                count: left.len(),
-            });
-        }
+        let made = match made {
+            Rehearsal::Confirmed(left) => {
+                return check(left.len() == 0, || WitnessMismatch::UnmadePrints {
+                    count: left.len(),
+                });
+            }
+            Rehearsal::Kept(lines) => lines,
+            Rehearsal::Silent => Vec::new(),
+        };
         // only a search that failed in Init printed nothing after it
         let init = matches!(s.evidence.0.terminal()?, Terminal::Init(_));
         let prints = if init {
@@ -119,7 +127,8 @@ impl Lookups {
             self.done.prints.past_init()
         };
         let _accepted = s.m.run_effects();
-        s.m.print_proposed(prints)
+        s.m.print_proposed(prints)?;
+        made.into_iter().try_for_each(|line| s.m.print_line(line))
     }
 }
 
@@ -277,6 +286,8 @@ pub(crate) struct WireReplay {
     pub(in crate::check) emitted: usize,
     pub(super) cursor: Cursor,
     pub(super) admission_fault: Option<AdmissionFault>,
+    /// Whether the run found an error of Next that TLC meets before the failure the claim names
+    pub(super) superseded: bool,
 }
 
 /// A claim whose execution contract matched before decoding any state
@@ -427,6 +438,7 @@ impl WireReplay {
             emitted: 0,
             cursor: Cursor::default(),
             admission_fault: None,
+            superseded: false,
         };
         let terminal = w.terminal()?;
         let history = match terminal {

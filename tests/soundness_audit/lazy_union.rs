@@ -2085,6 +2085,8 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
             None,
         ),
         ("StoredCap", format!("s \\cap {TEST}"), &[one, two], None),
+        // startup sorted `D`, as TLC does every constant definition
+        ("DefCap", format!("D \\cap {TEST}"), &[one, two], None),
         (
             "MapCap",
             format!("{{<<3 - i, 0>> : i \\in 1..2}} \\cap {TEST}"),
@@ -2142,6 +2144,7 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
             name,
             &format!(
                 "---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLES x, s\n\
+                 D == {TWICE}\n\
                  Init == x = <<0,0>> /\\ s = {{<<2,0>>, <<1,0>>}}\n\
                  Next == x = <<0,0>> /\\ {next}\n====\n"
             ),

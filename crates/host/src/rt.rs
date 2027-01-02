@@ -618,6 +618,17 @@ pub(crate) fn start_level(depth: u64) {
     with_owner(|o| o.levels.push((depth, o.lines.len())));
 }
 
+/// `row`, which expands a state for a depth-first search. What it printed goes where `cut` says
+/// that it left an action before its last successor, as the check then makes the row's effects
+pub(crate) fn cut_row<T>(row: impl FnOnce() -> T, cut: impl FnOnce(&T) -> bool) -> T {
+    let before = with_owner(|o| o.lines.len());
+    let row = row();
+    if cut(&row) {
+        with_owner(|o| o.lines.truncate(before));
+    }
+    row
+}
+
 /// Expands a state for a search that takes the checks of a successor as `taking` says, not as the
 /// walk runs them ([`generated`], [`checking`])
 pub(crate) fn expanding<T>(taking: Taking, expand: impl FnOnce() -> T) -> T {

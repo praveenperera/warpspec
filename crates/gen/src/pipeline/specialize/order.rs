@@ -15,7 +15,6 @@ use super::entries::Evaluated;
 use super::env::Env;
 use super::value::{Demand, all_static};
 use super::{Halt, Mode, R, Spec, St};
-use crate::pipeline::analysis::kept;
 use crate::pipeline::core_ir::{CoreVal, SetOp};
 use crate::pipeline::types::DeclineReason;
 
@@ -140,7 +139,6 @@ impl<'a> Spec<'a> {
             ExprKind::Label(x) => return self.named_order(x, env, st),
             ExprKind::Builtin(BuiltinId::Range, _) => true,
             ExprKind::SetFilter(..) => self.form(st, e, env).reduces() == Some(true),
-            ExprKind::Call(op, _) => kept(self.input, *op),
             // TLC sorted the set to fingerprint the state
             ExprKind::Var(_) => {
                 self.input.plan.view.is_none()

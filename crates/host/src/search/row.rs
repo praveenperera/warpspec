@@ -423,7 +423,7 @@ pub(super) fn ordered_row<P: Spec>(
         row: Row { log: RowLog::new(), visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
     };
     match P::meta().runtime {
-        Some(runtime) if expansion.vector.is_some() => crate::rt::expanding(crate::rt::Taking::Later, || {
+        Some(runtime) if expansion.vector.is_some() => crate::rt::cut_row(|| crate::rt::expanding(crate::rt::Taking::Later, || {
             let cuts = runtime.recovery.map_or(&[][..], |fx| fx.through);
             let walked = if cuts.last().is_some_and(|last| *last != 0) {
                 expansion.by_action(cuts, &mut walk)
@@ -435,7 +435,7 @@ pub(super) fn ordered_row<P: Spec>(
                 row.stop = Some(RowStop::Refusal(SHARED_REGISTER));
             }
             row
-        }),
+        }), |row| matches!(row.visit, Visit::Iteration { unchecked: Unchecked::AtLeast(_), .. })),
         Some(_) | None => {
             let walked = expansion.at_once(&mut walk);
             expansion.finish(walked, before)

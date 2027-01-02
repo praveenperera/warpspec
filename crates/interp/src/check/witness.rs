@@ -74,6 +74,9 @@ pub(crate) enum WitnessMismatch {
         claimed: Unchecked,
         count: u64,
     },
+    SupersededAction {
+        split: u64,
+    },
     EmptyExpansionHistory,
     UnsupportedSearchExit,
     ClosingTotalsUnavailable,
@@ -433,6 +436,10 @@ impl fmt::Display for WitnessMismatch {
             Self::UncheckedCount { claimed, count } => write!(
                 f,
                 "the claim leaves {claimed:?} successors of the failing action unchecked where the run leaves {count}"
+            ),
+            Self::SupersededAction { split } => write!(
+                f,
+                "the claim stops in another action than {split}, where the run found Next raising"
             ),
             Self::UnmadePrints { count } => {
                 write!(f, "the claim prints {count} lines the run does not come to")
@@ -833,10 +840,6 @@ impl WitnessMismatch {
     }
 }
 
-/// Why a depth-first claim cannot stand where the search left the failing action's walk early
-pub(super) const CUT_ACTION: &str =
-    "a depth-first action whose effects or errors follow a check that raised";
-
 pub(crate) fn mismatch() -> Fault {
     Fault::Internal(MISMATCH_PREFIX.into())
 }
@@ -938,13 +941,15 @@ pub(super) trait Evidence: Sized {
     /// Passes a successor of the action `split` which a later error of Next left unchecked
     fn dropped(&mut self, split: u64) -> R<()>;
 
-    /// Whether the depth-first search left the failing action's walk before its last successor
-    fn cut(&self) -> R<bool>;
+    /// Whether the depth-first search left the walk of the failing action `split` at a check that
+    /// raised, before Next raised as the run has found. TLC checked none of the action's
+    /// successors then, so the run's error is the search's, and the claim's totals end before the
+    /// action
+    fn superseded(&mut self, split: Option<u64>) -> R<bool>;
 
     /// Checks that the failing action gave `count` successors after the one that failed, and adds
-    /// the ones the depth-first search did not come to. Those may have effects, which it never
-    /// made, where `observable`
-    fn unchecked(&mut self, count: u64, observable: bool) -> R<()>;
+    /// the ones the depth-first search did not come to
+    fn unchecked(&mut self, count: u64) -> R<()>;
 
     /// Checks that an error generating a successor, or a constraint's error on one, was met in
     /// the action `split`
@@ -1064,12 +1069,12 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn cut(&self) -> R<bool> {
+    fn superseded(&mut self, _: Option<u64>) -> R<bool> {
         Ok(false)
     }
 
     #[inline]
-    fn unchecked(&mut self, _: u64, _: bool) -> R<()> {
+    fn unchecked(&mut self, _: u64) -> R<()> {
         Ok(())
     }
 

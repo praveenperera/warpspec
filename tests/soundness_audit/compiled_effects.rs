@@ -727,6 +727,101 @@ Con == PrintT(<<"con", x>>)
     }
 }
 
+/// Under -dfid an error of a CONSTRAINT, or a variable left unassigned, waits until TLC has built
+/// every successor of the action. What the action does after it shows, and an error of Next there
+/// comes first. TLC 2026.12.27 -dfid 3 gives each answer
+#[test]
+fn a_depth_first_action_runs_to_its_end_past_a_check_that_raises() {
+    const KEEP: &str = "Keep == x # 2 \\/ 1 \\div 0 = 0";
+    const SAID: &str = "Keep == PrintT(<<\"keep\", x>>) /\\ (x # 2 \\/ 1 \\div 0 = 0)";
+    const BOOM: &str = "(IF k < 3 THEN TRUE ELSE Assert(FALSE, \"boom\"))";
+    // TLC splits an action over a constant set into one for each member
+    let any = "\\E k \\in (IF x = 0 THEN {1, 2, 3} ELSE {1, 2}) :";
+    let raising = format!("{any} PrintT(<<\"made\", k>>) /\\ {BOOM} /\\ x' = k /\\ y' = k");
+    let made = ["<<\"made\", 1>>", "<<\"made\", 2>>", "<<\"made\", 3>>"];
+    let with = |first: &[&'static str]| [first, &made[..]].concat();
+    let twice = |lines: &[&'static str]| [lines, lines].concat();
+    let cases = [
+        (
+            "CutRegisters",
+            format!(
+                "Mark(k) == TLCSet(1, k) /\\ PrintT(<<\"made\", TLCGet(1)>>)\n\
+                 First == x = 0 /\\ Mark(5) /\\ x' = 5 /\\ y' = 0\n\
+                 Next == First \\/ {any} x = 0 /\\ Mark(k) /\\ x' = k /\\ y' = k\n{KEEP}"
+            ),
+            "CONSTRAINT Keep\n",
+            Answer::new(255, (3, 9, 2)),
+            twice(&with(&["<<\"made\", 5>>"])),
+        ),
+        (
+            "CutInvariantFirst",
+            format!(
+                "Next == {any} PrintT(<<\"made\", k>>) /\\ x' = k /\\ y' = k\n{KEEP}\nInv == x # 1"
+            ),
+            "CONSTRAINT Keep\nINVARIANT Inv\n",
+            Answer::new(12, (2, 4, 2)),
+            made.to_vec(),
+        ),
+        (
+            "CutDeeper",
+            "Next == \\/ x = 0 /\\ x' = 1 /\\ y' = 1\n\
+             \x20       \\/ x = 1 /\\ \\E k \\in {1, 2, 3} : PrintT(<<\"made\", k>>) /\\ x' = k + 1\n\
+             \x20           /\\ (k # 2 \\/ y' = k) /\\ (k = 2 \\/ y' = 2)\n\
+             Keep == x # 3 \\/ 1 \\div 0 = 0"
+                .to_string(),
+            "CONSTRAINT Keep\n",
+            Answer::new(255, (3, 6, 3)),
+            made.to_vec(),
+        ),
+        (
+            "CutUnassigned",
+            format!("Next == {any} PrintT(<<\"made\", k>>) /\\ x' = k /\\ (k = 2 \\/ y' = k)"),
+            "",
+            Answer::new(75, (2, 5, 2)),
+            made.to_vec(),
+        ),
+        (
+            "CutRaises",
+            format!("Next == {raising}\n{SAID}"),
+            "CONSTRAINT Keep\n",
+            Answer::new(255, (1, 1, 1)),
+            [&["<<\"keep\", 0>>"][..], &twice(&made)].concat(),
+        ),
+        (
+            "CutRaisesSecond",
+            format!(
+                "First == PrintT(\"first\") /\\ x' = 7 /\\ y' = 7\nSecond == {raising}\n\
+                 Next == First \\/ Second\n{SAID}"
+            ),
+            "CONSTRAINT Keep\n",
+            Answer::new(255, (2, 3, 2)),
+            [
+                &["<<\"keep\", 0>>"][..],
+                &twice(&with(&["\"first\"", "<<\"keep\", 7>>"])),
+            ]
+            .concat(),
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, body, cfg, answer, prints) in cases {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
+                 Init == x = 0 /\\ y = 0\n{body}\n====\n"
+            ),
+            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}"),
+        );
+        let answer = answer.depth_first().prints(&prints);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let args = ["--dfid", "3"].map(String::from);
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
+            answer.assert(&format!("{name} {backend}"), code, &v);
+        }
+    }
+}
+
 /// TLC's -dfid creates the worker that holds the registers only once it has checked the initial
 /// states, so a register Init, the CONSTRAINT or an invariant uses by then raises a
 /// NullPointerException. One no initial state uses answers: TLC 2026.12.01 -dfid 10 exits 0 on
