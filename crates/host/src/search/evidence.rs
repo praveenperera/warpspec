@@ -803,5 +803,6 @@ mod tests {
         check_trap::<12>(Some(IntervalRoom));
         check_trap::<13>(Some(RecursionDepth));
         check_trap::<14>(Some(UnsupportedBuiltin));
+        check_trap::<15>(Some(CoupledSymmetry));
     }
 }
