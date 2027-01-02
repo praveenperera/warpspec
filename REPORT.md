@@ -1,9 +1,9 @@
-READY: 9626c70d6db8ddd3dba88b6164e88b65d7ec364f
+READY: 2928a67301413a54a1264096bf25a0de13e04342
 Mode: 1 "permissionMode":"auto"
 
 # Ready to merge
 
-`9626c70d6db8ddd3dba88b6164e88b65d7ec364f` is complete and pushed. Nothing is half written. What is left is tests, not code.
+`2928a67301413a54a1264096bf25a0de13e04342` is pushed and nothing is half written. I stopped here as asked. It is `READY`, not `DONE`, because lost answers and checks are open. Both are listed under "Left open". I know of no wrong answer and no failing test that the branch's own commits cause.
 
 **What the branch closes**
 
@@ -13,18 +13,21 @@ Mode: 1 "permissionMode":"auto"
 | A safety part such as `~<>P` under `SYMMETRY`, with and without `-lncheck off` | a wrong pass on the branch and a stop are both gone |
 | A hidden counter that grows (`CountedLogs`) | answers on `interp`, `jit`, `rustc`, `auto` |
 | Forced `jit` on `GrowingLogs` and `CountedLogs` | answers, exact and `--spill` |
-| A follower that reads `a[Len(b) + 1]` from a growing log | **new in this session**, `9626c70d`, see below |
+| A follower that reads `a[Len(b) + 1]` from a growing log | **new**, `9626c70d`, see below |
+| Forced `jit` with a hidden counter kept at a key failed with `a temporal counterexample leaves the model` | **new**, a fault of this branch, fixed in `720e5cf8` |
+| A hidden counter at a key or in a record field, the last entry `a[Len(a)]` and `i \in DOMAIN a` of a growing log | **new**, `2928a673`, see below |
 | A single `IOExec(..) = [..]` | answers as TLC and v0.4.0 |
 | `warpspec tlc -metadir` alone, `CSVRead`, proven bounds under `--no-auto-widen`, the last level under `--slots`, `MCDistributedReplicatedLog` | answers, from the first session |
 
 **For the merge**
 
-- My commit of this session changes `crates/interp/src/live/shift.rs`, `docs/cli.md` and `tests/soundness_audit/view_liveness.rs` only. It does not touch `liveness_step.rs` or `crates/host`.
+- Three commits are from this session. `9626c70d` and `2928a673` change `crates/interp/src/live/shift.rs`, `docs/cli.md` and `tests/soundness_audit/view_liveness.rs` only.
+- `720e5cf8` is the only one in `crates/host` and stands alone. It changes `crates/host/src/trace/walk.rs` only, not `unreduced.rs` or `ordered.rs`. None of the three touches `liveness_step.rs`.
 - `crates/interp/src/check/liveness_step.rs` and `crates/host/src/search/{unreduced,ordered}.rs` do change on this branch, in `d228ac37` (both parts), `98eb5b38` (`ordered.rs`) and `66e7e285` and `ffabdf15` (`liveness_step.rs`). These were pushed before the message that asked for commits of their own, and I may not rewrite them. `fix/remaining-lost-answers` will meet them there.
 - Where both branches answer a stop under `SYMMETRY` with a temporal property, the tests `symmetry_liveness::a_safety_part_under_symmetry_is_checked_on_every_state` and `everystate_cli_parity::lncheck_off_answers_temporal_properties_under_symmetry_and_view` say what must hold after the merge. TLC is wrong on two of their models (`MissedPath`, `SpuriousPath` in `docs/tlc-compatibility.md`).
 - The claim version is 11 here. If the other branch raised it too, take the next number.
 
-# New in this session: a read past the shared log
+# New: a read past the shared log
 
 I checked the headline answers again on models of my own and found one more lost answer. With the follower written as `b' = Append(b, a[Len(b) + 1])`, TLC and v0.4.0 (`interp`, `jit`, `auto`) exit 13 with 3 generated, 2 distinct, depth 2. This branch stopped on every engine, as the proof knew `SubSeq` past the shared prefix but not one entry there.
 
@@ -40,33 +43,91 @@ I checked the headline answers again on models of my own and found one more lost
 
 Test: `view_liveness::an_entry_past_the_shared_prefix_is_the_same_on_every_trip`. The build before the commit stops on the first three models, so the test fails without it.
 
-# Lost answers that remain
+# New: counts at a key, and last entries
 
-Each is a cycle behind a `VIEW` that TLC and v0.4.0 report rightly and this branch stops on. None gives a wrong answer. The owner has to approve them or ask for them.
+Each model hides the growing value behind a `VIEW`. TLC and v0.4.0 exit 13 on all of them. The branch stopped, or forced `jit` failed. Now `interp`, `jit`, `jit --spill` and `auto` exit 13 with TLC's counts.
 
-- **Logs:** `a[Len(a)]`, the last entry, and `Len(b) + 1 \in DOMAIN a`. I ran both (13, 3/2 in TLC and v0.4.0). `a[Len(a)]` cannot be proven from the first trip: with an empty prefix it reads what the trip added, later what an earlier one left. It would need a proof that starts at the second trip.
-- **Counters:** a guard `n \in Nat`, `n' \in {n + 1}`, a guard with `%` that always holds, `m' = m + n`, `n' = 2 * n + 1`, and counters inside a function or record. The brief asked for integer variables.
-
-Another one is older than this branch and not about liveness: forced `jit` stops with `missing unassigned successor evidence` where an action leaves a variable unassigned. TLC and v0.4.0's `jit` exit 75. `auto` and `interp` answer. Existing tests (`composition`, `pruned_encoding`) require that stop.
-
-# Checks on `9626c70d`
-
-| Check | Result |
+| Model | Generated / distinct / depth |
 | --- | --- |
-| fmt: root, `xtask`, `xtask/fetch-corpus`, `crates/host` | clean |
-| clippy `-D warnings`, all targets: workspace, `xtask`, `xtask/fetch-corpus`, `crates/host` | clean |
+| `CountKey`, `CountCall`, `CountFollow`: a count at a key of a function | 4/2/2 |
+| `CountEach`, `CountField`: counts at every key, a count in a record field | 3/2/2 |
+| `ReadDomain`, `ReadLast`, `ReadEnd`: `\in DOMAIN a` and `a[Len(a)]` on a growing log | 3/2/2 |
+
+- On `ReadLast` and `ReadEnd` the trace shows the second trip as the cycle, where TLC shows the first. Both are valid.
+- `CappedKey`, `CrossedKeys`, `NamedKey` and `CappedLast` still stop. TLC and v0.4.0 report a cycle there that does not exist. `FewKeys`, without a `VIEW`, exits 0 with 51/41/11 on every engine.
+- Test: `view_liveness::hidden_counts_at_a_key_repeat_only_where_nothing_reads_their_size`.
+- I compared the proof with an independent simulation of 400 trips on random models: 6000 on `interp` and 600 on `jit`, with no false cycle and no fault. v0.4.0 reports 15 false cycles in 1200 such models. This ran on a build just before a last readability change to `shift.rs`, not on the final commit.
+
+# Left open
+
+## Lost answers
+
+No row is accepted. Each needs a fix or the owner's approval by name. In all rows with `VIEW` the hidden value grows without end. "3/2" is generated/distinct.
+
+| Model | TLC | v0.4.0 | This branch |
+| --- | --- | --- | --- |
+| `VIEW`, guard `n \in Nat` | 13, 3/2 | 13, 3/2 on `interp`, `jit`, `auto` | stop |
+| `VIEW`, guard `n >= 0` | 13, 3/2 | same | stop |
+| `VIEW`, `n' \in {n + 1}` | 13, 3/2 | same | stop |
+| `VIEW`, guard `n % 2 = 0` that always holds, with `n' = n + 2` | 13, 3/2 | same | stop |
+| `VIEW`, `m' = m + n` | 13, 3/2 | same | stop |
+| `VIEW`, `n' = 2 * n + 1` | 13, 3/2 | same | stop (on `interp` with an integer outside the signed 64-bit range) |
+| `VIEW`, a counter in a record inside a function, `![1].t = @ + 1` | 13, 3/2 | same | stop |
+| `VIEW`, `[n EXCEPT ![m] = @ + 1]`, where the key is a variable | 13, 3/2 | same | stop |
+| Forced `jit`, an action leaves a variable unassigned. No `VIEW`, older than this branch, and the tests `composition` and `pruned_encoding` require the stop | 75, 3/2 | `jit`: the error, as TLC | `jit`: stop, `missing unassigned successor evidence`. `auto` and `interp` answer |
+| Forced `jit` on `OpenIntLimit` without `--no-auto-widen`. Another session is restoring it | 12, 51/51/51 | 12 | `jit`: stop, `a value left the JIT runner's encoding`. `auto` answers |
+| `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error`. Being fixed elsewhere | 75 | 75 | `auto` stops |
+| `check::random_walks_check_several_temporal_properties`. Being fixed elsewhere | not run by me | 0 | `auto` stops |
+| `ViewPass`, `ViewMixedAtoms`, `ViewMixedAtomsRecurring`. TLC is **wrong**, and the brief requires the stop | 0 with 3/2, 2/1, 2/1 | the same wrong 0 | stop |
+
+Smaller differences from the earlier sessions: TLC's warning 2279 is missing, and the overflow message does not name the variable. `results/tlc-suite/baseline.tsv` still lists `MCDistributedReplicatedLog`, which now answers.
+
+## Checks that did not run on `2928a673`
+
+| Check | State |
+| --- | --- |
+| `soundness_audit`: `symmetry_liveness`, `intern_order` | complete on `9626c70d` (7 and 18 pass), stopped part way on the final commit with no failure |
+| `soundness_audit`: `trace_rebuild`, `tableau_constants` | not run. Two tests of `trace_rebuild` pass on `682b93c8` |
+| root `v050_boundary_parity`, `everystate_cli_parity`, `nested_temporal`, `claim_decode_and_view_replay`, `tlc_ints`, `upgrade`, `widen` | not run in this session |
+| `tier0::a_search_past_the_memory_it_may_hold_stops_with_a_report` | not run |
+| root `tool_frames`, `view_identity`, `tlc` | run on `9626c70d` only, see below. 15 tests of `view_identity` and 16 of `tlc` never ran |
+| root `check`, filters `view`, `liveness`, `symmetry`, `temporal` | four of the twelve open tests pass on `682b93c8`, the rest did not run |
+| `crates/host`, `auto` | three of 7 tests did not finish: `zero_threads_run_one_worker`, `symmetry_keeps_its_counts_past_the_budget` (stopped after 17 minutes), `violations_past_the_spill_point_match_the_fixed_table` |
+| clippy for `xtask` and `xtask/fetch-corpus`, and the rest of the workspace | clean on `9626c70d`, not repeated |
+| `upgrade::release_without_a_working_binary_is_refused`, `perf_interp_scaling::workers_stop_a_temporal_check_at_the_first_failure` (flaky) | not run |
+| Everything that needs a GPU, `native_package`, `rustc_package`, the unfiltered `soundness_audit`, the corpus comparison, differential fuzzing, benchmarks | not run, not planned here |
+
+## `results/release-inventory.json`
+
+Besides the list further down it needs these new tests:
+
+- `soundness_audit`: `view_liveness::an_entry_past_the_shared_prefix_is_the_same_on_every_trip` and `view_liveness::hidden_counts_at_a_key_repeat_only_where_nothing_reads_their_size`
+- `warpspec-interp`: `a_trip_moves_the_value_at_each_key_by_an_amount_of_its_own` and `a_prefix_has_ended_once_it_ends_in_the_last_entry_put_behind_it`
+
+# Checks that ran
+
+| Check on `2928a673`, the final commit | Result |
+| --- | --- |
+| fmt: root, `crates/host` | clean |
+| clippy `-D warnings`, all targets: `warpspec-interp`, `warpspec`, `crates/host` | clean |
 | `cargo xtask check-arch`, `cargo xtask check-internal-ids` | clean |
-| `soundness_audit::trace_rebuild`, the two tests the last report left open | pass, on `682b93c8` with `rustc` rows |
-| `view_liveness`: the new test and the two about growing logs and counters | pass |
-| `warpspec-interp`, integration suites | 317 of 622 passed so far, none failed |
-| `crates/host`, `stops` | all 27 tests pass |
-| `xtask`: `bench_cli`, `cli`, `completion_gate` | pass |
+| `warpspec-interp`, all 624 tests | pass |
+| `crates/host` | 320 pass, none failed, 3 not finished (above) |
+| `soundness_audit` `view_liveness` and `view`, 21 tests with `rustc` rows | pass |
+| `view_identity::jit::repeats_before_a_failure`, run alone | pass |
+| `xtask` `trace_validate`, the 33 ignored tests that need TLC, with this build as the binary | pass |
 
-**Still running, with no failure so far:** the other half of `warpspec-interp`, the rest of `xtask`, and with their `rustc` rows root `tool_frames`, `view_identity`, `v050_boundary_parity`, `tlc_ints`, `upgrade`, `nested_temporal`, `claim_decode_and_view_replay`, `everystate_cli_parity`, `widen`, `tlc`, the `view`, `liveness`, `symmetry` and `temporal` tests of `check`, and the `soundness_audit` modules `view`, `view_liveness`, `symmetry_liveness`, `tableau_constants`, `intern_order` and `trace_rebuild`.
+| Check on `9626c70d` | Result |
+| --- | --- |
+| fmt and clippy `-D warnings`, all targets: workspace, `xtask`, `xtask/fetch-corpus`, `crates/host` | clean |
+| `xtask` | unit tests: 521 pass, 4 ignored. Integration: 204 pass, and the 33 above are ignored by default |
+| root `tool_frames`, 72 tests | pass |
+| root `view_identity` | 29 pass, 15 not run. `jit::repeats_before_a_failure` failed for lack of free memory while other suites ran, and passes alone (above) |
+| root `tlc` | 110 of 126 pass, 16 not run |
+| `soundness_audit` `intern_order` (18) and `symmetry_liveness` (7) | pass |
+| Every `VIEW` model with a temporal property in `specs/`, `tests/` and `MCDistributedReplicatedLog`, against v0.4.0 | the only v0.4.0 answers missing are the three wrong ones above. Ten models v0.4.0 stopped on now give TLC's answer. `EWD998ChanID` was not compared |
 
-**Known failures, not caused here:** `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `check::random_walks_check_several_temporal_properties`, which are being fixed elsewhere.
-
-**Not run, and not planned:** everything that needs a GPU (`cuda_package`, `cuda_matrix`, `metal_package`, `metal_matrix`, the device rows), `native_package`, `rustc_package`, the unfiltered `soundness_audit`, the corpus comparison, differential fuzzing and benchmarks.
+`review::promotion_deadline_bounds_large_set_construction` failed once on `9626c70d` under load. It measures time, and passes alone.
 
 **This VM:** 4 CPUs, 16 GB, rustc 1.100.1, TLC built from `faafd175` with Java 21, the pinned CommunityModules jar, v0.4.0 from the release, `corpus/examples` at `286420be1`. The cold `cargo check --locked -p warpspec --tests` took 62 s.
 
