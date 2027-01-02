@@ -324,7 +324,7 @@ impl Policy {
                     Ok(Some(failed)) => Ok(failed),
                     Ok(None) | Err(Stop::Unsupported(_)) => stop,
                     Err(
-                        stop @ (Stop::Startup { .. }
+                        failed @ (Stop::Startup { .. }
                         | Stop::Limit(_)
                         | Stop::MaybeEval(_)
                         | Stop::Fault(_)
@@ -339,7 +339,7 @@ impl Policy {
                         | Stop::ConstantCheck { .. }
                         | Stop::TableFull(_)
                         | Stop::Memory(_)),
-                    ) => Err(stop),
+                    ) => Err(failed),
                 },
                 None => stop,
             },

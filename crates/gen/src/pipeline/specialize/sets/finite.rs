@@ -69,6 +69,12 @@ enum Told<'a, T> {
 /// The sets a literal names, each with the frames it is evaluated in
 type Sets<'a> = Vec<(&'a Expr, Env<'a>)>;
 
+/// Tells something of a set by the form TLC keeps it in
+type OfForm<'t, 'a, T> = dyn Fn(&mut Spec<'a>, &SetForm<'a, Env<'a>>) -> R<Told<'a, T>> + 't;
+
+/// Tells something of the set an expression gives
+type OfSet<'t, 'a, T> = dyn Fn(&mut Spec<'a>, &'a Expr, &Env<'a>) -> R<Told<'a, T>> + 't;
+
 impl<'a, T> Told<'a, T> {
     /// What `f` tells of each
     fn then<U>(self, f: &mut dyn FnMut(T) -> R<Told<'a, U>>) -> R<Told<'a, U>> {
@@ -228,7 +234,7 @@ impl<'a> Spec<'a> {
         &mut self,
         form: &SetForm<'a, Env<'a>>,
         st: &St,
-        tell: &TellForm<'_, 'a, T>,
+        tell: &OfForm<'_, 'a, T>,
     ) -> R<Told<'a, T>> {
         if let SetForm::Value { expr, frames, .. } = form
             && let Some((chosen, at)) = self.unwrap_set_tracked(st, expr, frames)
@@ -246,7 +252,7 @@ impl<'a> Spec<'a> {
         &mut self,
         choice: &Choice<'a>,
         st: &St,
-        tell: &TellSet<'_, 'a, T>,
+        tell: &OfSet<'_, 'a, T>,
     ) -> R<Told<'a, T>> {
         self.charge(1)?;
         let arm = |s: &mut Self, set: &'a Expr| tell(s, set, &choice.env);
