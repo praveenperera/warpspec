@@ -17049,3 +17049,300 @@ fn liveness_violation_reports_coverage_rows() {
         }
     }
 }
+
+/// Config substitutions (`C <- x`, `x <- Two`, cyclic `C <- Back`, `C <- Pass` with `Pass = 0`,
+/// and `C <- GuardShown`), `VIEW` refusals (`VIEW x`, `VIEW ViewOf`, `--skip-liveness`),
+/// `VIEW` errors during Init beside a temporal `PROPERTY`, and module-scoped `ViewOp <-[Sub] Rep`
+/// follow TLC's rules across backends
+#[test]
+fn cfg_substitutions_and_view_rules_follow_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+
+    let subst_tla = d.join("Subst.tla");
+    std::fs::write(
+        &subst_tla,
+        "---- MODULE Subst ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+Pass == x
+Two == 1 + 1
+Uses == C >= 0
+GuardShown == IF TRUE THEN PrintT(1) ELSE x
+Back == C
+====
+",
+    )
+    .unwrap();
+    let run_cfg = |spec: &Path, cfg_name: &str, cfg_body: &str, backend: &str, extra: &[&str]| {
+        let cfg = d.join(cfg_name);
+        std::fs::write(&cfg, cfg_body).unwrap();
+        let mut args = vec![
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
+
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstCx.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- x\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "C<-x {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "C<-x {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "The configuration file substitutes for C with the undefined identifier x.",
+            "C<-x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstXTwo.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C = 1\nCONSTANT x <- Two\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "x<-Two {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "x<-Two {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "x<-Two {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "In the configuration file, the identifier x does not appear in the specification.",
+            "x<-Two {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstBack.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Back\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(1), "C<-Back {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-Back {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "C<-Back {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstPassZero.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Pass\nCONSTANT Pass = 0\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(printed(&v), Vec::<&str>::new(), "C<-Pass=0 {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "C<-Pass=0: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstGuardShown.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- GuardShown\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        if backend == "jit" {
+            assert_eq!(code, Some(1), "GuardShown jit: {v}");
+            assert_eq!(v["result"], "stopped", "GuardShown jit: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "GuardShown jit: {v}");
+            assert_eq!(printed(&v), ["1"], "GuardShown jit: {v}");
+        } else {
+            assert_eq!(code, Some(75), "GuardShown {backend}: {v}");
+            assert_eq!(v["result"], "error", "GuardShown {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "evaluation",
+                "GuardShown {backend}: {v}"
+            );
+            assert_eq!(v["error"]["invariant"], "Uses", "GuardShown {backend}: {v}");
+            assert_eq!(printed(&v), ["1", "1"], "GuardShown {backend}: {v}");
+        }
+    }
+
+    let view_init_live_tla = d.join("ViewInitLive.tla");
+    std::fs::write(
+        &view_init_live_tla,
+        "---- MODULE ViewInitLive ----
+EXTENDS Naturals, Sequences
+VARIABLES x, tag, hist
+Init == x \\in {1, 2, 3, 0} /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>
+Next == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)
+W == [i \\in 0..2 |-> i * 10]
+Picky == W[x]
+Live == <>(x = 2)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_init_live_tla,
+            "ViewInitLive.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Picky\nPROPERTY Live\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(75), "ViewInitLive {backend}: {v}");
+        assert_eq!(v["result"], "error", "ViewInitLive {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "init_evaluation",
+            "ViewInitLive {backend}: {v}"
+        );
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 7, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["distinct"], 3, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["depth"], 1, "ViewInitLive {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewInitLive: {v}");
+        }
+    }
+
+    let view_refuse_tla = d.join("ViewRefuse.tla");
+    std::fs::write(
+        &view_refuse_tla,
+        "---- MODULE ViewRefuse ----
+EXTENDS Naturals, TLC
+CONSTANT P
+VARIABLES x, n, p
+Init == x = 0 /\\ n = 0 /\\ p \\in P
+Next == x' = 1 - x /\\ n' = (n + 1) % 3 /\\ p' = p
+View == x
+ViewOf(a) == a
+Spec == Init /\\ [][Next]_<<x, n, p>> /\\ WF_<<x, n, p>>(Next)
+Live == []<>(x = 1)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseX.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW x\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW x {backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("The view function x specified in the configuration file"),
+            "VIEW x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseArgs.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW ViewOf\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW ViewOf {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW ViewOf {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "TLC requires view function not to take any argument, but one was given: ViewOf",
+            "VIEW ViewOf {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewSkipLive.cfg",
+            "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
+            backend,
+            &["--skip-liveness"],
+        );
+        assert_eq!(code, Some(0), "skip-liveness {backend}: {v}");
+        assert_eq!(counts(&v), (2, 4, 2), "skip-liveness {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "skip-liveness: {v}");
+        }
+    }
+
+    std::fs::write(
+        d.join("Sub.tla"),
+        "---- MODULE Sub ----
+EXTENDS Naturals
+VARIABLE x
+ViewOp == x
+Rep == x \\div 2
+====
+",
+    )
+    .unwrap();
+    let scoped_tla = d.join("ScopedView.tla");
+    std::fs::write(
+        &scoped_tla,
+        "---- MODULE ScopedView ----
+EXTENDS Sub
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedSub.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 3, "ViewOp<-[Sub] {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewOp<-[Sub]: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedGlobal.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <- Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(counts(&v), (2, 5, 1), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 2, "ViewOp<-Rep {backend}: {v}");
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedConst.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\nCONSTANT ViewOp = 0\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "ViewOp=0 {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "ViewOp=0 {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"], "The view function ViewOp cannot be a constant.",
+            "ViewOp=0 {backend}: {v}"
+        );
+    }
+}
