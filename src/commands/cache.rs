@@ -76,7 +76,9 @@ impl Scope {
 }
 
 fn prune_limit(age: Option<u64>, size: Option<u64>) -> Result<Limit> {
-    use crate::request::{CacheLimit, env_cache_limit};
+    use crate::request::CacheLimit;
+    use crate::request::settings::{Setting, read_cache_limit};
+
     if let Some(days) = age {
         return Ok(Limit::Age(Duration::from_secs(
             days.checked_mul(86400)
@@ -86,8 +88,8 @@ fn prune_limit(age: Option<u64>, size: Option<u64>) -> Result<Limit> {
     if let Some(bytes) = size {
         return Ok(Limit::Bytes(bytes));
     }
-    let limit = env_cache_limit(&|k| std::env::var_os(k), "WARPSPEC_CACHE_MAX")
-        .map_err(|e| eyre!(e))?
+    let limit = read_cache_limit(Setting::CacheMax, &|k| std::env::var_os(k))
+        .map_err(|e| eyre!(e.to_string()))?
         .unwrap_or(cache::DEFAULT_LIMIT);
     Ok(Limit::Bytes(match limit {
         CacheLimit::Unlimited => u64::MAX,

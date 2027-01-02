@@ -18,6 +18,7 @@ pub(crate) mod transcript;
 use crate::dispatch::{CheckEffects, Path};
 
 use crate::progress::{self, Deepening, Human, Reporter};
+use crate::request::settings::{GraphBudget, Note};
 use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::Answer;
 use answer::ResolveStop;
@@ -190,6 +191,12 @@ pub(crate) struct Output {
     no_trace: bool,
     continued: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     trace_limit: Option<u64>,
+    progress_interval: Option<Duration>,
+    /// What the check says about the settings it read
+    settings: Vec<Note>,
+    /// The budget the options give a temporal check's state graph, which only a compiled
+    /// search keeps
+    pub(crate) graph_budget: Option<GraphBudget>,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -388,6 +395,7 @@ impl Output {
             None if self.json || self.quiet => return,
             None => Human::for_stderr(),
         };
+        let cadence = cadence.or_every(self.progress_interval);
         self.progress = Some(Reporter::start(render, cadence));
     }
 
@@ -398,6 +406,7 @@ impl Output {
             return;
         }
         let (render, cadence) = Human::for_stderr();
+        let cadence = cadence.or_every(self.progress_interval);
         self.progress = Some(Reporter::start(render, cadence));
     }
 
@@ -456,17 +465,51 @@ impl Output {
         self.progress.as_ref().map(Reporter::first)
     }
 
+    /// Names on stderr each setting the check ignores, which `--json` reports among its notes
+    /// and `--quiet` leaves out
+    pub(crate) fn show_settings(&self) {
+        if self.notes_on_stderr() {
+            for note in &self.settings {
+                eprintln!("note: {note}");
+            }
+        }
+    }
+
+    fn notes_on_stderr(&self) -> bool {
+        // `warpspec tlc` keeps stdout for TLC's messages and is quiet about its own
+        !self.json && (!self.quiet || self.tlc.is_some())
+    }
+
+    /// The budget of a temporal check's state graph, where the interpreter searched without it
+    fn unspilled(&self) -> Option<Note> {
+        let started = self.path.as_ref()?;
+        let interpreted = match started.path {
+            Path::Interpreter | Path::Fallback(_) => true,
+            Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_) => false,
+        };
+        self.graph_budget
+            .filter(|_| interpreted)
+            .map(Note::GraphInMemory)
+    }
+
     /// Ends the live reports, so nothing they show comes after the answer begins
     fn end_progress(&mut self) {
-        let note = (!self.json && !self.quiet && self.tlc.is_none())
+        let declined = (!self.json && !self.quiet && self.tlc.is_none())
             .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
             .flatten()
             .map(|d| d.note());
-        match (self.progress.take(), note) {
-            (Some(reporter), Some(note)) => reporter.note(note),
-            (None, Some(note)) => eprintln!("{note}"),
-            (_, None) => {}
+        let unspilled = self.unspilled().filter(|_| self.notes_on_stderr());
+        let reporter = self.progress.take();
+        for note in declined
+            .into_iter()
+            .chain(unspilled.map(|note| format!("note: {note}")))
+        {
+            match &reporter {
+                Some(reporter) if self.tlc.is_none() => reporter.note(note),
+                Some(_) | None => eprintln!("{note}"),
+            }
         }
+        drop(reporter);
         self.deepened = progress::take_deepened();
     }
 
@@ -539,6 +582,9 @@ impl Output {
             no_trace: r.effects.no_trace,
             continued: matches!(r.mode, Mode::Continue).then_some(r.options.continue_policy),
             trace_limit: r.features.trace_limit,
+            progress_interval: r.settings.progress_interval,
+            settings: r.settings.notes.clone(),
+            graph_budget: None,
         }
     }
 

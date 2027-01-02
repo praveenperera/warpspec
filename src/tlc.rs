@@ -599,8 +599,10 @@ fn parse(
     let env = |key: &str| std::env::var_os(key);
     let cpu_choice = request::CpuChoice::of_tlc(cpu);
     let cpu = request::cpu_backend(cpu, &env).map_err(ArgError::Tlc)?;
-    let live_spill_ram = request::live_spill_ram(&env).map_err(ArgError::Tlc)?;
-    let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
+    let mut settings = request::settings::Settings::read(&env);
+    let live_spill_ram = request::settings::LiveSpillRam::read(&env, &mut settings.notes);
+    let cache = request::Cache::parse(None, None, false, &env, &mut settings.notes)
+        .map_err(ArgError::Tlc)?;
     let request = Request {
         spec,
         cfg,
@@ -621,6 +623,7 @@ fn parse(
         compile: request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?,
         features,
         dumps,
+        settings,
     };
     Ok(Invocation {
         request,

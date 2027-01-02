@@ -5217,7 +5217,7 @@ fn cuda_backend_names_a_compiler() {
     assert_eq!(v["result"], "stopped", "{v}");
     assert_eq!(v["error"]["kind"], "usage", "{v}");
     assert_eq!(
-        v["error"]["message"], "WARPSPEC_CUDA_BACKEND=\"clang\" is neither nvrtc nor ptx",
+        v["error"]["message"], "WARPSPEC_CUDA_BACKEND: \"clang\" is neither nvrtc nor ptx",
         "{v}"
     );
 }

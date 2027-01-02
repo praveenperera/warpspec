@@ -269,6 +269,12 @@ fn envelope<'a>(
         out["mode"] = json!(r.mode);
         out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
     }
+    for setting in &output.settings {
+        note(&mut out, setting.to_string());
+    }
+    if let Some(unspilled) = output.unspilled() {
+        note(&mut out, unspilled.to_string());
+    }
     kind.carry(output, &mut out);
     if let Some(r) = &output.request {
         if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {

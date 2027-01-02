@@ -37,7 +37,6 @@
 //! build and launch or a compiled CPU search starts
 
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -52,22 +51,9 @@ use warpspec_interp::{
 use crate::dispatch::plan::MayInterpret;
 use crate::dispatch::{CheckEffects, Path};
 use crate::report::{self, CompileDeadline, Completion, Fallback, Outrun};
+use crate::request::settings::Tier0;
 use crate::request::{Backend, Cpu, Request};
 use crate::runner::runtime::Probe;
-
-/// The variable that turns tier 0 off (`off`, `0`, `false` or `no`)
-pub(crate) const ENV: &str = "WARPSPEC_TIER0";
-/// The most distinct states a bounded probe keeps
-pub(crate) const ENV_MAX_STATES: &str = "WARPSPEC_TIER0_MAX_STATES";
-/// The probe's head start in milliseconds, and how long a bounded probe searches
-pub(crate) const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
-/// Whether an automatic probe races the native build with no limit: `on` or `off`. Unset, it
-/// races unless [`ENV_MAX_STATES`] or [`ENV_MAX_MS`] asks for a bounded cold check
-pub(crate) const ENV_RACE: &str = "WARPSPEC_TIER0_RACE";
-/// Optional opt-in compile-time ceiling in milliseconds for automatic model compilation while
-/// the probe is still running; unset, `0`, `off`, `none`, `false`, `no` or `unlimited` leaves
-/// compilation unbounded
-pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 
 /// A cold Cranelift check spends roughly 25 to 270 ms compiling before it searches, so a
 /// 25 ms head start lets small specs finish on tier 0 while bounding the wait on fast JIT
@@ -75,25 +61,6 @@ pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 /// caps a bounded probe's memory near 25 MB
 const MAX_STATES: u64 = 25_000;
 const MAX_MS: u64 = 25;
-
-/// The optional opt-in compile-time ceiling read from [`ENV_COMPILE_MAX_MS`], returning `None`
-/// (unbounded) by default or when disabled with `0`, `off`, `none`, `false`, `no` or `unlimited`
-fn compile_ceiling(env: &impl Fn(&str) -> Option<OsString>) -> Option<Duration> {
-    let raw = env(ENV_COMPILE_MAX_MS).and_then(|v| v.into_string().ok())?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "0" | "off" | "none" | "false" | "no" | "unlimited"
-        )
-    {
-        return None;
-    }
-    match trimmed.parse::<u64>() {
-        Ok(0) | Err(_) => None,
-        Ok(ms) => Some(Duration::from_millis(ms)),
-    }
-}
 
 /// How far a probe may search before the check stops waiting for it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +71,7 @@ enum Reach {
     Bounded { states: u64, elapsed: Duration },
 }
 
-/// What tier 0 does for a check, read once from its backend and the environment
+/// What tier 0 does for a check, as its backend and settings say
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
     head_start: Duration,
@@ -112,15 +79,8 @@ struct Plan {
 }
 
 impl Plan {
-    /// The plan for `backend` under the variables `env` reads, none where no probe runs
-    fn of(backend: Backend, env: &impl Fn(&str) -> Option<OsString>) -> Option<Self> {
-        let text = |key| env(key).and_then(|v| v.into_string().ok());
-        let off = text(ENV).is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
-            )
-        });
+    /// The plan for `backend` under `settings`, none where no probe runs
+    fn of(backend: Backend, settings: Tier0) -> Option<Self> {
         // only an automatic choice of CPU engine may hand the check to tier 0
         match backend {
             Backend::Cpu(Cpu::Auto) | Backend::Automatic { cpu: Cpu::Auto, .. } => {}
@@ -131,16 +91,16 @@ impl Plan {
             }
             | Backend::Gpu { .. } => return None,
         }
-        if off {
+        let Tier0 {
+            enabled,
+            race,
+            max_states: states,
+            max_ms: ms,
+        } = settings;
+        if enabled == Some(false) {
             return None;
         }
-        let number = |key| text(key).and_then(|v| v.trim().parse::<u64>().ok());
-        let (states, ms) = (number(ENV_MAX_STATES), number(ENV_MAX_MS));
-        let race = match text(ENV_RACE).as_deref().map(str::trim) {
-            Some("on") => true,
-            Some("off") => false,
-            _ => states.is_none() && ms.is_none(),
-        };
+        let race = race.unwrap_or(states.is_none() && ms.is_none());
         let head_start = Duration::from_millis(ms.unwrap_or(MAX_MS));
         let reach = if race {
             Reach::Race
@@ -330,6 +290,8 @@ struct Contender {
 pub(crate) struct Starting {
     effects: Arc<CheckEffects>,
     probe: Option<Box<Running>>,
+    /// How long automatic compilation may run while the probe does
+    ceiling: Option<Duration>,
 }
 
 impl Starting {
@@ -342,8 +304,7 @@ impl Starting {
                 probe,
                 sources: Arc::clone(sources),
                 may,
-                deadline: compile_ceiling(&|key| std::env::var_os(key))
-                    .map(|ceiling| Instant::now() + ceiling),
+                deadline: self.ceiling.map(|ceiling| Instant::now() + ceiling),
             });
         }
         race
@@ -375,18 +336,19 @@ pub(crate) enum DeadlineOutcome {
 
 impl Race {
     /// The probe of `r` where its options `admit` one, as the dispatch plan decides, and its
-    /// backend and the environment let tier 0 run. It starts after the check's options are final
+    /// backend and settings let tier 0 run. It starts after the check's options are final
     /// and before the check's own run, which performs its effects through `effects`, loads the
     /// spec
     pub(crate) fn begin(r: &Request, admit: bool, effects: &Arc<CheckEffects>) -> Starting {
         let probe = admit
-            .then(|| Plan::of(r.backend, &|key| std::env::var_os(key)))
+            .then(|| Plan::of(r.backend, r.settings.tier0))
             .flatten()
             .and_then(|plan| Running::start(effects.probe_ledger(), r, plan))
             .map(Box::new);
         Starting {
             effects: Arc::clone(effects),
             probe,
+            ceiling: r.settings.compile_ceiling,
         }
     }
 
@@ -659,13 +621,10 @@ mod tests {
     use super::*;
     use crate::dispatch::plan::test_support::may_interpret;
     use crate::request::CudaBackend;
+    use crate::request::settings::{Setting, Settings, tests::env};
 
-    fn plan(backend: Backend, vars: &[(&str, &str)]) -> Option<Plan> {
-        Plan::of(backend, &|key| {
-            vars.iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| OsString::from(v))
-        })
+    fn plan(backend: Backend, vars: &[(Setting, &str)]) -> Option<Plan> {
+        Plan::of(backend, Settings::read(&env(vars)).tier0)
     }
 
     #[test]
@@ -700,11 +659,17 @@ mod tests {
         }
         assert_eq!(plan(Backend::Gpu { cuda: None }, &[]), None);
         for off in ["off", "0", "FALSE", " no "] {
-            assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, off)]), None);
-            assert_eq!(plan(automatic, &[(ENV, off)]), None);
+            assert_eq!(
+                plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, off)]),
+                None
+            );
+            assert_eq!(plan(automatic, &[(Setting::Tier0, off)]), None);
         }
-        assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, "on")]), racing);
-        assert_eq!(plan(automatic, &[(ENV, "on")]), racing);
+        assert_eq!(
+            plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, "on")]),
+            racing
+        );
+        assert_eq!(plan(automatic, &[(Setting::Tier0, "on")]), racing);
     }
 
     #[test]
@@ -724,43 +689,27 @@ mod tests {
             },
         ] {
             assert_eq!(
-                plan(backend, &[(ENV_MAX_STATES, "0")]),
+                plan(backend, &[(Setting::Tier0MaxStates, "0")]),
                 Some(bounded(0, MAX_MS))
             );
             assert_eq!(
-                plan(backend, &[(ENV_MAX_MS, "900")]),
+                plan(backend, &[(Setting::Tier0MaxMs, "900")]),
                 Some(bounded(MAX_STATES, 900))
             );
             assert_eq!(
-                plan(backend, &[(ENV_MAX_STATES, "1"), (ENV_RACE, "on")]),
+                plan(
+                    backend,
+                    &[(Setting::Tier0MaxStates, "1"), (Setting::Tier0Race, "on")]
+                ),
                 Some(Plan {
                     head_start: Duration::from_millis(MAX_MS),
                     reach: Reach::Race,
                 })
             );
             assert_eq!(
-                plan(backend, &[(ENV_RACE, "off")]),
+                plan(backend, &[(Setting::Tier0Race, "off")]),
                 Some(bounded(MAX_STATES, MAX_MS))
             );
-        }
-    }
-
-    #[test]
-    fn compile_ceiling_is_opt_in_and_honors_disable_values() {
-        let ceiling = |raw: Option<&str>| {
-            compile_ceiling(&|key| {
-                (key == ENV_COMPILE_MAX_MS)
-                    .then_some(raw)
-                    .flatten()
-                    .map(OsString::from)
-            })
-        };
-        assert_eq!(ceiling(None), None);
-        assert_eq!(ceiling(Some("   ")), None);
-        assert_eq!(ceiling(Some("2500")), Some(Duration::from_millis(2500)));
-        assert_eq!(ceiling(Some("not-a-number")), None);
-        for off in ["0", "off", "OFF", "none", "false", "no", "unlimited", " 0 "] {
-            assert_eq!(ceiling(Some(off)), None, "{off:?}");
         }
     }
 
@@ -1074,6 +1023,7 @@ mod tests {
                 head_start: Duration::from_millis(MAX_MS),
                 answer,
             })),
+            ceiling: None,
         };
         (
             starting.beside(&loaded(spec, cfg), Some(may_interpret())),

@@ -1,9 +1,11 @@
 //! Resolve CLI and environment choices before loading a specification
 pub(crate) mod dumps;
 mod limits;
+pub(crate) mod settings;
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 pub(crate) use limits::tlc_options;
+use settings::{LiveSpillRam, Note, Setting, Settings};
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
@@ -175,42 +177,6 @@ pub(crate) fn cpu_backend(
         v => Cpu::from_str(v, true)
             .map_err(|_| format!("{KEY}={value:?}: expected auto, jit, rustc or interp")),
     }
-}
-
-fn cuda_backend(env: &impl Fn(&str) -> Option<OsString>) -> Result<Option<CudaBackend>, String> {
-    const KEY: &str = "WARPSPEC_CUDA_BACKEND";
-    let Some(value) = read_utf8_trimmed(env, KEY)? else {
-        return Ok(None);
-    };
-    match value.as_str() {
-        "ptx" => Ok(Some(CudaBackend::Ptx)),
-        "nvrtc" => Ok(Some(CudaBackend::Nvrtc)),
-        _ => Err(format!("{KEY}={value:?} is neither nvrtc nor ptx")),
-    }
-}
-
-pub(crate) fn env_cache_limit(
-    env: &impl Fn(&str) -> Option<OsString>,
-    key: &str,
-) -> Result<Option<CacheLimit>, String> {
-    let Some(value) = read_utf8_trimmed(env, key)? else {
-        return Ok(None);
-    };
-    parse_limit(&value)
-        .map(Some)
-        .map_err(|e| format!("{key}: {e}"))
-}
-
-pub(crate) fn live_spill_ram(
-    env: &impl Fn(&str) -> Option<OsString>,
-) -> Result<Option<u64>, String> {
-    let key = "WARPSPEC_LIVE_SPILL_RAM";
-    let Some(value) = read_utf8_trimmed(env, key)? else {
-        return Ok(None);
-    };
-    parse_bytes(&value)
-        .map(Some)
-        .map_err(|e| format!("{key}: {e}"))
 }
 
 #[derive(Args)]
@@ -438,6 +404,7 @@ pub(crate) enum CacheLimit {
 }
 pub(crate) fn parse_bytes(s: &str) -> Result<u64, String> {
     let t = s.trim();
+    let t = t.strip_prefix('+').unwrap_or(t);
     let digits = t
         .find(|c: char| !c.is_ascii_digit() && c != '_')
         .unwrap_or(t.len());
@@ -548,7 +515,7 @@ pub(crate) enum Table {
 pub(crate) struct Storage {
     pub table: Table,
     pub spill: Option<Spill>,
-    pub live_spill_ram: Option<u64>,
+    pub live_spill_ram: LiveSpillRam,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -630,15 +597,15 @@ impl Cache {
         max: Option<CacheLimit>,
         bypass: bool,
         env: &impl Fn(&str) -> Option<OsString>,
+        notes: &mut Vec<Note>,
     ) -> Result<Self, String> {
         let dir = cache_directory(dir, env)?;
         let limit = match max {
             Some(limit) => Some((limit, CacheOrigin::Flag)),
-            None => {
-                env_cache_limit(env, "WARPSPEC_CACHE_MAX")?.map(|limit| (limit, CacheOrigin::Env))
-            }
+            None => settings::cache_limit(Setting::CacheMax, env, notes)
+                .map(|limit| (limit, CacheOrigin::Env)),
         };
-        let code_limit = env_cache_limit(env, "WARPSPEC_CODE_CACHE_MAX")?;
+        let code_limit = settings::cache_limit(Setting::CodeCacheMax, env, notes);
         let policy = if bypass {
             CachePolicy::Bypass
         } else if let Some((dir, dir_origin)) = dir {
@@ -669,6 +636,7 @@ pub(crate) struct Request {
     pub compile: CompileOptions,
     pub features: Features,
     pub dumps: dumps::Dumps,
+    pub settings: Settings,
 }
 
 impl Check {
@@ -686,9 +654,10 @@ impl Check {
             json,
             dfid: self.dfid.is_some(),
         };
+        let mut settings = Settings::read(&env);
         let backend = if self.gpu {
             Backend::Gpu {
-                cuda: cuda_backend(&env).map_err(err)?,
+                cuda: settings::read_cuda_backend(&env).map_err(|e| err(e.to_string()))?,
             }
         } else {
             let cpu = cpu_backend(self.cpu_backend, &env).map_err(err)?;
@@ -697,7 +666,7 @@ impl Check {
             } else {
                 Backend::Automatic {
                     cpu,
-                    cuda: cuda_backend(&env).map_err(err)?,
+                    cuda: settings::cuda_backend(&env, &mut settings.notes),
                 }
             }
         };
@@ -738,9 +707,15 @@ impl Check {
             (Some(n), None) => Table::Fixed(n),
             (None, None) => Table::Growing,
         };
-        let live_spill_ram = live_spill_ram(&env).map_err(err)?;
-        let cache =
-            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(err)?;
+        let live_spill_ram = LiveSpillRam::read(&env, &mut settings.notes);
+        let cache = Cache::parse(
+            self.cache_dir,
+            self.cache_max,
+            self.no_cache,
+            &env,
+            &mut settings.notes,
+        )
+        .map_err(err)?;
         let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(err)?;
         if self.no_trace {
             dumps.drop_traces();
@@ -780,6 +755,7 @@ impl Check {
             compile: g.limits.into(),
             features: self.features,
             dumps,
+            settings,
         })
     }
 }
@@ -1054,7 +1030,7 @@ mod tests {
             }
         );
         assert_eq!(blank.effects.cache, Cache::default());
-        assert_eq!(blank.storage.live_spill_ram, None);
+        assert_eq!(blank.storage.live_spill_ram, LiveSpillRam::Unset);
 
         let set = try_request(
             &[],
@@ -1084,28 +1060,55 @@ mod tests {
                 code_limit: Some(CacheLimit::Bytes(0)),
             }
         );
-        assert_eq!(set.storage.live_spill_ram, Some(512 << 20));
+        assert_eq!(set.storage.live_spill_ram, LiveSpillRam::Bytes(512 << 20));
     }
 
-    #[cfg(unix)]
+    /// Only the choice of an engine stops a check it cannot read. Every other setting leaves the
+    /// check to run as if it were unset, and a note names it with its value
     #[test]
-    fn non_utf8_environment_values_fail_as_usage_errors() {
-        use std::os::unix::ffi::OsStringExt;
-        let bad = OsString::from_vec(vec![0xff]);
-        for key in [
-            "WARPSPEC_CPU_BACKEND",
-            "WARPSPEC_CACHE_MAX",
-            "WARPSPEC_CODE_CACHE_MAX",
-            "WARPSPEC_LIVE_SPILL_RAM",
-            "WARPSPEC_CUDA_BACKEND",
-        ] {
-            let Err(err) = try_request(&[], &[(key, bad.clone())]) else {
-                panic!("expected non-UTF-8 error for {key}");
-            };
-            assert!(
-                err.message.contains(key) && err.message.contains("UTF-8"),
-                "{key}: {err:?}"
-            );
+    fn invalid_environment_values_are_notes_unless_they_choose_the_engine() {
+        let mut values = vec![("5Q", OsString::from("5Q"))];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            values.push(("UTF-8", OsString::from_vec(vec![0xff])));
+        }
+        for (shown, value) in values {
+            for setting in [
+                Setting::CacheMax,
+                Setting::CodeCacheMax,
+                Setting::LiveSpillRam,
+                Setting::CudaBackend,
+                Setting::CompileMaxMs,
+            ] {
+                let key = setting.name();
+                let request = try_request(&[], &[(key, value.clone())]).unwrap();
+                let [note] = &request.settings.notes[..] else {
+                    panic!("{key}: {:?}", request.settings.notes);
+                };
+                let note = note.to_string();
+                assert!(note.contains(key) && note.contains(shown), "{note}");
+                assert_eq!(request.effects.cache, Cache::default(), "{key}");
+                assert_eq!(request.settings.compile_ceiling, None, "{key}");
+                assert_eq!(
+                    request.backend,
+                    Backend::Automatic {
+                        cpu: Cpu::Auto,
+                        cuda: None
+                    },
+                    "{key}"
+                );
+            }
+            for (args, key) in [
+                (&[][..], "WARPSPEC_CPU_BACKEND"),
+                (&["--gpu"], "WARPSPEC_CUDA_BACKEND"),
+            ] {
+                let Err(err) = try_request(args, &[(key, value.clone())]) else {
+                    panic!("{key} chooses the engine");
+                };
+                let message = &err.message;
+                assert!(message.contains(key) && message.contains(shown), "{err:?}");
+            }
         }
     }
 

@@ -13,7 +13,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Checkpoints saved by earlier versions are refused. Start those checks again.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
-- `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
+- `WARPSPEC_ISOLATE_RUNNER` has no effect any more, and a check that finds it set says so in a note. Every compiled CPU search runs inside `warpspec`, so unset the variable.
 
 ### Compiler and backends
 
@@ -77,6 +77,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `check --json` gives `tier0.fallback_kind` when the interpreter answers in place of the compiled pipeline: `declined`, `unsupported`, `unsettled`, `encoding` or `limit`. An `encoding` fallback can also name its trap in `tier0.fallback_trap`.
 - JSON reports include `error.reason` to identify why a check stopped, and `invariants_before_stop` for violations a `--continue` check found before it stopped. `threads` gives how many threads the interpreter searched on. A stopped report never presents a partial search as a result.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without a retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
+- A check names an environment setting it cannot read, such as `WARPSPEC_TIER0=maybe` or `WARPSPEC_CACHE_MAX=5Q`, in a note and runs with the default. It used to ignore most of them without a word.
+- A temporal check that only the interpreter can run says in a note that `WARPSPEC_LIVE_SPILL_RAM` or `--spill` had no effect, since the interpreter keeps the state graph in memory.
 - A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.
 - `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name, and reports the worker's level separately from graph depth. An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780.
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused.

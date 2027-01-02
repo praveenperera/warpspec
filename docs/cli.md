@@ -144,7 +144,7 @@ Other checks have no `fallback_kind`: a compiled answer, `--cpu-backend interp`,
 
 `--coverage`, `--dump-dot`, `--dump-states`, `--dfid`, CPU storage settings and multiple CPU workers exclude GPU execution before the device probe. Automatic selection keeps the requested settings on the CPU. With `--gpu` the report gives the reason for refusal in `gpu_ineligible`. A full table or frontier stops the search with a capacity error. A spill file error is a runner fault. Neither error starts a new search with default settings.
 
-The spill budget covers the visited index, the frontier and lineage log the search keeps, and a temporal check's graph, which move to files under the `--spill` directory. A breadth-first search drops expanded levels once finished and records compact parent-delta lineage entries, replaying only the states a counterexample needs at a failure; checkpoints save the visited keys (or compact buckets), lineage log, and current frontier at level boundaries under parallel BFS. It keeps every step in memory for `--continue`, `--dfid`, `--coverage` and state dumps, and where one worker sets registers or prints. The JSON field `runner.index` identifies the index the compiled search used at the end. A spill index reports the number of flushes and file runs. Temporal `PROPERTIES` build a state graph, which a compiled search moves to files under the `--spill` directory past `--spill-ram`. Without `--spill`, `WARPSPEC_LIVE_SPILL_RAM` sets that budget. It has no effect on safety checks. Automatic liveness spill ignores `--cache-dir`. It uses the `spill/` subdirectory of the first available location: `WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec`, `$HOME/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on Windows), or the system temporary directory. Use `--spill DIR` or set `WARPSPEC_CACHE_DIR` to redirect these files. Neither a GPU's graph nor the interpreter's can spill, so with the variable set a temporal check runs on a compiled CPU search or stops with exit 1, as every temporal check under `warpspec tlc` does.
+The spill budget covers the visited index, the frontier and lineage log the search keeps, and a temporal check's graph, which move to files under the `--spill` directory. A breadth-first search drops expanded levels once finished and records compact parent-delta lineage entries, replaying only the states a counterexample needs at a failure; checkpoints save the visited keys (or compact buckets), lineage log, and current frontier at level boundaries under parallel BFS. It keeps every step in memory for `--continue`, `--dfid`, `--coverage` and state dumps, and where one worker sets registers or prints. The JSON field `runner.index` identifies the index the compiled search used at the end. A spill index reports the number of flushes and file runs. Temporal `PROPERTIES` build a state graph, which a compiled search moves to files under the `--spill` directory past `--spill-ram`. Without `--spill`, `WARPSPEC_LIVE_SPILL_RAM` sets that budget. It has no effect on safety checks. Automatic liveness spill ignores `--cache-dir`. It uses the `spill/` subdirectory of the first available location: `WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec`, `$HOME/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on Windows), or the system temporary directory. Use `--spill DIR` or set `WARPSPEC_CACHE_DIR` to redirect these files. Neither a GPU's graph nor the interpreter's can spill. Under either budget automatic selection compiles a temporal check for the CPU, and where only the interpreter can run it, the interpreter answers and a note says that the budget had no effect. So does every temporal check under `warpspec tlc`, and `--cpu-backend interp` with the variable. `--cpu-backend interp` refuses `--spill` itself. A temporal check stops with exit 1 if the variable holds no byte count.
 
 `--dfid N` and `warpspec tlc -dfid N` check safety on one CPU worker, including the initial state in the bound. N must be at least 2: `check --dfid 1` is a usage error, and `warpspec tlc -dfid 1` stops without an answer (both exit 1). A deadlock is visible only when the search expands the state. `stats.dfid.complete` is true after a passing iteration with no new states. Use `--skip-liveness` to request safety alone. DFID refuses a non-identity `VIEW` because TLC randomizes which state represents a merged view class; identity views are supported. It does not accept fixed slots, a fixed frontier, compact storage, a spill budget, or checkpoints.
 
@@ -339,6 +339,25 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
 
 `--gpu-device` and `--install-nvrtc` are not supported, and a check with either exits 1. To pick an NVIDIA GPU, set `CUDA_VISIBLE_DEVICES`. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+
+### Settings from the environment
+
+`check`, `tlc` and `conform` read these variables. An empty value or one of spaces alone is unset. If a value cannot be read, the check runs with the default and a note gives the variable and its value.
+
+| Variable | Value | Sets |
+| --- | --- | --- |
+| `WARPSPEC_TIER0` | `on` or `off` | [the interpreter's probe](#the-interpreter-and-the-cpu-backends) beside compilation |
+| `WARPSPEC_TIER0_RACE` | `on` or `off` | whether the probe searches without a limit |
+| `WARPSPEC_TIER0_MAX_STATES`, `WARPSPEC_TIER0_MAX_MS` | a whole number | the limits of a bounded probe |
+| `WARPSPEC_COMPILE_MAX_MS` | milliseconds, or `off` | the ceiling on automatic compilation |
+| `WARPSPEC_PROGRESS_INTERVAL` | seconds above 0 | how often progress is shown |
+| `WARPSPEC_CACHE_MAX`, `WARPSPEC_CODE_CACHE_MAX` | bytes such as `128M`, or `unlimited` | the caps on [the cache](#warpspec-cache) |
+| `WARPSPEC_LIVE_SPILL_RAM` | bytes such as `512M` | the memory a temporal check's compiled state graph may hold |
+| `WARPSPEC_CUDA_BACKEND` | `ptx` or `nvrtc` | what compiles CUDA kernels |
+
+Three invalid values still stop a command, because the default would not be what was asked for: `WARPSPEC_LIVE_SPILL_RAM` in a check of temporal properties, `WARPSPEC_CUDA_BACKEND` with `--gpu`, and a cache cap in `warpspec doctor` or `warpspec cache prune`. `WARPSPEC_CPU_BACKEND` names an engine, so an unknown one is a usage error in every command.
+
+Notes go to stderr, and into `notes` with `--json`. `--quiet` leaves them out.
 
 ### Building without a search
 

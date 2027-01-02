@@ -42,6 +42,15 @@ fn check_text(dir: &TempDir) -> Command {
     cmd
 }
 
+fn tlc(dir: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.current_dir(dir.path())
+        .args(["tlc", "-workers", "1", "Ring"])
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CACHE_DIR");
+    cmd
+}
+
 /// A cold automatic check races tier 0 against the JIT, so either may answer it. A named
 /// engine must answer itself
 fn assert_answered_by(report: &Value, engine: &str) {
@@ -1288,20 +1297,76 @@ fn environment_policies_cannot_be_silently_ignored() {
     );
     assert_eq!(cpu_run["result"], "ok");
 
-    // invalid values fail as usage errors (exit 1)
-    for key in [
-        "WARPSPEC_CACHE_MAX",
-        "WARPSPEC_CODE_CACHE_MAX",
-        "WARPSPEC_LIVE_SPILL_RAM",
-        "WARPSPEC_CUDA_BACKEND",
+    // a value a setting cannot read leaves the default, and a note names both
+    for (key, value) in [
+        ("WARPSPEC_CACHE_MAX", "5Q"),
+        ("WARPSPEC_CODE_CACHE_MAX", "5Q"),
+        ("WARPSPEC_LIVE_SPILL_RAM", "5Q"),
+        ("WARPSPEC_CUDA_BACKEND", "oxide"),
+        ("WARPSPEC_TIER0", "maybe"),
+        ("WARPSPEC_TIER0_RACE", "maybe"),
+        ("WARPSPEC_TIER0_MAX_MS", "-1"),
+        ("WARPSPEC_TIER0_MAX_STATES", "many"),
+        ("WARPSPEC_COMPILE_MAX_MS", "1s"),
+        ("WARPSPEC_PROGRESS_INTERVAL", "0"),
     ] {
-        let r = run(check(&dir).env(key, "bad"), 1);
+        let named = |text: &str| text.contains(key) && text.contains(&format!("{value:?}"));
+        let r = run(check(&dir).env(key, value), 0);
+        assert_eq!(r["result"], "ok", "{key}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{key}: {r}");
+        let notes = r["notes"].as_array().unwrap().iter();
+        let notes = notes.filter(|n| n.as_str().is_some_and(&named)).count();
+        assert_eq!(notes, 1, "{key}: {r}");
+
+        let out = tlc(&dir).env(key, value).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{key}: {out:?}");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        // `warpspec tlc` reads no CUDA compiler
+        let expected = usize::from(key != "WARPSPEC_CUDA_BACKEND");
+        assert_eq!(
+            stderr.lines().filter(|l| named(l)).count(),
+            expected,
+            "{stderr}"
+        );
+        assert!(!stdout.contains(key), "{stdout}");
+    }
+    // where a value chooses the engine, no default stands in for it
+    for (flag, key) in [
+        (None, "WARPSPEC_CPU_BACKEND"),
+        (Some("--gpu"), "WARPSPEC_CUDA_BACKEND"),
+    ] {
+        let r = run(check(&dir).args(flag).env(key, "bad"), 1);
         assert_eq!(r["result"], "stopped", "{key}: {r}");
         assert_eq!(r["error"]["kind"], "usage", "{key}: {r}");
         assert!(
             r["error"]["message"].as_str().unwrap().contains(key),
             "{key}: {r}"
         );
+    }
+}
+
+/// 0.4.0 ran each search in a child process under `WARPSPEC_ISOLATE_RUNNER=1`. Searches run
+/// inside warpspec now, so the check says once that the variable does nothing
+#[test]
+fn the_retired_isolation_setting_is_named_once() {
+    let dir = model();
+    for value in ["1", "0"] {
+        let named = |text: &str| text.matches("WARPSPEC_ISOLATE_RUNNER").count();
+        let set = |cmd: &mut Command| {
+            cmd.env("WARPSPEC_ISOLATE_RUNNER", value);
+            cmd.output().unwrap()
+        };
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let out = set(&mut check(&dir));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(named(&text(&out.stdout)), 1, "{out:?}");
+        let out = set(&mut tlc(&dir));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(named(&text(&out.stderr)), 1, "{out:?}");
+        assert_eq!(named(&text(&out.stdout)), 0, "{out:?}");
     }
 }
 

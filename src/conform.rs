@@ -570,9 +570,16 @@ impl Execution {
         let log = RawLog::parse(&text).map_err(Failure::usage)?;
         let env = |key: &str| std::env::var_os(key);
         let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
-        let cache =
-            request::Cache::parse(args.cache_dir.clone(), args.cache_max, args.no_cache, &env)
-                .map_err(Failure::usage)?;
+        let mut ignored = Vec::new();
+        let cache = request::Cache::parse(
+            args.cache_dir.clone(),
+            args.cache_max,
+            args.no_cache,
+            &env,
+            &mut ignored,
+        )
+        .map_err(Failure::usage)?;
+        self.notes.extend(ignored.iter().map(ToString::to_string));
         let (options, compile) = generator.conform();
         // held for the whole run, so an upgrade waits for it and one that finished first stops
         // it before it reads or writes the cache or runs compiled code

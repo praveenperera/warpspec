@@ -352,10 +352,10 @@ pub(crate) fn live(
     startup: PrintLog,
     messages: CheckMessages,
 ) -> (Box<dyn Render>, Cadence) {
-    let cadence = Cadence::from_env(Cadence {
+    let cadence = Cadence {
         first: Duration::from_secs(3),
         every: Duration::from_secs(60),
-    });
+    };
     let live = Progress {
         printer: Arc::clone(printer),
         startup,

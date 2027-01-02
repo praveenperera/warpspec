@@ -1,6 +1,7 @@
 use super::plan::{NeedsCompiled, test_support::may_interpret};
 use super::policy::{AfterDecline, FallbackDecision, Policy};
 use super::*;
+use crate::request::settings::Setting;
 use std::fs;
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
@@ -287,10 +288,10 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env_remove(tier0::ENV)
-        .env_remove(tier0::ENV_RACE)
-        .env_remove(tier0::ENV_MAX_MS)
-        .env_remove(tier0::ENV_MAX_STATES)
+        .env_remove(Setting::Tier0.name())
+        .env_remove(Setting::Tier0Race.name())
+        .env_remove(Setting::Tier0MaxMs.name())
+        .env_remove(Setting::Tier0MaxStates.name())
         .output()
         .unwrap();
     assert!(
@@ -998,7 +999,7 @@ fn stopped(decision: FallbackDecision) -> Option<(&'static str, String)> {
 #[test]
 fn a_policy_decides_every_fallback_the_same_way_each_time() {
     use warpspec_abi::TrapReason;
-    let barred = NeedsCompiled::GraphSpill;
+    let barred = NeedsCompiled::Checkpoint;
     for (kind, forced) in [
         (FallbackKind::Routed(Route::TlcRuntime), "declined"),
         (FallbackKind::Declined(report::Decline::Runner), "declined"),

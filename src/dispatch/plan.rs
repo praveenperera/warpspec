@@ -4,6 +4,7 @@
 //! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
+use crate::request::settings::{GraphBudget, LiveSpillRam};
 use crate::request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -54,8 +55,6 @@ pub(super) enum NeedsCompiled {
     Checkpoint,
     /// A compact table, a spill budget or a fixed frontier
     Storage,
-    /// A temporal graph under `WARPSPEC_LIVE_SPILL_RAM`
-    GraphSpill,
 }
 
 impl NeedsCompiled {
@@ -64,9 +63,6 @@ impl NeedsCompiled {
             Self::Checkpoint => "checkpoint recovery requires a compiled CPU search",
             Self::Storage => {
                 "compact tables, spill budgets and fixed frontiers require a compiled CPU search"
-            }
-            Self::GraphSpill => {
-                "WARPSPEC_LIVE_SPILL_RAM requires a compiled CPU search, whose graph can spill"
             }
         }
     }
@@ -77,7 +73,9 @@ impl NeedsCompiled {
 pub(super) struct Plan {
     pub(super) storage: Storage,
     pub(super) depth: Option<NonZeroU32>,
-    live_spill_ram: Option<u64>,
+    live_spill_ram: LiveSpillRam,
+    /// Whether the command names the interpreter as its engine
+    asks_interpreter: bool,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -97,6 +95,7 @@ pub(super) struct Plan {
 pub(super) struct DispatchPlan<'a> {
     pub(super) options: &'a Plan,
     interpreter: Result<MayInterpret, NeedsCompiled>,
+    graph_budget: Option<GraphBudget>,
 }
 
 /// An option only a CPU search has, which keeps a check off the GPU
@@ -149,10 +148,29 @@ impl Plan {
         }
     }
 
-    /// Whether a spec that builds a temporal graph, as `has_liveness` says, builds it under a
-    /// memory budget, which only the compiled CPU search can spill past
+    /// Whether a spec that builds a temporal graph, as `has_liveness` says, builds it under
+    /// `WARPSPEC_LIVE_SPILL_RAM`, a budget only the compiled CPU search can spill past
     pub(super) fn spills_graph(&self, has_liveness: bool) -> bool {
-        has_liveness && self.live_spill_ram.is_some()
+        has_liveness && !matches!(self.live_spill_ram, LiveSpillRam::Unset)
+    }
+
+    /// The budget of the temporal graph a spec builds, as `has_liveness` says
+    fn graph_budget(&self, has_liveness: bool) -> Option<GraphBudget> {
+        if has_liveness && self.storage.spill.is_some() {
+            Some(GraphBudget::Spill)
+        } else {
+            self.spills_graph(has_liveness)
+                .then_some(GraphBudget::Environment)
+        }
+    }
+
+    /// Whether `--spill` bars only the interpreter's own choice of it. A temporal check may
+    /// still fall back to the interpreter, as one without a budget does
+    fn spills_graph_alone(&self) -> bool {
+        !self.asks_interpreter
+            && self.storage.spill.is_some()
+            && !matches!(self.storage.table, Keys::Compact(_))
+            && self.storage.frontier.is_none()
     }
 
     /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
@@ -176,16 +194,24 @@ impl Plan {
                     .into(),
             );
         }
-        let interpreter = self.interpreter().and_then(|may| {
-            if self.spills_graph(ready.has_liveness()) {
-                Err(NeedsCompiled::GraphSpill)
-            } else {
-                Ok(may)
+        if ready.has_liveness()
+            && let LiveSpillRam::Invalid(invalid) = &self.live_spill_ram
+        {
+            return Err(invalid.to_string());
+        }
+        let graph_budget = self.graph_budget(ready.has_liveness());
+        let interpreter = match (self.interpreter(), graph_budget) {
+            (Err(NeedsCompiled::Storage), Some(GraphBudget::Spill))
+                if self.spills_graph_alone() =>
+            {
+                Ok(MayInterpret(()))
             }
-        });
+            (interpreter, _) => interpreter,
+        };
         Ok(DispatchPlan {
             options: self,
             interpreter,
+            graph_budget,
         })
     }
 }
@@ -194,6 +220,18 @@ impl DispatchPlan<'_> {
     /// Whether the interpreter may search for this check, or the option that bars it
     pub(super) fn interpreter(&self) -> Result<MayInterpret, NeedsCompiled> {
         self.interpreter
+    }
+
+    /// The proof a probe beside the compiler needs to answer first. A budget for the state
+    /// graph is a compiled search's to keep, so the interpreter waits until none can run
+    pub(super) fn probe_answers(&self) -> Option<MayInterpret> {
+        self.interpreter
+            .ok()
+            .filter(|_| self.graph_budget.is_none())
+    }
+
+    pub(super) fn graph_budget(&self) -> Option<GraphBudget> {
+        self.graph_budget
     }
 
     /// Why the interpreter searches for the check with no compiled attempt, if it does. `streams`
@@ -332,6 +370,11 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             checkpoint,
             graph: graph.is_some(),
             live_dir: None,
+            live_ram: match r.storage.live_spill_ram {
+                LiveSpillRam::Bytes(ram) => Some(ram),
+                // an invalid budget stops a temporal check before any graph
+                LiveSpillRam::Unset | LiveSpillRam::Invalid(_) => None,
+            },
         },
         memory,
     )
@@ -339,7 +382,14 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
     let mut plan = Plan {
         storage,
         depth,
-        live_spill_ram: r.storage.live_spill_ram,
+        live_spill_ram: r.storage.live_spill_ram.clone(),
+        asks_interpreter: matches!(
+            r.backend,
+            Backend::Automatic {
+                cpu: Cpu::Interp,
+                ..
+            } | Backend::Cpu(Cpu::Interp)
+        ),
         cpu_only,
         graph,
         draws_graph: r
@@ -370,12 +420,10 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{MayInterpret, Plan};
+    use super::MayInterpret;
 
-    /// The proof the default options give
+    /// The proof options that bar nothing give
     pub(crate) fn may_interpret() -> MayInterpret {
-        Plan::default()
-            .interpreter()
-            .expect("the default options bar nothing")
+        MayInterpret(())
     }
 }
