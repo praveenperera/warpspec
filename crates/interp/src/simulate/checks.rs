@@ -1,6 +1,8 @@
 //! The checks of a simulated state or step in TLC's simulator order, and the verdict and trace
 //! of the one that failed
 
+use std::iter;
+
 use serde_json::json;
 
 use crate::action::Label;
@@ -10,11 +12,11 @@ use crate::check::{
 use crate::constraints::Asked;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
+use crate::fingerprint::normalize;
 use crate::render::show_state;
 use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks};
 use crate::value::Value;
 use warpspec_abi::check_order::{InitChecks, KeepCallStack, SuccChecks};
-use warpspec_tlc_value::order;
 
 pub(super) enum SimBreach {
     False,
@@ -372,15 +374,12 @@ fn check_action_props<'a>(
 /// later variable keeps the order it was built in, which this does not follow. An ALIAS can
 /// read that order, so its states keep theirs
 fn sort_fields(m: &Machine<'_>, st: &[Value]) -> R<()> {
-    for v in st {
-        match order::settle(v.clone(), m.budget()) {
-            Ok(_) => {}
+    st.iter()
+        .try_for_each(|v| match normalize(iter::once(v), m.budget()) {
             // the value prints as it was built
-            Err(f) if f.is_tlc_error() => {}
-            Err(f) => return Err(f),
-        }
-    }
-    Ok(())
+            Err(f) if f.is_tlc_error() => Ok(()),
+            sorted => sorted,
+        })
 }
 
 pub(super) fn render_sim_trace(

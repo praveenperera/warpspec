@@ -21,6 +21,7 @@ use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
+use crate::fingerprint::normalize;
 use crate::live::{self, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
@@ -29,7 +30,6 @@ use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
 };
 use warpspec_abi::walk::Rng;
-use warpspec_tlc_value::order;
 use warpspec_value::TlcError;
 
 pub(super) fn walk<'a>(
@@ -323,8 +323,7 @@ pub(super) fn walk<'a>(
 
     // the simulator normalizes the initial states once, so every behavior starts from sorted
     // values, and a set whose members do not compare ends the run here
-    let sorted = (init_states.as_slice().iter().flatten())
-        .try_for_each(|v| order::settle(v.clone(), m.budget()).map(drop));
+    let sorted = normalize(init_states.as_slice().iter().flatten(), m.budget());
     match sorted.map_err(|f| (TlcError::of(&f), f)) {
         Ok(()) => {}
         Err((Some(error), _)) => {

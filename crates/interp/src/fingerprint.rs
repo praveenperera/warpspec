@@ -122,6 +122,14 @@ impl StateKey {
     }
 }
 
+/// `TLCState.deepNormalize()`: sorts what every value of a state holds, in place
+pub(crate) fn normalize<'v>(
+    mut values: impl Iterator<Item = &'v Value>,
+    budget: Budget<'_>,
+) -> R<()> {
+    values.try_for_each(|v| order::settle(v.clone(), budget).map(drop))
+}
+
 /// Fingerprints state `t`, at TLC level `level`, as TLC does to a state it reaches: the key
 /// it is told apart by and the state TLC keeps, raising TLC's error where fingerprinting
 /// fails. `perms` are the SYMMETRY's permutations
@@ -137,9 +145,7 @@ pub(crate) fn state_key<'p>(
     // not, which raises where its members do not compare
     t.values().try_for_each(|v| unsorted(v, budget))?;
     if let Some(view) = &prog.plan.view {
-        for v in t.values() {
-            order::settle(v.clone(), budget)?;
-        }
+        normalize(t.values(), budget)?;
         if perms.is_empty() {
             let _level = m.at_level(level);
             return Ok(StateKey {
