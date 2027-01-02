@@ -1035,7 +1035,7 @@ def libtest_results(command):
         sys.stdout.write(line)
         sys.stdout.flush()
         if in_ci and (failed := TEST_FAILED.match(line.strip())):
-            print(f"::error::test failed immediately: {failed.group(1)}", flush=True)
+            print(f"::error::test failed: {failed.group(1)}", flush=True)
         if m := SUMMARY.match(line):
             summaries.append(tuple(int(x) for x in m.groups()))
     return proc.wait(), summaries
