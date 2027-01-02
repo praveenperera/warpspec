@@ -2,6 +2,7 @@
 //! order it lists its members in, and which errors stay with the lazy set that raises them
 
 use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::symmetry::GroupOrder;
 use warpspec_tlc_value::stdlib::{self, ModelUpdate};
 use warpspec_tlc_value::{contains_failed_filter, tlc_enumerable};
 
@@ -12,6 +13,10 @@ use crate::eval::{Ctx, Elements, Env, Machine, Members};
 use crate::value::{
     self, Budget, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
+
+/// The most members of a set whose permutations a refusal counts, as writing out the number of a
+/// larger set's would take long
+const NAMED_COUNT: usize = 1000;
 
 /// The members of the walked set a `\cap` or `\` keeps
 #[derive(Clone, Copy)]
@@ -192,8 +197,13 @@ impl<'p> Machine<'p> {
         let members = set.members(self.budget())?;
         let n = members.len();
         if n > 9 {
+            // the order of a SYMMETRY's group that it alone generates
+            let count = match n <= NAMED_COUNT {
+                true => format!(", {} in all", GroupOrder::product(2..=n as u32)),
+                false => String::new(),
+            };
             return Err(Fault::unsupported(format!(
-                "Permutations of a set of {n} members"
+                "Permutations of a set of {n} members{count}"
             )));
         }
         // Permutations is a SetEnumValue whose first membership scans the

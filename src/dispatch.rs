@@ -57,7 +57,7 @@ use attempt::execute;
 use overflow::{InvariantOverflow, invariant_overflow, stats_at};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
-use policy::{claim_decline, interpret, interpret_only, took_over};
+use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
 use report::{Fallback, FallbackKind, Route};
 use warpspec_abi::wire::claim::TrapStage;
 

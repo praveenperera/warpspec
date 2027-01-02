@@ -209,7 +209,7 @@ struct Lookup {
 impl Lookup {
     fn add(out: &mut ModuleBuilder, name: &str, table: &ImageTable, universe: usize) -> LR<Self> {
         let slots = match &table.slots {
-            Some(slots) => Some(out.add_u32_table(&format!("{name}_{SLOTS}"), slots)?),
+            Some(slots) => Some(out.add_u32_table(format!("{name}_{SLOTS}"), slots)?),
             None => None,
         };
         Ok(Self {

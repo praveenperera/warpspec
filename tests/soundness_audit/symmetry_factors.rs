@@ -255,6 +255,27 @@ Perms == Permutations(S1) \cup Permutations(S2) \cup Permutations(S3)",
     model.passes((409, 4072, 4));
 }
 
+/// More independent sets than a word has bits. TLC cannot list 2^70 permutations; its counts are
+/// those of the four sets the states use
+#[test]
+fn a_state_that_keeps_seventy_factors_apart() {
+    let perms: Vec<_> = (1..=70).map(|n| format!("Permutations(S{n})")).collect();
+    let model = Model {
+        name: "OwnMany",
+        sets: &[2; 70],
+        body: format!(
+            r"VARIABLE s
+Init == s = {{}}
+Next == Cardinality(s) < 2 /\ \E T \in {{S1, S2, S3, S4}} : \E x, y \in T : s' = s \cup {{{{x, y}}}}
+Perms == {}",
+            perms.join(r" \cup ")
+        )
+        .leak(),
+        checks: "",
+    };
+    model.passes((41, 145, 3));
+}
+
 /// The first two steps keep the factors apart and the third relates them, so a search has kept
 /// states by the time it stops, and reports none of them
 #[test]
@@ -270,6 +291,23 @@ Perms == Permutations(S1) \cup Permutations(S2) \cup Permutations(S3)",
         checks: "",
     };
     model.stops_with_order("86400");
+
+    // a simulation keeps no state, so only the compiled code it shares with the search stops
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = model.write(dir.path());
+    let flags = ["--simulate", "--num-traces", "20", "--seed", "1"].map(String::from);
+    for engine in [AUTO_COLD, "interp"] {
+        let (code, v) = check(&spec, &cfg, engine, &flags);
+        assert_eq!(code, Some(0), "{engine}: {v}");
+        assert_eq!(v["result"], "ok", "{engine}: {v}");
+    }
+    for engine in ["jit", "rustc"] {
+        let (code, v) = check(&spec, &cfg, engine, &flags);
+        assert_eq!(code, Some(1), "{engine}: {v}");
+        assert_eq!(v["result"], "stopped", "{engine}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("has 86400 permutations"), "{engine}: {v}");
+    }
 }
 
 /// Sets that share a model value generate every permutation of their union
@@ -484,4 +522,18 @@ fn a_set_too_large_to_list() {
         "Large == Permutations(S1)\nPerms == Large \\cup Permutations(S2)",
     )
     .stops_with_order("1591517158873146351817850880000000");
+
+    // written in a way that leaves the set to its own evaluation, which counts its permutations
+    for perms in [
+        "P(s) == Permutations(s)\nPerms == P(S)",
+        "Perms == UNION {Permutations(S)}",
+    ] {
+        for (at, code, v) in model("TwelveHidden", &[12], perms).reports(true) {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("479001600"), "{at}: {v}");
+        }
+    }
 }

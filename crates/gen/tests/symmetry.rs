@@ -665,6 +665,11 @@ Next == \E T \in {S1, S4} : \E x, y \in T : /\ f[x] = {}
                                            /\ f' = [f EXCEPT ![x] = @ \cup {y}]";
     compiled
         .push(product("SymOwnFunction", &[4, 4, 4, 3], function).compiles(End::Pass, (22, 112, 3)));
+    // more factors than a word has bits
+    let many = r"VARIABLE s
+Init == s = {}
+Next == Cardinality(s) < 2 /\ \E T \in {S1, S2, S3, S4} : \E x, y \in T : s' = s \cup {{x, y}}";
+    compiled.push(product("SymOwnMany", &[2; 70], many).compiles(End::Pass, (41, 145, 3)));
     for m in &compiled {
         m.runs_on_gpus();
     }

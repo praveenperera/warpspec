@@ -251,18 +251,15 @@ impl Group {
         Ok(Some(owned))
     }
 
-    /// A bit for each factor that moves a model value in `v`, of a group of at most 64
-    pub fn moved_by(&self, v: &CanonValue) -> u64 {
-        let mut moved = 0;
-        self.held(v, &mut |at| moved |= 1 << self.factor[at]);
-        moved
+    /// How the images of `v` depend on the factors
+    pub fn support_of(&self, v: &CanonValue) -> FactorSupport {
+        FactorSupport::of(v, &|atom| self.at.get(atom).map(|&i| self.factor[i]))
     }
 
     /// Declines a state of `values` whose factors may not be taken one after another
     pub fn judge(&self, values: &[CanonValue]) -> Result<(), DeclineReason> {
-        let factor = |atom: &CanonValue| self.at.get(atom).map(|&i| self.factor[i]);
-        let of = |v: &CanonValue| FactorSupport::of(v, &factor);
-        match FactorSupport::product(values.iter().map(of)).is_separable() {
+        let supports = values.iter().map(|v| self.support_of(v));
+        match FactorSupport::product(supports).is_separable() {
             true => Ok(()),
             false => Err(unsupported(self.group.coupled().to_string())),
         }
@@ -304,8 +301,8 @@ impl Group {
             .filter(|&i| !vars[i].is_separable())
             .collect();
         // a small group is walked whole for a state its factors may not be taken apart for
-        let judged = !self.group.fits_whole() && self.factors() <= u64::BITS as usize;
-        if !handles && (checked.is_empty() || judged) {
+        let small = self.group.fits_whole();
+        if !handles && (checked.is_empty() || !small) {
             let mover = |s: &FactorSupport| match *s {
                 FactorSupport::Single(f) => Some(f),
                 FactorSupport::None | FactorSupport::Separable | FactorSupport::Coupled => None,
@@ -314,24 +311,20 @@ impl Group {
                 mover: vars.iter().map(mover).collect(),
                 checked,
             })
-        } else if self.group.fits_whole() {
+        } else if small {
             Ok(CanonMode::Whole)
-        } else if handles {
+        } else {
             Err(unsupported(format!(
                 "a SYMMETRY whose group has {} permutations, too many for a state that holds a \
                  value of no packed form",
                 self.group.order()
             )))
-        } else {
-            Err(unsupported(self.group.coupled().to_string()))
         }
     }
 
     /// How the images of the values `repr` holds depend on the factors
     pub fn support(&self, repr: &VarRepr) -> FactorSupport {
-        let of = |v: &CanonValue| {
-            FactorSupport::of(v, &|atom| self.at.get(atom).map(|&i| self.factor[i]))
-        };
+        let of = |v: &CanonValue| self.support_of(v);
         let function = |keys: &[CanonValue], range: &VarRepr| {
             let range = self.support(range);
             FactorSupport::function(keys.iter().map(|k| (of(k), range)))

@@ -3,11 +3,11 @@
 //! A [`Policy`] joins the CPU engine asked for with what the options admit. Once an attempt
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
-use super::{COMPILE_DEADLINE_REASON, ClaimStop, Engine, Path, TrapStage, tier0};
+use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
 use crate::{progress, report, request::Cpu};
 use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
-use warpspec_abi::TrapClass;
+use warpspec_abi::{TrapClass, TrapReason};
 use warpspec_gen::pipeline::{
     DeclineReason,
     lower::LowerError,
@@ -381,6 +381,20 @@ pub(super) fn claim_decline(
         ),
     };
     Ok(Fallback::new(kind, why))
+}
+
+/// `reason` with the order of the SYMMETRY's group where a state related two of its factors, as
+/// the interpreter's refusal gives it. The trap of a compiled run does not hold it
+pub(super) fn name_symmetry(ready: &ReadyRun<'_, LiveEffects>, mut reason: Fallback) -> Fallback {
+    if matches!(
+        reason.kind,
+        FallbackKind::Trapped(TrapReason::CoupledSymmetry, _)
+    ) && let Ok(snapshot) = ready.snapshot()
+        && let Ok(input) = snapshot.compiler_input(CPU_REQUEST)
+    {
+        reason.why = input.symmetry.coupled().to_string();
+    }
+    reason
 }
 
 /// Checks the initial states with the interpreter once the compiler declined the spec for `why`,

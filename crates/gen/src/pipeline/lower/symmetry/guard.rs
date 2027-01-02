@@ -13,6 +13,7 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, ConstRef, ModuleBuilder, StagedArg, StagedLocal, StagedVal as V,
 };
 use warpspec_lir::ir::{Pass, Ty};
+use warpspec_sema::symmetry::FactorSupport;
 use warpspec_value::canon::CanonValue;
 
 use super::super::mask::{Bits, each};
@@ -26,8 +27,15 @@ use crate::pipeline::symmetry::Group;
 /// The function telling whether the factors of a state may be taken one after another
 const SEPARABLE: &str = "symmetry_separable";
 
-/// The tables of which factors move each value, a bit for each factor
+/// The tables of which factors move each value: [`UNMOVED`], [`SEVERAL`] or one more than the
+/// factor's number, so a group may have any number of them
 const MOVED: &str = "SYMMETRY_MOVED";
+
+/// No factor moves the value
+const UNMOVED: u64 = 0;
+
+/// More than one factor moves the value
+const SEVERAL: u64 = u64::MAX;
 
 /// Emits [`SEPARABLE`] over the variables `checked`
 pub(super) fn emit(
@@ -75,7 +83,14 @@ impl<'a> Guard<'a> {
         checked: &[usize],
     ) -> LR<Self> {
         let mut table = |name: &str, values: &[CanonValue]| {
-            let moved: Vec<u64> = values.iter().map(|v| group.moved_by(v)).collect();
+            let moved: Vec<u64> = values
+                .iter()
+                .map(|v| match group.support_of(v) {
+                    FactorSupport::None => UNMOVED,
+                    FactorSupport::Single(f) => f as u64 + 1,
+                    FactorSupport::Separable | FactorSupport::Coupled => SEVERAL,
+                })
+                .collect();
             out.add_u64_table(name, &moved)
         };
         let atoms = match l.u.values(Kind::Symbol) {
@@ -140,7 +155,7 @@ impl<'a> Guard<'a> {
                 })?)
             }
             Rep::Members(e, _) => self.each_slot(b, x, &mut |b, member| {
-                let moved = b.let_val("moved", u64v(0))?;
+                let moved = b.let_val("moved", u64v(UNMOVED))?;
                 self.moved(b, e, &member, &moved)?;
                 Ok(keep(b, apart, at_most_one(moved.get())?)?)
             }),
@@ -155,13 +170,17 @@ impl<'a> Guard<'a> {
                         return self.judge(b, e, &value, apart);
                     };
                     let key = b.share("key_moved", table.val().index(key)?)?;
-                    let moved = b.let_val("moved", u64v(0))?;
+                    let moved = b.let_val("moved", u64v(UNMOVED))?;
                     self.moved(b, e, &value, &moved)?;
-                    let own = moved.get().bit_and(key.clone().bit_not()?)?.eq(u64v(0))?;
+                    let inner = moved.get();
+                    let own = inner
+                        .clone()
+                        .eq(u64v(UNMOVED))?
+                        .or(inner.eq(key.clone())?)?;
                     let own = own.and(at_most_one(key.clone())?)?;
                     carry(|held| {
                         b.if_else(
-                            key.eq(u64v(0))?,
+                            key.eq(u64v(UNMOVED))?,
                             |b| held.hold(self.judge(b, e, &value, apart)),
                             |b| keep(b, apart, own),
                         )
@@ -171,7 +190,7 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// Adds to `moved` a bit for each factor that moves `x`
+    /// Joins to `moved` the factors that move `x`
     fn moved(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: &V, moved: &StagedLocal) -> LR<()> {
         let u = self.l.u;
         if !holds_model(rep, u) {
@@ -179,7 +198,7 @@ impl<'a> Guard<'a> {
         }
         let add = |b: &mut BlockBuilder<'_, '_>, table: &ConstRef, at: V| {
             let by = table.val().index(at)?;
-            b.assign_local(moved, moved.get().bit_or(by)?)
+            b.assign_local(moved, join(moved.get(), by)?)
         };
         match rep {
             Rep::Bool | Rep::Int => Ok(()),
@@ -285,10 +304,14 @@ fn keep(b: &mut BlockBuilder<'_, '_>, apart: &StagedLocal, ok: V) -> BuildResult
     b.assign_local(apart, apart.get().and(ok)?)
 }
 
-/// Whether no two bits of `moved` are set
+/// The factors that move a value one of whose parts `a` move and the other `b`
+fn join(a: V, b: V) -> BuildResult<V> {
+    let same = b.clone().eq(u64v(UNMOVED))?.or(a.clone().eq(b.clone())?)?;
+    let either = V::select(same, a.clone(), u64v(SEVERAL))?;
+    V::select(a.eq(u64v(UNMOVED))?, b, either)
+}
+
+/// Whether `moved` is one factor or none
 fn at_most_one(moved: V) -> BuildResult<V> {
-    moved
-        .clone()
-        .bit_and(moved.wrapping_sub(u64v(1))?)?
-        .eq(u64v(0))
+    moved.ne(u64v(SEVERAL))
 }
