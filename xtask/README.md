@@ -714,6 +714,11 @@ TLC's answer: that is what the runs on GPU hardware check.
 round, write `gpu.json`. The release does not change, so `history` refuses another value for a case
 without a `[gpu_record]` in `changes.toml`.
 
+For new cases, `add-gpu` on Linux asks only what `gpu.json` lacks. Only a Mac can ask v0.4.0 about
+Metal, so the case is `not_asked` there until `add-gpu` runs on a Mac, or on Linux with the file
+`capture-gpu --save` wrote on one (`add-gpu --with FILE`). Every check prints these cases. They pass
+in a pull request and at night, and `--scope release` refuses them.
+
 `open-losses` replaces only what its evidence covers in full. With the evidence of `--scope gpu` it
 leaves the lost answers as they are.
 
@@ -721,7 +726,7 @@ leaves the lost answers as they are.
 
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
 with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present, and for a case
-`capture-gpu`. A unit test fails while a cfg of `specs/regress` has no case, or one of `specs` is in
+`add-gpu`. A unit test fails while a cfg of `specs/regress` has no case, or one of `specs` is in
 neither the panel nor `gpu-cases.toml`. If a spec changes, capture its row again with
 `--case ID`, and add an entry to `results/kept-answers/changes.toml` with the row's new digest and
 the reason.

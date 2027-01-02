@@ -105,6 +105,8 @@ pub(super) enum Failure {
     },
     /// A release with this many entries in `open-losses.toml`
     OpenLosses(usize),
+    /// A release with a case the baseline was not asked about on Metal, where a loss is not seen
+    MetalUnknown(CaseId),
 }
 
 /// What is wrong with one mode's run
@@ -169,7 +171,8 @@ impl Failure {
             | Self::Undocumented { .. }
             | Self::OpenLossGone(_)
             | Self::OpenLossChanged { .. }
-            | Self::OpenLosses(_) => false,
+            | Self::OpenLosses(_)
+            | Self::MetalUnknown(_) => false,
         }
     }
 }
@@ -216,6 +219,10 @@ impl fmt::Display for Failure {
             Self::OpenLosses(count) => write!(
                 f,
                 "OPEN open-losses.toml: a release keeps every answer, and {count} are lost"
+            ),
+            Self::MetalUnknown(case) => write!(
+                f,
+                "UNASKED {case} gpu-metal: the baseline was not asked, so a loss would not be seen"
             ),
         }
     }
@@ -337,12 +344,21 @@ pub(super) fn judge(
             };
             judgement.open = reviewed.open.settle(&mut judgement.failures, ran);
         }
-        Scope::Release if reviewed.open.len() > 0 => {
-            (judgement.failures).push(Failure::OpenLosses(reviewed.open.len()));
+        Scope::Release => {
+            if reviewed.open.len() > 0 {
+                (judgement.failures).push(Failure::OpenLosses(reviewed.open.len()));
+            }
+            let unknown = metal_unknown(record, shard).cloned();
+            (judgement.failures).extend(unknown.map(Failure::MetalUnknown));
         }
-        Scope::Release => {}
     }
     judgement
+}
+
+/// The cases of `shard` whose loss on Metal nothing would show
+pub(super) fn metal_unknown(record: &Record, shard: Shards) -> impl Iterator<Item = &CaseId> {
+    let cases: BTreeSet<_> = shard.of_gpu(record).map(|case| &case.id).collect();
+    (record.gpu.metal_not_asked()).filter(move |case| cases.contains(case))
 }
 
 /// Whether each GPU takes every case it took of the baseline. It gives no answer: the runs on

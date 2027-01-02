@@ -77,6 +77,8 @@ pub enum Command {
     /// Ask the previous release which cases the GPU of this machine's build takes, and write
     /// gpu.json once both GPUs' answers are there
     CaptureGpu(CaptureGpuArgs),
+    /// Ask the release about the cases gpu.json lacks, on this machine's GPU, and add the answers
+    AddGpu(AddGpuArgs),
 }
 
 #[derive(Debug, Args)]
@@ -162,6 +164,14 @@ pub struct CaptureGpuArgs {
     with: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct AddGpuArgs {
+    /// Answers that `capture-gpu --save` wrote, of some cases or of all. A case that has one is not
+    /// asked again here
+    #[arg(long, value_name = "FILE")]
+    with: Vec<PathBuf>,
+}
+
 impl RunArgs {
     fn shard(&self) -> Shards {
         self.shard.unwrap_or(Shards::ALL)
@@ -193,6 +203,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
         Command::History { base } => history::check(root, &base),
         Command::Capture(args) => capture(root, &args).map(|()| true),
         Command::CaptureGpu(args) => capture_gpu(root, &args).map(|()| true),
+        Command::AddGpu(args) => add_gpu(root, &args).map(|()| true),
     }
 }
 
@@ -435,6 +446,9 @@ fn report(
             said.len()
         );
     }
+    for case in judge::metal_unknown(record, shard) {
+        println!("Metal not asked: {case}, so a loss of it there would not be seen");
+    }
     for NotAsked {
         cfg,
         baseline,
@@ -527,7 +541,8 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
     }
     for (backend, said) in &evidence.gpu {
         for (case, now) in said {
-            if now.was() != record.gpu.was(case, *backend) {
+            let was = record.gpu.was(case, *backend);
+            if was.is_some() && now.was() != was {
                 kept = false;
                 println!("DRIFT {case} {backend}: now {now}");
             }
@@ -561,6 +576,8 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
             }
             // the release cannot be asked about the other system's GPU
             Failure::NotAsked { backend, .. } => *backend != GpuBackend::HOST,
+            // it is the check of a release build that refuses it
+            Failure::MetalUnknown(_) => true,
             Failure::StaleCommit { .. }
             | Failure::OtherRecord
             | Failure::MissingCase(_)
@@ -623,34 +640,89 @@ fn release_commit(root: &Path, baseline: &Baseline) -> Result<CommitSha> {
     (git(root, &["rev-parse", &tag])?.parse()).map_err(Report::msg)
 }
 
-fn capture_gpu(root: &Path, args: &CaptureGpuArgs) -> Result<()> {
-    let panel = Panel::load(root)?;
+/// What the release says of `cases` on the GPU this machine has
+fn host_column(root: &Path, baseline: &Baseline, cases: &[&Case]) -> Result<Column> {
     let work = tempfile::tempdir()?;
-    let bin = release(&panel.baseline, work.path())?;
+    let bin = release(baseline, work.path())?;
     let binary_sha256 = sha256(&fs::read(&bin)?);
-    let gpu_only = GpuCases::load(root, &panel)?.cases;
-    let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
-    let was = gpu_said(root, &cases, 4, bin, AskGpu::Hosts)?
+    let was = gpu_said(root, cases, 4, bin, AskGpu::Hosts)?
         .into_iter()
         .map(|(case, said)| match said.was() {
             Some(was) => Ok((case, was)),
             None => Err(color_eyre::eyre::eyre!("{case}: {said}")),
         })
         .collect::<Result<_>>()?;
-    let column = Column {
-        version: panel.baseline.version.clone(),
-        commit: release_commit(root, &panel.baseline)?,
+    Ok(Column {
+        version: baseline.version.clone(),
+        commit: release_commit(root, baseline)?,
         backend: GpuBackend::HOST,
         binary_sha256,
         was,
-    };
+    })
+}
+
+fn read_column(path: &Path) -> Result<Column> {
+    serde_json::from_slice(&fs::read(path)?).wrap_err_with(|| format!("parsing {}", path.display()))
+}
+
+/// A case of CUDA alone is recorded as not asked on Metal, until a Mac's answer is added
+fn add_gpu(root: &Path, args: &AddGpuArgs) -> Result<()> {
+    let panel = Panel::load(root)?;
+    let gpu_only = GpuCases::load(root, &panel)?.cases;
+    let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
+    let mut record = GpuRecord::load(root)?;
+    let columns = (args.with.iter())
+        .map(|path| read_column(path))
+        .collect::<Result<Vec<_>>>()?;
+    // a case needs its CUDA answer before it can have a Metal one
+    let (cuda, metal): (Vec<_>, Vec<_>) =
+        (columns.into_iter()).partition(|column| column.backend == GpuBackend::GpuCuda);
+    for column in cuda {
+        record.add(column)?;
+    }
+    if GpuBackend::HOST == GpuBackend::GpuCuda {
+        add_hosts(root, &panel.baseline, &cases, &mut record)?;
+    }
+    for column in metal {
+        record.add(column)?;
+    }
+    if GpuBackend::HOST == GpuBackend::GpuMetal {
+        add_hosts(root, &panel.baseline, &cases, &mut record)?;
+    }
+    record.check(&panel.baseline, cases.iter().map(|case| &case.id))?;
+    for case in record.metal_not_asked() {
+        println!("Metal not asked: {case}");
+    }
+    fs::write(gpu::path(root), record.text()?)?;
+    Ok(())
+}
+
+/// Asks the release about the cases that have no answer for this machine's GPU
+fn add_hosts(
+    root: &Path,
+    baseline: &Baseline,
+    cases: &[&Case],
+    record: &mut GpuRecord,
+) -> Result<()> {
+    let lacking: Vec<_> = (cases.iter().copied())
+        .filter(|case| record.was(&case.id, GpuBackend::HOST).is_none())
+        .collect();
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    record.add(host_column(root, baseline, &lacking)?)
+}
+
+fn capture_gpu(root: &Path, args: &CaptureGpuArgs) -> Result<()> {
+    let panel = Panel::load(root)?;
+    let gpu_only = GpuCases::load(root, &panel)?.cases;
+    let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
+    let column = host_column(root, &panel.baseline, &cases)?;
     if let Some(path) = &args.save {
         fs::write(path, serde_json::to_vec_pretty(&column)?)?;
     }
     if let Some(path) = &args.with {
-        let other: Column = serde_json::from_slice(&fs::read(path)?)
-            .wrap_err_with(|| format!("parsing {}", path.display()))?;
-        let record = GpuRecord::of_columns(column, other)?;
+        let record = GpuRecord::of_columns(column, read_column(path)?)?;
         record.check(&panel.baseline, cases.iter().map(|case| &case.id))?;
         fs::write(gpu::path(root), record.text()?)?;
     }

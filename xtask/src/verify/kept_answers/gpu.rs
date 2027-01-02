@@ -66,6 +66,16 @@ pub(super) enum Was {
     Stopped,
 }
 
+/// What is known of the baseline on Metal. Only a Mac can ask it, so a new case waits for one
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OnMetal {
+    /// A loss would not be seen, so a release refuses it
+    NotAsked,
+    #[serde(untagged)]
+    Said(Was),
+}
+
 /// What a build says of a case
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -174,7 +184,7 @@ pub(super) fn path(root: &Path) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GpuRecord {
     pub source: Source,
-    cases: BTreeMap<CaseId, PerBackend<Was>>,
+    cases: BTreeMap<CaseId, Cells>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +212,13 @@ impl<T> PerBackend<T> {
     }
 }
 
+/// What the baseline said of one case
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cells {
+    cuda: Was,
+    metal: OnMetal,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Written {
@@ -215,7 +232,7 @@ struct Written {
 struct Entry {
     case: CaseId,
     gpu_cuda: Was,
-    gpu_metal: Was,
+    gpu_metal: OnMetal,
 }
 
 impl GpuRecord {
@@ -235,9 +252,9 @@ impl GpuRecord {
             gpu_metal,
         } in cases
         {
-            let row = PerBackend {
-                gpu_cuda,
-                gpu_metal,
+            let row = Cells {
+                cuda: gpu_cuda,
+                metal: gpu_metal,
             };
             let twice = found.insert(case.clone(), row);
             ensure!(twice.is_none(), "gpu.json has {case} twice");
@@ -273,8 +290,59 @@ impl GpuRecord {
         Ok(())
     }
 
+    /// None where the baseline was not asked about the case on `backend`
     pub fn was(&self, case: &CaseId, backend: GpuBackend) -> Option<Was> {
-        self.cases.get(case).map(|row| *row.get(backend))
+        let row = self.cases.get(case)?;
+        match (backend, row.metal) {
+            (GpuBackend::GpuCuda, _) => Some(row.cuda),
+            (GpuBackend::GpuMetal, OnMetal::Said(was)) => Some(was),
+            (GpuBackend::GpuMetal, OnMetal::NotAsked) => None,
+        }
+    }
+
+    /// The cases the baseline was not asked about on Metal
+    pub fn metal_not_asked(&self) -> impl Iterator<Item = &CaseId> {
+        (self.cases.iter())
+            .filter(|(_, row)| row.metal == OnMetal::NotAsked)
+            .map(|(case, _)| case)
+    }
+
+    /// Adds what the same release said of some cases. A case it has must say the same
+    pub fn add(&mut self, column: Column) -> Result<()> {
+        let Column {
+            version,
+            commit,
+            backend,
+            binary_sha256,
+            was,
+        } = column;
+        ensure!(
+            version == self.source.version
+                && commit == self.source.commit
+                && binary_sha256 == *self.source.binary_sha256.get(backend),
+            "the {backend} answers are of another build than gpu.json's"
+        );
+        for (case, now) in was {
+            match (backend, self.was(&case, backend)) {
+                (_, Some(was)) => ensure!(
+                    was == now,
+                    "gpu.json says {was:?} of {case} on {backend}, not {now:?}"
+                ),
+                (GpuBackend::GpuCuda, None) => {
+                    let row = Cells {
+                        cuda: now,
+                        metal: OnMetal::NotAsked,
+                    };
+                    self.cases.insert(case, row);
+                }
+                (GpuBackend::GpuMetal, None) => {
+                    let row = (self.cases.get_mut(&case))
+                        .ok_or_else(|| eyre!("gpu.json has no {case} to add a Metal answer to"))?;
+                    row.metal = OnMetal::Said(now);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One line for each case, so that a change shows which
@@ -287,8 +355,8 @@ impl GpuRecord {
             .map(|(case, row)| {
                 serde_json::to_string(&Entry {
                     case: case.clone(),
-                    gpu_cuda: row.gpu_cuda,
-                    gpu_metal: row.gpu_metal,
+                    gpu_cuda: row.cuda,
+                    gpu_metal: row.metal,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -348,9 +416,9 @@ impl GpuRecord {
             .into_iter()
             .zip(metal.was.into_values())
             .map(|((case, gpu_cuda), gpu_metal)| {
-                let row = PerBackend {
-                    gpu_cuda,
-                    gpu_metal,
+                let row = Cells {
+                    cuda: gpu_cuda,
+                    metal: OnMetal::Said(gpu_metal),
                 };
                 (case, row)
             })
@@ -368,10 +436,14 @@ impl GpuRecord {
         })
     }
 
-    /// The cases of `self` that `now` says something else of, or lacks
+    /// The cases of `self` that `now` says something else of, or lacks. An answer where there was
+    /// none is no change
     pub fn changed(&self, now: &Self) -> Vec<&CaseId> {
+        let kept = |was: &Cells, now: &Cells| {
+            was.cuda == now.cuda && (was.metal == now.metal || was.metal == OnMetal::NotAsked)
+        };
         (self.cases.iter())
-            .filter(|(case, row)| now.cases.get(*case) != Some(row))
+            .filter(|(case, was)| !now.cases.get(*case).is_some_and(|now| kept(was, now)))
             .map(|(case, _)| case)
             .collect()
     }

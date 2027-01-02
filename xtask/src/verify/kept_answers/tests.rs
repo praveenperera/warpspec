@@ -8,7 +8,7 @@ use super::answer::{
     self, Answer, Answering, Aspect, By, Fallback, Limit, Part, Run, of_report, of_tlc, of_tool_run,
 };
 use super::differences::Differences;
-use super::gpu::{self, GpuBackend, GpuRecord, GpuSaid, Said};
+use super::gpu::{self, Column, GpuBackend, GpuRecord, GpuSaid, Said, Was as GpuWas};
 use super::history::{self, Change, GpuChange, OpenLoss, Rows};
 use super::judge::{
     Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, cover, judge,
@@ -2272,6 +2272,84 @@ fn the_gpu_record_has_every_case_once() {
         ..baseline
     };
     assert!(one.check(&other, [id("Case")].iter()).is_err());
+}
+
+#[test]
+fn a_case_without_a_metal_answer_is_refused_by_a_release_alone() {
+    let mut record = gpu_cases();
+    record.gpu = gpu_record(&[
+        ("Case", "eligible", "eligible"),
+        ("Other", "eligible", "not_asked"),
+        ("Refused", "refused", "stopped"),
+    ]);
+    let unknown: Vec<_> = super::judge::metal_unknown(&record, Shards::ALL).collect();
+    assert_eq!(unknown, [&id("Other")]);
+    let evidence = Evidence {
+        gpu: said(&taken()),
+        ..kept(&record)
+    };
+    let none = OpenLosses::default();
+    let lines = |scope| gpu_lines(&record, &evidence, scope, &none);
+    for scope in [Scope::Gpu, Scope::Engines, Scope::Full] {
+        assert_eq!(lines(scope), [""; 0]);
+    }
+    assert_eq!(
+        lines(Scope::Release),
+        ["UNASKED Other gpu-metal: the baseline was not asked, so a loss would not be seen"]
+    );
+    assert!(GpuRecord::parse(&gpu_json(&[("Case", "not_asked", "eligible")])).is_err());
+}
+
+#[test]
+fn answers_of_the_release_are_added_and_never_replaced() {
+    let column = |backend, program: &[u8], was: &[(&str, GpuWas)]| Column {
+        version: "0.4.0".to_owned(),
+        commit: commit('4'),
+        backend,
+        binary_sha256: sha256(program),
+        was: was.iter().map(|(case, was)| (id(case), *was)).collect(),
+    };
+    let (cuda, metal) = (GpuBackend::GpuCuda, GpuBackend::GpuMetal);
+    let mut record = gpu_record(&[("Case", "eligible", "refused")]);
+    let add = |record: &mut GpuRecord, column| record.add(column).map_err(|e| e.to_string());
+
+    let early = column(metal, b"program", &[("New", GpuWas::Refused)]);
+    assert_eq!(
+        add(&mut record, early),
+        Err("gpu.json has no New to add a Metal answer to".to_owned())
+    );
+    let new = column(cuda, b"program", &[("New", GpuWas::Eligible)]);
+    assert_eq!(add(&mut record, new), Ok(()));
+    let waiting = [
+        ("Case", "eligible", "refused"),
+        ("New", "eligible", "not_asked"),
+    ];
+    assert_eq!(record, gpu_record(&waiting));
+    let macs = column(
+        metal,
+        b"program",
+        &[("Case", GpuWas::Refused), ("New", GpuWas::Stopped)],
+    );
+    assert_eq!(add(&mut record, macs), Ok(()));
+    let done = [
+        ("Case", "eligible", "refused"),
+        ("New", "eligible", "stopped"),
+    ];
+    assert_eq!(record, gpu_record(&done));
+    let other = column(metal, b"program", &[("New", GpuWas::Eligible)]);
+    assert_eq!(
+        add(&mut record, other),
+        Err("gpu.json says Stopped of New on gpu-metal, not Eligible".to_owned())
+    );
+    let build = column(cuda, b"another", &[("Case", GpuWas::Eligible)]);
+    assert!(add(&mut record, build).is_err());
+    assert_eq!(record, gpu_record(&done));
+
+    let problems = |was: &[_], now: &[_]| {
+        history::gpu_problems(&gpu_json(was), Some(&gpu_json(now)), None).unwrap()
+    };
+    assert_eq!(problems(&waiting, &done), [""; 0]);
+    assert_eq!(problems(&done, &waiting).len(), 1);
 }
 
 #[test]

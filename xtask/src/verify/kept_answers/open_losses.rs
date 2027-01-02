@@ -160,7 +160,8 @@ impl Failure {
             | Self::Undocumented { .. }
             | Self::OpenLossGone(_)
             | Self::OpenLossChanged { .. }
-            | Self::OpenLosses(_) => None,
+            | Self::OpenLosses(_)
+            | Self::MetalUnknown(_) => None,
         }
     }
 }
