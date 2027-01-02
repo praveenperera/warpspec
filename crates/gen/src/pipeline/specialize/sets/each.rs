@@ -7,7 +7,6 @@
 
 use std::cmp::Ordering;
 
-use warpspec_lir::budget::NODE_LIMIT;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
@@ -27,9 +26,6 @@ use crate::pipeline::core_ir::{
 
 /// The most members a known set may have for the compiler to list it
 pub(in crate::pipeline::specialize) const KNOWN: usize = 1 << 22;
-
-/// The most work the rows of one set may take between them where each is walked on its own
-const ROW_WORK: u64 = 4 * NODE_LIMIT.get();
 
 /// What the rows of a known set have for an answer
 pub(in crate::pipeline::specialize) enum Rows<T> {
@@ -155,8 +151,8 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Walks the body at each row on its own. No code of a walk is kept, so the walks share
-    /// [`ROW_WORK`] instead of the model's own allowance
+    /// Walks the body at each row on its own. No code of a walk is kept, so each row has the
+    /// model's whole allowance and their number has no limit but the control's
     fn separate_rows(
         &mut self,
         of: &RowBody<'_, 'a>,
@@ -164,9 +160,9 @@ impl<'a> Spec<'a> {
         most: usize,
     ) -> R<Rows<CanonValue>> {
         let saved = (self.budget, self.unrolled);
-        let mut left = ROW_WORK;
         let mut kept = Vec::new();
         for row in rows {
+            self.control.check()?;
             let value = self.probe(|s| {
                 let known = row.iter().cloned().map(CoreVal::Static).collect();
                 let v = (of.value)(s, known)?;
@@ -175,14 +171,7 @@ impl<'a> Spec<'a> {
                     _ => Trial::Proof(None),
                 })
             });
-            let spent = self.budget.since(saved.0);
             (self.budget, self.unrolled) = saved;
-            let Some(rest) = left.checked_sub(spent) else {
-                return unsupported(format!(
-                    "a large known set with more than {ROW_WORK} steps of work"
-                ));
-            };
-            left = rest;
             match value {
                 Ok(Some(v)) => match (of.kind, v.node()) {
                     (Collect::Filter, Node::Bool(true)) => kept.extend(row),

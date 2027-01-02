@@ -180,7 +180,7 @@ Inv == n <= 6",
 }
 
 #[test]
-fn a_large_initial_filter_with_too_much_work_is_declined() {
+fn a_large_initial_filter_with_much_work_is_answered() {
     on_checker_stack(|| {
         let case = Case::new(
             "Triples",
@@ -191,16 +191,8 @@ Init == edges \in {E \in SUBSET (SUBSET (1..4)) :
 Next == UNCHANGED edges",
             "INIT Init\nNEXT Next\n",
         );
-        let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::UnsupportedFeature {
-            why,
-        }))) = case.compile_under(&Unbounded)
-        else {
-            panic!("expected the filter's work to stop the compiler")
-        };
-        assert_eq!(
-            why,
-            "a large initial filter with more than 1000000 steps of work"
-        );
+        // every set of node sets, each with up to 4,096 triples to test
+        check(case, 65_536, 131_072, 65_536, 1);
     });
 }
 

@@ -467,4 +467,18 @@ case_tests! {
         flags: &[],
         want: Want::Error(255, (36, 36, 2)),
     },
+    init_filter_with_a_test_of_much_work => Case {
+        init: "y = 3 /\\ x \\in {i \\in 1..5000 : \\A a \\in 1..30 : Cardinality([1..2 -> {a, 7, i}]) > 4 * (i % 2)}",
+        next: "UNCHANGED <<x, y>>",
+        inv: "TRUE",
+        flags: &[],
+        want: Want::Passed(2500, 5000, 1),
+    },
+    init_filter_over_functions_of_a_member => Case {
+        init: "y = 3 /\\ x \\in {i \\in 1..5000 : \\A a \\in 1..30 : Cardinality([1..(i % 3) -> {a, 7}]) > i % 2}",
+        next: "UNCHANGED <<x, y>>",
+        inv: "TRUE",
+        flags: &[],
+        want: Want::Passed(2500, 5000, 1),
+    },
 }
