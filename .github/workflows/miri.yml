@@ -49,10 +49,10 @@ jobs:
           set -euo pipefail
           unset CARGO_TARGET_DIR
           cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --skip promise_automata_accept_the_expansions_lassos --skip promise_automaton_stops_at_max_nodes_before_product_blowup --skip a_failing_tick_stops_the_schedule_build_at_once --skip an_expansion_accepts_the_lassos_its_nested_formula_holds_on --skip a_deeply_nested_leads_to_expands_within_a_small_budget
-      - name: Check model ABI widths, pruned codes and callbacks
+      - name: Check the interface to compiled models and the model library decoder
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::every_width_has_a_driver model_abi::tests::a_run_admits_only_driven_widths model_abi::tests::a_pruned_event_carries_only_a_code_the_abi_defines
-          # an installed model lives for the rest of the process, so its tables are leaked by design
-          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::v14_absent_overflow_next_leaves_the_trace_rebuild_unresolved
+          # the names an installed model hands the host live for the rest of the process
+          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- compiled::tests
+          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::bad_tables_are_refused model_abi::tests::a_version_reads_only_its_own_fields model_abi::tests::a_version_without_overflow_next_leaves_a_rebuild_unknown
