@@ -9,7 +9,7 @@ use super::super::mask::{Universe, UniverseId};
 use super::bounds::ValInfo;
 use super::capacity::{Rooms, Transfer};
 use super::flow::{collect_bounds, visit_program};
-use super::{CompoundKeys, Compounds, Kind, Rep, Universes, canonical, index, unsupported};
+use super::{Compounds, Kind, Rep, Universes, canonical, index, unsupported};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::visit::{Seen, Use};
 use crate::pipeline::core_ir::{
@@ -30,7 +30,6 @@ impl Universes {
         layout: &LayoutPlan,
         tree: &Tree,
         names: &[String],
-        compound: CompoundKeys,
         symmetry: Option<&Group>,
         registers: &Registers,
     ) -> Result<Self, LowerError> {
@@ -403,10 +402,6 @@ impl Universes {
             .chain(&constant_functions)
         {
             compound_domains(sort, &mut domains);
-        }
-        match compound {
-            CompoundKeys::Indexed => {}
-            CompoundKeys::Refused => domains.clear(),
         }
         for sort in domains {
             if sorts::has_dynamic(&sort) {

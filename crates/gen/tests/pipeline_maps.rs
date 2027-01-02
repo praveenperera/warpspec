@@ -9,6 +9,7 @@ use warpspec_gen::pipeline::{
     lower::LowerError,
     types::{DeclineReason, VarRepr},
 };
+use warpspec_lir::Dialect;
 use warpspec_trace::{Val, layout::DecodeError};
 
 const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -183,46 +184,41 @@ Next == r' = IF r = [a |-> 1] THEN [b |-> 2, c |-> 3] ELSE [a |-> 1]"#,
     assert!(!matches!(record, VarRepr::Map { .. }), "{record:?}");
 }
 
+/// A GPU reads a state with functions of several domains as the CPU does
 #[test]
-fn a_gpu_target_declines_a_map() {
-    assert!(matches!(
-        declined(NET, "", GPU),
-        DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "net"
-    ));
-    // a map no variable holds, beside an application of one that needs no function built
-    let sets = |inv: &str| {
-        format!(
+fn a_map_packs_alike_on_every_target() {
+    let alike = |body: &str, cfg: &str| {
+        let (cpu, gpu) = (compile(body, cfg, CPU), compile(body, cfg, GPU));
+        let (cpu, gpu) = (cpu.unwrap(), gpu.unwrap());
+        assert_eq!(cpu.layout(), gpu.layout(), "{body}");
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            gpu.runnable_gpu(dialect)
+                .unwrap_or_else(|e| panic!("{dialect:?}: {e}\n{body}"));
+        }
+    };
+    alike(NET, "");
+    // a map no variable holds, and an application of one that needs no function built
+    for inv in [
+        r"DOMAIN [i \in x |-> 1] = x",
+        r"\A n \in x : [i \in x |-> i + 1][n] = n + 1",
+    ] {
+        let body = format!(
             r"VARIABLE x
 Init == x = {{}}
 Next == \E n \in 1..3 : n \notin x /\ x' = x \cup {{n}}
 Inv == {inv}"
-        )
-    };
-    let built = sets(r"DOMAIN [i \in x |-> 1] = x");
-    assert_eq!(
-        declined(&built, "INVARIANT Inv\n", GPU),
-        DeclineReason::UnsupportedFeature {
-            why: "a GPU target: a function built a key at a time".into()
-        }
-    );
-    compile(&built, "INVARIANT Inv\n", CPU).unwrap();
-    let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
-    compile(&applied, "INVARIANT Inv\n", GPU).unwrap();
-    // a fixed domain compiles there on integers and only on a CPU on tuples
-    let fixed = |key: &str, other: &str| {
-        format!(
+        );
+        alike(&body, "INVARIANT Inv\n");
+    }
+    // a fixed domain of integers and of tuples
+    for (key, other) in [("4", "7"), ("<<1, 2>>", "<<2, 1>>")] {
+        let body = format!(
             r"VARIABLE f
 Init == f = [k \in {{{key}, {other}}} |-> 0]
 Next == f' = [f EXCEPT ![{key}] = 1 - @]"
-        )
-    };
-    compile(&fixed("4", "7"), "", GPU).unwrap();
-    let pairs = fixed("<<1, 2>>", "<<2, 1>>");
-    compile(&pairs, "", CPU).unwrap();
-    assert!(matches!(
-        declined(&pairs, "", GPU),
-        DeclineReason::UnsupportedFeature { why } if why.starts_with("a function on values of sort")
-    ));
+        );
+        alike(&body, "");
+    }
 }
 
 #[test]

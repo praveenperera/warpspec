@@ -62,7 +62,7 @@ use self::codec::Codecs;
 use self::compare::Compared;
 use self::parts::{Parts, Vars};
 use self::regions::Regions;
-use self::rep::{CompoundKeys, Rep, Universes};
+use self::rep::{Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
@@ -237,10 +237,6 @@ fn prepare_layout(
         layout,
         &input.startup.tree,
         input.names,
-        match input.request.target().is_gpu() {
-            true => CompoundKeys::Refused,
-            false => CompoundKeys::Indexed,
-        },
         symmetry,
         core.registers(),
     )?;

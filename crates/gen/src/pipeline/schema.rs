@@ -210,7 +210,7 @@ fn symbols(input: &CompilerInput<'_>) -> bool {
 
 /// How the states of `input` hold functions on several domains
 fn maps(input: &CompilerInput<'_>) -> Maps {
-    match input.plan.symmetry.is_some() || input.request.target().is_gpu() {
+    match input.plan.symmetry.is_some() {
         true => Maps::Interned,
         false => Maps::Stored,
     }
@@ -299,8 +299,7 @@ fn choose(
     }
     let mut whole_sequences = false;
     // change the sort with the bounds so Append operates on the handle itself
-    if !input.request.target().is_gpu()
-        && opts.seq_words.is_none()
+    if opts.seq_words.is_none()
         && !opts.no_auto_widen
         && let (Sort::Function { range, .. }, Bounds::Function { range: values, .. }) =
             (&mut sort, &mut bounds)

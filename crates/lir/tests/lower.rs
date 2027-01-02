@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module};
+use warpspec_abi::TrapReason;
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{ChecksRefusal, Pruned};
@@ -343,34 +344,36 @@ fn normalized_fn_declines_before_either_target() {
     assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
 }
 
-/// Only the fixed domain can report the invariant error through the GPU ABI
+/// A GPU reports the invariant error at a key outside a fixed domain, and hands off an invariant
+/// on values of two kinds
 #[test]
-fn varying_domain_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+fn an_absent_key_fails_its_invariant_in_both_dialects() {
     use warpspec_lir::interp::{Interp, Value};
     use warpspec_lir::ir::Int;
 
-    let decline = gpu_module("varying_domain").expect_err("function with a varying domain");
-    assert_eq!(
-        decline,
-        DeclineReason::UnsupportedFeature {
-            why: "a GPU target: a function built a key at a time".into(),
-        }
-    );
     assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
 
-    let m = gpu_module("packed_invariant_fault").unwrap();
-    let gpu = on_gpu(&m).unwrap();
-    assert!(gpu.func("invariants_hold").is_some());
-    for dialect in [Dialect::Cuda, Dialect::Msl] {
-        emit(&gpu, dialect).unwrap();
-    }
+    // the values 0 and TRUE of one function have no packed form, so its invariant hands off
+    let inv = warpspec_abi::INV_EVAL_ERROR | 1;
+    let handoff = warpspec_abi::INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits() | 1;
+    for (name, [holds, fails]) in [
+        ("packed_invariant_fault", [(0, 0), (2, inv)]),
+        ("varying_domain", [(0, handoff), (1, handoff)]),
+    ] {
+        let m = gpu_module(name).unwrap();
+        let gpu = on_gpu(&m).unwrap();
+        assert!(gpu.func("invariants_hold").is_some());
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            emit(&gpu, dialect).unwrap();
+        }
 
-    assert_eq!(m.meta.init, [0]);
-    assert_eq!(m.meta.invariant_names, ["Inv"]);
-    let it = Interp::new(&m).unwrap();
-    for (v, expected) in [(0, 0), (2, warpspec_abi::INV_EVAL_ERROR | 1)] {
-        let mut args = [Value::Array(vec![Value::int(Int::U64, v)])];
-        let actual = it.call("invariants_hold", &mut args, None).unwrap();
-        assert_eq!(actual.bits(), Some(u128::from(expected)), "v = {v}");
+        assert_eq!(m.meta.init, [0]);
+        assert_eq!(m.meta.invariant_names, ["Inv"]);
+        let it = Interp::new(&m).unwrap();
+        for (v, expected) in [holds, fails] {
+            let mut args = [Value::Array(vec![Value::int(Int::U64, v)])];
+            let actual = it.call("invariants_hold", &mut args, None).unwrap();
+            assert_eq!(actual.bits(), Some(u128::from(expected)), "{name}: v = {v}");
+        }
     }
 }

@@ -360,9 +360,6 @@ impl<'a> Spec<'a> {
         st: &St,
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
-        if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
-        }
         let id = Some(at);
         let shape = self.shape(&domain);
         let elem = self.shapes.elem(shape);
@@ -510,9 +507,6 @@ impl<'a> Spec<'a> {
         v: CoreVal,
         dom: &Sort,
     ) -> R<CoreVal> {
-        if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
-        }
         let (f, v, sort) = self.entry_sorts(f, v, dom)?;
         if sort == Sort::Dynamic {
             return self.merged(f, CoreVal::Static(key), v, None);

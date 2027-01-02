@@ -594,16 +594,17 @@ A function whose domain never changes stores its values alone. In a compiled reg
 
 Under `SYMMETRY`, whose permutations rename keys, a function whose domain changes is not stored as a map. The CPU backends hold it as an interned value behind a handle instead and still compile the check.
 
-For a fixed domain of tuple keys, the CPU compiler checks that each symmetry permutation maps the domain onto itself. It moves each function entry to the position of its permuted key and applies the same permutation to the value.
+Every target packs these functions alike, so a GPU reads and writes the words a CPU does. The compiled `f @@ g` and `k :> v` give the function one slot for each key the analysis lists, where that lists at most 64.
+
+For a fixed domain of tuple keys, the compiler checks that each symmetry permutation maps the domain onto itself. It moves each function entry to the position of its permuted key and applies the same permutation to the value.
 
 An empty domain, `1..n` or a set of names makes the function the empty sequence, a sequence or a record to TLC. Decoding and comparison read the presence bits to decide which, so `[k \in {1, 2} |-> 0]` and `<<0, 0>>` are equal and print alike.
 
 A constructor over a domain known only at run time, such as `[y \in DOMAIN B \cup {x} |-> e]`, unrolls over the keys the analysis recorded for it. The compiled code evaluates `e` only at the keys present, so an error at an absent key never fires. It then compares the number of keys found with the size of the domain. If the domain holds a key outside the recorded ones, the run stops with an encoding overflow rather than losing the key. Reading or testing a key no state has finds it outside the domain, and `EXCEPT` at an absent key leaves the function as it is.
 
-The interpreter uses the `Bags` operators in `warpspec-tlc-value`. `SetToBag` lists and normalizes the input set and assigns each distinct member one copy, even for an interval or a power set. `BagToSet` returns the converted function's domain without checking multiplicities. The compiler checks the operand conversion before evaluating the corresponding `Bags` definition. `IsABag`, `BagIn`, `CopiesIn`, `BagCardinality`, `(+)` and `(-)` also compile on the CPU when the compiler can establish the key order and domain. `BagUnion`, `BagOfAll`, `\sqsubseteq` and `SubBag` decline by name: their operands' checks have an order the compiler does not prove. These uses decline as well:
+The interpreter uses the `Bags` operators in `warpspec-tlc-value`. `SetToBag` lists and normalizes the input set and assigns each distinct member one copy, even for an interval or a power set. `BagToSet` returns the converted function's domain without checking multiplicities. The compiler checks the operand conversion before evaluating the corresponding `Bags` definition. `IsABag`, `BagIn`, `CopiesIn`, `BagCardinality`, `(+)` and `(-)` also compile when the compiler can establish the key order and domain. `BagUnion`, `BagOfAll`, `\sqsubseteq` and `SubBag` decline by name: their operands' checks have an order the compiler does not prove. These uses decline as well:
 
 - A `VIEW` whose value is or holds a map. Its key hashes the value's structure, which for a map depends on the domain of the moment. A `VIEW` may still read one, as `DOMAIN f` does.
-- A map on a GPU target, for a search or random walks. A variable holding one falls back to an interned handle, and an expression building one is refused by name, both before any device work. Automatic selection then runs the CPU. A function on compound keys such as tuples, even on a domain that never changes, is refused on a GPU as well.
 - An operand of another kind passed to `SetToBag` or `BagToSet`, where TLC raises an error.
 - An invariant that fails to evaluate on a successor, as for any other function.
 

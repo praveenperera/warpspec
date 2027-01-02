@@ -57,6 +57,7 @@ impl Model {
             end: End::Pass,
             counts: Some(self.counts),
             prints: Vec::new(),
+            trace: Vec::new(),
         }
     }
 

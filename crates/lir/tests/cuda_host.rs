@@ -262,23 +262,22 @@ fn cardinality_fault_stops_before_the_first_successor() {
 
 #[test]
 fn swapped_record_values_search_to_tlc_counts() {
-    let decline = gpu_module("swap_keys").unwrap_err();
-    assert!(
-        matches!(decline, DeclineReason::InternedHandle { .. }),
-        "{decline}"
-    );
     let report = interpreted("swap_keys");
     assert_eq!(report.verdict, Verdict::Passed);
     let stats = report.stats;
     assert_eq!((stats.distinct, stats.generated, stats.depth), (7, 33, 5));
 
-    let module = gpu_module("host_swap_record").unwrap();
-    for d in [Dialect::Cuda, Dialect::Msl] {
-        assert_eq!(
-            host_search("host_swap_record", &module, d).unwrap(),
-            line(2, 3, 2, "none", 0),
-            "{d:?}"
-        );
+    for (name, (distinct, generated, depth)) in
+        [("swap_keys", (7, 33, 5)), ("host_swap_record", (2, 3, 2))]
+    {
+        let module = gpu_module(name).unwrap();
+        for d in [Dialect::Cuda, Dialect::Msl] {
+            assert_eq!(
+                host_search(name, &module, d).unwrap(),
+                line(distinct, generated, depth, "none", 0),
+                "{name} {d:?}"
+            );
+        }
     }
 }
 

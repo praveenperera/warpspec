@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use warpspec_abi::TrapReason;
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
@@ -1753,17 +1754,17 @@ fn normalized_fn_declines_on_gpu_target() {
     ));
 }
 
-/// A runtime-varying domain needs CPU interned handles even without EXCEPT
+/// A function built over a domain known only at run time whose values are of two kinds has no
+/// packed form, so its invariant hands the first state off without an answer
 #[test]
-fn varying_domain_declines_on_gpu_target() {
-    let err = packed::recorded("varying_domain").expect_err("GPU declines varying_domain");
-    assert!(
-        matches!(
-            err,
-            packed::Refusal::Compiler(DeclineReason::UnsupportedFeature { .. })
-        ),
-        "expected GPU UnsupportedFeature decline, got {err}"
-    );
+fn a_function_of_two_kinds_of_value_hands_off_in_ptx() {
+    let m = model("varying_domain");
+    let levels = interp_search(&m, &interp(&m), 16, false);
+    assert_eq!(ptx_search(&m, &ptx(&m), 16, 0, u64::MAX), levels);
+    let (stats, _) = levels.last().unwrap().as_ref().unwrap();
+    assert_eq!((stats[2], stats[3]), (1, ERR_INVARIANT));
+    let handoff = warpspec_abi::INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits() | 1;
+    assert_eq!(0xffff_ffff - stats[4], u64::from(handoff));
 }
 
 /// GPU probes compile independently of GPU verdicts, so models with liveness and pruned states
@@ -2118,7 +2119,7 @@ fn recursive_calls_must_fit_the_device_abi() {
 }
 
 /// Generate the searches under GPU target and run both kernel paths against TLC; `swap_keys`
-/// stores functions on multiple domains, so GPU declines it via `InternedHandle`
+/// stores functions on several domains, merged with `@@` at keys known only at run time
 #[test]
 fn set_quantifiers_match_tlc_on_interp_and_ptx() {
     use warpspec_lir::{Dialect, lower_module};
@@ -2127,6 +2128,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         ("QuantSparse", 1, 65),
         ("QuantShapes", 1, 2),
         ("QuantMaps", 1, 2),
+        ("swap_keys", 7, 33),
     ] {
         let m = model(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {
@@ -2148,14 +2150,6 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         );
         assert!(rest.is_empty());
     }
-    let err = packed::recorded("swap_keys").expect_err("GPU declines multi-domain swap_keys");
-    assert!(
-        matches!(
-            err,
-            packed::Refusal::Compiler(DeclineReason::InternedHandle { .. })
-        ),
-        "expected InternedHandle GPU decline for swap_keys, got {err}"
-    );
 }
 
 /// A `view = true, symmetry = false` module emits ordered `ws_seed`, `ws_expand_sym`, and
