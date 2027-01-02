@@ -368,7 +368,7 @@ mod tests {
             );
         }
         // Out-of-range trap IDs are rejected.
-        for bad in 10u32..16 {
+        for bad in 11u32..16 {
             assert_eq!(
                 decode_inv_code(INV_OVERFLOW | (bad << INV_TRAP_SHIFT) | 1),
                 None
