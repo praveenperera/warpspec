@@ -633,7 +633,8 @@ impl Spec<'_> {
     pub(super) fn never_applies(&mut self, f: &CoreVal, k: &CoreVal) -> bool {
         let (f, k) = (self.shape(f), self.shape(k));
         let keys = self.shapes.builtin(BuiltinId::Domain, &[f]);
-        self.apart(k, keys)
+        // what is always empty has entries of no value
+        self.shapes.apply(f, k) == ProvenShapes::BOTTOM || self.apart(k, keys)
     }
 
     /// Whether every member the set `a` may have is in the known set `b`

@@ -220,3 +220,21 @@ fn a_key_out_of_reach_builds_no_domain() {
         spec("Reached", 3).compiles(End::NextError, (2, 2, 2));
     });
 }
+
+/// A sequence that is always empty has no key. A branch decided when the model is compiled
+/// that applies it is TLC's error, whatever the sort of the entries it never has
+#[test]
+fn an_empty_sequence_has_no_key() {
+    on_checker_stack(|| {
+        Case::new(
+            "AlwaysEmpty",
+            r"EXTENDS Integers, Sequences
+VARIABLES c, t, q
+Init == c = 0 /\ t = {1} /\ q = <<>>
+Next == /\ c < 3 /\ t' = (IF c > 1 THEN {} ELSE t) /\ q' = (IF c > 0 THEN <<c>> ELSE <<>>)
+        /\ c' = IF 0 \in t THEN c + 1 ELSE q[0] + 1",
+            CFG,
+        )
+        .compiles(End::NextError, (1, 1, 1));
+    });
+}
