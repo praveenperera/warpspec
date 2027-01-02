@@ -7,7 +7,7 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced, transcript};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, transcript};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::startup_checks::assert_unsupported;
 use crate::support::{
@@ -205,8 +205,7 @@ Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
 }
 
 /// An inline write runs after the checker starts. A numeric write fails to fold, so
-/// TLC retries its whole definition at each use, including preceding named writes. A compiled
-/// search declines an invariant that makes one
+/// TLC retries its whole definition at each use, including preceding named writes
 #[test]
 fn a_register_write_at_use_reaches_the_checker() {
     for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -225,13 +224,6 @@ Inv == Write
 ASSUME TLCGetOrDefault(1, 0) = 0";
         let violating = r"Write == TLCSet(1, 3)
 Inv == Write /\ FALSE";
-        if forced(backend) {
-            for body in [body, violating] {
-                let v = register_case(backend, body, INV_CFG, 1);
-                Decline::RegisterOutsideWalk.assert(&format!("{backend}: {body}"), Some(1), &v);
-            }
-            continue;
-        }
         let v = register_case(backend, body, INV_CFG, 0);
         Answer::new(0, (1, 2, 1)).assert(backend, Some(0), &v);
 

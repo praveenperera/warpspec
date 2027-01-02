@@ -35,8 +35,9 @@ pub(crate) enum Decline {
     /// TLC's output reports events of the search, such as temporal checks or random draws, which
     /// `warpspec tlc` takes from the interpreter alone
     Transcript,
-    /// It calls TLCSet where the search evaluates no action
-    RegisterOutsideWalk,
+    /// It prints, or reads or writes TLC's registers, where the search evaluates an expression as
+    /// often as it likes
+    EffectInCheck,
     /// The compiler has no plan for the ToString operator
     ToString,
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
@@ -53,8 +54,9 @@ impl Decline {
             Self::Transcript => {
                 "TLC's output for temporal properties, host reads and random draws requires the interpreter".to_string()
             }
-            Self::RegisterOutsideWalk => {
-                "TLCSet in an invariant, a PROPERTY or the VIEW".to_string()
+            Self::EffectInCheck => {
+                "an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED"
+                    .to_string()
             }
             Self::ToString => "unsupported feature: the operator ToString".to_string(),
             Self::JavaMethod(name) => {
@@ -276,24 +278,6 @@ pub(crate) fn assert_verdict_declined(
         }
     }
     assert_answers(what, tla, cfg, others, answer);
-}
-
-/// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want`, and the whole
-/// `answer`, on every backend and storage mode
-pub(crate) fn assert_verdict_answers(
-    what: &str,
-    tla: &str,
-    cfg: &str,
-    others: &[(&str, &str)],
-    want: Verdict,
-    answer: &Answer<'_>,
-) {
-    assert_verdict(what, tla, cfg, others, want);
-    for backend in EVERY_BACKEND {
-        for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
-            answer.assert(&format!("{what} on {at}"), code, &v);
-        }
-    }
 }
 
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the

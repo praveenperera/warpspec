@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json as value};
 
-use crate::gen_error_class::Answer;
+use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, json, repo, tier0, warpspec};
 use crate::support::{arg, write_spec};
 
@@ -56,11 +56,21 @@ fn report(cmd: &mut Command) -> (Option<i32>, Value) {
     (out.status.code(), json(&out))
 }
 
+/// The specs whose effects TLC makes as it evaluates an ENABLED or a fairness condition, which a
+/// compiled search asked for by name declines
+const IN_ENABLED: [&str; 2] = ["PrintInEnabled", "PrintInFairness"];
+
 /// Asserts a check with `args` of every spec answers as TLC does
 fn answers_as_tlc(args: &[&str]) {
+    let named = args.iter().any(|arg| forced(arg));
     for (name, tlc) in recorded() {
         let (code, v) = report(&mut tier0(&arguments(&files(&name), args)));
-        tlc.assert(&format!("{name} {args:?}"), code, &v);
+        let at = format!("{name} {args:?}");
+        if named && IN_ENABLED.contains(&name.as_str()) {
+            Decline::EffectInCheck.assert(&at, code, &v);
+        } else {
+            tlc.assert(&at, code, &v);
+        }
     }
 }
 
@@ -278,4 +288,26 @@ fn an_interrupted_search_prints_nothing() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success());
     assert!(!text.contains("step"), "{text}");
+}
+
+/// Under -dfid TLC builds one action's successors, then checks each, before the next action has
+/// any effect, and stops in the failing action: TLC 2026.12.01 -dfid 6 exits 12 with 3 generated
+/// and 3 distinct and never prints `Other`'s line
+#[test]
+fn a_depth_first_search_prints_one_action_at_a_time() {
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let args = ["--cpu-backend", backend, "--dfid", "6"];
+        let files = files("PrintAroundViolation");
+        let (code, v) = report(&mut tier0(&arguments(&files, &args)));
+        Answer::new(12, (3, 3, 2))
+            .trace(&["x = 0", "x = 2"])
+            .prints(&[
+                "<<\"inv\", 0>>",
+                "<<\"put\", 0, 1>>",
+                "<<\"inv\", 1>>",
+                "<<\"put\", 0, 2>>",
+                "<<\"inv\", 2>>",
+            ])
+            .assert(backend, code, &v);
+    }
 }

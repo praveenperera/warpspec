@@ -16235,10 +16235,6 @@ fn check_simulate_seed_reproduces_fixed_seed_random_element() {
 enum Decline {
     /// It prints, or reads or writes TLC's registers, level or statistics as the search runs
     Effect,
-    /// It calls TLCSet where a compiled search never evaluates one
-    CheckWrite,
-    /// It builds, and its runner stops at the effect it reaches
-    EffectReached,
     /// It calls an operator TLC computes in Java, with no known order for its operands
     JavaMethod,
     /// It builds a set whose members TLC cannot all compare
@@ -16250,11 +16246,6 @@ impl Decline {
     fn refusal(self) -> (&'static str, &'static str) {
         match self {
             Self::Effect => ("generation", "unsupported effect: "),
-            Self::CheckWrite => (
-                "generation",
-                "TLCSet in an invariant, a PROPERTY or the VIEW",
-            ),
-            Self::EffectReached => ("runner", "unsupported construct in compiled model"),
             Self::JavaMethod => ("generation", "a Java method without a proven operand plan"),
             Self::MixedSet => (
                 "generation",

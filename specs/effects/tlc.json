@@ -8,6 +8,31 @@
     ],
     "prints": []
   },
+  "PostconditionReadsRegister": {
+    "exit": 0, "counts": [4, 4, 4],
+    "trace": [],
+    "prints": [
+      "<<\"post\", 4>>"
+    ]
+  },
+  "PrintAroundViolation": {
+    "exit": 12, "counts": [3, 3, 2],
+    "trace": [
+      "x = 0",
+      "x = 2"
+    ],
+    "prints": [
+      "<<\"inv\", 0>>",
+      "<<\"put\", 0, 1>>",
+      "<<\"inv\", 1>>",
+      "<<\"put\", 0, 2>>",
+      "<<\"inv\", 2>>",
+      "<<\"put\", 0, 1>>",
+      "<<\"put\", 0, 2>>",
+      "<<\"put\", 0, 1>>",
+      "<<\"put\", 0, 2>>"
+    ]
+  },
   "PrintBeforeFailedProperty": {
     "exit": 13, "counts": [4, 5, 3],
     "trace": [
@@ -57,6 +82,18 @@
     ],
     "prints": [
       "\"two\""
+    ]
+  },
+  "PrintBesideFairness": {
+    "exit": 0, "counts": [6, 11, 4],
+    "trace": [],
+    "prints": [
+      "<<\"say\", 0>>",
+      "<<\"say\", 1>>",
+      "<<\"say\", 0>>",
+      "<<\"say\", 2>>",
+      "<<\"say\", 1>>",
+      "<<\"say\", 2>>"
     ]
   },
   "PrintBesideOverflow": {
@@ -175,6 +212,22 @@
       "<<\"step\", 1, 2, 6, 2, 3>>"
     ]
   },
+  "PrintInAlias": {
+    "exit": 12, "counts": [3, 3, 3],
+    "trace": [
+      "seen = TRUE, x = 0",
+      "seen = TRUE, x = 1",
+      "seen = TRUE, x = 2"
+    ],
+    "prints": [
+      "<<\"alias\", 0>>",
+      "<<\"alias\", 1>>",
+      "<<\"alias\", 2>>",
+      "<<\"alias\", 0>>",
+      "<<\"alias\", 1>>",
+      "<<\"alias\", 2>>"
+    ]
+  },
   "PrintInCheckLoops": {
     "exit": 0, "counts": [7, 13, 5],
     "trace": [],
@@ -222,6 +275,34 @@
       "<<\"con\", 2, 3>>",
       "<<\"inv\", 2, 3>>",
       "<<\"inv\", 9, 3>>"
+    ]
+  },
+  "PrintInEnabled": {
+    "exit": 0, "counts": [3, 4, 3],
+    "trace": [],
+    "prints": [
+      "<<\"step\", 0>>",
+      "<<\"step\", 0>>",
+      "<<\"step\", 1>>",
+      "<<\"step\", 1>>",
+      "<<\"step\", 2>>",
+      "<<\"step\", 2>>"
+    ]
+  },
+  "PrintInFairness": {
+    "exit": 0, "counts": [3, 3, 3],
+    "trace": [],
+    "prints": [
+      "<<\"step\", 0>>",
+      "<<\"step\", 0>>",
+      "<<\"step\", 0>>",
+      "<<\"step\", 0>>",
+      "<<\"step\", 1>>",
+      "<<\"step\", 1>>",
+      "<<\"step\", 1>>",
+      "<<\"step\", 1>>",
+      "<<\"step\", 2>>",
+      "<<\"step\", 2>>"
     ]
   },
   "PrintInGuardLoop": {
@@ -394,6 +475,36 @@
       "<<\"all\", 0>>",
       "<<\"all\", 0>>",
       "<<\"all\", 1>>"
+    ]
+  },
+  "PrintOnDeadlock": {
+    "exit": 11, "counts": [4, 4, 4],
+    "trace": [
+      "seen = TRUE, x = 0",
+      "seen = TRUE, x = 1",
+      "seen = TRUE, x = 2",
+      "seen = TRUE, x = 3"
+    ],
+    "prints": [
+      "<<\"from\", 0>>",
+      "<<\"from\", 1>>",
+      "<<\"from\", 2>>",
+      "<<\"from\", 3>>",
+      "<<\"from\", 0>>",
+      "<<\"from\", 1>>",
+      "<<\"alias\", 0>>",
+      "<<\"alias\", 1>>",
+      "<<\"alias\", 2>>",
+      "<<\"from\", 2>>",
+      "<<\"alias\", 3>>",
+      "<<\"from\", 0>>",
+      "<<\"from\", 1>>",
+      "<<\"from\", 2>>",
+      "<<\"alias\", 0>>",
+      "<<\"alias\", 1>>",
+      "<<\"alias\", 2>>",
+      "<<\"alias\", 3>>",
+      "<<\"post\", 4>>"
     ]
   },
   "PrintReplacesImportedInit": {

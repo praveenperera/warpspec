@@ -8,7 +8,7 @@
 use serde_json::json as state_json;
 
 use crate::evaluation_order::{self, assert_answer, assert_declined, forces_compiled};
-use crate::gen_error_class::{Answer, Decline, assert_answers, assert_verdict_declined};
+use crate::gen_error_class::{Answer, assert_answers};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, check_modes, write_spec,
@@ -20,6 +20,9 @@ fn spec(next: &str, body: &str) -> String {
         "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}\n{body}\n====\n"
     )
 }
+
+/// Why the compiler declines a membership in a union with an operand TLC may hold lazily
+const LAZY_FORM: &str = "membership in a set whose lazy TLC form the syntax does not tell";
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
 
@@ -91,28 +94,32 @@ fn assert_union_case(
 /// A union's left operand runs before the right operand's condition, which reads the
 /// register it sets: TLC stops on `"a" \in Nat` (exit 75, naming no state) where reading the
 /// stale register would pass, and passes (2 distinct, 3 generated) where it would stop.
-/// Compiled searches may decline effectful invariants before searching.
+/// A compiled search asked for by name may decline the union, as it does one without effects
 #[test]
 fn a_union_runs_its_left_operand_before_the_right_condition() {
     let first_error = evaluation_order::Answer::invariant_error(75, "Inv", (1, 1, 1), &[]);
     let pass = evaluation_order::Answer::passed((2, 3, 2));
-    let registers = Some(evaluation_order::Decline::Generation(
-        "unsupported feature: TLCSet in an invariant, a PROPERTY or the VIEW",
+    let kind = Some(evaluation_order::Decline::Identity(
+        "a member of another kind than those of a set TLC may not have listed",
     ));
+    let arms = Some(evaluation_order::Decline::Runner(
+        "unsupported builtin in compiled model",
+    ));
+    let lazy = Some(evaluation_order::Decline::Identity(LAZY_FORM));
     for (what, next, body, want, decline) in [
         (
             "cup_reg_false_success",
             "x' = x",
             "ASSUME TLCSet(1, 1)\nLeft == IF TLCSet(1, x) THEN {} ELSE {}\nRight == IF TLCGet(1) = x THEN Nat ELSE {\"a\"}\nInv == \"a\" \\in (Left \\cup Right)",
             first_error,
-            None,
+            kind,
         ),
         (
             "cup_reg_pass",
             "x' = 1 - x",
             "ASSUME TLCSet(1, 0)\nLeft == IF TLCSet(1, x) THEN {} ELSE {}\nRight == IF TLCGet(1) = x THEN {\"a\"} ELSE Nat\nInv == \"a\" \\in (Left \\cup Right)",
             pass,
-            registers,
+            kind,
         ),
         // a named left operand sets the register in both arms of the right one's runtime
         // condition, which a value reused from the first arm would skip
@@ -121,7 +128,7 @@ fn a_union_runs_its_left_operand_before_the_right_condition() {
             "x' = 1 - x",
             "ASSUME TLCSet(1, 0)\nLeft == IF TLCSet(1, x + 10) THEN {0} ELSE {1}\nRight == IF x = 0 THEN Nat ELSE {0}\nInv == /\\ 0 \\in (Left \\cup Right)\n       /\\ TLCGet(1) = x + 10",
             pass,
-            registers,
+            arms,
         ),
         // a split left operand runs before a named right one, which sets the register once
         (
@@ -129,7 +136,7 @@ fn a_union_runs_its_left_operand_before_the_right_condition() {
             "x' = 1 - x",
             "RightReg == IF TLCSet(1, x) THEN {5} ELSE {5}\nInv == /\\ 0 \\in ((IF x = 0 THEN Nat ELSE {0}) \\cup RightReg)\n       /\\ TLCGet(1) = x",
             pass,
-            registers,
+            lazy,
         ),
     ] {
         let tla = spec(next, body);
@@ -152,7 +159,8 @@ fn a_union_runs_its_left_operand_before_the_right_condition() {
 /// What a union's operands print comes in TLC's order, left operand first, once per
 /// evaluation: an ASSUME prints `left` then `right`, and an invariant prints each operand
 /// for each state, also the named left operand in the arm of the right one's condition
-/// taken second. A compiled search asked for by name declines those search effects.
+/// taken second. A compiled search asked for by name may decline the union, as it does one
+/// without effects
 #[test]
 fn a_union_prints_its_operands_once_in_order() {
     let what = "right_cond_eval_print";
@@ -164,44 +172,38 @@ fn a_union_prints_its_operands_once_in_order() {
     assert_prints(what, &tla, NO_INV_CFG, Verdict::Ok(2, 3), &printed);
     let answer = Answer::new(0, (2, 3, 2)).prints(&printed);
     assert_answers(what, &tla, NO_INV_CFG, &[], &answer);
-    assert_verdict_answers(
-        "cup_order",
-        &spec(
-            "x' = 1 - x",
+    let pass = evaluation_order::Answer::passed((2, 3, 2));
+    let arms = Some(evaluation_order::Decline::Runner(
+        "unsupported builtin in compiled model",
+    ));
+    for (what, body, prints, decline) in [
+        (
+            "cup_order",
             "Left == IF PrintT(<<\"left-\", x>>) THEN {0} ELSE {1}\nRight == IF PrintT(<<\"right-\", x>>) /\\ x = 0 THEN Nat ELSE {0}\nInv == 0 \\in (Left \\cup Right)",
+            &[
+                "<<\"left-\", 0>>",
+                "<<\"right-\", 0>>",
+                "<<\"left-\", 1>>",
+                "<<\"right-\", 1>>",
+            ][..],
+            arms,
         ),
-        INV_CFG,
-        &[],
-        Verdict::Ok(2, 3),
-        &Answer::new(0, (2, 3, 2)).prints(&[
-            "<<\"left-\", 0>>",
-            "<<\"right-\", 0>>",
-            "<<\"left-\", 1>>",
-            "<<\"right-\", 1>>",
-        ]),
-    );
-    assert_verdict_answers(
-        "a_arm_print",
-        &spec(
-            "x' = 1 - x",
+        (
+            "a_arm_print",
             "Left == IF PrintT(<<\"left\", x>>) THEN {0} ELSE {1}\nRight == IF x = 0 THEN Nat ELSE {0}\nInv == 0 \\in (Left \\cup Right)",
+            &["<<\"left\", 0>>", "<<\"left\", 1>>"],
+            arms,
         ),
-        INV_CFG,
-        &[],
-        Verdict::Ok(2, 3),
-        &Answer::new(0, (2, 3, 2)).prints(&["<<\"left\", 0>>", "<<\"left\", 1>>"]),
-    );
-    assert_verdict_answers(
-        "split_left_print_right",
-        &spec(
-            "x' = 1 - x",
+        (
+            "split_left_print_right",
             "R == {PrintT(<<\"r\", x>>)}\nInv == TRUE \\in ((IF x = 0 THEN SUBSET {1} ELSE {TRUE}) \\cup R)",
+            &["<<\"r\", 0>>", "<<\"r\", 1>>"],
+            Some(evaluation_order::Decline::Identity(LAZY_FORM)),
         ),
-        INV_CFG,
-        &[],
-        Verdict::Ok(2, 3),
-        &Answer::new(0, (2, 3, 2)).prints(&["<<\"r\", 0>>", "<<\"r\", 1>>"]),
-    );
+    ] {
+        let want = pass.printing(prints);
+        assert_union_case(what, &spec("x' = 1 - x", body), &want, decline);
+    }
 }
 
 /// The generator probes whether it can build a lazy operand before it evaluates it, and
