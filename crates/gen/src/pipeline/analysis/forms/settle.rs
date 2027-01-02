@@ -9,6 +9,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::ConstantForm;
 
 use super::super::callgraph::kept;
+use super::super::{BagCall, BitCall};
 use super::class::{SetClass, bound};
 use super::scope::Slots;
 use super::variables::Given;
@@ -296,6 +297,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                 | B::PrintT
                 | B::Assert
                 | B::TlcSet => true,
+                // an integer or a Boolean
+                B::Java(_)
+                    if BitCall::of(*b, args).is_some() || BagCall::of(*b, args).is_some() =>
+                {
+                    true
+                }
                 B::Range => !(listed || enum_sets),
                 B::Union => {
                     if listed || enum_sets {
@@ -315,6 +322,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                     }
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
+                // every element it keeps is one of the sequence's, whatever its test gives
+                B::SelectSeq => !listed && of(&args[0]),
                 B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
                 B::Domain if counted => of(&args[0]),
                 B::Domain if self.asked == Asked::EmptyReduced => false,
@@ -368,9 +377,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
                 B::Subset if counted || self.asked == Asked::EmptyReduced => of(&args[0]),
-                B::Subset | B::Seq | B::SelectSeq => {
-                    (built || tuples || non_interval) && of(&args[0])
-                }
+                B::Subset | B::Seq => (built || tuples || non_interval) && of(&args[0]),
                 _ => false,
             },
             _ => false,

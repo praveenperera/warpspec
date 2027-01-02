@@ -52,3 +52,34 @@ fn a_chosen_member_of_an_enumeration_keeps_its_own_form() {
         .stops(End::Pass, Some((16, 57, 6)), Some(TrapReason::MixedKinds));
     });
 }
+
+/// Messages made of `number` pass through a queue into `a` and `b`, which `seen` tests
+fn queued(name: &str, number: &str, taken: &str, seen: &str) -> Case {
+    Case::new(
+        name,
+        &format!(
+            r"EXTENDS Naturals, Sequences, Bitwise
+VARIABLES a, b, q, c
+Init == a = {{}} /\ b = {{}} /\ q = <<>> /\ c = 0
+Send == c < 3 /\ c' = c + 1 /\ q' = Append(q, [n |-> {number}]) /\ a' = a \cup {{Head(q')}} /\ UNCHANGED b
+Get == q # <<>> /\ {seen} /\ b' = b \cup {{Head({taken})}} /\ q' = Tail(q) /\ UNCHANGED <<a, c>>
+Next == Send \/ Get"
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+}
+
+#[test]
+fn a_bit_operation_gives_an_integer() {
+    on_checker_stack(|| {
+        queued("Bits", "c ^^ 5", "q", r"Head(q) \in a").compiles(End::Pass, (13, 14, 7));
+    });
+}
+
+#[test]
+fn select_seq_keeps_the_elements_it_selects_as_they_were() {
+    on_checker_stack(|| {
+        let taken = "SelectSeq(q, LAMBDA x : x.n >= 0)";
+        queued("Selected", "c", taken, r"Head(q) \notin b").compiles(End::Pass, (19, 20, 7));
+    });
+}
