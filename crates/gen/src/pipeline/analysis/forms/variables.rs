@@ -154,6 +154,7 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
     input: &'a CompilerInput<'a>,
     recursion: &RecursionPlans,
     search: &SearchPlan<'a>,
+    disorders: bool,
 ) -> (VarForms, FrozenVars<'a>) {
     let vars = input.program.vars.len();
     let mut scan = Scan {
@@ -192,7 +193,10 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
     if scan.indirect {
         (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
     }
-    let forms = scan.settle();
+    let forms = VarForms {
+        disorders,
+        ..scan.settle()
+    };
     let holds: Vec<bool> = (scan.changed.iter().zip(&scan.escaped))
         .map(|(changed, escaped)| !changed && !escaped)
         .collect();
@@ -207,6 +211,46 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
         &mut init_rhs,
     );
     (forms, FrozenVars { holds, init_rhs })
+}
+
+/// Whether evaluating `e` itself may build a function with its keys out of order: `@@` and a bag
+/// hold them as written, and `[x \in S |-> e]` as TLC enumerates `S`
+pub(in crate::pipeline::analysis) fn disorders(input: &CompilerInput<'_>, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(BuiltinId::AtAt | BuiltinId::BagMethod(_), _) => true,
+        ExprKind::FuncCons(binds, _) => {
+            !(binds.iter()).all(|b| enumerates_in_order(input, &b.set, DEPTH))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `set` is written as one TLC lists in order. It enumerates a union of sets it has not
+/// listed, such as `SUBSET S \cup T`, one after the other
+fn enumerates_in_order(input: &CompilerInput<'_>, set: &Expr, depth: u32) -> bool {
+    use BuiltinId as B;
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    let of = |x: &Expr| enumerates_in_order(input, x, next);
+    match &set.kind {
+        ExprKind::SetEnum(_)
+        | ExprKind::SetMap(..)
+        | ExprKind::Const(_)
+        | ExprKind::Builtin(B::Range | B::Boolean, _) => true,
+        ExprKind::Label(x) => of(x),
+        ExprKind::SetFilter(b, _) => of(&b.set),
+        ExprKind::Call(op, _) => of(&input.program.ops[*op].body),
+        // TLC lists the result at once where it has listed both
+        ExprKind::Builtin(B::Union | B::Intersect | B::SetMinus, xs) => xs.iter().all(|x| {
+            matches!(
+                x.kind,
+                ExprKind::SetEnum(_) | ExprKind::SetMap(..) | ExprKind::Builtin(B::Range, _)
+            )
+        }),
+        ExprKind::Builtin(B::Subset, _) => true,
+        _ => false,
+    }
 }
 
 impl<'a> Scan<'a, '_> {

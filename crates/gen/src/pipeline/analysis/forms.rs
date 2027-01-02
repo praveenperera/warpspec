@@ -32,8 +32,8 @@ use super::effects::EffectFacts;
 pub(crate) use class::{SetClass, UnionOrder};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
-pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
+pub(super) use variables::{disorders, variables};
 
 /// How many names and calls a form is followed through
 const DEPTH: u32 = 32;
@@ -410,6 +410,8 @@ pub(crate) struct VarForms<T = Holders> {
     not_on_indices: T,
     no_tuple: T,
     not_on_list: T,
+    /// Whether a function may hold its keys out of order
+    disorders: bool,
 }
 
 impl<T> VarForms<T> {
@@ -433,6 +435,7 @@ impl<T> VarForms<T> {
             not_on_indices: f(Asked::Without(HeldClass::OnIndices)),
             no_tuple: f(Asked::Without(HeldClass::Tuple)),
             not_on_list: f(Asked::Without(HeldClass::OnList)),
+            disorders: true,
         }
     }
 

@@ -488,6 +488,10 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
         let composition = composes(input, &graph);
+        let mut disordered = false;
+        each_reached(input, &graph, &mut |_, e| {
+            disordered = disordered || forms::disorders(input, e);
+        });
         let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
         if composition {
@@ -508,7 +512,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             }
         }
         let recursion = RecursionPlans::of(input);
-        let (forms, frozen) = forms::variables(input, &recursion, &search);
+        let (forms, frozen) = forms::variables(input, &recursion, &search, disordered);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
