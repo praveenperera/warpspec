@@ -1,4 +1,8 @@
-HANDOVER: 68f934284ee46a6617db7ee756bfe757bb4364f3
+WORKING
+Mode: 1 auto
+
+A second session continues this work since 2027-01-02 14:00 UTC. Its setup works: clone, push, stable Rust 1.100.1, TLC built from `faafd1753`, v0.4.0 binary, 60 GB free.
+The table below was measured again by it and holds.
 
 # Operators on values whose kind is known only while the check runs
 
