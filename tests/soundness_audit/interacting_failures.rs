@@ -126,8 +126,8 @@ fn substituted_write_spec(key: &str) -> String {
 
 /// TLC computes `D` at each use of `C` under `C <- D`, numeric and named key alike, so
 /// the second use writes again (exit 0, 5 distinct, 10 generated), where a named write in
-/// a plain definition folds at startup. Every compiled run declines the registers, whose order
-/// it does not fix; every run that answers gives TLC's counts
+/// a plain definition folds at startup. Every compiled run declines the named register, and
+/// every run that answers gives TLC's counts
 #[test]
 fn a_substituted_definition_writes_its_register_at_each_use() {
     for key in ["1", "\"s:d\""] {
@@ -136,7 +136,7 @@ fn a_substituted_definition_writes_its_register_at_each_use() {
             check_every_run(&substituted_write_spec(key), cfg, &[], &["--threads", "1"])
         {
             let at = format!("{key} on {run:?}: {v}");
-            if compiled(run) {
+            if compiled(run) && key != "1" {
                 assert_unsupported(&at, code, &v, refusal_kind(&v));
                 continue;
             }
@@ -661,33 +661,28 @@ fn the_alias_replays_the_startup_draw() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
     for (run, code, v) in check_every_run(REDRAW, cfg, &[], &["--threads", "1"]) {
         let at = format!("{run:?}: {v}");
-        match run {
-            // the search prints, so these stop after only the startup print
-            _ => {
-                assert_eq!(code, Some(12), "{at}");
-                assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
-                let states = trace(&v).expect(&at);
-                let pick = &states[0]["pick"];
-                let xs: Vec<Value> = (0..3).map(|x| json!({"x": x, "pick": pick})).collect();
-                assert_eq!(states, xs, "{at}");
-                assert_eq!(
-                    v["prints"],
-                    json!([
-                        format!("<<\"POST\", {pick}>>"),
-                        "<<\"step\", 0>>",
-                        "<<\"step\", 1>>",
-                        "<<\"step\", 0>>",
-                        "<<\"step\", 1>>",
-                        "<<\"step\", 0>>",
-                        "<<\"step\", 1>>"
-                    ]),
-                    "{at}"
-                );
-                let stopped = &v["stopped_bfs"];
-                let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
-                assert_eq!(given, [Some(3); 3], "{at}");
-            }
-        }
+        assert_eq!(code, Some(12), "{at}");
+        assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
+        let states = trace(&v).expect(&at);
+        let pick = &states[0]["pick"];
+        let xs: Vec<Value> = (0..3).map(|x| json!({"x": x, "pick": pick})).collect();
+        assert_eq!(states, xs, "{at}");
+        assert_eq!(
+            v["prints"],
+            json!([
+                format!("<<\"POST\", {pick}>>"),
+                "<<\"step\", 0>>",
+                "<<\"step\", 1>>",
+                "<<\"step\", 0>>",
+                "<<\"step\", 1>>",
+                "<<\"step\", 0>>",
+                "<<\"step\", 1>>"
+            ]),
+            "{at}"
+        );
+        let stopped = &v["stopped_bfs"];
+        let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
+        assert_eq!(given, [Some(3); 3], "{at}");
     }
 
     // the declined check's state dump goes with it: a file already at the path keeps what it
@@ -728,10 +723,9 @@ fn the_alias_replays_the_startup_draw() {
     assert!(!fresh.exists());
 }
 
-/// One model checked with `--continue --threads 1` on every run: a forced compiled one refuses it
-/// where the search prints, and every other gives TLC's exit, result, (distinct, generated,
-/// queued) totals, trace values of `x`, prints and the invariants it reported before the stop,
-/// where `before` names them
+/// One model checked with `--continue --threads 1` on every run, and TLC's exit, result,
+/// (distinct, generated, queued) totals, trace values of `x`, prints and the invariants it
+/// reported before the stop, where `before` names them
 struct ContinuedStop<'a> {
     what: &'a str,
     tla: &'a str,
@@ -1331,8 +1325,7 @@ Next == x < 5 /\ PrintT(<<"next", x>>) /\ x' = x + 1
 
 /// TLC prints `"start"` and then each step (exit 0; 6 distinct). A table of three slots
 /// stops each run that searches once it is full, with the startup print and the steps
-/// before it, as the interpreter does too. The compiled searches decline the steps' prints after
-/// the startup print
+/// before it
 #[test]
 fn a_full_table_keeps_the_startup_prints() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
