@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::util::{self, Waited};
 use crate::verify::release_record::{
-    AUDIT_SHARDS, AuditEngines, CommitSha, Platform, Sha256Digest, ShardInventory, ShardResult,
-    ShardStatus,
+    AUDIT_SHARDS, CommitSha, Platform, Sha256Digest, ShardInventory, ShardResult, ShardStatus,
+    SuiteEngines,
 };
 
 /// Selection and resource limits for the soundness audit
@@ -266,7 +266,7 @@ struct Checkout {
 fn evidence(
     checkout: Option<&Checkout>,
     prebuilt: bool,
-    engines: AuditEngines,
+    engines: SuiteEngines,
     summaries: &BTreeMap<Shard, Summary>,
 ) -> Result<Option<ShardInventory>> {
     let Some(Checkout {
@@ -361,7 +361,7 @@ struct Suite<'a> {
     bin: &'a Path,
     filtered: usize,
     timeout: Duration,
-    engines: AuditEngines,
+    engines: SuiteEngines,
 }
 
 impl Suite<'_> {
@@ -450,7 +450,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
         bin: &bin,
         filtered: names.len() - 1,
         timeout,
-        engines: AuditEngines::EVERY,
+        engines: SuiteEngines::EVERY,
     };
     let mut jobs = Vec::new();
     for (shard, test) in partition(&names) {
@@ -569,13 +569,13 @@ mod tests {
         let results = BTreeMap::from([(Shard(1), summary)]);
         if !matches!(env::consts::OS, "linux" | "macos") {
             assert!(
-                evidence(Some(&checkout), false, AuditEngines::EVERY, &results)
+                evidence(Some(&checkout), false, SuiteEngines::EVERY, &results)
                     .unwrap()
                     .is_none()
             );
             return;
         }
-        let counts = evidence(Some(&checkout), false, AuditEngines::EVERY, &results)
+        let counts = evidence(Some(&checkout), false, SuiteEngines::EVERY, &results)
             .unwrap()
             .unwrap();
         let shard = counts.shard(1).unwrap();
@@ -594,18 +594,18 @@ mod tests {
             "d41b1f4e990f02500bee6eea5539409c21aea378741d9a566463d5192f526ecd"
         );
         assert!(
-            evidence(None, false, AuditEngines::EVERY, &results)
+            evidence(None, false, SuiteEngines::EVERY, &results)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            evidence(Some(&checkout), true, AuditEngines::EVERY, &results)
+            evidence(Some(&checkout), true, SuiteEngines::EVERY, &results)
                 .unwrap()
                 .is_none()
         );
         checkout.dirty = true;
         assert!(
-            evidence(Some(&checkout), false, AuditEngines::EVERY, &results)
+            evidence(Some(&checkout), false, SuiteEngines::EVERY, &results)
                 .unwrap()
                 .is_none()
         );
@@ -631,7 +631,7 @@ mod tests {
             bin: &bin,
             filtered: 0,
             timeout: Duration::from_secs(60),
-            engines: AuditEngines::EVERY,
+            engines: SuiteEngines::EVERY,
         };
         assert!(suite.execute(dir.path(), "a::b").unwrap().is_none());
     }
@@ -651,7 +651,7 @@ mod tests {
             bin: &bin,
             filtered: 0,
             timeout: Duration::from_secs(2),
-            engines: AuditEngines::EVERY,
+            engines: SuiteEngines::EVERY,
         };
         let failure = suite.execute(dir.path(), "a::b").unwrap().unwrap();
         assert!(failure.timed_out);

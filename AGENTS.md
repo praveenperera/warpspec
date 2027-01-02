@@ -118,10 +118,11 @@ Classify every TLC difference before changing code or test expectations:
   Every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
   tag, sets it, and `scripts/ci_tests.py validate` fails when a suite that reads the variable
   has no job there. The release collectors (`cargo xtask release-evidence --run audit-K` and
-  `cargo xtask audit-shards`) set it too. Set it yourself for any other run that must cover
-  rustc. Go through such a list with `harness::active_backends` or a `BackendList` from
-  `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
-  in a crate's own tests. `cargo xtask check-arch` rejects both mistakes.
+  `--run cross-product`, and `cargo xtask audit-shards`) set it too. Set it yourself for any
+  other run that must cover rustc. Go through such a list with `harness::active_backends` or
+  a `BackendList` from `tests/support/harness.rs`, and put every test that starts the
+  command line in `tests/`, not in a crate's own tests. `cargo xtask check-arch`
+  rejects both mistakes.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.
@@ -182,7 +183,8 @@ Classify every TLC difference before changing code or test expectations:
   evidence and first excluded release. The panel always gates and ignores no failed row.
 - Run the representation × storage × feature cross-product: packed, interned and sparse
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
-  liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
+  liveness and `--tlc-ints` (`WARPSPEC_TEST_RUSTC=1 cargo test --test cross_product`, whose
+  rustc cells compare nothing without the variable and whose TLC answers
   `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar; never re-bless a documented TLC
   soundness-bug case with TLC's wrong answer).
 - Run differential fuzzing (`cargo xtask fuzz diff` on both the random generator and every
