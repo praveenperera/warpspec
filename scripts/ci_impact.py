@@ -322,7 +322,14 @@ class Workspace:
 
     @cache
     def gated_by(self, variable: str) -> frozenset[Target]:
-        """The test targets that read an environment variable, directly or through tests/support"""
+        """The test targets that read an environment variable, directly or through tests/support
+
+        Code that names the variable to set it for a command is not among them.
+        """
+        constant = re.compile(rf'\b(?:const|static)\s+(\w+)\s*:[^=;]*=\s*"{re.escape(variable)}"')
+        named = [rf'"{re.escape(variable)}"', *sorted(
+            {rf"(?:\w+::)*{name}\b" for text in self.text.values() for name in constant.findall(text)})]
+        read = re.compile(rf'\b(?:var|var_os|env!|option_env!)\s*\(\s*&?(?:{"|".join(named)})')
         shared = "tests/support/"
         items = defaultdict(str)
         for path, text in self.text.items():
@@ -330,13 +337,13 @@ class Workspace:
                 for item in ITEM.split(text):
                     if name := ITEM_NAME.match(item):
                         items[name[1] or name[2]] += item
-        names = {variable}
+        names = {name for name, item in items.items() if read.search(item)}
         while more := {name for name, item in items.items()
                        if name not in names and names & set(re.findall(r"\w+", item))}:
             names |= more
         return frozenset(
             target for path, text in self.text.items() if not path.startswith(shared)
-            and names & set(re.findall(r"\w+", text))
+            and (read.search(text) or names & set(re.findall(r"\w+", text)))
             for target in self.read_by(Mention(path, False)).whole)
 
     def claim(self, path: str) -> Claim | Everything | Untested:
