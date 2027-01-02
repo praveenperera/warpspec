@@ -28,9 +28,20 @@ commit with `--base` and fails on a deleted, disabled or weakened test. A change
 `tests/` runs `cargo xtask verify release-inventory`, which fails when
 `results/release-inventory.json` does not name the release audits' tests. Changes under
 `scripts/` run the Python suite. Changed workflows run actionlint. Rust changes select Clippy
-and tests for the owning Cargo target. Generator and interpreter edits select
-pipeline or evaluation regressions. Edits to an audit module select that module,
-including nested files. GPU suites get compile checks locally.
+for the owning Cargo target.
+
+`scripts/ci_slice.py` selects the tests from the changed lines. An edited test selects itself.
+An edited helper, constant or type of a suite selects every test that reaches its name, and an
+edited spec the tests that name it or list its folder. A change it cannot place, such as one to
+a macro, a `use`, an attribute or an impl, selects the whole suite and prints the reason. So does
+a source that does not parse. An edited library selects all its unit tests, and the output names
+the suites left to CI. A run that executes fewer tests than it selected fails. GPU suites get
+compile checks locally.
+
+A file that reaches every job, such as one in `tests/support`, runs the quickest suite that
+compiles it. The output says that `ci.yml` runs all suites, and the run fails if the plan of
+`ci.yml` for the same change is not the full one. A changed Rust file that no rule explains
+fails, and so does any change to Rust that runs no test.
 
 A cold build or an expensive module can exceed the target. Checks run in a
 private build directory. A successful run records the Git snapshot, working
@@ -41,6 +52,11 @@ Pre-push and CI always run their checks independently of this stamp.
 Failures print the check, owner, exit status and reproduction command immediately.
 Independent checks continue. A failed preflight blocks test execution that
 depends on the policy. See [local audit limits](../xtask/README.md#select-soundness-tests).
+
+On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
+answers on one runner. It builds the product and runs the sentinel models only when the change
+can reach them. The tests of the sentinel's grader run only when the change can reach `xtask`, a
+crate it builds from, or the models. `ci.yml` runs the slice's tests again and decides the merge.
 
 ## What CI skips
 
@@ -67,6 +83,8 @@ does not exist.
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Release archives and packaged install | `build-linux`, `crates-smoke`, `upload-assets` | The change touches the release files, npm packages or manifests | They take about 20 minutes, and `master` checks them before any tag | `release.yml` `build-linux`, `release.yml` `crates-smoke`, `release.yml` `upload-assets`: push to `master` |
 | Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a path the workflow lists | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
+| Sentinel models and their TLC samples | `sentinel` | The change can reach the product, the models or `xtask` | A test, a script or documentation cannot change an answer of the product | `pr-fast-feedback.yml` `slice`: push to `master` |
+| Tests of the sentinel's grader | `sentinel_grader` | The change can reach `xtask`, a crate it builds from, or the models | The grader's tests run on fake checkers, so a change to the product alone cannot fail them | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Generated specs against TLC | `adversarial`, `fuzz_diff`, `random`, `random-cases` | Never | It needs Java and TLC, and new specs each night find more than the same ones per change | `nightly-soundness.yml` `fuzz`: nightly on `master`; `fuzztla-nightly.yml` `adversarial`, `fuzztla-nightly.yml` `random`, `fuzztla-nightly.yml` `random-cases`, `fuzztla-nightly.yml` `tlc-tests`: by hand |
 
 These checks run in no workflow. They are known holes, not intentional skips:

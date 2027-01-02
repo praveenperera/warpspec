@@ -46,6 +46,9 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py plan windows-cli              lists what each Windows job runs of warpspec
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
+  ci_tests.py script-tests                  runs the tests of scripts/, each class on its own
+  ci_tests.py slice-plan [--base REF]       says whether the changes since REF need Rust and the product
+  ci_tests.py slice --base REF              runs the tests the changed lines since REF reach
   ci_tests.py fast-audit                    runs fixed soundness regressions
   ci_tests.py audit-matrix FILE             plans workers for the selected audit modules
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
@@ -73,14 +76,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
-from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
+from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Unclaimed, Untested, Workspace
+from ci_slice import Slice, Suite, Tests, join, read_edit, slice_of
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -396,7 +402,7 @@ def kani_matrix(root: Path, base: str | None = None) -> None:
     selected = kani_crates(root)
     if base is not None:
         try:
-            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+            changed = changed_since(base)
         except subprocess.CalledProcessError:
             changed = {"Cargo.toml"}
         selected = affected_kani_crates(root, changed)
@@ -701,7 +707,7 @@ def combined_claim(workspace: Workspace, changed: set[str]) -> Claim | None:
     """What all of `changed` reaches together, or None when every job must run"""
     claims = [workspace.claim(path) for path in sorted(changed)]
     for found in claims:
-        if isinstance(found, Everything):
+        if isinstance(found, Everything | Unclaimed):
             print(f"full plan: {found.reason}", file=sys.stderr)
             return None
     found = [c for c in claims if isinstance(c, Claim)]
@@ -785,7 +791,7 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
     changed: set[str] = set()
     if not full_batch and base is not None:
         try:
-            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+            changed = changed_since(base)
         except subprocess.CalledProcessError:
             full_batch = True
     plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
@@ -832,7 +838,7 @@ def quick_pr(base: str | None = None) -> None:
     changed: set[str] = set()
     if base:
         try:
-            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+            changed = changed_since(base)
         except subprocess.CalledProcessError:
             changed = {"Cargo.toml"}
     checks = list(quick_checks(workspace_at(ROOT), changed))
@@ -1584,49 +1590,229 @@ def snapshot(base: str) -> tuple[set[str], str]:
     return committed | dirty, digest.hexdigest()
 
 
-@dataclass(frozen=True)
-class CargoTarget:
-    root: Path
-    flags: tuple[str, ...]
-
-    @property
-    def suite(self) -> str | None:
-        return self.flags[1] if self.flags[0] == "--test" else None
-
-
-def cargo_target(path: Path) -> CargoTarget | None:
-    parts = path.parts
-    if not parts or path.suffix == ".md":
-        return None
-    if parts[0] == "crates" and len(parts) >= 3:
-        root = Path(*parts[:2])
-    elif parts[0] == "xtask":
-        root = Path("xtask/fetch-corpus" if parts[1:2] == ("fetch-corpus",) else "xtask")
-    elif parts[0] in {"src", "tests", "build.rs", "Cargo.toml", "Cargo.lock"}:
-        root = Path(".")
+def target_args(target: Target) -> tuple[str, ...]:
+    """What cargo builds for one test target"""
+    package = workspace_at(ROOT).packages[target.package]
+    if target.suite:
+        which = ("--test", target.suite)
     else:
+        which = ("--lib",) if package.library else ("--bins",)
+    args = ("--locked", "--manifest-path", f"{package.root}Cargo.toml", "-p", package.name, *which)
+    if package.name == HOST:
+        args += ("--features", "dynamic,lean" if target.suite == "model_abi" else "lean")
+    return args
+
+
+def target_owner(target: Target) -> str:
+    package = workspace_at(ROOT).packages[target.package]
+    if target.suite:
+        return f"{package.root}tests/{target.suite}"
+    return package.root.rstrip("/") or "src/"
+
+
+def needs_gpu(target: Target) -> bool:
+    """Whether the target runs only through the GPU queue; unit tests need no device"""
+    gpu = target.package in {"warpspec-metal", "warpspec-cuda"}
+    return gpu and target.suite is not None or target.suite in GPU_ONLY_SUITES
+
+
+def edited_target(path: str) -> Target | None:
+    """The test target that holds the source `path` itself"""
+    workspace = workspace_at(ROOT)
+    package = workspace.owner(path)
+    if package is None or path.endswith(".md"):
         return None
-    relative = path.relative_to(root).parts
-    if relative[:1] == ("tests",) and len(relative) >= 2:
-        suite = Path(relative[1]).stem
-        if (ROOT / root / "tests" / f"{suite}.rs").is_file():
-            return CargoTarget(root, ("--test", suite))
-    binary = relative[:2] in {("src", "main.rs"), ("src", "bin")}
-    if binary or not (ROOT / root / "src/lib.rs").is_file():
-        return CargoTarget(root, ("--bins",))
-    return CargoTarget(root, ("--lib",))
+    if path.startswith(package.root + "tests/"):
+        return next(iter(workspace.suites(package, path)), None)
+    return Target(package.name, None)
 
 
-def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> Iterator[Check]:
-    import tomllib
+# the checks that run tests
+TEST_CHECKS = {"slice", "test", "audit", "fast-audit"}
 
+
+def smallest_suite(path: str) -> Target | None:
+    """The suite that compiles the shared source `path` and takes the least time to run here"""
+    seconds = part_timings("cli")
+    return min((t for t in workspace_at(ROOT).including(path) if not needs_gpu(t)),
+               key=lambda t: (seconds.get(t.suite or "", float("inf")), target_owner(t)), default=None)
+
+
+def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
+    """The tests `paths` reach by name, then the whole targets that were edited"""
     if any(p.startswith("scripts/") for p in paths):
-        yield Check("scripts", "scripts/", ("python3", "-m", "unittest", "discover", "-s", "scripts"))
+        yield Check("scripts", "scripts/", ("python3", "scripts/ci_tests.py", "script-tests"))
+    prof = tuple(profile_args())
+    edited = {target for path in paths if (target := edited_target(path))}
+    for whole in (*found.handed, *found.unclaimed):
+        print(f"slice: all suites, run by ci.yml, because {whole.reason}", file=sys.stderr)
+    parts = found.parts
+    for whole in found.handed:
+        if whole.path.endswith(".rs") and (suite := smallest_suite(whole.path)):
+            edited.add(suite)
+            parts += (Suite(suite, f"{whole.path}, as its smallest suite"),)
+    held = {part.target for part in parts}
+    parts += tuple(Suite(target, "edited") for target in sorted(edited - held, key=target_owner))
+    parts = join(parts)
+    left = []
+    for part in sorted(parts, key=lambda p: (isinstance(p, Suite), target_owner(p.target)
+                                             if p.target.package != ACTION else "")):
+        target = part.target
+        if target.package == ACTION or needs_gpu(target):
+            continue
+        owner = target_owner(target)
+        match part:
+            case Tests(names=names, reason=reason):
+                print(f"slice: {len(names)} tests of {owner}, reached from {reason}", file=sys.stderr)
+                yield Check("slice", owner, (
+                    "cargo", "test", *prof, *target_args(target), "--", "--exact", *names))
+            case Suite(reason=reason) if target not in edited:
+                left.append((target.package, reason, target.suite or "unit tests"))
+            case Suite() if target == Target(CLI, "soundness_audit"):
+                modules = {Path(p).parts[2].removesuffix(".rs") for p in paths
+                           if p.startswith("tests/soundness_audit/")}
+                shared = modules & {"support", "fixtures"}
+                if modules := modules - shared:
+                    yield Check("audit", owner, ("python3", "scripts/ci_tests.py", "audit-modules",
+                                                 *sorted(modules)))
+                if shared or not modules:
+                    yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
+            case Suite(reason=reason):
+                print(f"slice: all tests of {owner}, because of {reason}", file=sys.stderr)
+                yield Check("test", owner,
+                            ("cargo", "test", *prof, *target_args(target)))
+    for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
+        names = [name for _, _, name in held]
+        print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)
+
+
+def script_test_classes() -> dict[str, int]:
+    """The classes of the script tests, by the tests each holds"""
+    import unittest
+
+    def cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
+        for test in suite:
+            if isinstance(test, unittest.TestSuite):
+                yield from cases(test)
+            else:
+                yield test
+
+    loader = unittest.TestLoader()
+    found = list(cases(loader.discover(str(ROOT / "scripts"))))
+    if loader.errors:
+        fail(loader.errors[0])
+    return dict(Counter(f"{type(t).__module__}.{type(t).__qualname__}" for t in found))
+
+
+def script_tests() -> None:
+    """Every script test, each class in a process of its own"""
+    classes = script_test_classes()
+
+    def attempt(name: str) -> tuple[str, str, bool]:
+        ran = subprocess.run([sys.executable, "-m", "unittest", name], cwd=ROOT / "scripts",
+                             capture_output=True, text=True)
+        whole = re.search(rf"^Ran {classes[name]} tests? in", ran.stderr, re.M)
+        return name, ran.stdout + ran.stderr, ran.returncode == 0 and whole is not None
+
+    # the slowest hold the most tests, so they start first
+    order = sorted(classes, key=lambda name: -classes[name])
+    with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        failed = []
+        for name, output, passed in pool.map(attempt, order):
+            if not passed:
+                print(output, file=sys.stderr, flush=True)
+                failed.append(name)
+    if failed:
+        fail(f"script tests failed: {', '.join(failed)}")
+    print(f"script tests: {sum(classes.values())} passed")
+
+
+SENTINEL_INPUTS = (".github/workflows/pr-fast-feedback.yml", "specs/sentinel/", "xtask/")
+
+
+def changes_rust(paths: Iterable[str]) -> bool:
+    return any(path.endswith((".rs", "Cargo.toml", "Cargo.lock")) for path in paths)
+
+
+def require_answer(paths: set[str], found: Slice, checks: list[Check]) -> None:
+    """Refuse a pass that no test and no full plan stands behind"""
+    if unexplained := [u.reason for u in found.unclaimed if changes_rust({u.path})]:
+        fail(f"{unexplained[0]}, so nothing says which tests answer for it")
+    if changes_rust(paths) and not any(c.name in TEST_CHECKS for c in checks):
+        fail("no test ran for this change to Rust. The jobs of ci.yml decide it")
+    if found.handed and pr_plan(paths) != pr_plan(set(), full_batch=True):
+        fail(f"{found.handed[0].reason}, but the plan of ci.yml leaves out some of them")
+
+
+def reaches(workspace: Workspace, paths: set[str], held: Callable[[Claim], bool]) -> bool:
+    """Whether a path feeds the sentinel check, can reach all code, or has a claim that is `held`"""
+    def one(path: str) -> bool:
+        match workspace.claim(path):
+            case Claim() as claim:
+                return held(claim)
+            case Everything() | Unclaimed():
+                return not path.startswith(("scripts/", ".github/", "docs/"))
+            case Untested():
+                return False
+
+    return any(path.startswith(SENTINEL_INPUTS) or one(path) for path in paths)
+
+
+def reaches_product(workspace: Workspace, paths: set[str]) -> bool:
+    """Whether a change can alter what the sentinel models answer, or how they are checked"""
+    return reaches(workspace, paths, lambda claim: bool(claim.linked))
+
+
+def reaches_grader(workspace: Workspace, paths: set[str]) -> bool:
+    """Whether a change can alter how xtask grades the sentinel: xtask, what it builds from or reads"""
+    return reaches(workspace, paths, lambda claim: XTASK in claim.linked
+                   or any(target.package == XTASK for target in claim.whole))
+
+
+def changed_since(base: str) -> set[str]:
+    return git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+
+
+def sliced(base: str, paths: set[str]) -> Slice:
+    return slice_of(workspace_at(ROOT), {path: read_edit(ROOT, base, path) for path in sorted(paths)})
+
+
+def slice_plan(base: str | None) -> None:
+    """What the slice job has to install and build, all of it without a base"""
+    paths = changed_since(base) if base else set()
+    runs = base is None or changes_rust(paths) or any(
+        check.name in TEST_CHECKS for check in slice_checks(paths, sliced(base, paths)))
+    workspace = workspace_at(ROOT)
+    product = base is None or reaches_product(workspace, paths)
+    grader = base is None or product and reaches_grader(workspace, paths)
+    for name, needed in (("rust", runs or product), ("product", product), ("grader", grader)):
+        print(f"{name}={json.dumps(needed)}")
+
+
+def run_slice(base: str) -> None:
+    """Run the tests a pull request's changed lines reach"""
+    started = time.monotonic()
+    paths = changed_since(base)
+    found = sliced(base, paths)
+    checks = list(slice_checks(paths, found))
+    passed = run_checks(checks)
+    require_answer(paths, found, checks)
+    if not passed:
+        sys.exit(1)
+    print(f"slice: passed {len(checks)} checks in {time.monotonic() - started:.2f}s")
+
+
+def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
+           found: Slice = Slice()) -> Iterator[Check]:
     workflows = sorted(p for p in paths if p.startswith(".github/workflows/")
                        and p.endswith((".yml", ".yaml")) and (ROOT / p).is_file())
     if workflows:
         yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
+    yield from slice_checks(paths, found)
     prof = tuple(profile_args())
+    claim = combined_claim(workspace_at(ROOT), paths)
+    if claim or changes_rust(paths):
+        yield from ratchet_checks(claim)
     xtask_cmd = (
         ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--")
         if prof
@@ -1639,72 +1825,33 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
         yield Check("kept-tests", "xtask/", (*xtask_cmd, "verify", "kept-tests", "check", "--base", base))
     if any(p.startswith(INVENTORY_DATA) for p in paths):
         yield Check("release-inventory", "xtask/", (*xtask_cmd, "verify", "release-inventory"))
-    targets: dict[CargoTarget, list[Path]] = {}
-    for name in sorted(paths):
-        path = Path(name)
-        if target := cargo_target(path):
-            targets.setdefault(target, []).append(path)
-    for target, files in targets.items():
-        manifest = target.root / "Cargo.toml"
-        if not (ROOT / manifest).is_file():
-            continue
-        try:
-            package = tomllib.loads((ROOT / manifest).read_text())["package"]["name"]
-        except (ValueError, KeyError, TypeError):
-            yield Check("manifest", str(manifest), ("cargo", "metadata", "--locked", "--no-deps",
-                                                    "--format-version", "1", "--manifest-path", str(manifest)))
-            continue
-        args = ("--locked", "--manifest-path", str(manifest), "-p", package, *target.flags)
-        if package == "warpspec-host":
-            features = "dynamic,lean" if target.suite == "model_abi" else "lean"
-            args += ("--features", features)
-        owner = str(target.root) if target.root != Path(".") else "src/"
-        if target.suite:
-            owner = str(target.root / "tests" / target.suite)
-        if not quick:
-            yield Check("clippy", owner, ("cargo", "clippy", *args, "--", "-D", "warnings"))
-        if package == "warpspec" and target.suite == "soundness_audit":
-            modules = {Path(p.parts[2]).stem for p in files if len(p.parts) >= 3}
-            modules -= {"support", "fixtures"}
-            if modules:
-                yield Check("audit", owner, ("python3", "scripts/ci_tests.py", "audit-modules",
-                                              *sorted(modules)))
-            if not modules or any(len(p.parts) == 2 or p.parts[2] in {"support.rs", "fixtures"}
-                                  for p in files):
-                yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
-            continue
-        if package in {"warpspec-metal", "warpspec-cuda"} or target.suite in GPU_ONLY_SUITES:
-            continue
-        filters = ()
-        if target.flags == ("--lib",):
-            if package == "warpspec-gen":
-                specialize = all("specialize" in p.parts or p.name == "specialize.rs" for p in files)
-                filters = ("pipeline::specialize::" if specialize else "pipeline::",)
-            elif package == "warpspec-interp":
-                filters = ("eval::", "closure")
-        elif package == "warpspec" and target.suite == "check":
-            filters = ("--exact", "orbit_liveness_flag_is_unknown")
-        elif package == "warpspec" and target.suite == "tlc":
-            filters = ("--exact", "a_cfg_tlc_cannot_read_stops_it_before_sany")
-        yield Check("test", owner, ("cargo", "test", *prof, *args, "--", *filters))
-    if paths and (claim := combined_claim(workspace_at(ROOT), paths)):
-        yield from ratchet_checks(claim)
+    if not quick:
+        for target in sorted({t for p in paths if (t := edited_target(p))}, key=target_owner):
+            yield Check("clippy", target_owner(target),
+                        ("cargo", "clippy", *target_args(target), "--", "-D", "warnings"))
 
 
 def run_checks(checks: list[Check]) -> bool:
     passed = True
     for check in checks:
+        ran = ""
         started = time.monotonic()
         print("+ " + shlex.join(check.command), file=sys.stderr, flush=True)
         try:
             if check.command[:2] == ("python3", "scripts/ci_tests.py"):
                 dispatch(list(check.command[2:]))
-            elif check.name == "test" and check.command[-1] != "--":
+            elif check.name in {"slice", "test"}:
                 status, summaries = libtest_results(check.command)
                 if status:
                     raise subprocess.CalledProcessError(status, check.command)
-                if not any(passed for passed, _, _, _ in summaries):
+                count = sum(passed for passed, _, _, _ in summaries)
+                ran = f", {count} tests"
+                if not count:
                     fail(f"no tests passed for {check.owner}")
+                if "--exact" in check.command:
+                    names = check.command[check.command.index("--exact") + 1:]
+                    if count != len(names):
+                        fail(f"{count} of the {len(names)} tests selected in {check.owner} ran")
             else:
                 subprocess.run(check.command, cwd=ROOT, check=True)
         except subprocess.CalledProcessError as error:
@@ -1715,7 +1862,7 @@ def run_checks(checks: list[Check]) -> bool:
             print(error, file=sys.stderr)
             check.failure(1)
         else:
-            print(f"  ok {check.name} ({check.owner}) in {time.monotonic() - started:.2f}s",
+            print(f"  ok {check.name} ({check.owner}{ran}) in {time.monotonic() - started:.2f}s",
                   file=sys.stderr, flush=True)
             continue
         passed = False
@@ -1754,7 +1901,9 @@ def fast_local(argv: list[str]) -> None:
     changed, tree = snapshot(options.base)
     paths = set(options.paths) if options.paths else changed
     preflight = Check("preflight", "scripts/ci_tests.py", ("python3", "scripts/ci_tests.py", "validate"))
-    checks = list(impact(paths, base=options.base if not options.paths else None, quick=options.quick))
+    found = sliced(options.base, paths)
+    checks = list(impact(paths, base=options.base if not options.paths else None,
+                         quick=options.quick, found=found))
     if options.dry_run:
         for check in [preflight, *checks]:
             print(f"{check.owner}  {shlex.join(check.command)}")
@@ -1768,9 +1917,12 @@ def fast_local(argv: list[str]) -> None:
         stamp.unlink(missing_ok=True)
         valid = run_checks([preflight])
         if not valid:
-            checks = [c for c in checks if c.name not in {"test", "audit", "fast-audit",
+            checks = [c for c in checks if c.name not in {"slice", "test", "audit", "fast-audit",
                                                           "gpu-ratchet", "metamorphic-ratchet"}]
-        if not run_checks(checks) or not valid:
+        passed = run_checks(checks) and valid
+        if valid:
+            require_answer(paths, found, checks)
+        if not passed:
             sys.exit(1)
         if snapshot(options.base)[1] != tree:
             fail("inputs changed during fast-local, rerun the checks")
@@ -1841,6 +1993,14 @@ def dispatch(argv: list[str]) -> None:
             quick_pr()
         case ["quick-pr", "--base", base] if not extra:
             quick_pr(base=base)
+        case ["script-tests"] if not extra:
+            script_tests()
+        case ["slice-plan"] if not extra:
+            slice_plan(None)
+        case ["slice-plan", "--base", base] if not extra:
+            slice_plan(base)
+        case ["slice", "--base", base] if not extra:
+            run_slice(base)
         case ["kani-matrix"] if not extra:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:

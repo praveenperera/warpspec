@@ -1,23 +1,27 @@
-# Quick compiler and interpreter checks for pull requests, reported apart from ci.yml
+# The first answer to a pull request, in one job so that nothing waits for a second runner
 #
-#   build    the CPU checker and xtask, with the sentinel's unit and bad-checker tests
-#   probes   the models in specs/sentinel the change affects, and interpreter scaling
-#   fuzz     fixed adversarial samples of the affected families, compared with TLC
+#   slice    the tests the changed lines reach, edited tests first (scripts/ci_slice.py). When
+#            the change can reach the product, then the models in specs/sentinel it affects,
+#            interpreter scaling, and fixed adversarial samples compared with TLC
 #
-# ci-required in ci.yml does not wait for these jobs. specs/sentinel/README.md has the limits
+# ci-required in ci.yml does not wait for this job, and ci.yml runs its tests again. A push to
+# master runs every sentinel model and saves the cache that pull requests restore.
+# specs/sentinel/README.md has the limits
 
 name: PR fast feedback
 
 on:
   pull_request:
     branches: [master]
+  push:
+    branches: [master]
 
 permissions:
   contents: read
 
 concurrency:
-  group: pr-fast-feedback-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: pr-fast-feedback-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,79 +32,95 @@ env:
   CUDA_VISIBLE_DEVICES: ""
 
 jobs:
-  build:
+  slice:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            . -> target
-            xtask -> target
-          shared-key: pr-fast-feedback
-      - name: Build the CPU checker and xtask
-        run: |
-          cargo build --locked -p warpspec --config 'profile.dev.package.warpspec-interp.opt-level=2'
-          cargo build --locked --manifest-path xtask/Cargo.toml
-          mkdir bin
-          cp target/debug/warpspec xtask/target/debug/xtask bin/
-      # a filter applies to every target of one cargo test, so the suites run apart
-      - name: Test the sentinel and its completion grades
-        run: |
-          cargo test --locked --manifest-path xtask/Cargo.toml --lib sentinel::
-          cargo test --locked --manifest-path xtask/Cargo.toml --test completion_gate
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cpu-tools
-          path: bin/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 1
-
-  check:
-    needs: build
-    name: ${{ matrix.checks }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        checks: [probes, fuzz]
+    timeout-minutes: 30
     env:
+      # empty on master, where everything runs
       BASE: ${{ github.event.pull_request.base.sha }}
       # the TLC revision fuzztla-nightly.yml builds and xtask requires
       TLAPLUS_REV: faafd1753ce53f89ea378419a697cfd2c905f3b7
     steps:
-      # the sentinel reads the changed paths since the merge base, which needs commits and
-      # trees but no old file contents
+      # the slice reads the changed lines since the merge base, which needs commits and trees,
+      # and git fetches the old contents of the changed files alone
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - name: Plan
+        id: plan
+        run: python3 scripts/ci_tests.py slice-plan ${BASE:+--base "$BASE"} >> "$GITHUB_OUTPUT"
+      # beside the steps that wait for the network. The runner's own compiler builds the program
+      # first, as the next step replaces it
+      - name: Start to fetch the corpus and libraries the tests parse
+        if: steps.plan.outputs.rust == 'true'
+        run: |
+          cargo build --quiet --locked --manifest-path xtask/fetch-corpus/Cargo.toml
+          (
+            xtask/fetch-corpus/target/debug/fetch-corpus && echo 0 > "$RUNNER_TEMP/corpus.exit" \
+              || echo 1 > "$RUNNER_TEMP/corpus.exit"
+          ) > "$RUNNER_TEMP/corpus.log" 2>&1 &
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.plan.outputs.rust == 'true'
         with:
-          name: cpu-tools
-          path: bin
-      # artifacts drop the executable bit
-      - run: chmod +x bin/xtask bin/warpspec
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.plan.outputs.rust == 'true'
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: pr-slice
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      # a setting of one package has no variable, and every build here has to share it
+      - name: Optimize the interpreter
+        if: steps.plan.outputs.rust == 'true'
+        run: printf '[profile.dev.package.warpspec-interp]\nopt-level = 2\n' >> "$CARGO_HOME/config.toml"
+      - name: Wait for the corpus and libraries
+        if: steps.plan.outputs.rust == 'true'
+        run: |
+          for _ in $(seq 1500); do [ -s "$RUNNER_TEMP/corpus.exit" ] && break; sleep 0.2; done
+          cat "$RUNNER_TEMP/corpus.log"
+          [ "$(cat "$RUNNER_TEMP/corpus.exit")" = 0 ]
+      - name: Run the tests this change reaches
+        if: env.BASE != ''
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+        run: python3 scripts/ci_tests.py slice --base "$BASE"
+      # a failed test above must not hide what the models say
+      - name: Build the CPU checker and xtask
+        id: build
+        if: ${{ !cancelled() && steps.plan.outputs.product == 'true' }}
+        run: |
+          cargo build --locked -p warpspec
+          cargo build --locked --manifest-path xtask/Cargo.toml
+          mkdir bin
+          cp target/debug/warpspec xtask/target/debug/xtask bin/
+      # a filter applies to every target of one cargo test, so the suites run apart
+      - name: Test the sentinel and its completion grades
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.plan.outputs.grader == 'true' }}
+        run: |
+          set +e
+          cargo test --locked --no-fail-fast --manifest-path xtask/Cargo.toml --lib sentinel::
+          unit=$?
+          cargo test --locked --no-fail-fast --manifest-path xtask/Cargo.toml --test completion_gate
+          exit $((unit | $?))
       - name: Check affected models and interpreter scaling
-        if: matrix.checks == 'probes'
-        run: bin/xtask sentinel --base "$BASE" --warpspec bin/warpspec --github-annotations
-      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          if [ -n "$BASE" ]; then scope=(--base "$BASE"); else scope=(--all); fi
+          bin/xtask sentinel "${scope[@]}" --warpspec bin/warpspec --github-annotations
+      - name: Restore TLC
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         id: tlc
-        if: matrix.checks == 'fuzz'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           path: tools/tla2tools.jar
           key: sentinel-tlc-${{ env.TLAPLUS_REV }}
       - name: Build TLC
-        if: matrix.checks == 'fuzz' && steps.tlc.outputs.cache-hit != 'true'
+        id: tlc-build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tlc.outputs.cache-hit != 'true' }}
         env:
           ANT_URL: https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.15-bin.tar.gz
           ANT_SHA512: d78427aff207592c024ff1552dc04f7b57065a195c42d398fcffe7a0145e8d00cd46786f5aa52e77ab0fdf81334f065eb8011eecd2b48f7228e97ff4cb20d16c
@@ -120,10 +140,18 @@ jobs:
             compile compile-test dist
           mkdir -p tools
           cp "$tools/dist/tla2tools.jar" tools/
+      # at once, as a step at the end of the job saves nothing when a test failed
+      - name: Save TLC
+        if: ${{ !cancelled() && steps.tlc-build.outcome == 'success' }}
+        uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: tools/tla2tools.jar
+          key: sentinel-tlc-${{ env.TLAPLUS_REV }}
       # the java on PATH is the runner's default, not the one TLC was built with
       - name: Compare affected adversarial families with TLC
-        if: matrix.checks == 'fuzz'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           export PATH="$JAVA_HOME_21_X64/bin:$PATH"
-          bin/xtask sentinel --base "$BASE" --warpspec bin/warpspec --github-annotations \
+          if [ -n "$BASE" ]; then scope=(--base "$BASE"); else scope=(--all); fi
+          bin/xtask sentinel "${scope[@]}" --warpspec bin/warpspec --github-annotations \
             --with-fuzz --fuzz-only --fuzz-budget-secs 45

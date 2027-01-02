@@ -5,7 +5,8 @@ package built against it. A file outside every package, such as a spec or a reco
 reaches the tests whose sources name it. `Workspace.claim` answers with one of
 
   Claim       the test targets to run whole, and the packages that only link the change
-  Everything  nothing claims the path, or it decides what runs, so the full plan runs
+  Everything  it decides what runs or every suite is built with it, so the full plan runs
+  Unclaimed   no rule explains the path, so the full plan runs
   Untested    no test on a pull request can fail because of it, with the reason
 """
 
@@ -19,6 +20,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
+
+from rust_items import SourceError, masked
 
 CLI = "warpspec"
 XTASK = "xtask"
@@ -85,7 +88,20 @@ class Claim:
 
 @dataclass(frozen=True)
 class Everything:
-    reason: str
+    path: str
+
+    @property
+    def reason(self) -> str:
+        return f"{self.path} can change any job"
+
+
+@dataclass(frozen=True)
+class Unclaimed:
+    path: str
+
+    @property
+    def reason(self) -> str:
+        return f"nothing claims {self.path}"
 
 
 @dataclass(frozen=True)
@@ -302,6 +318,35 @@ class Workspace:
             found = {m for m in found if m.included}
         return found
 
+    @cache
+    def extending(self, path: str) -> frozenset[str]:
+        """The specs beside `path` that load it, directly or through each other"""
+        if not path.endswith(".tla"):
+            return frozenset()
+        folder = (self.root / path).parent
+        found, stack = {path}, [path]
+        texts = {p.relative_to(self.root).as_posix(): p.read_text(errors="replace")
+                 for p in folder.glob("*.tla")} if folder.is_dir() else {}
+        while stack:
+            stem = re.compile(rf"\b{re.escape(PurePosixPath(stack.pop()).stem)}\b")
+            more = {p for p, text in texts.items() if p not in found and stem.search(text)}
+            found |= more
+            stack += more
+        return frozenset(found - {path})
+
+    def including(self, path: str) -> frozenset[Target]:
+        """The suites that compile the source `path`, directly or through other shared sources"""
+        found: set[Target] = set()
+        seen, stack = {path}, [path]
+        while stack:
+            for reader in {m.reader for m in self.readers(stack.pop()) if m.included} - seen:
+                seen.add(reader)
+                owner = self.owner(reader)
+                if owner and reader.startswith(owner.root + "tests/"):
+                    found |= self.suites(owner, reader)
+                stack.append(reader)
+        return frozenset(found)
+
     def own_targets(self, package: Package) -> frozenset[Target]:
         return frozenset({Target(package.name, None),
                           *(Target(package.name, suite) for suite in package.suites)})
@@ -329,7 +374,8 @@ class Workspace:
     def gated_by(self, variable: str) -> frozenset[Target]:
         """The test targets that read an environment variable, directly or through tests/support
 
-        Code that names the variable to set it for a command is not among them.
+        Code that names the variable to set it for a command is not among them, nor is text that
+        names shared code in a comment or a literal.
         """
         constant = re.compile(rf'\b(?:const|static)\s+(\w+)\s*:[^=;]*=\s*"{re.escape(variable)}"')
         named = [rf'"{re.escape(variable)}"', *sorted(
@@ -346,9 +392,18 @@ class Workspace:
         while more := {name for name, item in items.items()
                        if name not in names and names & set(re.findall(r"\w+", item))}:
             names |= more
+
+        def uses(text: str) -> bool:
+            if not names & set(re.findall(r"\w+", text)):
+                return False
+            try:
+                return bool(names & set(re.findall(r"\w+", masked(text))))
+            except SourceError:
+                return True
+
         return frozenset(
             target for path, text in self.text.items() if not path.startswith(shared)
-            and (read.search(text) or names & set(re.findall(r"\w+", text)))
+            and (read.search(text) or uses(text))
             for target in self.read_by(Mention(path, False)).whole)
 
     @cached_property
@@ -364,16 +419,16 @@ class Workspace:
             (AUDIT_SOURCES, *self.audit_rules))
 
     @cache
-    def claim(self, path: str) -> Claim | Everything | Untested:
+    def claim(self, path: str) -> Claim | Everything | Unclaimed | Untested:
         if path.startswith(PLAN_INPUTS):
-            return Everything(f"{path} can change any job")
+            return Everything(path)
         # the workspace manifest and lockfile choose the versions and profiles of every package
         if path in {"Cargo.toml", "Cargo.lock"}:
             return Claim(frozenset({Target(CLI, None), Target(ACTION, None)}),
                          frozenset(self.packages))
         whole: set[Target] = {Target(ACTION, None)} if path.startswith(ACTION_INPUTS) else set()
         linked: set[str] = set()
-        for mention in self.readers(path):
+        for mention in self.readers(path).union(*map(self.readers, self.extending(path))):
             claim = self.read_by(mention)
             whole |= claim.whole
             linked |= claim.linked
@@ -401,7 +456,7 @@ class Workspace:
         for workflow, patterns in self.triggers.items():
             if any(matches(pattern, path) for pattern in patterns):
                 return Untested(f"{workflow} runs on it")
-        return Everything(f"nothing claims {path}")
+        return Unclaimed(path)
 
     @cached_property
     def triggers(self) -> dict[str, list[str]]:

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import ci_impact
+import ci_slice
 import ci_tests as ci
 
 
@@ -62,7 +63,8 @@ class WorkflowCommands(unittest.TestCase):
     """Each ci_tests.py command of a workflow is one the script accepts"""
 
     HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
-                "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run")
+                "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run",
+                "slice_plan", "run_slice")
 
     def commands(self):
         for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
@@ -77,6 +79,8 @@ class WorkflowCommands(unittest.TestCase):
             values = {"RUNNER_TEMP": tmp, "PART": "cli", "SHARD": "1/2"}
             seen = set()
             for workflow, command in self.commands():
+                # ${NAME:+words} stands for its words, as in a run where NAME is set
+                command = re.sub(r"\$\{\w+:\+([^}]*)\}", r"\1", command)
                 argv = shlex.split(re.sub(r"\$(\w+)", lambda name: values.get(name[1], name[1]), command))
                 with contextlib.ExitStack() as stack, redirect_stderr(io.StringIO()) as err:
                     handlers = [stack.enter_context(patch.object(ci, name)) for name in self.HANDLERS]
@@ -87,7 +91,7 @@ class WorkflowCommands(unittest.TestCase):
                 self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
                 seen.add(argv[0])
         self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
-                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix"}, seen)
+                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice"}, seen)
 
     def test_a_full_batch_is_planned_with_and_without_the_audit(self):
         for extra, audits in (([], 0), (["--include-soundness"], ci.ALL_SHARDED["soundness_audit"])):
@@ -101,13 +105,147 @@ class WorkflowCommands(unittest.TestCase):
 
 
 class FastLocal(unittest.TestCase):
-    def test_empty_regression_filter_is_a_failure(self):
-        checks = list(ci.impact({"tests/check.rs"}))
-        with patch.object(ci, "libtest_results", return_value=(0, [(0, 0, 0, 211)])) as run, \
-                redirect_stderr(io.StringIO()) as log, patch.dict(os.environ, GITHUB_ACTIONS="false"):
-            self.assertFalse(ci.run_checks([checks[-1]]))
-        self.assertIn("no tests passed for tests/check", log.getvalue())
-        self.assertIn("--exact", run.call_args.args[0])
+    def test_a_slice_that_runs_too_few_tests_is_a_failure(self):
+        text = (ci.ROOT / "tests/check.rs").read_text()
+        line = text[:text.index("fn spill_to_files_keeps_tlc_counts")].count("\n") + 5
+        edit = ci_slice.Edit(text, frozenset({line}), frozenset({line}))
+        [check] = [c for c in ci.impact({"tests/check.rs"}, found=ci.slice_of(ci.workspace_at(ci.ROOT), {"tests/check.rs": edit}))
+                   if c.name == "slice"]
+        self.assertEqual(check.command[-2:], ("--exact", "spill_to_files_keeps_tlc_counts"))
+        two = ci.Check("slice", "tests/check", (*check.command, "another"))
+        for broken, summary, message in [
+            (check, (0, 0, 0, 254), "no tests passed for tests/check"),
+            (check, (0, 0, 1, 253), "no tests passed for tests/check"),
+            (two, (1, 0, 0, 253), "1 of the 2 tests selected in tests/check ran"),
+        ]:
+            with patch.object(ci, "libtest_results", return_value=(0, [summary])), \
+                    redirect_stderr(io.StringIO()) as log, \
+                    patch.dict(os.environ, GITHUB_ACTIONS="false"):
+                self.assertFalse(ci.run_checks([broken]))
+            self.assertIn(message, log.getvalue())
+
+    def test_a_rust_change_that_runs_no_test_is_a_failure(self):
+        for path, message in [("tests/support/harness.rs", None),
+                              ("tests/metal_matrix.rs", "no test ran for this change to Rust"),
+                              ("new-tool/build.rs", "so nothing says which tests answer for it"),
+                              ("new-tool/main.go", None),
+                              ("docs/cli.md", None)]:
+            with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
+                    patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
+                    patch.object(ci, "run_checks", return_value=True), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
+                if message:
+                    with self.assertRaises(SystemExit):
+                        ci.main(["slice", "--base", "master"])
+                    self.assertIn(message, log.getvalue())
+                else:
+                    ci.main(["slice", "--base", "master"])
+
+    def test_a_change_that_reaches_every_job_runs_one_suite_and_needs_the_full_plan(self):
+        workspace = ci.workspace_at(ci.ROOT)
+        for path in ("tests/support/harness.rs", "tests/support/settled.rs"):
+            using = workspace.including(path)
+            # all suites share the folder, and some compile none of its files
+            self.assertLess(len(using), len(workspace.packages[ci.CLI].suites))
+            with redirect_stderr(io.StringIO()) as log:
+                [check] = [c for c in ci.impact({path}, found=ci.Slice(handed=(ci.Everything(path),)))
+                           if c.name in ci.TEST_CHECKS]
+            self.assertIn(f"all suites, run by ci.yml, because {path} can change any job", log.getvalue())
+            suite = check.command[check.command.index("--test") + 1]
+            self.assertEqual(len(check.command) - 1, check.command.index(suite))
+            self.assertIn(ci.Target(ci.CLI, suite), using)
+            self.assertLess(ci.part_timings("cli")[suite], 5)
+            found = ci.Slice(handed=(ci.Everything(path),))
+            with redirect_stderr(io.StringIO()):
+                ci.require_answer({path}, found, [check])
+                for broken in ("run_host", "run_soundness", "scope"):
+                    plan = {**ci.pr_plan(set(), full_batch=True), broken: "no"}
+                    with patch.object(ci, "pr_plan", lambda paths, full_batch=False, real=ci.pr_plan, plan=plan:
+                                      real(paths, full_batch=True) if full_batch else plan), \
+                            self.assertRaises(SystemExit):
+                        ci.require_answer({path}, found, [check])
+                with self.assertRaises(SystemExit):
+                    ci.require_answer({path}, found, [])
+                unexplained = ci.Slice(found.parts, found.handed, (ci.Unclaimed("new-tool/build.rs"),))
+                with self.assertRaises(SystemExit):
+                    ci.require_answer({path, "new-tool/build.rs"}, unexplained, [check])
+        # crates/cranelift/tests/support/source.rs stands between this file and its suites
+        self.assertIn("warpspec-cranelift",
+                      {t.package for t in workspace.including("tests/support/pipeline.rs")})
+
+    def test_script_tests_run_every_class_and_report_a_failure(self):
+        classes = ci.script_test_classes()
+        self.assertGreaterEqual(classes["test_ci_tests.FastLocal"], 8)
+        self.assertEqual(sum(classes.values()), sum(
+            len(re.findall(r"^    def test_", path.read_text(), re.M))
+            for path in (ci.ROOT / "scripts").glob("test_*.py")))
+        done = subprocess.CompletedProcess([], 0, "", "Ran 2 tests in 1s")
+        for count, code, passes in [(2, 0, True), (3, 0, False), (2, 1, False)]:
+            done.returncode = code
+            with patch.object(ci, "script_test_classes", return_value={"a.B": count}), \
+                    patch.object(ci.subprocess, "run", return_value=done), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                if passes:
+                    ci.script_tests()
+                else:
+                    with self.assertRaises(SystemExit):
+                        ci.script_tests()
+
+    def slice_plan(self, *paths):
+        with patch.object(ci, "changed_since", return_value=set(paths)), \
+                patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            ci.main(["slice-plan", *(["--base", "master"] if paths else [])])
+        return {name for name, value in (line.split("=") for line in out.getvalue().splitlines())
+                if json.loads(value)}
+
+    def test_the_slice_job_builds_only_what_the_change_can_alter(self):
+        everything, product = {"rust", "product", "grader"}, {"rust", "product"}
+        for path, needed in [
+            (None, everything), ("src/main.rs", product), ("crates/gen/src/lib.rs", product),
+            ("crates/interp/src/eval/closures.rs", product), ("build.rs", product),
+            ("tests/support/harness.rs", everything), (".cargo/config.toml", everything),
+            ("Cargo.lock", everything), ("Cargo.toml", everything), ("xtask/Cargo.lock", everything),
+            ("specs/sentinel/Live.tla", everything), ("specs/sentinel/manifest.json", everything),
+            ("xtask/src/sentinel.rs", everything), ("xtask/tests/completion_gate.rs", everything),
+            (".github/workflows/pr-fast-feedback.yml", everything),
+            ("tests/alias.rs", {"rust"}), ("tests/specs/AliasTrace.tla", {"rust"}),
+            ("README.md", set()), ("scripts/ci_timings.py", set()),
+            ("scripts/ci_tests.py", set()), (".github/workflows/ci.yml", set()),
+        ]:
+            with self.subTest(path):
+                self.assertEqual(self.slice_plan(*([path] if path else [])), needed)
+        # a file the grader's tests read, beside a change that builds the product
+        self.assertEqual(self.slice_plan("src/main.rs", "specs/completion/cases.toml"), everything)
+
+    def test_a_change_to_any_crate_xtask_builds_from_tests_the_grader(self):
+        """The crates come from cargo, which checks the planner's own reading of the manifests"""
+        links = {}
+        for manifest in ("Cargo.toml", "xtask/Cargo.toml"):
+            graph = json.loads(subprocess.run(
+                ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+                 "--manifest-path", manifest],
+                cwd=ci.ROOT, check=True, capture_output=True, text=True).stdout)
+            links |= {Path(p["manifest_path"]).parent: {
+                Path(d["path"]) for d in p["dependencies"]
+                if d.get("path") and d["kind"] != "dev" and not d["optional"]} for p in graph["packages"]}
+        homes, stack = set(), [ci.ROOT / "xtask"]
+        while stack:
+            if (home := stack.pop()) not in homes:
+                homes.add(home)
+                stack += links[home]
+        self.assertGreater(len(homes), 5)
+        for home in homes:
+            with self.subTest(home.name):
+                self.assertIn("grader", self.slice_plan(f"{home.relative_to(ci.ROOT)}/src/lib.rs"))
+
+    def test_no_check_runs_a_fixed_test_in_place_of_the_edited_ones(self):
+        for path in ("tests/check.rs", "tests/tlc.rs", "crates/gen/src/pipeline/specialize.rs",
+                     "crates/interp/src/eval/closures.rs"):
+            with redirect_stderr(io.StringIO()):
+                tests = [c.command for c in ci.impact({path}) if c.name == "test"]
+            self.assertEqual(len(tests), 1, path)
+            self.assertNotIn("--", tests[0], path)
 
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
@@ -115,19 +253,28 @@ class FastLocal(unittest.TestCase):
             "crates/interp/src/eval/closures.rs", "tests/soundness_audit/lazy_apply/stored.rs",
             "crates/host/tests/chaos.rs", "tests/soundness_audit/membership.rs", "scripts/check.py",
         }))
-        self.assertEqual([c.name for c in checks[:3]], ["scripts", "check-arch", "check-internal-ids"])
+        names = [c.name for c in checks]
+        self.assertEqual(names[0], "scripts")
+        # a test that can fail answers before the repository rules and clippy
+        self.assertLess(max(i for i, n in enumerate(names) if n in {"test", "audit"}),
+                        min(i for i, n in enumerate(names) if n in {"check-arch", "clippy"}))
         self.assertEqual([c.owner for c in checks if c.name == "clippy"],
                          ["crates/gen", "crates/host/tests/chaos", "crates/interp", "tests/soundness_audit"])
         tests = [c.command for c in checks if c.name == "test"]
         self.assertEqual([cmd[cmd.index("-p") + 1:] for cmd in tests], [
-            ("warpspec-gen", "--lib", "--", "pipeline::specialize::"),
-            ("warpspec-host", "--test", "chaos", "--features", "lean", "--"),
-            ("warpspec-interp", "--lib", "--", "eval::", "closure"),
+            ("warpspec-gen", "--lib"),
+            ("warpspec-host", "--test", "chaos", "--features", "lean"),
+            ("warpspec-interp", "--lib"),
         ])
         self.assertEqual([c.command[2:] for c in checks if c.name == "audit"],
                          [("audit-modules", "lazy_apply", "membership")])
         self.assertIn("gpu-ratchet", [c.name for c in checks])
         self.assertIn("metamorphic-ratchet", [c.name for c in checks])
+        # a file that reaches every job must not hide the contracts of the source beside it
+        wide = {c.name for c in ci.impact({"docs/schema/check-v1.json", "crates/gen/src/act.rs"})}
+        self.assertLessEqual({"gpu-ratchet", "refusal-ratchet", "metamorphic-ratchet"}, wide)
+        script = {c.name for c in ci.impact({"scripts/ci_tests.py"})}
+        self.assertFalse({name for name in script if name.endswith("-ratchet")})
         quick = list(ci.impact({
             "crates/host/tests/model_abi.rs",
             "crates/gen/src/pipeline/specialize.rs",
@@ -152,7 +299,7 @@ class FastLocal(unittest.TestCase):
             for name in ("staged", "unstaged", "changed"):
                 (ci.ROOT / name).write_text("before")
             ci.git("add", ".")
-            commit = ("-c", "user.name=Praveen Perera", "-c", "user.email=praveen@avencera.com",
+            commit = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                       "commit", "--no-gpg-sign", "-qm")
             ci.git(*commit, "Add inputs")
             base = ci.head_commit()
@@ -949,7 +1096,9 @@ class RustcComparison(unittest.TestCase):
                        constant + 'fn run(cmd: &mut Command) { cmd.env(Self::ENGINES, "1"); }\n',
                        f'fn on() {{ unsafe {{ env::set_var("{ci.TEST_RUSTC}", "1") }} }}\n',
                        f'const SCRIPT: &str = "[ \\"${ci.TEST_RUSTC}\\" = 1 ] || exit 1";\n',
-                       f"/// Sets `{ci.TEST_RUSTC}=1`\nfn run() {{}}\n"):
+                       f"/// Sets `{ci.TEST_RUSTC}=1`\nfn run() {{}}\n",
+                       "/// Goes through `harness::test_rustc_enabled`\nfn run() {}\n",
+                       'const CALL: &str = r#"harness::test_rustc_enabled() "#;\n'):
             self.assertEqual(self.gated_with(source), frozenset(), source)
 
     def test_every_reader_has_a_job_that_turns_the_comparison_on(self):
