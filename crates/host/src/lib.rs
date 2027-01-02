@@ -1202,7 +1202,11 @@ mod tests {
             "runner_stop": wire,
         }))
         .expect("recount_limit runner summary");
-        assert_eq!(summary.status, warpspec_abi::wire::RunnerStatus::RecountLimit);
+        assert!(
+            matches!(summary.status, warpspec_abi::wire::RunnerStatus::RecountLimit),
+            "{:?}",
+            summary.status
+        );
         assert_eq!(summary.exit_code(), 1);
         assert!(summary.cutoff.is_none());
         assert!(summary.totals.is_none());
