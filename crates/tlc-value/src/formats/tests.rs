@@ -292,6 +292,10 @@ fn java_format_handles_alias_specifiers_and_refuses_bad_ones() {
             java_format(bad, &ps)
         );
     }
+    assert_eq!(
+        java_format("%70000s", &ps).unwrap(),
+        format!("{}a", " ".repeat(69_999))
+    );
     assert!(matches!(
         java_format("%1048577s", &ps),
         Err(Fault::Unsupported(_))
