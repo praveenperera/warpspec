@@ -6,11 +6,11 @@ use warpspec_sema::hir::VarId;
 
 use super::super::rep::{Kind, MAX_UNIVERSE, Rep, Universes};
 use super::super::stop::{LR, bug};
-use super::Field;
 use super::coding::{EnumValues, bit, konst};
 use super::write::all_fit;
+use super::{Field, Length};
 use crate::pipeline::control::Polling;
-use crate::pipeline::schema::Placement;
+use crate::pipeline::schema::{Placement, length_width};
 use crate::pipeline::types::{DeclineReason, VarRepr, Width};
 
 pub(super) fn limit(var: VarId, why: impl Into<String>) -> DeclineReason {
@@ -215,11 +215,18 @@ impl Fields<'_> {
                     range: self.elements(range, bits)?,
                 }
             }
-            VarRepr::Seq { max_len, elem, .. } => {
-                let count_width =
-                    Width::try_bits_for_count(u64::from(*max_len) + 1, Some(self.var))?;
+            VarRepr::Seq {
+                max_len,
+                fixed,
+                elem,
+                ..
+            } => {
+                let width = length_width(*max_len, *fixed, Some(self.var))?;
                 Field::Seq {
-                    len: self.leaf(count_width)?,
+                    len: match self.leaf(width)? {
+                        Some(leaf) => Length::Stored(leaf),
+                        None => Length::Fixed(*max_len),
+                    },
                     elems: self.elements(elem, *max_len)?,
                 }
             }

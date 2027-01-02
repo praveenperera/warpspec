@@ -290,7 +290,7 @@ fn stated_bounds_keep_widerow_ewd998_and_lamport_mutex_compact() {
         (
             "specs/lamport_mutex/MCLamportMutex.tla",
             "specs/lamport_mutex/MCLamportMutex.cfg",
-            4u64,
+            3u64,
         ),
     ] {
         let snap = startup(
@@ -341,7 +341,8 @@ TypeOK == clock \in [1..3 -> 0..255]
         .iter()
         .find(|v| v.name == "clock")
         .unwrap();
-    assert_eq!(clock.bit_width().bits(), 11, "clock={:?}", clock.repr);
+    // three clocks up to 6, and no length: every value has three of them
+    assert_eq!(clock.bit_width().bits(), 9, "clock={:?}", clock.repr);
 }
 
 #[test]

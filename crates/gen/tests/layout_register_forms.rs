@@ -87,3 +87,44 @@ Inv == step <= 3",
         (40, 80, 4),
     );
 }
+
+/// Sequences of one length keep it where one of another length turns up late, only where a
+/// CONSTRAINT prunes it, or inside another value
+#[test]
+fn sequences_of_one_length() {
+    passes(
+        "LateShort",
+        r"VARIABLES x, n
+Init == x = <<1, 2, 3>> /\ n = 0
+Next == n < 40 /\ n' = n + 1 /\ x' = IF n = 30 THEN <<n>> ELSE x
+Inv == Len(x) > 0",
+        (41, 41, 41),
+    );
+    case(
+        "TailBreaks",
+        r"VARIABLES x, n
+Init == x = <<1, 2, 3>> /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ x' = IF n = 1 THEN Tail(x) ELSE <<x[2], x[3], x[1]>>
+Inv == x \in [1..3 -> 0..3]",
+    )
+    .compiles(violated("Inv"), (3, 3, 3));
+    case(
+        "FixedInMap",
+        r"VARIABLES x, n
+Init == x = [i \in {} |-> <<0, 0>>] /\ n = 0
+Next == n < 3 /\ n' = n + 1 /\ \E k \in 5..7 : x' = [i \in DOMAIN x \cup {k} |-> <<n, i>>]
+Inv == \A k \in DOMAIN x : Len(x[k]) = 2",
+    )
+    .compiles(End::Pass, (17, 31, 4));
+    for (name, past) in [("PrunedShort", "Tail(x)"), ("PrunedLong", "Append(x, 1)")] {
+        let body = format!(
+            r"EXTENDS Naturals, Sequences
+VARIABLES x, n
+Init == x = <<1, 2, 3>> /\ n = 0
+Next == n < 4 /\ n' = n + 1 /\ x' = IF n = 2 THEN {past} ELSE <<x[2], x[3], x[1]>>
+Con == Len(x) = 3
+Inv == TRUE"
+        );
+        Case::new(name, &body, &format!("{CFG}CONSTRAINT Con\n")).compiles(End::Pass, (3, 4, 3));
+    }
+}

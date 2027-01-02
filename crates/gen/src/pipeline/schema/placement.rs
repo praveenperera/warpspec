@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use warpspec_sema::hir::VarId;
 
-use super::repr::{HANDLE_BITS, WORD_BITS, limit};
+use super::repr::{HANDLE_BITS, WORD_BITS, length_width, limit};
 use super::sort::{VarRepr, Width};
 use crate::pipeline::admission::DeclineReason;
 
@@ -368,9 +368,16 @@ fn place_at_word_offset(
             group(vec![present, run])
         }
         VarRepr::Seq {
-            max_len: n, elem, ..
+            max_len: n,
+            fixed,
+            elem,
+            ..
+        } => {
+            let length = leaf(length_width(*n, *fixed, var)?)?;
+            let run = repeat(elem, *n, length.end, var, memo)?;
+            group(vec![length, run])
         }
-        | VarRepr::SparseSet { cap: n, elem } => {
+        VarRepr::SparseSet { cap: n, elem } => {
             let length = leaf(Width::try_bits_for_count(u64::from(*n) + 1, var)?)?;
             let run = repeat(elem, *n, length.end, var, memo)?;
             group(vec![length, run])

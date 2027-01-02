@@ -639,6 +639,7 @@ mod tests {
             h_bounds,
             Bounds::SeqLen {
                 max_len: 2,
+                fixed: false,
                 elem,
             } if matches!(*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
         ));

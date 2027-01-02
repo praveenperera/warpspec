@@ -491,6 +491,7 @@ mod tests {
             Sort::Seq(Box::new(as_list.0.clone())),
             VarRepr::Seq {
                 max_len: 1,
+                fixed: false,
                 elem: Box::new(as_list.1.clone()),
                 word_bits: Width::new(10),
             },

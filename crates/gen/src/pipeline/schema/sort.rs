@@ -102,7 +102,7 @@ impl Bounds {
     /// Whether a part is a sequence whose length some fact bounds
     pub(super) fn holds_known_length(&self) -> bool {
         match self {
-            Self::SeqLen { max_len, elem } => {
+            Self::SeqLen { max_len, elem, .. } => {
                 *max_len != super::OPEN_LEN || elem.holds_known_length()
             }
             Self::Map { range: elem, .. } | Self::SetCap { elem, .. } => elem.holds_known_length(),
@@ -128,7 +128,12 @@ pub enum Bounds {
     /// Closed finite enumeration of canonical values in TLC order
     FiniteDomain(Vec<CanonValue>),
     /// Sequence with bounded length and element bounds
-    SeqLen { max_len: u32, elem: Box<Bounds> },
+    SeqLen {
+        max_len: u32,
+        /// Every sequence has `max_len` elements
+        fixed: bool,
+        elem: Box<Bounds>,
+    },
     /// Fixed-arity tuple bounds
     Tuple(Vec<Bounds>),
     /// Fixed-field record bounds
@@ -144,6 +149,23 @@ pub enum Bounds {
     SetCap { max_len: u32, elem: Box<Bounds> },
     /// Unbounded or heterogeneous shape requiring interned handles
     Dynamic,
+}
+
+impl Bounds {
+    /// Lets every sequence be shorter than its longest
+    pub(super) fn vary_lengths(&mut self) {
+        match self {
+            Self::SeqLen { fixed, elem, .. } => {
+                *fixed = false;
+                elem.vary_lengths();
+            }
+            Self::SetCap { elem, .. } => elem.vary_lengths(),
+            Self::Tuple(parts) => parts.iter_mut().for_each(Self::vary_lengths),
+            Self::Record(fields) => fields.values_mut().for_each(Self::vary_lengths),
+            Self::Map { range, .. } => range.vary_lengths(),
+            Self::None | Self::IntRange { .. } | Self::FiniteDomain(_) | Self::Dynamic => {}
+        }
+    }
 }
 
 /// Concrete storage representation chosen once from `(Sort, Bounds, CompileOptions)`
@@ -169,6 +191,8 @@ pub enum VarRepr {
     },
     Seq {
         max_len: u32,
+        /// Every sequence has `max_len` elements, so a state stores no length
+        fixed: bool,
         elem: Box<VarRepr>,
         word_bits: Width,
     },

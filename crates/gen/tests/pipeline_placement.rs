@@ -96,6 +96,7 @@ fn nested_records_pad_only_before_a_leaf_that_does_not_fit() {
 fn sequence_length_ends_at_bit_63_and_elements_cross_words() {
     let seq = VarRepr::Seq {
         max_len: 3,
+        fixed: false,
         elem: Box::new(int(30)),
         word_bits: Width::new(30),
     };
@@ -111,6 +112,24 @@ fn sequence_length_ends_at_bit_63_and_elements_cross_words() {
             (3, 2, 0, 30, 7),
         ],
         &[(0, 3 << 61), (1, 11 | (5 << 30)), (2, 7)],
+    );
+}
+
+#[test]
+fn a_sequence_of_one_length_stores_only_its_elements() {
+    let seq = VarRepr::Seq {
+        max_len: 3,
+        fixed: true,
+        elem: Box::new(int(30)),
+        word_bits: Width::new(30),
+    };
+    let plan = Placement::of(&seq, Width::new(4), None).unwrap();
+    round_trip(
+        &plan,
+        94,
+        // the length is still the first position, which takes no bits
+        &[(1, 0, 4, 30, 11), (2, 0, 34, 30, 5), (3, 1, 0, 30, 7)],
+        &[(0, (11 << 4) | (5 << 34)), (1, 7)],
     );
 }
 

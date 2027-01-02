@@ -3,7 +3,6 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
-use warpspec_lir::build::state::read;
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
@@ -183,10 +182,7 @@ impl<'m> Ctx<'m> {
             && let Field::Seq { len, .. } = &self.l.fields[var.index()]
         {
             let state = self.states.read(*side)?;
-            return Ok(match len {
-                Some(leaf) => read(state.get(), *leaf)?,
-                None => u64v(0),
-            });
+            return Ok(len.read(&state.get())?);
         }
         let val = self.operand(f, rep)?;
         if let Rep::Seq(_, spec) = rep

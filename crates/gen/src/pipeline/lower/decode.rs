@@ -26,7 +26,7 @@ use warpspec_value::text::is_name;
 
 use super::mask;
 use super::rep::{Keys, Kind, Rep, index};
-use super::state::Field;
+use super::state::{Field, Length};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::{ExecutableSlot, U32, words_ty};
@@ -297,10 +297,16 @@ impl Decoder<'_, '_> {
                     vals,
                 })
             }
-            (Field::Seq { len, elems }, Rep::Seq(r, _)) => Ok(Lay::Sequence {
-                len: pos(*len)?,
-                elems: elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?,
-            }),
+            (Field::Seq { len, elems }, Rep::Seq(r, _)) => {
+                let elems = elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?;
+                Ok(match len {
+                    Length::Stored(leaf) => Lay::Sequence {
+                        len: pos(Some(*leaf))?,
+                        elems,
+                    },
+                    Length::Fixed(_) => Lay::Map(Map::Seq(elems)),
+                })
+            }
             (Field::Sparse { count, elems }, Rep::Members(r, _)) => {
                 // the slots are sorted among themselves, and comparing two elements may compare
                 // the strings or model values any of them holds, however deep

@@ -180,8 +180,17 @@ pub(crate) fn repr_of(
                 w,
             ))
         }
-        (Sort::Seq(s), Bounds::SeqLen { max_len, elem }) => {
+        (
+            Sort::Seq(s),
+            Bounds::SeqLen {
+                max_len,
+                fixed,
+                elem,
+            },
+        ) => {
             let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
+            // an element past a CONSTRAINT's cap has another length than the others
+            let fixed = *fixed && !opts.cap_room();
             let max_len = match *max_len {
                 OPEN_LEN => open_seq_len(ew, opts),
                 n if opts.cap_room() => n
@@ -190,11 +199,12 @@ pub(crate) fn repr_of(
                     .ok_or_else(|| limit(var))?,
                 n => n,
             };
-            let len = Width::try_bits_for_count(u64::from(max_len) + 1, var)?;
+            let len = length_width(max_len, fixed, var)?;
             let w = ew.try_mul(max_len, var)?.try_add(len, var)?;
             Ok((
                 VarRepr::Seq {
                     max_len,
+                    fixed,
                     elem: Box::new(er),
                     word_bits: ew,
                 },
@@ -253,6 +263,19 @@ pub(crate) fn repr_of(
             ))
         }
         _ => interned(),
+    }
+}
+
+/// The bits a state stores the length of a sequence of at most `max_len` elements in, none where
+/// every sequence has that many
+pub(in crate::pipeline) fn length_width(
+    max_len: u32,
+    fixed: bool,
+    var: Option<VarId>,
+) -> Result<Width, DeclineReason> {
+    match fixed {
+        true => Ok(Width::ZERO),
+        false => Width::try_bits_for_count(u64::from(max_len) + 1, var),
     }
 }
 

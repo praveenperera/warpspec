@@ -13798,7 +13798,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
 
 /// Writes `name`.tla to `dir` with a cfg of its invariant and one, `name`Ok.cfg, of none: two
 /// counters up to 2 beside functions of `lens` integers that all change with the counters'
-/// sum. Each integer packs in 32 bits, so each two take a word and the counters share one more,
+/// sum. Each integer packs in 28 bits, so each two take a word with room left for the counters,
 /// and the last word decides the invariant. TLC 2026.11.28 fails `Inv` at depth 4 on the
 /// counters' sum 3, after 7 distinct and 8 generated states, and with no invariant finishes with
 /// 9 distinct, 13 generated, depth 5
@@ -13838,7 +13838,7 @@ fn write_wide(dir: &Path, name: &str, lens: &[usize]) -> String {
 
 /// The functions that fill a state to 512 words, the most a compiled search holds
 fn words_512() -> Vec<usize> {
-    [vec![64; 15], vec![62]].concat()
+    vec![64; 16]
 }
 
 /// Models of 70 words, past the 64 the model ABI's drivers and the GPU lowerings once took,
@@ -13849,7 +13849,7 @@ fn words_512() -> Vec<usize> {
 fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
-        ("Wide70", vec![64, 64, 10], 70),
+        ("Wide70", vec![64, 64, 12], 70),
         ("Wide512", words_512(), 512),
     ];
     for (name, lens, words) in cases {

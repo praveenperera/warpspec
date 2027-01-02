@@ -1206,6 +1206,7 @@ fn a_part_that_would_span_two_words_starts_the_next() {
                     // 40-bit elements: one word each, so their stride is no element's width
                     VarRepr::Seq {
                         max_len: 3,
+                        fixed: false,
                         elem: Box::new(int(0, 40)),
                         word_bits: Width::new(40),
                     },
@@ -1739,6 +1740,66 @@ fn a_failed_view_stops_before_insertion_on_init_and_next() {
     assert_eq!(fault.raised, warpspec_abi::RaisedKind::Module);
 }
 
+const ROTATE: &str = r#"---- MODULE Rotate ----
+EXTENDS Naturals, Sequences
+CONSTANT Last
+VARIABLES q, n
+Init == q = <<1, 2, 3>> /\ n = 0
+Next == /\ n < 3
+        /\ n' = n + 1
+        /\ q' = IF n < 2 THEN <<q[2], q[3], q[1]>> ELSE SubSeq(q \o q, 1, Last)
+Inv == n < 3 \/ Len(q) = Last
+====
+"#;
+
+/// A layout that says every sequence has three elements stores no length. A longer or a shorter
+/// one stops the search, packed in the register or not, and is never read back as three
+#[test]
+fn a_length_no_state_stores_is_checked() {
+    for (bits, form) in [(2, "packed"), (40, "listed")] {
+        for (last, fixed) in [(2, true), (3, true), (4, true), (2, false), (3, false)] {
+            let what = format!("{form} {last} {fixed}");
+            let cfg = format!(
+                "CONSTANT Last = {last}\nINIT Init\nNEXT Next\nINVARIANT Inv\n\
+                 CHECK_DEADLOCK FALSE\n"
+            );
+            let vars = match (bits, fixed) {
+                (2, true) => |_: &Tree| rotated(2, true),
+                (2, false) => |_: &Tree| rotated(2, false),
+                (_, true) => |_: &Tree| rotated(40, true),
+                (_, false) => |_: &Tree| rotated(40, false),
+            };
+            let name = format!("rotate_{form}_{last}_{fixed}");
+            let ran = run(&name, ROTATE, &cfg, vars, ModelPurpose::VerdictReady);
+            let found = both(&ran);
+            if fixed && last != 3 {
+                assert_eq!(found.stop.as_deref(), Some("fault"), "{what}: {found:?}");
+                continue;
+            }
+            let (distinct, generated) = passed(&ran);
+            let want = Found {
+                distinct,
+                generated,
+                stop: None,
+            };
+            assert_eq!(found, want, "{what}");
+        }
+    }
+}
+
+fn rotated(bits: u32, fixed: bool) -> Vec<(Sort, VarRepr)> {
+    let seq = VarRepr::Seq {
+        max_len: 3,
+        fixed,
+        elem: Box::new(int(0, bits)),
+        word_bits: Width::new(bits),
+    };
+    vec![
+        (Sort::Seq(Box::new(Sort::Int)), seq),
+        (Sort::Int, int(0, 2)),
+    ]
+}
+
 const QUEUE: &str = r#"---- MODULE Queue ----
 EXTENDS Naturals, Sequences
 VARIABLES q, n
@@ -1768,6 +1829,7 @@ fn queue_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
             Sort::Seq(Box::new(Sort::Int)),
             VarRepr::Seq {
                 max_len: 3,
+                fixed: false,
                 elem: Box::new(int(0, 2)),
                 word_bits: Width::new(2),
             },
@@ -2383,6 +2445,7 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     Sort::Seq(Box::new(Sort::Int)),
                     VarRepr::Seq {
                         max_len: 2,
+                        fixed: false,
                         elem: Box::new(int(0, 1)),
                         word_bits: Width::new(1),
                     },

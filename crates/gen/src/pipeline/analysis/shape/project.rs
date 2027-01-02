@@ -89,6 +89,7 @@ impl Shapes<'_, Guessed> {
                             Sort::Seq(Box::new(elem_sort)),
                             Bounds::SeqLen {
                                 max_len,
+                                fixed: !has_mixed_seq_lens(&vs),
                                 elem: Box::new(elem_bounds),
                             },
                         )
@@ -223,6 +224,7 @@ impl Shapes<'_, Guessed> {
                     Sort::Seq(Box::new(sort)),
                     Bounds::SeqLen {
                         max_len,
+                        fixed: false,
                         elem: Box::new(bounds),
                     },
                 )
@@ -251,6 +253,7 @@ impl Shapes<'_, Guessed> {
                     Sort::Seq(Box::new(sort)),
                     Bounds::SeqLen {
                         max_len: u32::try_from(xs.len()).unwrap_or(u32::MAX),
+                        fixed: true,
                         elem: Box::new(bounds),
                     },
                 )

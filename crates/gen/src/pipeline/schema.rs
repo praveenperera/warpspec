@@ -34,6 +34,7 @@ pub use self::guess::{Guess, Guesses};
 pub(super) use self::guess::{ROW_SITE, site_of};
 pub use self::placement::{Placement, Position};
 pub use self::repr::OPEN_LEN;
+pub(super) use self::repr::length_width;
 pub(crate) use self::sort::INT_SET;
 pub use self::sort::{Bounds, Sort, VarRepr, Width};
 pub(crate) use self::stored::{
@@ -146,7 +147,7 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         }
         vars.push(Unplaced {
             capped: constrained && !opts.cap_room(),
-            ..choose(var, name, hint, &program, &opts)?
+            ..choose(var, name, hint, constrained, &program, &opts)?
         });
     }
     let schema = StateSchema::pack(&vars)?;
@@ -171,7 +172,7 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         // the VIEW's value occupies one slot past the state's variables
         Some(hint) => {
             let slot = VarId::from_index(input.program.vars.len());
-            let view = choose(slot, VIEW_SLOT, hint, &program, program.options())?;
+            let view = choose(slot, VIEW_SLOT, hint, false, &program, program.options())?;
             Some(StateSchema::pack(&[view])?)
         }
         // a run that reaches a state whose VIEW has a value then stops at it
@@ -270,11 +271,13 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
     .collect()
 }
 
-/// The storage of one variable, before it has a place
+/// The storage of one variable, before it has a place. `constrained` where a CONSTRAINT bounds its
+/// sequences
 fn choose(
     var: VarId,
     name: &str,
     hint: Hint,
+    constrained: bool,
     program: &ProgramFacts<'_, '_>,
     opts: &CompileOptions,
 ) -> Result<Unplaced, DeclineReason> {
@@ -285,6 +288,11 @@ fn choose(
     } = hint;
     let input = program.input();
     let tree = &input.startup.tree;
+    // a bound moved out past what the rounds made holds sequences of other lengths, and so may a
+    // successor the CONSTRAINT prunes
+    if proof != BoundProof::Settled || constrained {
+        bounds.vary_lengths();
+    }
     let mut whole_sequences = false;
     // change the sort with the bounds so Append operates on the handle itself
     if !input.request.target().is_gpu()

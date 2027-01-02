@@ -9,11 +9,11 @@ use super::super::mask;
 use super::super::rep::{Rep, Universes};
 use super::super::stop::LR;
 use super::super::walk::u64v;
-use super::Field;
 use super::coding::{
     Coding, Entry, Live, bit_words, expand_words, key_position, konst, named, places, unmatched,
 };
 use super::runs::packed_seq_runs;
+use super::{Field, Length};
 
 impl Field {
     /// The entry at the constant `key` of a function, record, tuple or sequence, with its
@@ -52,7 +52,10 @@ impl Field {
                 Some(Entry {
                     field: elems.get(i.checked_sub(1)?)?,
                     rep: r,
-                    live: Live::Within((*len)?, i as u64),
+                    live: match *len {
+                        Length::Stored(len) => Live::Within(len, i as u64),
+                        Length::Fixed(_) => Live::Always,
+                    },
                 })
             }
             (Field::Record(fs), Rep::Record(rs)) => {
@@ -217,7 +220,7 @@ impl Field {
                 StagedVal::tuple(vec![n, StagedVal::array(e.ty(u), parts)?])
             }
             (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
-                let n = b.share("len", raw(len)?)?;
+                let n = b.share("len", len.read(state)?)?;
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     let mut words = vec![u64v(0); pack.data_words()];
@@ -235,8 +238,10 @@ impl Field {
                             let val = f.read(b, state, e, u)?;
                             let val = b.share("elem", val)?;
                             let code = pack.elem.encode(&val)?;
-                            let live =
-                                StagedVal::select(u64v(j as u64).lt(n.clone())?, code, u64v(0))?;
+                            let live = match len.holds(&n, j)? {
+                                Some(held) => StagedVal::select(held, code, u64v(0))?,
+                                None => code,
+                            };
                             let w = j / pack.per_word as usize;
                             let off =
                                 (j % pack.per_word as usize) as u64 * u64::from(pack.elem_bits);
@@ -260,11 +265,13 @@ impl Field {
                     for j in 0..spec.cap as usize {
                         parts.push(match elems.get(j) {
                             // a slot past the length reads as the zero its register form pads with
-                            Some(f) => StagedVal::select(
-                                StagedVal::u64(j as u64).lt(n.clone())?,
-                                f.read(b, state, e, u)?,
-                                e.zero(u)?,
-                            )?,
+                            Some(f) => {
+                                let x = f.read(b, state, e, u)?;
+                                match len.holds(&n, j)? {
+                                    Some(held) => StagedVal::select(held, x, e.zero(u)?)?,
+                                    None => x,
+                                }
+                            }
                             None => e.zero(u)?,
                         });
                     }

@@ -183,7 +183,7 @@ fn lost(bounds: &Bounds, repr: &VarRepr, at: &mut Vec<Part>, out: &mut Vec<Loss>
             max: *max,
         },
         (
-            Bounds::SeqLen { max_len, elem },
+            Bounds::SeqLen { max_len, elem, .. },
             VarRepr::Seq {
                 max_len: room,
                 elem: r,

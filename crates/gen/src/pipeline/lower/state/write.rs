@@ -11,9 +11,9 @@ use super::super::mask::Bits;
 use super::super::rep::{MAX_UNIVERSE, Rep, Universes, bit_mask, graph, index};
 use super::super::stop::{LR, carry};
 use super::super::walk::u64v;
-use super::Field;
 use super::coding::{Coding, encode_mask, key_position, konst, named, places, unmatched};
 use super::runs::packed_seq_runs;
+use super::{Field, Length};
 
 impl Field {
     /// Whether the register value `v` (a pure expression) has this part's packed form
@@ -131,11 +131,11 @@ impl Field {
                 }
                 all
             }
-            (Field::Seq { elems, .. }, Rep::Seq(e, spec)) => {
+            (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     let n = b.share("len", pack.len(v)?)?;
-                    let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
+                    let mut all = len.fits(&n, elems.len())?;
                     if packed_seq_runs(elems, e, pack, u).is_none() {
                         for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
                             let at = pack.get_const(b, v, j)?;
@@ -147,7 +147,7 @@ impl Field {
                     all
                 } else {
                     let n = b.share("len", v.clone().field(0)?)?;
-                    let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
+                    let mut all = len.fits(&n, elems.len())?;
                     for (j, f) in elems.iter().enumerate() {
                         let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                         let past = StagedVal::u64(j as u64).ge(n.clone())?;
@@ -293,8 +293,8 @@ impl Field {
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     let n = b.share("len", pack.len(&v)?)?;
-                    if let Some(l) = len {
-                        write(b, place.clone(), *l, n.clone())?;
+                    if let Some(l) = len.leaf() {
+                        write(b, place.clone(), l, n.clone())?;
                     }
                     if let Some(runs) = packed_seq_runs(elems, e, pack, u) {
                         for run in runs {
@@ -314,9 +314,14 @@ impl Field {
                             f.clear(b, place)?;
                             continue;
                         }
+                        let Some(held) = len.holds(&n, j)? else {
+                            let at = pack.get_const(b, &v, j)?;
+                            f.store(b, place, at, e, u)?;
+                            continue;
+                        };
                         carry(|k| {
                             b.if_else(
-                                StagedVal::u64(j as u64).lt(n.clone())?,
+                                held,
                                 |b| {
                                     let at = pack.get_const(b, &v, j)?;
                                     k.hold(f.store(b, place, at, e, u))
@@ -328,14 +333,18 @@ impl Field {
                     Ok(())
                 } else {
                     let n = b.share("len", v.clone().field(0)?)?;
-                    if let Some(l) = len {
-                        write(b, place.clone(), *l, n.clone())?;
+                    if let Some(l) = len.leaf() {
+                        write(b, place.clone(), l, n.clone())?;
                     }
                     for (j, f) in elems.iter().enumerate() {
                         let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
+                        let Some(held) = len.holds(&n, j)? else {
+                            f.store(b, place, at, e, u)?;
+                            continue;
+                        };
                         carry(|k| {
                             b.if_else(
-                                StagedVal::u64(j as u64).lt(n.clone())?,
+                                held,
                                 |b| k.hold(f.store(b, place, at, e, u)),
                                 |b| f.clear(b, place),
                             )
@@ -467,7 +476,13 @@ impl Field {
                 if xs.len() > elems.len() {
                     return Err(format!("{v} is longer than the variable's capacity"));
                 }
-                put(out, len, xs.len() as u64);
+                match len {
+                    Length::Stored(leaf) => put(out, &Some(*leaf), xs.len() as u64),
+                    Length::Fixed(n) if xs.len() == *n as usize => {}
+                    Length::Fixed(n) => {
+                        return Err(format!("{v} has not the {n} elements every state's has"));
+                    }
+                }
                 elems
                     .iter()
                     .zip(xs)

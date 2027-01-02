@@ -558,6 +558,15 @@ impl<'a> Infer<'a, '_> {
         }
         let env = self.bind(binds, cx, site);
         let val = self.eval(body, Cx { env, ..cx });
+        let fixed = binds.iter().all(|b| {
+            let set = self.eval(&b.set, cx);
+            self.s.known(set).is_some()
+        });
+        let keys = self.keys(binds, cx);
+        if fixed && let Some(keys) = keys {
+            let vals = vec![val; keys.len()];
+            return self.s.function(keys, vals);
+        }
         if let [b] = binds
             && let ExprKind::Builtin(BuiltinId::Range, ends) = &b.set.kind
             && let [lo, hi] = ends.as_slice()
@@ -570,15 +579,7 @@ impl<'a> Infer<'a, '_> {
                 len: len.map(|n| u32::try_from(n.max(0)).unwrap_or(u32::MAX)),
             });
         }
-        let fixed = binds.iter().all(|b| {
-            let set = self.eval(&b.set, cx);
-            self.s.known(set).is_some()
-        });
-        match self.keys(binds, cx) {
-            Some(keys) if fixed => {
-                let vals = vec![val; keys.len()];
-                self.s.function(keys, vals)
-            }
+        match keys {
             Some(keys) => self.s.map(keys, val),
             None => Shapes::DYNAMIC,
         }

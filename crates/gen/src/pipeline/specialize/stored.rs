@@ -393,6 +393,16 @@ impl Spec<'_> {
                 let elem = self.stored(elem);
                 self.shapes.set(elem, Some(*cap))
             }
+            VarRepr::Seq {
+                max_len,
+                fixed: true,
+                elem,
+                ..
+            } => {
+                let elem = self.stored(elem);
+                self.shapes
+                    .add(Shape::Tuple(vec![elem; *max_len as usize].into()))
+            }
             VarRepr::Seq { max_len, elem, .. } => {
                 let elem = self.stored(elem);
                 self.shapes.add(Shape::Seq {

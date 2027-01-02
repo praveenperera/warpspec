@@ -573,6 +573,7 @@ mod tests {
     fn layouts_bound_each_sequence_at_the_sort_of_its_place() {
         let ints = |max_len, min, max| VarRepr::Seq {
             max_len,
+            fixed: false,
             word_bits: Width::new(3),
             elem: Box::new(VarRepr::Int {
                 min,

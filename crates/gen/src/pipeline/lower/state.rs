@@ -75,7 +75,7 @@ pub enum Field {
     },
     /// The length, then one slot per position up to the capacity
     Seq {
-        len: Option<Leaf>,
+        len: Length,
         elems: Vec<Field>,
     },
     /// The member count, then the members in TLC's order, one slot each up to the capacity
@@ -83,6 +83,47 @@ pub enum Field {
         count: Option<Leaf>,
         elems: Vec<Field>,
     },
+}
+
+/// How many elements a packed sequence has
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Length {
+    Stored(Leaf),
+    /// Every sequence of this field has this many, so no state stores it
+    Fixed(u32),
+}
+
+impl Length {
+    pub fn leaf(self) -> Option<Leaf> {
+        match self {
+            Self::Stored(leaf) => Some(leaf),
+            Self::Fixed(_) => None,
+        }
+    }
+
+    /// The length in `state`
+    pub fn read(self, state: &StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::Stored(leaf) => read(state.clone(), leaf),
+            Self::Fixed(n) => Ok(StagedVal::u64(n.into())),
+        }
+    }
+
+    /// Whether a sequence of length `n` has an element at `j`, none where every one has
+    fn holds(self, n: &StagedVal, j: usize) -> BuildResult<Option<StagedVal>> {
+        match self {
+            Self::Fixed(len) if j < len as usize => Ok(None),
+            Self::Stored(_) | Self::Fixed(_) => StagedVal::u64(j as u64).lt(n.clone()).map(Some),
+        }
+    }
+
+    /// Whether the field holds a sequence of length `n`, whose elements have `slots` places
+    fn fits(self, n: &StagedVal, slots: usize) -> BuildResult<StagedVal> {
+        match self {
+            Self::Stored(_) => n.clone().le(StagedVal::u64(slots as u64)),
+            Self::Fixed(len) => n.clone().eq(StagedVal::u64(len.into())),
+        }
+    }
 }
 
 impl Field {
@@ -141,9 +182,12 @@ impl Field {
                 range: elems,
                 ..
             }
-            | Field::Seq { len: n, elems }
             | Field::Sparse { count: n, elems } => {
                 n.map_or(Ok(()), &mut *f)?;
+                elems.iter().try_for_each(|x| x.each_leaf(f))
+            }
+            Field::Seq { len, elems } => {
+                len.leaf().map_or(Ok(()), &mut *f)?;
                 elems.iter().try_for_each(|x| x.each_leaf(f))
             }
         }
@@ -174,9 +218,11 @@ impl Field {
                 range: elems,
                 ..
             }
-            | Field::Seq { len: n, elems }
             | Field::Sparse { count: n, elems } => {
                 usize::from(n.is_some()) + elems.iter().map(Field::leaves).sum::<usize>()
+            }
+            Field::Seq { len, elems } => {
+                usize::from(len.leaf().is_some()) + elems.iter().map(Field::leaves).sum::<usize>()
             }
         }
     }
@@ -188,7 +234,7 @@ impl Field {
                 if let Some(id) = spec.pack
                     && let Some(runs) = packed_seq_runs(elems, e, u.seq_pack(id), u)
                 {
-                    return usize::from(len.is_some()) + runs.len();
+                    return usize::from(len.leaf().is_some()) + runs.len();
                 }
                 self.leaves()
             }
