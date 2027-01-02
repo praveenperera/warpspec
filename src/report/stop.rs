@@ -166,7 +166,14 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
         None => (why, StopCause::Other),
     };
     let tag = StopTag::Declined;
-    publish(output, tag, &message, output.hint, startup, cause)
+    publish(
+        output,
+        tag,
+        &message,
+        output.hint.as_deref(),
+        startup,
+        cause,
+    )
 }
 
 pub(super) fn encoding(
@@ -221,11 +228,14 @@ pub(super) fn checks(
 fn unsupported(output: &Output) -> (StopTag, Option<&str>) {
     match output.stage {
         // no engine was asked yet, so the refusal is of the spec, as a compiler's is
-        Stage::Startup => (StopTag::Declined, output.hint),
+        Stage::Startup => (StopTag::Declined, output.hint.as_deref()),
         Stage::Options | Stage::Search => {
             match output.decline.as_ref().filter(|d| d.is_refused()) {
                 Some(decline) => (decline.stop_tag(), decline.hint()),
-                None => (StopTag::Reason(StopDisposition::Unsupported), output.hint),
+                None => (
+                    StopTag::Reason(StopDisposition::Unsupported),
+                    output.hint.as_deref(),
+                ),
             }
         }
     }
@@ -241,7 +251,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopCause::Config { fault, warned },
         )
     };
-    let mut hint = output.hint;
+    let mut hint = output.hint.as_deref();
     let (tag, cause) = match stop {
         Stop::Startup {
             stop,

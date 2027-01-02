@@ -50,7 +50,8 @@ use warpspec_interp::{
     SourceDeps, Stop,
 };
 
-use crate::dispatch::plan::{MayInterpret, NeedsCompiled, Room, Unprobed};
+use crate::dispatch::plan::{MayInterpret, NeedsCompiled, Unprobed};
+use crate::dispatch::room::Room;
 use crate::dispatch::{CheckEffects, Path};
 use crate::report::{
     self, CompareCounts, CompareMismatch, CompareReport, CompareStatus, CompileDeadline,

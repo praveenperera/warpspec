@@ -9,7 +9,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::{CacheLimit, CudaBackend, parse_bytes, parse_limit};
-use crate::dispatch::tier0::RacePolicy;
+use crate::dispatch::{room::StorageOption, tier0::RacePolicy};
 
 /// A variable of the environment a check reads
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,8 +135,12 @@ pub(crate) enum Note {
     Unbudgeted(Invalid),
     /// The setting changes nothing in this version
     Retired(Setting),
-    /// The interpreter searched, whose state graph stays in memory
-    GraphInMemory(GraphBudget),
+    /// The interpreter searched, which keeps whole states in memory where a compiled search
+    /// writes files past the budget of this option
+    Unspilled(StorageOption),
+    /// The interpreter searched without the budget of [`Setting::LiveSpillRam`], as its state
+    /// graph stays in memory
+    GraphInMemory,
 }
 
 impl fmt::Display for Note {
@@ -151,16 +155,16 @@ impl fmt::Display for Note {
                 "{} has no effect any more: every compiled search runs inside warpspec",
                 setting.name()
             ),
-            Self::GraphInMemory(budget) => {
-                let name = match budget {
-                    GraphBudget::Spill => "--spill",
-                    GraphBudget::Environment => Setting::LiveSpillRam.name(),
-                };
-                write!(
-                    f,
-                    "{name} had no effect: the interpreter searched, which keeps the state graph in memory"
-                )
-            }
+            Self::Unspilled(option) => write!(
+                f,
+                "{} wrote no file: the interpreter searched, which keeps whole states in memory",
+                option.flag()
+            ),
+            Self::GraphInMemory => write!(
+                f,
+                "{} had no effect: the interpreter searched, which keeps the state graph in memory",
+                Setting::LiveSpillRam.name()
+            ),
         }
     }
 }

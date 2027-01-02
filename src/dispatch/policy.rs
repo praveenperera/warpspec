@@ -36,10 +36,14 @@ pub(super) fn interpret(
     if let Err(stop) = &searched
         && let Some(hint) = room.hint(stop)
     {
-        output.hint = Some(hint);
+        output.hint = Some(hint.into());
     }
     let (run, exit) = searched?;
-    Ok(Completion::finished(run.finish(exit)?))
+    let evidence = report::SearchEvidence {
+        peak_growth: run.peak_growth(),
+        ..Default::default()
+    };
+    Ok(Completion::searched(run.finish(exit)?, evidence))
 }
 
 /// Searches with the interpreter as the only engine the check may use, which stops where the

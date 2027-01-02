@@ -26,6 +26,7 @@ is published, and `src/cache.rs` holds compiled code between checks.
 | Rule | Owner |
 | --- | --- |
 | Whether the options leave the interpreter able to search | `MayInterpret` in `src/dispatch/plan.rs` |
+| How much the storage options let a search keep | `Room` in `src/dispatch/room.rs` |
 | Whether the options admit a probe | `Plan::probes` in `src/dispatch/plan.rs` |
 | Who answers after a compiled attempt | `Policy::decide` in `src/dispatch/policy.rs` |
 | What a check does once the compiler declines | `Policy::after_decline` in `src/dispatch/policy.rs` |

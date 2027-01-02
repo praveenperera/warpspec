@@ -379,7 +379,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             }
         }
         if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
-            self.output.hint = Some("Increase --slots or use a growing table");
+            self.output.hint = Some("Increase --slots or use a growing table".into());
         }
         let reason = claim_decline(self.engine(), reason, self.output)?;
         let reason = name_symmetry(&self.ready, reason);

@@ -19,7 +19,7 @@ mod simulate;
 mod stop;
 mod totals;
 pub(crate) mod transcript;
-use crate::dispatch::{CheckEffects, Path};
+use crate::dispatch::{CheckEffects, Path, room::Room};
 
 use crate::progress::{self, Deepening, Human, Reporter};
 use crate::request::settings::{GraphBudget, Note};
@@ -31,6 +31,7 @@ pub(crate) use render::tlc;
 use render::{Finished, Render, json::Json, text::Text, tlc::Tlc};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
@@ -52,6 +53,8 @@ pub(crate) struct SearchEvidence {
     pub(crate) index: Option<VisitedIndex>,
     pub(crate) liveness: Option<LivenessStats>,
     pub(crate) checkpoint: Option<CheckpointReport>,
+    /// The most resident memory the interpreter added, where the system tells it
+    pub(crate) peak_growth: Option<u64>,
 }
 
 /// What a check came to. Only an answer carries what its search found, and only
@@ -187,7 +190,7 @@ pub(crate) struct Output {
     pub(crate) dfid: Option<Dfid>,
     /// The levels a depth-first search started, once its live reports ended
     deepened: Vec<Deepening>,
-    pub(crate) hint: Option<&'static str>,
+    pub(crate) hint: Option<Cow<'static, str>>,
     /// The state dump the search writes beside its destination
     state_dump: Option<Staged>,
     /// Held from the first file the check writes for its own output until its report is done,
@@ -205,6 +208,8 @@ pub(crate) struct Output {
     /// The budget the options give a temporal check's state graph, which only a compiled
     /// search keeps
     pub(crate) graph_budget: Option<GraphBudget>,
+    /// How much the storage options let the search keep
+    pub(crate) room: Room,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -518,16 +523,22 @@ impl Output {
         !self.json && (!self.quiet || self.tlc.is_some())
     }
 
-    /// The budget of a temporal check's state graph, where the interpreter searched without it
+    /// The budget past which a compiled search writes files, where the interpreter searched
+    /// without them
     fn unspilled(&self) -> Option<Note> {
         let started = self.path.as_ref()?;
         let interpreted = match started.path {
             Path::Interpreter | Path::Fallback(_) => true,
             Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_) => false,
         };
-        self.graph_budget
-            .filter(|_| interpreted)
-            .map(Note::GraphInMemory)
+        if !interpreted {
+            return None;
+        }
+        let graph = || match self.graph_budget? {
+            GraphBudget::Environment => Some(Note::GraphInMemory),
+            GraphBudget::Spill => None,
+        };
+        self.room.spills_for().map(Note::Unspilled).or_else(graph)
     }
 
     /// Ends the live reports, so nothing they show comes after the answer begins
@@ -625,6 +636,7 @@ impl Output {
             progress_interval: r.settings.progress_interval,
             settings: r.settings.notes.clone(),
             graph_budget: None,
+            room: Room::default(),
         }
     }
 

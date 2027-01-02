@@ -191,6 +191,39 @@
       "type": ["object", "null"],
       "description": "The runner summary for debugging. A stopped check sets this field to null. The summary format can change."
     },
+    "storage": {
+      "type": "object",
+      "description": "How the search that gave the answer kept its states, where an option such as `--compact`, `--spill`, `--auto-ram`, `--slots` or `--frontier` says how much it may keep. Absent without such an option and on a stopped report",
+      "required": ["keeps", "limits", "peak_growth"],
+      "properties": {
+        "keeps": {
+          "enum": ["whole_states", "nothing", "bitmap", "narrow", "wide", "compact", "spill"],
+          "description": "whole_states: the interpreter's states, which stay in memory; nothing: the check needed no search; any other: the index of a compiled search, as `runner.index.kind`"
+        },
+        "limits": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["option", "counts", "most"],
+            "properties": {
+              "option": { "enum": ["--slots", "--compact", "--frontier", "--spill", "--spill-ram", "--auto-ram"] },
+              "counts": {
+                "enum": ["states", "level_states", "expansion_states", "bytes"],
+                "description": "states: of the whole search; level_states: new states of one level; expansion_states: new states one state steps to; bytes: resident memory"
+              },
+              "most": {
+                "type": "integer", "minimum": 0,
+                "description": "The most the engine that answered may keep. The interpreter may add at least 64 MiB, and a compiled search writes files past its bytes"
+              }
+            }
+          }
+        },
+        "peak_growth": {
+          "type": ["integer", "null"], "minimum": 0,
+          "description": "The most resident memory in bytes the interpreter's search added. Null for a compiled search, for tier 0's probe and where the system does not tell it"
+        }
+      }
+    },
     "alias": {
       "type": "object",
       "required": ["name", "error", "warnings"],
@@ -355,6 +388,7 @@
         "checkpoint": { "type": "null" },
         "cache": { "type": "null" },
         "runner": { "type": "null" },
+        "storage": false,
         "trace_rebuild": false,
         "failures_before_stop": false,
         "error_before_stop": false,

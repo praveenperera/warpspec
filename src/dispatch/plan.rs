@@ -3,6 +3,7 @@
 //!
 //! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
 //! interpreter holds the decision made here rather than one of its own
+use super::room::{Room, StorageOption};
 use super::{Route, tier0::Alone};
 use crate::request::settings::{GraphBudget, LiveSpillRam};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
@@ -35,105 +36,6 @@ pub(super) fn tlc_flag(flag: &'static str) -> &'static str {
         "--checkpoint-interval" => "-checkpoint",
         "--dump-dot" | "--dump-states" => "-dump",
         _ => flag.strip_prefix('-').unwrap_or(flag),
-    }
-}
-
-/// The options that make a compiled search keep its states another way than the interpreter
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StorageOption {
-    Compact,
-    Frontier,
-    /// `--spill` with no `--spill-ram`
-    Spill,
-    SpillRam,
-    AutoRam,
-}
-
-/// The least resident memory an option that states bytes holds the interpreter to. Every engine
-/// takes 20 to 37 MiB before it keeps a state, so `--spill-ram 0` would admit no search
-const FLOOR: u64 = 64 << 20;
-
-/// What the options let the interpreter keep where it answers in a compiled search's place
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Room {
-    limits: interp::Room,
-    /// The option that set the bytes
-    bytes_by: Option<StorageOption>,
-}
-
-impl Room {
-    /// The room `storage` leaves. A compact set that spills has no size of its own
-    fn of(storage: &Storage) -> Self {
-        let spills = matches!(storage.memory, Memory::Spill { .. });
-        let (compact, slots) = match (storage.table, spills) {
-            (Keys::Compact(buckets), false) => (
-                Some(buckets.capacity()),
-                storage.slots.map(interp::Slots::Level),
-            ),
-            (Keys::Compact(_), true) => (None, storage.slots.map(interp::Slots::Expansion)),
-            (Keys::Automatic | Keys::Exact | Keys::Wide, _) => {
-                (None, storage.slots.map(interp::Slots::Search))
-            }
-        };
-        let bytes = match storage.memory {
-            Memory::Automatic => None,
-            Memory::AutoRam(ram) => Some((ram, StorageOption::AutoRam)),
-            Memory::Spill { ram: Some(ram), .. } => Some((ram, StorageOption::SpillRam)),
-            Memory::Spill { ram: None, .. } => MemorySnapshot::capture()
-                .half()
-                .map(|half| (half, StorageOption::Spill)),
-        };
-        Self {
-            limits: interp::Room {
-                slots,
-                compact,
-                frontier: storage.frontier,
-                growth: bytes.map(|(asked, _)| asked.max(FLOOR)),
-            },
-            bytes_by: bytes.map(|(_, by)| by),
-        }
-    }
-
-    pub(crate) fn limits(self) -> interp::Room {
-        self.limits
-    }
-
-    /// What lets the search go on that stopped with `stop` at the end of this room
-    pub(super) fn hint(self, stop: &Stop) -> Option<&'static str> {
-        match stop {
-            Stop::Startup { stop, .. } => self.hint(stop),
-            Stop::Full(CapacityKind::TableFull, _) => Some("Raise --slots N."),
-            Stop::Full(CapacityKind::CompactSetFull, _) => Some(
-                "Raise --compact BUCKETS. The interpreter keeps whole states, as many as the \
-                 buckets would hold.",
-            ),
-            Stop::Full(CapacityKind::FrontierFull, _) => Some("Raise --frontier N."),
-            Stop::Memory(_) => match self.bytes_by? {
-                StorageOption::AutoRam => Some(
-                    "The interpreter keeps whole states in memory and writes no file. Raise \
-                     --auto-ram BYTES.",
-                ),
-                StorageOption::Spill | StorageOption::SpillRam => Some(
-                    "The interpreter keeps whole states in memory and writes no file. Raise \
-                     --spill-ram BYTES.",
-                ),
-                StorageOption::Compact | StorageOption::Frontier => None,
-            },
-            Stop::Full(CapacityKind::FrontierOverflow | CapacityKind::CandidateOverflow, _)
-            | Stop::Limit(_)
-            | Stop::MaybeEval(_)
-            | Stop::Unsupported(_)
-            | Stop::Fault(_)
-            | Stop::InvariantLevel { .. }
-            | Stop::Tautology
-            | Stop::Spec(_)
-            | Stop::NumberTooBig { .. }
-            | Stop::OversizedCfgSet(_)
-            | Stop::Config(_)
-            | Stop::ConfigFile(..)
-            | Stop::MissingNext
-            | Stop::ConstantCheck { .. } => None,
-        }
     }
 }
 
@@ -290,7 +192,7 @@ pub(super) struct Plan {
     /// The option that bars the interpreter whatever the spec
     pub(super) barred: Option<NeedsCompiled>,
     pub(super) live_spill_ram: LiveSpillRam,
-    /// What the options let the interpreter keep
+    /// How much the options let a search keep
     pub(super) room: Room,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,

@@ -53,6 +53,7 @@ mod attempt;
 mod overflow;
 mod plan;
 pub(crate) mod policy;
+pub(crate) mod room;
 use attempt::execute;
 use overflow::{InvariantOverflow, invariant_overflow, stats_at};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
@@ -128,6 +129,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         }
     }
     r.options.dfid = plan.depth;
+    output.room = plan.room;
     r.options.continue_search = matches!(r.mode, Mode::Continue);
     if r.options.continue_search
         && let Backend::Gpu { cuda } = r.backend
@@ -217,7 +219,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));
                 if !matches!(r.backend, Backend::Gpu { .. }) && depth.is_some() {
                     if ready.has_liveness() {
-                        output.hint = Some("Use --skip-liveness to check only safety properties");
+                        output.hint =
+                            Some("Use --skip-liveness to check only safety properties".into());
                     }
                     ready.admit_dfid()?;
                 }

@@ -1945,3 +1945,74 @@ fn compare_both_agreed_and_mismatch_reports_match_the_schema() {
         "{mismatch:#}"
     );
 }
+
+/// Under a storage option a report says how the search that gave the answer kept its states and
+/// within what: the interpreter's whole states with the memory they took, a compiled search's
+/// index, or nothing where startup settled the check. Without an option, and on a stopped
+/// report, there is no `storage`
+#[test]
+fn storage_reports_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let steps = |effect: &str| {
+        format!(
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0{effect}\n\
+             Next == x < 3 /\\ x' = x + 1"
+        )
+    };
+    let printing = write_model(dir.path(), "Printing", &steps(" /\\ PrintT(0)"), cfg);
+    let silent = write_model(dir.path(), "Silent", &steps(""), cfg);
+    let run = |[spec, cfg]: &[String; 2], extra: &[&str], exit, result| {
+        let args = [&[spec.as_str(), cfg, "--cpu"], extra].concat();
+        check(&v, &args, exit, result)
+    };
+    let limit = |option: &str, counts: &str, most: u64| serde_json::json!({"option":option, "counts":counts, "most":most});
+    let unspilled = |report: &Value| {
+        let notes = report["notes"].as_array().expect("notes");
+        let wrote_none = |n: &&Value| n.as_str().is_some_and(|n| n.contains("wrote no file"));
+        notes.iter().filter(wrote_none).count()
+    };
+
+    let compact = ["--compact", "64", "--slots", "8"];
+    let states = [
+        limit("--compact", "states", 512),
+        limit("--slots", "level_states", 8),
+    ];
+    let bytes = ["--spill", spill, "--spill-ram", "1M", "--frontier", "8"];
+    let whole = run(&printing, &compact, 0, "ok");
+    assert_eq!(whole["storage"]["keeps"], "whole_states", "{whole:#}");
+    assert_eq!(whole["storage"]["limits"], serde_json::json!(states));
+    assert_eq!(unspilled(&whole), 0, "{whole:#}");
+    if cfg!(target_os = "linux") {
+        assert!(whole["storage"]["peak_growth"].is_u64(), "{whole:#}");
+    }
+    let whole = run(&printing, &bytes, 0, "ok");
+    let limits = |most| {
+        serde_json::json!([
+            limit("--frontier", "level_states", 8),
+            limit("--spill-ram", "bytes", most)
+        ])
+    };
+    assert_eq!(whole["storage"]["limits"], limits(64 << 20), "{whole:#}");
+    assert_eq!(unspilled(&whole), 1, "{whole:#}");
+
+    let keys = run(&silent, &compact, 0, "ok");
+    assert_eq!(
+        keys["storage"],
+        serde_json::json!({"keeps":"compact", "limits":states, "peak_growth":null}),
+        "{keys:#}"
+    );
+    let keys = run(&silent, &bytes, 0, "ok");
+    assert_eq!(keys["storage"]["keeps"], keys["runner"]["index"]["kind"]);
+    assert_eq!(keys["storage"]["limits"], limits(1 << 20), "{keys:#}");
+    assert_eq!(unspilled(&keys), 0, "{keys:#}");
+
+    assert!(run(&printing, &[], 0, "ok")["storage"].is_null());
+    let short = run(&printing, &["--slots", "3"], 1, "stopped");
+    assert!(short["storage"].is_null(), "{short:#}");
+    let hint = short["error"]["hint"].as_str();
+    assert_eq!(hint, Some("--slots allows 3 states. Raise --slots."));
+}

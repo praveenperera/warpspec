@@ -251,6 +251,15 @@ pub struct Gate {
     /// How many admissions read what the process holds
     readings: Cell<u64>,
     stopped: RefCell<Option<String>>,
+    /// What the process has added since [`Gate::watch`], if it was asked
+    watched: Cell<Option<Watch>>,
+}
+
+/// Resident memory from one moment on
+#[derive(Clone, Copy, Debug)]
+struct Watch {
+    from: u64,
+    peak: u64,
 }
 
 impl Gate {
@@ -262,6 +271,7 @@ impl Gate {
             unread: Cell::new(0),
             readings: Cell::new(0),
             stopped: RefCell::new(None),
+            watched: Cell::new(None),
         }
     }
 
@@ -291,6 +301,26 @@ impl Gate {
     /// The process limits it enforces, which a thread of the same search makes its own gate from
     pub fn limit(&self) -> MemoryLimit {
         self.limit.get()
+    }
+
+    /// Counts from now what the process adds, for [`Gate::peak_growth`]
+    pub fn watch(&self) {
+        let now = held().map(|held| held.resident);
+        self.watched.set(now.map(|from| Watch { from, peak: 0 }));
+    }
+
+    /// The most resident memory the process added since [`Gate::watch`], of this gate's readings
+    /// and one now. None where the system tells no gate what the process holds
+    pub fn peak_growth(&self) -> Option<u64> {
+        self.note(held()?.resident);
+        self.watched.get().map(|watch| watch.peak)
+    }
+
+    fn note(&self, resident: u64) {
+        if let Some(mut watch) = self.watched.get() {
+            watch.peak = watch.peak.max(resident.saturating_sub(watch.from));
+            self.watched.set(Some(watch));
+        }
     }
 
     /// Why the check stopped short of the memory it may hold, if it did.
@@ -372,6 +402,7 @@ impl Gate {
         let Some(held) = held() else {
             return Ok(());
         };
+        self.note(held.resident);
         let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
         let mib = |b: u64| b >> 20;
         if let Some(max) = limit.address_space

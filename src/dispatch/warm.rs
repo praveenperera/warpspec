@@ -144,7 +144,7 @@ pub(super) fn try_run(
     if let SearchExit::Stopped(stop) = claim.outcome() {
         if let ClaimStop::Capacity { limit } = &stop.reason {
             if walk_plan.is_none() && storage.slots.is_some() {
-                output.hint = Some("Increase --slots or use a growing table");
+                output.hint = Some("Increase --slots or use a growing table".into());
             }
             output.reached(report::Stage::Search);
             output.generated_cached(&jit.model);

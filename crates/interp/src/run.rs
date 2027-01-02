@@ -842,6 +842,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             self.m.limits.memory.narrow(Growth::from_now(most));
             self.limits.memory = self.m.limits.memory.limit();
         }
+        self.m.limits.memory.watch();
         match self.prog.dfid {
             Some(depth) => {
                 self.admit_dfid()?;
@@ -1359,6 +1360,12 @@ pub struct BoundClaim<'run> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
+    /// The most resident memory the process added since the search began, where the system
+    /// tells it
+    pub fn peak_growth(&self) -> Option<u64> {
+        self.m.limits.memory.peak_growth()
+    }
+
     /// TLC's finalizers once the search ended at `exit`: the ALIAS on the printed trace, the
     /// counterexample a POSTCONDITION reads and the POSTCONDITIONs, then the check's report
     ///

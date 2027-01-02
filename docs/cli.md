@@ -55,6 +55,10 @@ A stopped check reports `runner: null`. An encoding limit can keep the path and 
 
 On all CPU backends, `check --json` reports a failure to rebuild the last step in the top-level `trace_rebuild` field. If TLC encounters an error during that rebuild, the JSON trace ends at the last state TLC prints before the error, except when `trace_rebuild` is `null_successor` or `recovered_null`, where the trace also keeps the failing state. If a pruned value cannot be displayed while rendering a trace, the check stops without a verdict. On an answered check, `runner` can report `index` and `extra.liveness`. When a compiled breadth-first search ends early with an answer, `runner.stopped_bfs` mirrors the top-level `compiled_bfs` counts.
 
+<a id="json-storage"></a>
+
+With a storage option, `storage` says how the search that gave the answer kept its states. `keeps` is `whole_states` for the interpreter, the kind of index for a compiled search, and `nothing` where the check needed no search. `limits` lists each option with what it counts (`states`, `level_states`, `expansion_states` or `bytes`) and the most it allows. `peak_growth` is the most resident memory in bytes that the interpreter's search added, and null for a compiled search.
+
 With `check --continue --json`, `violations` lists the failures, or is empty on success. When a deadlock or Next error ends the search, `failures_before_stop` lists the failures through that stop. The top-level trace shows the terminal failure. `invariants_before_stop` lists earlier invariant names. When the search ends early, `stats` is null and the report puts the closing counts in `compiled_bfs` (compiled search) or `stopped_bfs` (interpreter or tier 0).
 
 The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to stop its checker. With `Stop == TLCSet("exit", TRUE)` and `ASSUME Stop`, TLC can use a value it computed before the checker existed. In that case the search continues. If warpspec cannot tell when TLC evaluated the definition, it stops with exit 1 and gives no verdict.
@@ -161,7 +165,7 @@ A storage option says how a compiled search keeps its states. Where the compiler
 | `--frontier N` | N new states per level |
 | `--spill DIR`, `--auto-ram BYTES`, `--compact` with `--spill` | The bytes of `--spill-ram` or `--auto-ram`, by default half the available memory and never less than 64 MiB |
 
-The bytes are resident memory added after the interpreter takes over, shared by every worker. Without an option that sets bytes the interpreter may use three quarters of the available memory, as in a plain check. A search that reaches the limit stops with exit 1 and no answer, and names the option to raise. The interpreter keeps more bytes per state than a compiled search, so it can stop under a budget that a compiled search would meet by writing files.
+The bytes are resident memory added after the interpreter takes over, shared by every worker. Without an option that sets bytes the interpreter may use three quarters of the available memory, as in a plain check. A search that reaches the limit stops with exit 1 and no answer, and gives the limit and the option to raise. An answer's JSON report has the limits and the memory the search added in [`storage`](#json-storage), and a note says when a spill option wrote no file. The interpreter keeps more bytes per state than a compiled search, so it can stop under a budget that a compiled search would meet by writing files.
 
 A temporal check with `--compact` needs a compiled search, because its graph needs the states that a compact table drops. `--compact` does not support `VIEW`. Checkpoints need a compiled search too.
 

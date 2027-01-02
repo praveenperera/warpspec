@@ -54,6 +54,9 @@ impl<'a> Kind<'a> {
             Self::Answer(_, evidence) => {
                 out["cache"] = cache_entry(output);
                 evidence.write(out);
+                if let Some(storage) = storage(output, evidence) {
+                    out["storage"] = storage;
+                }
             }
             Self::Built => out["cache"] = cache_entry(output),
             Self::Paused(saved) => out["checkpoint"] = json!(saved),
@@ -69,6 +72,7 @@ impl SearchEvidence {
             index,
             liveness,
             checkpoint,
+            peak_growth: _,
         } = self;
         out["checkpoint"] = json!(checkpoint);
         if let Some(index) = index {
@@ -235,6 +239,30 @@ fn cache_entry(output: &Output) -> Value {
         // the pipeline compiles the model on every check, so only its code is ever cached
         json!({"key":c.key.to_string(),"inputs_hit":false,"hit":c.hit,"dir":c.dir})
     })
+}
+
+/// How the search kept its states and within what, where an option says how
+fn storage(output: &Output, evidence: &SearchEvidence) -> Option<Value> {
+    let interpreted = match output.answered_path() {
+        Some(Path::Interpreter | Path::Fallback(_)) => true,
+        Some(Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_)) | None => false,
+    };
+    let (keeps, bounds) = match &evidence.index {
+        Some(index) => (json!(index)["kind"].take(), output.room.compiled()),
+        None if interpreted => (json!("whole_states"), output.room.interpreted()),
+        None => (json!("nothing"), output.room.interpreted()),
+    };
+    if bounds.is_empty() {
+        return None;
+    }
+    let limits = bounds
+        .iter()
+        .map(|b| json!({"option":b.option.flag(),"counts":b.counts.as_wire(),"most":b.most}));
+    Some(json!({
+        "keeps":keeps,
+        "limits":limits.collect::<Value>(),
+        "peak_growth":evidence.peak_growth,
+    }))
 }
 
 /// Every field a report must have, with how the check ran and no part of an answer but what
