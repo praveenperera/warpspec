@@ -111,16 +111,6 @@ pub enum PropertyKind {
     Action,
 }
 
-impl PropertyKind {
-    /// The `kind` the run's JSON gives the violation, as the liveness pass names it
-    pub fn name(self) -> &'static str {
-        match self {
-            PropertyKind::Initial => "initial",
-            PropertyKind::Action => "action",
-        }
-    }
-}
-
 /// A pruned state a path ends in, which no level holds
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrunedEnd {
