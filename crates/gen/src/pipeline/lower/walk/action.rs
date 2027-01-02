@@ -21,7 +21,9 @@ use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
 use super::{Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
-use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
+use crate::pipeline::core_ir::{
+    Action, CoreExpr, CoreVal, Def, Generated, Judge, MANY, Stmt, TempId,
+};
 use crate::pipeline::types::Sort;
 
 /// A slot has exactly one consumer. Measurement always has a meter,
@@ -173,6 +175,68 @@ pub(super) type Then<'k, 'm> =
 impl<'m> Ctx<'m> {
     /// Lowers the action region `a`
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
+        let Role::Slot(Delivery::Build(cursor)) = &self.role else {
+            return self.whole_action(b, a);
+        };
+        if !self.interns_successor(a) {
+            return self.whole_action(b, a);
+        }
+        // a build walks from the start of its row, and only the successor it is for is kept
+        let (at, want) = (cursor.at.clone(), cursor.want.get());
+        let passed = at.get().lt(want)?;
+        let (past, mut here) = (self.clone(), self.clone());
+        carry(|k| {
+            b.if_else(
+                passed,
+                |b| {
+                    k.hold(past.charge(b, true, TypedVal::lit(1u64)))?;
+                    b.assign_local(&at, at.get().wrapping_add(u64v(1))?)
+                },
+                |b| k.hold(here.whole_action(b, a)),
+            )
+        })
+    }
+
+    /// Whether `a` does nothing but make one successor whose values are interned. No step of it
+    /// is one TLC can fail at: only the encoding or the arena can stop there
+    fn interns_successor(&self, a: &Action) -> bool {
+        let mut interned = false;
+        let mut rest = a;
+        while let Action::Do(stmts, next) = rest {
+            for s in stmts {
+                let Stmt::Let {
+                    def: Def::Expr(expr),
+                    ..
+                } = s
+                else {
+                    return false;
+                };
+                match expr {
+                    CoreExpr::Convert { .. } => interned = true,
+                    CoreExpr::Val(_)
+                    | CoreExpr::ReadVar(_)
+                    | CoreExpr::MakeSeq(_)
+                    | CoreExpr::MakeRecord(_) => {}
+                    _ => return false,
+                }
+            }
+            rest = next;
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep,
+        }) = rest
+        else {
+            return false;
+        };
+        interned
+            || (state.iter().zip(self.l.var_reps)).any(|(v, rep)| {
+                *rep == Rep::Handle
+                    && matches!(v, CoreVal::Dynamic(_, sort) if *sort != Sort::Dynamic)
+            })
+    }
+
+    fn whole_action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
             Action::Disabled => Ok(()),
             Action::Raise(site) => self.fail(b, Some(*site)),
