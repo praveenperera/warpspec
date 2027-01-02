@@ -22,7 +22,8 @@ enum Want {
     /// Both states found, with no error
     Passed,
     /// Passed by the interpreter and the default check, which falls back to it. The forced
-    /// compilers build every entry, so they refuse a function TLC holds unbuilt
+    /// compilers apply a function TLC holds unbuilt at one key, and refuse its other uses, as
+    /// they would build every entry
     PassedUnbuilt,
 }
 
@@ -153,7 +154,7 @@ fn an_unlisted_domain_builds_no_entry() {
         "UnlistedApplied",
         r"H(p, T) == [t \in T |-> IF t = {} THEN 5 ELSE 1 \div n]",
         "H(7, SUBSET {1})[{}] = 5",
-        Want::PassedUnbuilt,
+        Want::Passed,
     );
     check(
         "UnlistedBoundName",
