@@ -50,7 +50,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla
 ```
 
-The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
+The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to see what this machine can check on, without creating a cache.
 
 For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. The [install script](scripts/install.sh) installs the [agent skill](skills/warpspec/SKILL.md) when you pass `--skill-dir DIR`.
 
@@ -116,14 +116,14 @@ The GPU can check safety with `VIEW` or `SYMMETRY`. Temporal checks with either 
 ```bash
 warpspec check Spec.tla                              # check a spec
 warpspec check Spec.tla --gpu-report                 # report model eligibility and device availability
-warpspec check Spec.tla --build-only                 # compile for the CPU without searching
+warpspec check Spec.tla --build-only                 # compile without searching
 warpspec tlc -workers auto -config MC.cfg Spec.tla   # TLC-compatible CLI
 warpspec sany Spec.tla                               # parse and check without Java
 warpspec pcal -wf Spec.tla                           # translate PlusCal without Java
 warpspec conform Spec.tla Spec.cfg run.jsonl         # check a JSONL trace against a spec
 warpspec java -cp tla2tools.jar tlc2.TLC Spec.tla    # drop-in shim for java TLA+ scripts
 warpspec gen Spec.tla Spec.cfg Out.rs                # write a Rust model and its manifest
-warpspec cache status                                # inspect managed cache entries
+warpspec cache status                                # the cache's size by area and its limit
 warpspec upgrade                                     # update to the latest release
 ```
 

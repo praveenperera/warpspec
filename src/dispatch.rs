@@ -38,8 +38,10 @@ use warpspec_value::canon::MadeStrings;
 mod build;
 mod effects;
 mod gpu_report;
+mod places;
 mod simulate;
 mod warm;
+mod withheld;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;
@@ -47,7 +49,7 @@ mod overflow;
 mod plan;
 pub(crate) mod policy;
 use attempt::execute;
-use overflow::{InvariantOverflow, invariant_overflow, stats_at};
+use overflow::{InvariantOverflow, invariant_overflow, stats_at, stats_so_far};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
@@ -60,6 +62,7 @@ pub(crate) fn check(r: Request) -> ExitCode {
 
 pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> ExitCode {
     tier0::one_heap_under_an_address_limit();
+    output.show_settings();
     // held for the whole check, so an upgrade waits for it and one that finished first stops it
     // before it reads or writes the cache or runs compiled code
     let pinned = match crate::install::Pinned::acquire() {
@@ -70,21 +73,20 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut stop = reason.stop(output.tlc.is_some());
+            let mut stop = reason.stop();
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, &stop.message(), &mut output);
             }
             return output.stop(stop);
         }
     };
-    if r.features.gpu_report {
-        return gpu_report::run(r, &plan, output);
+    if let Some(platform) = r.features.gpu_report {
+        return gpu_report::run(r, platform, &plan, output);
     }
     if r.features.build_only {
-        return match crate::cache::Store::for_check(&r, &pinned) {
-            Ok(store) => build::run(r, &plan, store.as_ref(), output),
-            Err(e) => output.stop(Stop::Fault(e.to_string())),
-        };
+        let (store, keeping) = crate::cache::Store::for_check(&r, &pinned);
+        output.keep_in(keeping);
+        return build::run(r, &plan, store.as_ref(), output);
     }
     // nothing shares the printer before its search starts
     let user_output = if let Some(tlc) = output.tlc.as_mut().and_then(Arc::get_mut) {
@@ -146,10 +148,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         warm::WarmRun::Done(code) => return code,
         warm::WarmRun::Fallthrough(output) => *output,
     };
-    let cache = match crate::cache::Store::for_check(&r, &pinned) {
-        Ok(cache) => cache,
-        Err(e) => return output.stop(Stop::Fault(format!("{e}"))),
-    };
+    let (cache, keeping) = crate::cache::Store::for_check(&r, &pinned);
+    output.keep_in(keeping);
     if let Some(walk_plan) = walk_plan {
         return simulate::check(
             r,
@@ -165,6 +165,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+        cache: &r.effects.cache,
+    };
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -201,13 +207,17 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 if let Err(barred) = plan.interpreter() {
                     r.race_policy.admits(tier0::Alone::Compiled(barred))?;
                 }
-                let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
+                if plan.graph_budget().is_some() {
+                    r.race_policy.admits(tier0::Alone::GraphBudget)?;
+                }
+                output.graph_budget = plan.graph_budget();
+                let mut race = race.beside(ready.source_deps(), plan.probe_answers());
                 output.report_progress(&ready);
                 let depth = plan.options.depth;
                 output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));
                 if !matches!(r.backend, Backend::Gpu { .. }) && depth.is_some() {
                     if ready.has_liveness() {
-                        output.hint = Some("Use --skip-liveness to check only safety properties");
+                        output.hint = Some(report::Hint::SafetyOnly);
                     }
                     ready.admit_dfid()?;
                 }
@@ -236,7 +246,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     };
                     execute(ready, cpu, &plan, r.compile, engines, &mut output)
                 } else {
-                    eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                    eligibility::dispatch(ready, r.backend, &plan, &model, engines, &mut output)
                 };
                 race.finish_compare(outcome, &mut output)
             }
@@ -307,9 +317,53 @@ fn before_decode(
     })
 }
 
+/// The run of a GPU that answered a check, or that was only built
+#[derive(Clone)]
+pub(crate) struct DeviceRun {
+    pub(crate) backend: crate::device::Backend,
+    /// The device's name
+    pub(crate) name: String,
+    pub(crate) work: DeviceWork,
+    /// Why NVRTC compiled the model in place of direct PTX, when it did
+    pub(crate) instead_of_ptx: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum DeviceWork {
+    /// A search or walks, with the run's own report of its buffers
+    Ran(serde_json::Value),
+    /// Kernels that did not run, and where they are
+    Built(String),
+}
+
+/// An engine that searches on the CPU
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuEngine {
+    Compiled,
+    Interpreter,
+}
+
+impl CpuEngine {
+    /// As reports for people name it
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Compiled => engine::SEARCH,
+            Self::Interpreter => "interpreter",
+        }
+    }
+
+    /// As `--cpu-backend` and a JSON report's `cpu_backend` spell it
+    pub(crate) fn option(self) -> &'static str {
+        match self {
+            Self::Compiled => engine::NAME,
+            Self::Interpreter => "interp",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Path {
-    Device(crate::device::Backend, String),
+    Device(DeviceRun),
     Compiled,
     Interpreter,
     Fallback(report::Fallback),
@@ -325,11 +379,14 @@ impl Path {
     pub(crate) fn search_starts(&self) {
         let (engine, reason) = match self {
             Self::Device(..) | Self::InitialStates(_) => return,
-            Self::Compiled => (engine::SEARCH, None),
-            Self::Interpreter => ("interpreter", None),
-            Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
+            Self::Compiled => (CpuEngine::Compiled, None),
+            Self::Interpreter => (CpuEngine::Interpreter, None),
+            Self::Fallback(fallback) => (CpuEngine::Interpreter, Some(fallback.why.clone())),
         };
-        progress::search_starts(progress::Search { engine, reason });
+        progress::search_starts(progress::Search {
+            engine: engine.name(),
+            reason,
+        });
     }
 }
 

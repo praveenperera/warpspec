@@ -10,8 +10,9 @@ use warpspec_syntax::ast::Unit;
 use warpspec_syntax::{ModuleOrigin, SourceFile};
 
 use super::{
-    Ignored, Loaded, built_in_texts, defines_no_java_method, holds_built_in_text, is_java_bundled,
-    is_java_standard, is_proof_module, is_standard_module, source_only_copy,
+    Ignored, Loaded, built_in_texts, defines_no_java_method, definitions_beside_built_in_text,
+    holds_built_in_text, is_java_bundled, is_java_standard, is_proof_module, is_standard_module,
+    source_only_copy,
 };
 use crate::hir::{BuiltinId, JavaNative};
 
@@ -19,12 +20,15 @@ use crate::hir::{BuiltinId, JavaNative};
 pub const POSSIBLE_MODULE: &str = "_Possible";
 
 /// How a file's text relates to the text built in under its module's name
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuiltInText {
     /// No module of this name is built in
     Absent,
-    /// It is the built-in text, apart from comments and layout that moves no token
+    /// It is the built-in text, apart from comments and layout that changes no junction list
     Same,
+    /// It holds the whole built-in text and defines these operators beside it, which neither that
+    /// text nor TLC's Java names. Every other definition means what the built-in one does
+    Extended(Vec<Rc<str>>),
     /// It takes a built-in module's name and holds something else
     Changed,
 }
@@ -111,8 +115,17 @@ impl ModuleResolution {
     }
 
     /// Whether the text is the built-in one of the module's name
-    pub fn text(&self) -> BuiltInText {
-        self.text
+    pub fn text(&self) -> &BuiltInText {
+        &self.text
+    }
+
+    /// The operators the file defines beside the built-in text of its name, which are the spec's
+    /// own in a module that [`is_library`](Self::is_library)
+    pub fn own_definitions(&self) -> &[Rc<str>] {
+        match &self.text {
+            BuiltInText::Extended(names) => names,
+            BuiltInText::Absent | BuiltInText::Same | BuiltInText::Changed => &[],
+        }
     }
 
     /// What TLC's Java binds in it
@@ -207,6 +220,8 @@ where
             BuiltInText::Absent
         } else if holds_built_in_text(file, &self.bundled) {
             BuiltInText::Same
+        } else if let Some(names) = definitions_beside_built_in_text(file, &self.bundled) {
+            BuiltInText::Extended(names)
         } else {
             BuiltInText::Changed
         };
@@ -256,7 +271,7 @@ where
             && defines_no_java_method(file)
     }
 
-    /// The first module `owner` reaches, itself included, whose text is not the built-in one,
+    /// The first module `owner` reaches, itself included, which does not hold the built-in text,
     /// where TLC's Java computes `owner`'s operators by their names. A module that reaches no
     /// other and defines only operators the engines compute needs no TLA+ text
     pub(super) fn changed_dependency(&self, owner: &'a SourceFile) -> Option<&'a str> {
@@ -281,7 +296,9 @@ where
             let Some(&file) = self.by_name.get(reached) else {
                 continue;
             };
-            if !holds_built_in_text(file, &self.bundled) {
+            if !holds_built_in_text(file, &self.bundled)
+                && definitions_beside_built_in_text(file, &self.bundled).is_none()
+            {
                 return Some(&file.name);
             }
             let module = &file.module;

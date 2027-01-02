@@ -2,16 +2,16 @@
 //!
 //! A report starts with no part of an answer. Only [`close_stop`] makes a `"stopped"` one, and it
 //! takes a [`StopTranscript`], so whatever a check had found when it stopped cannot reach it
+use super::ran::Ran;
 use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-    Answerer, EncodingCause, Halt, Output, SearchEvidence, Started, TraceDisplay,
+    Answerer, EncodingCause, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay,
     answer::AnswerKind, totals,
 };
-use crate::dispatch::Path;
+use crate::dispatch::{DeviceWork, Path};
 use serde_json::{Value, json};
-use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{NumeralSite, PrintPhase};
 use warpspec_lir::ir::MisfitKind;
 
@@ -21,7 +21,7 @@ use warpspec_lir::ir::MisfitKind;
 enum Kind<'a> {
     Answer(&'a AnswerKind, &'a SearchEvidence),
     /// A search saved in this checkpoint before it ended
-    Paused(&'a CheckpointReport),
+    Paused(&'a Paused),
     /// A model compiled with no search run
     Built,
     /// A spec or cfg TLC rejects before any search
@@ -57,7 +57,10 @@ impl<'a> Kind<'a> {
                 evidence.write(out);
             }
             Self::Built => out["cache"] = cache_entry(output),
-            Self::Paused(saved) => out["checkpoint"] = json!(saved),
+            Self::Paused(Paused { saved, totals }) => {
+                out["checkpoint"] = json!(saved);
+                out["stats"] = totals::finished(totals);
+            }
             Self::Rejected | Self::Stopped(_) => {}
         }
     }
@@ -95,14 +98,9 @@ pub(super) fn answered<'a>(
     envelope(output, Kind::Answer(kind, evidence), code, prints)
 }
 
-/// A search saved in the checkpoint `saved` before it ended
-pub(super) fn paused(
-    output: &Output,
-    saved: &CheckpointReport,
-    code: u8,
-    startup: &[Vec<String>],
-) -> Value {
-    envelope(output, Kind::Paused(saved), code, startup)
+/// A search saved in a checkpoint before it ended
+pub(super) fn paused(output: &Output, paused: &Paused, code: u8, startup: &[Vec<String>]) -> Value {
+    envelope(output, Kind::Paused(paused), code, startup)
 }
 
 /// A model compiled into the cache with no search run
@@ -266,12 +264,18 @@ fn envelope<'a>(
     if let Some(r) = &output.request {
         out["spec"] = json!(r.spec);
         out["cfg"] = json!(r.cfg);
-        out["mode"] = json!(r.mode);
+        out["mode"] = json!(r.mode.name());
         out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
+    }
+    for setting in &output.settings {
+        note(&mut out, setting.to_string());
+    }
+    if let Some(unspilled) = output.unspilled() {
+        note(&mut out, unspilled.to_string());
     }
     kind.carry(output, &mut out);
     if let Some(r) = &output.request {
-        if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {
+        if let Some(decline) = output.decline.as_ref().filter(|d| d.went_to_cpu()) {
             note(&mut out, decline.note());
         }
         if let Some(Started { path, at, by }) = &output.path {
@@ -288,41 +292,58 @@ fn envelope<'a>(
                 out["timings"]["generate_s"] = json!(model.generate.as_secs_f64());
                 out["timings"]["build_s"] = json!(model.build.as_secs_f64());
             }
-            let cpu = match path {
-                Path::Device(backend, name) => {
-                    out["backend"] = json!(match backend {
-                        crate::device::Backend::Metal => "metal",
-                        crate::device::Backend::Cuda(_) => "gpu",
-                    });
-                    out["device"] = json!(name);
-                    return out;
+            if let Path::Fallback(fallback) = path {
+                note(&mut out, fallback.why.as_str());
+            }
+        }
+        match Ran::of(output, None) {
+            Some(Ran::Device(run)) => {
+                match &run.work {
+                    DeviceWork::Ran(search) => {
+                        if halt.is_none() && !search.is_null() {
+                            out["runner"]["extra"] = search.clone();
+                        }
+                    }
+                    DeviceWork::Built(what) => note(&mut out, what.as_str()),
                 }
-                Path::Compiled => crate::engine::NAME,
-                Path::Interpreter => "interp",
-                Path::Fallback(fallback) => {
-                    note(&mut out, fallback.why.as_str());
-                    "interp"
+                if let Some(why) = &run.instead_of_ptx {
+                    note(
+                        &mut out,
+                        format!(
+                            "compiled with NVRTC: the direct PTX backend cannot run this model \
+                             ({why})"
+                        ),
+                    );
                 }
-                // no search ran, which the null backends say, so a note names who answered
-                Path::InitialStates(why) => {
-                    let why = format!("The interpreter checked the initial states alone: {why}");
-                    note(&mut out, why);
-                    return out;
+                out["backend"] = json!(match run.backend {
+                    crate::device::Backend::Metal => "metal",
+                    crate::device::Backend::Cuda(_) => "gpu",
+                });
+                out["device"] = json!(run.name);
+            }
+            Some(Ran::Cpu { engine, threads }) => {
+                out["backend"] = json!("cpu");
+                out["cpu_backend"] = json!(engine.option());
+                out["threads"] = json!(threads);
+                if r.frontier {
+                    note(
+                        &mut out,
+                        "--frontier sizes the buffers of a GPU search, so the CPU search ignored it",
+                    );
                 }
-            };
-            out["backend"] = json!("cpu");
-            out["cpu_backend"] = json!(cpu);
-            if output.dfid.is_some() {
-                out["threads"] = json!(1);
-                if r.workers > 1 {
+                if output.dfid.is_some() && r.workers > 1 {
                     note(
                         &mut out,
                         "--threads is ignored for DFID, which uses one worker",
                     );
                 }
-            } else {
-                out["threads"] = json!(r.workers);
             }
+            // no search ran, which the null backends say, so a note names who answered
+            Some(Ran::InitialStates(why)) => {
+                let why = format!("The interpreter checked the initial states alone: {why}");
+                note(&mut out, why);
+            }
+            None => {}
         }
     }
     out
@@ -332,7 +353,9 @@ fn envelope<'a>(
 mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
-    use crate::report::{Decline, Fallback, FallbackKind, Invocation, stop::StopNotice};
+    use crate::report::{
+        Decline, Fallback, FallbackKind, Invocation, SearchMode, stop::StopNotice,
+    };
     use std::time::Instant;
     use warpspec_abi::wire::{StopDisposition, StopTag};
 
@@ -345,8 +368,9 @@ mod tests {
             request: Some(Invocation {
                 spec: "S.tla".into(),
                 cfg: "S.cfg".into(),
-                mode: "exhaustive",
+                mode: SearchMode::Exhaustive,
                 workers: 1,
+                frontier: false,
                 requested: "CPU (auto)".into(),
                 started: Instant::now(),
             }),
@@ -398,6 +422,7 @@ mod tests {
     #[test]
     fn only_the_answer_of_the_search_that_used_it_carries_evidence() {
         use warpspec_abi::wire::{CheckpointReport, VisitedIndex};
+        use warpspec_interp::Stats;
         let note = json!("Interned values are held as handles");
         let saved = CheckpointReport {
             dir: "/saved".to_owned().try_into().unwrap(),
@@ -424,9 +449,21 @@ mod tests {
         assert_eq!(searched["checkpoint"]["depth"], 4);
         assert_eq!(searched["notes"], json!([note]));
 
-        let paused = super::paused(&output, &saved, 3, &[]);
+        let paused = Paused {
+            saved,
+            totals: Stats {
+                generated: 9,
+                distinct: 5,
+                depth: 4,
+                queue: 2,
+                ..Stats::default()
+            },
+        };
+        let paused = super::paused(&output, &paused, 3, &[]);
         assert_eq!(paused["result"], "paused");
         assert_eq!(paused["checkpoint"]["dir"], "/saved");
+        let counts = ["generated", "distinct", "depth", "queue"].map(|f| &paused["stats"][f]);
+        assert_eq!(counts, [9, 5, 4, 2]);
         assert!(paused["runner"].is_null(), "{paused}");
 
         let none = SearchEvidence::default();
@@ -454,8 +491,9 @@ mod tests {
             request: Some(Invocation {
                 spec: "S.tla".into(),
                 cfg: "S.cfg".into(),
-                mode: "exhaustive",
+                mode: SearchMode::Exhaustive,
                 workers: 1,
+                frontier: false,
                 requested: "CPU (jit)".into(),
                 started: Instant::now(),
             }),
@@ -493,8 +531,9 @@ mod tests {
             request: Some(Invocation {
                 spec: "S.tla".into(),
                 cfg: "S.cfg".into(),
-                mode: "exhaustive",
+                mode: SearchMode::Exhaustive,
                 workers: 1,
+                frontier: false,
                 requested: "auto".into(),
                 started: Instant::now(),
             }),

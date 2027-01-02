@@ -1,4 +1,5 @@
-//! A compiled search checks the first distinct state beyond `--slots` before stopping.
+//! A search finishes the level that passes `--slots`, so a failure there is TLC's, and stops
+//! with no answer where the level has none.
 //! The bound applies to the whole search, to a level with `--compact`, and to one
 //! parent's successors with both `--compact` and `--spill`
 
@@ -42,7 +43,7 @@ fn slots_fill_on_every_backend_alike() {
         let (code, v) = run("5");
         let v = assert_report(backend, code, v, &fails);
         assert_eq!(stopped_counts(&v), (6, 6, 6), "{backend}: {v}");
-        // x = 3 passes Inv, so the search stops without expanding it
+        // x = 3 passes Inv, so the search stops at the end of its level
         let (code, v) = run("3");
         assert_full(backend, code, &v);
     }
@@ -55,10 +56,10 @@ fn slots_fill_on_every_backend_alike() {
     assert_every_run("SlotsFull", &["--slots", "3"], &want);
 }
 
-/// The last successor is the first without a slot. TLC counts it as distinct, but
-/// never enqueues it. A continued violation cannot complete an incomplete search
+/// The last successor is past the slots. TLC counts it as distinct, but never enqueues it. A
+/// continued violation cannot complete an incomplete search
 #[test]
-fn the_last_successor_is_checked_before_the_table_stops_the_row() {
+fn the_last_successor_is_checked_before_the_search_stops() {
     let dir = tempfile::tempdir().unwrap();
     let spill = dir.path().join("spill");
     let (tla, cfg) = write_spec(
@@ -95,7 +96,7 @@ fn the_last_successor_is_checked_before_the_table_stops_the_row() {
     }
 }
 
-/// Init checks its last distinct state before reporting a slot shortage
+/// Init checks every state before the search reports a slot shortage
 #[test]
 fn the_initial_state_beyond_the_limit_can_fail() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +112,8 @@ fn the_initial_state_beyond_the_limit_can_fail() {
     }
 }
 
+/// Checks a model under `reduction` whose level past `slots` holds Inv's failure: Inv fails as
+/// in TLC, and with no Inv to fail the level's end stops the check
 fn check_reduced(
     name: &str,
     body: &str,
@@ -121,35 +124,25 @@ fn check_reduced(
     counts: Option<(u64, u64, u64)>,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let (tla, cfg) = write_spec(
-        dir.path(),
-        name,
-        &format!("---- MODULE {name} ----\n{body}\n====\n"),
-        &format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{reduction}\n"),
-    );
+    let source = format!("---- MODULE {name} ----\n{body}\n====\n");
+    let conf = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{reduction}\n");
+    let (tla, free) = write_spec(dir.path(), name, &source, &conf);
+    let cfg = dir.path().join("Inv.cfg");
+    std::fs::write(&cfg, format!("{conf}INVARIANT Inv\n")).unwrap();
     for backend in EVERY_BACKEND {
         let at = format!("{name} {backend} {storage:?}");
-        let run = |limit: u64| {
-            let mut flags: Vec<_> = storage.iter().copied().map(String::from).collect();
-            flags.extend(["--slots".into(), limit.to_string()]);
-            check(&tla, &cfg, backend, &flags)
-        };
+        let mut flags: Vec<_> = storage.iter().copied().map(String::from).collect();
+        flags.extend(["--slots".into(), slots.to_string()]);
+        let (code, v) = check(&tla, &cfg, backend, &flags);
         if backend == "interp" && !storage.is_empty() {
-            let (code, v) = run(slots);
             assert_compact_refused(&at, code, v);
             continue;
         }
-        let required = if backend == "interp" {
-            slots + 1
-        } else {
-            slots
-        };
-        let (code, v) = run(required);
         let v = assert_report(&at, code, v, &Tlc::Violated("Inv", trace));
         if let Some(counts) = counts {
             assert_eq!(stopped_counts(&v), counts, "{at}: {v}");
         }
-        let (code, v) = run(required - 1);
+        let (code, v) = check(&tla, &free, backend, &flags);
         assert_full(&at, code, &v);
     }
 }
@@ -165,7 +158,7 @@ fn assert_compact_refused(at: &str, code: Option<i32>, v: Value) {
 }
 
 #[test]
-fn view_replay_checks_the_first_state_past_the_slot_limit() {
+fn a_level_past_the_slots_is_checked_under_a_view() {
     let model =
         |steps: &str| format!("EXTENDS Naturals\nVARIABLE x\n{steps}\nView == x\nInv == x # 3");
     check_reduced(
@@ -199,7 +192,7 @@ fn view_replay_checks_the_first_state_past_the_slot_limit() {
 }
 
 #[test]
-fn symmetry_replay_checks_the_first_state_past_the_slot_limit() {
+fn a_level_past_the_slots_is_checked_under_symmetry() {
     let model = |steps: &str| {
         format!(
             "EXTENDS Naturals, TLC\nCONSTANTS a, b\nVARIABLES x, y\n{steps}\nSym == Permutations({{a, b}})\nInv == y # 3"
@@ -257,7 +250,7 @@ fn continued_replay_does_not_apply_a_level_limit_to_the_whole_graph() {
 }
 
 #[test]
-fn overlapping_rows_fail_on_the_first_discovery_past_slots() {
+fn overlapping_rows_fail_as_in_tlc_past_the_slots() {
     let dir = tempfile::tempdir().unwrap();
     let spill = dir.path().join("spill");
     for (name, width, parent, bad, generated, distinct, row_slots) in [

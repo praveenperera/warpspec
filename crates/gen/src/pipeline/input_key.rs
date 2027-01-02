@@ -38,6 +38,7 @@ pub fn feed_compiler_input(
         checks,
         actions,
         let_groups,
+        definitions: _,
         symmetry,
         under_symmetry,
         temporal,

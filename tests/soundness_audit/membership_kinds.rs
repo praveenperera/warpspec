@@ -6,7 +6,7 @@
 //! compiling, as each state of `Init` is (`InitPredicateListed`)
 
 use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
-use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
+use crate::support::{Expect, Tlc, Verdict, assert_every_run, assert_promoted, assert_verdict};
 
 #[test]
 fn a_value_of_another_kind_is_tlcs_error_on_every_run() {
@@ -135,4 +135,27 @@ fn a_set_built_from_the_state_is_searched_as_written() {
 fn a_cfg_set_tlc_cannot_sort_ends_every_run_at_startup() {
     let want = Tlc::ConfigValue("Attempted to compare model value 2_x with model value 1_x");
     assert_every_run("CfgUnsortable", &[], &Expect::everywhere(want));
+}
+
+/// A record of either of two field sets compared with, or sought among, values of another kind
+/// (TLC 2026.11.28): exit 75 on the initial state, which every run reports, and `m \in [d ->
+/// Nat]` is TRUE while `d` is the record's own field set
+#[test]
+fn a_record_of_several_field_sets_is_compared_as_tlc_compares_it() {
+    let spec = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nCONSTANT P\nVARIABLES m, d\nTypeOK == m \\in [q : Nat] \\cup [who : P]\nInit == m = [q |-> 0] /\\ d = {{\"q\"}}\nNext == m' = [who |-> CHOOSE p \\in P : TRUE] /\\ d' = d\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    for inv in ["m /= 0", "m \\notin Nat", "m # (d = {})"] {
+        assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Error(75));
+    }
+    let held = "m \\in [d -> Nat] \\/ m.who \\in P";
+    assert_verdict(held, &spec(held), cfg, &[], Verdict::Ok(2, 3));
+
+    // "val" is sought in Nat before the names x and z are compared
+    let fields = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES m, s\nTypeOK == m \\in [a : {\"val\"}, x : Nat] \\cup [a : {\"val\"}, y : BOOLEAN]\nInit == m \\in {[a |-> \"val\", x |-> 0], [a |-> \"val\", y |-> TRUE]} /\\ s = {0}\nNext == UNCHANGED <<m, s>>\nInv == m \\notin [a : Nat, z : s]\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    assert_verdict("fields", fields, cfg, &[], Verdict::Error(75));
 }

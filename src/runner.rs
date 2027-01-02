@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use warpspec_abi::wire::claim::{ExitClaim, Request};
+use warpspec_abi::wire::graph::GraphLog;
 use warpspec_host::{HOST_VERSION, HostExit, Registers, SeenStates};
 
 #[path = "runner/dfid.rs"]
@@ -111,6 +112,7 @@ struct Envelope {
     #[serde(deserialize_with = "object")]
     seen_states: SeenStates,
     arena: Option<Vec<u8>>,
+    graph: Option<Vec<u8>>,
     checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
 }
 
@@ -132,7 +134,8 @@ pub fn receive(expected: &Request, bytes: &[u8]) -> Result<HostExit> {
             }))?
             .with_state(envelope.arena, envelope.checkpoint)
             .with_index(envelope.index)
-            .with_liveness(envelope.liveness),
+            .with_liveness(envelope.liveness)
+            .with_graph(envelope.graph.map(GraphLog::received)),
     )
 }
 

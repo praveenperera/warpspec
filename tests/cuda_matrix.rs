@@ -3,6 +3,8 @@
 
 #[path = "cuda_matrix/initial.rs"]
 pub mod fixture;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 use fixture::{
     compile, device,
     device::{CudaCompiler, DeviceRequest, cuda},
@@ -23,8 +25,8 @@ use warpspec_cuda::{
     search::{self, SpillConfig},
 };
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
-use warpspec_gpu::{CapacityKind, LevelStop};
-use warpspec_lir::Dialect;
+use warpspec_gpu::{CapacityKind, Ended, LevelStop};
+use warpspec_lir::{Dialect, meta::Stop};
 
 const RING: &str = "---- MODULE Ring ----
 EXTENDS Naturals
@@ -81,7 +83,8 @@ fn build_only(backend: CudaCompiler) {
     let mut opts = options(&model);
     // starting a search would fail before allocating any buffers
     opts.frontier = 0;
-    let build = || cuda::build(&request, &model, &opts, Some(&cache)).unwrap();
+    let build =
+        || cuda::build(&request, &model, &opts, &toolchain::installed(Some(&cache))).unwrap();
     let cold = build();
     let dev = device();
     assert_eq!(cold.arch(), dev.arch());
@@ -107,15 +110,24 @@ fn build_only(backend: CudaCompiler) {
     assert!(build().cached());
     opts.frontier = 64;
     let result = search::run(&rebuilt, &opts).unwrap();
-    assert_eq!(result.stop, None);
-    assert_eq!(
-        (
-            result.totals.gen_all,
-            result.totals.distinct,
-            result.totals.depth
-        ),
-        (4, 3, 3)
-    );
+    assert_eq!(drained(&result), (4, 3, 3));
+}
+
+/// The generated and distinct states and the depth of a search that drained its queue
+fn drained(out: &search::Searched) -> (u64, u64, u64) {
+    let totals = out.drained().expect("a drained search");
+    (totals.gen_all, totals.distinct, totals.depth)
+}
+
+/// The stop of a search that counted the level it stopped in, with its distinct states
+fn stopped(out: &search::Searched) -> (Stop, u64) {
+    match out.ended {
+        Ended::Stopped {
+            stop,
+            partial: Some(partial),
+        } => (stop, partial.distinct),
+        Ended::Stopped { partial: None, .. } | Ended::Drained(_) => panic!("{out:?}"),
+    }
 }
 
 fn storage(backend: CudaCompiler) {
@@ -131,15 +143,7 @@ fn storage(backend: CudaCompiler) {
     opts.dense = true;
     let dense = search::run(&kernels, &opts).unwrap();
     assert!(dense.extra["dense"].is_object(), "{dense:?}");
-    assert_eq!(dense.stop, None);
-    assert_eq!(
-        (
-            dense.totals.gen_all,
-            dense.totals.distinct,
-            dense.totals.depth
-        ),
-        (4, 3, 3)
-    );
+    assert_eq!(drained(&dense), (4, 3, 3));
     opts.compact = Some(1024);
     for spill in [
         None,
@@ -152,11 +156,7 @@ fn storage(backend: CudaCompiler) {
         let out = search::run(&kernels, &opts).unwrap();
         assert_eq!(out.extra["compact"]["buckets"], 1024);
         assert_eq!(out.extra["spill"].is_object(), opts.spill.is_some());
-        assert_eq!(out.stop, None);
-        assert_eq!(
-            (out.totals.gen_all, out.totals.distinct, out.totals.depth),
-            (4, 3, 3)
-        );
+        assert_eq!(drained(&out), (4, 3, 3));
     }
 }
 
@@ -169,13 +169,13 @@ fn full_table(backend: CudaCompiler) {
     let start = Instant::now();
     let out = search::verdict(&kernels, &opts).unwrap();
     assert!(start.elapsed() < Duration::from_secs(15));
-    let stop = out.stop.expect("two distinct states cannot fit one slot");
+    let (stop, distinct) = stopped(&out);
     assert_eq!(stop.err, search::ERR_TABLE_FULL);
     assert_eq!(
         LevelStop::try_from(stop).unwrap(),
         LevelStop::Capacity(CapacityKind::TableFull)
     );
-    assert_eq!(out.totals.distinct, 1);
+    assert_eq!(distinct, 1);
 }
 
 fn cli(spec: &Path, cache: &Path, backend: Option<&str>) -> Command {
@@ -194,11 +194,29 @@ fn cli(spec: &Path, cache: &Path, backend: Option<&str>) -> Command {
     cmd
 }
 
-fn report(cmd: &mut Command, expected: i32) -> Value {
+fn json_of(cmd: &mut Command, expected: i32) -> Value {
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(expected), "{cmd:?}: {out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["exit_code"], expected, "{v}");
+    v
+}
+
+/// The CPU's report of a check whose GPU search met a failure it cannot settle
+fn settled_on_cpu(cmd: &mut Command, expected: i32, blocker: &str) -> Value {
+    let v = json_of(cmd, expected);
+    assert_eq!(v["backend"], "cpu", "{v}");
+    let gpu = &v["gpu_ineligible"];
+    assert_eq!(
+        json!([gpu["backend"], gpu["outcome"], gpu["blockers"][0]["kind"]]),
+        json!(["cuda", "cpu_settled", blocker]),
+        "{v}"
+    );
+    v
+}
+
+fn report(cmd: &mut Command, expected: i32) -> Value {
+    let v = json_of(cmd, expected);
     if expected != 1 {
         assert_eq!(v["backend"], "gpu", "{v}");
         let dev = device();
@@ -343,14 +361,13 @@ fn liveness(backend: &str) {
         assert_eq!(v["violation"]["lasso"]["cycle"], cycle.len(), "{cfg}: {v}");
         assert!(v["lasso_trace"]["back_to"]["state"].is_u64(), "{cfg}: {v}");
     }
-    let v = report(&mut command("LiveCounter", "LiveCounterAction"), 1);
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
-    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
-    assert_eq!(
-        v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
-        "{v}"
+    let v = settled_on_cpu(
+        &mut command("LiveCounter", "LiveCounterAction"),
+        13,
+        "liveness",
     );
+    assert_eq!(v["violation"]["kind"], "action", "{v}");
+    assert_eq!(v["violation"]["property"], "OnlyInc", "{v}");
 }
 
 /// `--gpu` gives no answer for a PROPERTY a finite behavior violates, which TLC reports from its
@@ -626,9 +643,8 @@ CHECK_DEADLOCK FALSE
 }
 
 /// Successor `ViewEvalError`: `VIEW` succeeds on `Init` and depths 1..3, then raises on
-/// successor `x = 4`. CUDA stops at the erroring level with `ERR_ENCODING`, declines cleanly
-/// under forced `--gpu` without a wrong verdict, and automatic GPU-enabled checking falls
-/// back cleanly to match TLC's exit 75, counts, and trace
+/// successor `x = 4`. CUDA stops at the erroring level with `ERR_ENCODING`, and the CPU
+/// settles the check on TLC's exit 75, counts and trace
 fn view_successor_eval_error(compiler: CudaCompiler, backend: &str) {
     const VIEW_EVAL_ERROR_SUCC: &str = "---- MODULE ViewEvalErrorSucc ----
 EXTENDS Naturals
@@ -651,8 +667,8 @@ View == Weight[x]
     assert!(model.meta().view && !model.meta().view_init_error);
     let kernels = compile(&device(), compiler, &model, Program::Search, None).unwrap();
     let searched = search::verdict(&kernels, &options(&model)).unwrap();
-    assert_eq!(searched.stop.map(|s| s.err), Some(search::ERR_ENCODING));
-    assert_eq!(searched.totals.distinct, 4);
+    let (stop, distinct) = stopped(&searched);
+    assert_eq!((stop.err, distinct), (search::ERR_ENCODING, 4));
 
     let dir = tempfile::tempdir().unwrap();
     let spec = write_spec(
@@ -661,20 +677,8 @@ View == Weight[x]
         VIEW_EVAL_ERROR_SUCC,
         VIEW_EVAL_ERROR_SUCC_CFG,
     );
-    // Forced --gpu declines cleanly with no wrong verdict
-    let forced = report(&mut cli(&spec, dir.path(), Some(backend)), 1);
-    assert_eq!(forced["result"], "stopped", "{forced}");
-    assert!(forced["violation"].is_null(), "{forced}");
-    assert!(forced["stats"].is_null(), "{forced}");
-    assert!(forced["trace"].is_null(), "{forced}");
-    assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
-    assert_eq!(
-        forced["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-        "{forced}"
-    );
-
-    // Auto mode (with GPU enabled and tier 0 off so the GPU path is tried first) falls back
-    // cleanly and matches TLC's exit 75, counts, and trace
+    // --gpu and the default backend (tier 0 off, so the GPU goes first) both settle on TLC's
+    // exit 75, counts and trace
     let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     auto.arg("check")
         .arg(&spec)
@@ -685,35 +689,220 @@ View == Weight[x]
         .env_remove("WARPSPEC_ARCH")
         .env_remove("WARPSPEC_CACHE_MAX")
         .env("WARPSPEC_CUDA_BACKEND", backend);
-    let out = auto.output().unwrap();
-    assert_eq!(out.status.code(), Some(75), "{auto:?}: {out:?}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["exit_code"], 75, "{v}");
-    assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+    for cmd in [&mut cli(&spec, dir.path(), Some(backend)), &mut auto] {
+        let v = settled_on_cpu(cmd, 75, "unsupported_construct");
+        assert_eq!(v["result"], "error", "{v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+        assert_eq!(v["error"]["action"], "Next", "{v}");
+        assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
+        let trace: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            trace,
+            [
+                json!({"steps": 0, "x": 0}),
+                json!({"steps": 1, "x": 1}),
+                json!({"steps": 2, "x": 2}),
+                json!({"steps": 3, "x": 3}),
+            ],
+            "{v}"
+        );
+    }
+}
+
+/// Two counters stepping from 0 to 255. TLC generates 130,561 states, 65,536 distinct, to depth
+/// 511, and under [`GRID_FAILS`] stops at the 21st state of a behavior
+const GRID: &str = "---- MODULE Grid ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
+        \\/ y < 255 /\\ y' = y + 1 /\\ x' = x
+Inv == x + y < 20
+====
+";
+const GRID_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+const GRID_FAILS: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+
+/// Each option that sizes a GPU search keeps TLC's counts and shows in the report
+fn sized_searches(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(dir.path(), "Grid", GRID, GRID_CFG);
+    let spill = dir.path().join("runs");
+    fs::create_dir(&spill).unwrap();
+    let passes = |flags: &[&str]| {
+        let v = report(cli(&spec, dir.path(), Some(backend)).args(flags), 0);
+        assert_eq!(
+            counts(&v),
+            json!([130_561, 65_536, 511, 0]),
+            "{flags:?}: {v}"
+        );
+        v["runner"]["extra"].clone()
+    };
+
+    assert!(passes(&[])["dense"].is_object());
+    assert!(passes(&["--no-dense-bitmap"])["dense"].is_null());
+
+    let fixed = passes(&["--slots", "2^18", "--frontier", "2^12"]);
+    assert!(fixed["dense"].is_null(), "{fixed}");
+    assert_eq!(fixed["slots"], 1 << 18, "{fixed}");
+    assert_eq!(fixed["frontier"], 1 << 12, "{fixed}");
+
+    let compact = passes(&["--compact", "2^14", "--slots", "2^16", "--frontier", "2^12"]);
+    assert_eq!(compact["compact"]["buckets"], 1 << 14, "{compact}");
+    assert!(compact["spill"].is_null(), "{compact}");
+
+    let tier = spill.to_str().unwrap();
+    let spilled = passes(&[
+        "--compact",
+        "1024",
+        "--slots",
+        "2^16",
+        "--frontier",
+        "2^12",
+        "--spill",
+        tier,
+        "--spill-ram",
+        "64K",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        spilled["spill"]["flushes"].as_u64().unwrap() > 4,
+        "{spilled}"
+    );
+    assert!(
+        spilled["spill"]["file_runs"].as_u64().unwrap() > 0,
+        "{spilled}"
+    );
+    assert_eq!(fs::read_dir(&spill).unwrap().count(), 0);
+}
+
+/// A buffer an option fixes too small stops the check soon, naming the option
+fn sized_searches_fill(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(dir.path(), "Grid", GRID, GRID_CFG);
+    for (flags, full, sized_by) in [
+        (&["--slots", "1000"][..], "table_full", "--slots"),
+        (&["--frontier", "16"], "frontier_full", "--frontier"),
+        (
+            &["--compact", "1024", "--slots", "2^16", "--frontier", "2^12"],
+            "compact_set_full",
+            "--compact",
+        ),
+    ] {
+        // the kernels are in the cache after the first check, so the time is the search's
+        report(cli(&spec, dir.path(), Some(backend)).args(flags), 1);
+        let start = Instant::now();
+        let v = report(cli(&spec, dir.path(), Some(backend)).args(flags), 1);
+        assert!(start.elapsed() < Duration::from_secs(15), "{flags:?}");
+        assert_eq!(v["result"], "stopped", "{flags:?}: {v}");
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null(),
+            "{flags:?}: {v}"
+        );
+        let blocker = &v["gpu_ineligible"]["blockers"][0];
+        assert_eq!(blocker["kind"], "capacity", "{flags:?}: {v}");
+        assert_eq!(
+            blocker["reason"],
+            format!("GPU search reached its {full} capacity limit"),
+            "{flags:?}: {v}"
+        );
+        assert_eq!(
+            blocker["subject"],
+            json!({"kind": "flag", "name": sized_by}),
+            "{flags:?}: {v}"
+        );
+    }
+}
+
+/// A violation a compact or spilled search finds has the trace of the plain one
+fn sized_searches_fail(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(dir.path(), "Grid", GRID, GRID_FAILS);
+    let spill = dir.path().join("runs");
+    fs::create_dir(&spill).unwrap();
+    let tier = spill.to_str().unwrap();
+    let fails = |flags: &[&str]| {
+        let v = report(cli(&spec, dir.path(), Some(backend)).args(flags), 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{flags:?}: {v}");
+        v
+    };
+    let plain = fails(&[]);
+    assert_eq!(plain["trace"].as_array().map(Vec::len), Some(21), "{plain}");
+    for flags in [
+        &["--slots", "2^18"][..],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--spill", tier, "--spill-ram", "64K"],
+    ] {
+        let v = fails(flags);
+        assert_eq!(v["trace"], plain["trace"], "{flags:?}");
+        assert_eq!(counts(&v), counts(&plain), "{flags:?}");
+    }
+    // the limit hides the trace, and the GPU still finds the failure by it
+    let hidden = fails(&["--trace-limit", "1"]);
+    assert!(hidden["trace"].is_null(), "{hidden}");
+    assert_eq!(hidden["backend"], plain["backend"], "{hidden}");
+    assert_eq!(counts(&hidden), counts(&plain), "{hidden}");
+}
+
+/// `--gpu-device` picks a GPU by number, and a number past the last one is refused by name
+fn device_number(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = ring(dir.path(), CFG);
+    let v = report(
+        cli(&spec, dir.path(), Some(backend)).args(["--gpu-device", "0"]),
+        0,
+    );
+    assert_eq!(counts(&v), json!([4, 3, 3, 0]), "{v}");
+    let v = report(
+        cli(&spec, dir.path(), Some(backend)).args(["--gpu-device", "999"]),
+        1,
+    );
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let blocker = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(blocker["kind"], "device", "{v}");
     assert_eq!(
-        v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+        blocker["subject"],
+        json!({"kind": "flag", "name": "--gpu-device"}),
         "{v}"
     );
-    assert_eq!(v["result"], "error", "{v}");
-    assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
-    assert_eq!(v["error"]["action"], "Next", "{v}");
-    assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
-    let trace: Vec<Value> = v["trace"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["vars"].clone())
-        .collect();
-    assert_eq!(
-        trace,
-        [
-            json!({"steps": 0, "x": 0}),
-            json!({"steps": 1, "x": 1}),
-            json!({"steps": 2, "x": 2}),
-            json!({"steps": 3, "x": 3}),
-        ],
-        "{v}"
-    );
+}
+
+/// `--build-only` leaves the kernels in the cache for the check and for its walks
+fn built_ahead(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = ring(dir.path(), CFG);
+    let kernels = || {
+        let area = if backend == "ptx" {
+            "v1/ptx"
+        } else {
+            "v1/cuda"
+        };
+        fs::read_dir(dir.path().join(area)).unwrap().count()
+    };
+    let check = |flags: &[&str], exit| {
+        let out = cli(&spec, dir.path(), Some(backend))
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{flags:?}: {out:?}");
+    };
+    let walks = ["--simulate", "--num-traces", "8", "--depth", "4"];
+    check(&["--build-only"], 0);
+    let searched = kernels();
+    assert!(searched > 0);
+    check(&[], 0);
+    assert_eq!(kernels(), searched, "the check built its kernels again");
+    check(&[&walks[..], &["--build-only"]].concat(), 0);
+    let walked = kernels();
+    assert!(walked > searched);
+    check(&walks, 0);
+    assert_eq!(kernels(), walked, "the walks built their kernels again");
 }
 
 macro_rules! matrix {
@@ -734,6 +923,31 @@ macro_rules! matrix {
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn fixed_table_fills() {
                 full_table($backend);
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn sizing_options_keep_tlc_counts() {
+                sized_searches(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn a_full_buffer_names_its_option() {
+                sized_searches_fill(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn a_compact_violation_has_the_plain_trace() {
+                sized_searches_fail(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn a_gpu_is_picked_by_number() {
+                device_number(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn kernels_built_ahead_are_reused() {
+                built_ahead(stringify!($name));
             }
             #[test]
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
@@ -810,7 +1024,7 @@ fn unset_selects_direct_ptx_and_missing_nvrtc_never_changes_a_forced_backend() {
         cmd.env("WARPSPEC_NVRTC", dir.path().join("missing.so"));
         if backend == Some("nvrtc") {
             let v = report(&mut cmd, 1);
-            assert_eq!(v["error"]["kind"], "build", "{v}");
+            assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
             assert_eq!(v["result"], "stopped");
             assert!(v["stats"].is_null() && v["trace"].is_null());
             assert!(!dir.path().join("v1/ptx").exists());

@@ -119,7 +119,7 @@ impl SetVal<'_> {
     fn built(&self, out: &mut Vec<Built>) {
         match self {
             SetVal::Value(v) | SetVal::Opaque(v) => out.push(Built::Set(v.clone())),
-            SetVal::Doubtful(s) | SetVal::Sourced(s) => s.built(out),
+            SetVal::Doubtful(s) | SetVal::Unsettled(s) | SetVal::Sourced(s) => s.built(out),
             SetVal::Union(parts) => parts.iter().for_each(|s| s.built(out)),
             SetVal::Intersect(s, _) | SetVal::Difference(s, _) => s.built(out),
             SetVal::Filter { base, .. } => base.built(out),

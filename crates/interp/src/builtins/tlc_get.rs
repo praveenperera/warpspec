@@ -41,6 +41,35 @@ fn no_field(name: &str, key: &str) -> Fault {
     ))
 }
 
+/// The fields of `TLCGet("stats")` under TLC's checkers, `AbstractChecker.getStatistics`
+const CHECKER_STATS: [&str; 7] = [
+    "queue",
+    "distinct",
+    "initial",
+    "generated",
+    "diameter",
+    "duration",
+    "worker",
+];
+
+/// The Java property that has TLC's simulator count what its workers' behaviors reach
+const EXTENDED_STATISTICS: &str = "tlc2.tool.Simulator.extendedStatistics";
+
+/// Its fields under TLC's simulator, `Simulator.getStatistics`
+const SIMULATOR_STATS: [&str; 11] = [
+    "traces",
+    "duration",
+    "generated",
+    "behavior",
+    "worker",
+    "distinct",
+    "distinctvalues",
+    "retries",
+    "actions",
+    "levelmean",
+    "levelvariance",
+];
+
 /// The refusal of `read` in `role`, a total of a search that kept none TLC would read
 fn without_totals(read: impl Display, role: FinalizerRole, why: impl Debug) -> Fault {
     Fault::unsupported(format!(
@@ -66,18 +95,24 @@ impl<'p> Machine<'p> {
                 .checked(i64::try_from(n).ok(), || format!("the value of {read}"))
                 .map(Value::Int)
         };
+        let labels = matches!(&*self.context(), Context::Label(_));
         match key {
-            // a partial witness cannot reconstruct counters or worker context
+            // a partial witness cannot reconstruct counters or worker context, but the ALIAS
+            // that labels a node has its state's level
             ref key
                 if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
-                    && !matches!(Register::of(key), Some(Register::Index(_))) =>
+                    && !matches!(Register::of(key), Some(Register::Index(_)))
+                    && !(labels && matches!(key, Value::Str(s) if s.as_str() == "level")) =>
             {
                 Err(Fault::unsupported(
                     "TLCGet of a non-numeric key in compiled witness verification",
                 ))
             }
-            // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)
-            Value::Str(s) if s.as_str() == "action" && self.stage.get() == Stage::Startup => {
+            // constants, assumptions and the ALIAS that labels a node have no incoming action
+            // (TLCGetSet.Action.UNKNOWN)
+            Value::Str(s)
+                if s.as_str() == "action" && (labels || self.stage.get() == Stage::Startup) =>
+            {
                 self.spec_entry_record(&unnamed_action())
             }
             Value::Str(s) if self.startup.splitting.get() && s.as_str() == "duration" => {
@@ -143,18 +178,41 @@ impl<'p> Machine<'p> {
             // once the search is done, a finalizer (ALIAS or POSTCONDITION) reads its
             // totals through the schedule's Totals owner, refusing parallel stop races
             Value::Str(s)
-                if !self.prog.simulate_mode
+                if self.prog.walk.is_none()
                     && let Some((n, role)) = self.context().finalizer_total(s.as_str()) =>
             {
                 let read = format!("TLCGet({s})");
                 let n = n.map_err(|why| without_totals(&read, role, why))?;
                 counter(n, &read)
             }
+            // an ALIAS that labels a node reads the counters of the search it runs in
+            Value::Str(s) if let Some(n) = self.label_count(s.as_str()) => {
+                counter(n, &format_args!("TLCGet({s})"))
+            }
+            Value::Str(s)
+                if s.as_str() == "duration"
+                    && self.context().finalizer_totals().is_some()
+                    && let Some(seconds) = self.search.walk.get().and_then(|w| w.seconds) =>
+            {
+                Ok(Value::Int(narrow_stat_u64(seconds)))
+            }
+            // the simulator counts a worker's behaviors here, and its main thread, which runs the
+            // POSTCONDITIONs, has none
+            Value::Str(s)
+                if s.as_str() == "diameter"
+                    && self.search.walk.get().is_some()
+                    && matches!(
+                        self.context().finalizer_totals(),
+                        Some((_, FinalizerRole::Postcondition))
+                    ) =>
+            {
+                Ok(Value::Int(0))
+            }
             // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
             // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
             // generated, and queue
             Value::Str(s)
-                if self.prog.simulate_mode
+                if self.prog.walk.is_some()
                     && matches!(s.as_str(), "distinct" | "generated" | "queue") =>
             {
                 Err(undefined_get(s.as_str()))
@@ -184,8 +242,18 @@ impl<'p> Machine<'p> {
             Value::Str(s) if GetKey::literal(s.as_str()).is_none() => {
                 Err(undefined_get(s.as_str()))
             }
+            Value::Str(s) if s.as_str() == "config" => Err(self.config_refusal()),
             v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
             v => Err(invalid_get_key(&v)),
+        }
+    }
+
+    /// The counter `TLCGet(key)` reads in an ALIAS that labels a node, where that is one TLC
+    /// counts apart from what the search has on the machine
+    fn label_count(&self, key: &str) -> Option<u64> {
+        match &*self.context() {
+            Context::Label(label) => label.counts?.of_key(key),
+            Context::Running | Context::Alias(_) | Context::Postcondition(_) => None,
         }
     }
 
@@ -196,7 +264,7 @@ impl<'p> Machine<'p> {
             return Err(undefined_get(key));
         }
         match self.effects() {
-            Effects::Run => Ok(()),
+            Effects::Run | Effects::Deferred(Deferral::Recount) => Ok(()),
             Effects::Deferred(at) => Err(Fault::unsupported(format!(
                 "TLCGet(\"{key}\") in {}",
                 at.site()
@@ -208,6 +276,19 @@ impl<'p> Machine<'p> {
     /// constant definitions, or splitting a PROPERTY or Next
     pub(super) fn before_checker(&self) -> bool {
         self.startup.at.get().is_some() || self.startup.splitting.get()
+    }
+
+    /// Why `TLCGet("config")` as a whole has no value: the first of its fields that has none
+    fn config_refusal(&self) -> Fault {
+        let fields: &[&str] = match self.prog.walk {
+            Some(_) => &[
+                "mode", "depth", "traces", "deadlock", "worker", "seed", "sched", "aril",
+            ],
+            None => &["mode", "deadlock", "worker", "seed", "fingerprint"],
+        };
+        let refused = |field: &&str| self.config_field(field).err();
+        (fields.iter().chain(&["install"]).find_map(refused))
+            .unwrap_or_else(|| Fault::unsupported("TLCGet(\"config\")"))
     }
 
     /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
@@ -226,7 +307,12 @@ impl<'p> Machine<'p> {
                 "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
             ))
         };
-        if self.prog.simulate_mode {
+        let install = || {
+            Fault::unsupported(
+                "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know",
+            )
+        };
+        if self.prog.walk.is_some() {
             match name {
                 "mode"
                     if self
@@ -261,7 +347,8 @@ impl<'p> Machine<'p> {
                 // Simulator.<init> initializes aril = 0L before createConfig(), formatted as a
                 // StringValue
                 "aril" => Ok(long(0)),
-                "depth" | "traces" | "install" => Err(Fault::unsupported(format!(
+                "install" => Err(install()),
+                "depth" | "traces" => Err(Fault::unsupported(format!(
                     "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
                 ))),
                 _ => Err(no_field(name, "config")),
@@ -285,9 +372,7 @@ impl<'p> Machine<'p> {
                     .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
                     .map(|&p| long(p))
                     .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
-                "install" => Err(Fault::unsupported(
-                    "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report",
-                )),
+                "install" => Err(install()),
                 _ => Err(no_field(name, "config")),
             }
         }
@@ -333,23 +418,51 @@ impl<'p> Machine<'p> {
         )
     }
 
-    /// Field `name` of `TLCGet("stats")` in a finalizer: one of the finished search's totals
-    pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
+    /// Field `name` of `TLCGet("stats")`: in a finalizer, one of the finished search's totals.
+    /// None where the record is known and lacks it, and TLC's error for a field its record of
+    /// this mode never has, whatever its other fields hold
+    pub(crate) fn stats_field(&self, name: &str) -> R<Option<Value>> {
+        self.admit_run_record("stats")?;
+        let fields: &[&str] = match self.prog.walk {
+            Some(WalkKind::Simulate | WalkKind::Generate) => &SIMULATOR_STATS,
+            None => &CHECKER_STATS,
+        };
+        if !fields.contains(&name) {
+            return match self.stats_record() {
+                Ok(_) => Ok(None),
+                Err(_) => Err(no_field(name, "stats")),
+            };
+        }
         let Some((totals, role)) = self.context().finalizer_totals() else {
             return Err(Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name}, a field the interpreter does not report"
             )));
         };
         if let Some(walk) = self.search.walk.get() {
-            if name == "traces"
-                && let Some(n) = walk.completed
-            {
-                return Ok(Value::Int(narrow_stat_u64(n)));
-            }
-            let why = if name == "traces" {
-                "TLC counts the behaviors it walked before one failed"
-            } else {
-                "TLC measures its own behaviors, which warpspec's walks do not reproduce"
+            let why = match name {
+                "traces" => match walk.completed {
+                    Some(n) => return Ok(Some(Value::Int(narrow_stat_u64(n)))),
+                    None => "TLC counts the behaviors it walked before one failed",
+                },
+                "duration" if let Some(n) = walk.seconds => {
+                    return Ok(Some(Value::Int(narrow_stat_u64(n))));
+                }
+                // SimulationWorkerStatistics counts none of these unless the JVM asks for its
+                // extended statistics
+                "distinct" | "distinctvalues" | "retries" => {
+                    if !self.prog.jvm.sets(EXTENDED_STATISTICS) {
+                        return Ok(Some(Value::Int(-1)));
+                    }
+                    "TLC counts it in its own behaviors with its extended statistics, which warpspec's walks do not reproduce"
+                }
+                // the main thread runs the POSTCONDITIONs, and the worker that failed the ALIAS
+                "worker" => {
+                    if role == FinalizerRole::Postcondition || self.prog.tlc_workers <= 1 {
+                        return Ok(Some(Value::Int(0)));
+                    }
+                    "which of TLC's workers failed depends on their timing"
+                }
+                _ => "TLC measures its own behaviors, which warpspec's walks do not reproduce",
             };
             return Err(Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name} in {}: {why}",
@@ -374,7 +487,7 @@ impl<'p> Machine<'p> {
             }
         };
         // TLC's AbstractChecker.getStatistics narrows every counter via IntValue.narrowToIntValue
-        Ok(Value::Int(narrow_stat_u64(val)))
+        Ok(Some(Value::Int(narrow_stat_u64(val))))
     }
 
     /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's
@@ -421,8 +534,10 @@ impl<'p> Machine<'p> {
             return 0;
         }
         match &*self.context() {
-            Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
-            Context::Running | Context::Alias(_) => self.level(),
+            Context::Running | Context::Label(_) | Context::Alias(_) if cx.primed => {
+                self.next_state_level()
+            }
+            Context::Running | Context::Label(_) | Context::Alias(_) => self.level(),
             Context::Postcondition(_) => 0,
         }
     }
@@ -449,7 +564,7 @@ impl<'p> Machine<'p> {
             }
             return;
         }
-        if matches!(&*self.context(), Context::Running) {
+        if self.context().in_search() {
             // a later search write supersedes any prior mid-search finalizer write
             self.registers.post_named.borrow_mut().remove(r);
             self.registers.post_caller_only.borrow_mut().remove(r);

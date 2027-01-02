@@ -22,7 +22,7 @@ use scope::{Holders, Slots};
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, PathEl, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
 use warpspec_sema::startup::CompilerInput;
 
@@ -47,6 +47,14 @@ const STEPS: u32 = 1 << 14;
 pub(crate) enum SetForm<'a, F> {
     /// A shared function can expose its graph instead of the original bound.
     SharedDomain,
+    /// `DOMAIN` of the function startup kept for the definition `op`: `source` until TLC builds
+    /// it, and the keys of its graph, the value of `expr`, from then on
+    KeptDomain {
+        op: OpId,
+        expr: &'a Expr,
+        frames: F,
+        source: Box<SetForm<'a, F>>,
+    },
     /// `Nat`
     Nat,
     /// `Int`
@@ -98,7 +106,9 @@ impl<'a, F> SetForm<'a, F> {
         match self {
             Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
             Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
-            Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
+            Self::Sequences(base) | Self::Sourced(base) | Self::KeptDomain { source: base, .. } => {
+                base.tests_subsets()
+            }
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
                 d.tests_subsets() || r.tests_subsets()
             }
@@ -114,7 +124,7 @@ impl<'a, F> SetForm<'a, F> {
     /// The expression this is the powerset of the value of
     pub(crate) fn power_base(self) -> Option<(&'a Expr, F)> {
         match self {
-            Self::Sourced(inner) => inner.power_base(),
+            Self::Sourced(inner) | Self::KeptDomain { source: inner, .. } => inner.power_base(),
             Self::Subset(base) => match *base {
                 Self::Value { expr, frames, .. } => Some((expr, frames)),
                 _ => None,
@@ -147,7 +157,12 @@ impl<'a, F> SetForm<'a, F> {
                     p.for_each_frame(f);
                 }
             }
-            Self::Filter { base, frames, .. } => {
+            Self::KeptDomain {
+                source: base,
+                frames,
+                ..
+            }
+            | Self::Filter { base, frames, .. } => {
                 base.for_each_frame(f);
                 f(frames);
             }
@@ -313,6 +328,9 @@ enum Asked {
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
+    /// [`Asked::NonInterval`], and testing a key of the kind of its keys fails for no function in
+    /// it, whether TLC has built that function or not
+    Alike,
 }
 
 /// What the assignments of the search say of each variable, or of a single witness value
@@ -331,6 +349,7 @@ pub(crate) struct VarForms<T = Holders> {
     records: T,
     enum_sets: T,
     non_interval: T,
+    alike: T,
 }
 
 impl<T> VarForms<T> {
@@ -349,6 +368,7 @@ impl<T> VarForms<T> {
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
+            alike: f(Asked::Alike),
         }
     }
 
@@ -367,6 +387,7 @@ impl<T> VarForms<T> {
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
+            Asked::Alike => &self.alike,
         }
     }
 }
@@ -423,6 +444,22 @@ pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
     frames: &F,
 ) -> SetClass {
     Forms::new(input, vars, frozen, Asked::Computed).class(e, frames, DEPTH)
+}
+
+/// Whether TLC constructs the constant `function` without computing an entry, as it does where
+/// it keeps the set of one of the bounds lazily
+pub(super) fn constructed_unbuilt(
+    input: &CompilerInput<'_>,
+    vars: FormScope<'_>,
+    function: &Expr,
+) -> bool {
+    match &function.kind {
+        ExprKind::Label(x) => constructed_unbuilt(input, vars, x),
+        ExprKind::FuncCons(binds, _) => binds.iter().any(|b| {
+            set_form(input, vars, None, &b.set, &scope::Scope::global()).reduces() == Some(false)
+        }),
+        _ => false,
+    }
 }
 
 /// Whether TLC computed the set `e` evaluates to and every set inside it at once, so that it
@@ -902,6 +939,15 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::Domain, args) if args.len() == 1 => self
                 .domain_source(&args[0], effects, frames, next)
                 .map(sourced)
+                .map(|source| match self.vars.kept.definition(&args[0]) {
+                    Some(op) => SetForm::KeptDomain {
+                        op,
+                        expr: e,
+                        frames: frames.clone(),
+                        source: Box::new(source),
+                    },
+                    None => source,
+                })
                 .unwrap_or_else(|| value(e, frames.clone())),
             ExprKind::SetFilter(b, p)
                 if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>

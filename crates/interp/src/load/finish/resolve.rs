@@ -93,7 +93,7 @@ impl<'a> Indexed<'a> {
         // the Java helpers read their modules' text, which no cfg binding changes
         let java_refs = References::new(var_ids);
         let applied = AppliedParameters::default();
-        let mut locations = locations::Locations::default();
+        let mut locations = locations::Locations::new(loader.files.clone());
         let java_operators: HashSet<OpId>;
         let mut ops: Vec<OpDef>;
         {
@@ -198,7 +198,8 @@ impl<'a> Indexed<'a> {
                     let read_once = warpspec_sema::resolve::read_once(&body, params);
                     let recursive = d.in_recursive;
                     let library = loader.library_def(OpId::from_index(id));
-                    Ok(OpDef {
+                    let java = loader.java_def(OpId::from_index(id));
+                    let op = OpDef {
                         name: d.name.clone(),
                         params: params.clone(),
                         literal_body: warpspec_sema::overrides::StartupLiteral::of(&d.body)
@@ -213,9 +214,12 @@ impl<'a> Indexed<'a> {
                         uses_cfg_replace,
                         recursive,
                         library,
+                        java,
                         rec_fn: false,
                         rec_dom_owner: None,
-                    })
+                    };
+                    locations.define(&op, loader.parsed.get(om).map(|m| &**m), on);
+                    Ok(op)
                 })
                 .collect::<L<_>>()?;
             loader.check_dropped(&g, &ops)?;

@@ -1296,20 +1296,12 @@ pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
         why: "owns cache eviction limit environment parsing",
     },
     EnvVarOwner {
-        file: "src/commands/cache.rs",
-        why: "owns WARPSPEC_CACHE_MAX parsing for the cache CLI subcommand",
-    },
-    EnvVarOwner {
         file: "src/conform.rs",
         why: "owns conformance-harness TLC environment forwarding",
     },
     EnvVarOwner {
         file: "src/device/eligibility.rs",
-        why: "owns WARPSPEC_NO_GPU for GPU eligibility gating",
-    },
-    EnvVarOwner {
-        file: "src/dispatch/gpu_report.rs",
-        why: "owns WARPSPEC_ARCH for GPU architecture reporting",
+        why: "owns WARPSPEC_NO_GPU and WARPSPEC_ARCH for GPU eligibility gating",
     },
     EnvVarOwner {
         file: "src/download.rs",

@@ -71,10 +71,10 @@ fn resolved(name: &str, text: &str) -> Result<ModuleResolution, ModuleRefusal> {
 }
 
 #[test]
-fn a_standard_copy_is_native_only_while_its_tokens_stay_in_place() {
+fn a_standard_copy_is_native_only_while_it_reads_as_the_built_in_text() {
     let source = standard_source("Naturals").unwrap();
     let same = resolved("Naturals", &format!("\\* mine\n{source}")).unwrap();
-    assert_eq!(same.text(), BuiltInText::Same);
+    assert_eq!(same.text(), &BuiltInText::Same);
     assert_eq!(same.java(), JavaBinding::Methods);
     assert_eq!(same.evaluation(), Evaluation::Native);
 
@@ -82,17 +82,23 @@ fn a_standard_copy_is_native_only_while_its_tokens_stay_in_place() {
         .lines()
         .find(|line| line.contains("==") && !line.starts_with(['-', '=', '(', '\\']))
         .unwrap();
-    let moved = resolved(
-        "Naturals",
-        &source.replacen(definition, &format!("  {definition}"), 1),
+    let moved = source.replacen(definition, &format!("  {definition}"), 1);
+    let moved = resolved("Naturals", &moved).unwrap();
+    assert_eq!(moved.text(), &BuiltInText::Same);
+    assert_eq!(moved.evaluation(), Evaluation::Native);
+
+    let changed = source.replacen(definition, &format!("{definition} \\cup {{}}"), 1);
+    let changed = resolved("Naturals", &changed);
+    assert!(
+        matches!(changed, Err(ModuleRefusal::Copy(_))),
+        "{changed:?}"
     );
-    assert!(matches!(moved, Err(ModuleRefusal::Copy(_))), "{moved:?}");
 }
 
 #[test]
 fn a_changed_proof_module_is_theorems_only_until_it_holds_something_tlc_evaluates() {
     let helper = resolved("TLAPS", &local("TLAPS", "Helper == TRUE")).unwrap();
-    assert_eq!(helper.text(), BuiltInText::Changed);
+    assert_eq!(helper.text(), &BuiltInText::Changed);
     assert_eq!(helper.java(), JavaBinding::NoClass);
     assert_eq!(helper.evaluation(), Evaluation::Theorems);
     let assume = resolved("TLAPS", &local("TLAPS", "ASSUME TRUE"));
@@ -110,7 +116,7 @@ fn a_changed_proof_module_is_theorems_only_until_it_holds_something_tlc_evaluate
 #[test]
 fn a_java_backed_module_is_evaluated_from_a_copy_only_where_it_defines_no_method() {
     let source_only = resolved("Bitwise", &local("Bitwise", "a & b == 42")).unwrap();
-    assert_eq!(source_only.text(), BuiltInText::Changed);
+    assert_eq!(source_only.text(), &BuiltInText::Changed);
     assert_eq!(source_only.java(), JavaBinding::Unused);
     assert_eq!(source_only.evaluation(), Evaluation::Source);
     assert!(!source_only.is_library());
@@ -131,7 +137,7 @@ fn a_java_backed_module_is_evaluated_from_a_copy_only_where_it_defines_no_method
     let same = resolved("Bitwise", warpspec_modules::source("Bitwise").unwrap()).unwrap();
     assert_eq!(
         (same.text(), same.java()),
-        (BuiltInText::Same, JavaBinding::Methods)
+        (&BuiltInText::Same, JavaBinding::Methods)
     );
     assert_eq!(same.evaluation(), Evaluation::Source);
     assert!(same.is_library());
@@ -143,6 +149,88 @@ fn a_java_backed_module_is_evaluated_from_a_copy_only_where_it_defines_no_method
     assert!(!pure.is_library());
 }
 
+/// A copy may define its own operators beside the whole built-in text, but nothing that could
+/// change what a built-in definition or a Java method means
+#[test]
+fn a_java_backed_copy_may_add_definitions_beside_the_built_in_text() {
+    let bags = standard_source("Bags").unwrap();
+    let end = bags.find("\n====").unwrap();
+    let with = |added: &str| format!("{}\n{added}{}", &bags[..end], &bags[end..]);
+    let own = resolved(
+        "Bags",
+        &with("RECURSIVE Mine(_)\nLOCAL Mine(n) == IF n = 0 THEN 0 ELSE Mine(n - 1)\nOther == BagIn(1, EmptyBag)"),
+    )
+    .unwrap();
+    assert_eq!(
+        own.text(),
+        &BuiltInText::Extended(vec!["Mine".into(), "Other".into()])
+    );
+    assert_eq!(own.java(), JavaBinding::Methods);
+    assert_eq!(own.evaluation(), Evaluation::Source);
+    assert!(own.is_library());
+
+    let changed = |from: &str, to: &str| {
+        assert_eq!(bags.matches(from).count(), 1, "{from}");
+        with("Mine == 1").replacen(from, to, 1)
+    };
+    let (set, each) = ("BagToSet(B) == DOMAIN B", "SetToBag(S) == [e \\in S |-> 1]");
+    for refused in [
+        // a statement TLC checks
+        with("ASSUME 1 = 1"),
+        with("THEOREM 1 = 1"),
+        // definitions copied from another module
+        with("Sub == INSTANCE Naturals"),
+        with("INSTANCE Sequences"),
+        with("LOCAL INSTANCE Sequences"),
+        changed(
+            "LOCAL INSTANCE Naturals",
+            "EXTENDS Sequences\nLOCAL INSTANCE Naturals",
+        ),
+        // a declaration
+        with("CONSTANT Mine"),
+        with("VARIABLE Mine"),
+        // a name a built-in definition binds
+        with("e == 1"),
+        // a built-in definition hidden, or moved past another
+        changed(set, &format!("LOCAL {set}")),
+        changed(set, "@")
+            .replacen(each, set, 1)
+            .replacen('@', each, 1),
+        // a symbol
+        with("a %% b == a"),
+        // a built-in definition changed beside an added one
+        changed("[e \\in S |-> 1]", "[e \\in S |-> 2]"),
+    ] {
+        assert!(matches!(
+            resolved("Bags", &refused),
+            Err(ModuleRefusal::JavaBacked { .. })
+        ));
+    }
+
+    // TLC puts its own method in the place of a definition of this name, added or not
+    let bundled = "---- MODULE Bitwise ----\nEXTENDS Integers\nMask == 7\n====\n";
+    let adding = |name: &str| {
+        let text = bundled.replace(
+            "Mask == 7",
+            &format!("Mask == 7\n{name}(a, b, n, m) == Mask"),
+        );
+        let modules = Modules::new(&[("Root", &root("Bitwise")), ("Bitwise", &text)]);
+        let checked = modules.check(&Modules::library());
+        let of = |module: &str| (module == "Bitwise").then_some(bundled);
+        let java = JavaModules::new(checked.sources(), of, JavaNative::overrides);
+        let file = checked.sources().iter().find(|f| &*f.name == "Bitwise");
+        java.resolve(file.unwrap()).map(|module| module.text)
+    };
+    assert_eq!(
+        adding("Mine").unwrap(),
+        BuiltInText::Extended(vec!["Mine".into()])
+    );
+    assert!(matches!(
+        adding("And"),
+        Err(ModuleRefusal::JavaBacked { .. })
+    ));
+}
+
 #[test]
 fn a_changed_dependency_refuses_the_java_backed_module_that_reaches_it() {
     let folds = "MapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base";
@@ -152,7 +240,7 @@ fn a_changed_dependency_refuses_the_java_backed_module_that_reaches_it() {
     // `Folds` has no Java, so its copy is refused only for the module that depends on it
     let alone = spec("Folds").unwrap();
     let copy = alone.get("Folds").unwrap();
-    assert_eq!(copy.text(), BuiltInText::Changed);
+    assert_eq!(copy.text(), &BuiltInText::Changed);
     assert_eq!(copy.evaluation(), Evaluation::Source);
     assert_eq!(
         spec("Functions").unwrap_err().to_string(),
@@ -194,7 +282,7 @@ fn an_implicit_trace_module_is_resolved_like_a_written_one() {
     let trace = resolutions.get(TLC_TRACE_MODULE).unwrap();
     assert_eq!(
         (trace.text(), trace.java()),
-        (BuiltInText::Changed, JavaBinding::Unused)
+        (&BuiltInText::Changed, JavaBinding::Unused)
     );
 
     std::fs::remove_file(&path).unwrap();
@@ -203,7 +291,7 @@ fn an_implicit_trace_module_is_resolved_like_a_written_one() {
     let resolutions = ModuleResolutions::of(checked.sources()).unwrap();
     let trace = resolutions.get(TLC_TRACE_MODULE).unwrap();
     assert_eq!(trace.origin(), &ModuleOrigin::Standard);
-    assert_eq!(trace.text(), BuiltInText::Same);
+    assert_eq!(trace.text(), &BuiltInText::Same);
 }
 
 /// A module that appears earlier on the search path than the one a run read takes its place in

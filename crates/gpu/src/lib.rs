@@ -16,6 +16,7 @@ pub mod dense;
 pub mod error;
 pub mod launch;
 pub mod live;
+mod outcome;
 pub mod sim;
 pub mod spill;
 pub mod symmetry;
@@ -34,6 +35,7 @@ pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
 pub use error::{CapacityKind, CapacityLimit, Full, Inconsistency, Limit, LiveError, SearchError};
+pub use outcome::{Ended, SearchEnd, Searched, Seeds};
 
 /// A live progress hook: `(depth, generated, distinct, queue)`.
 pub type Progress = fn(u64, u64, u64, u64);

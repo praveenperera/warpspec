@@ -12,14 +12,16 @@ use crate::eval::{Effects, St};
 use crate::finalize::LassoStates;
 use crate::fingerprint::{State, StateKey};
 use crate::list::List;
-use crate::live::{self, Plan, Recorder};
+use crate::live::{self, Nodes, Plan, Recorder};
 use crate::memory::BudgetedVec;
 use crate::value::Value;
 
 use crate::check::judge::{Checks, InModel};
+use crate::check::liveness_step::Unrecorded;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Admitted, node_id};
+use crate::check::symmetry::Permutations;
 use crate::check::verdict::Verdict;
 use crate::check::witness::claim::{ExpansionSource, Terminal, WireReplay};
 use crate::check::witness::claimed::Claimed;
@@ -32,6 +34,21 @@ pub(in crate::check) struct Stem {
     pub(super) ordinal: usize,
     pub(in crate::check) states: Vec<Vec<Value>>,
     edges: Vec<claim::Occurrence>,
+}
+
+/// The turns of a claimed cycle that its counterexample shows
+struct Turns<'c> {
+    /// The node the cycle starts at
+    close: usize,
+    /// One past its last node
+    end: usize,
+    /// The state its last step reaches
+    arrival: &'c [u64],
+    /// Nodes from one state in the view the cycle starts in to the next
+    turn: usize,
+    /// Whether the cycle goes on for ever. A walk that does not close is checked in full before
+    /// it is refused, since a claim wrong in its steps is a fault and no refusal
+    closed: bool,
 }
 
 /// A matched occurrence, with the values TLC kept after fingerprinting
@@ -159,18 +176,31 @@ impl WireReplay {
             }
             .into_fault()
         })?;
+        let Turns {
+            close,
+            end,
+            arrival,
+            turn,
+            closed,
+        } = self.turns(s, plan, l, close)?;
+        let claimed = &l.nodes[..end];
         let mut ids = HashMap::new();
         let mut expected = Vec::new();
         let mut walk = Vec::new();
-        for node in &l.nodes {
-            let state = self.decode(&node.state)?;
+        let steps = claimed.iter().map(|node| node.state.as_slice());
+        for words in steps.chain([arrival]) {
+            let state = self.decode(words)?;
             let id = node_id(expected.len())?;
-            walk.push(*ids.entry(node.state.as_slice()).or_insert_with(|| {
+            walk.push(*ids.entry(words).or_insert_with(|| {
                 expected.push(state);
                 id
             }));
         }
-        if !full_states {
+        let back = walk
+            .pop()
+            .ok_or_else(|| WitnessMismatch::EmptyCycleNodes.into_fault())?;
+        // the search kept one state of each view the walk went through
+        if !full_states && l.views.is_none() {
             check(expected.len() as u64 <= self.expected.distinct, || {
                 WitnessMismatch::CycleDistinctOverflow {
                     nodes: expected.len(),
@@ -184,13 +214,14 @@ impl WireReplay {
                 .first()
                 .ok_or_else(|| WitnessMismatch::EmptyCycleNodes.into_fault())?,
         )?;
+        let mut keys = vec![root.key];
         let mut states = vec![root.values];
         let mut labels = HashMap::new();
         let mut cycle = Vec::new();
         let bit = |bits: &[u64], k: usize| bits[k / 64] & (1 << (k % 64)) != 0;
-        for (i, node) in l.nodes.iter().enumerate() {
-            let next = if i + 1 == walk.len() { close } else { i + 1 };
-            let (a, b) = (walk[i], walk[next]);
+        for (i, node) in claimed.iter().enumerate() {
+            let next = if i + 1 == end { close } else { i + 1 };
+            let (a, b) = (walk[i], walk.get(i + 1).copied().unwrap_or(back));
             match &node.edge {
                 claim::Edge::Stutter {} => {
                     check(a == b, || WitnessMismatch::CycleStutterStateMismatch {
@@ -203,15 +234,23 @@ impl WireReplay {
                         &expected[b as usize],
                         occurrence,
                         i as u64 + 1,
+                        s.checks,
                     )?;
                     // a closing edge must not replace the first occurrence of an equal state
                     if b as usize == states.len() {
+                        keys.push(target.key);
                         states.push(target.values);
                     }
                     labels.entry((a, b)).or_insert(label);
                 }
             }
             let (from, to) = (&states[a as usize], &states[b as usize]);
+            if i >= close && (i + 1 - close).is_multiple_of(turn) {
+                let first = walk[close] as usize;
+                let stays =
+                    keys[b as usize].same_state(State::Built(to), &keys[first], &states[first]);
+                check(stays, || WitnessMismatch::CycleTurnLeavesView { step: i })?;
+            }
             let q = t.nodes.get(node.tableau as usize).ok_or_else(|| {
                 WitnessMismatch::MissingCycleTableauNode {
                     step: i,
@@ -284,6 +323,9 @@ impl WireReplay {
                 }
             }
         }
+        if !closed {
+            return Err(live::never_closed());
+        }
         self.confirm_lookups(s)?;
         // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, none of which a
         // claim repeats
@@ -291,17 +333,74 @@ impl WireReplay {
             .unwalked_recovery()
             .map_err(|r| Fault::unsupported(r.to_string()))?;
         let mut cycle = walk.split_off(close);
-        live::normalize_walk(&mut walk, &mut cycle);
+        live::normalize_walk(&mut walk, &mut cycle, back);
         let stem = walk.len();
         walk.extend(cycle);
         if s.prog.plan.view.is_none() {
             plan.attribute(s.m, &states, &walk, stem)?;
         }
         let property = check_entry.property.clone();
-        let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
-            labels.get(&(a, b))
-        })?;
+        let label = |a, b| labels.get(&(a, b));
+        let (lasso, behavior) =
+            live::render_walk(s.m, &property, &states, &walk, stem, back, label)?;
         Ok((Verdict::LivenessViolated { property, lasso }, behavior))
+    }
+
+    /// Where the walk of `l`, whose cycle starts at node `first`, closes. Under a VIEW that is
+    /// the first turn that returns to the state an earlier one started from, or from which every
+    /// later turn goes the same way ([`live::Growth`]), as where the interpreter follows the walk
+    /// itself
+    fn turns<'c, 'p>(
+        &self,
+        s: &Search<'_, 'p, Claimed>,
+        plan: &Plan<'p>,
+        l: &'c claim::Lasso,
+        first: usize,
+    ) -> R<Turns<'c>> {
+        check(l.views.is_some() == s.prog.plan.view.is_some(), || {
+            WitnessMismatch::CycleWithoutViewTurns
+        })?;
+        let end = l.nodes.len();
+        let Some(views) = &l.views else {
+            let arrival = &l.nodes[first].state;
+            return Ok(Turns {
+                close: first,
+                end,
+                arrival,
+                turn: end - first,
+                closed: true,
+            });
+        };
+        let turn = usize::try_from(views.nodes).unwrap_or(usize::MAX);
+        let starts: Vec<(usize, &[u64])> = (first..end)
+            .step_by(turn)
+            .map(|at| (at, l.nodes[at].state.as_slice()))
+            .chain([(end, views.arrival.as_slice())])
+            .collect();
+        let growth = live::Growth::new(s.m, plan);
+        let mut decoded: Vec<Vec<Value>> = Vec::with_capacity(starts.len());
+        for &(end, arrival) in &starts {
+            let to = self.decode(arrival)?;
+            for (&(close, state), from) in starts.iter().zip(&decoded) {
+                if state == arrival || growth.repeats(from, &to) {
+                    return Ok(Turns {
+                        close,
+                        end,
+                        arrival,
+                        turn,
+                        closed: true,
+                    });
+                }
+            }
+            decoded.push(to);
+        }
+        Ok(Turns {
+            close: first,
+            end,
+            arrival: &views.arrival,
+            turn,
+            closed: false,
+        })
     }
 }
 
@@ -375,6 +474,7 @@ impl Search<'_, '_, Claimed> {
         want: &[Value],
         occurrence: &claim::Occurrence,
         level: u64,
+        checks: Checks,
     ) -> R<(Label, WitnessState)> {
         let mut next = vec![None; from.len()];
         let mut cursor = Cursor::default();
@@ -400,7 +500,7 @@ impl Search<'_, '_, Claimed> {
                 },
             )?;
             let state = self.witness_state(t, level + 1)?;
-            if self.checks == Checks::All {
+            if checks == Checks::All {
                 let kept = St::Full(&state.values);
                 check(
                     self.invariants(kept, level + 1)?.is_none()
@@ -437,7 +537,8 @@ impl Search<'_, '_, Claimed> {
                     .edges
                     .get(i - 1)
                     .ok_or_else(|| WitnessMismatch::MissingStemEdge { step: i - 1 }.into_fault())?;
-                let (label, state) = self.witness_edge(from, &expected, occurrence, i as u64)?;
+                let (label, state) =
+                    self.witness_edge(from, &expected, occurrence, i as u64, self.checks)?;
                 (Some(label), state)
             } else {
                 (None, self.witness_root(stem.ordinal, &expected)?)
@@ -465,6 +566,14 @@ impl Search<'_, '_, Claimed> {
     }
 }
 
+/// A claimed finite temporal counterexample, walked by Init and Next
+struct FiniteWalk {
+    /// The property TLC names
+    property: String,
+    root: WitnessState,
+    steps: Vec<(Label, WitnessState)>,
+}
+
 /// The path of a finite temporal counterexample, over the witness's own nodes
 struct FinitePath {
     property: String,
@@ -473,10 +582,25 @@ struct FinitePath {
     actions: Vec<Label>,
 }
 
-impl Search<'_, '_, Claimed> {
+impl<'p> Search<'_, 'p, Claimed> {
     /// The claimed finite counterexample to a temporal PROPERTY, checked step by step against
     /// Init, Next and the tableau of its safety part
     pub(in crate::check) fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
+        let orbits = self.live.take_if(|g| g.orbits()).map(|g| g.plan);
+        let unrecorded = self
+            .unrecorded
+            .take_if(|u| matches!(u, Unrecorded::Symmetry { .. }));
+        let undecided = match unrecorded {
+            Some(Unrecorded::Symmetry { plan, .. }) => Some(*plan),
+            Some(Unrecorded::Claimed(_)) | None => None,
+        };
+        if let Some(plan) = orbits.or(undecided) {
+            // the search over every state met it, on states that need not stand for their orbits
+            // and that the check's safety properties were not asked about
+            self.live = Some(Recorder::new(plan, Nodes::States, &self.exec));
+            self.perms = Permutations::default();
+            self.checks = Checks::Temporal;
+        }
         let path = self.finite_path()?;
         self.m.set_effects(Effects::Run);
         self.safety_temporal(path.property, &path.nodes, Some(&path.actions))
@@ -487,7 +611,62 @@ impl Search<'_, '_, Claimed> {
             return Err(WitnessMismatch::ExpectedSafetyTemporalTerminal.into_fault());
         };
         // the walk below keeps states in the search the claim is held by
-        let (path, claimed) = (path.clone(), property.clone());
+        let path = path.clone();
+        let plan = &self
+            .live
+            .as_ref()
+            .ok_or_else(|| WitnessMismatch::MissingLivenessPlan.into_fault())?
+            .plan;
+        let walk = self.finite_walk(plan, property, &path, self.checks)?;
+        let mut ids = HashMap::new();
+        let mut nodes = Vec::with_capacity(path.steps.len() + 1);
+        let mut actions = Vec::with_capacity(path.steps.len());
+        let id = self.witness_node(walk.root, None)?;
+        ids.insert(path.initial.state.as_slice(), id);
+        nodes.push(id);
+        for (i, (step, (label, state))) in path.steps.iter().zip(walk.steps).enumerate() {
+            let id = match ids.entry(step.state.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(known) => *known.get(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    *new.insert(self.witness_node(state, Some((nodes[i], label.clone())))?)
+                }
+            };
+            nodes.push(id);
+            actions.push(label);
+        }
+        self.install_claim();
+        *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
+        self.evidence.0.confirm_lookups(self)?;
+        Ok(FinitePath {
+            property: walk.property,
+            nodes,
+            actions,
+        })
+    }
+
+    /// The property TLC names for the claimed finite counterexample `path` to `claimed` that
+    /// its liveness step met after the search stopped. Any step of it may be the one whose check
+    /// stopped the search, so the walk asks for no safety check. It repeats evaluations of the
+    /// search, so it refuses one with an effect
+    pub(super) fn second_violation(
+        &self,
+        plan: &Plan<'p>,
+        claimed: &claim::Check,
+        path: &claim::Path,
+    ) -> R<String> {
+        let _effects = self.m.defer(self.exec.verification());
+        Ok(self
+            .finite_walk(plan, claimed, path, Checks::Temporal)?
+            .property)
+    }
+
+    fn finite_walk(
+        &self,
+        plan: &Plan<'p>,
+        claimed: &claim::Check,
+        path: &claim::Path,
+        checks: Checks,
+    ) -> R<FiniteWalk> {
         // the live step reaches the sink through concrete successors, which a graph of views
         // does not keep
         check(self.prog.plan.view.is_none(), || {
@@ -500,34 +679,17 @@ impl Search<'_, '_, Claimed> {
             .into_fault()
         })?;
         let root = self.witness_root(ordinal, &self.evidence.0.decode(&path.initial.state)?)?;
-        let mut ids = HashMap::new();
-        let mut nodes = Vec::with_capacity(path.steps.len() + 1);
-        let mut actions = Vec::with_capacity(path.steps.len());
-        let id = self.witness_node(root, None)?;
-        ids.insert(path.initial.state.as_slice(), id);
-        nodes.push(id);
+        let mut steps: Vec<(Label, WitnessState)> = Vec::with_capacity(path.steps.len());
         for (i, step) in path.steps.iter().enumerate() {
-            let from = nodes[i];
             let (label, state) = self.witness_edge(
-                &self.nodes[from as usize].state,
+                &steps.last().map_or(&root, |(_, s)| s).values,
                 &self.evidence.0.decode(&step.state)?,
                 &step.occurrence,
                 i as u64 + 1,
+                checks,
             )?;
-            let id = match ids.entry(step.state.as_slice()) {
-                std::collections::hash_map::Entry::Occupied(known) => *known.get(),
-                std::collections::hash_map::Entry::Vacant(new) => {
-                    *new.insert(self.witness_node(state, Some((from, label.clone())))?)
-                }
-            };
-            nodes.push(id);
-            actions.push(label);
+            steps.push((label, state));
         }
-        let plan = &self
-            .live
-            .as_ref()
-            .ok_or_else(|| WitnessMismatch::MissingLivenessPlan.into_fault())?
-            .plan;
         let index = claimed.index as usize;
         let check_entry = plan.checks.get(index).ok_or_else(|| {
             WitnessMismatch::MissingSafetyTemporalProperty {
@@ -542,9 +704,9 @@ impl Search<'_, '_, Claimed> {
                 actual: check_entry.property.clone(),
             }
         })?;
-        let states: Vec<&[Value]> = nodes
-            .iter()
-            .map(|&id| &*self.nodes[id as usize].state)
+        let states: Vec<&[Value]> = std::iter::once(&root)
+            .chain(steps.iter().map(|(_, s)| s))
+            .map(|s| &*s.values)
             .collect();
         check(plan.ends_badly(self.m, index, &states), || {
             WitnessMismatch::SafetyTemporalDidNotFail {
@@ -561,13 +723,10 @@ impl Search<'_, '_, Claimed> {
             .ok_or_else(|| WitnessMismatch::MissingSafetyTemporalSchedule { index }.into_fault())?
             .property
             .clone();
-        self.install_claim();
-        *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
-        self.evidence.0.confirm_lookups(self)?;
-        Ok(FinitePath {
+        Ok(FiniteWalk {
             property,
-            nodes,
-            actions,
+            root,
+            steps,
         })
     }
 

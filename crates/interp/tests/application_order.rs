@@ -45,6 +45,15 @@ fn refuses(body: &str, config: &str) {
     assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
 }
 
+/// The check passes with these generated and distinct counts and this depth
+fn passed_with(body: &str, config: &str, counts: (u64, u64, u64)) {
+    let report = run_configured(body, AfterAssigned::Test, config);
+    assert_eq!(report.verdict, Verdict::Passed, "{body}");
+    let stats = report.stats;
+    let stats = (stats.generated, stats.distinct, stats.depth);
+    assert_eq!(stats, counts, "{body}");
+}
+
 /// How many prints startup made
 fn startup_prints(r: &Report) -> usize {
     let startup = [PrintPhase::Constants, PrintPhase::Assumptions];
@@ -386,11 +395,12 @@ Next == F[{}] /\ x' = x",
 }
 
 #[test]
-fn overlong_tuple_key_on_action_lambda_refuses_instead_of_domain_error() {
-    refuses(
+fn an_action_lambda_ignores_the_end_of_an_overlong_tuple_key() {
+    passed_with(
         r"Init == x = 0
 Next == [i, j \in {0, 1} |-> x' = i + j][<<0, 1, 2>>]",
         "",
+        (3, 2, 2),
     );
     passed(
         r"Init == x = 1
@@ -470,20 +480,31 @@ Inv == x = {2}",
 }
 
 #[test]
-fn conversion_refuses_an_except_miss_or_bound_error() {
-    refuses(
+fn except_on_a_converted_function_ignores_a_miss_and_raises_on_another_kind() {
+    let r = run(
         r"P == SUBSET {1}
 F == [s \in P \cup P |-> 1]
 Init == x = 0
 Next == F = F /\ ([F EXCEPT ![1] = 2] = F) /\ x' = 1",
-        "",
+        AfterAssigned::Test,
     );
-    refuses(
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Eval,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+    passed(
         r"P == SUBSET {1}
 F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
-        "",
     );
     passed(
         r"P == SUBSET {1}
@@ -494,7 +515,7 @@ Next == [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
 }
 
 #[test]
-fn conversion_refuses_domain_membership_and_short_keys_before_testing_the_bounds() {
+fn conversion_refuses_domain_membership_but_answers_except_at_a_short_key() {
     refuses(
         r"CONSTANT m
 P == SUBSET {1}
@@ -503,17 +524,16 @@ Init == x = 0
 Next == F = F /\ m \notin DOMAIN F /\ x' = x",
         "CONSTANT m = m",
     );
-    refuses(
+    passed(
         r"P == SUBSET {1}
 F == [s \in P \cup P, t \in {0} |-> 0]
 Init == x = 0
 Next == F = F /\ [F EXCEPT ![<<{}>>] = 1] = F /\ x' = x",
-        "",
     );
 }
 
 #[test]
-fn conversion_allows_whole_function_reuse_but_not_lazy_lookup_or_tuple_conversion() {
+fn conversion_allows_reuse_and_lookup_but_not_tuple_conversion() {
     passed(
         r"P == SUBSET {1, 2}
 F == [s \in P \cup P |-> 0]
@@ -526,17 +546,19 @@ F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ F = F /\ x' = x",
     );
-    for step in [r"F[{}] = 0 /\ x' = x", "x' = Len(F)"] {
-        refuses(
-            &format!(
-                r"P == SUBSET {{1}}
+    passed(
+        r"P == SUBSET {1}
 F == [s \in P \cup P |-> 0]
 Init == x = 0
-Next == F = F /\ {step}"
-            ),
-            "",
-        );
-    }
+Next == F = F /\ F[{}] = 0 /\ x' = x",
+    );
+    refuses(
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == F = F /\ x' = Len(F)",
+        "",
+    );
 }
 
 #[test]
@@ -641,29 +663,44 @@ Next == R = R /\ R[<<0,1>>] = TRUE /\ x' = x",
 }
 
 #[test]
-fn conversion_must_not_choose_how_to_apply_an_overlong_key() {
-    refuses(
+fn an_overlong_key_finds_an_entry_until_the_function_is_converted() {
+    passed(
         r"Init == x = 0
 Next == (LET F == [s \in SUBSET {1}, j \in {1} |-> TRUE] IN F = F /\ F[<<{},1,2>>]) /\ x' = x",
-        "",
     );
+    let spec = |prefix: &str| {
+        format!(
+            r"F == [i \in SUBSET {{1}}, j \in {{1}} |-> 0]
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({prefix} F[<<{{}},1,2>>] = 0)"
+        )
+    };
+    let config = "INVARIANT Inv CHECK_DEADLOCK FALSE";
+    passed_with(&spec(""), config, (2, 2, 2));
+    let r = run_configured(&spec(r"F = F /\"), AfterAssigned::Test, config);
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InvariantError {
+                at: InvariantErrorAt::Successor(_),
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 2));
+}
+
+#[test]
+fn conversion_of_an_invariant_local_refuses_an_overlong_key() {
     refuses(
         r"Init == x = 0
 Next == UNCHANGED x
 Inv == LET F == [s \in SUBSET {1}, j \in {1} |-> 0] IN F = F /\ F[<<{},1,2>>] = 0",
         "INVARIANT Inv",
     );
-    for prefix in ["", r"F = F /\"] {
-        refuses(
-            &format!(
-                r"F == [i \in SUBSET {{1}}, j \in {{1}} |-> 0]
-Init == x = 0
-Next == x = 0 /\ x' = 1
-Inv == x = 0 \/ ({prefix} F[<<{{}},1,2>>] = 0)"
-            ),
-            "INVARIANT Inv CHECK_DEADLOCK FALSE",
-        );
-    }
 }
 
 fn domain_step(expr: &str) -> String {
@@ -928,15 +965,10 @@ Inv == x = 0 \/ ({prefix} [F EXCEPT ![{key}] = 1][{{}}] = 0)"
     let trace = r.trace.unwrap().json;
     assert_eq!(trace["trace"][0]["vars"]["x"], 0);
     assert_eq!(trace["trace"][1]["vars"]["x"], 1);
-    // a converted union with repeated keys still lacks evidence for indexed use
-    refuses(&spec(r"F = F /\", "m"), config);
-    refuses(&spec(r"F = F /\", "{2}"), config);
-    let r = run_configured(&spec("", "{2}"), AfterAssigned::Test, config);
-    assert_eq!(r.verdict, Verdict::Passed);
-    assert_eq!(
-        (r.stats.generated, r.stats.distinct, r.stats.depth),
-        (2, 2, 2)
-    );
+    // a listed domain lacks the key, which leaves the function as it is
+    passed_with(&spec(r"F = F /\", "m"), config, (2, 2, 2));
+    passed_with(&spec(r"F = F /\", "{2}"), config, (2, 2, 2));
+    passed_with(&spec("", "{2}"), config, (2, 2, 2));
 }
 
 #[test]

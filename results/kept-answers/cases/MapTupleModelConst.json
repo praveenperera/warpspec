@@ -6,7 +6,7 @@
   },
   "tlc_revision": "faafd1753",
   "inputs": {
-    "MapTupleModel.tla": "84698b6751c70d8ae0060a1210d0736ec7b8e632bbafac9f69e46a2501f406bb",
+    "MapTupleModel.tla": "c57843922611dccc17b9cacbb8d3593f6cb85c95722b4b6c1baca5a669e71d8c",
     "MapTupleModelConst.cfg": "bf2b08a0fc1d2e4ad183af641b88486da7632569ec0410b8a6a095d351372283"
   },
   "tlc": {

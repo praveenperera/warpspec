@@ -107,6 +107,7 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
         generated: counts.generated,
         distinct: counts.distinct,
         dispatch: claim.dispatch(),
+        seconds: claim.seconds(),
         depth,
         ..Stats::default()
     })
@@ -218,6 +219,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                         message,
                         cause,
                         successor: f.partial.map(|p| (Rc::from(p.vars), p.label)),
+                        unprinted: None,
                         then_deadlocked: false,
                     });
                     return fail(self, failure, counts, &mut buf);
@@ -236,6 +238,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                         message,
                         cause: NextCause::Incomplete,
                         successor: Some((Rc::from(values), act.label())),
+                        unprinted: None,
                         then_deadlocked: false,
                     });
                     return fail(self, failure, ReplayCounts::Included, &mut buf);

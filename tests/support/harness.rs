@@ -252,6 +252,16 @@ pub fn warpspec(args: &[&str]) -> Command {
     cmd
 }
 
+/// What the text report of a CPU check says below its heading, which names the version and the
+/// `files` it checked, such as `M.tla with M.cfg`
+pub fn below_heading<'t>(text: &'t str, files: &str) -> &'t str {
+    let (heading, rest) = text.split_once('\n').expect("a heading");
+    let version = env!("CARGO_PKG_VERSION");
+    let named = format!("warpspec {version}: checking {files} on the CPU (");
+    assert!(heading.starts_with(&named), "{text}");
+    rest
+}
+
 /// `warpspec(args)` with tier 0 on, as a user's check runs
 pub fn tier0(args: &[&str]) -> Command {
     let mut cmd = warpspec(args);

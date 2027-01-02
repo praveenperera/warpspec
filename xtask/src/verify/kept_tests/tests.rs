@@ -635,10 +635,33 @@ fn an_entry_for_a_removed_command_holds_only_while_no_source_names_it() {
     let there = script.check(&now, &none).unwrap_err().to_string();
     assert!(there.contains("scripts/all.sh still has"), "{there}");
 
-    let mut in_code = now.clone();
-    in_code.code = ["Verify", "OldSuite"].map(str::to_owned).into();
-    let named = gone.check(&in_code, &none).unwrap_err().to_string();
-    assert!(named.ends_with("still names code"), "{named}");
+    for accepting in [
+        "#[derive(Debug, Subcommand)] enum Command { Verify(Suite), OldSuite }",
+        "#[derive(clap::Subcommand)] enum Command { Verify { old_suite: bool } }",
+        "#[derive(Args)] struct Verify { #[command(subcommand)] verify: Suite } \
+         #[derive(ValueEnum)] enum Suite { #[value(name = \"old-suite\")] First }",
+        "mod inner { #[derive(Parser)] struct Verify { verify: bool, \
+         #[arg(long, visible_aliases = [\"old-suite\"])] first: bool } }",
+    ] {
+        let now = Inventory::of_file("xtask/src/cli.rs", accepting).unwrap();
+        let named = gone.check(&now, &none).unwrap_err().to_string();
+        assert!(named.contains("still accept each word"), "{named}");
+    }
+    let other_code = "fn verify() {} enum Suite { OldSuite } struct Run { old_suite: bool } \
+         #[derive(Subcommand)] enum Command { /** verify old */ Verify }";
+    let now_other = Inventory::of_file("xtask/src/cli.rs", other_code).unwrap();
+    gone.check(&now_other, &none).unwrap();
+
+    let option = entry("deleted", "words_gone = [\"--old-option\"]").unwrap();
+    option.check(&now, &none).unwrap();
+    assert!(!option.excuses(&deleted, &was), "the test never said it");
+    let said = read("#[test] fn it_runs() { go(&[\"clean\", \"--old-option\"]); }");
+    let gone_option = only(problems(&said, &read("fn go() {}"), &BTreeMap::new()));
+    assert!(option.excuses(&gone_option, &said));
+    assert!(option.check(&now, &sources("clean --old-option")).is_err());
+    let field = "#[derive(Args)] struct Clean { #[arg(long)] old_option: bool }";
+    let accepts = Inventory::of_file("src/clean.rs", field).unwrap();
+    assert!(option.check(&accepts, &none).is_err());
 
     let commented = read(
         "/// verify other-suite\n#[test] fn it_runs() { /* verify other-suite */ go(\"new\"); }",
@@ -658,8 +681,9 @@ fn an_entry_for_a_removed_command_holds_only_while_no_source_names_it() {
         ("", "shorter than 4 characters"),
         (" - ", "shorter than 4 characters"),
         ("a b", "shorter than 4 characters"),
-        ("verify", "neither two words nor a path"),
-        ("- verify", "neither two words nor a path"),
+        ("verify", "neither two words, a path nor an option"),
+        ("-verify", "neither two words, a path nor an option"),
+        ("- verify", "neither two words, a path nor an option"),
     ] {
         let refused = entry("deleted", &format!("words_gone = [\"{text}\"]"));
         let why = refused.unwrap_err().to_string();

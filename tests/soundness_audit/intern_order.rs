@@ -15,7 +15,7 @@ use crate::gen_error_class::{
     Answer, Decline, EVERY_BACKEND, check_every_mode, forced, forced_run,
 };
 use crate::harness::{AUTO_COLD, counts, json, warpspec};
-use crate::support::{arg, check_all_modes, write_spec};
+use crate::support::{arg, check, check_all_modes, write_spec};
 
 /// The cfg lists `zb, ya, xc`, an order neither their text nor the spec's `{xc, zb, ya}`
 /// follows
@@ -1085,19 +1085,56 @@ fn cfg_replacements_that_read_files_are_refused_where_used() {
     }
 }
 
+/// A set's `deepCopy` is the set itself in TLC, and a function's shares its keys, so `PrintT`
+/// sorts the fields of a record it reaches there for good, where it copies a record or a tuple.
+/// The prints are TLC's (2026.12.07)
+#[test]
+fn a_print_leaves_the_members_of_a_set_sorted() {
+    let sorted = r#""[a |-> 1, b |-> 1]""#;
+    let written = r#""[b |-> 1, a |-> 1]""#;
+    let cases = [
+        ("r", "[a |-> 1, b |-> 1]", written),
+        ("<<r>>", "<<[a |-> 1, b |-> 1]>>", written),
+        ("{r}", "{[a |-> 1, b |-> 1]}", sorted),
+        ("<<{r}>>", "<<{[a |-> 1, b |-> 1]}>>", sorted),
+        ("{r} \\cup {}", "{[a |-> 1, b |-> 1]}", sorted),
+        (
+            "(r :> 1) @@ ([b |-> 3, a |-> 4] :> 2)",
+            "([a |-> 1, b |-> 1] :> 1 @@ [a |-> 4, b |-> 3] :> 2)",
+            sorted,
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (printed, shown, after) in cases {
+        let tla = format!(
+            "---- MODULE Printed ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nSeed == [a |-> 0, b |-> 0]\nASSUME LET r == [b |-> 1, a |-> Cardinality({{1}})] IN PrintT({printed}) /\\ PrintT(ToString(r))\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), "Printed", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", "auto"] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(0), "{backend} {printed}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([shown, after]), "{printed}");
+        }
+    }
+}
+
 /// TLC's Java builds the rows of one `CSVRead`, and the result of every IOUtils process, on one
 /// shared array of field names. Its `normalize()` sorts that array in place under every other
 /// record, whose values then sit under the wrong names, while a print, `EXCEPT`, `DOMAIN` and a
 /// field read take a copy or leave it alone. A record whose names TLC would sort stops the check
-/// where it is compared, listed in a set or kept in a state, and answers everywhere else. The
-/// prints are TLC's (2026.12.07)
+/// where it is compared, listed in a set or kept in a state, and answers everywhere else. A
+/// process's result that no other is left beside sorts rightly, but TLC gives a later one its
+/// values under the wrong names. The prints are TLC's (2026.12.07)
 #[test]
 fn records_sharing_their_names_stop_only_where_tlc_sorts_them() {
     let read = "LET r == CSVRead(<<\"b\", \"a\">>, \"#\", \"o.csv\") IN";
     let exec = "LET r == IOExec(<<\"sh\", \"-c\", \"printf z; exit 4\">>) IN";
     let stop = "the array of names it shares with other records";
+    let misread = "which sorted the names away from this record's values";
     // `Seed` ranks `a` before `b`, and `stderr` before `stdout` before `exitValue`
-    let cases: [(String, Result<&[&str], &str>); 17] = [
+    let record = "[stderr |-> \"\", stdout |-> \"z\", exitValue |-> 4]";
+    let run_again = "IOExec(<<\"sh\", \"-c\", \"printf z; exit 4\">>)";
+    let cases: [(String, Result<&[&str], &str>); 25] = [
         (
             format!("{read} PrintT(r) /\\ PrintT(r[2].a \\o r[3].b)"),
             Ok(&[
@@ -1159,8 +1196,39 @@ fn records_sharing_their_names_stop_only_where_tlc_sorts_them() {
                 r#""z""#,
             ]),
         ),
-        (format!("{exec} r = r"), Err(stop)),
-        (format!("{exec} PrintT({{r}})"), Err(stop)),
+        (format!("{exec} r = r"), Ok(&[])),
+        (format!("{run_again} = {record}"), Ok(&[])),
+        (format!("{record} = {run_again}"), Ok(&[])),
+        (
+            format!("{exec} r = {record} /\\ r.exitValue = 4 /\\ PrintT(ToString(r))"),
+            Ok(&[r#""[stderr |-> \"\", stdout |-> \"z\", exitValue |-> 4]""#]),
+        ),
+        (
+            format!("{exec} PrintT({{r}}) /\\ PrintT(ToString(r))"),
+            Ok(&[
+                r#"{[stderr |-> "", stdout |-> "z", exitValue |-> 4]}"#,
+                r#""[stderr |-> \"\", stdout |-> \"z\", exitValue |-> 4]""#,
+            ]),
+        ),
+        // nothing holds the first result any more
+        (
+            format!("{run_again}.exitValue = 4 /\\ {run_again} = {record}"),
+            Ok(&[]),
+        ),
+        // TLC gives FALSE, a failed comparison or the wrong field in each of these (exit 10)
+        (format!("{run_again} = {run_again}"), Err(misread)),
+        (
+            format!("{run_again} = {record} /\\ {run_again}.exitValue = 4"),
+            Err(misread),
+        ),
+        (
+            format!("{exec} r.exitValue = 4 /\\ {run_again} = {record} /\\ r.exitValue = 4"),
+            Err(misread),
+        ),
+        (
+            format!("PrintT({{{run_again}, {run_again}}})"),
+            Err(misread),
+        ),
     ];
     let modules = "EXTENDS Naturals, Sequences, TLC, CSV, IOUtils\nVARIABLE x\nSeed == <<[a |-> 0, b |-> 0], [stderr |-> 0, stdout |-> 0, exitValue |-> 0]>>\n";
     let run = |tla: &str, backend: &str| {
@@ -1209,4 +1277,392 @@ fn records_sharing_their_names_stop_only_where_tlc_sorts_them() {
             assert!(message.contains(stop), "{backend}: {body}: {v}");
         }
     }
+}
+
+/// Checks a spec with `assumes` after a record that interns `stderr` before the names
+/// IOUtils' result record lists first, in every mode
+fn result_records(
+    name: &str,
+    assumes: &str,
+    mut assert_case: impl FnMut(&str, Option<i32>, &Value),
+) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = format!(
+        "---- MODULE {name} ----
+EXTENDS Integers, Sequences, TLC, IOUtils, Json
+Seed == [stderr |-> \"\", exitValue |-> 1, stdout |-> \"\"]
+Echo(s) == IOExec(<<\"echo\", \"-n\", s>>)
+A == [exitValue |-> 0, stdout |-> \"a\", stderr |-> \"\"]
+{assumes}
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_case(at, code, v)
+    });
+}
+
+/// IOUtils builds its result record in the Java's order of the fields, which `ToString`, `ToJson`
+/// and `DOMAIN` read as built, and a comparison, a set or `TLCEval` sorts it into TLC's order
+/// of their names for every later use. TLC 2026.11.28 (`-workers 1`)
+#[test]
+#[cfg(unix)]
+fn a_result_record_prints_as_java_built_it_until_tlc_sorts_it() {
+    let built = r#""[exitValue |-> 0, stdout |-> \"a\", stderr |-> \"\"]""#;
+    let sorted = r#""[stderr |-> \"\", exitValue |-> 0, stdout |-> \"a\"]""#;
+    let plain = r#"[stderr |-> "", exitValue |-> 0, stdout |-> "a"]"#;
+    let members = format!("{{{plain}}}");
+    let cases: [(&str, &str, &[&str]); 9] = [
+        (
+            "ResultPrinted",
+            "ASSUME PrintT(ToString(Echo(\"a\"))) /\\ PrintT(Echo(\"a\")) /\\ PrintT(ToString(Echo(\"a\")))",
+            &[built, plain, built],
+        ),
+        (
+            "ResultCompared",
+            "ASSUME LET r == Echo(\"a\") IN PrintT(ToString(r)) /\\ r = A /\\ PrintT(ToString(r)) /\\ PrintT(r.stdout)",
+            &[built, sorted, "\"a\""],
+        ),
+        ("ResultInSet", "ASSUME PrintT({Echo(\"a\")})", &[&members]),
+        (
+            "ResultMember",
+            "ASSUME Echo(\"a\") \\in {A} /\\ PrintT(\"in\")",
+            &["\"in\""],
+        ),
+        (
+            "ResultForced",
+            "ASSUME LET r == TLCEval(Echo(\"a\")) IN PrintT(ToString(r))",
+            &[sorted],
+        ),
+        (
+            "ResultChanged",
+            "ASSUME PrintT(ToString([Echo(\"b\") EXCEPT !.stdout = \"a\"])) /\\ PrintT(ToString(Echo(\"a\")))",
+            &[built, built],
+        ),
+        (
+            "ResultWritten",
+            "ASSUME PrintT(ToJson(Echo(\"a\"))) /\\ PrintT(ToString(DOMAIN Echo(\"a\")))",
+            &[
+                r#""{\"exitValue\":0,\"stdout\":\"a\",\"stderr\":\"\"}""#,
+                r#""{\"stderr\", \"exitValue\", \"stdout\"}""#,
+            ],
+        ),
+        (
+            "ResultsBeside",
+            "ASSUME LET a == Echo(\"a\") b == Echo(\"b\") IN PrintT(a.stdout) /\\ PrintT(b.stdout) /\\ PrintT(ToString(a))",
+            &["\"a\"", "\"b\"", built],
+        ),
+        (
+            "ResultRegister",
+            "ASSUME TLCSet(1, Echo(\"a\")) /\\ PrintT(ToString(TLCGet(1))) /\\ PrintT(TLCGet(1).stdout)",
+            &[built, "\"a\""],
+        ),
+    ];
+    for (name, assumes, want) in cases {
+        result_records(name, assumes, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
+        });
+    }
+}
+
+/// Every result record holds its names in one array of the IOUtils class. Normalizing the first
+/// of them sorts that array and the values of that record alone, so each of the others has the
+/// name `stderr` beside its exit value, `exitValue` beside its output and `stdout` beside what
+/// it wrote to its error stream from then on. TLC prints `""` for the second `stdout` here and
+/// finds the equal records unequal. The check stops at such a read
+#[test]
+#[cfg(unix)]
+fn a_result_record_read_beside_a_sorted_one_is_refused() {
+    for (name, assumes) in [
+        (
+            "ResultAfterSort",
+            "ASSUME Echo(\"a\") = A\nASSUME PrintT(Echo(\"b\").stdout)",
+        ),
+        (
+            "ResultsCompared",
+            "ASSUME LET a == Echo(\"a\") b == Echo(\"a\") IN a = b",
+        ),
+        (
+            "ResultHeld",
+            "ASSUME LET a == Echo(\"a\") b == Echo(\"b\") IN PrintT(b.stdout) /\\ a = A /\\ PrintT(b.stdout)",
+        ),
+        (
+            "ResultAfterForced",
+            "ASSUME \\A s \\in {\"a\"} : PrintT(TLCEval(Echo(s)).stdout) /\\ PrintT(Echo(\"b\").stdout)",
+        ),
+        // the print of a set sorts what it holds
+        (
+            "ResultAfterSet",
+            "ASSUME LET a == Echo(\"a\") IN PrintT({a}) /\\ PrintT(Echo(\"b\").stdout)",
+        ),
+        // the new `stdout` leaves the exit value where it was
+        (
+            "ResultChangedElsewhere",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == [Echo(\"b\") EXCEPT !.stdout = \"c\"] IN PrintT(b.exitValue)",
+        ),
+        (
+            "ResultRegisterRead",
+            "ASSUME TLCSet(1, Echo(\"b\")) /\\ Echo(\"a\") = A\nASSUME PrintT(TLCGet(1).stdout)",
+        ),
+    ] {
+        result_records(name, assumes, |at, code, v| {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("which sorted the names away from this record's values"),
+                "{at}: {v}"
+            );
+        });
+    }
+}
+
+/// A result record whose names TLC sorted under it still answers what the sort cannot change:
+/// its field names, a field whose value is the one that moved there, a field given a new value,
+/// and nothing at all. The record the array was sorted for reads as it should, whatever others
+/// are held. TLC 2026.11.28 (`-workers 1`)
+#[test]
+#[cfg(unix)]
+fn a_result_record_beside_a_sorted_one_answers_what_the_sort_left() {
+    let names = r#"{"stderr", "exitValue", "stdout"}"#;
+    let plain = r#"{[stderr |-> "", exitValue |-> 0, stdout |-> "a"]}"#;
+    let sorted = r#""[stderr |-> \"\", exitValue |-> 0, stdout |-> \"a\"]""#;
+    let cases: [(&str, &str, &[&str]); 7] = [
+        (
+            "ResultNames",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == Echo(\"b\") IN PrintT(DOMAIN b)",
+            &[names],
+        ),
+        (
+            "ResultSameValue",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == IOExec(<<\"false\">>) IN PrintT(b.stdout)",
+            &["\"\""],
+        ),
+        (
+            "ResultChangedThere",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == [Echo(\"b\") EXCEPT !.stdout = \"c\"] IN PrintT(b.stdout)",
+            &["\"c\""],
+        ),
+        (
+            "ResultFirstSorted",
+            "ASSUME LET a == Echo(\"a\") b == Echo(\"b\") IN PrintT(b.stdout) /\\ a = A /\\ PrintT(a.stdout) /\\ PrintT(ToString(a))",
+            &["\"b\"", "\"a\"", sorted],
+        ),
+        (
+            "ResultUnread",
+            "ASSUME TLCSet(1, Echo(\"b\")) /\\ Echo(\"a\") = A /\\ PrintT(\"ran\")",
+            &["\"ran\""],
+        ),
+        (
+            "ResultCounted",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == <<Echo(\"b\"), 1>> IN PrintT(b[2])",
+            &["1"],
+        ),
+        (
+            "ResultSetPrinted",
+            "ASSUME LET r == Echo(\"a\") IN PrintT({r}) /\\ PrintT(ToString(r)) /\\ PrintT(r.stdout)",
+            &[plain, sorted, "\"a\""],
+        ),
+    ];
+    for (name, assumes, want) in cases {
+        result_records(name, assumes, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
+        });
+    }
+}
+
+/// A misread field stops the check only where the answer shows which value TLC read. Each
+/// expression here over the record `b`, whose names TLC sorted away from its values, gives one
+/// value whichever it is. TLC 2026.11.28 (`-workers 1`)
+#[test]
+#[cfg(unix)]
+fn a_misread_field_no_result_shows_stops_nothing() {
+    let names = r#"{"stderr", "exitValue", "stdout"}"#;
+    for (at, (expression, want)) in [
+        ("DOMAIN [b EXCEPT !.stdout = @]", names),
+        ("DOMAIN [b EXCEPT !.stdout = <<@, 1>>]", names),
+        ("<<b.stdout, 1>>[2]", "1"),
+        ("LET v == b.stdout IN v = v", "TRUE"),
+        ("b = b", "TRUE"),
+        ("LET r == <<b.stdout, 1>> IN r = r", "TRUE"),
+        ("b.stdout \\in STRING", "TRUE"),
+        // the comparison sorts the record, which the change then copies
+        (
+            "LET s == [stdout |-> b.stdout, stderr |-> 1] IN <<s = s, ToString([s EXCEPT !.stdout = 1])>>",
+            r#"<<TRUE, "[stderr |-> 1, stdout |-> 1]">>"#,
+        ),
+        (r#"b.stdout = "b" \/ b.stdout = """#, "TRUE"),
+        (r#"IF b.stdout = "b" THEN 1 ELSE 1"#, "1"),
+        (r#"(IF b.stdout = "b" THEN <<1>> ELSE <<1, 2>>)[1]"#, "1"),
+        (
+            r#"CASE b.stdout = "b" -> "x" [] b.stdout = "" -> "x" [] OTHER -> "y""#,
+            r#""x""#,
+        ),
+        (r#"\E z \in {"", "b"} : z = b.stdout"#, "TRUE"),
+        (r#"{b.stdout, "", "b"}"#, r#"{"b", ""}"#),
+        (
+            r#"LET f[i \in 0..2] == IF i = 0 THEN b.stdout ELSE f[i - 1] IN f[2] # "q""#,
+            "TRUE",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assumes =
+            format!("ASSUME Echo(\"a\") = A\nASSUME LET b == Echo(\"b\") IN PrintT({expression})");
+        result_records(&format!("MisreadHidden{at}"), &assumes, |at, code, v| {
+            assert_eq!(code, Some(0), "{expression} {at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{expression} {at}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!([want]),
+                "{expression} {at}: {v}"
+            );
+        });
+    }
+}
+
+/// The neighbours of [`a_misread_field_no_result_shows_stops_nothing`] whose answer is another
+/// one for the value TLC reads, which the check refuses without a print made for either
+#[test]
+#[cfg(unix)]
+fn a_misread_field_a_result_shows_is_refused() {
+    for (at, expression) in [
+        "[b EXCEPT !.stdout = @].stdout",
+        "<<b.stdout, 1>>[1]",
+        r#"b.stdout = "b""#,
+        r#"LET r == [f |-> b.stdout] IN r.f = "b""#,
+        r#"b.stdout = "b" \/ b.stdout = "q""#,
+        r#"IF b.stdout = "b" THEN 1 ELSE 2"#,
+        r#"DOMAIN (IF b.stdout = "b" THEN <<1>> ELSE <<1, 2>>)"#,
+        r#"\E z \in {"b"} : z = b.stdout"#,
+        r#"{z \in {"", "b"} : z = b.stdout}"#,
+        r#"CHOOSE z \in {"", "b"} : z = b.stdout"#,
+        r#"{b.stdout, "b"}"#,
+        r#"LET f[i \in 0..2] == IF i = 0 THEN b.stdout ELSE f[i - 1] IN f[2] = "b""#,
+        // both readings give TRUE, and TLC prints what one of them alone does
+        r#"IF b.stdout = "b" THEN PrintT("own") ELSE TRUE"#,
+        // equal records, which TLC writes as it built them
+        r#"ToString(IF b.stdout = "b" THEN [stderr |-> 1, stdout |-> 2] ELSE [stdout |-> 2, stderr |-> 1])"#,
+        // one branch alone sorts the record the next element writes
+        r#"LET s == [stdout |-> 2, stderr |-> 1] IN <<IF b.stdout = "b" THEN s = [stderr |-> 1, stdout |-> 2] ELSE TRUE, ToString(s)>>"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assumes =
+            format!("ASSUME Echo(\"a\") = A\nASSUME LET b == Echo(\"b\") IN PrintT({expression})");
+        result_records(&format!("MisreadShown{at}"), &assumes, |at, code, v| {
+            assert_eq!(code, Some(1), "{expression} {at}: {v}");
+            assert_eq!(v["result"], "stopped", "{expression} {at}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{expression} {at}: {v}"
+            );
+            let prints = v["prints"].as_array();
+            assert!(prints.is_none_or(Vec::is_empty), "{expression} {at}: {v}");
+        });
+    }
+}
+
+/// A register holding a record TLC has yet to sort stops no search that reads another one:
+/// here one that is unset, where TLC's `TLCGet` raises. TLC 2026.11.28 (`-workers 1`)
+#[test]
+fn an_unsorted_record_in_another_register_stops_no_search() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let name = "OtherRegister";
+    let tla = format!(
+        "---- MODULE {name} ----
+EXTENDS Integers, TLC, Json
+Seed == [zed |-> 0, abc |-> 0]
+ASSUME \\A i \\in {{1}} : TLCSet(1, [abc |-> i, zed |-> 2])
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCGet(3) = 5
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(75), "{at}: {v}");
+        assert_eq!(counts(v), (1, 1, 1), "{at}: {v}");
+    });
+}
+
+/// `Print` and `PrintT` print `deepCopy()` of the value after `deepNormalize()`.
+/// `SetEnumValue.deepCopy` gives the set itself, so the print sorts the records it holds for
+/// good, while a tuple's record is copied first. TLC 2026.11.28 (`-workers 1`)
+#[test]
+fn a_printed_set_leaves_its_records_sorted() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let show = "PrintT(ToString(r))";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let written = r#""[aa |-> 1, cc |-> 2]""#;
+    let sorted = r#""[cc |-> 2, aa |-> 1]""#;
+    let plain = "[cc |-> 2, aa |-> 1]";
+    let (tuple, set) = (format!("<<{plain}>>"), format!("{{{plain}}}"));
+    let body = format!(
+        "LET r == [aa |-> i, cc |-> 2] IN PrintT(<<r>>) /\\ {show} /\\ PrintT({{r}}) /\\ {show}"
+    );
+    for (name, assume, inv) in [
+        ("PrintsSetAtStart", body.as_str(), "TRUE"),
+        ("PrintsSetInState", "TRUE", body.as_str()),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC
+Seed == [cc |-> 0, aa |-> 0]
+ASSUME \\A i \\in {{1}} : {assume}
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \\A i \\in {{x + 1}} : {inv}
+====
+"
+        );
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if forced_run(at) && name == "PrintsSetInState" {
+                Decline::Effects.assert(at, code, v);
+                return;
+            }
+            assert_eq!(code, Some(0), "{at}: {v}");
+            let want = [tuple.as_str(), written, &set, sorted];
+            assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
+        });
+    }
+}
+
+/// `TLCEval` converts a record with `toFcnRcd()`, which sorts the record itself, so one whose
+/// argument reads a bound name prints in TLC's order of the fields from then on, as one that
+/// TLC computes once does. TLC 2026.11.28 (`-workers 1`)
+#[test]
+fn tlc_eval_sorts_the_record_it_is_given() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = "---- MODULE EvalSorts ----
+EXTENDS Integers, TLC
+Seed == [cc |-> 0, aa |-> 0]
+ASSUME \\A i \\in {1} : LET r == [aa |-> i, cc |-> 2] IN
+  PrintT(ToString(r)) /\\ PrintT(TLCEval(r).aa) /\\ PrintT(ToString(r))
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+====
+";
+    let cfg = "INIT Init\nNEXT Next\n";
+    check_every_mode(dir.path(), "EvalSorts", tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        let want = ["\"[aa |-> 1, cc |-> 2]\"", "1", "\"[cc |-> 2, aa |-> 1]\""];
+        assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
+    });
 }

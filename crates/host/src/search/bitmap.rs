@@ -1,7 +1,7 @@
 //! Direct parallel atomic-bitmap BFS fast path for plain passing searches
 //!
 //! When a quiet model runs plain BFS with a dense 1-word bitmap (`!SYMMETRY`, `!VIEW`, no
-//! liveness, no checkpoints, no full graph / seen-states capture, and no frontier limit),
+//! liveness, no checkpoints, and no full graph / seen-states capture),
 //! intra-level discovery order cannot affect passing totals (`generated`, `distinct`, `depth`,
 //! `widest`). Workers expand chunks of the current level directly against the lock-free
 //! `AtomicBitmap` using test-and-test-and-set, storing newly discovered 1-word states in

@@ -637,7 +637,7 @@ fn tier0_only_compiles_nothing_on_any_route() {
         assert!(v["cache"].is_null(), "{extra:?}: {v}");
         assert!(v["compile"]["state"].is_null(), "{extra:?}: {v}");
     }
-    // only a compiled search has these, so nothing is left to run
+    // only a compiled or a GPU search has these, so nothing is left to run
     for extra in [
         &["--checkpoint", saved.as_str()][..],
         &["--spill", spill.as_str()],

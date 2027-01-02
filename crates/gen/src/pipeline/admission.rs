@@ -16,10 +16,12 @@
 
 use std::fmt;
 
+use warpspec_abi::MAX_WORDS;
 use warpspec_abi::check_order::MergedTwice;
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_sema::startup::Definition;
 use warpspec_value::canon::AdmissionError;
 use warpspec_value::error::ResourceStop;
 
@@ -56,8 +58,6 @@ pub enum DeclineReason {
     InitialEvaluation,
     /// A mathematical integer exceeds the canonical representation
     IntegerWidth,
-    /// A state check needs an arithmetic diagnostic absent from the invariant code
-    StateArithmetic,
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
     /// caching (Class C)
     IdentitySensitive {
@@ -72,11 +72,16 @@ pub enum DeclineReason {
     /// compiled runtime
     UnsupportedEffect { op: Option<OpId>, why: String },
     /// A recursive operator cycle cannot be compiled cleanly within static or loop bounds
-    UnboundedRecursion { scc: Vec<OpId>, why: String },
+    UnboundedRecursion {
+        operator: Option<Definition>,
+        why: String,
+    },
     /// The device cannot resolve a handle held by this state variable or temporary
     InternedHandle { variable: Option<(VarId, String)> },
     /// State or field encoding exceeds checked bit-width or word limits
     LayoutLimit { var: Option<VarId>, why: String },
+    /// The packed state takes more words than a search holds
+    StateWidth { words: u64 },
     /// A limit of the engine, not of TLC, stopped evaluation at compile time, such as a value
     /// larger than the canonical store builds: the stop's own cause, never a TLC error
     ResourceLimit {
@@ -110,13 +115,13 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-            | Self::StateArithmetic
             | Self::IdentitySensitive { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::ResourceLimit { .. }
             | Self::UnboundedSet { .. }
             | Self::DeviceLiveness(_)
@@ -134,12 +139,12 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-            | Self::StateArithmetic
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::UnsupportedFeature { .. }
             | Self::DeviceLiveness(_)
             | Self::UncompiledTemporal { .. } => None,
@@ -169,9 +174,6 @@ impl fmt::Display for DeclineReason {
                 write!(f, "{what}: {size} exceeds the limit of {}", limit.ceiling())
             }
             Self::InitialEvaluation => f.write_str("Init fails before the first state"),
-            Self::StateArithmetic => {
-                f.write_str("an arithmetic fault in a state check needs interpreter evidence")
-            }
             Self::IntegerWidth => {
                 f.write_str("integer outside the compiled signed 32-bit representation")
             }
@@ -180,7 +182,14 @@ impl fmt::Display for DeclineReason {
                 write!(f, "startup {slot} is not canonical: {err}")
             }
             Self::UnsupportedEffect { why, .. } => write!(f, "unsupported effect: {why}"),
-            Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
+            Self::UnboundedRecursion {
+                operator: Some(operator),
+                why,
+            } => write!(f, "unbounded recursion in {operator}: {why}"),
+            Self::UnboundedRecursion {
+                operator: None,
+                why,
+            } => write!(f, "unbounded recursion: {why}"),
             Self::InternedHandle { variable } => match variable {
                 Some((_, name)) => write!(
                     f,
@@ -189,6 +198,10 @@ impl fmt::Display for DeclineReason {
                 None => f.write_str("a temporary needs the CPU's interned-value arena"),
             },
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
+            Self::StateWidth { words } => write!(
+                f,
+                "layout limit: a state of {words} words, past the {MAX_WORDS} a search holds"
+            ),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnboundedSet {
                 entries: Some(n),
@@ -252,6 +265,7 @@ impl DeclineReason {
             DeclineReason::UnsupportedFeature { .. } => DeclineScope::Path(TrapReason::Unsupported),
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::IntegerWidth => DeclineScope::Path(TrapReason::Capacity),
             DeclineReason::UnboundedRecursion { .. } => {
                 DeclineScope::Path(TrapReason::RecursionDepth)
@@ -259,7 +273,6 @@ impl DeclineReason {
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
-            | DeclineReason::StateArithmetic
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::InternedHandle { .. }
@@ -381,11 +394,11 @@ impl Decline {
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::DeviceLiveness(_)
@@ -583,7 +596,10 @@ mod tests {
                 DeclineReason::IntegerWidth,
                 DeclineScope::Path(TrapReason::Capacity),
             ),
-            (DeclineReason::StateArithmetic, DeclineScope::WholeCheck),
+            (
+                DeclineReason::StateWidth { words: 1 << 20 },
+                DeclineScope::Path(TrapReason::Capacity),
+            ),
             (
                 DeclineReason::UnsupportedEffect {
                     op: None,

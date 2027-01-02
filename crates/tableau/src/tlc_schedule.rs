@@ -43,6 +43,15 @@ pub enum ActionCheck {
 }
 
 impl ActionCheck {
+    /// The state atom it reads on `s0` and the step atom it reads, in that order
+    pub const fn atoms(self) -> (Option<usize>, Option<usize>) {
+        match self {
+            Self::State(k) => (Some(k), None),
+            Self::Step(k) => (None, Some(k)),
+            Self::Wf { enabled, step } => (Some(enabled), Some(step)),
+        }
+    }
+
     /// Evaluate in TLC order and return the edge bit, if any, to record
     ///
     /// A disabled weak action contributes a false edge bit without reading its subscript
@@ -142,6 +151,18 @@ impl Schedule {
             }
         }
         Ok(true)
+    }
+
+    /// Visits every state atom `literals` read, those of a compound predicate included
+    pub fn atoms(&self, literals: &[u32], visit: &mut impl FnMut(usize)) {
+        for &lit in literals {
+            let atom = (lit >> 1) as usize;
+            if atom < self.first_compound {
+                visit(atom);
+            } else {
+                self.atoms(&self.compounds[atom - self.first_compound].parts, visit);
+            }
+        }
     }
 
     fn literal<E>(

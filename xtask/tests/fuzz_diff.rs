@@ -692,7 +692,8 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     | (_, Template::InfiniteCompare | Template::StoredFunction, 0)
                     | (
                         _,
-                        Template::Multiplicity
+                        Template::ModuleOverrides
+                        | Template::Multiplicity
                         | Template::TlcgetKey
                         | Template::SetQuantifier
                         | Template::Subseq,

@@ -17,7 +17,7 @@ curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/in
 # or without installing:           npx warpspec check Spec.tla --json
 ```
 
-A CPU check needs nothing else: a cold check of a small model runs in-process on the built-in interpreter, and larger models compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain. On Apple silicon (macOS 15 or later) the GPU check runs through Metal, also with no toolchain. On an NVIDIA GPU warpspec writes the kernels as PTX itself (`--simulate` included on `sm_70` and newer), so a check needs only the driver; a check on a GPU older than `sm_70`, or of a model the PTX emitter refuses, runs on the CPU. To compile the kernels with NVRTC instead, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+A CPU check needs nothing else: a cold check of a small model runs in-process on the built-in interpreter, and larger models compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain. On Apple silicon (macOS 15 or later) the GPU check runs through Metal, also with no toolchain. On an NVIDIA GPU warpspec writes the kernels as PTX itself (`--simulate` included on `sm_70` and newer), so a check needs only the driver. An older GPU, or a model the PTX emitter refuses, needs NVIDIA's NVRTC: warpspec uses an installed one, or downloads it only with `--install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1` or a yes at its prompt, and otherwise checks on the CPU. Ask the user before you pass `--install-nvrtc`: it downloads 51 to 330 MB under NVIDIA's license. `WARPSPEC_CUDA_BACKEND=nvrtc` compiles every model with it.
 
 Automatic selection can fall back to the interpreter if the compiler refuses a layout or a value exceeds its default capacity. The JIT has a limit, `warpspec_abi::MAX_WORDS`, of 512 64-bit words per state. Only the interpreter handles wider states.
 
@@ -109,13 +109,13 @@ INVARIANTS TypeOK MutualExclusion
 ## Scaling up
 
 - Increase one constant at a time; distinct states usually grow geometrically. The JSON gives `stats.seconds` and `stats.distinct_per_s` so you can extrapolate.
-- `--threads N` sets the CPU thread count. The default uses all cores for CPU searches. The compiled CPU search keeps its visited index in memory by default. Use `--slots N` to limit discoveries or `--compact 2^k` for a compact index of 64-byte buckets.
+- `--threads N` sets the CPU thread count. The default uses all cores for CPU searches. The compiled CPU search keeps its visited index in memory by default. Use `--slots N` to limit discoveries or `--compact 2^k` for a compact index of 64-byte buckets. `--slots`, `--compact` and `--compact` with `--spill DIR` also size a GPU search. `--frontier N` sizes only a GPU search, and a CPU search ignores it.
 - To spill to disk, use `--spill DIR` on a fast disk. Set the memory budget with `--spill-ram BYTES` (default half the available memory). Alternatively, `--auto-ram BYTES` uses the system temporary directory and requires a growing table without `--compact` or `--slots`.
 - For a long compiled CPU safety check without runtime effects, `--checkpoint DIR` saves the search at level boundaries every `--checkpoint-interval` seconds (default 300) and when Ctrl-C or SIGTERM pauses it (exit 3). Start with a new or empty directory. Resume with `--recover DIR` and the same model and configuration. Checkpoints from earlier releases cannot be restored.
 - `--dfid N` checks only behaviors of at most N states (N must be at least 2), depth first on one CPU thread, as TLC's `-dfid N` does. It finds a shallow bug in a model too large to check in full, with no frontier to hold. `stats.dfid.complete` is `false` when states deeper than N were left unexplored, so a pass covers only that depth, and a deadlock only one state short of it. Its `generated` count includes every state each deepening iteration expanded again.
 - When a model is too large to search, `--simulate` walks random behaviors instead (TLC's `-simulate`) to hunt for deep bugs: `--num-traces N` behaviors (default 10000) of up to `--depth N` steps (default 100). It checks invariants, deadlock and `PROPERTIES` on each behavior (on the GPU via Metal or direct PTX when the model has no `PROPERTIES`, or with `--skip-liveness`, and on the CPU otherwise). A failure exits with the usual code and its behavior as `trace`. The report prints the `--seed` it used (`simulation.seed` in `--json`); rerun with that seed to repeat the same behaviors on any thread count. A pass only means no sampled behavior failed.
 - `--coverage` reports generated and new states per action, including pruned successors in the generated count. An action with zero generated states may have a guard that never holds. `--dump-dot PATH` writes a Graphviz graph for small models and stops with exit 1 under `ALIAS`. Use `--dump-states PATH` to list the state variables. Both dumps and coverage run on the CPU.
-- `--gpu` runs on the GPU: Metal on an Apple silicon Mac (macOS 15 or later), otherwise the first NVIDIA GPU (set `CUDA_VISIBLE_DEVICES` to pick another). On large models it is many times faster than the CPU, and the kernels compile in-process, usually in about a second. When the model or the flags cannot run on the GPU, `--gpu` stops and lists each reason (`gpu_ineligible` in `--json`) with how to fix it. Without `--cpu` or `--gpu`, the checker uses the GPU when one is usable and the model can run there, and the CPU otherwise, with a note saying why.
+- `--gpu` runs on the GPU: Metal on an Apple silicon Mac (macOS 15 or later), otherwise the first NVIDIA GPU (`--gpu-device N` picks another). On large models it is many times faster than the CPU, and the kernels compile in-process, usually in about a second. When the model or the flags cannot run on the GPU, `--gpu` stops and lists each reason (`gpu_ineligible` in `--json`) with how to fix it. If the GPU meets a failure it cannot put in TLC's order, the CPU settles the check (`outcome` is `cpu_settled`). Without `--cpu` or `--gpu`, the checker uses the GPU when one is usable and the model can run there, and the CPU otherwise, with a note saying why.
 - `warpspec tlc [-option] Spec[.tla]` takes TLC's own command line (`-config`, `-workers`, `-deadlock`, `-continue`, `-dfid`, `-simulate`, `-checkpoint`, `-recover`, `-tool`, ...), prints TLC's messages and exits with TLC's codes, for scripts and tools written for `java tlc2.TLC`. `warpspec tlc -help` lists the options. Prefer `warpspec check --json` when reading results yourself.
 - `warpspec sany [--lib DIR]... [--json] Spec.tla...` only parses and checks specs, as SANY does, in milliseconds and with no Java. It exits 0 when every spec is accepted, 4 for a semantic or level error and 255 for a parse error, printing each error and warning as `FILE:LINE:COL` and stopping at the first spec rejected. Use it to check an edit before running a model. `warpspec java [JVM options] tlc2.TLC|tla2sany.SANY|pcal.trans ...` runs a `java` command line written for the TLA+ tools.
 
@@ -123,6 +123,7 @@ INVARIANTS TypeOK MutualExclusion
 
 ```
 warpspec check Spec.tla [Spec.cfg] [--cpu|--gpu] [--cpu-backend auto|jit|interp]
+              [--gpu-device N] [--install-nvrtc]
               [--threads N|auto] [--slots N] [--compact BUCKETS] [--auto-ram BYTES]
               [--frontier N] [--spill DIR [--spill-ram BYTES]] [--dfid MAX_DEPTH]
               [--checkpoint DIR [--checkpoint-interval SECS]] [--recover DIR]
@@ -140,7 +141,7 @@ warpspec pcal [-options] Spec.tla          # translate PlusCal byte-for-byte lik
 warpspec conform Spec.tla Spec.cfg log.jsonl # check a JSON Lines trace against the spec
 warpspec gen Spec.tla Spec.cfg OUT         # emit model code and a manifest
              [--target rust|lir|gpu-lir|msl|cuda|wscode]...
-             [--emit-lir FILE] [--emit-msl FILE] [--emit-cuda FILE] [--emit-wscode FILE]
+             [--emit-lir FILE.lir] [--emit-msl FILE] [--emit-cuda FILE] [--emit-wscode FILE]
              [--manifest FILE] [--lib DIR]... [--int-bits N | --tlc-ints]
              [--seq-words N] [--seq-cap-room] [--set-cap N] [--skip-liveness]
              [--cache-dir DIR] [--max-code-mb MB] [--max-temps N]

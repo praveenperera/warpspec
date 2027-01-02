@@ -81,6 +81,8 @@ pub enum Tlc<'a> {
     InvReplay(i32, &'a [Value], (u64, u64)),
     /// Exit 75, an evaluation error TLC raises evaluating Init itself
     InitEvaluation,
+    /// Exit 75, an evaluation error TLC raises evaluating VIEW on an initial state
+    ViewEvaluation,
     /// An error computing a successor: TLC's exit code, the report's error kind
     /// (`next_evaluation`, `assert`) and each state's variables up to the failing one
     Successor(i32, &'a str, &'a [Value]),
@@ -102,7 +104,7 @@ pub enum Tlc<'a> {
 }
 
 /// One way the audit checks a fixture: a CPU backend and its storage
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
     /// `--cpu-backend interp`
     Interp,
@@ -466,10 +468,29 @@ fn visit_fixture_runs(
     }
 }
 
+/// Totals from a completed search or from where a search stopped
+pub fn totals(v: &Value) -> &Value {
+    [&v["stopped_bfs"], &v["compiled_bfs"]]
+        .into_iter()
+        .find(|t| !t.is_null())
+        .unwrap_or(&v["stats"])
+}
+
 /// The exit code and report of checking module `M`, written with `tla` and `cfg` beside the
 /// modules `others`, with the extra flags `extra` on every [`Run`], in [`Run::ALL`]'s order,
 /// with tier 0 on as a user's check runs
 pub fn check_every_run(
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    extra: &[&str],
+) -> Vec<(Run, Option<i32>, Value)> {
+    check_runs(&Run::ALL, tla, cfg, others, extra)
+}
+
+/// [`check_every_run`] on `runs` alone, [`Run::Jit`] before [`Run::AutoWarm`]
+pub fn check_runs(
+    runs: &[Run],
     tla: &str,
     cfg: &str,
     others: &[(&str, &str)],
@@ -484,6 +505,7 @@ pub fn check_every_run(
     let mut cache = RunCache::new();
     Run::active()
         .into_iter()
+        .filter(|r| runs.contains(r))
         .map(|r| {
             let mut args: Vec<String> = ["check", arg(&spec), arg(&conf), "--cpu", "--json"]
                 .map(String::from)
@@ -553,6 +575,10 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::InitEvaluation => {
             assert_eq!(code, Some(75), "{at}");
             assert_eq!(v["error"]["kind"], "init_evaluation", "{at}");
+        }
+        Tlc::ViewEvaluation => {
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["error"]["kind"], "view_evaluation", "{at}");
         }
         Tlc::Successor(exit, kind, trace) => {
             assert_eq!(code, Some(*exit), "{at}");
@@ -1051,7 +1077,8 @@ pub fn stop_totals(v: &Value) -> &Value {
 /// Whether run `v` on backend `b` with `extra` flags needs a compiled search of a spec only
 /// the interpreter answers, where `unsupported` says no compiler takes the spec's construct
 /// yet. The decline must name itself unsupported and carry no part of an answer. The default
-/// check answers all the same, unless a flag asks for storage only a compiled search has
+/// check answers all the same. Under `--spill` a temporal check notes that the interpreter
+/// keeps its graph in memory. `--compact` asks for storage only a compiled search has
 pub fn left_to_interpreter(
     at: &str,
     (b, extra): (&str, &[&str]),
@@ -1059,10 +1086,7 @@ pub fn left_to_interpreter(
     code: Option<i32>,
     v: &Value,
 ) -> bool {
-    let compiled = ["jit", "rustc"].contains(&b)
-        || extra
-            .iter()
-            .any(|flag| ["--compact", "--spill"].contains(flag));
+    let compiled = ["jit", "rustc"].contains(&b) || extra.contains(&"--compact");
     let left = unsupported && compiled;
     if left {
         assert_report(at, code, v.clone(), &Tlc::Unsupported);

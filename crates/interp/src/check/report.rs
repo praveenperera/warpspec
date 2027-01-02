@@ -6,16 +6,17 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use serde_json::{Value as Json, json};
+use warpspec_abi::RaisedKind;
 use warpspec_abi::trace_recovery::{self as tr, TraceFailure};
 use warpspec_sema::startup::UnderSymmetry;
 
 use crate::EvaluationDiagnostic;
-use crate::error::TlcError;
+use crate::error::{Fault, R, TlcError};
 use crate::eval::{Draws, Machine};
 use crate::finalize::Finalized;
 use crate::value::Value;
 
-use crate::check::verdict::{InitDiagnostic, NamedState, Verdict};
+use crate::check::verdict::{CheckRaised, InitDiagnostic, NamedState, Verdict};
 
 /// What a search counted where it stopped, as TLC's closing totals count it: for a failure,
 /// up to and with the state that failed
@@ -37,6 +38,8 @@ pub struct Stats {
     pub workers: Option<NonZeroU32>,
     /// Measured worker participation, absent when the producer has no measurements
     pub dispatch: Option<warpspec_abi::wire::claim::Dispatch>,
+    /// How long the search took, its check of the temporal PROPERTIES included, by the clock of
+    /// the search that counted these: no startup, compilation or replay of its witness
     pub seconds: f64,
 }
 
@@ -57,6 +60,32 @@ pub struct RecoveredTrace {
     /// The error TLC raises evaluating the last step's action again, exactly where the
     /// recovery fails like TLC with an evaluation fault
     pub rebuild_error: Option<TlcError>,
+    /// The error that kept TLC from printing the state after the trace's last one
+    pub unshown: Option<Unshown>,
+}
+
+/// The error TLC raises fingerprinting a state, or writing its text, before it prints the
+/// state's row, which ends its trace at the row before
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unshown {
+    pub raised: RaisedKind,
+    pub error: TlcError,
+    /// Whether TLC prints the error. Its depth-first worker drops it
+    pub printed: bool,
+}
+
+impl Unshown {
+    pub(crate) fn of(f: &Fault) -> R<Self> {
+        let raised = CheckRaised::of(f).map(CheckRaised::kind);
+        raised
+            .zip(TlcError::of(f))
+            .map(|(raised, error)| Self {
+                raised,
+                error,
+                printed: true,
+            })
+            .ok_or_else(|| Fault::Internal("a fingerprint error of no class".into()))
+    }
 }
 
 /// A counterexample: TLC's text, and the runner's JSON (`violation` and `trace`)
@@ -157,6 +186,9 @@ pub struct CheckMessages {
     pub initial_action: Option<InitialAction>,
     /// The exception caught while replaying the failing action or successor check
     pub evaluation: Option<Box<EvaluationDiagnostic>>,
+    /// The temporal property TLC reports as violated after the failure that stopped the
+    /// search, a second error its liveness step on the same state met
+    pub also_violated: Option<String>,
     /// The selected liveness solution requires a warning on a stuttering loop
     pub warn_stuttering: bool,
     /// TLC's samples from expanded parents, absent for runners without this measurement

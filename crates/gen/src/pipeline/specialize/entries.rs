@@ -629,10 +629,7 @@ impl<'a> Spec<'a> {
     }
 
     fn set_size_error(&self) -> String {
-        format!(
-            "Attempted to construct a set with too many elements (>{}).",
-            self.input.config.max_set_size
-        )
+        warpspec_value::too_many_elements(self.input.config.max_set_size)
     }
 
     pub(super) fn check_set_size(&mut self, fits: CoreVal, id: Option<ExprId>) -> R<()> {

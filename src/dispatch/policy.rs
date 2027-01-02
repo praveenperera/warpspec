@@ -7,6 +7,7 @@ use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Path, TrapStage, ti
 use crate::{
     engine, progress, report,
     request::Cpu,
+    runner::storage::Storage,
     trap::{Places, UnknownSite},
 };
 use report::{Completion, Decline, EncodingCause, Fallback, FallbackKind};
@@ -106,7 +107,10 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         Stop::Startup { .. }
         | Stop::Limit(_)
         | Stop::MaybeEval(_)
+        | Stop::NoBehavior
+        | Stop::UncountedPossible(_)
         | Stop::Fault(_)
+        | Stop::Output(_)
         | Stop::InvariantLevel { .. }
         | Stop::Tautology
         | Stop::Spec(_)
@@ -239,12 +243,12 @@ impl Policy {
             DeclineReason::Budget { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         };
@@ -272,12 +276,12 @@ impl Policy {
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         }
@@ -326,6 +330,7 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 pub(super) fn claim_decline(
     reason: &ClaimStop,
     places: Places<'_>,
+    storage: &Storage,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
     let place = |trap: Option<TrapReason>, stage: Option<TrapStage>| {
@@ -333,7 +338,7 @@ pub(super) fn claim_decline(
     };
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
+        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit, storage)),
         ClaimStop::Refusal {
             reason,
             trap,

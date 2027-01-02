@@ -992,12 +992,24 @@ fn union_with_infinite_set_preserves_tlc_order() {
 /// Check a step whose compiled execution must stop before producing an answer
 pub(crate) fn declined_step(dir: &Path, case: Step, why: Stop, trace: &[Value]) {
     let (tla, cfg) = case.spec();
-    let Step { name, want, .. } = case;
-    let answer = match want {
+    let want = step_answer(&case, trace);
+    declined(dir, case.name, &tla, &cfg, why, want);
+}
+
+/// Checks every engine in every storage mode gives TLC's whole answer to `case`
+fn step_in_every_mode(dir: &Path, case: Step, trace: &[Value]) {
+    let (tla, cfg) = case.spec();
+    let want = step_answer(&case, trace);
+    check_every_mode(dir, case.name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want)
+    });
+}
+
+fn step_answer<'a>(case: &Step, trace: &'a [Value]) -> audit::Answer<'a> {
+    match case.want {
         Tlc::Holds(n) => audit::Answer::passed(n),
         Tlc::Errs | Tlc::StopsUnsure => audit::Answer::invariant_error(76, "Inv", (2, 2, 2), trace),
-    };
-    declined(dir, name, &tla, &cfg, why, answer);
+    }
 }
 
 #[test]
@@ -1226,23 +1238,21 @@ fn set_and_function_representations_follow_tlc() {
     check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
         audit::assert_answer(at, code, v, &want)
     });
-    declined_step(
+    step_in_every_mode(
         dir.path(),
         Step {
             defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
             ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
         },
-        UNBUILT,
         &trace,
     );
-    declined_step(
+    step_in_every_mode(
         dir.path(),
         Step {
             defs: r"F == [i \in SUBSET {1} |-> 0]",
             f: Some(("F", "f")),
             ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
         },
-        Stop::Generation("startup kept a lazy function or filter"),
         &[],
     );
     steps_follow_tlc(
@@ -1537,7 +1547,7 @@ fn lazy_except_uses_the_application_key() {
     let (spec, conf) = write_spec(dir.path(), case.name, &tla, &cfg);
     let (code, v) = crate::support::check(&spec, &conf, "auto", &[]);
     audit::assert_answer(case.name, code, &v, &want);
-    declined_step(
+    step_in_every_mode(
         dir.path(),
         Step {
             defs: r"F == [i \in {1}, j \in {1} |-> v]",
@@ -1547,8 +1557,7 @@ fn lazy_except_uses_the_application_key() {
                 Tlc::Errs,
             )
         },
-        UNBUILT,
-        &[json!({"v":"0"}), json!({"v":"1"})],
+        &trace,
     );
 }
 

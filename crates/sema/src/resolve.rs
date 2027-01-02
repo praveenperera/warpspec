@@ -15,7 +15,7 @@ mod references;
 
 pub use fresh::{DefScope, FreshScopes, Scope};
 pub use java::{is_java_override_name, java_def_body};
-pub use reads::{read_once, written_operands};
+pub use reads::{frame_reads, names_old_value, read_once, written_operands};
 pub use references::{
     HeldValue, Occurrence, ReferenceError, References, SiteBinding, Target, entry_for,
     root_reference,
@@ -90,11 +90,11 @@ enum LocalEntry {
     /// `SubstInNode`
     LetDef { arities: Rc<[u32]>, wrapped: bool },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
-    /// [`Globals::natives`]
+    /// [`Globals::natives`], and the definition passed as an operator in its place or why none is
     LetNative {
         bi: BuiltinId,
         arities: Rc<[u32]>,
-        refusal: Arc<str>,
+        passed: Result<(), Arc<str>>,
     },
     /// A LET-instantiated Java operator no engine computes, refused only where referenced so
     /// unused bindings pulled in by `LET I == INSTANCE Mod` do not trip startup reachability
@@ -368,10 +368,13 @@ impl<'a> Resolver<'a> {
         };
         if let Some((slot, e)) = self.lookup(name) {
             return match e {
-                LocalEntry::LetNative { refusal, .. } => mk(ExprKind::Unsupported(refusal)),
+                LocalEntry::LetNative {
+                    passed: Err(refusal),
+                    ..
+                } => mk(ExprKind::Unsupported(refusal)),
                 LocalEntry::LetRefused(refusal) => mark_var(mk(ExprKind::Unsupported(refusal))),
                 // an operator named without arguments is an OpArgNode, never an OpApplNode
-                LocalEntry::OpParam => {
+                LocalEntry::OpParam | LocalEntry::LetNative { passed: Ok(()), .. } => {
                     Expr::with_reference(ExprKind::Local(slot), Reference::direct())
                 }
                 LocalEntry::LetDef { arities, .. } if !arities.is_empty() => {

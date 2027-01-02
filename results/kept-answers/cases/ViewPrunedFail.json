@@ -61,22 +61,14 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "Inv"
-        },
-        "trace": [
-          {
-            "x": "1"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
       "answered": {

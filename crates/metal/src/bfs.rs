@@ -11,7 +11,6 @@ use eyre::Result;
 use serde_json::Value;
 use warpspec_gpu::SearchError;
 use warpspec_gpu::bfs::{PlainConfig, PlainOutcome, run_plain};
-use warpspec_lir::meta::{ChecksRefusal, InitError};
 
 use crate::runtime::{AllocError, ArchiveUse, CompileError, Gpu};
 use crate::{Model, Stop};
@@ -262,38 +261,13 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
 /// typed, a typed capacity stop, MSL or a pipeline Metal refused (`ws_init_eval`'s too), a
 /// buffer that did not fit, the model's Init evidence or checks, else the driver
 pub(crate) fn search_error(e: eyre::Report) -> SearchError {
-    let e = match e.downcast::<SearchError>() {
-        Ok(s) => return s,
-        Err(e) => e,
-    };
     let e = match e.downcast::<CompileError>() {
         Ok(c) => return SearchError::Load(c.0),
         Err(e) => e,
     };
-    let e = match e.downcast::<warpspec_gpu::CapacityLimit>() {
-        Ok(c) => {
-            return SearchError::CapacityLimit {
-                kind: c.kind,
-                message: c.message,
-            };
-        }
-        Err(e) => e,
-    };
-    let e = match e.downcast::<AllocError>() {
-        Ok(a) => return SearchError::Capacity(a.0),
-        Err(e) => e,
-    };
-    let e = match e.downcast::<InitError>() {
-        Ok(i) => return SearchError::Init(i),
-        Err(e) => e,
-    };
-    let e = match e.downcast::<warpspec_gpu::trace::OrderedRecordError>() {
-        Ok(r) => return SearchError::OrderedRecord(r),
-        Err(e) => e,
-    };
-    match e.downcast::<ChecksRefusal>() {
-        Ok(r) => SearchError::Checks(r),
-        Err(e) => SearchError::Stopped(format!("{e:#}")),
+    match e.downcast::<AllocError>() {
+        Ok(a) => SearchError::Capacity(a.0),
+        Err(e) => SearchError::of_report(e),
     }
 }
 
@@ -351,6 +325,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
                 invariant_failed: false,
                 pruned: Default::default(),
                 init_at: Vec::new(),
+                unkeyed_init: Vec::new(),
                 tlc_action_ids: Vec::new(),
                 cursor_words: 1,
                 symmetry: false,

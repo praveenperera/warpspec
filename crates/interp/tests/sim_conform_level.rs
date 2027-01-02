@@ -4,9 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 use warpspec_interp::{
-    CheckError, ConformOptions, ConformStop, InitStep, InvariantErrorAt, Limits, Options,
-    PropertyKind, Report, RunConfig, SimOptions, SimReport, Stop, Verdict, check, conform,
-    simulate,
+    CheckError, ConformOptions, InitStep, InvariantErrorAt, Limits, Options, PropertyKind, Report,
+    RunConfig, SimOptions, SimReport, Verdict, check, conform, simulate,
 };
 
 struct Model(PathBuf);
@@ -357,7 +356,7 @@ Prop == (p \in {a, b}) /\ []<>(p \in {a, b})",
 }
 
 #[test]
-fn conform_checks_pruned_invariants_even_outside_the_log() {
+fn conform_goes_past_a_pruned_state_whose_invariant_raises() {
     let model = Model::new(
         r"VARIABLE x
 Init == x \in 0..1
@@ -383,14 +382,12 @@ Inv == IF x = 0 THEN 1 \div x = 0 ELSE TRUE",
         )
     };
     for log in ["{\"x\":1}\n", "{}\n"] {
-        assert!(matches!(
-            observe(log, true),
-            Err(ConformStop::Stop(Stop::Unsupported(_)))
-        ));
-        let report = observe(log, false).unwrap();
-        assert_eq!(report["verdict"], "conforms");
-        assert_eq!(report["matched"], 1);
-        assert_eq!(report["behavior"][0]["vars"], json!({"x":1}));
+        for invariants in [true, false] {
+            let report = observe(log, invariants).unwrap();
+            assert_eq!(report["verdict"], "conforms");
+            assert_eq!(report["matched"], 1);
+            assert_eq!(report["behavior"][0]["vars"], json!({"x":1}));
+        }
     }
 }
 

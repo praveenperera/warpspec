@@ -4,7 +4,7 @@
 //! invariant code, so a later successor violating an earlier invariant hid an earlier
 //! successor raising an error in a later one, with another exit code and trace
 
-use crate::gen_error_class::{EVERY_BACKEND, forced};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::support::{
     BACKENDS, Tlc, arg, assert_report, check, modes, stopped_counts, tlc, write_spec,
 };
@@ -161,20 +161,14 @@ fn init_states_failing_different_invariants_fail_in_inits_order() {
     let mut runs = modes(dir.path(), "InitMixed").to_vec();
     runs.push(vec!["--dfid".into(), "3".into()]);
     for backend in EVERY_BACKEND {
-        // a pruned root makes the compiled simulator's initial vector incomplete
         let simulate = ["--simulate", "--seed", "1"].map(String::from);
         let (code, v) = check(&tla, &cfg, backend, &simulate);
-        if forced(backend) {
-            assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
-            assert_report(backend, code, v, &Tlc::Unsupported);
-        } else {
-            assert_report(
-                backend,
-                code,
-                v,
-                &Tlc::Violated("Second", &[serde_json::json!({"x": 1})]),
-            );
-        }
+        assert_report(
+            backend,
+            code,
+            v,
+            &Tlc::Violated("Second", &[serde_json::json!({"x": 1})]),
+        );
         for mode in &runs {
             if backend == "interp" && mode.iter().any(|a| a == "--compact") {
                 continue;
@@ -226,8 +220,8 @@ fn the_first_failing_initial_state_wins_whatever_its_invariant() {
 
 /// A successor whose VIEW an earlier successor of its level already has is one TLC never
 /// checks, so it neither fails nor stops the level. The replay that settles the first failure
-/// once checked such a duplicate before dropping it, so where no trace was kept (`--no-trace`)
-/// it stopped the level there, lost the successors after it and reported
+/// once checked such a duplicate before dropping it, so where no trace was kept (`--no-trace`
+/// or past `--trace-limit`) it stopped the level there, lost the successors after it and reported
 /// the error a later level raised (exit 76, InvB) where TLC 2026.11.28 reports InvA (exit 12).
 /// `ViewExit`'s duplicate x = 2 is in the same chunk of the level as x = 1, whose view it has;
 /// `ViewChunks`'s x = 11500 is in the level's second chunk of parents, its twin x = 10005 in
@@ -262,7 +256,7 @@ fn a_successor_whose_view_was_seen_neither_fails_nor_stops_its_level() {
         );
         for backend in BACKENDS {
             for threads in ["1", "4"] {
-                for hide in [&[][..], &["--no-trace"][..]] {
+                for hide in [&[][..], &["--no-trace"][..], &["--trace-limit", "1"]] {
                     let mode: Vec<String> = ["--threads", threads]
                         .iter()
                         .chain(extra)

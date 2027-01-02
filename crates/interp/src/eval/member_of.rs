@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
@@ -92,10 +92,15 @@ impl<'p> Machine<'p> {
                 m.output.prints.len() != *p || *m.registers.values.borrow() != *r
             })
         };
-        let members = xs
-            .iter()
-            .map(|e| self.eval(e, &xenv, &xcx))
-            .collect::<R<Vec<_>>>()?;
+        let build = || {
+            (xs.iter())
+                .map(|e| self.eval(e, &xenv, &xcx))
+                .collect::<R<Vec<_>>>()
+        };
+        let members = match keeps {
+            Some(_) => self.for_any_reading(build)?,
+            None => build()?,
+        };
         if let Some(keep) = keeps {
             let built = match keep {
                 Keep::Global(_) => Value::set_unsized(members.clone(), budget, false),
@@ -302,6 +307,14 @@ impl<'p> Machine<'p> {
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => source,
                 _ => source.with_operand(self.source_of(x)),
             },
+            // a value that is no set refuses to be asked itself
+            _ if !set.is_set() => {
+                return self
+                    .member_in_value(x, set)
+                    .inspect_err(|f| self.raised_on(source.itself(), &[x, set], f));
+            }
+            // a sorted set is searched by comparing `x` with its members, `x.compareTo(member)`
+            Value::Set(_) if is_scalar(x) && !self.adopted(x) => source.itself(),
             _ => source.with_operand(self.source_of(x)),
         };
         self.member_in_value(x, set)

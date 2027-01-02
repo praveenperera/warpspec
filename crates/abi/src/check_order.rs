@@ -58,7 +58,8 @@ impl core::error::Error for MergedTwice {}
 /// Which graph can establish a temporal verdict
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemporalGraph {
-    /// Record the safety graph directly, including a configured VIEW
+    /// Record the safety graph directly, including a configured VIEW, and a SYMMETRY beside it
+    /// where the run searches for no cycle
     Direct,
     /// Keep reduced safety counts but record a separate graph of concrete states
     FullStates,
@@ -66,12 +67,15 @@ pub enum TemporalGraph {
 
 impl TemporalGraph {
     /// The graph for a check under `reductions`, which every engine asks here. Dropping the
-    /// SYMMETRY while keeping the VIEW does not recover the concrete graph
-    pub fn select(reductions: Reductions) -> Result<Self, MergedTwice> {
-        match (reductions.permutes, reductions.view) {
-            (false, _) => Ok(Self::Direct),
-            (true, false) => Ok(Self::FullStates),
-            (true, true) => Err(MergedTwice),
+    /// SYMMETRY while keeping the VIEW does not recover the concrete graph. A run that
+    /// searches for no cycle makes TLC's liveness step as it keeps each state. Where merged
+    /// states could hide or invent a violation of a property's safety part, the interpreter
+    /// asks every state under a SYMMETRY alone, and requires the states to agree under a VIEW
+    pub fn select(cycles: CycleSearch, reductions: Reductions) -> Result<Self, MergedTwice> {
+        match (cycles, reductions.permutes, reductions.view) {
+            (CycleSearch::Skip, _, _) | (CycleSearch::Run, false, _) => Ok(Self::Direct),
+            (CycleSearch::Run, true, false) => Ok(Self::FullStates),
+            (CycleSearch::Run, true, true) => Err(MergedTwice),
         }
     }
 }
@@ -783,19 +787,20 @@ impl ReplayCheck {
 /// `doNextCheckLiveness` on the state whatever stopped its successors (offset 182, past the
 /// handler at 128 that records an error computing them), and so runs `LiveCheck.addNextState`
 /// over the successors it put in its `SetOfStates` so far (`Worker.isSeenState`, before their
-/// invariants) and the stuttering step. An error there clears `keepCallStack` (offset 164)
-/// before `Assert.fail` rethrows it, so `ModelChecker.modelCheckImpl` skips its replay (988)
-/// and `AbstractChecker.runTLC` returns the code the stop recorded (165-187):
-/// [`DoNextError::recorded_exit`]. Only a stop that recorded its error with `keepCallStack`
-/// set has a replay to skip: a violation, a deadlock and a successor Next left incomplete
-/// record their exit whatever the liveness step does
+/// invariants) and the stuttering step. An `EvalException` or `TLCRuntimeException` there makes
+/// it run the step again under `CallStackTool`, and another of the two in that retry clears
+/// `keepCallStack` (offset 164) before the first is thrown on, so `ModelChecker.modelCheckImpl`
+/// skips its replay (988) and `AbstractChecker.runTLC` returns the code the stop recorded
+/// (165-187): [`DoNextError::recorded_exit`]. Only a stop that recorded its error with
+/// `keepCallStack` set has a replay to skip: a violation, a deadlock and a successor Next left
+/// incomplete record their exit whatever the liveness step does
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum KeepCallStack {
     /// The flag stands, so TLC replays the state ([`CheckMode::replay_rule`]): the run checks
-    /// no temporal PROPERTY, or the liveness step raised nothing
+    /// no temporal PROPERTY, or the liveness step raised nothing, or its error passed the handler
     #[default]
     Kept,
-    /// The liveness step on the state raised an error, so TLC replays nothing
+    /// The liveness step on the state raised an error TLC caught twice, so it replays nothing
     Cleared,
     /// DFID clears the error latch, so its next iteration can record a different failure
     Recorded(ReplayOutcome),

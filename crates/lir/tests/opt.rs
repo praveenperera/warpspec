@@ -259,16 +259,31 @@ fn folding_keeps_panics_and_short_circuit_order() {
         let run = |f, x| it.call(f, &mut [Value::Int(Int::U64, x)], None);
         assert_eq!(run("dead_in_bounds", 4), Ok(Value::Int(Int::U64, 7)));
         assert_eq!(run("guarded_oob", 0), Ok(Value::Int(Int::U64, 0)));
-        for name in ["dead_oob", "dead_oob_inner", "guarded_oob", "tabled_oob"] {
-            assert!(
-                run(name, 4)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("index out of bounds")
-            );
+        for name in [
+            "dead_oob",
+            "dead_oob_outer",
+            "dead_oob_inner",
+            "guarded_oob",
+            "tabled_oob",
+        ] {
+            for x in [0, 4, i128::from(u64::MAX)] {
+                if name == "guarded_oob" && x == 0 {
+                    continue;
+                }
+                let stop = run(name, x).unwrap_err().to_string();
+                assert!(stop.contains("index out of bounds"), "{name}({x}): {stop}");
+            }
         }
     }
+    // a store out of its array's range stays, and the one in range goes with its array
+    let body = |name| format!("{:?}", o.func(name).unwrap().body);
+    for name in ["dead_oob", "dead_oob_outer", "dead_oob_inner"] {
+        assert!(body(name).contains("Assign"), "{}", body(name));
+    }
+    let gone = body("dead_in_bounds");
+    assert!(!gone.contains("Assign") && !gone.contains("Fill"), "{gone}");
 }
+
 /// Words of zeros, the atom bits a liveness atom function writes into
 fn zeros(n: u64) -> Value {
     Value::Array((0..n).map(|_| Value::Int(Int::U64, 0)).collect())
@@ -598,6 +613,7 @@ fn traps() -> warpspec_lir::VerifiedModule {
     let ty = Ty::Int(Int::U64);
     for name in [
         "dead_oob",
+        "dead_oob_outer",
         "dead_oob_inner",
         "dead_in_bounds",
         "guarded_oob",
@@ -627,7 +643,11 @@ fn traps() -> warpspec_lir::VerifiedModule {
                 }
                 _ => {
                     let g = b.let_val("g", V::fill(V::fill(V::u64(0), 2), 1))?;
-                    b.assign(g.place().index(V::u64(0))?.index(i)?, x)?;
+                    let (row, column) = match name {
+                        "dead_oob_outer" => (i, V::u64(0)),
+                        _ => (V::u64(0), i),
+                    };
+                    b.assign(g.place().index(row)?.index(column)?, x)?;
                     b.ret(V::u64(7))
                 }
             }
@@ -635,4 +655,185 @@ fn traps() -> warpspec_lir::VerifiedModule {
         .unwrap();
     }
     warpspec_lir::verify(m.finish().unwrap()).unwrap()
+}
+
+/// A function per rewrite: constants and literals, identities, constant branches, divisions
+/// that may panic, dead code, and double negations
+fn rewrites() -> Module {
+    use warpspec_lir::{
+        build::{BuildResult, ModuleBuilder, StagedArg as A, StagedVal as V},
+        ir::{ConstVal, Pass, Ty},
+    };
+    let (u32s, u64s) = (Ty::Int(Int::U32), Ty::Int(Int::U64));
+    let mut m = ModuleBuilder::new();
+    m.add_const("K", u32s.clone(), ConstVal::Int(7)).unwrap();
+    m.add_bool_const("ON", true).unwrap();
+    m.add_const("MASK", u64s.clone(), ConstVal::Int(u64::MAX.into()))
+        .unwrap();
+    m.func("helper", u32s.clone(), false, |f| {
+        let x = f.param("x", Ty::Int(Int::U32), Pass::Value)?.get();
+        let mut b = f.body();
+        b.if_then(x.clone().gt(V::u32(3))?, |b| {
+            b.ret(x.clone().div_trunc(x.clone().wrapping_sub(V::u32(4))?)?)
+        })?;
+        b.ret(x)
+    })
+    .unwrap();
+    for name in ["folds", "branches", "keeps_panics", "dead"] {
+        m.func(name, u32s.clone(), false, |f| {
+            let x = f.param("x", Ty::Int(Int::U32), Pass::Value)?.get();
+            let mut b = f.body();
+            let helper_is_zero = |b: &warpspec_lir::build::BlockBuilder<'_, '_>| -> BuildResult<V> {
+                b.call("helper", vec![A::value(x.clone())])?.eq(V::u32(0))
+            };
+            match name {
+                "folds" => {
+                    let k = b.const_val("K")?;
+                    let a = b.let_val("a", k.wrapping_mul(V::u32(3))?.wrapping_add(V::u32(1))?)?;
+                    let c = b.let_val("b", a.get())?;
+                    let c = b.let_val("c", c.get().shift_left(V::u32(5))?.bit_or(V::u32(0))?)?;
+                    b.ret(x.wrapping_add(c.get())?.wrapping_sub(V::u32(0))?)
+                }
+                "branches" => {
+                    let r = b.let_val("r", x.clone())?;
+                    let on = b.const_val("ON")?;
+                    b.if_else(
+                        on.clone(),
+                        |b| b.assign_local(&r, r.get().wrapping_add(V::u32(1))?),
+                        |b| b.assign_local(&r, b.call("helper", vec![A::value(r.get())])?),
+                    )?;
+                    b.while_loop(on.clone().logical_not()?, |b| b.assign_local(&r, V::u32(0)))?;
+                    b.if_then(r.get().eq(V::u32(0))?.and(on)?, |b| b.ret(V::u32(9)))?;
+                    b.ret(r.get())
+                }
+                "keeps_panics" => {
+                    b.let_val("unread", V::u32(10).div_trunc(x.clone())?)?;
+                    let zero = V::u32(100).div_trunc(x.clone())?.wrapping_mul(V::u32(0))?;
+                    let zero = b.let_val("zero", zero)?;
+                    let shortcut = V::bool(false).and(helper_is_zero(&b)?)?;
+                    let shortcut = b.let_val("shortcut", shortcut)?;
+                    let called = helper_is_zero(&b)?.or(b.const_val("ON")?)?;
+                    let called = b.let_val("called", called)?;
+                    b.ret(
+                        zero.get()
+                            .wrapping_add(shortcut.get().cast(Int::U32)?)?
+                            .wrapping_add(called.get().cast(Int::U32)?)?,
+                    )
+                }
+                _ => {
+                    b.let_val(
+                        "unused",
+                        x.clone().wrapping_mul(V::u32(5))?.wrapping_add(V::u32(3))?,
+                    )?;
+                    let w = b.let_val("w", x.clone())?;
+                    b.assign_local(&w, w.get().wrapping_add(V::u32(1))?)?;
+                    let next = |n| x.clone().wrapping_add(V::u32(n));
+                    let t = V::array(Ty::Int(Int::U32), vec![x.clone(), next(1)?, next(2)?])?;
+                    let t = b.let_val("t", t)?;
+                    b.ret(t.get().index(V::u64(2))?)
+                }
+            }
+        })
+        .unwrap();
+    }
+    m.func("identities", u64s.clone(), false, |f| {
+        let x = f.param("x", u64s.clone(), Pass::Value)?.get();
+        let y = f.param("y", Ty::Int(Int::I32), Pass::Value)?.get();
+        let mut b = f.body();
+        let kept = b.let_val("m", x.bit_and(b.const_val("MASK")?)?)?;
+        let n = kept.get().bit_xor(V::u64(0))?.wrapping_mul(V::u64(1))?;
+        let n = b.let_val("n", n)?;
+        let k = b.let_val("k", n.get().shift_right(V::u32(0))?)?;
+        b.ret(
+            k.get()
+                .div_trunc(V::u64(1))?
+                .wrapping_add(y.cast(Int::I32)?.cast(Int::U64)?)?,
+        )
+    })
+    .unwrap();
+    m.func("negations", Ty::Int(Int::I16), false, |f| {
+        let x = f.param("x", Ty::Int(Int::I16), Pass::Value)?.get();
+        let held = f.param("b", Ty::Bool, Pass::Value)?.get();
+        let mut b = f.body();
+        let n = b.let_val("n", x.clone().wrapping_neg()?.wrapping_neg()?)?;
+        let m = b.let_val("m", x.bit_not()?.bit_not()?)?;
+        let c = b.let_val("c", held.eq(V::bool(true))?.ne(V::bool(false))?)?;
+        b.if_else(
+            c.get().logical_not()?.logical_not()?,
+            |b| b.ret(n.get()),
+            |b| b.ret(m.get()),
+        )
+    })
+    .unwrap();
+    m.finish().unwrap()
+}
+
+/// Each rewrite gives the same results and panics on every argument, at the limits of each
+/// type too, and visibly happens
+#[test]
+fn each_rewrite_keeps_the_meaning() {
+    let m = rewrites();
+    let o = simplify(&m);
+    let (a, b) = (Interp::new(&m).unwrap(), Interp::new(&o).unwrap());
+    let size_of = |m: &Module, f: &str| size(&m.func(f).expect("a function").body);
+    let ints = |i: Int| -> Vec<Value> {
+        let (lo, hi) = (i.min(), i.max().expect("a bounded type"));
+        [lo, lo + 1, -2, -1, 0, 1, 2, 3, 4, 5, 255, hi - 1, hi]
+            .into_iter()
+            .filter(|v| i.holds(*v))
+            .map(|v| Value::int(i, v))
+            .collect()
+    };
+    let one = || ints(Int::U32).into_iter().map(|v| vec![v]).collect();
+    let pairs = |xs: Vec<Value>, ys: Vec<Value>| -> Vec<Vec<Value>> {
+        xs.into_iter()
+            .flat_map(|x| ys.iter().map(move |y| vec![x.clone(), y.clone()]))
+            .collect()
+    };
+    let cases: [(&str, Vec<Vec<Value>>); 6] = [
+        ("folds", one()),
+        ("identities", pairs(ints(Int::U64), ints(Int::I32))),
+        ("branches", one()),
+        ("keeps_panics", one()),
+        ("dead", one()),
+        (
+            "negations",
+            pairs(ints(Int::I16), vec![Value::Bool(false), Value::Bool(true)]),
+        ),
+    ];
+    for (f, rows) in cases {
+        for row in rows {
+            let want = a.call(f, &mut row.clone(), None);
+            assert_eq!(b.call(f, &mut row.clone(), None), want, "{f}({row:?})");
+        }
+        if f != "keeps_panics" {
+            let (before, after) = (size_of(&m, f), size_of(&o, f));
+            assert!(after < before, "{f}: {before} -> {after}");
+        }
+    }
+    let run = |f: &str, x: u32| b.call(f, &mut [Value::int(Int::U32, x.into())], None);
+    let int = |x: u32| Ok(Value::int(Int::U32, x.into()));
+    assert_eq!(run("folds", 1), int(705));
+    assert_eq!(run("branches", u32::MAX), int(9));
+    assert_eq!(run("branches", 4), int(5));
+    assert_eq!(run("dead", 4), int(6));
+    assert_eq!(run("keeps_panics", 1), int(1));
+    assert!(matches!(
+        run("keeps_panics", 0),
+        Err(interp::Error::Panic(_))
+    ));
+
+    // the literals fold all the way: `folds` adds x to one constant
+    let body = &o.func("folds").unwrap().body;
+    assert_eq!(body.stmts.len(), 1, "{body:?}");
+    // a division that may panic stays, with the product over it and its unread local, while
+    // the short-circuited call goes
+    let kept = format!("{:?}", o.func("keeps_panics").unwrap().body);
+    assert_eq!(kept.matches("Div").count(), 2, "{kept}");
+    assert_eq!(kept.matches("Mul").count(), 1, "{kept}");
+    assert_eq!(kept.matches("helper").count(), 1, "{kept}");
+    // no unread `let` of a value that cannot panic stays
+    let dead = format!("{:?}", o.func("dead").unwrap().body);
+    assert!(!dead.contains("Mul"), "{dead}");
+    assert_eq!(size_of(&o, "helper"), size_of(&m, "helper"));
 }

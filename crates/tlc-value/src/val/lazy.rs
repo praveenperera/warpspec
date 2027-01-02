@@ -268,6 +268,10 @@ impl LazySet {
             sort_dedup_with(&mut sorted, budget)?;
             budget.items(sorted)?
         };
+        // TLC sorts the set in place
+        if let Some(sourced) = xs.0.sourced() {
+            items.0.set_sourced(sourced);
+        }
         if budget.publishes_listings()
             && let Some(cache) = self.literal_cache()
         {

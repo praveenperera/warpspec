@@ -12,7 +12,8 @@ use super::inventory::Tree;
 /// Fewer characters stand in any text
 const SHORTEST: usize = 4;
 
-/// Two words or more, or a path. One common word says too little to show that a thing is gone
+/// Two words or more, a path or an option. One common word says too little to show that a thing
+/// is gone
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub(super) struct Phrase(String);
@@ -24,10 +25,12 @@ impl TryFrom<String> for Phrase {
         let words = normal(&text);
         if words.len() < SHORTEST {
             Err(format!("{text:?} is shorter than {SHORTEST} characters"))
-        } else if words.contains([' ', '/']) {
+        } else if words.contains([' ', '/']) || words.starts_with("--") {
             Ok(Self(words))
         } else {
-            Err(format!("{text:?} is neither two words nor a path"))
+            Err(format!(
+                "{text:?} is neither two words, a path nor an option"
+            ))
         }
     }
 }
@@ -39,12 +42,14 @@ impl fmt::Display for Phrase {
 }
 
 impl Phrase {
-    /// Whether each word still names something in `code`, as `gpu-suite` does the variant
-    /// `GpuSuite` its command is written as
-    pub fn names_only(&self, code: &BTreeSet<String>) -> bool {
+    /// Whether the command lines still accept each word, as `gpu-suite` while `clap` derives it
+    /// from a variant `GpuSuite`. Other code may have the same names
+    pub fn is_accepted(&self, commands: &BTreeSet<String>) -> bool {
         let plain = |name: &str| name.replace(['-', '_'], "").to_lowercase();
-        let code: BTreeSet<_> = code.iter().map(|name| plain(name)).collect();
-        self.0.split(' ').all(|word| code.contains(&plain(word)))
+        let commands: BTreeSet<_> = commands.iter().map(|name| plain(name)).collect();
+        self.0
+            .split(' ')
+            .all(|word| commands.contains(&plain(word)))
     }
 
     /// Whether `strings`, such as the arguments of a command, have it as whole words in a row

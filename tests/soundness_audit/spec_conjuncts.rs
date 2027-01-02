@@ -25,16 +25,11 @@ fn a_false_conjunct_behind_let_or_an_application_stops_as_tlc_stops() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Config(&message)));
         assert_promoted(module, &Tlc::Config(&message));
     }
-    // a LET of state level is an initial predicate whole: its FALSE leaves no initial state,
-    // where the compiled tiers find no type for x and refuse
+    // a LET of state level is an initial predicate whole: its FALSE leaves no initial state
     assert_every_run(
         "SpecLetStateFalse",
         &[],
-        &Expect {
-            tier0: Tlc::Passed((0, 0, 0)),
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
+        &Expect::everywhere(Tlc::Passed((0, 0, 0))),
     );
     // Id(3) is an initial predicate that is not a Boolean, TLC's error computing the
     // initial states on every run

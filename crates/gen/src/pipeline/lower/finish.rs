@@ -51,13 +51,16 @@ impl Repeats {
     }
 }
 
+/// An optimized module, how its states decode and what compiling it takes
+pub(in crate::pipeline) type Optimized = (warpspec_lir::ir::Module, warpspec_trace::Layout, Weight);
+
 /// The optimized module of `core`, how its states decode and what compiling it takes, within
 /// the limit on code
 pub(in crate::pipeline) fn optimized(
     core: &VerifiedCore<'_, '_>,
     repeats: Repeats,
     control: Polling<'_>,
-) -> Result<(warpspec_lir::ir::Module, warpspec_trace::Layout, Weight), ControlledError> {
+) -> Result<Optimized, ControlledError> {
     let mut budget = core.budget;
     let (raw, decoder) = build_raw(core, repeats, &mut budget, control)?;
     let m = match raw {

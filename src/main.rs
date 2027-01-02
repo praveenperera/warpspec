@@ -12,6 +12,7 @@ mod engine;
 mod generate;
 mod install;
 mod java;
+mod nvrtc;
 mod pcal;
 mod progress;
 mod report;

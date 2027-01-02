@@ -122,9 +122,10 @@ fn no_deadlock_runs_on_in_every_search() {
 }
 
 #[test]
-fn a_full_table_ends_the_search_before_a_later_deadlock() {
+fn deadlock_outranks_a_full_table_in_the_same_level() {
     // x = 0 has five successors, more than four slots hold. x = 1, after it in the same level,
-    // deadlocks, which the search never gets to, so it has no answer
+    // deadlocks. The search finishes the level it passed the slots in, so it reports that
+    // deadlock, as TLC does, and no full table
     let dir = spill_dir("trace_widedead").to_string_lossy().into_owned();
     let exact = ["--slots", "4"];
     let compact = ["--compact", "16", "--slots", "4"];
@@ -132,20 +133,24 @@ fn a_full_table_ends_the_search_before_a_later_deadlock() {
     for (name, sizes) in [("exact", &exact[..]), ("compact", &compact[..]), ("spill", &spill[..])] {
         for threads in ["1", "4"] {
             let mode = |sizes: &[&str]| [&["--threads", threads], sizes].concat().into_iter().map(String::from).collect::<Vec<_>>();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
+            // with room for them too
+            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
+            for sizes in [sizes, &roomy[..]] {
+                let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
+                assert!(!ok, "{name}");
+                assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
+                let t = trace(&stdout);
+                assert_eq!(t["violation"]["kind"], "deadlock", "{name} on {threads} threads: {t}");
+                assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
+                assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
+            }
+
+            // without the deadlock the full table stops the run, with no answer
+            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &["--no-deadlock"]);
             assert!(!ok, "{name}");
             assert_eq!(error(&stderr).as_deref(), Some("table full"), "{name} on {threads} threads: {stderr}");
             let t = trace(&stdout);
             assert!(t["violation"].is_null() && t["trace"].is_null(), "{name} on {threads} threads: {t}");
-
-            // with room for them the deadlock stops it
-            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(&roomy), &[]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
-            assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
         }
     }
 }
@@ -231,6 +236,17 @@ fn both(model: &str, search: Search) -> ExitClaim {
     claimed(model, search, false)
 }
 
+/// The encoded exit `bytes` without the one part that differs between two runs of a search: how
+/// long it took, which every claim of a search has
+fn untimed(bytes: &[u8]) -> String {
+    const FIELD: &str = r#"\"nanoseconds\":"#;
+    let text = std::str::from_utf8(bytes).unwrap();
+    let (before, after) = text.split_once(FIELD).expect("the time of the search");
+    let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    assert!(rest.len() < after.len() && !rest.contains(FIELD));
+    format!("{before}{FIELD}{rest}")
+}
+
 /// The claim the library and the runner binary both give for `model`, with temporal checks where
 /// `liveness` says it has some
 fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
@@ -256,10 +272,12 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
         .unwrap();
     assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
     assert!(child.stderr.is_empty());
-    assert_eq!(child.stdout, bytes);
+    assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-    assert_eq!(envelope.as_object().unwrap().len(), 9);
+    assert_eq!(envelope.as_object().unwrap().len(), 10);
+    // no request here asks for the state graph
+    assert_eq!(envelope["graph"], Value::Null);
     assert_eq!(envelope["walk_fault"], Value::Null);
     assert!(envelope.get("index").is_some());
     assert!(envelope.get("arena").is_some());
@@ -319,7 +337,7 @@ fn a_named_installed_model_only_answers_its_own_requests() {
         &default_storage(),
     )
     .unwrap();
-    assert_eq!(child.stdout, bytes);
+    assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();

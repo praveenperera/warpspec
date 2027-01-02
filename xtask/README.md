@@ -606,12 +606,14 @@ must still work.
 ```bash
 cargo xtask verify kept-answers check                # build this checkout and judge it
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
+cargo xtask verify kept-answers check --scope gpu      # no search, only which cases the GPU takes
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
 cargo xtask verify kept-answers build --out DIR      # build this checkout for check --build DIR
 cargo xtask verify kept-answers judge FILE...        # judge what check --evidence FILE saved
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
 cargo xtask verify kept-answers history --base REF   # no row changed, no open loss added without an entry
 cargo xtask verify kept-answers open-losses FILE...  # write the open losses from a full check's evidence
+cargo xtask verify kept-answers closes --branch NAME --commit SHA --build DIR  # name the branch that gives them back
 ```
 
 For a pull request there is `--scope engines`, which no workflow runs yet. It has four modes: `interp`, `auto` with
@@ -637,7 +639,7 @@ earlier pass to compare, it runs. `--always` makes it run, as for a release.
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
 | `OPEN` | `--scope release` only: `open-losses.toml` has entries. The other scopes print how many they passed over |
 | `BROKEN` | The run ran out of time or memory, or wrote no readable report |
-| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record. `STALE` also names an entry that no longer applies |
+| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit, or the case's row changed after the run. `STALE` also names an entry that no longer applies |
 | `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
 | `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
 | `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
@@ -687,15 +689,64 @@ while its ground does:
 An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose.
 
 `results/kept-answers/open-losses.toml` lists the answers that are lost today. An entry has a case,
-its modes, what the build gives instead and a reason. An entry fails once its case answers again
+its modes, TLC's answer and revision, the release that gave it, what the build gives instead, the
+owner and a reason. The check fails where the answer is not the record's. An entry fails once its case answers again
 or gives something else, so the list only shrinks, and `history` refuses a new entry without an
 `[[open_loss]]` in `changes.toml`. A `WRONG` answer cannot be listed. With `--scope release` a
 list with any entry fails. `open-losses` writes the file from the evidence of every part of a
-`--scope full` check of one commit, and fails if anything else is wrong in it.
+`--scope full` check of one commit, and fails if anything else is wrong in it. A case whose row
+changed needs only a new run of its own, which replaces the older one.
+
+The owner is the branch whose build gives the answer back, or `nobody`. `closes` runs the listed
+answers on that build, writes the owners and prints each wrong answer it met. The first branch that
+closes an entry keeps it while its build does.
+
+#### Which cases a GPU takes
+
+`gpu.json` says of every case whether v0.4.0 would check it on a GPU, with CUDA and with Metal:
+`eligible`, `refused`, or `stopped` where startup ended the check first. It names the release's
+commit and the SHA-256 of both programs, and a case that is missing or there twice fails. Each
+scope asks the build the same with `check --gpu-report=cuda` and `check --gpu-report=metal`, which
+need no GPU and no Mac and run no search, and reads the report's fields, never its notes.
+`--scope gpu` asks only that.
+
+`gpu-cases.toml` adds the models that have no answer under `cases/`, mostly because a search of them
+takes too long: every cfg of `corpus/examples` and `specs` that the panel lacks. A `slow`
+entry is a case v0.4.0 needs minutes for: a build is asked each time, and v0.4.0 only when its answers
+are captured. A model it gave no answer to is a `not_asked` entry, with what it said once and why it
+is not asked. The check prints each of those, and a cfg of `corpus/examples/specifications` that is in neither list fails.
+
+Some cases v0.4.0 took gave no answer once a GPU searched them, or a wrong one. A `false_yes` entry
+says so, with the GPU it was seen on. Refusing such a case is no loss. A build that takes it fails
+until its search is compared with TLC and the entry is removed.
+
+A case v0.4.0 took and the build does not is `LOST`, whether the build refuses it, stops, or
+answers the check at startup so that no model is compiled. It can be listed in `open-losses.toml`
+under `gpu_cuda` or `gpu_metal`, by the same rules as an answer, except that the entry names no
+answer of TLC's. `closes` asks a branch's build about these cases too. A case v0.4.0 did not take is no
+loss. v0.4.0 cannot be told which GPU to report on, so `baseline` asks it only about the system's own.
+
+An accepted case shows only that the compiler takes the model. It does not show that a GPU gives
+TLC's answer: that is what the runs on GPU hardware check.
+
+`capture-gpu --save FILE` on Linux and then `capture-gpu --with FILE` on macOS, or the other way
+round, write `gpu.json`. The release does not change, so `history` refuses another value for a case
+without a `[gpu_record]` in `changes.toml`.
+
+For new cases, `add-gpu` on Linux asks only what `gpu.json` lacks. Only a Mac can ask v0.4.0 about
+Metal, so the case is `not_asked` there until `add-gpu` runs on a Mac, or on Linux with the file
+`capture-gpu --save` wrote on one (`add-gpu --with FILE`). Every check prints these cases. They pass
+in a pull request and at night, and `--scope release` refuses them.
+
+`open-losses` replaces only what its evidence covers in full. With the evidence of `--scope gpu` it
+leaves the lost answers as they are.
+
+#### Add a model
 
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
-with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails
-while a cfg of `specs/regress` has no case. If a spec changes, capture its row again with
+with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present, and for a case
+`add-gpu`. A unit test fails while a cfg of `specs/regress` has no case, or one of `specs` is in
+neither the panel nor `gpu-cases.toml`. If a spec changes, capture its row again with
 `--case ID`, and add an entry to `results/kept-answers/changes.toml` with the row's new digest and
 the reason.
 
@@ -723,8 +774,9 @@ must exist and run in CI. If the code a deleted test named is gone too, name tha
 `code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
 the code is there. For a test of a removed command or file, write `words_gone = ["verify old-suite"]`
 with words its strings have in a row. The entry fails while a tracked source, test, workflow or
-document other than `CHANGELOG.md` and the recorded `results` has them, or while each word still names
-code. One word that is no path, and fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
+document other than `CHANGELOG.md` and the recorded `results` has them, or while the command lines
+still accept each word. One word that is neither a path nor an option such as `--old-option`, and
+fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads
@@ -881,7 +933,7 @@ rules to the other summary fields.
 | `fuzz_diff` | One `summary.json` per family, including random. Retain `template`, `specs`, `passed`, `failures`, `comparisons` and `per_check`. Each check has `mode`, `mandatory`, `threshold`, `outcomes`, `actual_backend`, `matched_backend` and `cache`. Require 100 specs per family, 1,000 comparisons overall, and 25 matches and 25% coverage per runnable check or its stricter threshold. Require 25 backend matches each for BFS (rustc), JIT, forced interpreter and cold auto when selected by the template. Cold auto cannot reuse a cached runner. Only template-defined skips are allowed. |
 | `fuzztla` | Complete stock `AggregateSummary` including every shard. The sibling fields `matrix_run_id` and `matrix_attempt` identify the recorded GitHub run. Require at least two comparisons per shard, 100 overall and 25% coverage of attempted TLC-valid entries. Reject faults, unchecked entries, TLC-valid mismatches and soundness disagreements on rejected inputs. |
 | `cross_product` | `engines` is `["interp", "jit", "rustc"]`; a capture without it was made with the rustc cells switched off, so collect it again. The full sorted `tests` list includes all 12 combinations of packed, sparse, interned and nullable values with cold auto, JIT and rustc. |
-| `corpus` | Pinned `examples` and `previous` SHAs, plus `default`, `jit`, `cpu` and `cpu_jit`, each with its `requested` mode and CPU backend and `rows` keyed by configuration. Each row has `baseline` and `candidate` outcomes of `timeout`, `memory` (the run reached the memory limit), `stopped` (with `backend`, `exit_code` and `stop` as `kind` or `kind:reason`) or an `answer` object with `verdict`, `exit_code`, the `backend` it answered on, its `origin` (`check`, `startup` for an error before search, `no_states` for a pass over a model with no states to search, or `init_fault` for Init's own `init_evaluation` error on the interpreter), `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals), `failure_sha256` over the violation and error identity, `witness` (`none`, or a `trace` digest with TLC's replay `confirmed`, `refuted` or `unavailable`) and `prints_sha256` over everything the run printed, in order: the search's prints, then the POSTCONDITIONs' (a report before 0.5 keeps the POSTCONDITIONs' only in `postcondition.printed`, a later one also ends `prints` with them, so both hash the same sequence). A run on a backend its configuration does not request fails, except Init's own fault on the interpreter, which runs any model the compiler declines because Init fails before the first state, and a stop there; only an error settled at startup with no search totals, or a `no_states` pass from 0.5 or later with zero `distinct`, `generated` and `depth`, may name no backend. A report before 0.5 names the CPU with no engine on a stop or a startup error, which counts as no backend; an answer the search gave must name its engine. Only exit 1 with `generation`, `capacity`, `encoding_overflow`, `generation:init_encoding`, `recount_limit`, `runner:unsupported` or `runner:unsettled` qualifies as a corpus refusal. Only a baseline before 0.5 can include `legacy` with its `version` and the `cpu_backend` echoed on a GPU run. Such a baseline may also stop at exit 1 with bare `runner` or `usage`. Neither stop counts as evidence. Faults and input rejections fail verification. Where `results/examples-oracle.tsv` records TLC's success, the candidate must give it, even if the previous release gave the same wrong answer; a candidate that stops after the previous release gave TLC's answer fails (a narrow stop may replace a wrong answer, and is not evidence), a `timeout` or `memory` after any previous answer fails, a stop after a previous `timeout` or `memory` fails unless `results/corpus-accepted-stops.toml` lists it, and where both releases gave TLC's answer the prints, failure and witness must hold. Where two answers differ only in their prints, the collector runs the pinned TLC on the model and records `tlc_prints` on the row: `printed` with the SHA-256 of what TLC printed to standard output if its run gave the same exit code and every state count it reports, or `unavailable`. The row passes only if TLC printed exactly what the candidate did, whether or not the oracle records a success. Missing or `unavailable` evidence fails, and so does `tlc_prints` on any other row. Without an oracle the candidate may only repeat an answer the previous release gave, or replace a counterexample TLC refuted with a narrow refusal or the same answer with a confirmed counterexample (after a previous `timeout`, `memory` or stop, any answer is allowed), and it is never evidence. It may also refuse a model listed in `xtask/src/verify/release_record/refusals.rs`, where the previous release copied a documented TLC soundness bug. Each entry names the model, the configurations, the exact wrong answer and the exact stop, so any other loss fails. A different counterexample passes only when TLC confirms both; a refuted one always fails. Require at least 25 answers verified against TLC per configuration. Diagnostic wording is excluded from the digests. |
+| `corpus` | Pinned `examples` and `previous` SHAs, plus `default`, `jit`, `cpu` and `cpu_jit`, each with its `requested` mode and CPU backend and `rows` keyed by configuration. Each row has `baseline` and `candidate` outcomes of `timeout`, `memory` (the run reached the memory limit), `stopped` (with `backend`, `exit_code` and `stop` as `kind` or `kind:reason`) or an `answer` object with `verdict`, `exit_code`, the `backend` it answered on, its `origin` (`check`, `startup` for an error before search, `no_states` for a pass over a model with no states to search, or `init_fault` for Init's own `init_evaluation` error on the interpreter), `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals), `failure_sha256` over the violation and error identity, `witness` (`none`, or a `trace` digest with TLC's replay `confirmed`, `refuted` or `unavailable`) and `prints_sha256` over everything the run printed, in order: the search's prints, then the POSTCONDITIONs' (a report before 0.5 keeps the POSTCONDITIONs' only in `postcondition.printed`, a later one also ends `prints` with them, so both hash the same sequence). A run on a backend its configuration does not request fails, except Init's own fault on the interpreter, which runs any model the compiler declines because Init fails before the first state, and a stop there; only an error settled at startup with no search totals, or a `no_states` pass from 0.5 or later with zero `distinct`, `generated` and `depth`, may name no backend. A report before 0.5 names the CPU with no engine on a stop or a startup error, which counts as no backend; an answer the search gave must name its engine. Only exit 1 with `generation`, `capacity`, `encoding_overflow`, `generation:init_encoding`, `recount_limit`, `runner:unsupported` or `runner:unsettled` qualifies as a corpus refusal. Only a baseline before 0.5 can include `legacy` with its `version` and the `cpu_backend` echoed on a GPU run. Such a baseline may also stop at exit 1 with bare `runner` or `usage`. Neither stop counts as evidence. Faults and input rejections fail verification. Where `results/examples-oracle.tsv` records TLC's success, the candidate must give it, even if the previous release gave the same wrong answer; a candidate that stops after the previous release gave TLC's answer fails (a narrow stop may replace a wrong answer, and is not evidence), a `timeout` or `memory` after any previous answer fails, a stop after a previous `timeout` or `memory` fails unless `results/corpus-accepted-stops.toml` lists it, and where both releases gave TLC's answer the prints, failure and witness must hold. Where two answers differ only in their prints, the collector runs the pinned TLC on the model and records `tlc_prints` on the row: `printed` with the SHA-256 of what TLC printed to standard output if its run gave the same exit code and every state count it reports, or `unavailable`. The row passes only if TLC printed exactly what the candidate did, whether or not the oracle records a success. Missing or `unavailable` evidence fails, and so does `tlc_prints` on any other row. Without an oracle the candidate may only repeat an answer the previous release gave, or replace a counterexample TLC refuted with a narrow refusal or the same answer with a confirmed counterexample (after a previous `timeout`, `memory` or stop, any answer is allowed), and it is never evidence. A different counterexample passes only when TLC confirms both; a refuted one always fails. Require at least 25 answers verified against TLC per configuration. Diagnostic wording is excluded from the digests. |
 
 Every fuzz tally includes `attempted`, `compared`, `matched`, `mismatched`, `refused`,
 `unsupported`, `timed_out`, `no_reference` and `skipped`. The verifier recomputes

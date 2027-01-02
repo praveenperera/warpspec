@@ -40,8 +40,8 @@ impl Search {
     }
 }
 
-/// The totals of a search that ended as it reports them
-fn finished(s: &Stats) -> Value {
+/// The totals of a search that ended, or paused at a checkpoint, as it reports them
+pub(super) fn finished(s: &Stats) -> Value {
     let init = s.init.unwrap_or(warpspec_interp::InitCount {
         generated: s.generated,
         distinct: s.distinct,

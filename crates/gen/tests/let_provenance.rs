@@ -97,7 +97,11 @@ Inv == IF v = 0 THEN TRUE ELSE
   IN (\E n \in {f, m, <<1>>} : TRUE) /\ f[<<{}, 1, 2>>] = 0",
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n",
     )
-    .stops(End::Refused, None, Some(TrapReason::SetOrder));
+    .stops(
+        invariant_error("Inv"),
+        Some((2, 2, 2)),
+        Some(TrapReason::SetOrder),
+    );
 }
 
 /// TLC evaluates only the key applied, so the key that divides by zero is never reached

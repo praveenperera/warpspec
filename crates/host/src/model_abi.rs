@@ -637,6 +637,7 @@ struct Loaded {
     live_init: Option<LiveInitFn>,
     /// One liveness atom's checks told apart, from a model compiled in this process
     live_atom_fault: Option<LiveAtomFaultFn>,
+    compiled_on_demand: Option<CompiledFn>,
     overflow_slot: Option<OverflowSlotFn>,
     overflow_fault: Option<OverflowFault>,
     action_fault: Option<ActionFaultFn>,
@@ -836,6 +837,9 @@ pub enum SuccessorChunk<'a> {
     Pruned(u32),
 }
 
+/// `compiled_on_demand(ctx)`: how long the model has compiled code since it was loaded
+pub type CompiledFn = unsafe fn(*mut c_void) -> std::time::Duration;
+
 /// In-process successor walk that permits the host to call the model during delivery
 pub type StreamFn = unsafe fn(*mut c_void, *const u64, &mut dyn FnMut(SuccessorChunk<'_>));
 
@@ -865,6 +869,9 @@ pub struct Extras {
     /// The model's `live_atom_fault`, which tells a false Assert in a liveness atom from
     /// another error, as TLC reports them apart
     pub live_atom_fault: Option<LiveAtomFaultFn>,
+    /// How long the model has compiled code on demand since it was loaded, for a model that
+    /// compiles any
+    pub compiled_on_demand: Option<CompiledFn>,
 }
 
 /// [`install`] with what the table leaves out
@@ -1315,6 +1322,7 @@ unsafe fn parse_checked(
         live: live_fns,
         live_init: extras.live_init,
         live_atom_fault: extras.live_atom_fault,
+        compiled_on_demand: extras.compiled_on_demand,
         overflow_slot,
         overflow_fault,
         action_fault,
@@ -2138,6 +2146,12 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let l = model::<W>();
         // SAFETY: `install_with`'s contract
         l.live_atom_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr(), t.as_ptr(), k) })
+    }
+
+    fn compiled_on_demand() -> std::time::Duration {
+        let l = model::<W>();
+        // SAFETY: `install_with`'s contract
+        l.compiled_on_demand.map_or(std::time::Duration::ZERO, |f| unsafe { f(l.ctx) })
     }
 
     fn live_step(s: &[u64; W], t: &[u64; W], real: bool, out: &mut [u64]) -> u32 {

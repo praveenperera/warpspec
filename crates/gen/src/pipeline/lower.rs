@@ -110,20 +110,28 @@ pub(super) fn lower_under(
     if let Some(limit) = opts.max_temps {
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
+    let (_, made) = chosen(core, control)?;
+    packaged(core, made)
+}
+
+/// [`lower_under`] with the module it optimized
+pub(super) fn lower_both(
+    core: &VerifiedCore<'_, '_>,
+    control: Polling<'_>,
+) -> Result<((CompiledPackage, Raw), Weight), ControlledError> {
+    let (repeats, made) = chosen(core, control)?;
+    let raw = raw_under(core, repeats, control)?;
+    let (package, weight) = packaged(core, made)?;
+    Ok(((package, raw), weight))
+}
+
+/// The package of an optimized module, once the target and the limits admit it
+fn packaged(
+    core: &VerifiedCore<'_, '_>,
+    (optimized, decoder, weight): finish::Optimized,
+) -> Result<(CompiledPackage, Weight), ControlledError> {
+    let opts = core.layout().program().options();
     let request = core.layout().input().request;
-    let (optimized, decoder, weight) = match optimized(core, Repeats::InPlace, control) {
-        Ok(made @ (_, _, weight)) if !weight.light() => {
-            match optimized(core, Repeats::Called, control) {
-                Ok(other) if other.2.under(weight) => other,
-                Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => made,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
-            optimized(core, Repeats::Called, control)?
-        }
-        other => other?,
-    };
     let artifact = verified(optimized, request.purpose())?;
     if let Some(limit) = opts.max_code_bytes {
         use warpspec_lir::rust_emit::emit_rust;
@@ -166,6 +174,26 @@ pub(super) fn lower_under(
         core.program().temps.len(),
     )?;
     Ok((package, weight))
+}
+
+/// The optimized module of `core` with its repeated statements in place, or called where that
+/// module is too large and calls make it lighter, and which of the two it is
+fn chosen(
+    core: &VerifiedCore<'_, '_>,
+    control: Polling<'_>,
+) -> Result<(Repeats, finish::Optimized), ControlledError> {
+    let called = || optimized(core, Repeats::Called, control).map(|made| (Repeats::Called, made));
+    match optimized(core, Repeats::InPlace, control) {
+        Ok(made) if !made.2.light() => match called() {
+            Ok(other) if other.1.2.under(made.2) => Ok(other),
+            Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => {
+                Ok((Repeats::InPlace, made))
+            }
+            Err(e) => Err(e),
+        },
+        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => called(),
+        made => made.map(|made| (Repeats::InPlace, made)),
+    }
 }
 
 /// What lowering reads of a check besides its program: the universes its values range over,
@@ -289,19 +317,26 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
         .map_err(ControlledError::unbounded)
 }
 
-/// Lower without optimization for differential execution of the verified entries
-pub fn lower_raw(
-    core: &VerifiedCore<'_, '_>,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
-    let mut budget = core.budget;
+/// The module [`lower`] optimizes for `core`, before it is optimized, for differential
+/// execution of the verified entries
+pub fn lower_raw(core: &VerifiedCore<'_, '_>) -> Result<Raw, LowerError> {
     let state = PollState::default();
-    build_raw(
-        core,
-        Repeats::InPlace,
-        &mut budget,
-        Polling::new(&Unbounded, &state),
-    )
-    .map_err(ControlledError::unbounded)
+    let control = Polling::new(&Unbounded, &state);
+    chosen(core, control)
+        .and_then(|(repeats, _)| raw_under(core, repeats, control))
+        .map_err(ControlledError::unbounded)
+}
+
+/// A module before it is optimized, and how its states decode
+pub type Raw = (CompiledArtifact, warpspec_trace::Layout);
+
+fn raw_under(
+    core: &VerifiedCore<'_, '_>,
+    repeats: Repeats,
+    control: Polling<'_>,
+) -> Result<Raw, ControlledError> {
+    let mut budget = core.budget;
+    build_raw(core, repeats, &mut budget, control)
 }
 
 fn build_raw(
@@ -309,7 +344,7 @@ fn build_raw(
     repeats: Repeats,
     budget: &mut NodeBudget,
     control: Polling<'_>,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), ControlledError> {
+) -> Result<Raw, ControlledError> {
     let input = core.layout().input();
     let request = input.request;
     let layout = core.layout().plan();
@@ -413,8 +448,7 @@ fn build_raw(
     m.meta.trap_places = TrapPlaces::of(&m.meta.sites, &l.unsited.take());
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
-    if !request.target().is_gpu()
-        && !m.meta.view
+    if !m.meta.view
         && !plan.has_symmetry
         && words == 1
         && plan.schema.total_bits.bits() < 64

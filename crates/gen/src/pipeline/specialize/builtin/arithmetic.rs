@@ -10,12 +10,15 @@ use warpspec_value::{Fault, FaultClass};
 use super::super::{Halt, R, Spec, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
+    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, IterPlan, SetSource, Sort,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
 /// Most integers an interval whose bounds are known only at run time is listed over
 const INTERVAL_ROOM: i64 = 256;
+
+/// Most members of a set whose subsets are listed at compile time
+pub(in crate::pipeline::specialize) const LISTED_POWER: usize = 16;
 
 impl<'a> Spec<'a> {
     pub(in crate::pipeline::specialize) fn static_power(
@@ -24,7 +27,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CanonValue> {
         let width = self.set_members(set, id)?.len();
-        if width > 16 {
+        if width > LISTED_POWER {
             return super::super::too_large("SUBSET of a set", Some(width), id);
         }
         self.op(ops::subset::<_, OpError>(self.tree, set), id)
@@ -274,9 +277,6 @@ impl<'a> Spec<'a> {
                 Err(_) => Err(DeclineReason::IntegerWidth.into()),
             },
             Err(f) if f.is_refusal() => Err(DeclineReason::IntegerWidth.into()),
-            Err(Fault::Overflow(_)) if self.phase == EffectPhase::State => {
-                Err(DeclineReason::StateArithmetic.into())
-            }
             Err(f) => match f.class() {
                 FaultClass::Internal => {
                     unreachable!("pure integer operations have no engine state")

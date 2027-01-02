@@ -16,12 +16,15 @@ impl Machine<'_> {
         operands: (Value, Value),
         compute: impl FnOnce(IntegerPolicy, i64, i64) -> R<i64>,
     ) -> R<Value> {
-        let (a, b) = cast_both("IntValue", method, &operands)?;
+        // TLC's `MethodValue` refuses the cast before any value's method runs
+        let (a, b) =
+            cast_both("IntValue", method, &operands).inspect_err(|f| self.raised_here(f))?;
         compute(self.prog.integers, a, b).map(Value::Int)
     }
 
     pub(super) fn negated(&self, v: &Value) -> R<Value> {
-        let n = cast_int(v, || int_method("IntValue", "Neg", 1))?;
+        let n = cast_int(v, || int_method("IntValue", "Neg", 1))
+            .inspect_err(|f| self.raised_here(f))?;
         self.prog.integers.negate(n).map(Value::Int)
     }
 }
@@ -58,9 +61,9 @@ fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i64> {
         // the signature is spelled out only on the error path, as every arithmetic step
         // passes through here
         v => Err(Fault::eval(format!(
-            "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\nCannot cast the {} {v} to an integer",
+            "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\nCannot cast {} to tlc2.value.impl.IntValue",
             method(),
-            v.describe()
+            v.runtime_class().java_name()
         ))),
     }
 }
