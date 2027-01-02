@@ -180,3 +180,38 @@ fn an_error_printing_a_subset_is_refused() {
     let inv = r"\A y \in {1} : y = SUBSET x";
     moves("a subset of a function", "[{5} -> 1..3]", inv);
 }
+
+/// TLC makes the parts a set of functions, records or tuples lists, and the tuple a function of
+/// several arguments is applied to, with no source. The check stopped on each
+#[test]
+fn a_value_tlc_makes_with_no_source_stops_the_count() {
+    stays("a part", "[1..2 -> SUBSET {1, 2}]", "x[1] = 5", (1, 1));
+    let messages = "[msgs : SUBSET [to : 1..2], n : 1..2]";
+    let named = r"\A m \in x.msgs : m = 5";
+    stays("a bound name", messages, named, (3, 3));
+    let table = r"{[i, j \in 1..2 |-> k] : k \in 0..2}";
+    stays("a pair key", table, "x[1] = 0", (1, 1));
+}
+
+/// `EXCEPT` at a key a tuple does not hold fails through the source of that tuple, which the pass
+/// built where Init holds the set and startup built where a definition does. The check counted one
+/// state for both
+#[test]
+fn an_update_of_a_tuple_counts_by_where_it_was_built() {
+    let update = r#"[x EXCEPT !["a"] = 1] = x"#;
+    check("an update", "{<<1>>, <<2>>}", update, [Some((1, 2)), None]);
+}
+
+/// TLC keeps a filter over a value that is no set lazy, and it holds no source where a later
+/// operation lists it. The check stopped where the other operand did hold one
+#[test]
+fn a_filter_over_no_set_raises_with_no_source() {
+    let filter = r"{i \in x : i = 1}";
+    stays("its own", "1..3", &format!("{filter} = {{9}}"), (1, 1));
+    stays(
+        "the left operand's",
+        "1..3",
+        &format!("{{9}} = {filter}"),
+        (1, 3),
+    );
+}

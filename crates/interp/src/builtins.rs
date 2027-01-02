@@ -259,6 +259,7 @@ mod tests {
         use warpspec_sema::hir::{ExprKind, Literal};
 
         let int = |n| Expr::new(ExprKind::Lit(Literal::Int(n)));
+        let call = int(0);
         let args = [int(1)];
         let nested = [
             Expr::new(ExprKind::Builtin(BuiltinId::PrintT, vec![int(1)])),
@@ -286,7 +287,7 @@ mod tests {
                 (BuiltinId::Print, nested.as_slice()),
             ] {
                 assert!(matches!(
-                    m.builtin(builtin, args, &None, &Ctx::CONSTANT),
+                    m.builtin((&call, builtin), args, &None, &Ctx::CONSTANT),
                     Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
                 ));
             }
