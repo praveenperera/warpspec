@@ -47,6 +47,7 @@ use super::{
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
     Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
+    stmts_raise,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -2024,7 +2025,7 @@ impl<'a> Spec<'a> {
         };
         self.stage = before;
         let check_stmts = self.close();
-        let guarded = stmts_may_raise(&check_stmts);
+        let guarded = stmts_raise(&check_stmts);
         // successful constant predicates disappear, so the residual tree cannot
         // recover a raising predicate's place by counting preceding checks
         let init_check = self.phase == EffectPhase::InitCheck && (guarded || r.is_err());
@@ -2057,24 +2058,4 @@ impl<'a> Spec<'a> {
             check
         })
     }
-}
-
-/// Whether any statement in `stmts` can raise a fault, guarding later constraints
-fn stmts_may_raise(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::Check { .. } => true,
-        Stmt::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
-        Stmt::Fold { body, .. } => block_may_raise(body),
-        Stmt::Witness { .. } => true,
-        Stmt::Let { .. } | Stmt::Effect { .. } => false,
-    })
-}
-
-fn block_may_raise(b: &super::Block) -> bool {
-    stmts_may_raise(&b.stmts)
-        || match &b.end {
-            super::End::Yield(_) => false,
-            super::End::Raise(_) => true,
-            super::End::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
-        }
 }

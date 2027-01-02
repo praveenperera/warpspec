@@ -1597,7 +1597,7 @@ pub(super) fn action_raises(a: &Action) -> bool {
 }
 
 /// Whether some statement of `stmts` can raise
-fn stmts_raise(stmts: &[Stmt]) -> bool {
+pub(in crate::pipeline) fn stmts_raise(stmts: &[Stmt]) -> bool {
     raises(|v| v.stmts(stmts))
 }
 
