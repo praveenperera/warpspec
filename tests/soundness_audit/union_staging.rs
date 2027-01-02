@@ -76,8 +76,13 @@ fn assert_union_case(
     want: &evaluation_order::Answer<'_>,
     decline: Option<evaluation_order::Decline>,
 ) {
-    for backend in BACKENDS.into_iter().chain(["interp"]) {
+    // `auto` keeps the probe off, whose own answer would hide a wrong compiled one
+    for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
         for (mode, (code, v)) in check_modes(tla, INV_CFG, &[], backend) {
+            // the interpreter, which answers what the compiler declines, has no other storage
+            if backend == "auto" && mode != "auto exact" {
+                continue;
+            }
             let at = format!("{what} on {mode}");
             if let Some(why) = decline.filter(|_| forces_compiled(backend) && code == Some(1)) {
                 assert_declined(&at, code, &v, why);
