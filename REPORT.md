@@ -1,4 +1,10 @@
-HANDOVER: 5efbb10b09567c225d9e850b0d3bd073ae7d65a3
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+Taken over at `5efbb10b09567c225d9e850b0d3bd073ae7d65a3` by a new session. Clone, push, Rust 1.100.1, TLC
+(built from `faafd17` with Java 21, CommunityModules by its pinned digest) and the v0.4.0 binary
+(digest checked) all work. 60 GB disk free. The integration sweep and remaining checks below are being run now;
+a READY line follows once the quick ones pass.
 
 # Default checks that must answer again
 
