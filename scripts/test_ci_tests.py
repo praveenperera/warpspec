@@ -1198,7 +1198,7 @@ class WindowsShards(unittest.TestCase):
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo test --locked --no-fail-fast --profile ci-test -p warpspec-metal --lib -- --skip metal\n", workflow)
+        self.assertIn("cargo test --locked --no-fail-fast --profile ci-test -p warpspec -p warpspec-metal --lib -- --skip metal\n", workflow)
         self.assertIn("cargo test --locked --no-fail-fast -p warpspec-metal --lib\n", workflow)
         opens = []
         for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):

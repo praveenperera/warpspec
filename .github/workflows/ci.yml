@@ -744,7 +744,7 @@ jobs:
             fi
             cargo test --locked --no-fail-fast --profile ci-test -p warpspec-cachefile
             cargo test --locked --no-fail-fast --profile ci-test -p warpspec --bins
-            cargo test --locked --no-fail-fast --profile ci-test -p warpspec-metal --lib -- --skip metal
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec -p warpspec-metal --lib -- --skip metal
             # shellcheck disable=SC2086 # the lists are words
             cargo test --locked --no-fail-fast --profile ci-test -p warpspec $CLI_TESTS_CORE_FAST -- --skip metal $SKIP_SLOW
           elif [ "$PART" = "core-slow" ]; then
