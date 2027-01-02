@@ -728,6 +728,9 @@ def quick_pr(base: str | None = None) -> None:
         checks.append(Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
             "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
         )))
+        checks.append(Check("refusal-ratchet", "crates/gen/tests/refusal_neighbors", (
+            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "refusal_neighbors",
+        )))
     if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in changed):
         checks.append(Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
             "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
@@ -1378,13 +1381,18 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
                        and p.endswith((".yml", ".yaml")) and (ROOT / p).is_file())
     if workflows:
         yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
-    yield Check("check-arch", "xtask/", ("cargo", "xtask", "check-arch"))
-    yield Check("check-internal-ids", "xtask/", ("cargo", "xtask", "check-internal-ids",
-                                                "--include-untracked"))
-    if base and any(p.startswith(("tests/", "crates/", "xtask/tests/")) and p.endswith(".rs") for p in paths):
-        yield Check("check-test-ratchet", "xtask/", ("cargo", "xtask", "check-test-ratchet",
-                                                     "--base", base, "--head", "HEAD"))
     prof = tuple(profile_args())
+    xtask_cmd = (
+        ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--")
+        if prof
+        else ("cargo", "xtask")
+    )
+    yield Check("check-arch", "xtask/", (*xtask_cmd, "check-arch"))
+    yield Check("check-internal-ids", "xtask/", (*xtask_cmd, "check-internal-ids",
+                                                 "--include-untracked"))
+    if base and any(p.startswith(("tests/", "crates/", "xtask/tests/")) and p.endswith(".rs") for p in paths):
+        yield Check("check-test-ratchet", "xtask/", (*xtask_cmd, "check-test-ratchet",
+                                                     "--base", base, "--head", "HEAD"))
     targets: dict[CargoTarget, list[Path]] = {}
     for name in sorted(paths):
         path = Path(name)
@@ -1436,6 +1444,9 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
     if any(p.startswith(GPU_RATCHET_PREFIXES) for p in paths):
         yield Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
             "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
+        ))
+        yield Check("refusal-ratchet", "crates/gen/tests/refusal_neighbors", (
+            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "refusal_neighbors",
         ))
     if any(p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in paths):
         yield Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (

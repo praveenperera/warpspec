@@ -309,7 +309,10 @@ impl Fixture {
         f.write("src/cache.rs", "mod lease;\nmod policy;\n");
         f.write("src/cache/lease.rs", "pub struct ArtifactLease;\n");
         f.write("src/cache/policy.rs", "pub struct Limits;\n");
-        f.write("src/tier0.rs", "pub struct Race;\n");
+        f.write(
+            "src/tier0.rs",
+            "pub struct Race;\npub enum RacePolicy {}\npub enum RaceEngine {}\n",
+        );
         f.write("crates/trace/src/lib.rs", "pub mod row;\npub mod search;\n");
         f.write("crates/trace/src/search.rs", "");
         f.write("crates/trace/src/row.rs", "pub enum RowEnd {}\n");

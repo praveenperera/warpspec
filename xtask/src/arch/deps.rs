@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use color_eyre::eyre::{Result, WrapErr, bail};
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use super::report::{Found, Location, RuleKind};
@@ -116,26 +117,30 @@ impl WorkspaceDeps {
 
     /// Runs `cargo metadata --no-deps` on each of [`MANIFESTS`] under `root`
     pub fn load(root: &Path) -> Result<Self> {
-        let mut deps = Self::default();
-        for manifest in MANIFESTS {
-            let path = root.join(manifest);
-            let mut cmd = util::cargo();
-            cmd.args(["metadata", "--no-deps", "--format-version", "1"])
-                .arg("--manifest-path")
-                .arg(&path);
-            let out = util::capture_now(&mut cmd)?;
-            if !out.status.success() {
-                bail!(
-                    "cargo metadata on {} failed ({}): {}",
-                    path.display(),
-                    out.status,
-                    out.stderr.trim()
-                );
-            }
-            deps.merge(
+        let parts: Vec<Self> = MANIFESTS
+            .par_iter()
+            .map(|manifest| {
+                let path = root.join(manifest);
+                let mut cmd = util::cargo();
+                cmd.args(["metadata", "--no-deps", "--format-version", "1"])
+                    .arg("--manifest-path")
+                    .arg(&path);
+                let out = util::capture_now(&mut cmd)?;
+                if !out.status.success() {
+                    bail!(
+                        "cargo metadata on {} failed ({}): {}",
+                        path.display(),
+                        out.status,
+                        out.stderr.trim()
+                    );
+                }
                 Self::from_metadata(&out.stdout)
-                    .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?,
-            );
+                    .wrap_err_with(|| format!("reading the metadata of {}", path.display()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut deps = Self::default();
+        for part in parts {
+            deps.merge(part);
         }
         Ok(deps)
     }

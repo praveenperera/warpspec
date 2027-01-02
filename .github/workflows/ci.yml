@@ -179,10 +179,10 @@ jobs:
           cargo fmt --manifest-path xtask/fetch-corpus/Cargo.toml --check
 
       - name: Check tracked files for internal IDs
-        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-internal-ids
 
       - name: Check the architecture rules
-        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-arch
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-arch
 
       - name: Check PR commits, title, and test ratchet
         if: github.event_name == 'pull_request'
@@ -198,10 +198,10 @@ jobs:
             git fetch --no-tags --depth=200 --filter=blob:none origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"
             HEAD_REF="refs/remotes/origin/pr-head"
           fi
-          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids \
+          cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-internal-ids \
             --commit-range "${BASE_SHA}..${HEAD_REF}" \
             --check-env "PR title" PR_TITLE
-          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-test-ratchet \
+          cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-test-ratchet \
             --base "$BASE_SHA" --head "$HEAD_REF"
 
       - name: Affected unit tests and sub-second contract ratchets

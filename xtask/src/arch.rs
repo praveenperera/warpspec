@@ -75,6 +75,7 @@ use deps::{WorkspaceDeps, check_edges, check_layers};
 use generator::check_gen;
 use owners::{check_retired, check_single_owners};
 use policy::{check_env_owners, check_forbidden_defaults};
+use rayon::prelude::*;
 use reachable::check_reachable;
 use report::{ArchReport, Found};
 
@@ -86,17 +87,31 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
 }
 
 fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchReport {
-    check_layers(deps, &mut found);
-    check_edges(deps, &mut found);
-    check_retired(root, &mut found);
-    check_backends(root, &mut found);
-    check_gen(root, &mut found);
-    check_single_owners(root, &mut found);
-    check_reachable(root, &mut found);
-    check_test_binaries(root, &mut found);
-    check_capabilities(root, &mut found);
-    check_env_owners(root, &mut found);
-    check_forbidden_defaults(root, &mut found);
+    type Check = fn(&Path, &WorkspaceDeps, &mut Found);
+    let checks: &[Check] = &[
+        |_, deps, out| check_layers(deps, out),
+        |_, deps, out| check_edges(deps, out),
+        |root, _, out| check_retired(root, out),
+        |root, _, out| check_backends(root, out),
+        |root, _, out| check_gen(root, out),
+        |root, _, out| check_single_owners(root, out),
+        |root, _, out| check_reachable(root, out),
+        |root, _, out| check_test_binaries(root, out),
+        |root, _, out| check_capabilities(root, out),
+        |root, _, out| check_env_owners(root, out),
+        |root, _, out| check_forbidden_defaults(root, out),
+    ];
+    let partials: Vec<Found> = checks
+        .par_iter()
+        .map(|check| {
+            let mut local = Found::default();
+            check(root, deps, &mut local);
+            local
+        })
+        .collect();
+    for part in partials {
+        found.0.extend(part.0);
+    }
     found.into_report()
 }
 

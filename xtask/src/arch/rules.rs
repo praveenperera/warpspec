@@ -1266,6 +1266,16 @@ pub const FORBIDDEN_DEFAULT_DERIVES: &[ForbiddenDefault] = &[
         why: "fallback and engine-selection policy must be chosen explicitly",
     },
     ForbiddenDefault {
+        file: "src/tier0.rs",
+        type_name: "RacePolicy",
+        why: "tier-0 race mode (first-wins, named, or compare-both) must be chosen explicitly",
+    },
+    ForbiddenDefault {
+        file: "src/tier0.rs",
+        type_name: "RaceEngine",
+        why: "named tier-0 engine selection must never silently default",
+    },
+    ForbiddenDefault {
         file: "src/report/fallback.rs",
         type_name: "FallbackKind",
         why: "every fallback must record a concrete cause rather than a default variant",

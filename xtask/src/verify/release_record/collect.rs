@@ -105,7 +105,11 @@ fn inventory_of(names: &[&str]) -> Result<AuditTests> {
     })
 }
 
-fn prebuilt_suite_from(root: &Path, name: &str, manifest_path: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+fn prebuilt_suite_from(
+    root: &Path,
+    name: &str,
+    manifest_path: Option<&Path>,
+) -> Option<(PathBuf, PathBuf)> {
     let manifest_path = manifest_path?;
     if manifest_path.as_os_str().is_empty() {
         return None;
@@ -126,8 +130,7 @@ fn suite_with_env(
 ) -> Command {
     if let Some((bin, cli)) = prebuilt_suite_from(root, name, manifest_path) {
         let mut cmd = Command::new(bin);
-        cmd.current_dir(root)
-            .env("CARGO_BIN_EXE_warpspec", cli);
+        cmd.current_dir(root).env("CARGO_BIN_EXE_warpspec", cli);
         return cmd;
     }
     let mut cmd = util::cargo();
@@ -1639,9 +1642,11 @@ mod tests {
 
         let direct = suite_with_env(root, "cross_product", Some(&manifest), Some("ci-test"));
         assert_eq!(direct.get_program(), cross.as_os_str());
-        assert!(direct
-            .get_envs()
-            .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(warpspec.as_os_str())));
+        assert!(
+            direct
+                .get_envs()
+                .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(warpspec.as_os_str()))
+        );
 
         let fallback = suite_with_env(root, "soundness_audit", Some(&manifest), Some("ci-test"));
         let args: Vec<_> = fallback.get_args().map(|a| a.to_str().unwrap()).collect();
