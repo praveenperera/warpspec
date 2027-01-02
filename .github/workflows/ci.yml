@@ -637,6 +637,7 @@ jobs:
           set +e
           cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops -- -D warnings
           cargo clippy --locked --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi -- -D warnings
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --lib --no-run && echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --lib
 
       - name: Chaos sizing, worker liveness and the other suites
@@ -645,6 +646,7 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
           set +e
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops --no-run && echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
 

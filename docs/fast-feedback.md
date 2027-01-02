@@ -134,6 +134,9 @@ there would end the batch later. A `generator` job on each system runs the tests
 New cases get the suite median weight. Plan totals estimate serial work and
 exclude compilation and runner queues.
 
+A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
+a branch's caches for that branch alone, except for those of `master`, which every branch reads.
+
 Record durations again from a finished run, naming the timings to replace, the
 libtest threads the jobs used and a pattern for their names:
 

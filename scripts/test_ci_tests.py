@@ -1131,8 +1131,8 @@ class JobShards(unittest.TestCase):
             with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""), \
                     patch.object(ci, "cargo") as cargo:
                 ci.main(["run", job["part"]])
-            cargo.assert_called_once()
-            args = list(cargo.call_args.args)
+            *builds, args = [list(call.args) for call in cargo.call_args_list]
+            self.assertEqual(builds, [[*args, "--no-run"]] if job["save"] else [])
             self.assertEqual(args[:3], ["test", "--locked", "--no-fail-fast"])
             if job["part"] == "crates-lir":
                 self.assertEqual(args[args.index("--features") + 1], "warpspec-lir/runner")
@@ -1226,6 +1226,19 @@ class JobShards(unittest.TestCase):
             self.assertEqual(self.platform_runs(system, "generator")[1:],
                              [("test", "--locked", "--no-fail-fast", "-p", "warpspec-gen",
                                "-p", "warpspec-cachefile")])
+
+    def test_a_cache_is_kept_once_everything_is_built(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            variables = Path(tmp) / "env"
+            for system, part, shard, broken, kept in [
+                    ("windows", "cli", "1/4", lambda args: False, True),
+                    ("windows", "cli", "3/4", lambda args: "--no-run" not in args, True),
+                    ("macos", "generator", None, lambda args: "--no-run" in args, False)]:
+                variables.write_text("")
+                with patch.dict(os.environ, GITHUB_ENV=str(variables)):
+                    runs = self.platform_runs(system, part, shard, broken)
+                self.assertEqual(variables.read_text(), "CACHE_ON_FAILURE=true\n" * kept)
+                self.assertEqual(runs[-1] == "failed", any(broken(args) for args in runs[:-1]))
 
     def test_platform_loads_are_balanced_around_the_longest_unit(self):
         for system in ("macos", "windows"):

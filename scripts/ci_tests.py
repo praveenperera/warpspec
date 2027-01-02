@@ -221,6 +221,25 @@ def every_command() -> Iterator[Callable[..., bool]]:
         raise errors[0]
 
 
+def keep_cache() -> None:
+    """Every dependency is built, so let rust-cache save them even if a test fails. It reads this
+    variable when the job ends, and saves nothing for a failed job without it"""
+    if path := os.environ.get("GITHUB_ENV"):
+        with Path(path).open("a") as variables:
+            variables.write("CACHE_ON_FAILURE=true\n")
+
+
+def build_then_test(attempt: Callable[..., bool], *commands: list[str]) -> None:
+    """The `cargo test` commands, each built before the first one runs a test"""
+    def unrun(args: list[str]) -> list[str]:
+        return [*itertools.takewhile(lambda arg: arg != "--", args), "--no-run"]
+
+    if all([attempt(*unrun(command)) for command in commands]):
+        keep_cache()
+    for command in commands:
+        attempt(*command)
+
+
 def test_targets(package, manifest="Cargo.toml"):
     """The names of `package`'s integration test targets, as cargo finds them"""
     meta = json.loads(
@@ -1254,10 +1273,13 @@ def run_platform(system: str, part: str, shard: str | None) -> None:
     test = ("test", "--locked", "--no-fail-fast", *profile_args())
     with every_command() as attempt:
         # one build for all the suites of warpspec, so that cargo links them side by side
+        built = []
         for packages, names in builds.items():
             command = next(c for c in commands if c.packages == packages)
             selected = replace(command, targets=suite_flags(names) or command.targets).selection
-            attempt(*test, *selected, "--no-run")
+            built.append(attempt(*test, *selected, "--no-run"))
+        if all(built):
+            keep_cache()
         for command in commands:
             if command.tlc:
                 attempt(f"{system}-tlc", command.tlc, [], False, run=run_shard)
@@ -1287,8 +1309,8 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     if part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
         with every_command() as attempt:
-            attempt("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-                    *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
+            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
+                                      *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail])
     elif part in CRATE_JOBS:
         cargo("test", "--locked", "--no-fail-fast", *profile_args(),
               *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
@@ -1304,8 +1326,8 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
         with every_command() as attempt:
-            attempt("test", "--locked", "--no-fail-fast", "--manifest-path", "xtask/Cargo.toml",
-                    "--lib", "--bins", *tests, *tail)
+            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", "--manifest-path",
+                                      "xtask/Cargo.toml", "--lib", "--bins", *tests, *tail])
             attempt("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
                     "--check")
     else:
