@@ -35,9 +35,13 @@ enum Want {
     /// Exit 12 for the invariant, in the state `x` holds this value in, the last of the trace
     /// that counts up to it from 0
     Breaks(&'static str, i64),
-    /// Exit 13 for the temporal PROPERTY, and without liveness exit 0 with distinct and
-    /// generated states
-    Live(&'static str, u64, u64),
+    /// Exit 13 for the action PROPERTY, in the step whose second state `x` holds this value in,
+    /// the last of the trace that counts up to it from 0
+    Steps(&'static str, i64),
+    /// Exit 13 for the temporal PROPERTY, by the behavior that takes `x` through these values
+    /// and then repeats from the state of this number, from 1, or stutters there where it is the
+    /// last; without liveness exit 0 with distinct and generated states
+    Live(&'static str, &'static [i64], usize, u64, u64),
 }
 
 /// Writes module M, whose body is `main`, and its `cfg` beside the modules `others`
@@ -77,22 +81,37 @@ fn assert_answer(
                     assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
                     assert_eq!(counts(&v), (distinct, generated, depth), "{at}");
                 }
-                Want::Breaks(invariant, last) => {
-                    assert_eq!(code, Some(12), "{at}");
-                    assert_eq!(v["violation"]["property"], invariant, "{at}");
+                Want::Breaks(violated, last) | Want::Steps(violated, last) => {
+                    let exit = if matches!(want, Want::Steps(..)) {
+                        13
+                    } else {
+                        12
+                    };
+                    assert_eq!(code, Some(exit), "{at}");
+                    assert_eq!(v["violation"]["property"], violated, "{at}");
                     let counting: Vec<Value> = (0..=last).map(|n| n.to_string().into()).collect();
                     let trace = v["trace"].as_array().expect("a trace");
                     let held: Vec<Value> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
                     assert_eq!(held, counting, "{at}");
                 }
-                Want::Live(_, distinct, generated) if skipped => {
+                Want::Live(_, _, _, distinct, generated) if skipped => {
                     assert_eq!(code, Some(0), "{at}");
                     let (d, g, _) = counts(&v);
                     assert_eq!((d, g), (distinct, generated), "{at}");
                 }
-                Want::Live(property, ..) => {
+                Want::Live(property, held, back, ..) => {
                     assert_eq!(code, Some(13), "{at}");
                     assert_eq!(v["violation"]["property"], property, "{at}");
+                    let lasso = &v["lasso_trace"];
+                    let part = |of: &str| lasso[of].as_array().expect("a lasso").clone();
+                    let states = [part("stem"), part("cycle")].concat();
+                    let shown: Vec<Value> = states.iter().map(|s| s["tla"]["x"].clone()).collect();
+                    let held: Vec<Value> = held.iter().map(|n| n.to_string().into()).collect();
+                    assert_eq!(shown, held, "{at}");
+                    assert_eq!(lasso["back_to"]["state"], back, "{at}");
+                    if back == held.len() {
+                        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}");
+                    }
                 }
             }
         }
@@ -133,7 +152,12 @@ Fair == WF_c(Step)";
     let count = "Next == x < 2 /\\ x' = x + 1";
     let (one, all) = (Want::Passes(1, 2, 1), Want::Passes(3, 3, 3));
     for (with, next, check, want) in [
-        ("c <- k, d <- k", count, "PROPERTY L", Want::Live("L", 3, 3)),
+        (
+            "c <- k, d <- k",
+            count,
+            "PROPERTY L",
+            Want::Live("L", &[0], 1, 3, 3),
+        ),
         (
             "c <- k, d <- k",
             "Next == P(x)!CanGo /\\ x < 2 /\\ x' = x + 1",
@@ -276,10 +300,10 @@ Next == \\/ P(x)!CanGo /\\ x < 2 /\\ x' = x + 1
 #[test]
 fn fairness_and_actions_read_the_argument_only_in_states() {
     let others = [("D", D)];
-    for (fair, never) in [
+    for (fair, stops, never) in [
         // no step changes `c` where the argument is 1, so WF lets the behavior stop there
-        ("Weak", Want::Live("Never", 3, 3)),
-        ("Strong", Want::Passes(3, 3, 3)),
+        ("Weak", &[0][..], Want::Live("Never", &[0, 1], 2, 3, 3)),
+        ("Strong", &[0, 1, 2][..], Want::Passes(3, 3, 3)),
     ] {
         let main = format!(
             "{COUNT}{PARAM}L == P(x)!{fair}
@@ -287,7 +311,14 @@ Spec == Init /\\ [][Next]_x /\\ P(x)!{fair}
 Never == <>(x = 7)"
         );
         let cfg = format!("{STEPS}PROPERTY L\n");
-        assert_answer(fair, &main, &cfg, &others, JIT, Want::Live("L", 3, 3));
+        assert_answer(
+            fair,
+            &main,
+            &cfg,
+            &others,
+            JIT,
+            Want::Live("L", stops, stops.len(), 3, 3),
+        );
         let cfg = "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n";
         assert_answer(fair, &main, cfg, &others, JIT, never);
     }
@@ -304,6 +335,80 @@ Ends == [](P(x)!Low => <>(~P(x)!Low \\/ P(x)!CanGo))"
         JIT,
         Want::Passes(3, 3, 3),
     );
+}
+
+/// A fair action whose own ENABLEDs are passed D's variables
+const FAIR: &str = r"VARIABLES c, d
+Two(v, w) == ENABLED (v' = 1 /\ w' = 2)
+Can(a) == ENABLED a
+One(v) == ENABLED (v' = 1)
+J(j) == INSTANCE E WITH e <- j
+Both == Two(c, d) /\ c' \in 0..1
+Values == SF_c(Both)
+Action == SF_c(Can(c' = 1 /\ d' = 2) /\ c' \in 0..1)
+Let == LET B == Two(c, d) /\ c' \in 0..1 IN SF_c(B)
+Within == SF_c(LET B == Two(c, d) /\ c' \in 0..1 IN B)
+Apply(A(_)) == SF_c(A(1))
+Passed == Apply(LAMBDA q : Two(c, d) /\ c' \in 0..q)
+Nested == SF_c(J(c)!Two(c, d) /\ c' \in 0..1)
+Own == SF_c(ENABLED (c' = 1 /\ d' = 2) /\ c' \in 0..1)
+Sum == WF_c(One(c) /\ c' = c + 1)";
+
+/// TLC reads a fair action twice: under the fairness's own ENABLED, where `c` and `d` are D's, and
+/// in a step of the behavior, where they are the arguments. So `Two(c, d)`, whose value arguments
+/// keep the context they are written in, makes the action enabled and lets no step take it, and
+/// the strong fairness fails though `x` changes for ever (exit 13). Every engine read the step's
+/// arguments as the fairness's ENABLED does and passed the property. An ENABLED the action states
+/// itself primes D's variables in both, and holds
+#[test]
+fn a_fair_action_reads_its_arguments_apart_only_under_the_fairness_enabled() {
+    let inner = "VARIABLE e\nTwo(v, w) == ENABLED (v' = 1 /\\ w' = 2)";
+    let others = [("D", FAIR), ("E", inner)];
+    for (instance, name) in [
+        (PARAM.trim_end(), "P(x)"),
+        ("I == INSTANCE D WITH c <- x, d <- x", "I"),
+    ] {
+        for fair in [
+            "Values", "Action", "Let", "Within", "Passed", "Nested", "Own",
+        ] {
+            let main = format!(
+                "VARIABLE x\n{instance}\nInit == x = 0\nNext == x' = 1 - x
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nL == {name}!{fair}"
+            );
+            let cfg = "SPECIFICATION Spec\nPROPERTY L\nCHECK_DEADLOCK FALSE\n";
+            let want = match fair {
+                "Own" => Want::Passes(2, 3, 2),
+                _ => Want::Live("L", &[0, 1], 1, 2, 3),
+            };
+            let what = format!("{fair} through {instance}");
+            assert_answer(&what, &main, cfg, &others, JIT, want);
+        }
+    }
+}
+
+/// The same where the INSTANCE substitutes an expression: in a step `c'` is `(x + 1)'`, which
+/// the ENABLED the action calls cannot assign. TLC raises (exit 255), and v0.4.0 did too for the
+/// parameterized instance. Every engine passed
+#[test]
+fn a_fair_actions_step_reads_a_substituted_expression() {
+    for (instance, name) in [
+        ("P(k) == INSTANCE D WITH c <- k + 1, d <- k", "P(x)"),
+        ("I == INSTANCE D WITH c <- x + 1, d <- x", "I"),
+    ] {
+        let main = format!(
+            "{COUNT}{instance}\nSpec == Init /\\ [][Next]_x /\\ {name}!Sum\nL == <>(x = 2)"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY L\nCHECK_DEADLOCK FALSE\n";
+        let inner = "VARIABLE e\nTwo(v, w) == TRUE";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = spec(dir.path(), &main, cfg, &[("D", FAIR), ("E", inner)]);
+        for &backend in JIT {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{instance} on {backend}: {v}");
+            assert_eq!((code, &v["result"]), (Some(255), &"error".into()), "{at}");
+            assert!(v["violation"].is_null(), "{at}");
+        }
+    }
 }
 
 const NESTED: &str = r"VARIABLES c, d
@@ -339,7 +444,14 @@ Weak == WF_<<e, f>>(Step)";
         let cfg = format!("{STEPS}INVARIANT Inv\n");
         assert_answer(what, &main, &cfg, &others, JIT, Want::Passes(3, 3, 3));
         let cfg = format!("{STEPS}PROPERTY L\n");
-        assert_answer(what, &main, &cfg, &others, JIT, Want::Live("L", 3, 3));
+        assert_answer(
+            what,
+            &main,
+            &cfg,
+            &others,
+            JIT,
+            Want::Live("L", &[0, 1, 2], 3, 3, 3),
+        );
     }
 }
 
@@ -391,7 +503,14 @@ Inv == {p}!Passed /\\ {p}!Early /\\ {p}!With(Mine) /\\ {p}!Apart(Mine)"
         assert_answer(what, &main, &cfg, &others, JIT, Want::Passes(3, 3, 3));
         for spec in ["Spec", "SpecLet"] {
             let cfg = format!("SPECIFICATION {spec}\nPROPERTY End\nCHECK_DEADLOCK FALSE\n");
-            assert_answer(what, &main, &cfg, &others, JIT, Want::Live("End", 3, 3));
+            assert_answer(
+                what,
+                &main,
+                &cfg,
+                &others,
+                JIT,
+                Want::Live("End", &[0, 1], 2, 3, 3),
+            );
         }
         let main = format!("{COUNT}{instance}Inv == {p}!Lets");
         let cfg = format!("{STEPS}INVARIANT Inv\n");
@@ -442,7 +561,7 @@ Con == x < 2 /\\ P(x)!Hides /\\ (LET A == x' = 1 IN ENABLED A)",
             "a primed use in a property",
             "Init == x = 0\nNext == x < 5 /\\ x' = x + 1\nL == [][P(x)!Low => P(x)!Low']_x",
             "INIT Init\nNEXT Next\nPROPERTY L\nCHECK_DEADLOCK FALSE\n",
-            Want::Live("L", 3, 3),
+            Want::Steps("L", 2),
         ),
     ] {
         let main = format!("VARIABLE x\n{PARAM}{body}");
@@ -612,10 +731,11 @@ InLet == LET G(A(_)) == SF_c(A(1) /\ d' = 2) IN G(Set)";
 Plain == Init /\\ [][Next]_x\nSpec == Plain /\\ {name}!{fair}"
             );
             let what = format!("{instance}: {fair}");
-            for (spec, property) in [("Plain", "L"), ("Spec", "Ends")] {
+            let stops: &[i64] = if fair == "InLet" { &[0, 1, 2] } else { &[0] };
+            for (spec, property, held) in [("Plain", "L", stops), ("Spec", "Ends", &[0, 1])] {
                 let cfg =
                     format!("SPECIFICATION {spec}\nPROPERTY {property}\nCHECK_DEADLOCK FALSE\n");
-                let want = Want::Live(property, 3, 3);
+                let want = Want::Live(property, held, held.len(), 3, 3);
                 assert_answer(&what, &main, &cfg, &[("D", d)], JIT, want);
             }
         }
