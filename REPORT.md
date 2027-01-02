@@ -64,6 +64,38 @@ none failed but the one below, and the rest (`rustc` rows) were stopped for time
   (`\E i, v \in 1..2 : .. Append(@, v)`) rather than the rule. `an_open_bound_has_the_room_of_its_own_flag` must use `may_widen`, and expect TLC's answer without `--no-auto-widen`.
   In `tier0.rs` the kind under `--no-auto-widen` is `encoding`, not `declined`.
 
+## Corpus against v0.4.0
+Release build of this branch (`cargo build --release`, 20 min 50 s) and the released v0.4.0 binary, 191 configs of `corpus/examples`, forced `--cpu --cpu-backend jit --no-cache`, 120 s each, two at a
+time on a loaded machine with 4 cores.
+
+| | answered | stopped | over 120 s |
+|---|---|---|---|
+| v0.4.0 | 150 | 19 | 22 |
+| this branch | 145 | 38 | 8 |
+
+Every success that `results/examples-oracle.tsv` records for TLC and this branch answers has TLC's generated and distinct counts (127 configs).
+
+**`bcastFolklore`** answers as v0.4.0: ok, 9718336 generated, 501552 distinct, depth 9. 73.5 s here, 66.1 s on v0.4.0, one after the other. In the sweep v0.4.0 took 110 s and this branch went over 120 s
+by the load, so the sweep alone would call it lost. BCAST_QUIET
+
+**Configs v0.4.0 answers within 120 s and this branch does not.** All ten stop in the same way on the base `7e32ce302`, so none comes from this work.
+
+| Config | v0.4.0 | This branch | Who has it |
+|---|---|---|---|
+| Paxos/MCPaxos | ok 82/25/9 | set size may exceed `-maxSetSize` | `jit-representation`: my trial merge with it answers 82/25/9 |
+| chang_roberts/MCChangRoberts | ok 227/137/10 | the same | the same: 227/137/10 |
+| glowingRaccoon/product | ok 376/305/23 | a set temporary of 94208 is too large | the same: 376/305/23 |
+| locks_auxiliary_vars/LockHS | ok 41/28/10 | a value in `pc` | the same: 41/28/10 |
+| LeastCircularSubstring/...Small | ok 8681/8554/95 | over 250000 nodes | `corpus-budget` reports that it answers |
+| SDP_Verification/SDP_Attack_Spec | `DataAccessSafeLaw` 1103/526/11 | over 250000 nodes | `corpus-budget` with `jit-representation`, by its report |
+| SDP_Verification/SDP_Attack_New_Solution_Spec | ok 6826/2881/21 | over 250000 nodes | the same |
+| LeastCircularSubstring/...Medium | ok 1017073/1007232/131 | 9841 members too large | open. `corpus-budget` says "another branch" |
+| LoopInvariance/MCBinarySearch | ok 34383/27953/6 (94 s) | identity-sensitive constant | open. `corpus-budget` left it to others |
+| echo/MCEcho | ok 116/75/16 | "the compilation is granted no effects" | open. It prints in an action, which needs the effects work |
+
+Answered here and not by v0.4.0: MCBakery, MCKVSSafetyMedium, MCReachabilityTestAllGraphs (over 120 s there), MCCheckpointCoordinationFailure, MCReachabilityTestRandomGraphs, MCReachable (stopped there).
+MCDieHardest: v0.4.0 calls an assumption false (10), this branch finds the violation (12). SpanTreeRandom draws at random, so its counts differ.
+
 ## Checks so far
 | Suite (debug) | Commit | Result |
 |---|---|---|
