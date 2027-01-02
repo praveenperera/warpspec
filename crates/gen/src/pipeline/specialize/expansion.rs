@@ -26,10 +26,16 @@ pub(super) enum Written {
     Shallow,
 }
 
+/// How many calls of a recursion that nothing bounds are unfolded, one limit after another, where
+/// the program with all of them does not fit. Each call writes the body again, so a costly body
+/// makes a function too large to compile well before the calls run out
+const SHORTER_CHAINS: [usize; 2] = [16, 4];
+
 /// Specializes the check with all code copied that may be, and with less only where no limit
 /// gives a program the compiler has room for. A loop over the keys of a function may leave too
 /// little known of an entry for what reads it, so a program with one that is declined is tried
-/// with the entries written out
+/// with the entries written out. A program that does not fit and unfolds a recursion nothing
+/// bounds is tried with fewer of its calls
 pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -46,13 +52,36 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
             layout.clone(),
             control,
             limits.clone().into_iter(),
-            (written, &mut less),
+            ((written, None), &mut less),
             &mut finish,
             &fits,
             &under,
         );
-        let Err(ControlledError::Lower(LowerError::Declined(why))) = &made else {
-            return made;
+        let why = match &made {
+            Err(ControlledError::Lower(LowerError::Declined(why))) => why,
+            Ok(_) | Err(_) => {
+                let mut least = made?;
+                for most in SHORTER_CHAINS {
+                    if fits(&least) || less.chain < most {
+                        break;
+                    }
+                    let shorter = under_limits(
+                        layout.clone(),
+                        control,
+                        limits.clone().into_iter(),
+                        ((written, Some(most)), &mut Less::default()),
+                        &mut finish,
+                        &fits,
+                        &under,
+                    );
+                    match shorter {
+                        Ok(made) if under(&made, &least) => least = made,
+                        Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                return Ok(least);
+            }
         };
         let outgrown = matches!(why, DeclineReason::Expansion(_));
         written = match written {
@@ -78,6 +107,8 @@ struct Less {
     once: bool,
     /// [`Written::Shallow`]
     shallow: bool,
+    /// How many calls of one recursion nothing bounds were around the last unfolded
+    chain: usize,
 }
 
 /// Expand Init with its own unroll limit before trying smaller search expansions. `less`
@@ -86,7 +117,7 @@ fn under_limits<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
     limits: impl Iterator<Item = usize>,
-    (written, less): (Written, &mut Less),
+    ((written, chain), less): ((Written, Option<usize>), &mut Less),
     mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
@@ -125,10 +156,12 @@ fn under_limits<'i, 's, T>(
             }
         };
         s.written = written;
+        s.chain = chain;
         let parts = searched(&layout, &mut s, init, unroll);
         less.apart |= s.walks_keys;
         less.once |= s.copies;
         less.shallow |= s.deepens;
+        less.chain = less.chain.max(s.chained);
         if let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) =
             &parts
         {

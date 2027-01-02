@@ -515,6 +515,10 @@ pub(crate) struct Spec<'a> {
     walks_keys: bool,
     /// Whether a recursion was unfolded past the calls the values of its first one allow
     deepens: bool,
+    /// How many calls of a recursion nothing bounds may be unfolded, where fewer than any may
+    chain: Option<usize>,
+    /// How many calls of one such recursion were around the last unfolded
+    chained: usize,
     /// The traps for a result wider than an integer register. Each depends on nothing but the
     /// result, so it stops the run at the same value however the code around it is written
     overflows: Vec<super::core_ir::FaultSiteId>,
@@ -628,6 +632,8 @@ impl<'a> Spec<'a> {
             copies: false,
             walks_keys: false,
             deepens: false,
+            chain: None,
+            chained: 0,
             overflows: Vec::new(),
             unjoined: HashSet::new(),
             changing: false,

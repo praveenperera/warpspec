@@ -705,7 +705,8 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether a recursion whose arguments bound no depth is unfolded as deep as any may be,
-    /// where a run that goes on stops without an answer. Each level of a chain adds the same
+    /// where a run that goes on stops without an answer. Each level of a chain adds the same.
+    /// A program that came out too large unfolds fewer
     fn unfolds_open(&mut self, plan: RecursionPlan, id: ExprId) -> bool {
         if self.unfolded.as_ref().is_some_and(|u| u.body == id) {
             self.has_no_end();
@@ -713,7 +714,15 @@ impl<'a> Spec<'a> {
         }
         let open = plan.is_chain() && self.written != Written::Shallow;
         self.deepens |= open;
-        open
+        if !open {
+            return false;
+        }
+        let nested = self.nested(id);
+        if self.chain.is_some_and(|most| nested >= most) {
+            return false;
+        }
+        self.chained = self.chained.max(nested);
+        true
     }
 
     /// [`Self::next_level`] where no argument shrinks. Each call of a path that ends has

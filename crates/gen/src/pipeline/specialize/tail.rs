@@ -123,7 +123,8 @@ impl<'a> Spec<'a> {
         ) else {
             return Ok(None);
         };
-        if self.nested(id) != unfolded_first(tail) || self.loops(call, st, d)?.is_none() {
+        let first = unfolded_first(tail).min(self.chain.unwrap_or(usize::MAX));
+        if self.nested(id) != first || self.loops(call, st, d)?.is_none() {
             return Ok(None);
         }
         self.in_a_loop(call, tail, true, st, d)
