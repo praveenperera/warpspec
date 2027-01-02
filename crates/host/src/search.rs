@@ -172,8 +172,6 @@ pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage
     run_sized(seen, request, storage, Properties::Checked, InitEvidence::Strict, None)
 }
 
-/// [`run`] checking `properties`, with Init evidence as `evidence` asks and the spans of a
-/// parallel search sized as `sizes` says
 /// Times a search alone. A model compiled in this process may compile code only once the search
 /// calls for it, as the JIT does for its trace walks, and that time is not the search's
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +193,8 @@ impl SearchClock {
     }
 }
 
+/// [`run`] checking `properties`, with Init evidence as `evidence` asks and the spans of a
+/// parallel search sized as `sizes` says
 pub(crate) fn run_sized<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &Request,
