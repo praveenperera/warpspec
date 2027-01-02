@@ -9,7 +9,11 @@ mod fallback;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
-pub(crate) use fallback::{Decline, Fallback, FallbackKind, Route};
+pub(crate) use fallback::{
+    CompareCounts, CompareMismatch, CompareReport, CompareStatus, CompiledCompareOutcome,
+    CompiledCompareSide, Decline, Fallback, FallbackKind, Route, Tier0CompareOutcome,
+    Tier0CompareSide,
+};
 mod render;
 mod simulate;
 mod stop;
@@ -167,6 +171,10 @@ pub(crate) struct Output {
     path: Option<Started>,
     /// What came of a probe the check did not adopt, and the seconds it ran
     outrun: Option<(Outrun, f64)>,
+    /// The active tier-0 race policy for this check
+    race_policy: Option<crate::dispatch::tier0::RacePolicy>,
+    /// Cross-engine comparison metadata recorded under `RacePolicy::CompareBoth`
+    comparison: Option<CompareReport>,
     /// How the check handled hitting an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling
     compile_deadline: Option<CompileDeadline>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
@@ -278,10 +286,32 @@ impl Output {
         self.compile_deadline = Some(outcome);
     }
 
+    /// Records the typed outcome of comparing tier 0 and the compiled engine
+    pub(crate) fn record_comparison(&mut self, report: CompareReport) {
+        self.comparison = Some(report);
+    }
+
     /// What the tier-0 interpreter did in this check, none where it did not run. `stopped` says
     /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
     /// a refusal or the probe before that run is named
     fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
+        if let Some(compare) = &self.comparison {
+            let outcome = if stopped.is_some() {
+                "declined"
+            } else {
+                "promoted"
+            };
+            let mut tier0 = json!({
+                "outcome": outcome,
+                "policy": crate::dispatch::tier0::RacePolicy::CompareBoth.as_wire(),
+                "seconds": compare.tier0.elapsed.as_secs_f64(),
+                "compare": compare.describe(stopped.is_some()),
+            });
+            if let Some(Halt::Unsupported(why) | Halt::Other(why)) = stopped {
+                tier0["reason"] = json!(why);
+            }
+            return Some(tier0);
+        }
         let (outcome, cause, seconds) = match (&self.path, stopped) {
             (
                 Some(Started {
@@ -363,6 +393,9 @@ impl Output {
             Some(Cause::TookOver(fallback)) => fallback.describe(&mut tier0),
             Some(Cause::Unanswered(why)) => tier0["reason"] = json!(why),
             None => {}
+        }
+        if let Some(policy) = self.race_policy {
+            tier0["policy"] = json!(policy.as_wire());
         }
         if let Some(deadline) = self.compile_deadline {
             tier0["compile_deadline"] = json!(deadline);
@@ -517,6 +550,8 @@ impl Output {
             stage: Stage::Options,
             path: None,
             outrun: None,
+            race_policy: Some(r.race_policy),
+            comparison: None,
             compile_deadline: None,
             cache: None,
             request: Some(Invocation {
@@ -683,6 +718,16 @@ impl Completion {
             why,
             interpreter: None,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Halt, Output};
+    use serde_json::Value;
+
+    pub(crate) fn tier0_json(output: &Output, stopped: bool) -> Option<Value> {
+        output.tier0(stopped.then_some(Halt::Other("stopped")))
     }
 }
 

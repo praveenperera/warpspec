@@ -154,10 +154,17 @@ pub(super) enum AfterDecline {
 
 impl Policy {
     /// What `cpu` asks of the compiled engines under options that leave `interpreter`, none
-    /// where the interpreter alone searches
-    pub(super) fn of(cpu: Cpu, interpreter: Result<MayInterpret, NeedsCompiled>) -> Option<Self> {
+    /// where the interpreter alone searches. When `forbid_fallback` is true (cross-engine
+    /// comparison mode), `Cpu::Auto` requires the compiled JIT directly so a compiled decline or
+    /// failure is never silently masked by interpreter takeover
+    pub(super) fn of(
+        cpu: Cpu,
+        interpreter: Result<MayInterpret, NeedsCompiled>,
+        forbid_fallback: bool,
+    ) -> Option<Self> {
         match cpu {
             Cpu::Interp => None,
+            Cpu::Auto if forbid_fallback => Some(Self::Require(Engine::Jit)),
             Cpu::Auto => Some(match interpreter {
                 Ok(may) => Self::PreferJit(may),
                 Err(barred) => Self::CompiledOnly(barred),

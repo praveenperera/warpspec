@@ -663,6 +663,7 @@ pub(crate) struct Request {
     pub mode: Mode,
     pub storage: Storage,
     pub backend: Backend,
+    pub race_policy: crate::dispatch::tier0::RacePolicy,
     pub cpu_choice: CpuChoice,
     pub effects: Effects,
     pub options: Options,
@@ -701,6 +702,8 @@ impl Check {
                 }
             }
         };
+        let race_policy =
+            crate::dispatch::tier0::RacePolicy::resolve(backend, &env).map_err(err)?;
         let mode = if let Some(depth) = self.dfid {
             Mode::Dfid(depth)
         } else if self.simulate || self.generate {
@@ -759,6 +762,7 @@ impl Check {
                 live_spill_ram,
             },
             backend,
+            race_policy,
             cpu_choice: CpuChoice::Required,
             effects: Effects {
                 output: Output::new(self.json, self.quiet),

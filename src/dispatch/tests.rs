@@ -910,7 +910,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
                 };
                 let plan = plan.load(&ready).expect("options the JIT has");
                 assert_eq!(plan.interpreter(), Err(NeedsCompiled::Storage));
-                let policy = Policy::of(Cpu::Auto, plan.interpreter()).unwrap();
+                let policy = Policy::of(Cpu::Auto, plan.interpreter(), false).unwrap();
                 policy.decline(ready, reason, &mut race, &mut output)
             },
         )
@@ -1013,7 +1013,7 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         (FallbackKind::Limit, "limit"),
     ] {
         let decide = |cpu, interpreter| {
-            let policy = Policy::of(cpu, interpreter).unwrap();
+            let policy = Policy::of(cpu, interpreter, false).unwrap();
             stopped(policy.decide(Fallback::new(kind, "why".into())))
         };
         let required = Some((forced, "why".to_owned()));
@@ -1031,7 +1031,7 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         assert_eq!(decide(Cpu::Auto, Err(barred)), automatic, "{kind:?}");
     }
     for interpreter in [Ok(may_interpret()), Err(barred)] {
-        assert_eq!(Policy::of(Cpu::Interp, interpreter), None);
+        assert_eq!(Policy::of(Cpu::Interp, interpreter, false), None);
     }
 }
 

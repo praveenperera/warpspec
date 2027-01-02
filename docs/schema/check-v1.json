@@ -162,6 +162,10 @@
           "enum": ["checked", "promoted", "declined", "fallback", "refused"],
           "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither supports the spec, and the check stopped"
         },
+        "policy": {
+          "enum": ["first_wins", "tier0_only", "compiled_only", "compare_both"],
+          "description": "The active tier-0 race policy for this check when recorded."
+        },
         "reason": { "type": "string", "description": "Why it was not checked, or why the interpreter took over. This text can change; read `fallback_kind` instead of matching it" },
         "fallback_kind": {
           "enum": ["declined", "unsupported", "unsettled", "encoding", "limit"],
@@ -175,6 +179,7 @@
           "enum": ["fallback", "retry"],
           "description": "Present when automatic compilation hit an explicit WARPSPEC_COMPILE_MAX_MS ceiling while tier 0 was running: fallback when tier 0 settled or the live interpreter took over, retry when tier 0 stopped out of reach and CPU compilation retried without a deadline"
         },
+        "compare": { "$ref": "#/$defs/compare_report" },
         "seconds": { "$ref": "#/$defs/seconds" }
       }
     },
@@ -358,7 +363,26 @@
           "properties": {
             "outcome": { "enum": ["promoted", "declined", "refused"] },
             "fallback_kind": false,
-            "fallback_trap": false
+            "fallback_trap": false,
+            "compare": {
+              "properties": {
+                "tier0": {
+                  "properties": {
+                    "verdict": false,
+                    "counts": false
+                  },
+                  "additionalProperties": true
+                },
+                "compiled": {
+                  "properties": {
+                    "verdict": false,
+                    "counts": false
+                  },
+                  "additionalProperties": true
+                }
+              },
+              "additionalProperties": true
+            }
           },
           "additionalProperties": true
         }
@@ -377,6 +401,45 @@
     },
     "count": { "type": "integer", "minimum": 0 },
     "seconds": { "type": "number", "minimum": 0 },
+    "compare_counts": {
+      "type": "object",
+      "required": ["distinct", "generated", "depth"],
+      "properties": {
+        "distinct": { "$ref": "#/$defs/count" },
+        "generated": { "$ref": "#/$defs/count" },
+        "depth": { "$ref": "#/$defs/count" }
+      }
+    },
+    "compare_report": {
+      "type": "object",
+      "description": "Typed cross-engine comparison record emitted under WARPSPEC_TIER0_POLICY=compare-both. Stopped reports omit verdict and counts.",
+      "required": ["status", "mismatch", "tier0", "compiled"],
+      "properties": {
+        "status": { "enum": ["agreed", "mismatch", "both_stopped"] },
+        "mismatch": {
+          "enum": [null, "verdict", "counts", "postcondition", "compiled_unanswered", "tier0_unanswered", "dispute", "sources_changed"]
+        },
+        "tier0": {
+          "type": "object",
+          "required": ["outcome", "seconds"],
+          "properties": {
+            "outcome": { "enum": ["answered", "dispute", "effects_blocked", "sources_changed", "limit", "unsupported", "fault", "stopped"] },
+            "verdict": { "type": "string" },
+            "counts": { "$ref": "#/$defs/compare_counts" },
+            "seconds": { "$ref": "#/$defs/seconds" }
+          }
+        },
+        "compiled": {
+          "type": "object",
+          "required": ["outcome"],
+          "properties": {
+            "outcome": { "enum": ["answered", "declined", "encoding_overflow", "fault", "no_cargo", "paused", "stopped"] },
+            "verdict": { "type": "string" },
+            "counts": { "$ref": "#/$defs/compare_counts" }
+          }
+        }
+      }
+    },
     "rate": { "type": ["number", "null"], "minimum": 0 },
     "stats": {
       "type": "object",

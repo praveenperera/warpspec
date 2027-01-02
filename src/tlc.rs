@@ -599,6 +599,8 @@ fn parse(
     let env = |key: &str| std::env::var_os(key);
     let cpu_choice = request::CpuChoice::of_tlc(cpu);
     let cpu = request::cpu_backend(cpu, &env).map_err(ArgError::Tlc)?;
+    let race_policy = crate::dispatch::tier0::RacePolicy::resolve(Backend::Cpu(cpu), &env)
+        .map_err(ArgError::Tlc)?;
     let live_spill_ram = request::live_spill_ram(&env).map_err(ArgError::Tlc)?;
     let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
     let request = Request {
@@ -611,6 +613,7 @@ fn parse(
             live_spill_ram,
         },
         backend: Backend::Cpu(cpu),
+        race_policy,
         cpu_choice,
         effects: Effects {
             output: Output::new(false, true),

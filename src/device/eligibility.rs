@@ -746,7 +746,7 @@ fn claim<'a>(
             // a validated warm CPU .wscode image gives up the tier-0 probe before GPU or CPU
             // compilation starts so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS
             if engines.tier0.is_running() && check_warm_cpu_image(ready, opts, engines) {
-                engines.tier0.give_up();
+                engines.tier0.give_up_for_warm_cache();
             }
             if let Some(settled) = engines.tier0.look(output) {
                 return Err(Unclaimed::Settled(Box::new(settled)));

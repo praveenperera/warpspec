@@ -120,7 +120,7 @@ fn execute(
     effects: &CheckEffects,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let Some(policy) = Policy::of(cpu, Ok(MayInterpret::walks())) else {
+    let Some(policy) = Policy::of(cpu, Ok(MayInterpret::walks()), false) else {
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);

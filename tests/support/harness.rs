@@ -191,6 +191,7 @@ fn cli_backend(backend: &str) -> &str {
 fn keep_cold<'c>(cmd: &'c mut Command, backend: &str) -> &'c mut Command {
     if backend == AUTO_COLD {
         cmd.env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_POLICY")
             .env_remove("WARPSPEC_TIER0_RACE")
             .env_remove("WARPSPEC_TIER0_MAX_STATES")
             .env_remove("WARPSPEC_TIER0_MAX_MS")
@@ -231,6 +232,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_TIER0_POLICY")
         .env_remove("WARPSPEC_TIER0_RACE")
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_TIER0_MAX_STATES")

@@ -1898,3 +1898,50 @@ fn a_failed_rebuild_of_the_last_step_is_named() {
         }
     }
 }
+
+#[test]
+fn compare_both_agreed_and_mismatch_reports_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let [ok_spec, ok_cfg] = write_model(
+        dir.path(),
+        "CompareOk",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\nInv == x < 4",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let agreed = check_tier0(
+        &v,
+        &[&ok_spec, &ok_cfg, "--cpu"],
+        &[("WARPSPEC_TIER0_POLICY", "compare-both")],
+        0,
+        "ok",
+    );
+    assert_eq!(agreed["cpu_backend"], "jit", "{agreed:#}");
+    assert_eq!(agreed["tier0"]["policy"], "compare_both", "{agreed:#}");
+    assert_eq!(agreed["tier0"]["compare"]["status"], "agreed", "{agreed:#}");
+
+    let [declined_spec, declined_cfg] = write_model(
+        dir.path(),
+        "CompareMismatch",
+        "EXTENDS Naturals, SequencesExt\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = IF x < 4 THEN x + 1 ELSE x\nInv == Contains(<<x, x + 1>>, x)",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let mismatch = check_tier0(
+        &v,
+        &[&declined_spec, &declined_cfg, "--cpu"],
+        &[("WARPSPEC_TIER0_POLICY", "compare-both")],
+        1,
+        "stopped",
+    );
+    assert_closed_stop(&mismatch, 0);
+    assert_eq!(mismatch["tier0"]["policy"], "compare_both", "{mismatch:#}");
+    assert_eq!(
+        mismatch["tier0"]["compare"]["status"], "mismatch",
+        "{mismatch:#}"
+    );
+    assert_eq!(
+        mismatch["tier0"]["compare"]["mismatch"], "compiled_unanswered",
+        "{mismatch:#}"
+    );
+}

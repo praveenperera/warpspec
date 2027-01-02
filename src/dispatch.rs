@@ -217,13 +217,23 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     output.record_fallback(FallbackKind::Routed(route));
                     return interpret_only(ready, plan.interpreter(), &mut output);
                 }
+                match r.race_policy {
+                    tier0::RacePolicy::Named(tier0::RaceEngine::Tier0) => {
+                        race.give_up();
+                        output.record_fallback(FallbackKind::Routed(Route::Interpreter));
+                        return interpret_only(ready, plan.interpreter(), &mut output);
+                    }
+                    tier0::RacePolicy::FirstWins
+                    | tier0::RacePolicy::Named(tier0::RaceEngine::Compiled)
+                    | tier0::RacePolicy::CompareBoth => {}
+                }
                 let engines = Engines {
                     cache: cache.as_ref(),
                     effects: &effects,
                     tier0: &mut race,
                     cpu_key: CacheKey::Uncomputed,
                 };
-                if plan.options.storage.checkpoint.active() {
+                let outcome = if plan.options.storage.checkpoint.active() {
                     let cpu = match r.backend {
                         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
                         Backend::Gpu { cuda } => {
@@ -234,9 +244,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                             ));
                         }
                     };
-                    return execute(ready, cpu, &plan, r.compile, engines, &mut output);
-                }
-                eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                    execute(ready, cpu, &plan, r.compile, engines, &mut output)
+                } else {
+                    eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                };
+                race.finish_compare(outcome, &mut output)
             }
         },
     );
