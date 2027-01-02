@@ -249,6 +249,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             warned,
         } => return shown(output, stop, prints, warned),
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
+        Stop::Output(_) => (StopTag::Kind(StopKind::Usage), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
             hint = Some("Check temporal formulas with PROPERTY.");
             (

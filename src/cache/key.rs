@@ -48,6 +48,8 @@ fn feed_source_options(hash: &mut Sha256, opts: &Options) {
     let projected = Options {
         workers: 1,
         worker_choice: warpspec_interp::WorkerChoice::Automatic,
+        // where a command writes changes no code
+        outputs: warpspec_interp::Outputs::default(),
         ..opts.clone()
     };
     field(hash, format!("{projected:?}"));

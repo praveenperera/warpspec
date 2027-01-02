@@ -1,9 +1,9 @@
 //! The state dump, counterexample files, coverage and trace form a check is asked for
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::Args;
-use warpspec_interp::{CommandCheck, DumpFormat, TraceDump, TraceFormat};
+use warpspec_interp::{CommandCheck, DumpFormat, OutputPath, TraceDump, TraceFormat};
 
 use super::module_path;
 
@@ -80,34 +80,35 @@ impl Dumps {
         }
     }
 
-    /// Refuses two of these files at one path, which the last writer would overwrite
-    pub fn distinct(self) -> Result<Self, String> {
-        let resolved = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for t in self.traces() {
-            let what = match t.format {
-                TraceFormat::Json => "the json counterexample",
-                TraceFormat::Tla { .. } => "the tla counterexample",
+    /// The files these write, each with the option of `command` that names it
+    pub fn outputs(&self, command: Command) -> Vec<(String, OutputPath)> {
+        let trace = |t: &TraceDump| {
+            let option = match (command, &t.format) {
+                (Command::Check, TraceFormat::Json) => "--dump-trace-json",
+                (Command::Check, TraceFormat::Tla { .. }) => "--dump-trace-tla",
+                (Command::Tlc, TraceFormat::Json) => "-dumpTrace json",
+                (Command::Tlc, TraceFormat::Tla { .. }) => "-dumpTrace tla",
             };
-            // TLC writes one format's file once for each place it is named
-            let file = (resolved(Path::new(&t.path)), what.to_owned());
-            if !files.contains(&file) {
-                files.push(file);
-            }
-        }
-        if let Some(d) = &self.state {
-            files.push((resolved(&d.path), "the state dump".into()));
-        }
-        for (i, (path, what)) in files.iter().enumerate() {
-            if let Some((_, other)) = files[i + 1..].iter().find(|(p, _)| p == path) {
-                return Err(format!(
-                    "{what} and {other} would both be written to {}",
-                    path.display()
-                ));
-            }
-        }
-        Ok(self)
+            (option.to_owned(), OutputPath::File(PathBuf::from(&t.path)))
+        };
+        let state = |d: &StateDump| {
+            let option = match (command, d.format) {
+                (Command::Check, DumpFormat::Dot { .. }) => "--dump-dot",
+                (Command::Check, DumpFormat::States) => "--dump-states",
+                (Command::Tlc, DumpFormat::Dot { .. } | DumpFormat::States) => "-dump",
+            };
+            (option.to_owned(), OutputPath::File(d.path.clone()))
+        };
+        let traces = self.traces().map(trace);
+        traces.chain(self.state.as_ref().map(state)).collect()
     }
+}
+
+/// The command whose options name the files
+#[derive(Clone, Copy)]
+pub(crate) enum Command {
+    Check,
+    Tlc,
 }
 
 impl TryFrom<DumpArgs> for Dumps {
@@ -149,12 +150,11 @@ impl TryFrom<DumpArgs> for Dumps {
                 announce: false,
             });
         }
-        Self {
+        Ok(Self {
             state,
             command: traces.into_iter().map(CommandCheck::TraceDump).collect(),
             coverage: a.coverage,
             diff_trace: a.diff_trace,
-        }
-        .distinct()
+        })
     }
 }

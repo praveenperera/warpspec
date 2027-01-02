@@ -244,6 +244,7 @@ impl Found {
             Stop::Fault(_) => None,
             // the check's own startup, which ran on the same input, reports these
             Stop::InvariantLevel { .. }
+            | Stop::Output(_)
             | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
@@ -265,6 +266,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Unsupported(_)
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
+            | Stop::Output(_)
             | Stop::InvariantLevel { .. }
             | Stop::Tautology
             | Stop::Spec(_)

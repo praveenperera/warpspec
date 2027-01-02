@@ -8,7 +8,7 @@ use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode}
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;
-use warpspec_interp::{Options, WorkerChoice};
+use warpspec_interp::{Options, Outputs, WorkerChoice};
 
 #[derive(Parser)]
 #[command(version)]
@@ -745,6 +745,8 @@ impl Check {
         if self.no_trace {
             dumps.drop_traces();
         }
+        let outputs = Outputs::new(dumps.outputs(dumps::Command::Check))
+            .map_err(|clash| err(clash.to_string()))?;
         let g = self.generator;
         Ok(Request {
             cfg: self.cfg.unwrap_or_else(|| self.spec.with_extension("cfg")),
@@ -774,6 +776,7 @@ impl Check {
                 worker_choice,
                 seed: self.seed,
                 simulate_mode: self.simulate || self.generate,
+                outputs,
                 max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
                 ..Options::default()
             },

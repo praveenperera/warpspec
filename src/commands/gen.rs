@@ -1,5 +1,5 @@
 use clap::{Args, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,8 +28,8 @@ pub(crate) struct Gen {
     /// Output formats, separated by commas or repeated
     #[arg(long, alias = "emit", value_delimiter = ',', default_value = "rust")]
     pub target: Vec<Target>,
-    /// Write the verified intermediate code to FILE
-    #[arg(long, value_name = "FILE")]
+    /// Write the verified intermediate code to FILE, which ends in .lir
+    #[arg(long, value_name = "FILE", value_parser = lir_file)]
     pub emit_lir: Option<PathBuf>,
     /// Write Metal source to FILE
     #[arg(long, value_name = "FILE")]
@@ -73,4 +73,15 @@ pub(crate) struct Gen {
     /// Reserve one extra element in sequences capped by a constraint
     #[arg(long)]
     pub seq_cap_room: bool,
+}
+
+/// Names the intermediate code, which readers find by its extension
+fn lir_file(path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    let null = path == Path::new("/dev/null");
+    if null || path.extension().is_some_and(|e| e == "lir") {
+        Ok(path)
+    } else {
+        Err(format!("{} does not end in .lir", path.display()))
+    }
 }
