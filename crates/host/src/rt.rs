@@ -384,7 +384,8 @@ struct Print {
     on: bool,
     /// Its number, the place in Init's order of a print the model's start records
     fx: u64,
-    /// The values done so far, as TLC's one-line text
+    /// The values done so far, as TLC's one-line text, with no room to spare: a search holds
+    /// every line it prints until it ends
     parts: Line,
     /// The value being built
     cur: Vec<u8>,
@@ -392,8 +393,9 @@ struct Print {
 
 impl Print {
     fn value_done(&mut self) {
-        let cur = std::mem::take(&mut self.cur);
-        self.parts.push(String::from_utf8(cur).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
+        self.parts.reserve_exact(1);
+        self.parts.push(String::from_utf8_lossy(&self.cur).into_owned());
+        self.cur.clear();
     }
 }
 

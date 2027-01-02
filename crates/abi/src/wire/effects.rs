@@ -1,6 +1,8 @@
 //! What a compiled search printed and set, as it proposes them to the check
 
-use serde::{Deserialize, Serialize};
+use core::fmt;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::string::String;
 use std::vec::Vec;
 
@@ -8,12 +10,37 @@ use std::vec::Vec;
 /// them and breaks them over lines
 pub type PrintedValues = Vec<String>;
 
+/// Reads lines with no room to spare in any, since a check holds all of them until it ends
+fn exact<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PrintedValues>, D::Error> {
+    struct Lines;
+
+    impl<'de> Visitor<'de> for Lines {
+        type Value = Vec<PrintedValues>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("printed lines")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut lines = Vec::new();
+            while let Some(mut line) = seq.next_element::<PrintedValues>()? {
+                line.shrink_to_fit();
+                lines.push(line);
+            }
+            Ok(lines)
+        }
+    }
+
+    d.deserialize_seq(Lines)
+}
+
 /// The prints a compiled search made past startup, in the order TLC's one worker makes them.
 /// None of them has been shown: the check that accepts the search's claim prints them once
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposedPrints {
     /// Those TLC makes before it counts the initial states
+    #[serde(deserialize_with = "exact")]
     pub initial: Vec<PrintedValues>,
     /// Those it makes after, none for a search that stopped in Init
     pub search: Option<SearchPrints>,
@@ -23,6 +50,7 @@ pub struct ProposedPrints {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchPrints {
+    #[serde(deserialize_with = "exact")]
     pub lines: Vec<PrintedValues>,
     /// Where in `lines` each level of a depth-first search starts, by the length in states of
     /// the behaviors it explores
@@ -78,5 +106,25 @@ impl ProposedPrints {
     pub fn past_init(mut self) -> Self {
         self.search.get_or_insert_default();
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProposedPrints;
+
+    #[test]
+    fn held_lines_keep_no_spare_room() {
+        let text = r#"{"initial":[["1"]],"search":{"lines":[["a","b"],["c"]],"levels":[]}}"#;
+        let prints: ProposedPrints = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&prints).unwrap(), text);
+        let search = prints.search.unwrap();
+        let room = [&prints.initial, &search.lines].map(|lines| {
+            lines
+                .iter()
+                .map(|line| (line.len(), line.capacity()))
+                .collect::<std::vec::Vec<_>>()
+        });
+        assert_eq!(room, [[(1, 1)].to_vec(), [(2, 2), (1, 1)].to_vec()]);
     }
 }
