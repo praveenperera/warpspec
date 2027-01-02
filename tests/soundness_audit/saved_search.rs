@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Answer, assert_answer};
+use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
 use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, json, run, warpspec};
 use crate::support::{Ends, arg, ends_as, write_spec};
