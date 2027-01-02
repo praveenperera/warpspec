@@ -323,7 +323,23 @@ impl Policy {
                 Some(why) => match initial_failure(ready, why, output) {
                     Ok(Some(failed)) => Ok(failed),
                     Ok(None) | Err(Stop::Unsupported(_)) => stop,
-                    Err(stop) => Err(stop),
+                    Err(
+                        stop @ (Stop::Startup { .. }
+                        | Stop::Limit(_)
+                        | Stop::MaybeEval(_)
+                        | Stop::Fault(_)
+                        | Stop::InvariantLevel { .. }
+                        | Stop::Tautology
+                        | Stop::Spec(_)
+                        | Stop::NumberTooBig { .. }
+                        | Stop::OversizedCfgSet(_)
+                        | Stop::Config(_)
+                        | Stop::ConfigFile(..)
+                        | Stop::MissingNext
+                        | Stop::ConstantCheck { .. }
+                        | Stop::TableFull(_)
+                        | Stop::Memory(_)),
+                    ) => Err(stop),
                 },
                 None => stop,
             },

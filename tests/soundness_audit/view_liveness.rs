@@ -210,7 +210,7 @@ fn a_view_lasso_replays_beside_a_box_action_property() {
             assert_eq!(code, Some(13), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Lands", "{at}: {v}");
             assert_eq!(counts(&v), (3, 4, 3), "{at}: {v}");
-            assert_tier0(backend, &mode, &v, &at);
+            assert_tier0(backend, &mode, &v, ProbeOutrun::Compiled, &at);
             let states = |part: &str| -> Vec<(u64, u64)> {
                 let states = v["lasso_trace"][part].as_array();
                 let states = states.unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"));

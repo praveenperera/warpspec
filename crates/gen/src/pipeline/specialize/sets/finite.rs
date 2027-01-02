@@ -12,6 +12,12 @@ use super::choice::{Arm, Choice};
 use crate::pipeline::analysis::{LazySet, SetClass, SetForm};
 use crate::pipeline::core_ir::{CoreVal, SetOp, Sort};
 
+/// What is told of a set by its form
+type TellForm<'t, 'a, T> = dyn Fn(&mut Spec<'a>, &SetForm<'a, Env<'a>>) -> R<Told<'a, T>> + 't;
+
+/// What is told of a set as written, in the frames it is evaluated in
+type TellSet<'t, 'a, T> = dyn Fn(&mut Spec<'a>, &'a Expr, &Env<'a>) -> R<Told<'a, T>> + 't;
+
 /// What `Value.isFinite` gives
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finite {
@@ -220,7 +226,7 @@ impl<'a> Spec<'a> {
         &mut self,
         form: &SetForm<'a, Env<'a>>,
         st: &St,
-        tell: &dyn Fn(&mut Self, &SetForm<'a, Env<'a>>) -> R<Told<'a, T>>,
+        tell: &TellForm<'_, 'a, T>,
     ) -> R<Told<'a, T>> {
         if let SetForm::Value { expr, frames, .. } = form
             && let Some((chosen, at)) = self.unwrap_set_tracked(st, expr, frames)
@@ -238,7 +244,7 @@ impl<'a> Spec<'a> {
         &mut self,
         choice: &Choice<'a>,
         st: &St,
-        tell: &dyn Fn(&mut Self, &'a Expr, &Env<'a>) -> R<Told<'a, T>>,
+        tell: &TellSet<'_, 'a, T>,
     ) -> R<Told<'a, T>> {
         self.charge(1)?;
         let arm = |s: &mut Self, set: &'a Expr| tell(s, set, &choice.env);
