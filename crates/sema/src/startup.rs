@@ -644,12 +644,12 @@ pub struct TemporalAtom<'s> {
     pub label: &'s str,
 }
 
-/// A scheduled action check, preserving the short circuit of weak fairness
+/// A scheduled action check, preserving the short circuits inside it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionCheck {
-    /// Check a state predicate on the source
+    /// Check a state predicate or compound on the source
     State(usize),
-    /// Check a predicate on the step
+    /// Check a predicate or joined junction on the step
     Step(usize),
     /// Check the step only if its source enables it
     Wf { enabled: usize, step: usize },
@@ -684,6 +684,8 @@ pub struct TemporalSolution {
     pub action_checks: Vec<ActionCheck>,
     /// State atoms checked on expansion
     pub state: Vec<u32>,
+    /// The state atoms and compounds checked on expansion, in order
+    pub state_checks: Vec<usize>,
     /// Number of initial nodes at the front of the node list
     pub init_nodes: usize,
     /// Ordered state literals per node (polarity in the low bit)
@@ -764,6 +766,9 @@ pub struct TemporalSchedule {
     pub first_compound: usize,
     /// Compound predicates in dependency order
     pub compounds: Vec<Compound>,
+    /// Junctions of state and step atoms evaluated as one action check, junction `i` being
+    /// step atom `i` past the plan's step atoms
+    pub joined: Vec<TemporalFormula>,
 }
 
 impl TemporalSchedule {

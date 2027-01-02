@@ -267,7 +267,7 @@ impl WireReplay {
                 },
             )?;
             let state = Recorder::witness_state_bits(s.m, plan, &q.lits, from)?;
-            let step = Recorder::eval_step_bits(s.m, plan, from, to)?;
+            let step = Recorder::eval_step_bits(s.m, plan, &q.lits, from, to)?;
             for &raw in &q.lits {
                 let lit = Literal::decode(raw);
                 check(

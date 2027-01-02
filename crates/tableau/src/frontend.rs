@@ -1120,7 +1120,9 @@ pub fn assemble<X, E>(
             if input.fair.is_empty()
                 && states.is_empty()
                 && steps.is_empty()
-                && tableau_with(&pem.formula(Tf::clone), tick)?.nodes.is_empty()
+                && tableau_with(&pem.formula(Tf::clone), tick)?
+                    .nodes
+                    .is_empty()
             {
                 continue;
             }

@@ -13,6 +13,7 @@ use crate::value::Value;
 use warpspec_abi::RaisedKind;
 use warpspec_sema::hir::Expr;
 use warpspec_tableau::product::Literal;
+use warpspec_tableau::tlc_schedule::Read;
 
 impl<'p> Plan<'p> {
     /// TLC evaluates each implied temporal again to name the violated properties
@@ -39,6 +40,46 @@ impl<'p> Plan<'p> {
             })?;
         }
         Ok(())
+    }
+
+    /// The label and fault of the first state atom that raises on `s`, among those the
+    /// tableaux read or among those the checks of an expanded state read
+    pub(crate) fn first_raise(
+        &self,
+        m: &Machine<'p>,
+        s: &[Value],
+        tableau: bool,
+    ) -> Option<(&str, Fault)> {
+        enum Halt<'a> {
+            Raised(&'a str, Fault),
+            Step,
+        }
+        let read = |k: usize| {
+            eval_state_raw(m, &self.state[k], s)
+                .map_err(|f| Halt::Raised(self.state[k].label.as_str(), f))
+        };
+        let schedule = &self.schedule;
+        let found = if tableau {
+            (self.tableau_atoms.iter()).try_for_each(|&k| read(k).map(drop))
+        } else {
+            schedule.solutions.iter().try_for_each(|solution| {
+                for &check in &solution.action_checks {
+                    let checked = schedule.check_action(check, |atom| match atom {
+                        Read::State(k) => read(k),
+                        Read::Step(_) => Err(Halt::Step),
+                    });
+                    if let Err(raised @ Halt::Raised(..)) = checked {
+                        return Err(raised);
+                    }
+                }
+                (solution.state_checks.iter())
+                    .try_for_each(|&k| schedule.check_state(k, read).map(drop))
+            })
+        };
+        match found {
+            Err(Halt::Raised(label, fault)) => Some((label, fault)),
+            Ok(()) | Err(Halt::Step) => None,
+        }
     }
 
     /// How the temporal predicate `name` raises an error of class `kind` on the step from
@@ -91,7 +132,9 @@ impl<'p> Plan<'p> {
             tableau.nodes[node].lits.iter().all(|&raw| {
                 raw & 2 == 0 && {
                     let lit = Literal::decode(raw);
-                    let value = eval_state_raw(m, &self.state[lit.atom() as usize], s);
+                    let value = (self.schedule).check_state(lit.atom() as usize, |k| {
+                        eval_state_raw(m, &self.state[k], s)
+                    });
                     value.is_ok_and(|v| v == lit.positive())
                 }
             })

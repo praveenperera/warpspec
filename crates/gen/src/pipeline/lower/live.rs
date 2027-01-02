@@ -26,7 +26,9 @@ use warpspec_lir::build::{
 use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
-use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
+use warpspec_sema::startup::{
+    ActionCheck, Compound, TemporalFormula, TemporalSchedule, TemporalSolution,
+};
 use warpspec_value::canon::CanonValue;
 
 use super::edge::Side;
@@ -189,6 +191,21 @@ struct Atoms<'m> {
     step_stops: Vec<bool>,
     /// Whether each step atom has a helper function defined in the module
     step_is_fn: Vec<bool>,
+    /// The state atoms that can stop inside a joined junction, each with a step bit of its
+    /// own past the junctions' bits, which names its error there
+    aliases: Vec<usize>,
+}
+
+/// The atoms `f` reads, in order
+fn leaves(f: &TemporalFormula, out: &mut Vec<ActionCheck>) {
+    match f {
+        TemporalFormula::State(k, _) => out.push(ActionCheck::State(*k)),
+        TemporalFormula::Step(k, _) => out.push(ActionCheck::Step(*k)),
+        TemporalFormula::And(xs) | TemporalFormula::Or(xs) => {
+            xs.iter().for_each(|x| leaves(x, out));
+        }
+        TemporalFormula::Bool(_) | TemporalFormula::Always(_) | TemporalFormula::Eventually(_) => {}
+    }
 }
 
 /// Lowers `body` as a helper function `name` when lowering it emits at least one stop or when
@@ -244,12 +261,17 @@ impl<'m> Atoms<'m> {
         words: u64,
     ) -> LR<Self> {
         let keep_all = l.codecs.pass() == Pass::Value;
+        let mut read = Vec::new();
+        for f in schedule.map_or(&[][..], |s| &s.joined) {
+            leaves(f, &mut read);
+        }
         let mut stops = Vec::with_capacity(live.state.len());
         let mut is_fn = Vec::with_capacity(live.state.len());
         for (k, atom) in live.state.iter().enumerate() {
             match &atom.value {
                 StateValue::Eval(e) => {
-                    let guards = live.step.iter().any(|a| a.guard == Some(k));
+                    let guards = live.step.iter().any(|a| a.guard == Some(k))
+                        || read.contains(&ActionCheck::State(k));
                     let (defined, stopped) = define_atom(
                         out,
                         l,
@@ -271,12 +293,23 @@ impl<'m> Atoms<'m> {
         let mut step_stops = Vec::with_capacity(live.step.len());
         let mut step_is_fn = Vec::with_capacity(live.step.len());
         for (k, atom) in live.step.iter().enumerate() {
+            let keep = keep_all || read.contains(&ActionCheck::Step(k));
             let (defined, stopped) =
-                define_atom(out, l, step_atom(k), &atom.eval.body, true, words, keep_all)?;
+                define_atom(out, l, step_atom(k), &atom.eval.body, true, words, keep)?;
             step_stops.push(stopped);
             step_is_fn.push(defined);
         }
+        let mut aliases = Vec::new();
+        for leaf in read {
+            if let ActionCheck::State(k) = leaf
+                && stops[k]
+                && !aliases.contains(&k)
+            {
+                aliases.push(k);
+            }
+        }
         Ok(Atoms {
+            aliases,
             l,
             live,
             schedule,
@@ -358,11 +391,165 @@ impl<'m> Atoms<'m> {
 
     /// What `solution` tests when TLC expands a state it kept
     fn expanded(&self, steps: &mut Vec<Step<'m>>, solution: &TemporalSolution) {
-        let action = solution.action.iter().filter(|a| *a & 1 == 0);
-        let atoms = action
-            .map(|a| atom_of(*a))
-            .chain(solution.state.iter().map(|a| *a as usize));
+        let action = solution.action_checks.iter().filter_map(|c| match *c {
+            ActionCheck::State(k) | ActionCheck::Wf { enabled: k, .. } => Some(k),
+            ActionCheck::Step(_) => None,
+        });
+        let atoms = action.chain(solution.state_checks.iter().copied());
         steps.extend(atoms.filter(|&k| self.stops[k]).map(Step::Atom));
+    }
+
+    fn joined(&self) -> &'m [TemporalFormula] {
+        self.schedule.map_or(&[], |s| &s.joined)
+    }
+
+    /// How many step bits `live_step` fills
+    fn step_bits(&self) -> usize {
+        self.live.step.len() + self.joined().len() + self.aliases.len()
+    }
+
+    /// The step bit of the schedule's step atom `k`, whose junctions follow the `[][A]_v`
+    /// PROPERTIES
+    fn step_bit(&self, k: usize) -> usize {
+        match k.checked_sub(self.live.first_action) {
+            Some(i) => self.live.step.len() + i,
+            None => k,
+        }
+    }
+
+    /// The step bit naming an error of state atom `k` inside a junction
+    fn alias(&self, k: usize) -> Option<usize> {
+        let i = self.aliases.iter().position(|&a| a == k)?;
+        Some(self.live.step.len() + self.joined().len() + i)
+    }
+
+    /// The `checkAction` entries of `solution` as the hosts read them: a state atom that can
+    /// stop inside a junction is named by its alias too
+    fn action_entries(&self, solution: &TemporalSolution) -> Vec<u32> {
+        if self.joined().is_empty() {
+            return solution.action.clone();
+        }
+        let step = |k: usize| ((k as u32) << 1) | 1;
+        let mut out: Vec<u32> = Vec::new();
+        let mut add = |e: u32| {
+            if !out.contains(&e) {
+                out.push(e);
+            }
+        };
+        for &c in &solution.action_checks {
+            match c {
+                ActionCheck::State(k) => {
+                    for k in self.closed(&[k]) {
+                        add((k as u32) << 1);
+                    }
+                }
+                ActionCheck::Wf { enabled, step: k } => {
+                    add((enabled as u32) << 1);
+                    add(step(k));
+                }
+                ActionCheck::Step(k) => match k.checked_sub(self.live.first_action) {
+                    None => add(step(k)),
+                    Some(i) => {
+                        let mut read = Vec::new();
+                        leaves(&self.joined()[i], &mut read);
+                        for leaf in read {
+                            match leaf {
+                                ActionCheck::State(a) => {
+                                    add((a as u32) << 1);
+                                    if let Some(alias) = self.alias(a) {
+                                        add(step(alias));
+                                    }
+                                }
+                                ActionCheck::Step(a) | ActionCheck::Wf { step: a, .. } => {
+                                    add(step(a));
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    /// Evaluates the junction `f` on `edge`, reading each operand only where those before it
+    /// leave it open
+    fn junction(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        edge: &Edge,
+        f: &TemporalFormula,
+    ) -> LR<StagedVal> {
+        let signed = |holds: StagedVal, positive: bool| match positive {
+            true => Ok(holds),
+            false => holds.logical_not(),
+        };
+        Ok(match f {
+            TemporalFormula::Bool(v) => StagedVal::bool(*v),
+            TemporalFormula::State(k, positive) => {
+                let stopped = code(self.alias(*k).unwrap_or(0))?;
+                let holds = b.let_val("holds", StagedVal::bool(false))?;
+                self.call(b, &edge.s, *k, &|_| StagedVal::u32(stopped), &|b, x| {
+                    b.assign_local(&holds, signed(x, *positive)?)
+                })?;
+                holds.get()
+            }
+            TemporalFormula::Step(k, positive) => {
+                let role = Role::Atom(code(*k)?);
+                let holds = b.let_val("holds", StagedVal::bool(!*positive))?;
+                self.step(b, edge, &role, *k, &|b, x| {
+                    b.assign_local(&holds, signed(x, *positive)?)
+                })?;
+                holds.get()
+            }
+            TemporalFormula::And(xs) | TemporalFormula::Or(xs) => {
+                let and = matches!(f, TemporalFormula::And(_));
+                let holds = b.let_val("holds", StagedVal::bool(and))?;
+                for x in xs {
+                    let open = holds.get().eq(StagedVal::bool(and))?;
+                    carry(|held| {
+                        b.if_then(open, |b| {
+                            let next = held.hold(self.junction(b, edge, x))?;
+                            b.assign_local(&holds, next)
+                        })
+                    })?;
+                }
+                holds.get()
+            }
+            TemporalFormula::Always(_) | TemporalFormula::Eventually(_) => {
+                return bug("a temporal operator in an action check");
+            }
+        })
+    }
+
+    /// Sets the step bits of `edge` in the order TLC evaluates them: the `[][A]_v` PROPERTIES
+    /// as Next generates the step, then each solution's checks
+    fn steps(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        edge: &Edge,
+        real: &StagedLocal,
+        bits: &StagedLocal,
+    ) -> LR<()> {
+        let set = |b: &mut BlockBuilder<'_, '_>, k: usize| -> LR<()> {
+            match k.checked_sub(self.live.step.len()) {
+                Some(i) => {
+                    let holds = self.junction(b, edge, &self.joined()[i])?;
+                    Ok(set_bit(b, bits, k, holds)?)
+                }
+                None => {
+                    let role = Role::Atom(code(k)?);
+                    self.step(b, edge, &role, k, &|b, x| set_bit(b, bits, k, x))
+                }
+            }
+        };
+        for k in self.step_order() {
+            match (self.live.first_action..self.live.step.len()).contains(&k) {
+                true => carry(|held| b.if_then(real.get(), |b| held.hold(set(b, k))))?,
+                false => set(b, k)?,
+            }
+        }
+        Ok(())
     }
 
     /// The tests on an initial state: the initial tableau nodes, the initial-state PROPERTIES,
@@ -404,9 +591,17 @@ impl<'m> Atoms<'m> {
     /// generates the step, then each solution's
     fn step_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (self.live.first_action..self.live.step.len()).collect();
-        let entries = self.solutions().iter().flat_map(|s| &s.action);
-        let scheduled = entries.filter(|a| *a & 1 != 0).map(|a| atom_of(*a));
-        for k in scheduled.chain(0..self.live.first_action) {
+        let checks = self.solutions().iter().flat_map(|s| &s.action_checks);
+        let scheduled = checks.filter_map(|c| match *c {
+            ActionCheck::Step(k) | ActionCheck::Wf { step: k, .. } => Some(self.step_bit(k)),
+            ActionCheck::State(_) => None,
+        });
+        // a step atom read inside junctions alone fails only where they read it
+        let rest = (0..self.live.first_action)
+            .filter(|&k| !self.step_stops(k) || self.joined().is_empty());
+        let fair = self.schedule.map_or(&[][..], |s| &s.fair);
+        let rest = rest.chain(fair.iter().map(|f| f.step));
+        for k in scheduled.chain(rest) {
             if !order.contains(&k) {
                 order.push(k);
             }
@@ -644,12 +839,24 @@ impl<'m> Atoms<'m> {
             .iter()
             .map(|a| &a.name)
             .chain(live.step.iter().map(|a| &a.name));
+        let joined = (0..self.joined().len()).map(|i| Str(format!("joined action check {i}")));
+        let aliases = self
+            .aliases
+            .iter()
+            .map(|&k| Str(live.state[k].name.clone()));
         let init = live.state[live.first_init..].iter().map(|a| &a.name);
         let action = live.step[live.first_action..].iter().map(|a| &a.name);
         let mut tables = BTreeMap::from([
             (
                 "atom_names".to_owned(),
-                List(names.cloned().map(Str).collect()),
+                List(
+                    names
+                        .cloned()
+                        .map(Str)
+                        .chain(joined)
+                        .chain(aliases)
+                        .collect(),
+                ),
             ),
             ("init".to_owned(), named(live.first_init, init.collect())),
             (
@@ -663,18 +870,22 @@ impl<'m> Atoms<'m> {
             .map(|f| List(vec![Bool(f.strong), num(f.enabled), num(f.step)]));
         let solutions = self.solutions().iter().map(|s| {
             List(vec![
-                List(s.action.iter().map(|&x| Int(x.into())).collect()),
+                literals(&self.action_entries(s)),
                 List(s.state.iter().map(|&x| Int(x.into())).collect()),
                 num(s.init_nodes),
                 List(s.nodes.iter().map(|n| literals(n)).collect()),
             ])
         });
         let checks = self.schedule.map_or(&[][..], |s| &s.checks);
+        let moved = |lit: u32| match lit & 2 {
+            0 => lit,
+            _ => ((self.step_bit((lit >> 2) as usize) as u32) << 2) | (lit & 3),
+        };
         let tableaux = checks.iter().map(|c| {
-            let nodes = c
-                .nodes
-                .iter()
-                .map(|n| List(vec![Bool(n.init), literals(&n.lits), indices(&n.succ)]));
+            let nodes = c.nodes.iter().map(|n| {
+                let lits: Vec<u32> = n.lits.iter().map(|&l| moved(l)).collect();
+                List(vec![Bool(n.init), literals(&lits), indices(&n.succ)])
+            });
             List(vec![
                 Str(c.property.clone()),
                 List(nodes.collect()),
@@ -771,11 +982,18 @@ pub fn build(
 ) -> LR<()> {
     let atoms = Atoms::build(out, l, live, schedule, words)?;
     let (ns, ne) = (live.state.len(), live.step.len());
+    let width = atoms.step_bits();
+    if (ns + width) as u64 >= u64::from(warpspec_abi::PRUNED_TRUNCATED) {
+        return l.no(
+            DeclineRule::LoweringCapacityLimit,
+            "more liveness atoms than an error code holds",
+        );
+    }
     let view = l.view.is_some();
     let bit_words = |n: usize| words_ty((n as u64).div_ceil(64).max(1));
     carry(|held| {
         let tables = atoms.tables(view);
-        out.build_live(ns as u64, ne as u64, tables, |live| {
+        out.build_live(ns as u64, width as u64, tables, |live| {
             live.func("live_state", U32, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let init = f.param("init", Ty::Bool, Pass::Value)?;
@@ -804,19 +1022,10 @@ pub fn build(
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let t = f.param("t", words_ty(words), Pass::Ref)?;
                 let real = f.param("real", Ty::Bool, Pass::Value)?;
-                let bits = f.param("out", bit_words(ne), Pass::RefMut)?;
+                let bits = f.param("out", bit_words(width), Pass::RefMut)?;
                 let mut b = f.body();
                 let edge = Edge { s, t };
-                for k in atoms.step_order() {
-                    let role = Role::Atom(held.hold(code(k))?);
-                    let run = |b: &mut BlockBuilder<'_, '_>| {
-                        held.hold(atoms.step(b, &edge, &role, k, &|b, x| set_bit(b, &bits, k, x)))
-                    };
-                    match k >= atoms.live.first_action {
-                        true => b.if_then(real.get(), run)?,
-                        false => run(&mut b)?,
-                    }
-                }
+                held.hold(atoms.steps(&mut b, &edge, &real, &bits))?;
                 b.ret(StagedVal::u32(0))
             })?;
             live.func("live_step_fault", U32, |f| {
@@ -850,6 +1059,11 @@ pub fn build(
                 for i in (0..ne).filter(|&i| atoms.step_stops(i)) {
                     b.if_then(k.get().eq(at(ns + i)?)?, |b| {
                         held.hold(atoms.step(b, &edge, &Role::Fault, i, &|_, _| Ok(())))
+                    })?;
+                }
+                for (i, &a) in (width - atoms.aliases.len()..).zip(&atoms.aliases) {
+                    b.if_then(k.get().eq(at(ns + i)?)?, |b| {
+                        held.hold(atoms.call(b, &edge.s, a, &|fault| fault, &|_, _| Ok(())))
                     })?;
                 }
                 b.ret(StagedVal::u32(0))

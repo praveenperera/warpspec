@@ -1199,28 +1199,25 @@ fn check_init_state<'p>(
     state: &[Value],
 ) -> R<Option<(FailedCheck, String)>> {
     m.with_levels(1, None, || {
-        // the property of the first of `atoms` whose evaluation raises an error TLC raises too
-        let raises = |plan: &crate::live::Plan<'p>, atoms: &[usize]| {
-            for &i in atoms {
-                let atom = &plan.state[i];
-                if let Err(fault) = crate::live::eval_state_raw(m, atom, state) {
-                    Breach::raised(fault)?;
-                    let property = atom.label.split(':').next().unwrap_or(&atom.label);
-                    let name = temporal_property(property);
-                    return Ok(Some((FailedCheck::PropertyError, name)));
-                }
-            }
-            Ok::<_, Fault>(None)
+        // the property of the first atom whose evaluation raises an error TLC raises too
+        let raises = |plan: &crate::live::Plan<'p>, tableau: bool| {
+            let Some((label, fault)) = plan.first_raise(m, state, tableau) else {
+                return Ok(None);
+            };
+            Breach::raised(fault)?;
+            let property = label.split(':').next().unwrap_or(label);
+            let name = temporal_property(property);
+            Ok::<_, Fault>(Some((FailedCheck::PropertyError, name)))
         };
         // TLC adds the initial state to the tableau before the safety checks
         if let Some(plan) = temporal_plan
-            && let Some(failed) = raises(plan, &plan.tableau_atoms)?
+            && let Some(failed) = raises(plan, true)?
         {
             return Ok(Some(failed));
         }
         let failure = check_predicates(m, props, None, St::Full(state), 1)?;
         match temporal_plan {
-            Some(plan) if failure.is_none() => raises(plan, &plan.source_atoms),
+            Some(plan) if failure.is_none() => raises(plan, false),
             _ => Ok(failure),
         }
     })

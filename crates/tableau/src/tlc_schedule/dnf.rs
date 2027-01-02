@@ -402,7 +402,8 @@ struct Bin {
 
 /// The bodies of `pem`, each with whether it goes to `checkState`
 fn binned(pem: &Pem) -> impl Iterator<Item = (bool, Tf)> + '_ {
-    (pem.actions().map(|b| (false, b.clone()))).chain(pem.ae_state.iter().map(|b| (true, b.clone())))
+    (pem.actions().map(|b| (false, b.clone())))
+        .chain(pem.ae_state.iter().map(|b| (true, b.clone())))
 }
 
 /// A walk of a conjunction's product in `LNConj.toDNF`'s order that skips the subtrees

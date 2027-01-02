@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use warpspec_tableau::tlc_schedule::ActionCheck;
+use warpspec_tableau::tlc_schedule::{ActionCheck, Read, Schedule};
 
 use super::formula::{Atom, Plan};
 use super::graph::{settled, state_atom, step_atom};
@@ -26,26 +26,21 @@ pub(crate) struct ReadPlan {
     checks: Vec<ActionCheck>,
     /// Every solution's checks of the expanded state, each once
     source: Vec<usize>,
-}
-
-fn push_new<T: PartialEq>(all: &mut Vec<T>, one: T) {
-    if !all.contains(&one) {
-        all.push(one);
-    }
+    /// The derived atoms the checks read
+    schedule: Schedule,
 }
 
 impl ReadPlan {
     pub(super) fn of(plan: &Plan<'_>) -> Self {
-        let (mut checks, mut source) = (Vec::new(), Vec::new());
-        for solution in &plan.schedule.solutions {
-            for &check in &solution.action_checks {
-                push_new(&mut checks, check);
-            }
-            for &k in &solution.state {
-                push_new(&mut source, k as usize);
-            }
+        let schedule = &plan.schedule;
+        ReadPlan {
+            checks: schedule.action_checks(),
+            source: schedule.state_checks(),
+            schedule: Schedule {
+                solutions: Vec::new(),
+                ..schedule.clone()
+            },
         }
-        ReadPlan { checks, source }
     }
 }
 
@@ -209,19 +204,17 @@ impl Reading<'_, '_> {
             ..
         } = &mut self.out;
         let steps = &mut steps[row.0.clone()];
-        for check in &reader.plan.checks {
+        for &check in &reader.plan.checks {
             if self.ended {
                 return;
             }
-            let checked = check.evaluate(
-                |k| reader.source_atom(m, source, level, read, k),
-                |k| {
-                    read_once(steps, k, || {
-                        m.with_levels(level, next, || step_atom(m, &reader.step[k], source, t))
-                            .map_err(|_| Raised)
-                    })
-                },
-            );
+            let checked = reader.plan.schedule.check_action(check, |atom| match atom {
+                Read::State(k) => reader.source_atom(m, source, level, read, k),
+                Read::Step(k) => read_once(steps, k, || {
+                    m.with_levels(level, next, || step_atom(m, &reader.step[k], source, t))
+                        .map_err(|_| Raised)
+                }),
+            });
             self.ended = checked.is_err();
         }
     }
@@ -236,9 +229,10 @@ impl Reading<'_, '_> {
                 break;
             }
             let read = &mut self.out.source;
-            let checked = self
-                .reader
-                .source_atom(self.m, self.source, self.level, read, k);
+            let checked = (self.reader.plan.schedule).check_state(k, |k| {
+                self.reader
+                    .source_atom(self.m, self.source, self.level, read, k)
+            });
             self.ended = checked.is_err();
         }
         self.out

@@ -155,7 +155,11 @@ impl Tf {
 
     /// The formula with its atoms renumbered through `st` and `sp`, its shape kept
     #[cfg(feature = "frontend")]
-    pub(crate) fn renumbered(&self, st: &impl Fn(usize) -> usize, sp: &impl Fn(usize) -> usize) -> Tf {
+    pub(crate) fn renumbered(
+        &self,
+        st: &impl Fn(usize) -> usize,
+        sp: &impl Fn(usize) -> usize,
+    ) -> Tf {
         let all = |xs: &[Tf]| xs.iter().map(|x| x.renumbered(st, sp)).collect();
         match self {
             Tf::Bool(b) => Tf::Bool(*b),

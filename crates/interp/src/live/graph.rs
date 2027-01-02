@@ -44,17 +44,20 @@ use crate::value::Value;
 use warpspec_tableau::gba::Untested;
 use warpspec_tableau::product::{Literal, Site};
 use warpspec_tableau::tlc_graph::{Failed, TlcGraph};
+use warpspec_tableau::tlc_schedule::{ActionCheck, Read};
 
 use super::ahead::{ReadAhead, ReadPlan, StepRow};
 use super::formula::{Atom, Plan};
 use super::labels::EdgeLabels;
 use super::order::{OrderRefusal, Row, commit};
-use atoms::{eval_state, eval_step};
+use atoms::{check_action, check_state, eval_state, eval_step, step_label};
 use recorded::{Kept, Recorded};
 use revisit::{RevisitEdges, Revisits, Visit};
 use rows::{EdgeRows, Pending, StateRow};
 
-pub(crate) use atoms::{AtomFault, eval_state_raw};
+pub(crate) use atoms::AtomFault;
+#[cfg(test)]
+pub(crate) use atoms::eval_state_raw;
 pub(super) use atoms::{state_atom, step_atom};
 pub(crate) use recorded::settled;
 pub(crate) use revisit::{NoRevisits, Regenerate};
@@ -187,7 +190,7 @@ impl<'p> Recorder<'p> {
     /// says, whose counters the row proofs take to commute
     pub fn new(plan: Plan<'p>, nodes: Nodes, exec: &ExecutionPlan) -> Self {
         let sw = plan.state.len().div_ceil(64).max(1);
-        let ew = plan.step.len().div_ceil(64).max(1);
+        let ew = plan.schedule.step_bits(plan.step.len()).div_ceil(64).max(1);
         let dw = if nodes.merge() && !plan.tableau_atoms.is_empty() {
             sw
         } else {
@@ -344,27 +347,45 @@ impl<'p> Recorder<'p> {
         atoms: impl IntoIterator<Item = usize>,
         t: &[Value],
     ) -> R<Vec<u64>> {
-        let sw = plan.state.len().div_ceil(64).max(1);
+        let sw = (plan.schedule.state_bits(plan.state.len()))
+            .div_ceil(64)
+            .max(1);
         let mut bits = vec![0u64; sw];
         for k in atoms {
-            if eval_state(m, &plan.state[k], t)? {
+            if check_state(m, plan, k, t)? {
                 bits[k / 64] |= 1 << (k % 64);
             }
         }
         Ok(bits)
     }
 
-    /// Evaluates the liveness step atoms for `(s, tv)` under `plan`, returning `ew` bit-words.
+    /// Evaluates the step bits the claimed node's `literals` and the fairness read for
+    /// `(s, tv)` under `plan`, returning `ew` bit-words
     pub fn eval_step_bits(
         m: &Machine<'p>,
         plan: &Plan<'p>,
+        literals: &[u32],
         s: &List<Value>,
         tv: &List<Value>,
     ) -> R<Vec<u64>> {
-        let ew = plan.step.len().div_ceil(64).max(1);
+        let ew = (plan.schedule.step_bits(plan.step.len()))
+            .div_ceil(64)
+            .max(1);
         let mut bits = vec![0u64; ew];
-        for &k in &plan.used_step {
-            if eval_step(m, plan, k, s, tv)? {
+        let required = literals.iter().filter_map(|&raw| {
+            let lit = Literal::decode(raw);
+            match lit.site(false, |_| false) {
+                Site::Step => Some(lit.atom() as usize),
+                Site::State | Site::Reached => None,
+            }
+        });
+        for k in required.chain(plan.fair.iter().map(|f| f.step)) {
+            let value = match plan.schedule.joined(k) {
+                Some(_) => check_action(m, plan, ActionCheck::Step(k), s, tv)?
+                    .is_some_and(|(_, value)| value),
+                None => eval_step(m, plan, k, s, tv)?,
+            };
+            if value {
                 bits[k / 64] |= 1 << (k % 64);
             }
         }
@@ -601,19 +622,24 @@ impl<'p> Recorder<'p> {
             let next = (deeper(ei) == 0).then_some(level);
             let repeats = own && pending[ei].reached.is_none() && kept.settled(pending[ei].to);
             let mut read = || -> Result<(), Stop> {
-                for check in &solution.action_checks {
-                    let bit = check.evaluate(&mut source_bit, |k| {
-                        rows.step(ei, k, repeats, || {
-                            if repeats && let Some(value) = ahead.step(&pending[ei].ahead, k) {
-                                return Ok(value);
-                            }
+                for &check in &solution.action_checks {
+                    let bit = plan.schedule.check_action(check, |read| match read {
+                        Read::State(k) => source_bit(k),
+                        Read::Step(k) => {
                             let a = &plan.step[k];
-                            m.with_levels(level, next, || step_atom(m, a, &source, &to))
-                                .map_err(|f| Stop::at(a, f))
-                        })
+                            let value = rows.step(ei, k, repeats, || {
+                                if repeats && let Some(value) = ahead.step(&pending[ei].ahead, k) {
+                                    return Ok(value);
+                                }
+                                m.with_levels(level, next, || step_atom(m, a, &source, &to))
+                                    .map_err(|f| Stop::at(a, f))
+                            })?;
+                            rows.record(ei, 0, k, &a.label, value)?;
+                            Ok(value)
+                        }
                     })?;
                     if let Some((k, value)) = bit {
-                        rows.record(ei, 0, k, &plan.step[k].label, value)?;
+                        rows.record(ei, 0, k, step_label(plan, k), value)?;
                     }
                 }
                 Ok(())
@@ -631,8 +657,8 @@ impl<'p> Recorder<'p> {
             return Ok(stop);
         }
         // `OrderOfSolution.checkState` on the expanded state
-        for &k in &solution.state {
-            if let Err(stop) = source_bit(k as usize) {
+        for &k in &solution.state_checks {
+            if let Err(stop) = plan.schedule.check_state(k, &mut source_bit) {
                 return reported(stop);
             }
         }
@@ -813,19 +839,17 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Evaluates `plan.source_atoms` (`OrderOfSolution.checkState` and fairness `ENABLED`) on
-    /// `from` when `from` is expanded (`LiveCheck.addNextState`).
+    /// Evaluates the schedule's state checks (`OrderOfSolution.checkState`) on `from` when
+    /// `from` is expanded (`LiveCheck.addNextState`)
     pub fn eval_source_state(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        if self.plan.source_atoms.is_empty() {
-            return Ok(());
-        }
         let s = self.states[from as usize].clone();
         let at = from as usize * self.sw;
-        for &k in &self.plan.source_atoms {
-            if eval_state(m, &self.plan.state[k], &s)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
+        let (row, set) = (&mut self.sbits[at..], &mut self.sbits_set[at..]);
+        for solution in &self.plan.schedule.solutions {
+            for &k in &solution.state_checks {
+                (self.plan.schedule)
+                    .check_state(k, |k| keep_state(m, &self.plan, k, &s, row, set))?;
             }
-            self.sbits_set[at + k / 64] |= 1 << (k % 64);
         }
         Ok(())
     }
@@ -955,11 +979,24 @@ impl<'p> Recorder<'p> {
                     ));
                 }
             }
-            for &k in &self.plan.used_step {
-                if eval_step(m, &self.plan, k, s, t)? != self.step_bit(e, k) {
-                    return Err(super::product::view_refusal(
-                        ": replay changes a temporal action or fairness predicate",
-                    ));
+            let changes = || {
+                super::product::view_refusal(
+                    ": replay changes a temporal action or fairness predicate",
+                )
+            };
+            if self.plan.schedule.joined.is_empty() {
+                for &k in &self.plan.used_step {
+                    if eval_step(m, &self.plan, k, s, t)? != self.step_bit(e, k) {
+                        return Err(changes());
+                    }
+                }
+            } else {
+                for check in self.plan.schedule.action_checks() {
+                    if let Some((k, value)) = check_action(m, &self.plan, check, s, t)?
+                        && value != self.step_bit(e, k)
+                    {
+                        return Err(changes());
+                    }
                 }
             }
         }
@@ -1044,8 +1081,15 @@ impl<'p> Recorder<'p> {
                     format!("the liveness graph of {} states", self.states.len())
                 })?;
             let tv = self.states[t as usize].clone();
-            for &k in &self.plan.used_step {
-                if eval_step(m, &self.plan, k, &s, &tv)? {
+            let from_at = from as usize * self.sw;
+            let (row, set) = (&mut self.sbits[from_at..], &mut self.sbits_set[from_at..]);
+            let plan = &self.plan;
+            for check in (plan.schedule.solutions.iter()).flat_map(|s| &s.action_checks) {
+                let bit = plan.schedule.check_action(*check, |read| match read {
+                    Read::State(k) => keep_state(m, plan, k, &s, row, set),
+                    Read::Step(k) => eval_step(m, plan, k, &s, &tv),
+                })?;
+                if let Some((k, true)) = bit {
                     self.ebits[at + k / 64] |= 1 << (k % 64);
                 }
             }
@@ -1060,7 +1104,13 @@ impl<'p> Recorder<'p> {
 
     /// Atom `atom` on state `s`, or `None` where the run never evaluated it there
     pub fn tested_bit(&self, s: u32, atom: usize) -> Option<bool> {
-        tested(&self.sbits, &self.sbits_set, self.sw, s, atom)
+        let read = |k| tested(&self.sbits, &self.sbits_set, self.sw, s, k);
+        if self.plan.schedule.is_compound(atom) {
+            return (self.plan.schedule)
+                .check_state(atom, |k| read(k).ok_or(()))
+                .ok();
+        }
+        read(atom)
     }
 
     /// [`Self::tested_bit`] for a reader that cannot fail: an untested atom reads false only
@@ -1158,6 +1208,23 @@ fn reported(stop: Stop) -> R<Expansion> {
 /// Whether `a` and `b` hold the same values in the same representations
 fn same_state(a: &[Value], b: &[Value]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.identical(y))
+}
+
+/// State atom `k` on `s`, kept in the rows `row` and `set`
+fn keep_state<'p>(
+    m: &Machine<'p>,
+    plan: &Plan<'p>,
+    k: usize,
+    s: &[Value],
+    row: &mut [u64],
+    set: &mut [u64],
+) -> R<bool> {
+    let value = eval_state(m, &plan.state[k], s)?;
+    if value {
+        row[k / 64] |= 1 << (k % 64);
+    }
+    set[k / 64] |= 1 << (k % 64);
+    Ok(value)
 }
 
 /// Atom `atom` on state `s` of rows `sw` words wide, `None` unless `set` marks it evaluated

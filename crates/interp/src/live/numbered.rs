@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 
 use warpspec_tableau::tlc_graph::{Expand, TlcGraph};
+use warpspec_tableau::tlc_schedule::Read;
 
 use super::formula::Plan;
 use super::graph::{AtomFault, PAIR_BYTES, state_atom, step_atom};
@@ -283,18 +284,19 @@ fn checks_raise<'p>(
         .pop()
         .ok_or_else(|| Fault::Internal("the log of a state graph lacks a state".into()))?;
     for to in &read(succs)? {
-        for check in &solution.action_checks {
-            let bit = check.evaluate(
-                |k| state_atom(m, &plan.state[k], &source),
-                |k| step_atom(m, &plan.step[k], &source, to),
-            );
+        for &check in &solution.action_checks {
+            let bit = plan.schedule.check_action(check, |read| match read {
+                Read::State(k) => state_atom(m, &plan.state[k], &source),
+                Read::Step(k) => step_atom(m, &plan.step[k], &source, to),
+            });
             if let Err(fault) = bit {
                 return evaluated(fault).map(|()| true);
             }
         }
     }
-    for &k in &solution.state {
-        if let Err(fault) = state_atom(m, &plan.state[k as usize], &source) {
+    for &k in &solution.state_checks {
+        let checked = (plan.schedule).check_state(k, |k| state_atom(m, &plan.state[k], &source));
+        if let Err(fault) = checked {
             return evaluated(fault).map(|()| true);
         }
     }

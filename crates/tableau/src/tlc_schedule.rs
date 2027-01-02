@@ -220,6 +220,42 @@ impl Schedule {
         }
     }
 
+    /// How many step bits a schedule over `steps` step atoms records
+    pub fn step_bits(&self, steps: usize) -> usize {
+        if self.joined.is_empty() {
+            steps
+        } else {
+            self.first_joined + self.joined.len()
+        }
+    }
+
+    /// How many state bits a schedule over `states` state atoms names
+    pub fn state_bits(&self, states: usize) -> usize {
+        if self.compounds.is_empty() {
+            states
+        } else {
+            self.first_compound + self.compounds.len()
+        }
+    }
+
+    /// Every action check of the solutions, each once, in the order they are first run
+    pub fn action_checks(&self) -> Vec<ActionCheck> {
+        let mut all = Vec::new();
+        for &c in self.solutions.iter().flat_map(|s| &s.action_checks) {
+            push_uniq(&mut all, c);
+        }
+        all
+    }
+
+    /// Every state check of the solutions, each once, in the order they are first run
+    pub fn state_checks(&self) -> Vec<usize> {
+        let mut all = Vec::new();
+        for &k in self.solutions.iter().flat_map(|s| &s.state_checks) {
+            push_uniq(&mut all, k);
+        }
+        all
+    }
+
     /// `TBGraphNode.isConsistent`: tests particle `p`'s predicates in order, including the
     /// short circuits inside compound predicates, and fails a blocked particle once they hold
     pub fn consistent<E>(

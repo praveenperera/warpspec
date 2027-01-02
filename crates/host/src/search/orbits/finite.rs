@@ -166,6 +166,7 @@ fn tableau(live: &'static LiveMeta, check: usize) -> Solution {
         action: Vec::new(),
         action_checks: Vec::new(),
         state: Vec::new(),
+        state_checks: Vec::new(),
         init_nodes: 0,
         nodes: Vec::new(),
         particles: order.iter().map(particle).collect(),

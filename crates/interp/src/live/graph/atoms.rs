@@ -8,6 +8,7 @@ use crate::eval::{Binding, Closure, Ctx, Deferral, Env, Frame, Machine, Memo, St
 use crate::live::formula::{Atom, AtomKind, Plan};
 use crate::value::{self, Value};
 use warpspec_sema::hir::Expr;
+use warpspec_tableau::tlc_schedule::{ActionCheck, Read};
 
 /// How a liveness atom failed to give a Boolean, which decides whether TLC's retry of its
 /// liveness step under `CallStackTool` finds a call stack (`Worker.doNextCheckLiveness`)
@@ -115,6 +116,31 @@ pub(super) fn eval_step<'p>(
         return Ok(false);
     }
     guarded(m, a, || eval_step_body(m, a, s, t))
+}
+
+/// The value of state atom or compound `k` on `s`, read as TLC reads it
+pub(super) fn check_state<'p>(m: &Machine<'p>, plan: &Plan<'p>, k: usize, s: &[Value]) -> R<bool> {
+    plan.schedule
+        .check_state(k, |k| eval_state(m, &plan.state[k], s))
+}
+
+/// The bit `check` records on the step from `s` to `t`, read as TLC reads it
+pub(super) fn check_action<'p>(
+    m: &Machine<'p>,
+    plan: &Plan<'p>,
+    check: ActionCheck,
+    s: &[Value],
+    t: &[Value],
+) -> R<Option<(usize, bool)>> {
+    plan.schedule.check_action(check, |read| match read {
+        Read::State(k) => eval_state(m, &plan.state[k], s),
+        Read::Step(k) => eval_step(m, plan, k, s, t),
+    })
+}
+
+/// What a refusal calls step bit `k`
+pub(super) fn step_label<'a>(plan: &'a Plan<'_>, k: usize) -> &'a str {
+    (plan.step.get(k)).map_or("of joined actions", |a| a.label.as_str())
 }
 
 pub(super) fn eval_step_body<'p>(

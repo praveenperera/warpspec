@@ -1,7 +1,7 @@
 //! TLC's revisit of a state it expanded: each new pair of it and a tableau particle steps
 //! again, answered from what the graph recorded where that can only give the same
 
-use super::atoms::{state_atom, step_atom};
+use super::atoms::{state_atom, step_atom, step_label};
 use super::recorded::Kept;
 use super::rows::{EdgeRows, StateRow};
 use super::{PAIR_BYTES, Stop, tested};
@@ -14,7 +14,7 @@ use crate::live::order::{OrderRefusal, Row};
 use crate::memory::BudgetedVec;
 use crate::value::Value;
 use warpspec_tableau::tlc_graph::Expand;
-use warpspec_tableau::tlc_schedule::Solution;
+use warpspec_tableau::tlc_schedule::{Read, Solution};
 
 /// What TLC's revisit of an expanded state asks of the search: Next on it again, and the kept
 /// state each successor is
@@ -160,8 +160,9 @@ impl<'p> Expand for Revisits<'_, 'p> {
     }
 
     fn check_state(&mut self, at: u32, s: &Visit) -> Result<(), Stop> {
-        for &k in &self.solution.state {
-            self.state(k as usize, at, s)?;
+        let plan = self.plan;
+        for &k in &self.solution.state_checks {
+            plan.schedule.check_state(k, |k| self.state(k, at, s))?;
         }
         Ok(())
     }
@@ -173,20 +174,20 @@ impl<'p> Expand for Revisits<'_, 'p> {
         }
         let (m, plan) = (self.m, self.plan);
         let next = (t.level != s.level + 1).then_some(t.level);
-        for check in &self.solution.action_checks {
-            let bit = check.evaluate(
-                |k| self.state(k, from, s),
-                |k| {
+        for &check in &self.solution.action_checks {
+            let bit = plan.schedule.check_action(check, |read| match read {
+                Read::State(k) => self.state(k, from, s),
+                Read::Step(k) => {
                     let atom = &plan.step[k];
                     m.with_levels(s.level, next, || step_atom(m, atom, &s.values, &t.values))
                         .map_err(|f| Stop::at(atom, f))
-                },
-            )?;
+                }
+            })?;
             if let Some((k, value)) = bit.filter(|_| !self.orbits) {
                 self.edges
                     .as_ref()
                     .expect("only expansions revisit edges")
-                    .check(from, to, k, &plan.step[k].label, value)?;
+                    .check(from, to, k, step_label(plan, k), value)?;
             }
         }
         Ok(())

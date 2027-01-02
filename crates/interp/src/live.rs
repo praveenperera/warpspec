@@ -23,7 +23,9 @@ mod product;
 mod shift;
 
 pub(crate) use ahead::{ReadAhead, ReadPlan, Reader, StepRow};
-pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
+#[cfg(test)]
+pub(crate) use graph::eval_state_raw;
+pub(crate) use graph::{AtomFault, Expansion, Regenerate};
 
 use serde_json::{Value as Json, json};
 

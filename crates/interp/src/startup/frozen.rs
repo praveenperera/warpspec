@@ -606,6 +606,7 @@ impl Freezer<'_, '_> {
                     parts: c.parts,
                 })
                 .collect(),
+            joined: p.schedule.joined.iter().map(formula).collect(),
         };
         FrozenTemporal {
             atoms: self.atoms(&p.state, &p.step),
@@ -646,6 +647,7 @@ fn solution(s: &tlc_schedule::Solution) -> TemporalSolution {
             })
             .collect(),
         state: s.state.clone(),
+        state_checks: s.state_checks.clone(),
         init_nodes: s.init_nodes,
         nodes: s.nodes.clone(),
     }
