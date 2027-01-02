@@ -608,6 +608,65 @@ Settles == {settles}
     }
 }
 
+/// TLC stops its search at a violated safety part of a temporal PROPERTY, `~<>P` beside
+/// `<>[]Q` here, and follows the tableau from a successor to the state kept in its view. `y`
+/// takes `x`'s value, so no behavior has `x = 2` and later `y = 1`: without the VIEW TLC
+/// `-workers 1 -lncheck off` passes, 7 states generated, 5 distinct. Under `VIEW n` the step to
+/// `x = 2` goes on from the kept `x = 1`, and TLC exits 12 with a trace through `x = 1` that
+/// violates nothing, 5 generated, 3 distinct. The recovered behavior must violate the property.
+/// The neighbor asks for `n = 2`, which every behavior reaches, and is TLC's violation
+#[test]
+fn a_path_of_views_that_violates_nothing_is_no_counterexample() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = |name: &str, never: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLES x, y, n
+vars == <<x, y, n>>
+Init == x = 0 /\ y = 0 /\ n = 0
+Next == \/ n = 0 /\ n' = 1 /\ \E v \in 1..2 : x' = v /\ y' = 0
+        \/ n = 1 /\ n' = 2 /\ y' = x /\ x' = 0
+        \/ n = 2 /\ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+V == n
+Prop == (~<>({never})) /\ <>[](n = 2)
+====
+"
+        );
+        let cfg = "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n";
+        write_spec(dir.path(), name, &module, cfg)
+    };
+    let crossed = spec("CrossedPath", r"x = 2 /\ <>(y = 1)");
+    let real = spec("RealPath", "n = 2");
+    for backend in ["interp", "jit", AUTO_COLD] {
+        let (code, v) = check_untimed(&crossed.0, &crossed.1, backend, &[]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        for field in ["stats", "violation", "trace", "lasso_trace"] {
+            assert!(v[field].is_null(), "{backend}: {v}");
+        }
+        // the compiled search refuses every such property under a VIEW
+        if backend == "jit" {
+            continue;
+        }
+        let (code, v) = check_untimed(&real.0, &real.1, backend, &[]);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
+        assert_eq!(counts(&v), (3, 5, 3), "{backend}: {v}");
+        let shown: Vec<_> = xy_states_of(&v["trace"], backend);
+        assert_eq!(shown, [(0, 0), (1, 0), (0, 1)], "{backend}: {v}");
+    }
+}
+
+/// The `x` and `y` of a finite trace's states
+fn xy_states_of(trace: &Value, at: &str) -> Vec<(u64, u64)> {
+    let states = trace.as_array().unwrap_or_else(|| panic!("a trace: {at}"));
+    let var = |s: &Value, name: &str| s["vars"][name].as_u64().expect("a number");
+    states.iter().map(|s| (var(s, "x"), var(s, "y"))).collect()
+}
+
 /// Appends to length 200, so `<>[](Len(log) = 200)` holds: TLC `-workers 1` without the VIEW
 /// exits 0 with 202 states generated, 201 distinct, depth 201. `VIEW Len(log) % 2` leaves two
 /// views, and TLC then exits 13 with a false lasso, `<<>>`, `<<TRUE>>` and back, 3 generated,

@@ -24,9 +24,9 @@ use crate::value::Value;
 use crate::check::failure::Failure;
 use crate::check::judge::{Checks, InModel};
 use crate::check::limits::Limits;
-use crate::check::recovery::CompletedDisplay;
 use crate::check::recovery::render::Head;
 use crate::check::recovery::view::ViewReplay;
+use crate::check::recovery::{CompletedDisplay, Step};
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
@@ -171,7 +171,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
         let steps = if g.view {
-            ViewReplay::new(self).safety_path(path)?
+            let steps = ViewReplay::new(self).safety_path(path)?;
+            self.require_violation(&g.plan, &property, &steps)?;
+            steps
         } else {
             let mut steps = Vec::with_capacity(path.len());
             for (pos, &sid) in path.iter().enumerate() {
@@ -234,6 +236,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let kind = PropertyKind::SafetyTemporal;
         let trace = self.render(&steps, Head::Property(kind, &property))?;
         Ok((Verdict::PropertyViolated { kind, property }, Some(trace)))
+    }
+
+    /// Refuses a safety part of temporal `property` that the recovered states do not violate.
+    /// A node of the graph stands for every state of its view or orbit, and TLC follows the
+    /// tableau from a successor to the state its node stands for, so its path need not be one
+    /// behavior
+    fn require_violation(&self, plan: &Plan<'p>, property: &str, steps: &[Step]) -> R<()> {
+        let states: Vec<&[Value]> = steps.iter().map(|step| &step.0[..]).collect();
+        let _deferred = self.m.defer_as(crate::eval::Deferral::Liveness);
+        let mut named = (0..plan.checks.len()).filter(|&i| plan.checks[i].property == property);
+        match named.any(|i| plan.ends_badly(self.m, i, &states)) {
+            true => Ok(()),
+            false => Err(Fault::unsupported(format!(
+                "TLC's counterexample to {property} is a path of merged states, and the \
+                 behavior recovered from it does not violate {property}"
+            ))),
+        }
     }
 
     /// TLC's liveness step on expanded state `from`, whose Next `finished` unless a failure
