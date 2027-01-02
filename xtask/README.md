@@ -698,8 +698,9 @@ need no GPU and no Mac and run no search, and reads the report's fields, never i
 `--scope gpu` asks only that.
 
 `gpu-cases.toml` adds the models that have no answer under `cases/`, mostly because a search of them
-takes too long: every cfg of `corpus/examples` and `specs` that the panel lacks. Its head names the
-few it leaves out and why.
+takes too long: every cfg of `corpus/examples` and `specs` that the panel lacks. A model v0.4.0
+needs minutes to answer is a `not_asked` entry, with what v0.4.0 said once and why it is not asked.
+The check prints each of them, and a cfg of `corpus/examples/specifications` that is in neither list fails.
 
 A case v0.4.0 took and the build does not is `LOST`, whether the build refuses it, stops, or
 answers the check at startup so that no model is compiled. It can be listed in `open-losses.toml`

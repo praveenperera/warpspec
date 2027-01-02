@@ -8,57 +8,57 @@
 [[not_asked]]
 cfg = "corpus/examples/specifications/CCF/tla/consistency/Consistency.cfg"
 baseline = "no_answer"
-reason = "TODO"
+reason = "The previous release did not finish generating code in 15 minutes."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg"
 baseline = "stopped"
-reason = "TODO"
+reason = "An ASSUME has to enumerate [1..5 -> 1..121], which has 25,937,424,601 members. The previous release stops on it, and a later build enumerates it before it can report."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/NanoBlockchain/MCNanoLarge.cfg"
 baseline = "stopped"
-reason = "TODO"
+reason = "The previous release generates code for minutes, then stops because it passed 1000000 temporaries."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/NanoBlockchain/MCNanoMedium.cfg"
 baseline = "stopped"
-reason = "TODO"
+reason = "The previous release generates code for minutes, then stops."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/NanoBlockchain/MCNanoSmall.cfg"
 baseline = "stopped"
-reason = "TODO"
+reason = "The previous release generates code for minutes, then stops."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/YoYo/YoYoAllGraphs.cfg"
 baseline = "stopped"
-reason = "TODO"
+reason = "The previous release generates code for minutes, then stops."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/azure-cosmos-tla/simple-model/CosmosDBLinearizability.cfg"
 baseline = "no_answer"
-reason = "TODO"
+reason = "The previous release did not finish generating code in 15 minutes."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/azure-cosmos-tla/simple-model/MCCosmosDBClient.cfg"
 baseline = "stopped"
-reason = "TODO"
+reason = "The previous release generates code for minutes, then stops on the field of a value that is no record."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/dag-consensus/TLCSailfish1.cfg"
 baseline = "no_answer"
-reason = "TODO"
+reason = "The previous release did not finish generating code in 15 minutes."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/dag-consensus/TLCSailfish2.cfg"
 baseline = "no_answer"
-reason = "TODO"
+reason = "The previous release did not finish generating code in 15 minutes."
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/diskpaxos/MC_HDiskSynod.cfg"
 baseline = "eligible"
-reason = "TODO"
+reason = "The previous release took it after 7 minutes, and was asked only about CUDA."
 
 [[case]]
 id = "MCBakery"
