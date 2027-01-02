@@ -2085,11 +2085,8 @@ reason = "The same test still requires a run with a fixed table to stop when it 
 [[replaced]]
 test = "warpspec-host/auto::auto_flags_need_an_auto_sized_table"
 change = "deleted"
-protected_by = [
-    "warpspec-host/auto::auto_flags_need_a_table_of_no_fixed_size",
-    "warpspec/check::check_auto_ram_reaches_the_cpu_search_and_skips_tier0",
-]
-reason = "The memory budget flags are still refused beside a fixed table size; only a hidden internal flag left the list"
+protected_by = ["warpspec-host/lib::storage::tests::a_fixed_table_spills_only_where_the_user_says", "warpspec/check::check_auto_ram_reaches_the_cpu_search_and_skips_tier0"]
+reason = "The automatic memory budget is still refused beside a fixed table size, and the budget still reaches the CPU search"
 
 [[replaced]]
 test = "warpspec-host/auto::one_worker_doubles_in_place_spills_partway_through_a_block_and_keeps_tlc_counts"
@@ -2123,12 +2120,8 @@ reason = "Other tests require TLC's counts for the same models from runs that st
 [[replaced]]
 test = "warpspec-host/auto::zero_threads_run_one_and_keep_every_key_through_the_doublings"
 change = "deleted"
-protected_by = [
-    "warpspec-host/auto::zero_threads_run_one_worker",
-    "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
-    "warpspec-host/chaos::lm_c6_keeps_its_counts_under_every_sizing",
-]
-reason = "Zero threads still run one worker, and other tests require TLC's counts as the search grows"
+protected_by = ["warpspec/check::usage_error_with_json_prints_one_object", "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts", "warpspec-host/chaos::lm_c6_keeps_its_counts_under_every_sizing"]
+reason = "Zero threads are refused as a usage error, and one worker and more still give TLC's counts as the search grows"
 
 [[replaced]]
 test = "warpspec-host/chaos::a_table_at_full_load_passes_or_stops_cleanly"
@@ -2139,12 +2132,8 @@ reason = "A table of exactly as many slots as there are states now has to hold t
 [[replaced]]
 test = "warpspec-host/fp128::modes_that_keep_64_bit_keys_refuse_wide_keys"
 change = { weakened = "2a79edda7df8f230e5a5a14fcd18d836963dfa175b345d52d2289f077f91eeef" }
-protected_by = [
-    "warpspec-host/fp128::modes_that_keep_64_bit_keys_refuse_wide_keys",
-    "warpspec-host/fp128::wide_keys_spill_past_the_budget",
-    "warpspec/gpu_report::an_eligible_spec_is_eligible_on_a_machine_without_a_gpu",
-]
-reason = "The same refusals of 128-bit keys remain; a run past its memory budget now answers with TLC's counts, and GPU searches still refuse these keys"
+protected_by = ["warpspec-host/fp128::the_compact_set_refuses_wide_keys", "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts", "warpspec/gpu_report::an_eligible_spec_is_eligible_on_a_machine_without_a_gpu"]
+reason = "The compact set still refuses 128-bit keys; a run on them past its memory budget answers with TLC's counts, and GPU searches still refuse these keys"
 
 [[replaced]]
 test = "warpspec-host/lib::check_order::tests::pruned_checks_fold_into_a_safety_search_and_name_the_hosts_faults"
@@ -2209,10 +2198,8 @@ reason = "It compared saved checkpoints with those of older releases, which are 
 [[replaced]]
 test = "warpspec-host/lib::checkpoint::tests::init_constraint_error_counts_only_where_emitted"
 change = "deleted"
-protected_by = [
-    "warpspec-host/lib::checkpoint::tests::the_source_hash_is_the_models_code_without_comments",
-]
-reason = "Any change to a model's code, such as a changed error on an initial state, still has to change the identity its checkpoints carry"
+protected_by = ["warpspec-abi/lib::wire::checkpoint::tests::a_resume_names_the_field_that_differs", "warpspec-host/checkpoint::recover_refuses_other_models_and_damaged_checkpoints"]
+reason = "A checkpoint still resumes only for the same compiled model, and another model is refused"
 
 [[replaced]]
 test = "warpspec-host/lib::checkpoint::tests::the_module_flag_leaves_the_identity_as_before_it"
@@ -2511,8 +2498,8 @@ reason = "A stopped check reports no verdict, trace, lasso or totals after a rej
 [[replaced]]
 test = "warpspec/warpspec::metal::tests::older_metadata_still_loads"
 change = "deleted"
-protected_by = ["warpspec-lir/lib::meta::tests::older_metadata_leaves_liveness_to_the_cpu"]
-reason = "The same older model metadata still parses without liveness, and metadata that had liveness checks is still marked unsupported instead of passing"
+protected_by = ["warpspec-lir/lib::meta::tests::every_field_is_required", "warpspec-lir/lib::meta::tests::a_gpu_refuses_each_missing_check_by_its_kind"]
+reason = "Model metadata without its liveness field is now refused instead of passing, and a GPU still refuses each check it lacks"
 
 [[replaced]]
 test = "warpspec/warpspec::outcome::tests::an_invariant_error_on_a_successor_exits_as_tlcs_replay_says"
@@ -3348,10 +3335,8 @@ reason = "The newer test requires TLC's startup error for a configured set it ca
 [[replaced]]
 test = "warpspec/soundness_audit::print_order::a_pruned_initial_state_with_invariant_effects_is_refused"
 change = { weakened = "78395b67754fd2a991a93d76ac11abb9464cf94ba34fab9221c6d26dd3d53271" }
-protected_by = [
-    "warpspec/soundness_audit::print_order::a_pruned_initial_state_with_invariant_effects_is_refused",
-]
-reason = "The same test still requires the JIT to refuse these models and the default check to give TLC's prints, counts and exit codes"
+protected_by = ["warpspec/soundness_audit::print_order::an_invariant_prints_on_a_pruned_initial_state_in_order"]
+reason = "The same models now give TLC's prints, counts and exit codes"
 
 [[replaced]]
 test = "warpspec/soundness_audit::pruned_encoding::an_error_checked_on_its_own_reads_no_value_past_its_encoding"
@@ -3572,10 +3557,8 @@ reason = "The same saved checkpoint is in an older file format; the new test req
 [[replaced]]
 test = "warpspec-host/lib::checkpoint::tests::legacy_v1_checkpoint_without_init_recovers_seed_count"
 change = "deleted"
-protected_by = [
-    "warpspec-host/lib::checkpoint::tests::v1_checkpoint_is_refused_by_version_and_v2_requires_init",
-]
-reason = "A checkpoint in the older format is now refused by its version, and one in today's format with a missing or malformed count of initial states is refused as corrupt"
+protected_by = ["warpspec-abi/lib::wire::checkpoint::tests::other_versions_are_refused_by_number_and_other_files_by_format", "warpspec-abi/lib::wire::checkpoint::tests::unknown_missing_and_changed_fields_are_refused", "warpspec-host/lib::checkpoint::tests::a_manifest_that_is_not_exactly_this_formats_is_refused_untouched"]
+reason = "A checkpoint in an older format is now refused by its version, and one in today's format with a missing or malformed field is refused"
 
 [[replaced]]
 test = "warpspec-host/lib::generated::tests::a_failure_past_the_replay_limit_stops_without_totals"
@@ -4833,10 +4816,7 @@ reason = "Checks that an unlimited cache loses nothing, that status shows an unl
 [[replaced]]
 test = "warpspec/cache_eviction::unstamped_model_dir_is_refused_and_user_source_preserved"
 change = "deleted"
-protected_by = [
-    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
-    "warpspec/warpspec::cache::runner::tests::a_failed_publication_leaves_no_entry_and_never_takes_a_foreign_directory",
-]
+protected_by = ["warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign"]
 reason = "Checks that a model directory without the program's marker is foreign and that no runner is written into it"
 
 [[replaced]]
@@ -4912,10 +4892,7 @@ reason = "Checks a build directory larger than the limit, under the default limi
 [[replaced]]
 test = "warpspec/warpspec::cache::evict::tests::a_zero_cap_removes_every_unprotected_entry"
 change = "deleted"
-protected_by = [
-    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
-    "warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released",
-]
+protected_by = ["warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc", "warpspec/warpspec::cache::tests::cleaning_removes_what_old_releases_built_except_a_runner_in_use"]
 reason = "Checks that a limit no entry fits removes them all, and that a runner in use stays until it is released"
 
 [[replaced]]
@@ -5199,7 +5176,7 @@ reason = "Checks the same model with the same verdict and counts on the interpre
 
 [[replaced]]
 test = "warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"
-change = { weakened = "ad6732ba4d02ac7a731ccbe1257f3d538f723ebe7b0a10c7c5ed3bae814b8f39" }
+change = { weakened = "0057e977145dceb684109aa8a1df74061387c55276aa104bd5a81bbe4e1a3a37" }
 protected_by = ["warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"]
 reason = "Every flag still gets the same answer from each CPU backend. Those a GPU takes again reach the machine's GPU under --gpu, and the others are refused before it"
 
@@ -5691,21 +5668,6 @@ protected_by = [
 reason = "Nothing is built by another process. A failure of the JIT or of its claim is still a failure and no refusal"
 
 [[replaced]]
-test = "warpspec/dispatch_soundness::automatic_integer_overflow_reuses_startup_but_respects_explicit_limits"
-change = "deleted"
-protected_by = ["warpspec/dispatch_soundness::automatic_integer_overflow_reuses_startup"]
-reason = "The same prints, writes and totals. An automatic check whose explicit --int-bits is outgrown now goes on to TLC's answer on the interpreter, which the test requires"
-
-[[replaced]]
-test = "warpspec/dispatch_soundness::automatic_search_can_leave_a_default_layout_but_never_a_requested_limit"
-change = "deleted"
-protected_by = [
-    "warpspec/dispatch_soundness::automatic_search_leaves_a_layout_that_an_open_bound_outgrows",
-    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
-]
-reason = "An automatic check gives TLC's answer whoever chose the room, and a forced engine or compiled storage still stops. The specs of the old test have proven bounds, which now keep their room"
-
-[[replaced]]
 test = "warpspec/eval_errors::an_encoding_overflow_names_the_limit_a_value_passed"
 change = "deleted"
 protected_by = [
@@ -5713,15 +5675,6 @@ protected_by = [
     "warpspec/trap_reasons::a_value_that_does_not_fit_is_named_with_its_limit",
 ]
 reason = "The old spec's bound is proven, so every engine now gives TLC's 41 states. The first has the stop on an open bound, and the second the name and limit a stop gives"
-
-[[replaced]]
-test = "warpspec/everystate_cli_parity::lncheck_off_is_refused_and_checking_at_the_end_answers"
-change = "deleted"
-protected_by = [
-    "warpspec/everystate_cli_parity::lncheck_final_searches_for_the_cycles_that_off_leaves_out",
-    "warpspec/everystate_cli_parity::lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties",
-]
-reason = "The same specs with -lncheck final. With -lncheck off both now require TLC's answers in place of a refusal"
 
 [[replaced]]
 test = "warpspec/handles::signals_pause_rustc_runner_and_recover_uninterrupted_result"
@@ -5748,64 +5701,16 @@ protected_by = ["warpspec/widen::an_open_bound_has_the_room_of_its_own_flag"]
 reason = "--no-auto-widen no longer ends the build before the compiler declines this model, so the test requires one refusal in every mode. The other test requires an encoding stop to carry no part of an answer"
 
 [[replaced]]
-test = "warpspec/sparse_limits::explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer"
-change = "deleted"
-protected_by = [
-    "warpspec/sparse_limits::a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer",
-    "warpspec/sparse_limits::pruned_trace_holds_all_members_independently_of_the_kept_limit",
-]
-reason = "The first has the same stop where nothing proves the capacity. The second requires TLC's answer for the old spec and flags, whose capacity is proven"
-
-[[replaced]]
-test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp"
-change = "deleted"
-protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_interp"]
-reason = "The same fixtures, all with TLC's exit code. The two that were refused now answer"
-
-[[replaced]]
-test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_the_interpreter_s_refusal_under_auto"
-change = "deleted"
-protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_auto"]
-reason = "The same fixtures, all with TLC's exit code. The two that were refused now answer"
-
-[[replaced]]
-test = "warpspec/tlc::help_separates_the_options_it_runs_from_those_it_refuses"
-change = "deleted"
-protected_by = ["warpspec/tlc::help_lists_the_options_it_runs"]
-reason = "No recognized option is refused any more, so the help has one list, with -lncheck off in it"
-
-[[replaced]]
 test = "warpspec/tool_frames::compare_with_local_tlc_when_available"
 change = "deleted"
 protected_by = ["warpspec/tool_frames::the_fixtures_frames_are_tlcs"]
 reason = "The same comparison under a new name, with the jar from the one place that finds it"
 
 [[replaced]]
-test = "warpspec/warpspec::dispatch::gpu_report::tests::an_encoding_hint_stays_within_its_flag"
-change = "deleted"
-code_gone = ["LimitSource"]
-reason = "The compiler no longer declines a model for a selected limit, so there is no such hint"
-
-[[replaced]]
 test = "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy"
 change = { weakened = "e6886e2f1722dc001fa264a0eca682146d374d97444366e1364a50403830624a" }
 protected_by = ["warpspec/trap_reasons::a_stop_names_its_check_only_where_the_model_has_no_other_for_it"]
 reason = "The test makes the same checks on the one engine left, and adds that an unknown check number is a fault. A full table is still a stop, and now keeps the prints that came before it. The other test has the stop's text in a whole check"
-
-[[replaced]]
-test = "warpspec/widen::locked_layout_names_the_first_field_before_search"
-change = "deleted"
-protected_by = [
-    "warpspec/widen::an_open_bound_has_the_room_of_its_own_flag",
-    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
-]
-reason = "The first has the same empty stop for each kind of limit. The second requires TLC's answer for the old specs, whose bounds are proven"
-
-[[replaced]]
-test = "warpspec/widen::only_the_constrained_length_gets_an_extra_slot"
-change = "deleted"
-protected_by = ["warpspec/widen::a_constrained_length_keeps_its_successor_with_or_without_cap_room"]
-reason = "The same spec and flags, with TLC's violation where two of the three cases stopped"
 
 [[replaced]]
 test = "xtask/lib::fuzz::oracle::tests::a_created_model_stays_while_another_check_holds_the_cache"
@@ -6136,3 +6041,45 @@ test = "warpspec/check::a_pruned_successor_past_its_cap_passes_or_names_what_ove
 change = "deleted"
 protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes", "warpspec/trap_reasons::each_value_that_outgrows_its_room_is_named"]
 reason = "The same models in the same modes. The wide one now passes with TLC's totals where it stopped, as its bound is proven. A sequence past an open bound still stops and is named"
+
+[[replaced]]
+test = "warpspec/cache_eviction::the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image"]
+reason = "No engine builds in a shared build directory any more; the default limit still keeps the image and now removes an old shared build"
+
+[[replaced]]
+test = "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock"
+change = "deleted"
+protected_by = ["warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level"]
+reason = "The same model and table size now give TLC's deadlock instead of stopping at the full table"
+
+[[replaced]]
+test = "warpspec-abi/lib::wire::claim::tests::claims_bind_startup_completion_and_pause_to_the_request"
+change = { weakened = "ab6a1489535188b6a423c2af310fc88f9da6dd3be2156e74c82862e945f1a21a" }
+protected_by = ["warpspec-abi/lib::wire::claim::tests::claims_bind_startup_completion_and_pause_to_the_request"]
+reason = "The same claims still round-trip; the walk request gained a field and a pause is written in the current form"
+
+[[replaced]]
+test = "warpspec/display_matrix::interval_and_enumeration_matrix"
+change = { weakened = "9532d41407b96c0da120722392240c968c3ac3969fe79dabf48b3ea6df843eae" }
+protected_by = ["warpspec/display_matrix::interval_and_enumeration_matrix"]
+reason = "The same answers are required below the report's heading, and compiled searches now answer the plain cases they used to decline"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_specialize::core_that_breaks_an_invariant_of_its_form_fails_verification"
+change = { weakened = "9c4b88300a625f68e3c489d870c70e6dd5fd57633961406ceeb37752dbe4619d" }
+protected_by = ["warpspec-gen/pipeline_specialize::core_that_breaks_an_invariant_of_its_form_fails_verification"]
+reason = "The same broken programs still fail verification; the program literal gained a field"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::action_function_application_matches_tlc"
+change = { weakened = "319c557a8ee9e4b8414fc34bbe3f31ecc1688f121a71d528ea0bf1ddb01925ea" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::action_function_application_matches_tlc"]
+reason = "Every case still requires TLC's answer, and compiled searches now answer the case they used to decline"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy"
+change = { weakened = "45bb9a7ec53d63ab59d636ad02cccb97aca1de9a60d0dfdae190e7c42eae9b09" }
+protected_by = ["warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy"]
+reason = "The same stops still fall back or fail as before; the call takes the storage, places and output of the run"
