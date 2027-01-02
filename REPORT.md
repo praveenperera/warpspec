@@ -1,4 +1,4 @@
-WORKING
+BLOCKED: design ready
 
 # How much room a compiled value gets
 
@@ -28,8 +28,15 @@ WORKING
 "Expected answer" is the exit code and counts of the brief's table. TLC itself has not been run here yet.
 
 ## Now
-The retry is written and answers `Ind`, `IndInt` and `Ninety` with TLC's counts in BFS, `--continue`, `--dfid`,
-`--fp128`, `--compact` and `--spill`, on forced `jit` and on the default check. It is being proved before it is pushed.
+| Rows | State |
+| --- | --- |
+| `Ind`, `IndInt`, `Ninety`, 7, 8 | answered by the retry |
+| 11, 13 | answered, second commit, in test |
+| 12 | answered, second commit, in test |
+| 1-6, 9, 10, 14-16 | open, see `DESIGN.md` |
+
+`RuntimeFcn` (rows 1, 2) spends its time in `Universes::collect`, which compares every temporary's sort with each of
+10,000 keys. It ends in the 64-key stop. Both go with section 4 of the design.
 
 ## Decisions so far
 - The retry has one owner, `src/dispatch/widen.rs`. A compiled search is denied every effect, so a discarded search
@@ -44,16 +51,25 @@ The retry is written and answers `Ind`, `IndInt` and `Ninety` with TLC's counts 
   (`tests/tier0.rs` of v0.4.0 asserts it).
 - `LockHS` (row 12): an action handed to an operator as an argument, `NoStutter(l1(self))`, lost its assignments when
   the layout was inferred, because only the argument's own text was searched for primes and not the definitions it
-  calls. The smallest case is `No(A) == s = 0 /\ A /\ s' = s` with `Next == \E i \in 1..2 : No(Act(i))`. The fix is
-  written, not tested, and will be its own commit.
+  calls. Ten small specs (`tests/specs/inferred/Act*`) cover calls, `LET`, `LAMBDA`, `IF`, `Init` and `SYMMETRY`. All ten
+  stop on forced `jit` without the fix and give TLC's counts with it.
+- Rows 11 and 13: see section 2 of the design. Eleven small specs (`PickSubset*`, `New*`). Ten stop without the fix;
+  `PickSubsetView` was answered before too and is kept as a neighbour.
 
-## Checks so far, on uncommitted work
+## Checks so far
+On the first commit, built alone in its own worktree unless marked:
+
 | Check | Result |
 | --- | --- |
+| `cargo fmt --check`, workspace clippy with `-D warnings` | clean (clippy also covered the `LockHS` change) |
 | `warpspec` unit tests | 198 passed |
-| `tests/dispatch_soundness.rs` | 11 passed |
-| `tests/schema.rs` | 25 passed, 1 failed: my new case used a spec that no longer overflows; replaced, not rerun |
-| other suites | running |
+| `tests/widen.rs` | 25 passed |
+| `tests/schema.rs` | 26 passed |
+| `tests/compiled_stop.rs` | 1 passed |
+| `tests/dispatch_soundness.rs`, `tests/dfid.rs`, `tests/cold_selection.rs` | 11, 41 and 5 passed, before the last edits to other test files |
+| `tests/tier0.rs` | 41 of 42 passed so far, the last one still running |
+| `tests/check.rs`, `warpspec-gen`, other root suites | running |
 
 ## Not run
-Clippy, architecture and internal-ID checks, `warpspec-gen` tests, `soundness_audit` modules.
+xtask clippy, `check-arch`, `check-internal-ids`, `soundness_audit` modules, the corpus comparison of compile time and
+memory.
