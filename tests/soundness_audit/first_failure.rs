@@ -384,7 +384,6 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (1u64, 2u64),
             [json!({"x": 0}), json!({"x": 1})],
             true,
-            None,
         ),
         (
             "CdotEarlyStop",
@@ -393,23 +392,16 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (2u64, 3u64),
             [json!({"x": 0}), json!({"x": 2})],
             false,
-            Some(Decline::Generation(
-                "action composition with checks on the outer step",
-            )),
         ),
     ];
     for b in BACKENDS.into_iter().chain(["interp"]) {
-        for (name, tla, cfg, want_totals, want_trace, pruned_last, decline) in &cases {
+        for (name, tla, cfg, want_totals, want_trace, pruned_last) in &cases {
             for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
-                if !extra.is_empty() && (b == "interp" || (b == AUTO_COLD && decline.is_some())) {
+                if !extra.is_empty() && b == "interp" {
                     continue;
                 }
                 let (code, v) = check(dir.path(), name, tla, cfg, b, extra);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
-                    assert_declined(&at, code, &v, why);
-                    continue;
-                }
                 assert_eq!(code, Some(13), "{at}");
                 assert_eq!(v["violation"]["property"], "P", "{at}");
                 assert_eq!(totals(&v), *want_totals, "{at}");

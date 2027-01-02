@@ -401,7 +401,7 @@ Next == x < 3 /\ (Inc \cdot Inc)"
         ),
         "CHECK_DEADLOCK FALSE PROPERTY Prop",
     )
-    .declines(End::Pass, (3, 5, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 5, 3));
 }
 
 #[test]
