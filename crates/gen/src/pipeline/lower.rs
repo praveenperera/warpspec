@@ -1115,6 +1115,8 @@ Next == r' = [n |-> r.n + 1, log |-> Append(r.log, r.n), s |-> r.s \cup {r.n * 1
             stored,
             [
                 (MisfitKind::SeqLen, "Append"),
+                // one for the elements of the log and one for the counter
+                (MisfitKind::Int, "r"),
                 (MisfitKind::Int, "r"),
                 (MisfitKind::SetCap, "r"),
                 (MisfitKind::Value, "r"),

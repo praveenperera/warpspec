@@ -279,6 +279,39 @@ fn each_value_that_outgrows_its_room_is_named() {
             "seq_len",
             "Append",
         ),
+        // one action updates either entry, so it stores the whole function
+        (
+            "SeqFunLengths",
+            "VARIABLE f\n\
+             Init == f = [i \\in 1..2 |-> <<>>]\n\
+             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i] = Append(@, Len(@))]",
+            "seq_len",
+            "Append",
+        ),
+        (
+            "RecFunLengths",
+            "VARIABLE f\n\
+             Init == f = [i \\in 1..2 |-> [n |-> 0, q |-> <<>>]]\n\
+             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i].q = Append(@, Len(@))]",
+            "seq_len",
+            "Append",
+        ),
+        (
+            "IntInRecFun",
+            "VARIABLE f\n\
+             Init == f = [i \\in 1..2 |-> [n |-> 0, q |-> <<>>]]\n\
+             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i] = [n |-> @.n * 2 + 1, q |-> @.q]]",
+            "int",
+            "f",
+        ),
+        (
+            "IntInSeq",
+            "VARIABLE q\n\
+             Init == q = <<[a |-> 0, b |-> 0]>>\n\
+             Next == q' = [q EXCEPT ![1] = [a |-> @.a * 2 + 1, b |-> 1 - @.b]]",
+            "int",
+            "q",
+        ),
         (
             "SetGrow",
             "VARIABLES s, n\n\

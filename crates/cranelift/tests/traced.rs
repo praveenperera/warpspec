@@ -186,6 +186,7 @@ fn a_value_past_its_encoding_leaves_its_number() {
         (1, "y", MisfitKind::Int),
         (2, "z", MisfitKind::Int),
         (3, "z", MisfitKind::SeqLen),
+        (4, "w", MisfitKind::Int),
     ];
     for (slot, at, kind) in values {
         let mut state = m.meta.init.clone();

@@ -322,6 +322,7 @@ fn numbered_misfits() {
         ("1", "y", MisfitKind::Int),
         ("2", "z", MisfitKind::Int),
         ("3", "z", MisfitKind::SeqLen),
+        ("4", "w", MisfitKind::Int),
     ];
     for (slot, at, kind) in values {
         let mut s = m.meta.init.clone();
