@@ -16825,3 +16825,227 @@ fn spilled_continue_keeps_tlc_stop_order_on_continue_kinds() {
         }
     }
 }
+
+/// Constrained `MC_EWD998_big_N2` keeps TLC's exact per-action coverage and pruned count
+/// across backends and between 1 and 4 threads
+#[test]
+fn coverage_of_constrained_ewd998_matches_tlc_on_one_and_four_threads() {
+    let spec = "specs/ewd998/MC_EWD998_big.tla";
+    let cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let plain = json(&run(&[
+        "check",
+        spec,
+        cfg,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "4",
+        "--json",
+    ]));
+    assert_eq!(plain["exit_code"], 0, "{plain}");
+    assert_eq!(counts(&plain), (16_354, 83_308, 35), "{plain}");
+    assert!(plain["coverage"].is_null(), "{plain}");
+
+    let expected_rows = serde_json::json!([
+        ["Init", 32, 32],
+        ["InitiateProbe", 140, 26_528],
+        ["PassToken", 822, 1_562],
+        ["SendMsg", 3_821, 15_777],
+        ["RecvMsg", 3_284, 23_632],
+        ["Deactivate", 8_255, 15_777]
+    ]);
+    for (backend, threads) in [
+        (AUTO_COLD, "1"),
+        ("interp", "1"),
+        ("jit", "1"),
+        ("jit", "4"),
+    ] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            threads,
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{backend} t={threads}");
+        assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "{at}: {v}");
+        assert_eq!(v["coverage_constraint_pruned"], 4_385, "{at}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(Value::Array(rows), expected_rows, "{at}: {v}");
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 16_354, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+    }
+}
+
+/// DOT dumps stay byte-identical between 1 and 4 threads on wide levels (`MC_EWD998_big_N2`)
+/// and keep exact node, edge, and state counts on `SYMMETRY` safety models (`MCVoting`)
+#[test]
+fn dump_dot_and_states_cover_symmetry_and_multi_thread_parity() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ewd_spec = "specs/ewd998/MC_EWD998_big.tla";
+    let ewd_cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let dot1 = dir.path().join("ewd-t1.dot");
+    let dot4 = dir.path().join("ewd-t4.dot");
+    for (threads, path) in [("1", &dot1), ("4", &dot4)] {
+        let out = run(&[
+            "check",
+            ewd_spec,
+            ewd_cfg,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            threads,
+            "--dump-dot",
+            path.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "t={threads}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "t={threads}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 16_354, "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 78_891, "t={threads}: {v}");
+    }
+    assert_eq!(
+        std::fs::read(&dot1).expect("read t1 dot"),
+        std::fs::read(&dot4).expect("read t4 dot"),
+        "1-thread and 4-thread DOT dumps must match byte for byte"
+    );
+
+    let sym_spec = "specs/sym/Paxos/MCVoting.tla";
+    let sym_cfg = "specs/sym/Paxos/MCVoting.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let dot = dir.path().join(format!("voting-{backend}.dot"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-dot",
+            dot.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} dot: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 77, "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 450, "{backend} dot: {v}");
+        assert!(
+            std::fs::read_to_string(&dot)
+                .expect("read dot")
+                .starts_with("strict digraph DiskGraph {"),
+            "{backend} dot header"
+        );
+
+        let states = dir.path().join(format!("voting-{backend}.states"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-states",
+            states.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} states: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} states: {v}");
+        assert_eq!(v["dump_states"]["states"], 77, "{backend} states: {v}");
+        let body = std::fs::read_to_string(&states).expect("read states");
+        assert!(body.contains("State 77:\n"), "{backend} states 77");
+        assert!(!body.contains("State 78:\n"), "{backend} states 78");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.dot")).expect("interp dot"),
+        std::fs::read(dir.path().join("voting-jit.dot")).expect("jit dot"),
+        "MCVoting DOT dumps must match between interp and jit"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.states")).expect("interp states"),
+        std::fs::read(dir.path().join("voting-jit.states")).expect("jit states"),
+        "MCVoting states dumps must match between interp and jit"
+    );
+}
+
+/// A violated temporal property under `--coverage` still reports per-action coverage rows
+/// whose distinct counts sum to the model's distinct states
+#[test]
+fn liveness_violation_reports_coverage_rows() {
+    let spec = "tests/specs/tier0_liveness/Counter.tla";
+    let cfg = "tests/specs/tier0_liveness/CounterUnfair.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "temporal", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Done", "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 3, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 3, "{backend}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(
+            Value::Array(rows),
+            serde_json::json!([["Init", 1, 1], ["Next", 2, 2]]),
+            "{backend}: {v}"
+        );
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 3, "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+}
