@@ -904,7 +904,7 @@ fn a_level_kept_through_a_composition_is_not_read_again() {
                 continue;
             }
             assert_eq!(code, Some(exit), "{at}");
-            assert_eq!(v["stats"]["states_generated"], generated, "{at}");
+            assert_eq!(v["stats"]["generated"], generated, "{at}");
         }
     }
 }

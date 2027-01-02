@@ -1,6 +1,6 @@
 //! Which definitions an evaluation can use, and whether the values kept for them can still change
 
-use warpspec_sema::builtin::CompilerEffect;
+use warpspec_sema::builtin::{CompilerEffect, Uses};
 use warpspec_sema::evaluation::Startup;
 use warpspec_sema::hir::{
     self, BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDef, LetDefinitions, LocalSlot, OpDef,
@@ -114,12 +114,16 @@ pub(crate) fn observes_runtime(m: &Machine<'_>) -> bool {
     )
 }
 
-/// Whether a search reads the host, draws or calls an unknown builtin. Unlike a print or a
+/// Whether a search draws or uses the host, the run or the behavior. Unlike a print or a
 /// register, no compiled search proposes these to the check
 pub(crate) fn observes_host(m: &Machine<'_>) -> bool {
+    const PROPOSED: Uses = Uses::PRINTS
+        .with(Uses::READS_REGISTERS)
+        .with(Uses::WRITES_REGISTERS);
     roots_reach(m.prog.hir.ops.defs(), searched_exprs(m), |e| {
         matches!(e.kind, ExprKind::Builtin(b, _) if match b.facts().compiler() {
-            CompilerEffect::Draw | CompilerEffect::Unknown => true,
+            CompilerEffect::Draw => true,
+            CompilerEffect::Unknown => !b.facts().uses().without(PROPOSED).is_pure(),
             CompilerEffect::Pure
             | CompilerEffect::ReadRegister
             | CompilerEffect::WriteRegister

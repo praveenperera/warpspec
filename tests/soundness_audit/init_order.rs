@@ -120,9 +120,9 @@ fn an_initial_violation_stops_init_prints() {
     }
 }
 
-/// A search that requires compiled storage declines before Init can print
+/// Compact and spilled storage print what Init prints, in its order
 #[test]
-fn compact_and_spill_decline_before_init_prints() {
+fn compact_and_spill_print_init_as_tlc_does() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill).to_string();
@@ -189,8 +189,7 @@ Next == UNCHANGED x
 }
 
 /// TLC checks each initial state's invariants before Init generates the next, so Init's
-/// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1. The compiled
-/// searches decline the printed tuples
+/// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1
 #[test]
 fn init_prints_interleave_with_initial_invariant_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
