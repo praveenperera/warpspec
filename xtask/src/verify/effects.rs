@@ -25,6 +25,9 @@ pub struct EffectsArgs {
     /// An earlier warpspec release whose matching answers the candidate must keep
     #[arg(long)]
     baseline: Option<PathBuf>,
+    /// Run the models of this directory instead of the repository's own; repeatable
+    #[arg(long)]
+    spec_dir: Vec<PathBuf>,
     /// Run only specs whose name contains this; repeatable
     #[arg(long)]
     only: Vec<String>,
@@ -67,6 +70,10 @@ enum Mode {
     /// Resumes the last checkpoint `Checkpoint` saved
     Recover,
     Dfid,
+    JitDfid,
+    /// `warpspec tlc -continue`, which goes on from a false invariant
+    Continue,
+    JitContinue,
     /// `warpspec tlc`, TLC's own command line
     Tlc,
     Simulate,
@@ -78,6 +85,7 @@ enum Mode {
 enum Reference {
     Breadth,
     Deepening,
+    Continued,
     Simulate,
     Generate,
 }
@@ -86,7 +94,7 @@ const DFID_DEPTH: &str = "8";
 const WALK: [&str; 6] = ["-depth", "8", "-seed", "7", "-aril", "0"];
 
 impl Mode {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 19] = [
         Self::Interp,
         Self::AutoCold,
         Self::AutoWarm,
@@ -100,6 +108,9 @@ impl Mode {
         Self::Checkpoint,
         Self::Recover,
         Self::Dfid,
+        Self::JitDfid,
+        Self::Continue,
+        Self::JitContinue,
         Self::Tlc,
         Self::Simulate,
         Self::Generate,
@@ -107,7 +118,8 @@ impl Mode {
 
     fn reference(self) -> Reference {
         match self {
-            Self::Dfid => Reference::Deepening,
+            Self::Dfid | Self::JitDfid => Reference::Deepening,
+            Self::Continue | Self::JitContinue => Reference::Continued,
             Self::Simulate => Reference::Simulate,
             Self::Generate => Reference::Generate,
             Self::Interp
@@ -133,6 +145,7 @@ impl Mode {
             | Self::AutoWarm
             | Self::AutoThreads
             | Self::Dfid
+            | Self::Continue
             | Self::Tlc
             | Self::Simulate
             | Self::Generate => "auto",
@@ -140,6 +153,8 @@ impl Mode {
             | Self::JitThreads
             | Self::JitCompact
             | Self::JitSpill
+            | Self::JitDfid
+            | Self::JitContinue
             | Self::Checkpoint
             | Self::Recover => "jit",
             Self::Rustc | Self::RustcCompact => "rustc",
@@ -155,9 +170,10 @@ impl Mode {
 }
 
 impl Reference {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Breadth,
         Self::Deepening,
+        Self::Continued,
         Self::Simulate,
         Self::Generate,
     ];
@@ -166,6 +182,7 @@ impl Reference {
         match self {
             Self::Breadth => vec![],
             Self::Deepening => vec!["-dfid", DFID_DEPTH],
+            Self::Continued => vec!["-continue"],
             Self::Simulate => [&["-simulate", "num=5"][..], &WALK].concat(),
             Self::Generate => [&["-generate", "num=5"][..], &WALK].concat(),
         }
@@ -273,15 +290,22 @@ impl Row {
     }
 }
 
-fn models(root: &Path, only: &[String]) -> Result<Vec<Model>> {
+/// The repository's models that print or use registers: a directory, and how their names start
+const MODELS: [(&str, &str); 4] = [
+    ("specs/regress", "Runtime"),
+    ("tests/specs", "Runtime"),
+    ("specs/effects", ""),
+    ("corpus/examples/specifications/echo", "MCEcho"),
+];
+
+fn models(root: &Path, dirs: &[PathBuf], only: &[String]) -> Result<Vec<Model>> {
+    let places: Vec<(PathBuf, &str)> = if dirs.is_empty() {
+        MODELS.map(|(dir, prefix)| (root.join(dir), prefix)).into()
+    } else {
+        dirs.iter().map(|dir| (dir.clone(), "")).collect()
+    };
     let mut specs = Vec::new();
-    for (dir, prefix) in [
-        ("specs/regress", "Runtime"),
-        ("tests/specs", "Runtime"),
-        ("specs/effects", ""),
-        ("corpus/examples/specifications/echo", "MCEcho"),
-    ] {
-        let dir = root.join(dir);
+    for (dir, prefix) in places {
         let entries = fs::read_dir(&dir).wrap_err_with(|| format!("reading {}", dir.display()))?;
         for entry in entries {
             let path = entry?.path();
@@ -394,11 +418,12 @@ impl Panel {
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CACHE_DIR", dir.join("warm-cache"));
         let compatible = match mode {
-            Mode::Tlc => true,
+            Mode::Tlc | Mode::Continue | Mode::JitContinue => true,
             Mode::Simulate | Mode::Generate => true,
             _ => false,
         };
         if compatible {
+            cmd.env("WARPSPEC_CPU_BACKEND", mode.backend());
             cmd.args(["tlc", "-tool", "-workers", "1", "-noGenerateSpecTE"])
                 .args(["-metadir", "states", "-config"])
                 .arg(format!("{}.cfg", model.cfg))
@@ -429,7 +454,7 @@ impl Panel {
                 Mode::Recover => {
                     cmd.args(["--recover", "saved"]);
                 }
-                Mode::Dfid => {
+                Mode::Dfid | Mode::JitDfid => {
                     cmd.args(["--dfid", DFID_DEPTH]);
                 }
                 Mode::Interp
@@ -439,6 +464,8 @@ impl Panel {
                 | Mode::Jit
                 | Mode::JitThreads
                 | Mode::Rustc
+                | Mode::Continue
+                | Mode::JitContinue
                 | Mode::Tlc
                 | Mode::Simulate
                 | Mode::Generate => {}
@@ -603,7 +630,7 @@ pub fn run(root: &Path, args: EffectsArgs) -> Result<bool> {
     }
     let candidate = trace_validate::warpspec_bin(root, args.candidate)?;
     let baseline = args.baseline.map(|b| util::absolute(&b)).transpose()?;
-    let models = models(root, &args.only)?;
+    let models = models(root, &args.spec_dir, &args.only)?;
     let modes: Vec<Mode> = Mode::ALL
         .into_iter()
         .filter(|m| args.mode.is_empty() || args.mode.contains(m))
