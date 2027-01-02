@@ -127,6 +127,8 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 - **Applied calls**: a recursive operator that returns a function, `F(d) = F(d)` where an entry fails, an action that applies an `IF` of two functions, `[F(d) EXCEPT ![0] = 2][0]` where another entry fails. v0.4.0 answered only the last. The default check answers all.
 - **Default check**: `SUBSET g`, `UNION {g, g}`, `g \cup {1}` and `Head(<<1, SUBSET x>>)` with a non-set stop, as on the base. `cloud/union-lazy-operands` has the rule.
 - **A `\A` action whose contexts assign different variables**: `\A i \in S : IF i = x THEN x' = 1 ELSE y' = 1` with `S` known only at run time stops on forced `jit`. The default answers. v0.4.0 ran out of time.
+- **`tests/check.rs::a_model_value_key_on_an_initial_tuple_is_tlcs_error`** fails on the base and here. `cloud/init-error-totals` answers its `auto` half. The `jit` half needs to know
+  that TLC holds a variable as a tuple: `fallback_func_kind` in `forms/kinds.rs` asks about lists and records but never about tuples. `cloud/jit-set-forms` lists it as its own.
 - **An incomplete successor** stops on forced `jit` ("missing unassigned successor evidence"), with a set known in advance too, as on the base. v0.4.0 gave 75 with a trace that lacks TLC's last state.
 - **Limits**: a domain with 64 possible values is over `FUNC_SET_CASES`. An action whose every transition fails is refused, as on the base and in v0.4.0.
 - `crates/gen/tests/fixtures/tlc_answers.txt` marks 149 specs `may_stop`. Forced `jit` now gives TLC's answer on 48 of them and a wrong one on none.
@@ -161,7 +163,8 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 | Other `soundness_audit` modules, `xtask` tests | **not run** |
 | Compile time and peak memory, 145 specs of the checkout, debug builds, base against now | CPU 50.1 s against 53.2 s on a busy machine. Repeats of the three worst have equal or lower minimums, so I take it for noise. To be repeated on a quiet machine. Peak memory 143 MB for both |
 
-`results/release-inventory.json` was not touched. The new audit module `runtime_kinds` probably needs an entry there and timings in `scripts/ci_test_timings.json`. Not checked yet.
+`results/release-inventory.json` was not touched. **What it needs:** this branch adds 243 tests to `soundness_audit`, all in the new module `runtime_kinds`, and removes none.
+Run `cargo xtask release-evidence . --inventory` on each platform after the merge. `scripts/ci_tests.py validate` passes, and the timings file needs no entry.
 
 ## Messages after the brief
 The latest, a scheduled message on the owner's account (January 2): code complete tonight; push what is right now and report `READY: <sha>`, repeated after
