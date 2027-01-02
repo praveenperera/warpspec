@@ -49,7 +49,7 @@ mod walk;
 
 pub use name::{Intrinsic, Name, Origin, QualifiedName, Site, SiteId};
 pub use tree::{
-    Assume, Ast, Bound, Decl, Def, Instance, InstanceRole, InternalRef, Module, PathEl,
+    Assume, Ast, Bound, CopyOrigin, Decl, Def, Instance, InstanceRole, InternalRef, Module, PathEl,
 };
 pub use walk::{children, map_children};
 

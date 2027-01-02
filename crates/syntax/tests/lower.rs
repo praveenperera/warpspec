@@ -1045,9 +1045,13 @@ C == INSTANCE Inner WITH ctr <- c, Max <- 2
     // a parameter shadows what the instance renames
     assert_eq!(x.defs[4].body, bin("=", id("Max2"), id("C!__sub_Max")));
     assert_eq!(x.assumes, [bin(">", id("C!__sub_Max"), num(0))]);
+    let origins = x.defs.iter().filter_map(|d| {
+        let from = d.origin.as_ref()?;
+        Some((d.name.as_str(), from.module.as_str(), from.name.as_str()))
+    });
     assert_eq!(
-        x.origins[0],
-        ("C!Init".to_owned(), ("Inner".to_owned(), "Init".to_owned()))
+        origins.take(1).collect::<Vec<_>>(),
+        [("C!Init", "Inner", "Init")]
     );
     // a bare INSTANCE adds no prefix and names its substitutions after the module
     let bare = Instance {

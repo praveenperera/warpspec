@@ -64,7 +64,7 @@ pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
 pub(crate) use program::{
     InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
 };
-use repeats::{LoadedNames, Place, Repeat};
+use repeats::{Difference, LoadedNames, Place, Repeat};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
@@ -138,6 +138,18 @@ struct CfgFaults {
     constants: HashMap<ConstId, String>,
 }
 
+/// A definition left out of the namespace, where another took its name
+struct Dropped {
+    /// The module holding it, by its place among the loaded ones
+    home: usize,
+    def: Arc<Def>,
+    /// The module and name it was written as
+    origin: (String, String),
+    /// Whether the definition that took its name computes what this one does wherever the cfg
+    /// puts nothing in its place
+    same_as_written: bool,
+}
+
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
 struct Loader<'a> {
     modules: &'a [Module],
@@ -158,11 +170,15 @@ struct Loader<'a> {
     /// The variables an ENABLED stated in each definition primes apart ([`apart::Apart`])
     scopes: Vec<DefScope>,
     index: HashMap<String, OpId>,
+    /// Why a use of each name that several distinct definitions share is refused, unless the
+    /// binding pass finds that it reads the loaded one ([`Self::kept`])
     ambiguous: HashMap<String, String>,
-    /// Each loaded definition whose name another already took, of which `ambiguous` refuses
-    /// every use, with its module: startup never computes one
-    /// ([`Self::check_dropped`])
-    dropped: Vec<(usize, Arc<Def>)>,
+    /// Each loaded definition whose name another already took. [`Self::kept`] never gives one
+    /// for a use that reads it, and startup never computes any ([`Self::check_dropped`])
+    dropped: Vec<Dropped>,
+    /// Each name with the module and name another definition of it was written as that no use
+    /// can tell from the loaded one
+    alike: HashSet<(String, (String, String))>,
     vars: HashMap<String, u32>,
     var_names: Vec<String>,
     /// The plan's values by their ids, then each table's function, by the same ids as the
@@ -251,6 +267,7 @@ impl<'a> Loader<'a> {
             index: HashMap::new(),
             ambiguous: HashMap::new(),
             dropped: Vec::new(),
+            alike: HashSet::new(),
             vars: HashMap::new(),
             var_names: Vec::new(),
             const_table: Vec::new(),
@@ -275,7 +292,7 @@ impl<'a> Loader<'a> {
             parsed: HashMap::new(),
         };
         let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
-            bindings.affects(n)
+            bindings.cfg_use(n)
         });
         if let Some(d) = modules
             .iter()
@@ -289,16 +306,30 @@ impl<'a> Loader<'a> {
         }
         for (mi, (m, declarations)) in modules.iter().zip(names.into_declarations()).enumerate() {
             for declaration in declarations {
+                let is_copy = declaration.is_copy();
                 let (d, origin) = (declaration.def, declaration.origin);
                 match declaration.place {
-                    Place::Again(Repeat::SameMeaning) => {}
+                    Place::Again(Repeat::SameMeaning) => {
+                        l.alike.insert((d.name.clone(), origin));
+                    }
+                    Place::Again(Repeat::SameValue) => l.dropped.push(Dropped {
+                        home: mi,
+                        def: d.clone(),
+                        origin,
+                        same_as_written: true,
+                    }),
                     // a LOCAL definition may share its name with another module's, and each
                     // module reads its own, which one namespace cannot tell apart
                     Place::Again(Repeat::Distinct(why)) => {
                         l.ambiguous
                             .entry(d.name.clone())
                             .or_insert_with(|| why.refusal(&d.name));
-                        l.dropped.push((mi, d.clone()));
+                        l.dropped.push(Dropped {
+                            home: mi,
+                            def: d.clone(),
+                            origin,
+                            same_as_written: why == Difference::Binding,
+                        });
                     }
                     Place::First => {
                         let id = OpId::from_index(l.defs.len());
@@ -324,7 +355,7 @@ impl<'a> Loader<'a> {
                         l.index.insert(d.name.clone(), id);
                         l.defs.push(d.clone());
                         l.origins.push(origin);
-                        l.copied.push(m.origins.contains_key(&d.name));
+                        l.copied.push(is_copy);
                         l.homes.push(Some(mi));
                     }
                 }
@@ -421,10 +452,13 @@ impl<'a> Loader<'a> {
     /// selects for `n`: the one loaded under `n` whose text is the declaration's
     fn own_definition(&self, key: DeclKey, n: &str) -> L<OpId> {
         let name = bindings::lowered(n);
-        if let Some(why) = self.ambiguous.get(name) {
+        let written = self.plan.declaration(key).written();
+        let kept = written.and_then(|(m, x)| self.kept(name, m, x));
+        if let Some(why) = self.ambiguous.get(name)
+            && kept.is_none()
+        {
             return Err(unsupported(why.clone()));
         }
-        let written = self.plan.declaration(key).written();
         self.index
             .get(name)
             .copied()
@@ -632,7 +666,7 @@ impl<'a> Loader<'a> {
         }
         let home = self.homes[id.index()]?;
         let m = &self.modules[home];
-        if m.origins.contains_key(eff) {
+        if self.defs[id.index()].origin.is_some() {
             return None;
         }
         let range = m.body_ranges.get(eff)?;
@@ -737,8 +771,6 @@ mod tests {
         let mut m = sources["M"].clone().unwrap();
         let copied = lower::expand(&m.instances[0], std::slice::from_ref(&z)).unwrap();
         m.defs.extend(copied.defs);
-        m.origins.extend(copied.origins);
-        m.internal_refs.extend(copied.internal_refs);
         let modules = [z, m];
         let mut loader = Loader::new(
             &modules,
@@ -762,7 +794,7 @@ mod tests {
         let Meaning::Value(value) = plan.lookup(LookupSite::Root("G")).meaning else {
             panic!("the cfg gives G a value")
         };
-        let refs = bindings.references(&loader, &loader.index).unwrap();
+        let (refs, _) = bindings.references(&loader, &loader.index).unwrap();
         let Ast::Ident(site) = &loader.defs[source].body else {
             panic!("expected I!G")
         };
@@ -824,7 +856,7 @@ mod tests {
             op_arity: vec![0; params.len()],
             body,
             in_recursive: false,
-            origin: Some(("PJ".into(), "S".into())),
+            origin: Some(Arc::new(lower::CopyOrigin::of("PJ", "S"))),
             instance,
         }
     }

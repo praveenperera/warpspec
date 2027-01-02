@@ -217,9 +217,8 @@ impl Scheduled<'_> {
                 .modules
                 .iter()
                 .flat_map(|m| {
-                    m.origins
-                        .iter()
-                        .map(|(n, (_, original))| (n.clone(), original.clone()))
+                    let copies = m.defs.iter().filter_map(|d| Some((d, d.origin.as_ref()?)));
+                    copies.map(|(d, from)| (d.name.clone(), from.name.clone()))
                 })
                 .collect(),
             // keyed by the lowered spelling the uses carry, naming the definition the `<-`

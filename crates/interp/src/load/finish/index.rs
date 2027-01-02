@@ -11,7 +11,9 @@ use warpspec_sema::shadow::STANDARD;
 use warpspec_syntax::lower::{self, Ast, Def};
 
 use super::super::passed_operators::PassedOperators;
-use super::super::{L, Loader, WrittenOp, bindings, collect_ast_names, unsupported};
+use super::super::{
+    L, Loader, WrittenOp, bindings, collect_ast_names, distinct_declarations, unsupported,
+};
 
 /// The definition a cfg substitution (`C <- D`) makes for the declared constant `C`: `D`'s
 /// invocation, which TLC computes anew at each use of `C`
@@ -378,7 +380,18 @@ impl<'a> Loader<'a> {
                 self.defs[app_idx] = new_def;
             }
         }
-        self.references = bindings.references(&self, &orig_index)?;
+        // a name found to read another definition than the loaded one is shared, and so is bound
+        // at each of its occurrences
+        self.references = loop {
+            let (references, misread) = bindings.references(&self, &orig_index)?;
+            if misread.is_empty() {
+                break references;
+            }
+            (self.ambiguous).extend(misread.into_iter().map(|n| {
+                let why = distinct_declarations(&n);
+                (n, why)
+            }));
+        };
         PassedOperators::rewrite(&mut self)?;
         let const_names = self.const_names();
         let (fresh_scopes, specials) = self.fresh_scopes();

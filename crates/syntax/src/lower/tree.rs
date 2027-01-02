@@ -2,7 +2,7 @@
 
 use super::name::{Intrinsic, Name, Site};
 use crate::diag::Range;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A lowered expression
@@ -158,17 +158,84 @@ pub struct Def {
     pub body: Ast,
     /// Whether this definition had a matching `RECURSIVE` declaration (`OpDefNode.getInRecursive`)
     pub in_recursive: bool,
-    /// Original `(module, name)` when expanded from an `INSTANCE`, preserved across rewrites so
-    /// Java module overrides still bind inside `LET` instances
-    pub origin: Option<(String, String)>,
+    /// What an INSTANCE copied it from, where one made it. It stays with the definition as its
+    /// name and body are rewritten: a module can hold several definitions of one name
+    pub origin: Option<Arc<CopyOrigin>>,
     /// Instance provenance, retained when names or bodies are rewritten
     pub instance: InstanceRole,
+}
+
+/// What the copy of a definition an INSTANCE made stands for
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyOrigin {
+    /// The module that wrote the definition, which a cfg override scoped `<-[M]` names
+    pub module: String,
+    /// Its name there
+    pub name: String,
+    /// The module whose bare INSTANCE made the copy a declaration of its own, directly or
+    /// through a named instance of a module holding it, which a cfg override scoped `<-[M]` to
+    /// that module reaches
+    pub copied_by: Option<String>,
+    /// The modules whose bare INSTANCE with substitutions wrapped its body in a body of its
+    /// own, innermost first, which a cfg override scoped `<-[M]` to such a module sets apart
+    /// from the body it wraps. A bare INSTANCE without substitutions shares the body it copies
+    pub wrapped_by: Vec<String>,
+    /// Whether a named INSTANCE (`I == INSTANCE M`) made it, `I!Op`, a declaration of its own:
+    /// a cfg override scoped `<-[M]` replaces the body it shares with M's `Op`, and so reaches
+    /// it, while an unscoped one, set on the root's declaration, does not
+    pub named: bool,
+    /// Each name its body reads that stands for the declaration of the module that wrote the
+    /// body, not for the copy of it the INSTANCE made: SANY points a copied body at the
+    /// declarations its own module sees, so a cfg override set on the root's declaration
+    /// reaches `I!F`'s reference to `G` exactly when that declaration is the one `F` was
+    /// written against
+    pub reads: Vec<InternalRef>,
+}
+
+impl CopyOrigin {
+    /// A copy of what `module` wrote as `name`, before any INSTANCE sets it apart
+    pub fn of(module: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            module: module.into(),
+            name: name.into(),
+            copied_by: None,
+            wrapped_by: Vec::new(),
+            named: false,
+            reads: Vec::new(),
+        }
+    }
+
+    /// The declaration the name `n` of the copy's body stands for, where its module wrote one
+    pub fn read(&self, n: &str) -> Option<&InternalRef> {
+        self.reads.iter().find(|r| r.names == n)
+    }
 }
 
 impl Def {
     /// Whether TLC wraps this definition's body in a `SubstInNode`
     pub fn is_wrapped(&self) -> bool {
         self.instance.is_wrapped()
+    }
+
+    /// The same definition with the body `body`
+    pub fn with_body(&self, body: Ast) -> Self {
+        Self {
+            name: self.name.clone(),
+            params: self.params.clone(),
+            op_arity: self.op_arity.clone(),
+            body,
+            in_recursive: self.in_recursive,
+            origin: self.origin.clone(),
+            instance: self.instance,
+        }
+    }
+
+    /// The same definition, as an INSTANCE's copy that stands for `origin`
+    pub fn copied_from(&self, origin: CopyOrigin) -> Self {
+        Self {
+            origin: Some(Arc::new(origin)),
+            ..self.with_body(self.body.clone())
+        }
     }
 }
 
@@ -270,38 +337,13 @@ pub struct Module {
     pub instance_offsets: Vec<usize>,
     /// The declarations in source order
     pub decls: Vec<Decl>,
-    /// For a definition brought in by [`expand`]: the module that defines it and its name
-    /// there, which a cfg override scoped `<-[M]` names; empty after [`lower`]
-    pub origins: HashMap<String, (String, String)>,
-    /// For a definition a bare INSTANCE copied, directly or through a named instance of a
-    /// module holding the copy: the module whose bare INSTANCE made the copy, which a cfg
-    /// override scoped `<-[M]` to that module reaches; empty after [`lower`]
-    pub copied_by: HashMap<String, String>,
-    /// For a definition INSTANCE copies brought in: the modules whose bare INSTANCE with
-    /// substitutions wrapped its body in a body of its own, innermost first, which a cfg
-    /// override scoped `<-[M]` to such a module sets apart from the body it wraps; a bare
-    /// INSTANCE without substitutions shares the body it copies; empty after [`lower`]
-    pub wrapped_by: HashMap<String, Vec<String>>,
-    /// The definitions a named INSTANCE (`I == INSTANCE M`) copied in, `I!Op`, each a
-    /// declaration of its own: a cfg override scoped `<-[M]` replaces the body it shares with
-    /// M's `Op`, and so reaches it, while an unscoped one, set on the root's declaration,
-    /// does not; empty after [`lower`]
-    pub named_copies: HashSet<String>,
-    /// Each name an INSTANCE copy's body reads that stands for the declaration of the module
-    /// that wrote the body, not for the copy of it the INSTANCE made: SANY points a copied
-    /// body at the declarations its own module sees, so a cfg override set on the root's
-    /// declaration reaches `I!F`'s reference to `G` exactly when that declaration is the one
-    /// `F` was written against; empty after [`lower`]
-    pub internal_refs: Vec<InternalRef>,
     /// The modules nested in this one, in order, each lowered on its own
     pub inner: Vec<Module>,
 }
 
-/// A name an INSTANCE copy's body reads, and the declaration it stands for ([`Module::internal_refs`])
+/// A name an INSTANCE copy's body reads, and the declaration it stands for ([`CopyOrigin::reads`])
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InternalRef {
-    /// The copy whose body reads the name
-    pub def: String,
     /// The name the body reads, the copy of the declaration in this module
     pub names: String,
     /// The module that wrote the declaration the name stands for

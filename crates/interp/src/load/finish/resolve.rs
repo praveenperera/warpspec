@@ -381,7 +381,7 @@ impl Loader<'_> {
             .defs
             .iter()
             .enumerate()
-            .filter(|(_, d)| self.dropped.iter().any(|(_, x)| mentions(&d.body, &x.name)))
+            .filter(|(_, d)| self.dropped.iter().any(|x| mentions(&d.body, &x.def.name)))
             .map(|(i, d)| {
                 let (om, on) = &self.origins[i];
                 (i, compile(d, om, on))
@@ -390,9 +390,9 @@ impl Loader<'_> {
         let dropped: Vec<(&Def, Option<Expr>)> = self
             .dropped
             .iter()
-            .map(|(mi, d)| {
-                let (om, on) = warpspec_sema::scoped::written_as(&self.modules[*mi], d);
-                (&**d, compile(d, &om, &on))
+            .map(|d| {
+                let (om, on) = &d.origin;
+                (&*d.def, compile(&d.def, om, on))
             })
             .collect();
         let mut hit = vec![false; ops.len()];
@@ -427,14 +427,14 @@ impl Loader<'_> {
                 break;
             }
         }
-        match self.dropped.iter().find(|(mi, d)| {
-            d.params.is_empty()
-                && shown.contains(d.name.as_str())
-                && !self.is_statement(&self.modules[*mi], d)
+        match self.dropped.iter().find(|d| {
+            d.def.params.is_empty()
+                && shown.contains(d.def.name.as_str())
+                && !self.is_statement(&self.modules[d.home], &d.def)
         }) {
-            Some((_, d)) => Err(unsupported(format!(
+            Some(d) => Err(unsupported(format!(
                 "{}, one of which may show what startup computes of it",
-                distinct_declarations(&d.name)
+                distinct_declarations(&d.def.name)
             ))),
             None => Ok(()),
         }

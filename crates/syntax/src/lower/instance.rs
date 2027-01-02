@@ -30,27 +30,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
-    Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, Name, Origin, PathEl, Site,
+    Ast, Bound, CopyOrigin, Def, Instance, InstanceRole, InternalRef, Module, Name, Origin, PathEl,
+    Site,
 };
 
 /// The definitions and assumptions an instance brings into the instantiating module
 #[derive(Debug)]
 pub struct Expanded {
-    /// The substitutions' definitions `I!__sub_x`, then each renamed definition of the group
+    /// The substitutions' definitions `I!__sub_x`, then each renamed definition of the group,
+    /// each of which carries its [`CopyOrigin`]
     pub defs: Vec<Arc<Def>>,
     /// The group's assumptions, renamed
     pub assumes: Vec<Ast>,
-    /// Each renamed definition: its new name, then its module of origin and its name there
-    pub origins: Vec<(String, (String, String))>,
-    /// Each renamed definition that is a bare INSTANCE's copy in its module: its new name,
-    /// then the module that made the copy
-    pub copied_by: Vec<(String, String)>,
-    /// Each renamed definition whose body a substituting bare INSTANCE wrapped: its new name,
-    /// then those modules, innermost first
-    pub wrapped_by: Vec<(String, Vec<String>)>,
-    /// The names the renamed definitions read that stand for the group's own declarations,
-    /// under their new names ([`Module::internal_refs`])
-    pub internal_refs: Vec<InternalRef>,
 }
 
 struct Rewrite {
@@ -100,7 +91,7 @@ impl Rewrite {
         d: &Def,
         bound: &mut Vec<String>,
         name: String,
-        origin: Option<(String, String)>,
+        origin: Option<Arc<CopyOrigin>>,
         instance: InstanceRole,
     ) -> Arc<Def> {
         let n = bound.len();
@@ -439,69 +430,42 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         current: RefCell::new(String::new()),
         reads: RefCell::new(HashSet::new()),
     };
-    let mut origins = Vec::new();
-    let mut copied_by = Vec::new();
-    let mut wrapped_by = Vec::new();
-    let mut internal_refs = Vec::new();
     for m in group {
         for d in &m.defs {
             *rw.current.borrow_mut() = d.name.clone();
             rw.reads.borrow_mut().clear();
             let name = format!("{prefix}{}", d.name);
-            let origin = m
-                .origins
-                .get(&d.name)
-                .cloned()
-                .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
-            origins.push((name.clone(), origin.clone()));
-            if let Some(by) = m.copied_by.get(&d.name) {
-                copied_by.push((name.clone(), by.clone()));
-            }
-            if let Some(by) = m.wrapped_by.get(&d.name) {
-                wrapped_by.push((name.clone(), by.clone()));
-            }
             let role = if declared.is_empty() || d.instance == InstanceRole::Substitution {
                 d.instance
             } else {
                 InstanceRole::SubstitutedCopy
             };
-            defs.push(rw.def(d, &mut Vec::new(), name.clone(), Some(origin), role));
+            let copy = rw.def(d, &mut Vec::new(), name.clone(), None, role);
+            let mut origin = match &d.origin {
+                Some(copied) => CopyOrigin {
+                    named: false,
+                    reads: Vec::new(),
+                    ..(**copied).clone()
+                },
+                None => CopyOrigin::of(m.name.as_str(), d.name.as_str()),
+            };
             let mut reads: Vec<String> = rw.reads.borrow_mut().drain().collect();
             reads.sort();
             for n in reads {
-                // a copy the group's module made reads that module's declarations already,
-                // as the module recorded; a named copy it reads is a declaration of its own
-                if let Some(r) = m
-                    .internal_refs
-                    .iter()
-                    .find(|r| r.def == d.name && r.names == n)
-                {
-                    internal_refs.push(InternalRef {
-                        def: name.clone(),
-                        names: format!("{prefix}{n}"),
-                        ..r.clone()
-                    });
-                    continue;
-                }
-                let Some(gm) = group.iter().find(|g| g.defs.iter().any(|x| x.name == n)) else {
-                    continue;
+                // a copy the group's module made reads the declarations it recorded
+                let read = match d.origin.as_ref().and_then(|copied| copied.read(&n)) {
+                    Some(r) => r.clone(),
+                    None => match declaration_read(group, m, &n) {
+                        Some(r) => r,
+                        None => continue,
+                    },
                 };
-                if gm.named_copies.contains(&n) {
-                    continue;
-                }
-                let (module, written) = gm
-                    .origins
-                    .get(&n)
-                    .cloned()
-                    .unwrap_or_else(|| (gm.name.clone(), n.clone()));
-                internal_refs.push(InternalRef {
-                    def: name.clone(),
+                origin.reads.push(InternalRef {
                     names: format!("{prefix}{n}"),
-                    module,
-                    name: written,
-                    copied_by: gm.copied_by.get(&n).cloned(),
+                    ..read
                 });
             }
+            defs.push(Arc::new(copy.copied_from(origin)));
         }
     }
     *rw.current.borrow_mut() = "an ASSUME".to_owned();
@@ -516,13 +480,27 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             inst.module
         ));
     }
-    Ok(Expanded {
-        defs,
-        assumes,
-        origins,
+    Ok(Expanded { defs, assumes })
+}
+
+/// The declaration a definition of `m` reads as `n` in `group`, none where no module of it
+/// defines one. A module's own definition of a name stands before those its INSTANCEs copied
+fn declaration_read(group: &[Module], m: &Module, n: &str) -> Option<InternalRef> {
+    let defines = |g: &&Module| g.defs.iter().any(|x| x.name == n);
+    let home = Some(m)
+        .filter(defines)
+        .or_else(|| group.iter().find(defines))?;
+    let read = home.defs.iter().find(|x| x.name == n)?;
+    let (module, name, copied_by) = match &read.origin {
+        Some(copied) if !copied.named => (&copied.module, &copied.name, copied.copied_by.clone()),
+        // the copy a named INSTANCE made is a declaration of the module that holds it
+        Some(_) | None => (&home.name, &read.name, None),
+    };
+    Some(InternalRef {
+        names: n.to_owned(),
+        module: module.clone(),
+        name: name.clone(),
         copied_by,
-        wrapped_by,
-        internal_refs,
     })
 }
 

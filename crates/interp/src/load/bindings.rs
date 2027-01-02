@@ -1,7 +1,7 @@
 //! Bind the names that cfg processing can change to the declaration SANY selects for each
 //! occurrence, preserving the writer across expansion
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use hashbrown::HashTable;
@@ -17,6 +17,7 @@ use warpspec_sema::scopes::Scopes;
 use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, QualifiedName};
 use warpspec_syntax::resolved::DeclKey;
 
+use super::repeats::CfgUse;
 use super::{ConfigFault, L, Loader, config, refused_reference, unsupported, value_err};
 use crate::error::{Fault, R};
 use crate::value::{Dom, Items, Value};
@@ -77,6 +78,20 @@ impl<'a> Bindings<'a> {
         self.cfg_names.contains(name)
     }
 
+    /// What the cfg does to the name `name`
+    pub(super) fn cfg_use(&self, name: &str) -> CfgUse {
+        let replaces_body = self
+            .plan
+            .bodies()
+            .iter()
+            .any(|(_, b)| b.source() != BodySource::Java && lowered(b.name()) == name);
+        match (replaces_body, self.affects(name)) {
+            (true, _) => CfgUse::Body,
+            (false, true) => CfgUse::Declaration,
+            (false, false) => CfgUse::Unbound,
+        }
+    }
+
     /// Give implicit arguments the same caller-owned substitution site as explicit WITH
     pub(super) fn implicit(&self, inst: &mut Instance, group: &[Module]) {
         for m in group {
@@ -121,12 +136,13 @@ impl<'a> Bindings<'a> {
 
     /// Binds every name occurrence of the loaded definitions and ASSUMEs to what the plan's
     /// lookup of it where it is written means, wherever a cfg binding or a Java method
-    /// changes what its module wrote
+    /// changes what its module wrote, with the names some occurrence reads another definition
+    /// of than the loaded one
     pub(super) fn references(
         &self,
         loader: &Loader<'_>,
         written: &HashMap<String, OpId>,
-    ) -> L<References> {
+    ) -> L<(References, BTreeSet<String>)> {
         let mut sites = Sites {
             bindings: self,
             loader,
@@ -140,6 +156,7 @@ impl<'a> Bindings<'a> {
             ),
             internal: HashMap::new(),
             lets: Vec::new(),
+            misread: BTreeSet::new(),
         };
         for name in &self.cfg_names {
             sites.refs.require_bound(name);
@@ -154,16 +171,12 @@ impl<'a> Bindings<'a> {
                 .map_or(i, |id| id.index());
             // java helpers share the original Arc and compile with empty references
             // only a cfg copy owns a new tree that needs its source's internal edges
-            let Some(home) = loader.homes[source] else {
+            if loader.homes[source].is_none() {
                 continue;
-            };
-            let def = &loader.defs[source].name;
-            for edge in loader.modules[home]
-                .internal_refs
-                .iter()
-                .filter(|r| r.def == *def)
-            {
-                sites.internal.insert(&edge.names, edge);
+            }
+            if let Some(copied) = &loader.defs[source].origin {
+                let edges = copied.reads.iter().map(|r| (r.names.as_str(), r));
+                sites.internal.extend(edges);
             }
             sites.visit(owner, &d.body)?;
             sites.internal.clear();
@@ -173,7 +186,7 @@ impl<'a> Bindings<'a> {
                 sites.visit(&m.name, &a.expr)?;
             }
         }
-        Ok(sites.refs)
+        Ok((sites.refs, sites.misread))
     }
 }
 
@@ -186,6 +199,9 @@ struct Sites<'a> {
     /// The LET definitions around the occurrence, innermost last, each with whether it only
     /// passes on a constant left undefined
     lets: Vec<(String, bool)>,
+    /// The names that an occurrence reads another definition of than the loaded one, which the
+    /// loader does not know to be [shared](Loader::ambiguous)
+    misread: BTreeSet<String>,
 }
 
 impl<'a> Sites<'a> {
@@ -193,13 +209,13 @@ impl<'a> Sites<'a> {
         if let Ast::Let(defs, body) = a {
             let around = self.lets.len();
             for d in defs {
-                let from = d.origin.as_ref().map_or(owner, |(m, _)| m.as_str());
+                let from = d.origin.as_ref().map_or(owner, |from| from.module.as_str());
                 let undefined =
                     lower::passed_operator(d).is_some_and(|g| self.reads_undefined(from, g));
                 self.lets.push((d.name.clone(), undefined));
             }
             for d in defs {
-                let from = d.origin.as_ref().map_or(owner, |(m, _)| m.as_str());
+                let from = d.origin.as_ref().map_or(owner, |from| from.module.as_str());
                 self.visit(from, &d.body)?;
             }
             self.visit(owner, body)?;
@@ -257,10 +273,13 @@ impl<'a> Sites<'a> {
         if let Some((_, undefined)) = self.lets.iter().rev().find(|(n, _)| n == name) {
             return *undefined;
         }
-        if self.loader.ambiguous.contains_key(name) {
-            return false;
-        }
-        self.written.get(name).is_some_and(|id| {
+        let read = match self.loader.ambiguous.contains_key(name) {
+            true => (plan.symbol(module, original))
+                .and_then(|s| s.written())
+                .and_then(|(m, n)| self.loader.kept(name, m, n)),
+            false => self.written.get(name).copied(),
+        };
+        read.is_some_and(|id| {
             let from = &self.loader.origins[id.index()].0;
             lower::passed_operator(&self.loader.defs[id.index()])
                 .is_some_and(|g| g != name && self.reads_undefined(from, g))
@@ -293,14 +312,21 @@ impl<'a> Sites<'a> {
             {
                 return self.bind_written(owner, name, resolution);
             }
+            Source::Written if let Some(id) = self.kept_among_distinct(name, resolution) => {
+                return self.bind_to(name, resolution, Target::Operator(id));
+            }
             Source::Builtin | Source::Written | Source::Nothing
                 if self.spelled_like(name, original, |n| self.refs.requires_seen(n)) =>
             {
                 return self.refs.read_as_written(name).map_err(refused_reference);
             }
-            Source::Builtin | Source::Written | Source::Nothing => {
+            Source::Written => {
+                if self.misreads(name, resolution) {
+                    self.misread.insert(name.to_string());
+                }
                 return Ok(());
             }
+            Source::Builtin | Source::Nothing => return Ok(()),
         };
         let target = match (resolution.meaning, rebound) {
             // a Java method TLC binds to a standard module's body is the module's own
@@ -316,6 +342,8 @@ impl<'a> Sites<'a> {
             && let Some(arity) = scopes.arity(Some(&edge.module), &edge.name)
             && self.loader.defs[copied.index()].params.len() != arity
             && rebound
+            // a value stands for the whole application, whatever arguments it passes
+            && !matches!(target, Target::Value(_))
         {
             return Err(unsupported(format!(
                 "parameterized instance changes the arguments to {name} in {owner}"
@@ -372,12 +400,8 @@ impl<'a> Sites<'a> {
                 Target::Native(bi, k)
             }
             Some((m, n)) if let Some(&id) = self.written.get(name.as_str()) => {
-                let (module, original) = &self.loader.origins[id.index()];
-                if module != m || original != n || self.loader.ambiguous.contains_key(name.as_str())
-                {
-                    return Err(missing());
-                }
-                Target::Operator(id)
+                let kept = self.loader.kept(name, m, n).filter(|kept| *kept == id);
+                Target::Operator(kept.ok_or_else(missing)?)
             }
             _ => {
                 return self
@@ -386,6 +410,39 @@ impl<'a> Sites<'a> {
                     .map_err(refused_reference);
             }
         };
+        self.bind_to(name, r, target)
+    }
+
+    /// The loaded definition the occurrence `name`, which several distinct declarations share,
+    /// reads as its module wrote it. None leaves the occurrence to the resolver, which refuses
+    /// a shared name where the definition using it is reached
+    fn kept_among_distinct(&self, name: &str, r: Resolution) -> Option<OpId> {
+        let Meaning::Own(key) = r.meaning else {
+            return None;
+        };
+        let (m, n) = self.bindings.plan.declaration(key).written()?;
+        (self.loader.ambiguous.contains_key(name))
+            .then(|| self.loader.kept(name, m, n))
+            .flatten()
+    }
+
+    /// Whether the definition loaded under `name` is not the one the occurrence `name` reads,
+    /// unless a frame around it binds the name
+    fn misreads(&self, name: &str, r: Resolution) -> bool {
+        let Meaning::Own(key) = r.meaning else {
+            return false;
+        };
+        let Some((m, n)) = self.bindings.plan.declaration(key).written() else {
+            return false;
+        };
+        !self.bindings.scopes.standard_module(m)
+            && self.loader.index.contains_key(name)
+            && !self.loader.ambiguous.contains_key(name)
+            && self.loader.kept(name, m, n).is_none()
+    }
+
+    /// Records that `target` computes the declaration the occurrence `name` reads as written
+    fn bind_to(&mut self, name: &Name, r: Resolution, target: Target) -> L<()> {
         self.refs
             .bind(
                 name,
@@ -437,6 +494,20 @@ fn builtin(name: &str) -> Option<(BuiltinId, usize)> {
 }
 
 impl Loader<'_> {
+    /// The definition loaded under `name`, where it computes what `module` wrote as `original`.
+    /// An INSTANCE can copy one declaration several times, so each loaded copy must agree
+    pub(super) fn kept(&self, name: &str, module: &str, original: &str) -> Option<OpId> {
+        let is_read = |(m, x): &(String, String)| m == module && x == original;
+        let id = *self.index.get(name)?;
+        let mut copies = (self.dropped.iter())
+            .filter(|d| d.def.name == name && is_read(&d.origin))
+            .peekable();
+        let loaded = is_read(&self.origins[id.index()])
+            || copies.peek().is_some()
+            || (self.alike).contains(&(name.into(), (module.into(), original.into())));
+        (loaded && copies.all(|d| d.same_as_written)).then_some(id)
+    }
+
     /// Find the loaded implementation of a Java method, including named copies
     fn native_definition(&self, id: JavaOverride, site: &str) -> Option<OpId> {
         let op = id.operator();

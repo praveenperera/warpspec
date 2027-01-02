@@ -59,6 +59,17 @@ P == ~<>(x = 2 /\ <>(x \in {0, 1}))
 
 TLC always reports that `P` is violated (exit 12, 6 states generated, 3 distinct). The trace is 0, 2, 1 with `-fp 0` and 0, 2, 0 with `-fp 3`. Both are behaviors of the model that violate `P`. Verdict, exit code and counts must match TLC, and WarpSpec may report any valid witness.
 
+## Several operators of one name
+
+A module can hold more than one operator of a name, such as its own `K` beside the `K` that a bare `INSTANCE Z` copies in. SANY warns and points each use at the declaration its own module reads. A cfg override such as `K <-[Z] Ten` therefore changes what Z's definitions read and leaves the module's own alone. WarpSpec follows the same rule, and refuses these cases with exit 1 and no answer:
+
+| Case | TLC | WarpSpec |
+|---|---|---|
+| A definition reads an operator other than the one the loaded modules keep for its name, and the two differ in text or in what they read, as in `Inc(n) == n + 2` beside an `INSTANCE Z` whose `Step(n) == Inc(n)` reads Z's own `Inc(n) == n + 1` | Reads Z's `Inc`. | Refuse where a check reaches such a use, since the loaded modules share one namespace. Two operators that differ only because the cfg overrides one of them stay supported. |
+| A parameterized `I(c) == INSTANCE W` where `W` itself holds two operators of one name | Reads W's own. | Refuse a use of `I(c)!Op`, as the instance is not expanded. An instance without parameters is supported. |
+| `F <-[Z] Op`, or a table `F(1) = [Z]v`, read by the definitions of a parameterized `Q(c) == INSTANCE Z` | Applies `Op` to the arguments written in Z. | Refuse where a loaded definition reads it. A value, `F = [Z]v`, is supported, as it stands for the whole application. |
+| Two constant definitions of one name that print, draw a random value, or make a string at startup, such as `K == PrintT(1)` in both modules | Computes each at startup, so the print appears once for each definition. | Refuse at startup, as only one is computed. Repeated definitions without such an effect are supported. |
+
 ## CommunityModules predicates
 
 The compiled backends check `IsInjective` when they can prove that comparing images is safe

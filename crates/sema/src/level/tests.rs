@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use warpspec_syntax::lower::{Ast, Def, Name};
+use warpspec_syntax::lower::{Ast, CopyOrigin, Def, Name};
 
 use LevelSemantics::{SanyLexical, TlcBound};
 
@@ -808,7 +808,7 @@ fn let_frame_visibility_handles_recursion_function_app_and_shadowing() {
             Box::new(id("I!J!Val")),
         ),
         in_recursive: false,
-        origin: Some(("Mid".into(), "Arg".into())),
+        origin: Some(Arc::new(CopyOrigin::of("Mid", "Arg"))),
         instance: warpspec_syntax::lower::InstanceRole::Plain,
     });
     let nested_val_origin = Arc::new(Def {
@@ -817,7 +817,7 @@ fn let_frame_visibility_handles_recursion_function_app_and_shadowing() {
         op_arity: vec![],
         body: id("x"),
         in_recursive: false,
-        origin: Some(("Leaf".into(), "Val".into())),
+        origin: Some(Arc::new(CopyOrigin::of("Leaf", "Val"))),
         instance: warpspec_syntax::lower::InstanceRole::Plain,
     });
     let nested_val_sub = Arc::new(Def {
