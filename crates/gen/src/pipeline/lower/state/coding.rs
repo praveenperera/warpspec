@@ -9,11 +9,12 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::compare::eq;
 use super::super::mask;
-use super::super::rep::{Keys, Kind, MAX_UNIVERSE, Rep, Universes};
+use super::super::rep::{Keys, Kind, Rep, Universes};
 use super::super::stop::{LR, bug, carry};
 use super::super::walk::u64v;
 use super::Field;
 use super::plan::distinct;
+use crate::pipeline::schema::WORD_MEMBERS;
 
 /// An enumeration's values: at least one, no two equal, so each index names one value
 #[derive(Clone, Debug)]
@@ -79,6 +80,11 @@ pub(super) fn bit_words(rep: &Rep, u: &Universes) -> usize {
 /// The position of the key `v` among the keys of `k`, which the layout check proved it has
 pub(super) fn key_position(u: &Universes, k: Keys, v: &CanonValue) -> LR<usize> {
     placed(u.key_index(k, v), v)
+}
+
+/// [`key_position`] of each of `keys`
+pub(super) fn key_positions(u: &Universes, k: Keys, keys: &[CanonValue]) -> LR<Vec<usize>> {
+    keys.iter().map(|v| key_position(u, k, v)).collect()
 }
 
 pub(super) fn placed(at: Option<usize>, v: &CanonValue) -> LR<usize> {
@@ -199,18 +205,8 @@ pub(super) fn unmatched<T>() -> LR<T> {
     bug("a layout part used in a form the check proved it agrees with")
 }
 
-/// Expand a small closed domain in the layout's canonical order
-pub fn expand_mask(
-    b: &mut BlockBuilder<'_, '_>,
-    mask: StagedVal,
-    universe: &[CanonValue],
-    rep: &Rep,
-    u: &Universes,
-) -> LR<StagedVal> {
-    expand_words(b, &[mask], universe, rep, u)
-}
-
-pub(super) fn expand_words(
+/// The members of `universe` whose bits are set in `words`, listed in its order
+pub(in crate::pipeline::lower) fn expand_words(
     b: &mut BlockBuilder<'_, '_>,
     words: &[StagedVal],
     universe: &[CanonValue],
@@ -220,15 +216,15 @@ pub(super) fn expand_words(
     let Rep::Members(elem, cap) = rep else {
         return unmatched();
     };
-    if universe.len() > *cap as usize || universe.len().div_ceil(MAX_UNIVERSE) > words.len() {
+    if universe.len() > *cap as usize || universe.len().div_ceil(WORD_MEMBERS) > words.len() {
         return bug("mask wider than its temporary");
     }
     let out = b.let_val("ordered", rep.zero(u)?)?;
     for (j, x) in universe.iter().enumerate() {
         let v = konst(elem, x, u)?;
-        let live = words[j / MAX_UNIVERSE]
+        let live = words[j / WORD_MEMBERS]
             .clone()
-            .bit_and(StagedVal::u64(1u64 << (j % MAX_UNIVERSE)))?
+            .bit_and(StagedVal::u64(1u64 << (j % WORD_MEMBERS)))?
             .ne(StagedVal::u64(0))?;
         b.if_then(live, |b| {
             let n = out.get().field(0)?;
@@ -246,7 +242,7 @@ pub(super) fn encode_mask(
     elem: &Rep,
     u: &Universes,
 ) -> LR<StagedVal> {
-    if universe.len() > MAX_UNIVERSE {
+    if universe.len() > WORD_MEMBERS {
         return bug("a bitset word holds too many members");
     }
     let mask = b.let_val("bits", StagedVal::u64(0))?;

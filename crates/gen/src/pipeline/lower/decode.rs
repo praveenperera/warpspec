@@ -293,7 +293,7 @@ impl Decoder<'_, '_> {
                             .collect(),
                         val,
                     },
-                    chunks: vec![pos(*present)?],
+                    chunks: present.iter().map(|l| pos(Some(*l))).collect::<LR<_>>()?,
                     vals,
                 })
             }
@@ -728,7 +728,8 @@ impl Visit<'_> {
     fn function(&self, b: &mut BlockBuilder<'_, '_>, x: StagedVal, k: Keys, r: &Rep) -> LR<()> {
         let u = self.l.u;
         let keys = u.keys(k);
-        let mask = b.let_val("keys", x.clone().field(0)?)?;
+        let present = u.present(k);
+        let held = b.share("keys", x.clone().field(0)?)?;
         let range = b.let_val("range", x.field(1)?)?;
         let elem = |j: usize| -> LR<StagedVal> { Ok(range.get().index(u64v(j as u64))?) };
         // the universe positions of 1, 2, ... while each is in the universe
@@ -739,16 +740,19 @@ impl Visit<'_> {
             Keys::Scalar(Kind::Bool | Kind::Str | Kind::Model | Kind::Symbol)
             | Keys::Compound(_) => Vec::new(),
         };
-        let mut seq = mask.get().eq(u64v(0))?;
-        let mut prefix = 0u64;
-        for &g in &ones {
-            prefix |= 1 << g;
-            seq = seq.or(mask.get().eq(u64v(prefix))?)?;
+        // the keys are `1..n` for some `n` where each of them is followed by no gap and no other
+        // key is present
+        let mut seq = present.within(&held, ones.iter().copied())?;
+        for pair in ones.windows(2) {
+            let (before, after) = (u64v(pair[0] as u64), u64v(pair[1] as u64));
+            let gap = (present.has(held.clone(), &before)?.logical_not()?)
+                .and(present.has(held.clone(), &after)?)?;
+            seq = b.share("sequence", seq.and(gap.logical_not()?)?)?;
         }
         let as_seq = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
             Self::open(b, warpspec_abi::KIND_SEQ)?;
             for &g in &ones {
-                let on = Self::bit(&mask.get(), g)?;
+                let on = present.has(held.clone(), &u64v(g as u64))?;
                 let v = elem(g)?;
                 carry(|held| b.if_then(on, |b| held.hold(self.rep(b, v, r))))?;
             }
@@ -764,7 +768,7 @@ impl Visit<'_> {
                 },
             )?;
             for (j, key) in keys.iter().enumerate() {
-                let on = Self::bit(&mask.get(), j)?;
+                let on = present.has(held.clone(), &u64v(j as u64))?;
                 let v = elem(j)?;
                 carry(|held| {
                     b.if_then(on, |b| {
@@ -781,21 +785,17 @@ impl Visit<'_> {
             Self::close(b)
         };
         let named = k == Keys::Scalar(Kind::Str);
-        let non_name_mask: u64 = if named {
-            keys.iter()
-                .enumerate()
-                .filter(|(_, key)| !is_name(&atom_text(key)))
-                .fold(0u64, |acc, (j, _)| acc | (1u64 << j))
-        } else {
-            0
-        };
+        let names: Vec<usize> = (keys.iter().enumerate())
+            .filter(|(_, key)| named && is_name(&atom_text(key)))
+            .map(|(j, _)| j)
+            .collect();
         let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
             if !named {
                 emit_keyed(b, false)
-            } else if non_name_mask == 0 {
+            } else if names.len() == keys.len() {
                 emit_keyed(b, true)
             } else {
-                let all_names = mask.get().bit_and(u64v(non_name_mask))?.eq(u64v(0))?;
+                let all_names = present.within(&held, names.iter().copied())?;
                 carry(|held| {
                     b.if_else(
                         all_names,

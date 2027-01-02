@@ -36,7 +36,8 @@ use super::walk::u64v;
 use crate::pipeline::control::Polling;
 use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
-pub use coding::{Entry, expand_mask};
+pub use coding::Entry;
+pub(super) use coding::expand_words;
 pub use plan::scalar_rep;
 
 /// One part of a variable's packed form
@@ -67,9 +68,10 @@ pub enum Field {
         keys: Vec<CanonValue>,
         range: Vec<Field>,
     },
-    /// One presence bit per key of `universe`, then the value at each, zero where absent
+    /// One presence bit per key of `universe`, 64 to a leaf, then the value at each, zero where
+    /// absent
     Map {
-        present: Option<Leaf>,
+        present: Vec<Leaf>,
         universe: Vec<CanonValue>,
         range: Vec<Field>,
     },
@@ -177,12 +179,11 @@ impl Field {
             Field::Tuple(fs) => fs.iter().try_for_each(|x| x.each_leaf(f)),
             Field::Record(fs) => fs.iter().try_for_each(|(_, x)| x.each_leaf(f)),
             Field::Fun { range, .. } => range.iter().try_for_each(|x| x.each_leaf(f)),
-            Field::Map {
-                present: n,
-                range: elems,
-                ..
+            Field::Map { present, range, .. } => {
+                present.iter().try_for_each(|l| f(*l))?;
+                range.iter().try_for_each(|x| x.each_leaf(f))
             }
-            | Field::Sparse { count: n, elems } => {
+            Field::Sparse { count: n, elems } => {
                 n.map_or(Ok(()), &mut *f)?;
                 elems.iter().try_for_each(|x| x.each_leaf(f))
             }
@@ -213,12 +214,10 @@ impl Field {
             Field::Tuple(fs) => fs.iter().map(Field::leaves).sum(),
             Field::Record(fs) => fs.iter().map(|(_, f)| f.leaves()).sum(),
             Field::Fun { range, .. } => range.iter().map(Field::leaves).sum(),
-            Field::Map {
-                present: n,
-                range: elems,
-                ..
+            Field::Map { present, range, .. } => {
+                present.len() + range.iter().map(Field::leaves).sum::<usize>()
             }
-            | Field::Sparse { count: n, elems } => {
+            Field::Sparse { count: n, elems } => {
                 usize::from(n.is_some()) + elems.iter().map(Field::leaves).sum::<usize>()
             }
             Field::Seq { len, elems } => {
@@ -252,7 +251,7 @@ impl Field {
                 range.iter().map(|f| f.effective_leaves(r, u)).sum()
             }
             (Field::Map { present, range, .. }, Rep::Fun(_, r)) => {
-                usize::from(present.is_some())
+                present.len()
                     + range
                         .iter()
                         .map(|f| f.effective_leaves(r, u))

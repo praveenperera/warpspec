@@ -124,14 +124,8 @@ fn fan_fill_spill_to_files_keeps_tlc_counts() {
 /// about 200 MiB past the plain search's peak
 #[test]
 fn a_wide_frontier_spills_within_a_byte_budget() {
-    // no compiled backend takes WideFan's function over 1,024 values, so twelve functions over
-    // 64 hold its states' width, and the interpreter answers WideFan itself
-    declined_then_answered(
-        "tests/specs/WideFan.tla",
-        ("generation", "a function over more than 64 values"),
-        0,
-        (20_001, 20_001, 2),
-    );
+    // twelve functions whose entries need 31 bits, beside WideFan's one of 1,024 keys, whose
+    // small entries take 2 KiB
     let vars: Vec<String> = (1..=12).map(|v| format!("v{v}")).collect();
     let init: String = vars
         .iter()
@@ -160,7 +154,7 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     let spec = spec.to_str().expect("utf-8");
     let dir = target().join("spill-wide");
     std::fs::create_dir_all(&dir).expect("spill dir");
-    let check = |extra: &[&str]| {
+    let check = |spec: &str, bytes: u64, extra: &[&str]| {
         let base = [
             "check",
             spec,
@@ -179,28 +173,32 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         let words = v["compile"]["state"]["words"]
             .as_u64()
             .expect("the state width");
-        assert!(words >= 384, "a state of 3 KiB: {v}");
+        assert!(8 * words >= bytes, "a state of {bytes} bytes: {v}");
         (v, peak)
     };
-    let (_, plain) = check(&[]);
-    let (spilled, peak) = check(&[
+    let dir_name = dir.to_str().expect("utf-8");
+    let spilling = [
         "--compact",
         "65536",
         "--spill",
-        dir.to_str().expect("utf-8"),
+        dir_name,
         "--spill-ram",
         "64K",
-    ]);
-    let index = &spilled["runner"]["index"];
-    assert_eq!(index["kind"], "spill", "{spilled}");
-    assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
-    // only Linux's resident set leaves out what the system has compressed or reclaimed late
-    if cfg!(target_os = "linux") {
-        assert!(
-            peak < plain + (160 << 20),
-            "spilled peak RSS {peak} beside the plain search's {plain}"
-        );
+    ];
+    for (spec, bytes) in [(spec, 3 << 10), ("tests/specs/WideFan.tla", 2 << 10)] {
+        let (_, plain) = check(spec, bytes, &[]);
+        let (spilled, peak) = check(spec, bytes, &spilling);
+        let index = &spilled["runner"]["index"];
+        assert_eq!(index["kind"], "spill", "{spilled}");
+        assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        // only Linux's resident set leaves out what the system has compressed or reclaimed late
+        if cfg!(target_os = "linux") {
+            assert!(
+                peak < plain + (160 << 20),
+                "spilled peak RSS {peak} beside the plain search's {plain}"
+            );
+        }
     }
 }
 
@@ -12665,10 +12663,10 @@ fn killing_warpspec_kills_its_runner() {
 
 /// A check of a model whose state, at `--int-bits 32`, is wider than the 512 words the model
 /// ABI's drivers take, so only the rustc runner runs it
-const WIDTH: [&str; 7] = [
+const PAST_WIDTH: [&str; 7] = [
     "check",
-    "tests/specs/Width.tla",
-    "tests/specs/Width.cfg",
+    "tests/specs/PastWidth.tla",
+    "tests/specs/PastWidth.cfg",
     "--cpu",
     "--int-bits",
     "32",
@@ -13420,11 +13418,11 @@ fn checks_run_without_cargo_on_path() {
 
     // both compiled CPU backends share the 512-word packed LIR state ABI, so a wider model
     // stops cleanly during generation on them, and the default backend interprets it
-    let out = check(&WIDTH);
+    let out = check(&PAST_WIDTH);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
-    let out = check(&[&WIDTH[..], &["--cpu-backend", "jit"]].concat());
+    let out = check(&[&PAST_WIDTH[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
@@ -13538,8 +13536,8 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert_eq!(v["result"], "ok", "{v}");
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
 
-    let wide = WIDTH;
-    // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
+    let wide = PAST_WIDTH;
+    // both jit and rustc share the single LIR lowering (max 512 state words), so a wider
     // model stops cleanly on each and falls back to the interpreter under auto
     for extra in [&["--cpu-backend", "rustc"], &["--cpu-backend", "jit"]] {
         let out = run(&[&wide[..], extra].concat());
@@ -13901,16 +13899,27 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     }
 }
 
-/// The compiled searches decline a function over more than 64 keys, and one whose state is
-/// past 512 words, with no part of an answer, and the default check gives TLC's
+/// Functions over 140, 1,024 and 1,030 keys, the last of which decides the violation, check on
+/// every CPU backend and by default to TLC's verdict, counts and trace
 #[test]
-fn a_function_too_wide_to_compile_is_answered_as_tlc() {
+fn a_function_over_64_keys_runs_on_every_backend_as_tlc() {
+    for backend in ["jit", "rustc", "interp", "auto", AUTO_COLD] {
+        let spec = ["tests/specs/Width.tla", "tests/specs/Width.cfg"];
+        let flags = [
+            "--int-bits",
+            "32",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        let v = json(&run(&[&["check"], &spec[..], &flags].concat()));
+        assert_eq!(v["result"], "ok", "Width {backend}: {v}");
+        assert_eq!(counts(&v), (3, 3, 3), "Width {backend}: {v}");
+    }
     // TLC: Inv violated with x[1] = 2 and x[last] = 1 after 8 generated, 7 distinct, at depth
     // 4; and with no invariant 13 generated, 9 distinct, depth 5
-    for (spec, why, last) in [
-        ("WideTrace", "a function over more than 64 values", 139),
-        ("WideMax", "past the 512 a search holds", 1023),
-    ] {
+    for (spec, last) in [("WideTrace", 139), ("WideMax", 1023)] {
         let tla = format!("tests/specs/{spec}.tla");
         for (cfg, result, code, want) in [
             (spec.to_owned(), "violation", 12, (7, 8, 4)),
@@ -13918,22 +13927,13 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
         ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", &tla, &cfg, "--int-bits", "32", "--cpu", "--json"];
-            for backend in ["jit", "rustc"] {
-                let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
-                let v = json(&out);
-                assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{cfg} {backend}: {v}");
-                let message = v["error"]["message"].as_str().expect("a message");
-                assert!(message.contains(why), "{cfg} {backend}: {v}");
-                for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {cfg} {backend}: {v}");
-                }
-            }
-            for backend in ["auto", AUTO_COLD] {
+            for backend in ["jit", "rustc", "interp", "auto", AUTO_COLD] {
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
-                assert_eq!(v["cpu_backend"], "interp", "{cfg} {backend}: {v}");
+                if !matches!(backend, "auto" | AUTO_COLD) {
+                    assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}");
+                }
                 assert_eq!(v["result"], result, "{cfg} {backend}: {v}");
                 assert_eq!(counts(&v), want, "{cfg} {backend}: {v}");
                 let ends: Vec<(i64, i64)> = (v["trace"].as_array().into_iter().flatten())
@@ -13961,7 +13961,11 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     let cfg = spec.replace(".tla", "Ok.cfg");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("utf-8");
-    for backend in ["jit", "rustc"] {
+    let wide_max = ("tests/specs/WideMax.tla", "tests/specs/WideMaxOk.cfg");
+    for (backend, (spec, cfg)) in ["jit", "rustc"]
+        .into_iter()
+        .flat_map(|backend| [(&*spec, &*cfg), wide_max].map(|model| (backend, model)))
+    {
         for mode in [
             &["--compact", "16", "--slots", "128"][..],
             &[
@@ -13979,8 +13983,8 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
             let args = [
                 &[
                     "check",
-                    &spec,
-                    &cfg,
+                    spec,
+                    cfg,
                     "--cpu",
                     "--cpu-backend",
                     backend,
@@ -13994,10 +13998,13 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
             let out = run(&args);
             let v = json(&out);
             let model = v["model"].as_str().unwrap_or_default();
-            assert!(model.starts_with("512 words, "), "{backend} {mode:?}: {v}");
-            assert_eq!(out.status.code(), Some(0), "{backend} {mode:?}: {v}");
-            assert_eq!(v["cpu_backend"], backend, "{backend} {mode:?}: {v}");
-            assert_eq!(counts(&v), (9, 13, 5), "{backend} {mode:?}: {v}");
+            assert!(
+                spec == wide_max.0 || model.starts_with("512 words, "),
+                "{spec} {backend} {mode:?}: {v}"
+            );
+            assert_eq!(out.status.code(), Some(0), "{spec} {backend} {mode:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{spec} {backend} {mode:?}: {v}");
+            assert_eq!(counts(&v), (9, 13, 5), "{spec} {backend} {mode:?}: {v}");
         }
     }
 }
@@ -14007,7 +14014,7 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
 /// both refuse it before compiling anything
 #[test]
 fn a_model_past_the_abi_width_goes_to_the_interpreter() {
-    let args = WIDTH;
+    let args = PAST_WIDTH;
     let out = tier0(&args)
         .env("WARPSPEC_TIER0_MAX_STATES", "1")
         .output()

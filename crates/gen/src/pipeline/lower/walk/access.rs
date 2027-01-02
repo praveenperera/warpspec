@@ -221,7 +221,11 @@ impl<'m> Ctx<'m> {
         };
         let held = self.operand(f, &rep)?.field(0)?;
         let (found, at) = self.key_position(b, x, keys)?;
-        Ok(found.and(held.shift_right(at)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
+        // without a key there is no word to look in
+        if self.u().keys(keys).is_empty() {
+            return Ok(StagedVal::bool(false));
+        }
+        Ok(found.and(self.u().present(keys).has(held, &at)?)?)
     }
 
     /// Whether the variant record `f` of forms `rows` has the field `x` names
@@ -518,13 +522,8 @@ impl<'m> Ctx<'m> {
                 let (found, idx) = self.key_position(b, key, *kind)?;
                 let idx = b.share("index", idx)?;
                 let f = b.let_val("ex", fv)?;
-                let present = found.and(
-                    f.get()
-                        .field(0)?
-                        .shift_right(idx.clone())?
-                        .bit_and(u64v(1))?
-                        .ne(u64v(0))?,
-                )?;
+                let held = self.u().present(*kind).has(f.get().field(0)?, &idx)?;
+                let present = found.and(held)?;
                 let v = self.operand_in(b, value, r)?;
                 b.if_then(present, |b| b.assign(f.place().field(1)?.index(idx)?, v))?;
                 Ok(f.get())

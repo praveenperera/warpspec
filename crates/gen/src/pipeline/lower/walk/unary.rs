@@ -5,7 +5,7 @@ use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::CanonValue;
 
 use super::super::mask::{self, Bits};
-use super::super::state::expand_mask;
+use super::super::state::expand_words;
 
 use super::super::rep::{Keys, Rep, SetRep, index};
 use super::super::stop::{LR, bug};
@@ -121,8 +121,10 @@ impl Ctx<'_> {
             return bug("a function in another form");
         };
         let mask = self.operand(v, r)?.field(0)?;
+        let mask = b.share("keys", mask)?;
+        let held = u.present(k).bits(&mask)?;
         match (rep, k) {
-            (Rep::Members(..), _) => expand_mask(b, mask, u.keys(k), rep, u),
+            (Rep::Members(..), _) => expand_words(b, held.words(), u.keys(k), rep, u),
             (Rep::Mask(id), _) => {
                 let listed = u.universe(*id);
                 let mut pairs = Vec::new();
@@ -132,12 +134,12 @@ impl Ctx<'_> {
                     };
                     pairs.push((i, at));
                 }
-                let mask = b.share("keys", mask)?;
                 let count = mask::words(listed.len());
-                let words = mask::moved(&[mask], pairs.into_iter(), count)?;
+                let words = mask::moved(held.words(), pairs.into_iter(), count)?;
                 Ok(StagedVal::array(Ty::Int(Int::U64), words)?)
             }
-            (_, Keys::Scalar(_)) => Ok(mask),
+            (Rep::Set(_), Keys::Scalar(_)) => Ok(mask),
+            (_, Keys::Scalar(_)) => bug("a function's keys as a set of another form"),
             (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
         }
     }

@@ -26,9 +26,9 @@ use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
 
 use super::compare::Compared;
-use super::mask::{Universe, UniverseId, words};
+use super::mask::{Present, Universe, UniverseId, words};
 use crate::pipeline::core_ir::Sort;
-use crate::pipeline::schema::{AtomCounts, WORD_MEMBERS};
+use crate::pipeline::schema::AtomCounts;
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::DeclineReason;
 
@@ -39,22 +39,9 @@ pub(super) use meet::meet_rep;
 pub(super) use packed::bit_mask;
 pub use packed::{PackLayout, PackedElem, SeqPack};
 
-/// The most keys a represented function may have, or atoms a one-word set: one mask word
-pub const MAX_UNIVERSE: usize = WORD_MEMBERS;
-
 /// Index into [`Universes::packed_seqs`] naming one bit-packed sequence layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PackId(pub(super) u32);
-
-fn check_universe(len: usize) -> Result<(), DeclineReason> {
-    if len <= MAX_UNIVERSE {
-        Ok(())
-    } else {
-        Err(unsupported(format!(
-            "a function over more than {MAX_UNIVERSE} values of one kind"
-        )))
-    }
-}
 
 /// The kind of a scalar a set or function domain holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,6 +254,11 @@ impl Universes {
             }
             Keys::Compound(i) => &self.compounds[i].keys,
         }
+    }
+
+    /// How a function register over `k` tells which of those keys it has
+    pub(super) fn present(&self, k: Keys) -> Present {
+        Present::of(self.keys(k).len())
     }
 
     /// The position of `v` among the keys of `k`, none for a value no function over them has
@@ -515,7 +507,6 @@ impl Rep {
                 let k = u
                     .keys_of(dom)
                     .ok_or_else(|| unsupported(format!("a function on values of sort {dom:?}")))?;
-                check_universe(u.keys(k).len())?;
                 match k {
                     Keys::Scalar(_) => {}
                     // a key met at run time is compared with each of them in its own form
@@ -567,7 +558,7 @@ impl Rep {
             ),
             Rep::Record(fs) => Ty::Tuple(fs.iter().map(|(_, x)| x.ty(u)).collect()),
             Rep::Fun(k, r) => Ty::Tuple(vec![
-                Ty::Int(Int::U64),
+                u.present(*k).ty(),
                 Ty::Array(Box::new(r.ty(u)), (u.keys(*k).len() as u64).max(1)),
             ]),
             Rep::Members(e, cap) => Ty::Tuple(vec![
@@ -625,7 +616,7 @@ impl Rep {
                     .collect::<BuildResult<_>>()?,
             ),
             Rep::Fun(k, r) => StagedVal::tuple(vec![
-                StagedVal::u64(0),
+                u.present(*k).only(std::iter::empty())?,
                 StagedVal::fill(r.zero(u)?, (u.keys(*k).len() as u64).max(1)),
             ]),
             Rep::Members(e, cap) => StagedVal::tuple(vec![

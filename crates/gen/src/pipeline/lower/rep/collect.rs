@@ -9,10 +9,7 @@ use super::super::mask::{Universe, UniverseId};
 use super::bounds::ValInfo;
 use super::capacity::{Rooms, Transfer};
 use super::flow::{collect_bounds, visit_program};
-use super::{
-    CompoundKeys, Compounds, Kind, MAX_UNIVERSE, Rep, Universes, canonical, check_universe, index,
-    unsupported,
-};
+use super::{CompoundKeys, Compounds, Kind, Rep, Universes, canonical, index, unsupported};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::visit::{Seen, Use};
 use crate::pipeline::core_ir::{
@@ -289,7 +286,6 @@ impl Universes {
             .max()
             .unwrap_or(0);
         if !domain_seq_sorts.is_empty() {
-            check_universe(domain_seq_cap as usize)?;
             seen.extend(
                 (1..=domain_seq_cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))),
             );
@@ -401,9 +397,7 @@ impl Universes {
         for sort in &program.temps {
             match sort {
                 Sort::Function { dom, .. } => {
-                    if let Some(k) = u.keys_of(dom)
-                        && u.keys(k).len() <= MAX_UNIVERSE
-                    {
+                    if let Some(k) = u.keys_of(dom) {
                         let n = u.keys(k).len() as u32;
                         u.rooms.reserve_set(&Sort::Set(dom.clone()), n);
                     }

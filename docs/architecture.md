@@ -590,7 +590,7 @@ A variable, a record field, a tuple or sequence element or another function's va
 - At least one is neither a record nor a sequence, or `<<>>` occurs beside a record.
 - They have at most 64 keys between them, TLC can order the keys, and each value fits one packed leaf.
 
-A function whose domain never changes stores its values alone. Records of different fields and sequences of different lengths keep their own forms.
+A function whose domain never changes stores its values alone. In a compiled register it also holds which of its keys are present, one bit per key in 64-bit words. `Present` (`crates/gen/src/pipeline/lower/mask.rs`) owns those words: how many there are, and every read, update and comparison of them. Records of different fields and sequences of different lengths keep their own forms.
 
 Under `SYMMETRY`, whose permutations rename keys, a function whose domain changes is not stored as a map. The CPU backends hold it as an interned value behind a handle instead and still compile the check.
 

@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use warpspec_lir::build::{
-    BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedLocal, StagedVal, TypedVal,
+    BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedLocal, StagedPlace, StagedVal,
+    TypedVal,
 };
 use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
@@ -97,7 +98,7 @@ impl Rep {
                 rows.iter().for_each(|x| x.leaves(u, out));
             }
             Rep::Fun(k, r) => {
-                out.push(Leaf::Bits);
+                out.extend(vec![Leaf::Bits; u.present(*k).words()]);
                 (0..u.keys(*k).len()).for_each(|_| r.leaves(u, out));
             }
             Rep::Members(e, cap) => {
@@ -121,7 +122,7 @@ impl Rep {
             Rep::Tuple(xs) => xs.iter().map(|x| x.width(u)).sum(),
             Rep::Record(fs) => fs.iter().map(|(_, x)| x.width(u)).sum(),
             Rep::Variants(rows) => 1 + rows.iter().map(|x| x.width(u)).sum::<usize>(),
-            Rep::Fun(k, r) => 1 + u.keys(*k).len() * r.width(u),
+            Rep::Fun(k, r) => u.present(*k).words() + u.keys(*k).len() * r.width(u),
             Rep::Members(e, cap) => 1 + *cap as usize * e.width(u),
             Rep::Seq(e, spec) => match spec.pack {
                 Some(id) => u.seq_pack(id).leaf_count(),
@@ -236,7 +237,7 @@ impl Rep {
                     return Ok(false);
                 };
                 let (n, width) = (u.keys(*k).len(), r.width(u));
-                let mut mask = 0u64;
+                let mut held = Vec::new();
                 let mut vals = vec![0; n * width];
                 for (key, x) in graph {
                     let Some(i) = u.key_index(*k, &key) else {
@@ -246,10 +247,11 @@ impl Rep {
                     if !r.codes(&x, u, &mut part)? {
                         return Ok(false);
                     }
-                    mask |= 1 << i;
+                    held.push(i);
                     vals[i * width..(i + 1) * width].copy_from_slice(&part);
                 }
-                out.push(i128::from(mask));
+                let words = positions(held.into_iter(), u.present(*k).words());
+                out.extend(words.into_iter().map(i128::from));
                 out.append(&mut vals);
                 return Ok(true);
             }
@@ -299,7 +301,11 @@ impl Rep {
                 Ok(StagedVal::tuple(parts))
             }
             Rep::Fun(k, r) => {
-                let first = part(Leaf::Bits)?;
+                let present = u.present(*k);
+                let words = (0..present.words())
+                    .map(|_| part(Leaf::Bits))
+                    .collect::<BuildResult<_>>()?;
+                let first = present.held(words)?;
                 let n = u.keys(*k).len();
                 if n == 0 {
                     Ok(StagedVal::tuple(vec![
@@ -1007,21 +1013,148 @@ impl Bits {
     }
 }
 
-/// The word holding position `at` of the set `x`, and the place of its bit there
-fn word_of(rep: &Rep, x: StagedVal, at: &StagedVal) -> BuildResult<(StagedVal, StagedVal)> {
-    match rep {
-        Rep::Mask(_) => Ok((
+/// Which of a list of keys a function register has: a bit each, in one word up to 64 keys and in
+/// an array of words past them. Only this type reads or writes those words
+#[derive(Clone, Copy, Debug)]
+pub struct Present {
+    keys: usize,
+}
+
+impl Present {
+    pub(super) fn of(keys: usize) -> Self {
+        Self { keys }
+    }
+
+    fn wide(self) -> bool {
+        self.keys > WORD
+    }
+
+    pub fn words(self) -> usize {
+        words(self.keys)
+    }
+
+    pub fn ty(self) -> Ty {
+        match self.wide() {
+            true => Ty::Array(Box::new(Ty::Int(Int::U64)), self.words() as u64),
+            false => Ty::Int(Int::U64),
+        }
+    }
+
+    /// The register of `words`, the first keys' first
+    pub fn held(self, words: Vec<StagedVal>) -> BuildResult<StagedVal> {
+        Bits {
+            words,
+            wide: self.wide(),
+        }
+        .held()
+    }
+
+    /// The register with the keys at `positions` and no other
+    pub fn only(self, positions: impl Iterator<Item = usize>) -> BuildResult<StagedVal> {
+        self.held(self.listed(positions).into_iter().map(u64v).collect())
+    }
+
+    fn listed(self, at: impl Iterator<Item = usize>) -> Vec<u64> {
+        positions(at, self.words())
+    }
+
+    /// The words of the register `x`. Each reads `x` again, so share it first
+    pub fn bits(self, x: &StagedVal) -> BuildResult<Bits> {
+        let words = match self.wide() {
+            true => (0..self.words())
+                .map(|i| x.clone().index(u64v(i as u64)))
+                .collect::<BuildResult<_>>()?,
+            false => vec![x.clone()],
+        };
+        Ok(Bits {
+            words,
+            wide: self.wide(),
+        })
+    }
+
+    /// Whether the register `x` has the key at `at`
+    pub fn has(self, x: StagedVal, at: &StagedVal) -> BuildResult<StagedVal> {
+        bit_at(self.wide(), x, at)
+    }
+
+    /// Gives the register at `place`, which holds `x`, the key at `at`
+    pub fn add(
+        self,
+        b: &mut BlockBuilder<'_, '_>,
+        place: StagedPlace,
+        x: StagedVal,
+        at: &StagedVal,
+    ) -> BuildResult<()> {
+        let (word, bit) = word_of(self.wide(), x, at)?;
+        let word = word.bit_or(u64v(1).shift_left(bit)?)?;
+        let place = match self.wide() {
+            true => place.index(at.clone().shift_right(u64v(6))?)?,
+            false => place,
+        };
+        b.assign(place, word)
+    }
+
+    /// Whether the registers `x` and `y` have the same keys
+    pub fn same(self, x: &StagedVal, y: &StagedVal) -> BuildResult<StagedVal> {
+        let pairs = self.bits(x)?.words.into_iter().zip(self.bits(y)?.words);
+        let mut all: Option<StagedVal> = None;
+        for (x, y) in pairs {
+            let same = x.eq(y)?;
+            all = Some(match all {
+                Some(all) => all.and(same)?,
+                None => same,
+            });
+        }
+        Ok(all.unwrap_or_else(|| StagedVal::bool(true)))
+    }
+
+    /// Whether the register `x` has exactly the keys at `positions`
+    pub fn is(
+        self,
+        x: &StagedVal,
+        positions: impl Iterator<Item = usize>,
+    ) -> BuildResult<StagedVal> {
+        self.same(x, &self.only(positions)?)
+    }
+
+    /// Whether the register `x` has no key but those at `positions`
+    pub fn within(
+        self,
+        x: &StagedVal,
+        positions: impl Iterator<Item = usize>,
+    ) -> BuildResult<StagedVal> {
+        let mut outside: Option<StagedVal> = None;
+        for (w, allowed) in (self.bits(x)?.words.into_iter()).zip(self.listed(positions)) {
+            let more = w.bit_and(u64v(!allowed))?;
+            outside = Some(match outside {
+                Some(seen) => seen.bit_or(more)?,
+                None => more,
+            });
+        }
+        outside.unwrap_or_else(|| u64v(0)).eq(u64v(0))
+    }
+}
+
+/// The word holding position `at` of the bits `x`, one word or a `wide` array of them, and the
+/// place of its bit there
+fn word_of(wide: bool, x: StagedVal, at: &StagedVal) -> BuildResult<(StagedVal, StagedVal)> {
+    match wide {
+        true => Ok((
             x.index(at.clone().shift_right(u64v(6))?)?,
             at.clone().bit_and(u64v(63))?,
         )),
-        _ => Ok((x, at.clone())),
+        false => Ok((x, at.clone())),
     }
+}
+
+fn bit_at(wide: bool, x: StagedVal, at: &StagedVal) -> BuildResult<StagedVal> {
+    let (word, bit) = word_of(wide, x, at)?;
+    word.shift_right(bit)?.bit_and(u64v(1))?.ne(u64v(0))
 }
 
 /// Whether the set of bits `x` holds the member at `at`
 pub fn has(rep: &Rep, x: StagedVal, at: &StagedVal) -> BuildResult<StagedVal> {
-    let (word, bit) = word_of(rep, x, at)?;
-    word.shift_right(bit)?.bit_and(u64v(1))?.ne(u64v(0))
+    bit_at(matches!(rep, Rep::Mask(_)), x, at)
 }
 
 /// Adds the member at `at` to the set of bits `set`
@@ -1031,7 +1164,7 @@ pub fn add(
     set: &StagedLocal,
     at: &StagedVal,
 ) -> BuildResult<()> {
-    let (word, bit) = word_of(rep, set.get(), at)?;
+    let (word, bit) = word_of(matches!(rep, Rep::Mask(_)), set.get(), at)?;
     let word = word.bit_or(u64v(1).shift_left(bit)?)?;
     match rep {
         Rep::Mask(_) => {

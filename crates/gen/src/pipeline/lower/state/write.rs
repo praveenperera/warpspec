@@ -8,12 +8,15 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::compare::eq;
 use super::super::mask;
 use super::super::mask::Bits;
-use super::super::rep::{MAX_UNIVERSE, Rep, Universes, bit_mask, graph, index};
+use super::super::rep::{Rep, Universes, bit_mask, graph, index};
 use super::super::stop::{LR, carry};
 use super::super::walk::u64v;
-use super::coding::{Coding, encode_mask, key_position, konst, named, places, unmatched};
+use super::coding::{
+    Coding, encode_mask, key_position, key_positions, konst, named, places, unmatched,
+};
 use super::runs::packed_seq_runs;
 use super::{Field, Length};
+use crate::pipeline::schema::WORD_MEMBERS;
 
 impl Field {
     /// Whether the register value `v` (a pure expression) has this part's packed form
@@ -76,11 +79,10 @@ impl Field {
                 all
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                let mut want = 0u64;
-                for x in keys {
-                    want |= 1 << key_position(u, *k, x)?;
-                }
-                let mut all = v.clone().field(0)?.eq(StagedVal::u64(want))?;
+                let held = b.share("keys", v.clone().field(0)?)?;
+                let mut all = u
+                    .present(*k)
+                    .is(&held, key_positions(u, *k, keys)?.into_iter())?;
                 for (key, f) in keys.iter().zip(range) {
                     let g = key_position(u, *k, key)? as u64;
                     let at = v.clone().field(1)?.index(StagedVal::u64(g))?;
@@ -96,15 +98,13 @@ impl Field {
                 Rep::Fun(k, r),
             ) => {
                 let mask = b.share("keys", v.clone().field(0)?)?;
-                let mut allowed = 0u64;
-                for x in universe {
-                    allowed |= 1 << key_position(u, *k, x)?;
-                }
+                let present = u.present(*k);
+                let places = key_positions(u, *k, universe)?;
                 // a key the state has no slot for is never dropped
-                let mut all = mask.clone().bit_and(u64v(!allowed))?.eq(u64v(0))?;
+                let mut all = present.within(&mask, places.into_iter())?;
                 for (key, f) in universe.iter().zip(range) {
                     let g = key_position(u, *k, key)? as u64;
-                    let absent = mask.clone().bit_and(u64v(1 << g))?.eq(u64v(0))?;
+                    let absent = present.has(mask.clone(), &u64v(g))?.logical_not()?;
                     let at = v.clone().field(1)?.index(u64v(g))?;
                     all = all.and(absent.or(f.fits(b, &at, r, u)?)?)?;
                     all = b.share("fits", all)?;
@@ -113,7 +113,7 @@ impl Field {
             }
             (Field::BitSet { universe, .. }, Rep::Members(e, _)) => {
                 let mut count = u64v(0);
-                for chunk in universe.chunks(MAX_UNIVERSE) {
+                for chunk in universe.chunks(WORD_MEMBERS) {
                     let word = encode_mask(b, v, chunk, e, u)?;
                     let ones = TypedVal::<u64>::from_val(word)?.count_ones();
                     count = count.wrapping_add(ones.cast::<u64>().into_val())?;
@@ -233,24 +233,26 @@ impl Field {
                 Rep::Fun(k, r),
             ) => {
                 let mask = b.share("keys", v.clone().field(0)?)?;
-                let mut bits = u64v(0);
-                for (i, (key, f)) in universe.iter().zip(range).enumerate() {
+                let held = u.present(*k);
+                let places = key_positions(u, *k, universe)?;
+                for (key, f) in universe.iter().zip(range) {
                     let g = key_position(u, *k, key)? as u64;
-                    let bit = mask.clone().shift_right(u64v(g))?.bit_and(u64v(1))?;
-                    bits = bits.bit_or(bit.clone().shift_left(u64v(i as u64))?)?;
+                    let here = held.has(mask.clone(), &u64v(g))?;
                     let at = v.clone().field(1)?.index(u64v(g))?;
-                    carry(|held| {
+                    carry(|k| {
                         b.if_else(
-                            bit.ne(u64v(0))?,
-                            |b| held.hold(f.store(b, place, at, r, u)),
+                            here,
+                            |b| k.hold(f.store(b, place, at, r, u)),
                             |b| f.clear(b, place),
                         )
                     })?;
                 }
-                match present {
-                    Some(l) => Ok(write(b, place.clone(), *l, bits)?),
-                    None => Ok(()),
+                let from = places.into_iter().enumerate().map(|(i, g)| (g, i));
+                let words = mask::moved(held.bits(&mask)?.words(), from, present.len())?;
+                for (l, w) in present.iter().zip(words) {
+                    write(b, place.clone(), *l, w)?;
                 }
+                Ok(())
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 for (key, f) in keys.iter().zip(range) {
@@ -266,7 +268,7 @@ impl Field {
                 Ok(())
             }
             (Field::BitSet { leaves, universe }, Rep::Members(e, _)) => {
-                for (l, chunk) in leaves.iter().zip(universe.chunks(MAX_UNIVERSE)) {
+                for (l, chunk) in leaves.iter().zip(universe.chunks(WORD_MEMBERS)) {
                     let bits = encode_mask(b, &v, chunk, e, u)?;
                     write(b, place.clone(), *l, bits)?;
                 }
@@ -457,16 +459,14 @@ impl Field {
                 range,
             } => {
                 let g = graph(v, u).ok_or_else(|| format!("{v} is no function"))?;
-                let mut bits = 0u64;
                 for (key, x) in &g {
                     let i = universe
                         .iter()
                         .position(|k| k == key)
                         .ok_or_else(|| format!("{key} is none of the variable's keys"))?;
-                    bits |= 1 << i;
+                    put(out, &present.get(i / 64).copied(), 1 << (i % 64));
                     range[i].pack(x, u, out)?;
                 }
-                put(out, present, bits);
                 Ok(())
             }
             Field::Seq { len, elems } => {

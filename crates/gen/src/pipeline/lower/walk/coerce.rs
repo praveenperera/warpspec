@@ -236,7 +236,7 @@ impl<'m> Ctx<'m> {
                 b.assign(out.place().field(0)?, keys.clone())?;
                 carry(|held| {
                     b.for_range_val("key", u64v(0), u64v(u.keys(*k).len() as u64), |b, i| {
-                        let present = keys.shift_right(i.clone())?.bit_and(u64v(1))?.ne(u64v(0))?;
+                        let present = u.present(*k).has(keys, &i)?;
                         b.if_then(present, |b| {
                             let item = src.field(1)?.index(i.clone())?;
                             let converted = held.hold(self.coerce_in(b, item, fr, range, tr))?;
@@ -379,7 +379,7 @@ impl<'m> Ctx<'m> {
         range: &Rep,
     ) -> LR<StagedVal> {
         let u = self.u();
-        let mut mask = 0u64;
+        let mut held = Vec::new();
         let mut vals = vec![None; u.keys(k).len()];
         for (part, key) in parts.into_iter().zip(keys) {
             let Some(j) = key.and_then(|key| u.key_index(k, &key)) else {
@@ -387,7 +387,7 @@ impl<'m> Ctx<'m> {
                     .l
                     .no("a function on a key no function the model holds has");
             };
-            mask |= 1 << j;
+            held.push(j);
             vals[j] = Some(part);
         }
         let mut vals = vals
@@ -398,7 +398,7 @@ impl<'m> Ctx<'m> {
             vals.push(range.zero(u)?);
         }
         Ok(StagedVal::tuple(vec![
-            u64v(mask),
+            u.present(k).only(held.into_iter())?,
             StagedVal::array(range.ty(u), vals)?,
         ]))
     }

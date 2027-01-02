@@ -142,10 +142,10 @@ impl Ctx<'_> {
         let j = j as u64;
         let base_val = self.operand_in(b, base, rep)?;
         let f = b.let_val("put", base_val)?;
-        let keys = f.get().field(0)?.bit_or(u64v(1 << j))?;
         let val = self.operand_in(b, value, r)?;
         b.assign(f.place().field(1)?.index(u64v(j))?, val)?;
-        b.assign(f.place().field(0)?, keys)?;
+        u.present(*k)
+            .add(b, f.place().field(0)?, f.get().field(0)?, &u64v(j))?;
         Ok(f.get())
     }
 }

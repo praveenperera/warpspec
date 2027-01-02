@@ -22,7 +22,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
 - The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
 - More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
-- The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
+- The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. `SetToBag`, `BagToSet` and `EmptyBag` compile.
+- The CPU compilers store functions with a fixed domain of up to 4,096 keys. Checks with `--cpu-backend jit`, `--compact` or `--spill` no longer stop at a function of more than 64 keys.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
 - These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.

@@ -315,6 +315,13 @@ fn mask_widths() {
     compare(&m, &[(&m.meta.init, 10, 1)]);
 }
 
+/// Functions over 64, 65 and 129 keys hold which of them are present in one word, two and three
+#[test]
+fn key_widths() {
+    let m = fixture("KeyWidths");
+    compare(&m, &[(&m.meta.init, 10, 2)]);
+}
+
 #[test]
 fn table_exhaustion_after_duplicates() {
     let m = fixture("OrderedMultiArm");

@@ -4,7 +4,7 @@ use warpspec_lir::build::BuildResult;
 use warpspec_lir::build::state::Leaf;
 use warpspec_sema::hir::VarId;
 
-use super::super::rep::{Kind, MAX_UNIVERSE, Rep, Universes};
+use super::super::rep::{Kind, Rep, Universes};
 use super::super::stop::{LR, bug};
 use super::coding::{EnumValues, bit, konst};
 use super::write::all_fit;
@@ -58,6 +58,20 @@ impl Fields<'_> {
         match Leaf::new(self.words, pos.word(), pos.offset(), pos.width().bits()) {
             Ok(l) => Ok(Some(l)),
             Err(e) => bug(format!("invalid scalar position: {e}")),
+        }
+    }
+
+    /// The leaves of `count` bits, 64 to a leaf
+    fn bits(&mut self, count: u32) -> LR<Vec<Leaf>> {
+        let mut leaves = Vec::new();
+        let mut left = count;
+        loop {
+            let width = left.min(64);
+            leaves.extend(self.leaf(Width::new(width))?);
+            left -= width;
+            if left == 0 {
+                return Ok(leaves);
+            }
         }
     }
 
@@ -151,18 +165,8 @@ impl Fields<'_> {
                         self.var.index()
                     ));
                 }
-                let mut leaves = Vec::new();
-                let mut left = bits.bits();
-                while left > 0 {
-                    let width = left.min(64);
-                    leaves.extend(self.leaf(Width::new(width))?);
-                    left -= width;
-                }
-                if bits.bits() == 0 {
-                    self.leaf(*bits)?;
-                }
                 Field::BitSet {
-                    leaves,
+                    leaves: self.bits(bits.bits())?,
                     universe: universe.clone(),
                 }
             }
@@ -199,10 +203,9 @@ impl Fields<'_> {
                 }
             }
             VarRepr::Map { universe, range } => {
-                if !distinct(universe) || universe.len() > MAX_UNIVERSE {
+                if !distinct(universe) {
                     return bug(format!(
-                        "the layout of variable {} gives a function one key twice or more keys \
-                         than its presence bits hold",
+                        "the layout of variable {} gives a function one key twice",
                         self.var.index()
                     ));
                 }
@@ -210,7 +213,7 @@ impl Fields<'_> {
                 let bits = u32::try_from(universe.len())
                     .map_err(|_| limit(self.var, "too many keys to unroll in a packed state"))?;
                 Field::Map {
-                    present: self.leaf(Width::new(bits))?,
+                    present: self.bits(bits)?,
                     universe: universe.clone(),
                     range: self.elements(range, bits)?,
                 }

@@ -1,5 +1,5 @@
 ---- MODULE Width ----
-\* a state of 515 words at --int-bits 32, past the 512 the model ABI's drivers take
+\* a function over 1,030 keys
 EXTENDS Naturals
 VARIABLE x
 Init == x = [i \in 1..1030 |-> 0]

@@ -5,11 +5,11 @@
 //! than using its O(1) contiguous-interval shortcut). The second word mixes the canonical
 //! packed projection independently. Neither word replaces the concrete row passed to the search
 
-use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V, TypedVal};
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::mask::{Bits, each};
+use super::mask::{Bits, Present, each};
 use super::mix;
 use super::rep::{Rep, index};
 use super::stop::{LR, bug, carry};
@@ -149,12 +149,15 @@ impl Lowering<'_> {
                 Ok(finish(b, FUN, h)?)
             }
             Rep::Set(k) => {
-                let h = self.view_masked(b, x, self.u.values(*k), None)?;
+                let values = self.u.values(*k);
+                let h = self.view_masked(b, x, Present::of(values.len()), values, None)?;
                 Ok(finish(b, SET, h)?)
             }
             Rep::Fun(k, r) => {
                 let values = x.clone().field(1)?;
-                let h = self.view_masked(b, x.field(0)?, self.u.keys(*k), Some((&values, &**r)))?;
+                let (held, keys) = (b.share("keys", x.field(0)?)?, self.u.keys(*k));
+                let present = self.u.present(*k);
+                let h = self.view_masked(b, held, present, keys, Some((&values, &**r)))?;
                 Ok(finish(b, FUN, h)?)
             }
             Rep::Variants(rows) => {
@@ -191,22 +194,20 @@ impl Lowering<'_> {
         }
     }
 
-    /// Hash the values of `universe` whose bit of `mask` is set, in TLC order, each paired with
+    /// Hash the values of `universe` that `held` of form `present` has, in TLC order, each paired with
     /// what `values` holds at its position where the mask is a function's domain
     fn view_masked(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        mask: V,
+        held: V,
+        present: Present,
         universe: &[CanonValue],
         values: Option<(&V, &Rep)>,
     ) -> LR<StagedLocal> {
-        let n = TypedVal::<u64>::from_val(mask.clone())?
-            .count_ones()
-            .cast::<u64>()
-            .into_val();
+        let n = present.bits(&held)?.count()?.cast(Int::U64)?;
         let h = start(b, LIST, n)?;
         for (i, key) in universe.iter().enumerate() {
-            let member = mask.clone().bit_and(u64v(1 << i))?.ne(u64v(0))?;
+            let member = present.has(held.clone(), &u64v(i as u64))?;
             carry(|held| {
                 b.if_then(member, |b| {
                     let key = u64v(held.hold(constant_u64(key))?);

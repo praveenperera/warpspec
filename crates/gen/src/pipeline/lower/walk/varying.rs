@@ -401,9 +401,8 @@ impl Ctx<'_> {
                 if let Some(table) = u.handles(*k) {
                     carry(|held| {
                         b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
-                            let mask = x.clone().field(0)?;
-                            let has = mask.shift_right(i.clone())?.bit_and(u64v(1))?;
-                            b.if_then(has.ne(u64v(0))?, |b| {
+                            let has = u.present(*k).has(x.clone().field(0)?, &i)?;
+                            b.if_then(has, |b| {
                                 let key = b.const_val(&table)?.index(i.clone())?;
                                 let part = x.clone().field(1)?.index(i)?;
                                 let part = held.hold(self.intern_part(b, r, part, &active))?;
@@ -584,8 +583,8 @@ impl Ctx<'_> {
                     let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key], site)?;
                     let part = self.typed(b, part, r, site)?;
                     b.assign(out.place().field(1)?.index(at.clone())?, part)?;
-                    let keys = out.get().field(0)?.bit_or(u64v(1).shift_left(at)?)?;
-                    Ok(b.assign(out.place().field(0)?, keys)?)
+                    let (place, held) = (out.place().field(0)?, out.get().field(0)?);
+                    Ok(u.present(*k).add(b, place, held, &at)?)
                 })?;
                 Ok(out.get())
             }

@@ -177,7 +177,7 @@ For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one beha
 ### What runs where
 
 - Compiled checks need a finite layout for each variable. The compiler uses bounds from `Init`, `Next` and invariants such as `x \in S`. It selects the layout before the search. If a value does not fit, automatic selection can retry on the interpreter. A forced CPU compiler stops with an encoding overflow.
-- A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. A function can gain and lose keys as a bag does, and hold up to 64 different keys over the whole search.
+- A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. A function can gain and lose keys as a bag does.
 - Metal and NVIDIA GPUs can check liveness if the graph fits in device memory. Liveness needs the CPU with `VIEW` or `SYMMETRY`, or when the model must check states excluded by `CONSTRAINT` or `ACTION_CONSTRAINT`. The CPU also handles temporal properties that require the search to stop at the first finite violation. Automatic selection can fall back to the CPU. `--gpu` stops with exit 1 instead. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and direct PTX kernels check liveness.
 - A plain breadth-first safety check can use the GPU with `VIEW` or `SYMMETRY`. With `VIEW`, use the CPU interpreter for safety simulation and a compiled CPU backend for `--spill`. `--compact` does not support `VIEW`.
 - `--continue`, `--dfid`, checkpoints, coverage, state dumps and runtime operations such as `TLCGet`, `TLCSet` and `Print` need the CPU.

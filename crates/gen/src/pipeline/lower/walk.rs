@@ -72,7 +72,6 @@ pub use action::{Cursor, Role, SinkWalk};
 pub(super) use action::{Delivery, Measurement, Meter};
 pub use effect::write_text;
 pub use fail::{FAULT_SHIFT, PRUNED_PROPERTIES, PrunedChecks, stopped};
-pub(super) use sets::bitmask_less;
 
 /// The packed result of a build that made one successor with `outcome`
 pub fn one(outcome: u32) -> u32 {

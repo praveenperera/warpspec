@@ -7,7 +7,7 @@ use warpspec_value::canon::CanonValue;
 use super::super::compare::eq;
 use super::super::mask;
 use super::super::mask::{Bits, UniverseId};
-use super::super::rep::{Kind, Rep, SetRep, Universes};
+use super::super::rep::{Kind, Rep, SetRep};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::coerce::Conversion;
@@ -636,18 +636,5 @@ impl<'m> Ctx<'m> {
                 }
             })
         })
-    }
-}
-
-/// TLC's order on the domains of two functions over one list of keys
-pub(in crate::pipeline::lower) fn bitmask_less(
-    x: StagedVal,
-    y: StagedVal,
-    u: &Universes,
-) -> LR<StagedVal> {
-    let rep = Rep::Set(Kind::Int);
-    match (Bits::of(&rep, &x, u)?, Bits::of(&rep, &y, u)?) {
-        (Some(x), Some(y)) => Ok(x.less(y)?),
-        _ => bug("a set of bits without words"),
     }
 }

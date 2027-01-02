@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
-use super::{Kind, MAX_UNIVERSE, Universes};
+use super::{Kind, Universes};
 use crate::pipeline::core_ir::Sort;
 use crate::pipeline::schema::{Stored, StoredForm};
 use crate::pipeline::specialize::sorts;
@@ -335,9 +335,6 @@ impl ValInfo {
             }
             (Sort::Function { dom, range }, Self::Fun(info)) => {
                 let keys = u.keys(u.keys_of(dom)?);
-                if keys.len() > MAX_UNIVERSE {
-                    return None;
-                }
                 let mut cells = vec![None];
                 cells.extend(info.finite(range, u, tree)?.into_iter().map(Some));
                 let rows = ops::product_rows(

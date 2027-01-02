@@ -10,7 +10,8 @@ use super::super::rep::{Rep, Universes};
 use super::super::stop::LR;
 use super::super::walk::u64v;
 use super::coding::{
-    Coding, Entry, Live, bit_words, expand_words, key_position, konst, named, places, unmatched,
+    Coding, Entry, Live, bit_words, expand_words, key_position, key_positions, konst, named,
+    places, unmatched,
 };
 use super::runs::packed_seq_runs;
 use super::{Field, Length};
@@ -41,7 +42,7 @@ impl Field {
                 Some(Entry {
                     field: range.get(i)?,
                     rep: r,
-                    live: Live::Present((*present)?, i as u64),
+                    live: Live::Present(*present.get(i / 64)?, i as u64 % 64),
                 })
             }
             (Field::Seq { len, elems }, Rep::Seq(r, _)) => {
@@ -142,11 +143,11 @@ impl Field {
             ),
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 let n = u.keys(*k).len();
-                let mut mask = 0u64;
+                let mut held = Vec::with_capacity(keys.len());
                 let mut vals: Vec<Option<StagedVal>> = vec![None; n];
                 for (key, f) in keys.iter().zip(range) {
                     let g = key_position(u, *k, key)?;
-                    mask |= 1 << g;
+                    held.push(g);
                     vals[g] = Some(f.read(b, state, r, u)?);
                 }
                 // a key outside the domain holds the zero its register form pads with
@@ -158,7 +159,7 @@ impl Field {
                     elems.push(r.zero(u)?);
                 }
                 StagedVal::tuple(vec![
-                    StagedVal::u64(mask),
+                    u.present(*k).only(held.into_iter())?,
                     StagedVal::array(r.ty(u), elems)?,
                 ])
             }
@@ -170,13 +171,19 @@ impl Field {
                 },
                 Rep::Fun(k, r),
             ) => {
-                let bits = b.share("keys", raw(present)?)?;
-                let mut mask = u64v(0);
+                let mut held = Vec::with_capacity(present.len());
+                for l in present {
+                    held.push(b.share("keys", read(state.clone(), *l)?)?);
+                }
+                let places = key_positions(u, *k, universe)?;
+                let slots = u.present(*k);
+                let words = mask::moved(&held, places.into_iter().enumerate(), slots.words())?;
                 let mut vals: Vec<Option<StagedVal>> = vec![None; u.keys(*k).len()];
                 for (i, (key, f)) in universe.iter().zip(range).enumerate() {
                     let g = key_position(u, *k, key)?;
-                    let bit = bits.clone().shift_right(u64v(i as u64))?.bit_and(u64v(1))?;
-                    mask = mask.bit_or(bit.clone().shift_left(u64v(g as u64))?)?;
+                    let bit = (held[i / 64].clone())
+                        .shift_right(u64v(i as u64 % 64))?
+                        .bit_and(u64v(1))?;
                     // an absent key's zero bits read as the zero its register form pads with
                     vals[g] = Some(StagedVal::select(
                         bit.ne(u64v(0))?,
@@ -191,7 +198,7 @@ impl Field {
                 if elems.is_empty() {
                     elems.push(r.zero(u)?);
                 }
-                StagedVal::tuple(vec![mask, StagedVal::array(r.ty(u), elems)?])
+                StagedVal::tuple(vec![slots.held(words)?, StagedVal::array(r.ty(u), elems)?])
             }
             (Field::BitSet { leaves, universe }, Rep::Members(..)) => {
                 let words = leaves

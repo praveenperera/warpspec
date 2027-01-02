@@ -13,7 +13,7 @@ use super::mask::Bits;
 use super::parts::{self, Vars};
 use super::rep::{Rep, Seen, SeqPack, Universes, index, visit_program};
 use super::stop::{LR, bug, carry};
-use super::walk::{Lowering, bitmask_less, u64v};
+use super::walk::{Lowering, u64v};
 use crate::pipeline::core_ir::CoreProgram;
 use crate::pipeline::types::Sort;
 
@@ -378,7 +378,8 @@ fn eq_parts(
         },
         Rep::Fun(k, r) => {
             // absent entries hold the zero, so the entries compare whole
-            let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
+            let present = u.present(*k);
+            let mut all = present.same(&x.clone().field(0)?, &y.clone().field(0)?)?;
             let keys = u.keys(*k).len() as u64;
             if keys > CompareCost::of(r, &u.compared).unrolled() {
                 let same = b.let_val("same", all)?;
@@ -603,10 +604,11 @@ impl Lowering<'_> {
             Rep::Fun(k, r) => {
                 // a domain is a set, compared as one before any value is
                 let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let domains = bitmask_less(m.clone(), n.clone(), u)?;
+                let present = u.present(*k);
+                let domains = present.bits(&m)?.less(present.bits(&n)?)?;
                 let keys = u64v(u.keys(*k).len() as u64);
                 // an absent key holds the zero in both, so only live values differ
-                self.less_entries(b, r, (domains, m.eq(n)?), keys, entries(x, y))
+                self.less_entries(b, r, (domains, present.same(&m, &n)?), keys, entries(x, y))
             }
         }
     }

@@ -577,11 +577,12 @@ impl Images<'_> {
                         .map(|table| (table, count)),
                     Keys::Scalar(Kind::Bool | Kind::Int | Kind::Str) => None,
                 };
+                let present = u.present(*kind);
                 let from = b.let_val("function", x.clone())?;
                 let to = b.let_val("moved", rep.zero(u)?)?;
                 carry(|held| {
                     b.for_range_val("key", u64v(0), u64v(count), |b, i| {
-                        b.if_then(has(&from.get().field(0)?, &i)?, |b| {
+                        b.if_then(present.has(from.get().field(0)?, &i)?, |b| {
                             let value = from.get().field(1)?.index(i.clone())?;
                             let value = held.hold(self.image(b, r, &value, k))?;
                             let j = if let Some((table, stride)) = moved {
@@ -591,8 +592,8 @@ impl Images<'_> {
                                 i
                             };
                             let j = b.let_val("to", j)?;
-                            let domain = to.get().field(0)?.bit_or(u64v(1).shift_left(j.get())?)?;
-                            b.assign(to.place().field(0)?, domain)?;
+                            let (place, held) = (to.place().field(0)?, to.get().field(0)?);
+                            present.add(b, place, held, &j.get())?;
                             b.assign(to.place().field(1)?.index(j.get())?, value)
                         })
                     })

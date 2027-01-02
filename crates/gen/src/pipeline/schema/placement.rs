@@ -320,37 +320,39 @@ fn place_at_word_offset(
             parts: Arc::new(Parts::Group(parts)),
         })
     };
+    // one bit for each of a list of values
+    let mask = |bits: u32| {
+        let bits = u64::from(bits);
+        if bits <= WORD_BITS {
+            return leaf(Width::new(u32::try_from(bits).map_err(|_| limit(var))?));
+        }
+        // a wide mask has one leaf per word of members, each on a word of its own
+        let first = at
+            .checked_next_multiple_of(WORD_BITS)
+            .ok_or_else(|| limit(var))?;
+        let mut words = Vec::new();
+        for word in 0..bits.div_ceil(WORD_BITS) {
+            let width = (bits - word * WORD_BITS).min(WORD_BITS);
+            let width = Width::new(u32::try_from(width).map_err(|_| limit(var))?);
+            let start = first + word * WORD_BITS;
+            words.push(Placement {
+                start,
+                end: start + u64::from(width.bits()),
+                leaves: 1,
+                word_shift: 0,
+                parts: Arc::new(Parts::Scalar(Position {
+                    word: start / WORD_BITS,
+                    offset: 0,
+                    width,
+                })),
+            });
+        }
+        group(words)
+    };
     match r {
         VarRepr::Bool => leaf(Width::new(1)),
         VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } => leaf(*bits),
-        VarRepr::BitSet { bits, .. } => {
-            let bits = u64::from(bits.bits());
-            if bits <= WORD_BITS {
-                return leaf(Width::new(u32::try_from(bits).map_err(|_| limit(var))?));
-            }
-            // a wide mask has one leaf per word of members, each on a word of its own
-            let first = at
-                .checked_next_multiple_of(WORD_BITS)
-                .ok_or_else(|| limit(var))?;
-            let mut words = Vec::new();
-            for word in 0..bits.div_ceil(WORD_BITS) {
-                let width = (bits - word * WORD_BITS).min(WORD_BITS);
-                let width = Width::new(u32::try_from(width).map_err(|_| limit(var))?);
-                let start = first + word * WORD_BITS;
-                words.push(Placement {
-                    start,
-                    end: start + u64::from(width.bits()),
-                    leaves: 1,
-                    word_shift: 0,
-                    parts: Arc::new(Parts::Scalar(Position {
-                        word: start / WORD_BITS,
-                        offset: 0,
-                        width,
-                    })),
-                });
-            }
-            group(words)
-        }
+        VarRepr::BitSet { bits, .. } => mask(bits.bits()),
         VarRepr::Interned => leaf(Width::new(HANDLE_BITS)),
         VarRepr::Tuple(xs) => group(place_parts(xs, at, var, memo)?),
         VarRepr::Record(fs) => group(place_parts(fs.iter().map(|(_, x)| x), at, var, memo)?),
@@ -363,7 +365,7 @@ fn place_at_word_offset(
         ),
         VarRepr::Map { universe, range } => {
             let n = u32::try_from(universe.len()).map_err(|_| limit(var))?;
-            let present = leaf(Width::new(n))?;
+            let present = mask(n)?;
             let run = repeat(range, n, present.end, var, memo)?;
             group(vec![present, run])
         }
