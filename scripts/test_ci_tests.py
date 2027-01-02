@@ -720,7 +720,7 @@ class Preflight(unittest.TestCase):
             ('"preflight","script-tests",', '"preflight",'),
             ('"run_macos": "macos"', '"run_host": "macos"'),
             ("fail-fast: false", "fail-fast: true"),
-            ("check metal:: -- --test-threads 2", "check metal:: -- --skip slow"),
+            ("--test alias -- metal", "--test alias -- --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
             ('all(.[]; .result == "success" or .result == "skipped")', 'all(.[]; .result != "cancelled")'),
             ("if: always()\n", "if: success()\n"),
@@ -1832,18 +1832,72 @@ class JobShards(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(sorted(name for group in actual for name in group), names)
 
-    def test_the_metal_job_runs_what_hosted_macos_skips(self):
+    def test_the_run_on_a_mac_holds_what_hosted_macos_skips(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        mac = workflow.split("\n  macos:\n")[1].split("\n  windows:\n")[0]
-        self.assertIn("--test alias --test cache_doctor -- metal", mac)
-        for suite in {*ci.PLATFORM_CLI, "tlc"} - {"alias", "cache_doctor"}:
+        [alias] = [run for run in self.metal_runs(workflow) if "--test alias" in run]
+        self.assertTrue(alias.endswith(" -- metal"))
+        for suite in {*ci.PLATFORM_CLI, "tlc"} - {"alias"}:
             source = (ci.ROOT / "tests" / f"{suite}.rs").read_text()
             self.assertNotRegex(source, r"(?m)^\s*(?:fn|mod)\s+\w*metal\w*\b", suite)
-        self.assertIn("matrix.part == 'metal' && needs.choose-runner.outputs.macos", mac)
+        self.assertIn("matrix.part == 'metal' && needs.choose-runner.outputs.macos", workflow)
+
+    def metal_runs(self, workflow):
+        step = workflow.split("      - name: Run the Metal tests\n")[1].split("\n\n")[0]
+        return re.findall(r"^ +(cargo test .*)$", step, re.M)
+
+    def test_the_run_on_a_mac_ignores_nothing_and_every_filter_finds_a_test(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        built = workflow.split("      - name: Build the Metal tests\n")[1].split("\n\n")[0]
+        binaries = 0
+        for run in self.metal_runs(workflow):
+            selection, _, arguments = run.partition(" -- ")
+            suites = re.findall(r"--test (\w+)", selection)
+            self.assertTrue(all(f"--test {suite}" in built for suite in suites), run)
+            sources = [(ci.ROOT / "tests" / f"{suite}.rs").read_text() for suite in suites]
+            if not suites:
+                self.assertIn("-p warpspec-metal --tests", built)
+                sources = [path.read_text() for path in (ci.ROOT / "crates/metal/tests").glob("*.rs")]
+                binaries += 1
+            binaries += len(sources)
+            filters = [word for word in arguments.split() if not word.startswith("--")]
+            for word in filters:
+                self.assertRegex("".join(sources), rf"(?m)^\s*(?:fn|mod) \w*{word}", run)
+            if not filters:
+                self.assertIn("--include-ignored", arguments)
+        self.assertIn(f'" -eq {binaries}\n', releasing)
+        self.assertIn(f"- {binaries} test binaries passed", releasing)
+
+    def test_no_metal_test_that_did_not_run_shows_as_passed(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        sources = ci.metal_sources()
+        ci.validate_metal(workflow, releasing, sources)
+        hosted = "matrix.part == 'metal' && runner.environment == 'self-hosted'"
+        quiet = {
+            "let Ok(gpu) = Gpu::new() else { return; };": True,
+            "if Gpu::new().is_err() { return; }": True,
+            'eprintln!("skipped: no Metal device");': True,
+            'let gpu = Gpu::new().expect("a Metal device");': False,
+        }
+        for planted, refused in [
+            ((workflow.replace(hosted, "matrix.part == 'metal' && steps.metal.outputs.supported == 'true'"),
+              releasing, sources), "on a hosted Mac"),
+            ((workflow.replace(" --no-run -p warpspec-metal", " -p warpspec-metal"), releasing, sources),
+             "on a hosted Mac"),
+            ((workflow, releasing.replace("--test alias -- metal", "--test alias"), sources), "the same Metal tests"),
+            *(((workflow, releasing, sources | {"tests/new.rs": text}), "tests/new.rs" if bad else None)
+              for text, bad in quiet.items()),
+        ]:
+            with redirect_stderr(io.StringIO()) as log:
+                if refused:
+                    with self.assertRaises(SystemExit):
+                        ci.validate_metal(*planted)
+                    self.assertIn(refused, log.getvalue())
+                else:
+                    ci.validate_metal(*planted)
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
-        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo test --locked --no-fail-fast -p warpspec-metal --lib\n", workflow)
         opens = []
         for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):
             for test in path.read_text().split("#[test]\n")[1:]:

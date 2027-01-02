@@ -112,8 +112,8 @@ SKIPS = (
          "shard 1 stands for the rest when a change only links into the command", BATCH),
     Skip("macOS suites", lambda job: job.job == "macos",
          "`core` for code that differs by system or a changed core suite, with only the unit "
-         "tests of the generator; `metal` for the Metal crate",
-         "Linux runs the same tests, except for Metal", BATCH),
+         "tests of the generator; `metal-build` for the Metal crate",
+         "Linux runs the same tests, and no job runs the Metal ones (see the holes below)", BATCH),
     Skip("Windows suites", lambda job: job.job == "windows",
          "`core` for code that differs by system or a changed core suite",
          "Linux runs the same tests", BATCH),
@@ -153,8 +153,9 @@ HOLES = (
     Hole("Metal suite", frozenset({Target(CLI, "metal_matrix")}),
          "it needs a GPU the Metal backend accepts",
          "cargo test --locked --test metal_matrix -- --ignored --test-threads=1"),
-    Hole("Tests in `macos (metal)`", frozenset(),
-         "the free runner's GPU is not accepted, so the job passes without running them",
+    Hole("Metal tests of the other suites", frozenset(),
+         "the free runner's GPU is not accepted, so `macos (metal-build)` only builds them. "
+         "[Releasing](releasing.md#run-the-metal-tests-on-a-mac) has all the commands",
          "cargo test --locked -p warpspec-metal"),
     Hole("Trace validation against TLC", frozenset({Target(XTASK, "trace_validate")}),
          "it needs Java and `tla2tools.jar`, and no workflow with both runs it",

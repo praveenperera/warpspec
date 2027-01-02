@@ -477,6 +477,7 @@ def validate():
     validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
         (ROOT / ".github/workflows").glob("*.yml"))})
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
+    validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
@@ -609,7 +610,7 @@ def core_job(system: str) -> dict[str, object]:
     return {"name": "core", "part": "core", "shard": "", "cache": system, "save": True}
 
 
-METAL_JOB = {"name": "metal", "part": "metal", "shard": "", "cache": "macos", "save": False}
+METAL_JOB = {"name": "metal-build", "part": "metal", "shard": "", "cache": "macos", "save": False}
 
 # the suites whose tests need more than one shard of the package they belong to. A change that only
 # links into warpspec runs the first shard of each, and the full batch runs the rest
@@ -741,7 +742,7 @@ def platform_suites(workspace: Workspace, workflow: str, system: str) -> set[str
         fail(f"ci.yml's {system} job must run its part of `ci_tests.py run`")
     found = set()
     for job in platform_jobs(system):
-        # no hosted runner has the GPU the metal job needs
+        # no hosted runner has the GPU the Metal tests need, so this job only builds them
         if job == METAL_JOB:
             continue
         for command in platform_commands(system, str(job["part"]), str(job["shard"])):
@@ -749,6 +750,36 @@ def platform_suites(workspace: Workspace, workflow: str, system: str) -> set[str
                       for suite in workspace.packages[package].suites
                       if not command.targets or suite in command.targets}
     return found
+
+
+def metal_sources() -> dict[str, str]:
+    """The test code that runs only where there is a Metal build"""
+    paths = [*(ROOT / "crates/metal").rglob("*.rs"), *(ROOT / "tests").glob("metal_matrix/*.rs"),
+             ROOT / "tests/metal_matrix.rs", ROOT / "tests/metal_package.rs"]
+    texts = {str(path.relative_to(ROOT)): path.read_text() for path in sorted(paths)}
+    check = (ROOT / "tests/check.rs").read_text()
+    return texts | {"tests/check.rs": re.search(r"^mod metal \{\n.*?^\}$", check, re.M | re.S)[0]}
+
+
+# a device that is not demanded, or a message that the test was skipped
+QUIET_METAL = (r"Gpu::new\(\)(?!\?|\s*\.(?:(?:expect|unwrap|map_err)\(|unwrap_or_else\(\|e\| panic!))"
+               r"|eprintln!\(\s*\"skipp")
+
+
+def validate_metal(workflow: str, releasing: str, sources: dict[str, str]) -> None:
+    """A Metal test that did not run never shows as passed"""
+    steps = re.split(r"^      - ", workflow_job(workflow, "macos"), flags=re.M)
+    runs = []
+    for step in steps:
+        tests = [line for line in re.findall(r"^ +(cargo test .*)$", step, re.M) if " --no-run " not in line]
+        if tests and "runner.environment == 'self-hosted'" not in step:
+            fail("ci.yml runs Metal tests on a hosted Mac, whose GPU the Metal backend refuses")
+        runs += tests
+    if not runs or runs != re.findall(r"^  (cargo test .*)$", releasing, re.M):
+        fail("docs/releasing.md and ci.yml's macos job must list the same Metal tests")
+    for path, text in sources.items():
+        if re.search(QUIET_METAL, text):
+            fail(f"{path}: a Metal test without a GPU has to fail, not skip")
 
 
 def validate_platforms(workspace: Workspace, workflow: str, recorded: dict[str, list[str]]) -> None:
@@ -1362,7 +1393,7 @@ def platform_shards(system: str) -> list[list[str]]:
 def platform_commands(system: str, part: str, shard: str | None) -> Iterator[PlatformCommand]:
     """What one macOS or Windows job runs"""
     # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
-    # these runners, and Linux runs them. The metal job runs the tests that open a GPU
+    # these runners, and Linux runs them. No hosted Mac has a GPU that the Metal tests accept
     skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
     if part == "rustc":
         yield PlatformCommand((CLI,), suite_flags(PLATFORM_RUSTC[system]), skips)
@@ -1757,9 +1788,12 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
     for part in sorted(parts, key=lambda p: (isinstance(p, Suite), target_owner(p.target)
                                              if p.target.package != ACTION else "")):
         target = part.target
-        if target.package == ACTION or needs_gpu(target):
+        if target.package == ACTION:
             continue
         owner = target_owner(target)
+        if needs_gpu(target):
+            print(f"slice: not run, because they need a GPU: the tests of {owner}", file=sys.stderr)
+            continue
         idle = left_out([target.suite]) if target.package == CLI and target.suite else []
         if idle and isinstance(part, Tests):
             names = tuple(compared(list(part.names)))

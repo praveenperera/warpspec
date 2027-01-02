@@ -846,3 +846,9 @@ protected_by = [
     "warpspec-gen/step_parity_planted_faults::every_engine_steps_as_the_interpreter_does",
 ]
 reason = "It panicked when the interpreter stopped. It now returns the reason, and the reference both tests are built on panics with it"
+
+[[replaced]]
+test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
+change = { weakened = "97dbdb7f5feac7bfc6f94a9a01463dd854341efb136e1901d96dbc549cbec381" }
+protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
+reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
