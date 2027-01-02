@@ -693,8 +693,9 @@ list with any entry fails. `open-losses` writes the file from the evidence of ev
 `gpu.json` says of every case whether v0.4.0 would check it on a GPU, with CUDA and with Metal:
 `eligible`, `refused`, or `stopped` where startup ended the check first. It names the release's
 commit and the SHA-256 of both programs, and a case that is missing or there twice fails. Each
-scope asks the build the same with `check --gpu-report`, which needs no GPU and runs no search, and
-reads the report's fields, never its notes. `--scope gpu` asks only that.
+scope asks the build the same with `check --gpu-report=cuda` and `check --gpu-report=metal`, which
+need no GPU and no Mac and run no search, and reads the report's fields, never its notes.
+`--scope gpu` asks only that.
 
 `gpu-cases.toml` adds the models that have no answer under `cases/`, mostly because a search of them
 takes too long: every cfg of `corpus/examples` and `specs` that the panel lacks. Its head names the
@@ -703,8 +704,7 @@ few it leaves out and why.
 A case v0.4.0 took and the build does not is `LOST`, whether the build refuses it, stops, or
 answers the check at startup so that no model is compiled. It can be listed in `open-losses.toml`
 under `gpu_cuda` or `gpu_metal`, by the same rules as an answer. A case v0.4.0 did not take is no
-loss. A build is for one GPU, Metal on macOS and CUDA elsewhere, so the check prints the other as
-`not asked`, and its entries neither pass nor become stale.
+loss. v0.4.0 cannot be told which GPU to report on, so `baseline` asks it only about the system's own.
 
 An accepted case shows only that the compiler takes the model. It does not show that a GPU gives
 TLC's answer: that is what the runs on GPU hardware check.
@@ -713,8 +713,8 @@ TLC's answer: that is what the runs on GPU hardware check.
 round, write `gpu.json`. The release does not change, so `history` refuses another value for a case
 without a `[gpu_record]` in `changes.toml`.
 
-`open-losses` replaces only what its evidence covers in full: the answers, and the GPU of each
-build. With the evidence of `--scope gpu` it leaves the lost answers as they are.
+`open-losses` replaces only what its evidence covers in full. With the evidence of `--scope gpu` it
+leaves the lost answers as they are.
 
 #### Add a model
 

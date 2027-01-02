@@ -332,7 +332,7 @@ pub(super) fn judge(
                 }
                 Cell::Options(list) => evidence.options.contains_key(list),
                 Cell::Gpu(case, backend) => {
-                    evidence.gpu.backend == *backend && evidence.gpu.said.contains_key(case)
+                    (evidence.gpu.get(backend)).is_some_and(|said| said.contains_key(case))
                 }
             };
             judgement.open = reviewed.open.settle(&mut judgement.failures, ran);
@@ -345,11 +345,24 @@ pub(super) fn judge(
     judgement
 }
 
-/// Whether the build's GPU takes every case the baseline's took. It gives no answer: the runs on
+/// Whether each GPU takes every case it took of the baseline. It gives no answer: the runs on
 /// hardware hold those to TLC's
 pub(super) fn judge_gpu(record: &Record, shard: Shards, gpu: &GpuSaid) -> Vec<Failure> {
-    let GpuSaid { backend, said } = gpu;
-    let backend = *backend;
+    let none = BTreeMap::new();
+    (GpuBackend::ALL.into_iter())
+        .flat_map(|backend| {
+            let said = gpu.get(&backend).unwrap_or(&none);
+            judge_backend(record, shard, backend, said)
+        })
+        .collect()
+}
+
+fn judge_backend(
+    record: &Record,
+    shard: Shards,
+    backend: GpuBackend,
+    said: &BTreeMap<CaseId, Said>,
+) -> Vec<Failure> {
     let cases: BTreeSet<_> = shard.of_gpu(record).map(|case| &case.id).collect();
     let mut failures = Vec::new();
     for &id in &cases {
@@ -437,18 +450,19 @@ pub(super) fn judge_answers(
     judgement
 }
 
-/// The kinds of cells that evidence of one build covers in full
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Kinds {
-    answers: bool,
-    gpus: BTreeSet<GpuBackend>,
+/// The cells that evidence of one build covers in full
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kinds {
+    /// Every scope asks about both GPUs, and `gpu` asks nothing else
+    Gpus,
+    AnswersAndGpus,
 }
 
 impl Kinds {
-    pub fn judge(&self, cell: &Cell) -> bool {
-        match cell {
-            Cell::Case(..) | Cell::Options(_) => self.answers,
-            Cell::Gpu(_, backend) => self.gpus.contains(backend),
+    pub fn judge(self, cell: &Cell) -> bool {
+        match (self, cell) {
+            (Self::AnswersAndGpus, _) | (Self::Gpus, Cell::Gpu(..)) => true,
+            (Self::Gpus, Cell::Case(..) | Cell::Options(_)) => false,
         }
     }
 }
@@ -464,63 +478,52 @@ pub(super) struct Covered {
 pub(super) fn join(parts: Vec<Evidence>) -> Result<Evidence> {
     let mut parts = parts.into_iter();
     let mut all = parts.next().ok_or_else(|| eyre!("no evidence"))?;
-    let cases = |one: &Evidence| one.runs.len() + one.options.len() + one.gpu.said.len();
+    let cases = |one: &Evidence| {
+        let asked: usize = one.gpu.values().map(BTreeMap::len).sum();
+        one.runs.len() + one.options.len() + asked
+    };
     for part in parts {
         ensure!(
             part.commit == all.commit && part.record_sha256 == all.record_sha256,
             "the evidence is of several builds or records"
         );
-        ensure!(
-            part.gpu.backend == all.gpu.backend,
-            "the evidence is of builds for two GPUs"
-        );
         let both = cases(&all) + cases(&part);
         all.runs.extend(part.runs);
         all.options.extend(part.options);
-        all.gpu.said.extend(part.gpu.said);
+        for (backend, said) in part.gpu {
+            all.gpu.entry(backend).or_default().extend(said);
+        }
         ensure!(cases(&all) == both, "two parts have the same case");
     }
     Ok(all)
 }
 
-/// Judges the evidence of one commit's builds in several parts, which together must cover each kind
-/// of cell that one of them has. One build has all of the answers
+/// Judges the evidence of one build in several parts, which together must cover each kind of cell
+/// that one of them has
 pub(super) fn cover(
     record: &Record,
     parts: Vec<Evidence>,
     differences: &Differences,
 ) -> Result<Covered> {
-    let digest = record.digest()?;
-    let mut builds: BTreeMap<GpuBackend, Vec<Evidence>> = BTreeMap::new();
-    let mut commits = BTreeSet::new();
-    for part in parts {
-        ensure!(
-            part.record_sha256 == digest,
-            "the evidence is of another record"
-        );
-        commits.insert(part.commit.clone());
-        builds.entry(part.gpu.backend).or_default().push(part);
-    }
-    ensure!(commits.len() == 1, "the evidence is of several commits");
-    let builds = (builds.into_values())
-        .map(join)
-        .collect::<Result<Vec<_>>>()?;
-    let mut searched =
-        (builds.iter()).filter(|build| !build.runs.is_empty() || !build.options.is_empty());
-    let answers = searched.next();
-    ensure!(searched.next().is_none(), "two builds have answers");
-    let mut failures = Vec::new();
-    if let Some(answers) = answers {
+    let build = join(parts)?;
+    ensure!(
+        build.record_sha256 == record.digest()?,
+        "the evidence is of another record"
+    );
+    let kinds = if build.runs.is_empty() && build.options.is_empty() {
+        Kinds::Gpus
+    } else {
+        Kinds::AnswersAndGpus
+    };
+    let mut failures = judge_gpu(record, Shards::ALL, &build.gpu);
+    if kinds == Kinds::AnswersAndGpus {
         let reviewed = Reviewed {
             stops: super::allowed::ENTRIES,
             differences,
             open: &OpenLosses::default(),
         };
         let scope = (Scope::Full, Shards::ALL);
-        failures.extend(judge_answers(record, scope, answers, reviewed).failures);
-    }
-    for build in &builds {
-        failures.extend(judge_gpu(record, Shards::ALL, &build.gpu));
+        failures.extend(judge_answers(record, scope, &build, reviewed).failures);
     }
     let incomplete = failures.iter().find(|failure| failure.is_of_evidence());
     ensure!(
@@ -528,13 +531,7 @@ pub(super) fn cover(
         "the evidence does not cover the record: {}",
         incomplete.map(ToString::to_string).unwrap_or_default()
     );
-    Ok(Covered {
-        kinds: Kinds {
-            answers: answers.is_some(),
-            gpus: builds.iter().map(|build| build.gpu.backend).collect(),
-        },
-        failures,
-    })
+    Ok(Covered { kinds, failures })
 }
 
 enum Finding {

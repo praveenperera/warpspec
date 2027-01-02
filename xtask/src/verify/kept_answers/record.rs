@@ -530,6 +530,8 @@ pub(super) struct Record {
     pub options: BTreeMap<CaseId, options::Row>,
     /// Cases that are only asked whether a GPU takes them
     pub gpu_only: Vec<GpuOnly>,
+    /// Models no GPU is asked about
+    pub not_asked: Vec<NotAsked>,
     pub gpu: GpuRecord,
 }
 
@@ -539,6 +541,95 @@ pub(super) struct Record {
 pub(super) struct GpuOnly {
     pub case: Case,
     pub inputs: BTreeMap<String, Sha256Digest>,
+}
+
+/// `gpu-cases.toml`
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GpuCases {
+    /// The cases with no search to judge
+    #[serde(rename = "case")]
+    pub cases: Vec<Case>,
+    pub not_asked: Vec<NotAsked>,
+}
+
+/// A model that takes too long to ask about in every check
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NotAsked {
+    pub cfg: PathBuf,
+    /// What the baseline said when it was asked once, so that what may be lost here is known
+    pub baseline: Once,
+    pub reason: String,
+}
+
+/// What the baseline said of a model that was asked about once
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum_macros::Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum Once {
+    Eligible,
+    Stopped,
+    NoAnswer,
+}
+
+impl GpuCases {
+    pub fn load(root: &Path, panel: &Panel) -> Result<Self> {
+        let path = root.join(DIR).join("gpu-cases.toml");
+        let text =
+            fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+        Self::parse(&text, panel).wrap_err_with(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn parse(text: &str, panel: &Panel) -> Result<Self> {
+        let listed: Self = toml::from_str(text)?;
+        let mut ids = BTreeSet::new();
+        let mut cfgs = BTreeSet::new();
+        for case in panel.cases().iter().chain(&listed.cases) {
+            ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
+            cfgs.insert(case.cfg_path());
+        }
+        for NotAsked { cfg, reason, .. } in &listed.not_asked {
+            let cfg = cfg.clone();
+            ensure!(!reason.trim().is_empty(), "{}: no reason", cfg.display());
+            let name = cfg.display().to_string();
+            ensure!(cfgs.insert(cfg), "{name} is asked about, or listed twice");
+        }
+        Ok(listed)
+    }
+
+    /// Fails on a cfg of `corpus/examples` that is listed nowhere, or listed and gone
+    fn ensure_every_example(&self, root: &Path, panel: &Panel) -> Result<()> {
+        let examples = Path::new("corpus/examples/specifications");
+        let listed: BTreeSet<_> = (panel.cases().iter().chain(&self.cases))
+            .map(Case::cfg_path)
+            .chain(self.not_asked.iter().map(|model| model.cfg.clone()))
+            .filter(|cfg| cfg.starts_with(examples))
+            .collect();
+        let mut found = BTreeSet::new();
+        let mut open = vec![root.join(examples)];
+        while let Some(dir) = open.pop() {
+            let entries =
+                fs::read_dir(&dir).wrap_err_with(|| format!("reading {}", dir.display()))?;
+            for entry in entries {
+                let path = entry?.path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if path.extension().is_some_and(|e| e == "cfg") {
+                    found.insert(path.strip_prefix(root)?.to_path_buf());
+                }
+            }
+        }
+        let apart = found.symmetric_difference(&listed).next();
+        ensure!(
+            apart.is_none(),
+            "{} is in corpus/examples or in the lists, and not in both",
+            apart
+                .map(|cfg| cfg.display().to_string())
+                .unwrap_or_default()
+        );
+        Ok(())
+    }
 }
 
 impl Panel {
@@ -564,17 +655,20 @@ impl Record {
     pub fn load(root: &Path) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
+        let gpu = GpuCases::load(root, &panel)?;
+        gpu.ensure_every_example(root, &panel)?;
         let record = Self {
             rows: read_rows(&root.join(DIR).join("cases"), |row: &Row| &row.case.id)?,
             options: read_rows(&root.join(DIR).join("options"), |row: &options::Row| {
                 &row.list.id
             })?,
-            gpu_only: (gpu_only(root, &panel)?.into_iter())
+            gpu_only: (gpu.cases.into_iter())
                 .map(|case| {
                     let inputs = inputs(root, &case)?.digests();
                     Ok(GpuOnly { case, inputs })
                 })
                 .collect::<Result<_>>()?,
+            not_asked: gpu.not_asked,
             panel,
             gpu: GpuRecord::load(root)?,
         };
@@ -664,25 +758,6 @@ impl Record {
             gpu,
         ))?))
     }
-}
-
-/// The cases of `gpu-cases.toml`, which have no search to judge
-pub(super) fn gpu_only(root: &Path, panel: &Panel) -> Result<Vec<Case>> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Cases {
-        #[serde(rename = "case")]
-        cases: Vec<Case>,
-    }
-    let path = root.join(DIR).join("gpu-cases.toml");
-    let text = fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
-    let Cases { cases } =
-        toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?;
-    let mut ids: BTreeSet<_> = panel.cases().iter().map(|case| &case.id).collect();
-    for case in &cases {
-        ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
-    }
-    Ok(cases)
 }
 
 /// The command lines of `options.toml`
@@ -814,9 +889,14 @@ impl Inputs {
 }
 
 impl Case {
+    /// The configuration, relative to the repository
+    pub fn cfg_path(&self) -> PathBuf {
+        self.spec.with_file_name(format!("{}.cfg", self.cfg))
+    }
+
     /// The documented soundness bug that makes TLC's answer to this search wrong
     pub fn tlc_bug(&self, search: Search) -> Option<TlcBug> {
-        let cfg = self.spec.with_file_name(format!("{}.cfg", self.cfg));
+        let cfg = self.cfg_path();
         let bug = documented_bug(BugSource::RegressManifest, cfg.to_str()?)
             .or_else(|| documented_bug(BugSource::IntegrationTest, &self.cfg))?;
         let walks = matches!(search, Search::Simulate | Search::Generate);

@@ -17,7 +17,7 @@ use super::open_losses::Gives;
 use super::record::{Baseline, CaseId, DIR};
 use crate::verify::release_record::{CommitSha, Sha256Digest};
 
-/// The GPU a build is for
+/// A GPU backend, whose answer `--gpu-report=cuda` and `--gpu-report=metal` give on any system
 #[derive(
     Clone,
     Copy,
@@ -38,7 +38,7 @@ pub(super) enum GpuBackend {
 }
 
 impl GpuBackend {
-    /// The one a build for this machine is for
+    /// The one this machine has, which is all that the baseline answers for here
     pub const HOST: Self = if cfg!(target_os = "macos") {
         Self::GpuMetal
     } else {
@@ -46,6 +46,14 @@ impl GpuBackend {
     };
 
     pub const ALL: [Self; 2] = [Self::GpuCuda, Self::GpuMetal];
+
+    /// The name warpspec has for it
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GpuCuda => "cuda",
+            Self::GpuMetal => "metal",
+        }
+    }
 }
 
 /// What the baseline said of a case
@@ -107,17 +115,14 @@ impl fmt::Display for Said {
     }
 }
 
-/// Reads what `check --gpu-report --json` printed on a build for `backend`: the GPU's report, or
+/// Reads what `check --gpu-report --json` printed of `backend`: the GPU's report, or
 /// the check's own where startup ended the check
 pub(super) fn of_report(backend: GpuBackend, exit: i32, stdout: &str) -> Result<Said> {
     let report: Value = serde_json::from_str(stdout).wrap_err("reading the report")?;
     ensure!(report["tool"] == "warpspec", "not a report of warpspec");
     if report["kind"] == "gpu_report" {
         ensure!(exit == 0, "a GPU report with exit {exit}");
-        let of = match backend {
-            GpuBackend::GpuCuda => "cuda",
-            GpuBackend::GpuMetal => "metal",
-        };
+        let of = backend.name();
         ensure!(
             report["backend"] == of,
             "a GPU report for {}, not {of}",
@@ -309,13 +314,8 @@ impl Said {
     }
 }
 
-/// What a build said of some cases on the one backend it is for
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GpuSaid {
-    pub backend: GpuBackend,
-    pub said: BTreeMap<CaseId, Said>,
-}
+/// What a build said of some cases on each backend it was asked about
+pub(super) type GpuSaid = BTreeMap<GpuBackend, BTreeMap<CaseId, Said>>;
 
 /// What the baseline said on one backend. `capture-gpu` joins two into `gpu.json`
 #[derive(Debug, Serialize, Deserialize)]

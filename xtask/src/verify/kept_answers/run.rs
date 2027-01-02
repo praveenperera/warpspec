@@ -132,6 +132,30 @@ pub(super) fn hermetic(cmd: &mut Command, dir: &Path) {
         .env("WARPSPEC_NO_GPU", "1");
 }
 
+/// Which GPU a binary is asked about
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AskGpu {
+    Named(GpuBackend),
+    /// The one it picks itself on this system, since the baseline cannot be told another
+    Hosts,
+}
+
+impl AskGpu {
+    pub fn backend(self) -> GpuBackend {
+        match self {
+            Self::Named(backend) => backend,
+            Self::Hosts => GpuBackend::HOST,
+        }
+    }
+
+    fn flag(self) -> String {
+        match self {
+            Self::Named(backend) => format!("--gpu-report={}", backend.name()),
+            Self::Hosts => "--gpu-report".to_owned(),
+        }
+    }
+}
+
 /// A WarpSpec binary under test
 pub(super) struct Warpspec {
     pub bin: PathBuf,
@@ -151,13 +175,13 @@ impl Warpspec {
         self.capture(case, mode, mode.way(), &[], dir.path())
     }
 
-    /// Asks whether the GPU can check the case, without a GPU and without a search
-    pub fn gpu_report(&self, case: &Case, inputs: &Inputs) -> Result<Said> {
+    /// Asks whether the GPU `asked` can check the case, without a GPU and without a search
+    pub fn gpu_report(&self, case: &Case, inputs: &Inputs, asked: AskGpu) -> Result<Said> {
         let dir = tempfile::tempdir()?;
         let dir = dir.path();
         inputs.write(dir)?;
         let mut cmd = self.check(case, dir)?;
-        cmd.args(["--gpu-report", "--json"]);
+        cmd.args([&asked.flag(), "--json"]);
         let no_report = |detail| Said::NoReport { detail };
         let out = match util::capture(&mut cmd, Some(GPU_TIMEOUT))? {
             Waited::TimedOut => return Ok(no_report("ran out of time".to_owned())),
@@ -167,7 +191,7 @@ impl Warpspec {
             return Ok(no_report(format!("ended by a signal: {}", out.status)));
         };
         let report = without_dir(&out.stdout, dir);
-        Ok(gpu::of_report(GpuBackend::HOST, exit, &report)
+        Ok(gpu::of_report(asked.backend(), exit, &report)
             .unwrap_or_else(|e| no_report(format!("exit {exit}, {e:#}"))))
     }
 

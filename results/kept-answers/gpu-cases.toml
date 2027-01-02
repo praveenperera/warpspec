@@ -1,21 +1,64 @@
 # Models that are only asked whether a GPU takes them. They have no row under cases/, often
 # because a search of them takes too long, and the question needs no search. Every cfg of
-# corpus/examples and specs that has its module beside it and no case in panel.toml is here,
-# except eleven of corpus/examples/specifications that take minutes to ask about.
-# The release gave no answer in 15 minutes to these, so what it would say is not known:
-#   CCF/tla/consistency/Consistency.cfg
-#   azure-cosmos-tla/simple-model/CosmosDBLinearizability.cfg
-#   dag-consensus/TLCSailfish1.cfg
-#   dag-consensus/TLCSailfish2.cfg
-# It stopped on these, so there is nothing to keep:
-#   CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg
-#   NanoBlockchain/MCNanoLarge.cfg
-#   NanoBlockchain/MCNanoMedium.cfg
-#   NanoBlockchain/MCNanoSmall.cfg
-#   YoYo/YoYoAllGraphs.cfg
-#   azure-cosmos-tla/simple-model/MCCosmosDBClient.cfg
-# It took this one after 7 minutes, so a loss of it would not be seen here:
-#   diskpaxos/MC_HDiskSynod.cfg
+# corpus/examples and specs that has its module beside it and no case in panel.toml is here.
+#
+# A `not_asked` entry is a model whose answer takes minutes. `baseline` is what the previous
+# release said when it was asked once, with 15 minutes to answer.
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/CCF/tla/consistency/Consistency.cfg"
+baseline = "no_answer"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg"
+baseline = "stopped"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/NanoBlockchain/MCNanoLarge.cfg"
+baseline = "stopped"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/NanoBlockchain/MCNanoMedium.cfg"
+baseline = "stopped"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/NanoBlockchain/MCNanoSmall.cfg"
+baseline = "stopped"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/YoYo/YoYoAllGraphs.cfg"
+baseline = "stopped"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/azure-cosmos-tla/simple-model/CosmosDBLinearizability.cfg"
+baseline = "no_answer"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/azure-cosmos-tla/simple-model/MCCosmosDBClient.cfg"
+baseline = "stopped"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/dag-consensus/TLCSailfish1.cfg"
+baseline = "no_answer"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/dag-consensus/TLCSailfish2.cfg"
+baseline = "no_answer"
+reason = "TODO"
+
+[[not_asked]]
+cfg = "corpus/examples/specifications/diskpaxos/MC_HDiskSynod.cfg"
+baseline = "eligible"
+reason = "TODO"
 
 [[case]]
 id = "MCBakery"

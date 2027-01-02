@@ -39,9 +39,11 @@ use self::judge::{Evidence, Failure, Judgement, Loss, Runs, Shards};
 use self::open_losses::{Cell, OpenLosses};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
-use self::record::{Baseline, Case, CaseId, DIR, Panel, PerMode, Record, Row, Scope};
+use self::record::{
+    Baseline, Case, CaseId, DIR, GpuCases, NotAsked, Panel, PerMode, Record, Row, Scope,
+};
 use self::reuse::{MustRun, Passed, Seconds};
-use self::run::{TIMEOUT, Warpspec};
+use self::run::{AskGpu, TIMEOUT, Warpspec};
 use crate::util;
 use crate::verify::release_record::CommitSha;
 use crate::verify::release_record::collect::{build, git, isolated, revision};
@@ -134,8 +136,8 @@ pub struct JudgeArgs {
 
 #[derive(Debug, Args)]
 pub struct OpenLossesArgs {
-    /// Evidence of `--scope full`, which together has every part, and of `--scope gpu` for the
-    /// other GPU. An entry that none of it covers stays as it is
+    /// Evidence of `--scope full` or `--scope gpu`, which together has every part. An entry that
+    /// none of it covers stays as it is
     #[arg(required = true)]
     evidence: Vec<PathBuf>,
 }
@@ -205,6 +207,7 @@ fn evidence(
     args: &RunArgs,
     bin: &Path,
     commit: &CommitSha,
+    asked: &[AskGpu],
 ) -> Result<Evidence> {
     run::end_first_when_memory_runs_out();
     let (runs, options) = match args.scope {
@@ -220,26 +223,29 @@ fn evidence(
         record_sha256: record.digest()?,
         runs,
         options,
-        gpu: GpuSaid {
-            backend: GpuBackend::HOST,
-            said: gpu_said(root, &cases, args.jobs, bin.to_owned())?,
-        },
+        gpu: (asked.iter())
+            .map(|&asked| {
+                let said = gpu_said(root, &cases, args.jobs, bin.to_owned(), asked)?;
+                Ok((asked.backend(), said))
+            })
+            .collect::<Result<GpuSaid>>()?,
     })
 }
 
-/// Whether the GPU that `bin` is for takes each of `cases`, as it says itself
+/// Whether the GPU `asked` takes each of `cases`, as `bin` says itself
 fn gpu_said(
     root: &Path,
     cases: &[&Case],
     jobs: usize,
     bin: PathBuf,
+    asked: AskGpu,
 ) -> Result<BTreeMap<CaseId, Said>> {
     let warpspec = Warpspec { bin };
     pool(jobs)?.install(|| {
         cases
             .par_iter()
             .map(|case| {
-                let said = warpspec.gpu_report(case, &record::inputs(root, case)?)?;
+                let said = warpspec.gpu_report(case, &record::inputs(root, case)?, asked)?;
                 Ok((case.id.clone(), said))
             })
             .collect()
@@ -295,7 +301,8 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
         None if commit == head => build(root)?,
         None => isolated(root, &commit, &work.path().join("candidate"))?,
     };
-    let evidence = evidence(root, &shipped.record, &args.run, &bin, &commit)?;
+    let gpus = GpuBackend::ALL.map(AskGpu::Named);
+    let evidence = evidence(root, &shipped.record, &args.run, &bin, &commit, &gpus)?;
     ensure!(
         revision(root)? == head,
         "the checkout changed during the run"
@@ -422,13 +429,22 @@ fn report(
     if !left_out.is_empty() {
         println!("not run: {}", left_out.join(", "));
     }
-    let asked = evidence.gpu.backend;
-    println!(
-        "{asked}: asked of {} cases, which says nothing of a GPU's answers",
-        evidence.gpu.said.len()
-    );
-    for other in GpuBackend::ALL.into_iter().filter(|other| *other != asked) {
-        println!("not asked: {other}, which a build for another system is asked");
+    for (backend, said) in &evidence.gpu {
+        println!(
+            "{backend}: asked of {} cases, which says nothing of a GPU's answers",
+            said.len()
+        );
+    }
+    for NotAsked {
+        cfg,
+        baseline,
+        reason,
+    } in &record.not_asked
+    {
+        println!(
+            "not asked of a GPU: {} ({baseline} in the previous release): {reason}",
+            cfg.display()
+        );
     }
     Ok(failures.is_empty())
 }
@@ -483,7 +499,7 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
             && *source.binary_sha256.get(GpuBackend::HOST) == sha256(&fs::read(&bin)?),
         "gpu.json is of another build than the release"
     );
-    let evidence = evidence(root, record, args, &bin, &commit)?;
+    let evidence = evidence(root, record, args, &bin, &commit, &[AskGpu::Hosts])?;
     let shard = args.shard();
     let none = Differences::default();
     let mut kept = true;
@@ -509,11 +525,12 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
         let passes = row.loss(&row.was, &none).is_none();
         matched += usize::from(passes && matches!(row.was.run, Run::Answered { .. }));
     }
-    for (case, now) in &evidence.gpu.said {
-        let was = record.gpu.was(case, evidence.gpu.backend);
-        if now.was() != was {
-            kept = false;
-            println!("DRIFT {case} {}: now {now}", evidence.gpu.backend);
+    for (backend, said) in &evidence.gpu {
+        for (case, now) in said {
+            if now.was() != record.gpu.was(case, *backend) {
+                kept = false;
+                println!("DRIFT {case} {backend}: now {now}");
+            }
         }
     }
     let judged = judge::judge(
@@ -542,11 +559,12 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
                 let row = &record.options[list];
                 row.loss(&row.was, &none).is_some()
             }
+            // the release cannot be asked about the other system's GPU
+            Failure::NotAsked { backend, .. } => *backend != GpuBackend::HOST,
             Failure::StaleCommit { .. }
             | Failure::OtherRecord
             | Failure::MissingCase(_)
             | Failure::MissingMode { .. }
-            | Failure::NotAsked { .. }
             | Failure::Gpu { .. }
             | Failure::UnknownCase(_)
             | Failure::StaleDifference { .. }
@@ -563,8 +581,8 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
     println!(
         "v{}: {matched} runs match TLC and pass the check, and {} cases were asked of {}",
         record.panel.baseline.version,
-        evidence.gpu.said.len(),
-        evidence.gpu.backend
+        evidence.gpu.values().map(BTreeMap::len).sum::<usize>(),
+        GpuBackend::HOST
     );
     Ok(kept)
 }
@@ -610,9 +628,9 @@ fn capture_gpu(root: &Path, args: &CaptureGpuArgs) -> Result<()> {
     let work = tempfile::tempdir()?;
     let bin = release(&panel.baseline, work.path())?;
     let binary_sha256 = sha256(&fs::read(&bin)?);
-    let gpu_only = record::gpu_only(root, &panel)?;
+    let gpu_only = GpuCases::load(root, &panel)?.cases;
     let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
-    let was = gpu_said(root, &cases, 4, bin)?
+    let was = gpu_said(root, &cases, 4, bin, AskGpu::Hosts)?
         .into_iter()
         .map(|(case, said)| match said.was() {
             Some(was) => Ok((case, was)),

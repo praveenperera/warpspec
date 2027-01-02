@@ -127,6 +127,7 @@ fn record() -> Record {
         rows: [(id("Case"), row)].into(),
         options: [(id("tlc-metadir"), option_row())].into(),
         gpu_only: Vec::new(),
+        not_asked: Vec::new(),
         gpu: gpu_record(&[("Case", "eligible", "eligible")]),
     }
 }
@@ -167,15 +168,26 @@ fn kept(record: &Record) -> Evidence {
         record_sha256: record.digest().unwrap(),
         runs: [(id("Case"), runs)].into(),
         options: [(id("tlc-metadir"), ran(answer()))].into(),
-        gpu: said(GpuBackend::GpuCuda, &[("Case", Said::Eligible)]),
+        gpu: said(&[("Case", Said::Eligible)]),
     }
 }
 
-fn said(backend: GpuBackend, said: &[(&str, Said)]) -> GpuSaid {
-    let said = (said.iter())
-        .map(|(case, said)| (id(case), said.clone()))
-        .collect();
-    GpuSaid { backend, said }
+/// What a build says of CUDA, and then of Metal
+fn gpus(cuda: &[(&str, Said)], metal: &[(&str, Said)]) -> GpuSaid {
+    let said = |cases: &[(&str, Said)]| {
+        (cases.iter())
+            .map(|(case, said)| (id(case), said.clone()))
+            .collect()
+    };
+    [
+        (GpuBackend::GpuCuda, said(cuda)),
+        (GpuBackend::GpuMetal, said(metal)),
+    ]
+    .into()
+}
+
+fn said(cases: &[(&str, Said)]) -> GpuSaid {
+    gpus(cases, cases)
 }
 
 /// `warpspec tlc -metadir`, which the baseline answered as TLC did, and which writes a file
@@ -1665,12 +1677,45 @@ fn every_regression_and_effect_model_has_a_case() {
 }
 
 #[test]
+fn a_model_no_gpu_is_asked_about_has_a_reason_and_is_listed_once() {
+    let panel = record().panel;
+    let parse = |models: &[(&str, &str)]| {
+        let models = (models.iter())
+            .map(|(cfg, reason)| {
+                format!(
+                    "[[not_asked]]\ncfg = {cfg:?}\nbaseline = \"stopped\"\nreason = {reason:?}\n"
+                )
+            })
+            .collect::<String>();
+        let case = "[[case]]\nid = \"Gpu\"\nspec = \"specs/Gpu.tla\"\ncfg = \"Gpu\"\n";
+        super::record::GpuCases::parse(&format!("{case}{models}"), &panel)
+            .map(|listed| listed.not_asked.len())
+            .map_err(|e| e.to_string())
+    };
+    let slow = ("specs/Slow.cfg", "a minute of startup");
+    assert_eq!(parse(&[slow]), Ok(1));
+    assert_eq!(
+        parse(&[("specs/Slow.cfg", " ")]),
+        Err("specs/Slow.cfg: no reason".to_owned())
+    );
+    for (models, name) in [
+        (&[slow, slow][..], "specs/Slow.cfg"),
+        (&[("specs/Gpu.cfg", "asked above")], "specs/Gpu.cfg"),
+    ] {
+        assert_eq!(
+            parse(models),
+            Err(format!("{name} is asked about, or listed twice"))
+        );
+    }
+}
+
+#[test]
 fn every_model_of_specs_is_asked_of_the_gpu() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let panel = Panel::load(root).unwrap();
-    let gpu_only = super::record::gpu_only(root, &panel).unwrap();
+    let gpu_only = super::record::GpuCases::load(root, &panel).unwrap().cases;
     let cases: BTreeSet<_> = (panel.cases().iter().chain(&gpu_only))
-        .map(|case| case.spec.with_file_name(format!("{}.cfg", case.cfg)))
+        .map(Case::cfg_path)
         .collect();
     // one is for a module of the corpus, and several modules share each of the others
     let no_module_beside = [
@@ -2025,19 +2070,28 @@ fn gpu_cases() -> Record {
     record
 }
 
-/// The judgement of `--scope gpu` where the build says `now` of `Case`
+/// What a build says of [`gpu_cases`] that loses nothing
+fn taken() -> [(&'static str, Said); 3] {
+    [
+        ("Case", Said::Eligible),
+        ("Other", Said::Eligible),
+        ("Refused", refused("cpu_only_builtin")),
+    ]
+}
+
+/// The judgement where CUDA's answer on `Case` is `now`, and Metal loses nothing
 fn with_gpu(now: Said, scope: Scope, open: &OpenLosses) -> Vec<String> {
     let record = gpu_cases();
     let evidence = Evidence {
         runs: [].into(),
         options: [].into(),
-        gpu: said(
-            GpuBackend::GpuCuda,
+        gpu: gpus(
             &[
                 ("Case", now),
                 ("Other", Said::Eligible),
                 ("Refused", refused("cpu_only_builtin")),
             ],
+            &taken(),
         ),
         ..kept(&record)
     };
@@ -2095,22 +2149,37 @@ fn a_case_the_gpu_no_longer_takes_is_named() {
         now(Said::NoReport { detail }),
         ["BROKEN Case gpu-cuda: no readable report: exit 101"]
     );
+
+    let record = gpu_cases();
+    let metal = [
+        ("Case", Said::Eligible),
+        ("Other", refused("interned_handle")),
+        ("Refused", Said::Eligible),
+    ];
+    let evidence = Evidence {
+        gpu: gpus(&taken(), &metal),
+        ..kept(&record)
+    };
+    assert_eq!(
+        gpu_lines(&record, &evidence, Scope::Gpu, &none),
+        ["LOST Other gpu-metal: the baseline took it, now refused (interned_handle): a handle"]
+    );
 }
 
 #[test]
-fn a_case_that_was_not_asked_about_fails_and_no_other_gpu_is_claimed() {
+fn a_case_that_was_not_asked_about_fails() {
     let record = gpu_cases();
     let mut evidence = Evidence {
         runs: [].into(),
         options: [].into(),
-        gpu: said(
-            GpuBackend::GpuCuda,
+        gpu: gpus(
             &[("Case", Said::Eligible), ("Stray", Said::Eligible)],
+            &taken(),
         ),
         ..kept(&record)
     };
-    let open = gpu_open("refused interned_handle", r#""gpu_metal""#);
-    let lines = |evidence: &_| gpu_lines(&record, evidence, Scope::Gpu, &open);
+    let none = OpenLosses::default();
+    let lines = |evidence: &_| gpu_lines(&record, evidence, Scope::Gpu, &none);
     assert_eq!(
         lines(&evidence),
         [
@@ -2119,15 +2188,17 @@ fn a_case_that_was_not_asked_about_fails_and_no_other_gpu_is_claimed() {
             "UNKNOWN Stray: not in the record",
         ]
     );
-    evidence.gpu = said(GpuBackend::GpuMetal, &[("Case", Said::Eligible)]);
-    assert!(lines(&evidence).contains(
-        &"STALE Case gpu-metal: not lost any more; remove it from open-losses.toml".to_owned()
-    ));
+    evidence.gpu = said(&taken());
+    evidence.gpu.remove(&GpuBackend::GpuMetal);
+    assert_eq!(
+        lines(&evidence),
+        ["Case", "Other", "Refused"].map(|case| format!("MISSING {case} gpu-metal: not asked"))
+    );
 }
 
 #[test]
 fn a_gpu_loss_passes_only_while_it_is_listed_and_unchanged() {
-    let open = gpu_open("refused interned_handle", r#""gpu_cuda", "gpu_metal""#);
+    let open = gpu_open("refused interned_handle", r#""gpu_cuda""#);
     let now = |said| with_gpu(said, Scope::Gpu, &open);
     assert_eq!(now(refused("interned_handle")), [""; 0]);
     assert_eq!(
@@ -2156,19 +2227,14 @@ fn a_gpu_loss_passes_only_while_it_is_listed_and_unchanged() {
 
     let record = gpu_cases();
     let mut evidence = kept(&record);
-    evidence.gpu = said(
-        GpuBackend::GpuCuda,
-        &[
-            ("Case", refused("interned_handle")),
-            ("Other", Said::Eligible),
-            ("Refused", Said::Eligible),
-        ],
-    );
+    let mut cuda = taken();
+    cuda[0].1 = refused("interned_handle");
+    evidence.gpu = gpus(&cuda, &taken());
     assert_eq!(
         gpu_lines(&record, &evidence, Scope::Release, &open),
         [
             "LOST Case gpu-cuda: the baseline took it, now refused (interned_handle): a handle",
-            "OPEN open-losses.toml: a release keeps every answer, and 2 are lost",
+            "OPEN open-losses.toml: a release keeps every answer, and 1 are lost",
         ]
     );
 }
@@ -2308,10 +2374,10 @@ fn the_products_own_report_is_read_and_nothing_else() {
 #[test]
 fn the_list_is_written_anew_only_for_what_the_evidence_covers() {
     let record = gpu_cases();
-    let gpu_only = |backend, cases: &[(&str, Said)]| Evidence {
+    let gpu_only = |cuda: &[(&str, Said)], metal: &[(&str, Said)]| Evidence {
         runs: [].into(),
         options: [].into(),
-        gpu: said(backend, cases),
+        gpu: gpus(cuda, metal),
         ..kept(&record)
     };
     let none = Differences::default();
@@ -2321,8 +2387,8 @@ fn the_list_is_written_anew_only_for_what_the_evidence_covers() {
         ("Other", Said::Eligible),
         ("Refused", Said::Eligible),
     ];
-    let metal = gpu_only(GpuBackend::GpuMetal, &whole);
-    let covered = cover(&record, vec![metal.clone()], &none).unwrap();
+    let both = gpu_only(&whole, &whole);
+    let covered = cover(&record, vec![both.clone()], &none).unwrap();
     let before = "\
 [[loss]]
 case = \"Case\"
@@ -2350,13 +2416,13 @@ reason = \"a list\"
     let expected = [
         entry(
             "Case",
-            "modes = [\"jit\", \"gpu_cuda\"]\n",
+            "modes = [\"jit\"]\n",
             "stop generation",
             "the words of a person",
         ),
         entry(
             "Case",
-            "modes = [\"gpu_metal\"]\n",
+            "modes = [\"gpu_cuda\", \"gpu_metal\"]\n",
             "refused interned_handle",
             "a handle",
         ),
@@ -2367,20 +2433,21 @@ reason = \"a list\"
     assert_eq!(body, expected);
 
     let refused = |parts| cover(&record, parts, &none).unwrap_err().to_string();
-    let part = gpu_only(GpuBackend::GpuMetal, &whole[..2]);
+    let part = gpu_only(&whole, &whole[..2]);
     assert_eq!(
         refused(vec![part.clone()]),
         "the evidence does not cover the record: MISSING Refused gpu-metal: not asked"
     );
-    assert_eq!(refused(vec![metal, part]), "two parts have the same case");
-    let mut older = gpu_only(GpuBackend::GpuCuda, &whole);
-    older.commit = commit('b');
-    assert!(
-        refused(vec![gpu_only(GpuBackend::GpuMetal, &whole), older]).contains("several commits")
+    assert_eq!(
+        refused(vec![both.clone(), part]),
+        "two parts have the same case"
     );
+    let mut older = gpu_only(&[], &[]);
+    older.commit = commit('b');
+    assert!(refused(vec![both, older]).contains("several builds"));
     let searches = Evidence {
         runs: [].into(),
-        gpu: said(GpuBackend::GpuCuda, &whole),
+        gpu: said(&whole),
         ..kept(&record)
     };
     assert!(refused(vec![searches]).contains("MISSING Case: no run"));
