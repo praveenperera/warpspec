@@ -70,6 +70,10 @@ impl<'a> Spec<'a> {
             }
         }
         let mut converted = result?.converted(read == StateRead::Visible);
+        // TLC keeps the value of a constant for the whole check, and sorts it first
+        if !bound && read == StateRead::None {
+            self.sort_whole(&converted.value)?;
+        }
         // Two lazy operands always build a SetCupValue. Its conversion appends
         // at most the entries counted by the union, even if TLC normalizes it.
         if matches!(converted.raw, RawEntries::Unknown)
