@@ -1097,6 +1097,7 @@ impl Machine<'_> {
                         .listed_beside(y, xs.len())
                         .is_some_and(|ys| self.refused_pair(xs.iter().zip(ys.iter())))
             }
+            Value::Lazy(l) if matches!(**l, Lazy::Unreduced(_, _, Origin::Enum)) => !y.is_set(),
             _ => self.refused_part(x, y),
         }
     }

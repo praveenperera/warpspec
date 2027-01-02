@@ -478,6 +478,9 @@ fn an_operand_tlc_prints_stops_the_count() {
     stays("a product", functions, r"x = {x[5], 2} \X {1}", (1, 1));
     stays("records", "[a : 1..3]", "x = [a : {x.a, 2}]", (1, 1));
     moves("a set it cannot sort", functions, r#"x = {<<x[5]>>, "a"}"#);
+    // TLC takes the function's length for the size of the base, then cannot list it
+    moves("a subset of a function", functions, "x = SUBSET x");
+    stays("a subset of a number", "1..3", "x = SUBSET x", (1, 1));
 }
 
 /// TLC refuses these before it runs an operation of a value
