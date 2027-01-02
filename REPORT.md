@@ -1,17 +1,17 @@
 READY: a2413b173273f53fe1329eac5baff2d26339e256
-Mode: 1 "permissionMode":"auto"
+Mode: 11 "permissionMode":"auto"
 
 # Removal of the production rustc CPU backend
 
 <!--ready-->
 ## Ready to merge
-**Closes:** the whole brief. The product has no rustc CPU backend; rustc is a test reference in `crates/reference`; old requests stop by name in `check`, `tlc` and `conform`; what v0.4.0 left in a cache is counted and evicted; docs, schema, changelog, tools and workflows say so. No code is half done.
+**Closes:** all code the brief asks for; checks are left, see "Left open". The product has no rustc CPU backend; rustc is a test reference in `crates/reference`; old requests stop by name in `check`, `tlc` and `conform`; what v0.4.0 left in a cache is counted and evicted; docs, schema, changelog, tools and workflows say so. No code is half done.
 
 **Replaces `72747061`:** there `package-check`, which CI runs, `package-smoke` and `publish` refused the unpublished `warpspec-reference`. `a2413b17` leaves it out of a release by name; any other crate marked unpublished still stops one.
 
-**Checks at this commit:** `cargo fmt`, `check-arch`, `check-internal-ids`, `package-check`, `package-smoke` (36 distinct, 85 generated, depth 9 on the JIT, as TLC), clippy `-D warnings` for the workspace and `xtask`, and all 528 unit tests of `xtask`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 59 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules. One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
+**Checks at this commit:** `cargo fmt`, `check-arch`, `check-internal-ids`, `package-check`, `package-smoke` (36 distinct, 85 generated, depth 9 on the JIT, as TLC), clippy `-D warnings` for the workspace and `xtask`, and all 528 unit tests of `xtask`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 59 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`). One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
 
-**Still missing:** see "Left open" below. No known defect of this branch is open.
+**Still missing:** see "Left open" below; I stopped there on request. No known defect of this branch is open.
 
 **For whoever merges:**
 - A test from another branch that starts `warpspec` itself with `rustc` fails loudly after the merge with "`--cpu-backend rustc` was removed in 0.5.0". It is never a silently weaker check. Route it: `.cpu_backend_env(backend)` for `.env("WARPSPEC_CPU_BACKEND", backend)`, `.cpu_backend_arg(backend)` or `.args_on(args)` for `--cpu-backend` (trait `SelectCpu` in `tests/support/harness.rs`), or `harness::program(backend)` in place of `env!("CARGO_BIN_EXE_warpspec")`. `harness::warpspec` already routes.
@@ -21,6 +21,47 @@ Mode: 1 "permissionMode":"auto"
 <!--/ready-->
 
 **A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` and the corpus (`cargo fetch-corpus`, Examples at `286420be1`) are now installed, so tests the last session could not run can run here. Step 1 is fixed in `6b13db2` (test run going on), step 5 is done in `c3d611e`. Running: the 3 root suites, then the 56 audit modules, each by its own filter, and clippy of the workspace. At `c3d611e` passed so far: `warm_traced_cache` 7, `widen` 8, `cargo fmt` twice, clippy of `xtask`, `check-arch`, `check-internal-ids`.
+
+## Left open
+No failure or wrong answer caused by a commit of this branch is known. The first line says READY and not DONE because checks of the brief did not run. No row below is an accepted loss.
+
+### Answers
+Every answer except the two wide-state rows and the regression rows was measured again on January 2 with TLC `faafd175`, the v0.4.0 release binary and this branch. Counts are generated / distinct.
+
+| Input | TLC | v0.4.0 | This branch | Since |
+|---|---|---|---|---|
+| `Init <- P`, `P == x = 1 /\ PrintT("p")`, `Init` from an extended module (`startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`) | exit 0, 2/1, prints `"p"` | `jit`, `auto`: same as TLC | `jit`, reference: stop, "the compilation is granted no effects"; `auto`: same as TLC | base |
+| The same with `P == x = 1 /\ TLCSet(1, 7)` | exit 0, 2/1 | `jit`, `auto`: same as TLC | `jit`, reference: the same stop; `auto`: same as TLC | base |
+| `Good <- P` as INVARIANT, `P == x < 7 /\ PrintT("p")` | exit 0, 2/1, prints `"p"` | `jit`, `auto`: same as TLC | `jit`, reference: the same stop; `auto`: same as TLC | base |
+| `specs/regress/RuntimeTupleModelKey` (`check::a_model_value_key_on_an_initial_tuple_is_tlcs_error`) | exit 75, "Attempted to access tuple at a non integral index: A" | `jit`, `auto`: exit 75; `interp`: stop | `jit`, `interp`, `auto`: stop, exit 1 | base |
+| `LiveCounter`, `Fair`, four properties, 200 walks of depth 40, seed 1, `--simulate` and `--generate` (`check::random_walks_check_several_temporal_properties`) | exit 0, 8001 states | `jit`, `auto`: ok, 8001 | `jit`, `auto`: stop, "needs TLC's joint violation report" | base |
+| The same with `Unfair` | exit 13; `ReachesN`, `InfOftenZero` and `ZeroLeadsToN` violated, 41 states | `jit`, `auto`: exit 13, 41 states | `jit`, `auto`: the same stop | base |
+| A grid of 100 × 100 states, `--cpu-backend jit --frontier 4` without `--cpu` | exit 0, 19801/10000 (TLC has no such option) | ok, 19801/10000 | stop, `frontier_full` | base |
+| Width, `--int-bits 32`, a state of more than 512 words, by an explicit compiled backend | exit 0, 3/3 | `rustc`: 3/3; `jit`: stop; `auto`: 3/3 by the interpreter | `rustc` is gone; `jit`: stop, layout limit; `auto`: 3/3 by the interpreter | base, for `rustc` too |
+| WideBits, 551 words, the same | exit 0, 3001/3001 | `rustc`: 3001/3001; `jit`: stop; `auto`: 3001/3001 by the interpreter | `rustc` is gone; `jit`: stop, layout limit; `auto`: 3001/3001 by the interpreter | base, for `rustc` too |
+
+"Base" is `7e32ce302`, before any commit of this branch. The prints and `TLCSet` rows come from the generator both compiled backends share.
+
+**Regression rows with no right answer from any engine.** In section 3 of the gap table these are 57 plain, 313 `--compact`, 310 `--compact --spill`, 463 checkpoint, 259 `--dfid`, 404 `--continue` and 143 `--simulate`. They are the same on the base. I have only the counts: the names of the rows stayed on an earlier machine, and v0.4.0 was not run on them. So I can't give v0.4.0's answer per row; whoever closes these must compare the three again.
+
+**Speed.** On a model already built, the JIT searches 10 to 40 % slower than rustc did (section 4).
+
+### Checks that did not run
+- 3 of the 62 selected `soundness_audit` modules: `tlcget_modes`, `tool_answers`, `trace_rebuild`. Run these first.
+- 40 further modules that `select-audit` does not name: `action_split`, `allocation`, `assigned`, `composition`, `constraint_errors`, `dfid`, `domain_forms`, `filtered_init`, `fingerprint`, `first_failure`, `fixed_table`, `fresh_constants`, `fuzztla`, `init_check_order`, `init_order`, `init_tlc_order`, `interp_recursion_ops`, `interval_set_rep`, `invariant_replay`, `jvm_properties`, `lazy_apply`, `lazy_sets`, `let_instance_java`, `liveness_atoms`, `made_strings`, `maps`, `multiplicity`, `observed_sizes`, `primed_split`, `property_instances`, `property_names`, `same_level`, `shadowing`, `sorted_domains`, `startup_scope`, `successor_order`, `symmetry_sets`, `table_growth_order`, `union_staging`, `view_liveness`.
+- The corpus tests: `corpus_gap` (8), `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain`. They need `cargo fetch-corpus` first.
+- `upgrade::release_without_a_working_binary_is_refused`: it can't pass on this machine (see "Fail here"), so CI must show it.
+- GPU tests (`cuda_matrix` 27, `metal_matrix` 1, `device_walks` 5 and `cuda_package` 1 ignored): no GPU and no `ptxas`.
+- Windows and macOS. The `pub(in super::super)` edits in `src/upgrade/platform/windows.rs` were never compiled.
+- The ignored tests of `trace_validate` (33) and `xtask --lib` (4), and the release-only checks of `AGENTS.md`.
+- Most suites ran at `72747061` or earlier and were not repeated at `a2413b17`, which changes only `xtask`, two crate READMEs and `docs/releasing.md`.
+
+### Small leftovers
+- `crates/abi/src/stop.rs`: the comment "Compiling the runner or GPU kernels failed." is out of date; only GPU kernels are left. Changing it rebuilds every stored runner, so I left it.
+- The edits under "Changes needed in files I was told not to edit".
+
+### Changed on the test machine
+The Rust toolchain that came with it was damaged by the defect `72747061` fixes. I removed it, installed 1.100.1 and made that the default. I also installed `libclang-rt-18-dev`.
 
 ## Found and fixed in this session
 - **The release tools refused the new crate** (`a2413b17`). An earlier report listed `package-check` as passed; that was wrong, it failed since `crates/reference` exists. Two new tests cover it, one over this checkout's own crates, and the first fails without the fix.
@@ -245,7 +286,7 @@ Each restored process test was shown to fail with its behavior removed (six muta
 |---|---|
 | `cargo fmt --check` | workspace at `bfcec8f5`, `xtask` at `aebaa757` |
 | clippy `-D warnings`, workspace and `xtask` | passed (this session, see "Ready to merge") |
-| `check-arch`, `check-internal-ids`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed before the last test edits; repeat the first two |
+| `check-arch`, `check-internal-ids`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed; the first two again at `a2413b17` |
 | `warpspec` unit tests | 193 |
 | Root suites, first part | `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `dfid` 42, `integer_policy`, `perf_temp_set_masks_cli`, `progress` 20, `tier0` 41, `tlc` 126, `trap_reasons` 4, `varying_maps` 19, `runner_wire` 23, `rustc_package` 22, `effect_grants` 4, `dispatch_faults` 3 |
 | `cross_product` | 22: every representation, feature and storage mode on the interpreter, the JIT and the reference |
@@ -262,15 +303,10 @@ Each restored process test was shown to fail with its behavior removed (six muta
 ### Fail here
 - `soundness_audit startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`: **an answer the base lost, not this branch.** With `Init <- P` from an extended module and `P == x = 1 /\ PrintT("p")`, TLC `faafd175` and v0.4.0's JIT finish with 2 generated, 1 distinct and print `"p"`. The JIT of the base `7e32ce302` and of this branch stops with "unsupported effect: the compilation is granted no effects". `interp` and `auto` answer right. I ran the test on a build of the unchanged base: same failure. Run by hand, the test's five inputs split the same way on the JIT and on the rustc reference: both stop on the printing `Init`, on the `Init` that sets a register and on the printing `INVARIANT`, and both answer the `[Z]` binding and the false `ASSUME` right. So the cause is in the generator they share (`crates/gen/src/pipeline/analysis.rs:915` holds the message), and the fix belongs to whoever owns effects in compiled checks.
 - `node --test npm/scripts/npm.test.mjs`: 6 of 8 fail, the same 6 on the unchanged base ("Cargo.toml pins warpspec-intern at 0.2.1, not =0.2.1" in the test's own fixture). No workflow runs this file. The real command works with the new crate: `npm.mjs version 0.5.1` in a throwaway checkout moved every version and `cargo metadata --locked` accepted it.
-- `check`: 222 of 226 pass. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` fail because the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
-- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: the corpus could be fetched in this session; they are queued.
+- `check`: 222 of 226 pass. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` fail because the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see "Left open".
+- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: not run; see "Left open".
 - `upgrade::release_without_a_working_binary_is_refused` (20 of 21 pass): `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified.** The code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
 - `single_binary::single_binary_without_cargo_or_path_checks_all_modes` is unstable: it failed 2 of 14 runs here and 2 of 14 runs of the unchanged base, side by side under load. The JIT sometimes answers a four-state model before tier 0. Both answers are right.
-
-### Not run
-- GPU tests (`cuda_matrix` 27, `metal_matrix` 1, `device_walks` 5 and `cuda_package` 1 ignored): no GPU and no `ptxas`.
-- The ignored tests of `trace_validate` (33) and `xtask --lib` (4), and the release-only checks of `AGENTS.md`.
-- Windows and macOS. The `pub(in super::super)` edits in `src/upgrade/platform/windows.rs` were never compiled.
 
 ## What the code does not show
 - **Setup.** Rust 1.100.1. `tla2tools.jar` built from tlaplus `faafd1753ce53f89ea378419a697cfd2c905f3b7` with Java 21 and Ant 1.10.15, put at `tools/tla2tools.jar` and named by `TLA2TOOLS_JAR`; CommunityModules 202612012002. Both checksums match the workflow. The v0.4.0 release binary and a build of the base served as references outside the checkout, so a new machine must fetch and build them again. The regression and speed rows need no rerun.
@@ -285,9 +321,7 @@ Each restored process test was shown to fail with its behavior removed (six muta
 - The container restarted twice and sat idle for about two hours each time. No data was lost.
 
 ## Open points
-- **Losses against v0.4.0 already in the base, for their owner:** `specs/regress/RuntimeTupleModelKey` (v0.4.0 and TLC: exit 75; base: stops, "a value whose source the interpreter does not track") and `--simulate` or `--generate` with several temporal properties (`LiveCounter` with `ReachesN InfOftenZero ZeroLeadsToN Steps`; v0.4.0: ok; base: stops, "needs TLC's joint violation report").
-- `check --frontier N` with the JIT and no `--cpu`: v0.4.0 ignored a small `N` on the CPU and passed a 10,000-state model with `--frontier 4`; the base stops with `frontier_full`. Not caused by this task and not changed here.
-- `xtask` unit tests did not compile with rustc 1.100.1 before this task (an uninferred closure argument in `xtask/src/sentinel.rs`); fixed in a commit of its own.
+See "Left open". `xtask` unit tests did not compile with rustc 1.100.1 before this task (an uninferred closure argument in `xtask/src/sentinel.rs`); that is fixed in a commit of its own.
 
 ## Messages after the brief, in full
 The times are UTC on January 2, 2027. Messages that only said a tool was loaded are left out.
@@ -326,6 +360,10 @@ The times are UTC on January 2, 2027. Messages that only said a tool was loaded 
 > 2. Commit work in progress and push it to your cloud/ branch, even if it does not build (say so in the commit subject).
 > 3. Rewrite REPORT.md on your report branch for a reader who has none of this session's memory: what is done with commits, what is in progress and its exact state, every decision with its reason, what you learned that the code does not show, every check with its result and which are still to run, each remaining step in order, and the full text of every task or answer you were given by message after the brief. If all your work is really finished and checked, its first line is the usual DONE line. Otherwise its first line is: HANDOVER: full commit SHA of your cloud/ branch.
 > 4. Push the report last. After that push nothing more and do nothing more, whatever message arrives: another session then writes to this branch.
+
+### January 2, 2027, the third session, two messages from the root (in short)
+- Integration first: commit what is right, put `READY: <full sha>` on top of this file, wrong answers first, no dropped test and no accepted loss, last commits at 9:00 PM CT.
+- Stop at the next clean point, start no new suites, list what is missing under "Left open", then end.
 
 ### How these were handled
 - 01:01: `crates/host/src/checkpoint.rs` is unchanged. `handles` proves that checkpoints of this build resume on the JIT to TLC's totals. Wide states: gap table, part 2.
