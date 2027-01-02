@@ -5,7 +5,8 @@
 //! never reads could end the run. A raised atom
 //! ends the run as the whole behavior, and the POSTCONDITION still runs
 
-use crate::support::{BACKENDS, tlc, write_spec};
+use crate::harness::AUTO_COLD;
+use crate::support::{BACKENDS, check, tlc, write_spec};
 
 struct Case {
     name: &'static str,
@@ -100,6 +101,148 @@ fn spec(name: &str, next: &str, defs: &str, cfg: &str) -> tempfile::TempDir {
     dir
 }
 
+fn walk(module: &str, cfg: &str, backend: &str) -> (Option<i32>, String) {
+    let read = |file: String| std::fs::read_to_string(&file).expect(&file);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = read(format!("specs/regress/{module}.tla"));
+    write_spec(
+        dir.path(),
+        module,
+        &tla,
+        &read(format!("specs/regress/{cfg}.cfg")),
+    );
+    tlc(
+        dir.path(),
+        backend,
+        &["-simulate", "num=100", "-depth", "30", module],
+    )
+}
+
+/// A walk checks the cycles of the states it reached, whatever SYMMETRY says of them. TLC
+/// 2026.12.27 agrees on all but `SymEdges`, where it drops the second of two steps between
+/// the same symmetry classes and passes
+#[test]
+fn symmetry_hides_no_cycle_of_a_walk() {
+    for (module, cfg, exit, says) in [
+        (
+            "SymEdges",
+            "SymEdges",
+            13,
+            "Temporal property Prop was violated.",
+        ),
+        (
+            "SymTwist",
+            "SymTwist",
+            13,
+            "Temporal property Prop was violated.",
+        ),
+        (
+            "SymReplay",
+            "SymReplay",
+            13,
+            "Temporal property Prop was violated.",
+        ),
+        (
+            "SymTableau",
+            "SymTableau",
+            13,
+            "Temporal property Prop was violated.",
+        ),
+        (
+            "SnapshotFold",
+            "SnapshotFoldUnfair",
+            13,
+            "Temporal property Terminates was violated.",
+        ),
+        ("SymFairExit", "SymFairExit", 0, "100 traces generated"),
+        ("SnapshotFold", "SnapshotFold", 0, "100 traces generated"),
+    ] {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = walk(module, cfg, b);
+            assert_eq!(code, Some(exit), "{cfg} {b}: {text}");
+            assert!(text.contains(says), "{cfg} {b}: {text}");
+        }
+    }
+}
+
+/// The step from `x = b` raises and the walk from `x = a` violates `Live`. TLC exits 13 on
+/// whichever it draws first
+#[test]
+fn a_symmetric_walk_reports_the_failure_it_reaches() {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, text) = walk("SymActError", "SymActError", b);
+        assert_eq!(code, Some(13), "{b}: {text}");
+        let raised = text.contains("Evaluating action property Safety failed.");
+        let violated = text.contains("Temporal property Live was violated.");
+        assert!(raised || violated, "{b}: {text}");
+    }
+}
+
+/// A SPECIFICATION with no Next gives a walk no step to take, so it deadlocks on its first
+/// state, or passes with `-deadlock`. The breadth-first search stops with exit 75 instead
+#[test]
+fn a_walk_without_a_next_state_action_ends_on_its_first_state() {
+    for (module, cfg) in [
+        ("SpecLevels", "SpecLevelsEnabled"),
+        ("SpecParts", "SpecPartsInitOnly"),
+        ("SpecParts", "SpecPartsInitOnlyStarts"),
+    ] {
+        for b in [AUTO_COLD, "interp"] {
+            let (code, text) = walk(module, cfg, b);
+            assert_eq!(code, Some(11), "{cfg} {b}: {text}");
+            assert!(
+                text.contains("Error: Deadlock reached."),
+                "{cfg} {b}: {text}"
+            );
+            assert!(
+                text.contains("The number of states generated: 1\n"),
+                "{cfg} {b}: {text}"
+            );
+        }
+    }
+    let tla = "---- MODULE NoNext ----\nVARIABLE x\nSpec == x = 0\nLive == <>(x = 0)\nStep == [][x' = x]_x\n====\n";
+    for (cfg, args, exit) in [
+        (
+            "",
+            &["-simulate", "num=5", "-depth", "6", "-deadlock"][..],
+            0,
+        ),
+        ("", &["-generate", "num=5", "-depth", "6"], 11),
+        ("PROPERTY Live", &["-simulate", "num=5", "-depth", "6"], 151),
+        ("PROPERTY Step", &["-simulate", "num=5", "-depth", "6"], 151),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_spec(
+            dir.path(),
+            "NoNext",
+            tla,
+            &format!("SPECIFICATION Spec\n{cfg}\n"),
+        );
+        for b in [AUTO_COLD, "interp"] {
+            let (code, text) = tlc(dir.path(), b, &[args, &["NoNext"]].concat());
+            assert_eq!(code, Some(exit), "{cfg} {args:?} {b}: {text}");
+        }
+    }
+    for (cfg, exit) in [
+        ("PROPERTY Live", 151),
+        ("PROPERTY Step", 151),
+        ("PROPERTY Spec", 75),
+        ("", 75),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, config) = write_spec(
+            dir.path(),
+            "NoNext",
+            tla,
+            &format!("SPECIFICATION Spec\n{cfg}\n"),
+        );
+        for b in [AUTO_COLD, "interp"] {
+            let (code, v) = check(&spec, &config, b, &["--skip-liveness".into()]);
+            assert_eq!(code, Some(exit), "{cfg} {b}: {v}");
+        }
+    }
+}
+
 /// The breadth-first search names every property its lasso violates too, in the
 /// cfg's order (TLC 2026.12.27: 4 states generated)
 #[test]
@@ -118,16 +261,32 @@ fn a_search_names_every_violated_property() {
             let says = format!("Error: Temporal properties {names} were violated.\n");
             assert!(text.contains(&says), "{at}");
             assert!(text.contains(&format!("State {end}: Stuttering")), "{at}");
-            assert!(text.contains("4 states generated, 4 distinct states found"), "{at}");
+            assert!(
+                text.contains("4 states generated, 4 distinct states found"),
+                "{at}"
+            );
         }
     }
 }
 
 fn run(case: Case) {
-    let Case { name, next, defs, properties, exit, says, states, generated } = case;
+    let Case {
+        name,
+        next,
+        defs,
+        properties,
+        exit,
+        says,
+        states,
+        generated,
+    } = case;
     let dir = spec(name, next, defs, &format!("PROPERTIES {properties}"));
     for b in BACKENDS.into_iter().chain(["interp"]) {
-        let (code, text) = tlc(dir.path(), b, &["-simulate", "num=50", "-depth", "12", name]);
+        let (code, text) = tlc(
+            dir.path(),
+            b,
+            &["-simulate", "num=50", "-depth", "12", name],
+        );
         let at = format!("{name} {b}: {text}");
         assert_eq!(code, Some(exit), "{at}");
         for line in says {
@@ -138,6 +297,9 @@ fn run(case: Case) {
             .filter(|l| l.starts_with("State ") && !l.ends_with(STUTTERING))
             .count();
         assert_eq!(shown, states, "{at}");
-        assert!(text.contains(&format!("The number of states generated: {generated}\n")), "{at}");
+        assert!(
+            text.contains(&format!("The number of states generated: {generated}\n")),
+            "{at}"
+        );
     }
 }

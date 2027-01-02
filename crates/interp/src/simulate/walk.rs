@@ -304,11 +304,9 @@ pub(super) fn walk<'a>(
         }
     }
 
-    if temporal.is_some()
-        && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
-    {
+    if temporal.is_some() && (prog.plan.view.is_some() || prog.uses_trace) {
         return Err(Stop::Unsupported(
-            "simulated liveness with VIEW, SYMMETRY or Trace".into(),
+            "simulated liveness with VIEW or Trace".into(),
         ));
     }
 

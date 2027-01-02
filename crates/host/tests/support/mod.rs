@@ -4,8 +4,14 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+use std::io::Read as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::process::{ExitStatus, Output};
 
 use serde_json::Value;
 use warpspec_abi::search_counts::ClosingTotals;
@@ -120,6 +126,26 @@ impl Job {
     pub fn run(&self) -> Ran {
         let out = self.command().output().expect("run warpspec-host");
         self.read(&out)
+    }
+
+    /// Runs the search as [`Self::run`] does, and gives the most memory it held, in bytes
+    #[cfg(target_os = "linux")]
+    pub fn run_and_measure(&self) -> (Ran, u64) {
+        let mut child = self.command().spawn().expect("run warpspec-host");
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        // a claim and its errors fit a pipe, so reading one to its end cannot block the other
+        child.stdout.take().expect("piped").read_to_end(&mut stdout).expect("its output");
+        child.stderr.take().expect("piped").read_to_end(&mut stderr).expect("its errors");
+        let pid = libc::pid_t::try_from(child.id()).expect("a process id");
+        let mut status = 0;
+        // SAFETY: an all-zero `rusage` is valid, and both pointers outlive the call
+        let (reaped, usage) = unsafe {
+            let mut usage = std::mem::zeroed::<libc::rusage>();
+            (libc::wait4(pid, &mut status, 0, &mut usage), usage)
+        };
+        assert_eq!(reaped, pid, "{}", std::io::Error::last_os_error());
+        let ran = self.read(&Output { status: ExitStatus::from_raw(status), stdout, stderr });
+        (ran, u64::try_from(usage.ru_maxrss).expect("a size") << 10)
     }
 
     /// The claim a finished child gave

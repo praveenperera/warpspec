@@ -339,9 +339,7 @@ fn unchecked_properties<P: Spec>(request: &Request) -> Option<&'static str> {
     match request.search {
         Search::Continue => Some("PROPERTIES under --continue"),
         Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
-        Search::Simulate(_) | Search::Generate(_) if request.liveness && (P::meta().symmetry || P::meta().view) => {
-            Some("temporal PROPERTIES of random walks under SYMMETRY or VIEW")
-        }
+        Search::Simulate(_) | Search::Generate(_) if request.liveness && P::meta().view => Some("temporal PROPERTIES of random walks under VIEW"),
         Search::Bfs | Search::Dfid { .. } | Search::Simulate(_) | Search::Generate(_) => None,
     }
 }

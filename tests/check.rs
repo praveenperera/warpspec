@@ -4954,7 +4954,7 @@ fn view_collapses_states_with_one_view() {
         (
             &["--simulate"],
             "generation",
-            "compiled walks check no temporal property under SYMMETRY or any state under VIEW",
+            "compiled walks check no state under VIEW",
         ),
     ] {
         let out = run(&[
@@ -9726,7 +9726,9 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
         ] {
             let (out, v) = check_on(backend, cfg, &walk);
             assert_eq!(out.status.code(), Some(0), "{cfg} on {backend}: {v}");
-            let traces = v["simulation"]["traces_completed"].as_u64().expect("traces");
+            let traces = v["simulation"]["traces_completed"]
+                .as_u64()
+                .expect("traces");
             assert!(traces > 0, "{cfg} on {backend}: {v}");
             assert_eq!(
                 v["simulation"]["states_generated"],

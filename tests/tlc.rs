@@ -3787,8 +3787,7 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
 /// interpreter. Forced compilation must decline before reporting a walk
 fn assert_walk_declined(out: &Output, args: &[&str]) {
     let text = stdout(out);
-    let reason =
-        "this walk requires the interpreter for TLC runtime operations or seeded draws";
+    let reason = "this walk requires the interpreter for TLC runtime operations or seeded draws";
     assert_eq!(out.status.code(), Some(1), "{text}");
     if args.contains(&"-tool") {
         let f = frames(&text);

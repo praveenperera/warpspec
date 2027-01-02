@@ -116,7 +116,7 @@ impl Violation {
             reported: true,
             close: Some(&closing),
         };
-        let mut print = |recovery: &mut dyn LivenessRecovery| match finalizers {
+        let print = |recovery: &mut dyn LivenessRecovery| match finalizers {
             Some(f) => f
                 .print_liveness(m, lasso, (states, steps), counts, recovery)
                 .map(Some),
@@ -338,8 +338,7 @@ fn check_tableaux<'a, 'p>(
             // time limit, which would hand a check whose search is done to the compiled
             // pipeline only to make the same checks there after its compile
             (true, Some(rp)) => {
-                let (lasso, states) =
-                    m.untimed(|| render_views(m, g, rp, out.stem, out.cycle))?;
+                let (lasso, states) = m.untimed(|| render_views(m, g, rp, out.stem, out.cycle))?;
                 (lasso, states, None)
             }
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),

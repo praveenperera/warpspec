@@ -267,6 +267,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::Recovery { .. }
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }

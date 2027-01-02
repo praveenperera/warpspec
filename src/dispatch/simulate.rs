@@ -153,7 +153,15 @@ fn execute(
         );
     }
     if ready.needs_tlc_runtime() {
-        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for TLC runtime operations or seeded draws".into()), output);
+        return retry(
+            ready,
+            Fallback::new(
+                FallbackKind::Routed(Route::TlcRuntime),
+                "this walk requires the interpreter for TLC runtime operations or seeded draws"
+                    .into(),
+            ),
+            output,
+        );
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
@@ -206,8 +214,7 @@ fn execute(
     if !supported {
         return decline(
             ready,
-            "compiled walks check no temporal property under SYMMETRY or any state under VIEW"
-                .into(),
+            "compiled walks check no state under VIEW".into(),
             output,
         );
     }
@@ -397,18 +404,17 @@ struct Walkable {
 
 impl Walkable {
     fn of(source: &Source) -> Result<Self, Stop> {
-        let (meta, temporal, unsupported) = match source {
+        let (meta, unsupported) = match source {
             Source::Generated(package) => {
                 let lir = package
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
                 let unsupported = matches!(lir.live, warpspec_lir::ir::Liveness::Unsupported(_));
-                (&lir.meta, package.checks_liveness(), unsupported)
+                (&lir.meta, unsupported)
             }
             Source::Cached(warm) => {
-                let temporal = warm.model.checks_liveness;
-                let unsupported = temporal && warm.model.meta.liveness.is_none();
-                (warm.artifact.model.meta(), temporal, unsupported)
+                let unsupported = warm.model.checks_liveness && warm.model.meta.liveness.is_none();
+                (warm.artifact.model.meta(), unsupported)
             }
         };
         let (generated, distinct) = meta.init_counts();
@@ -417,7 +423,7 @@ impl Walkable {
                 generated,
                 distinct,
             },
-            supported: !meta.view && !(temporal && meta.symmetry) && !unsupported,
+            supported: !meta.view && !unsupported,
         })
     }
 }

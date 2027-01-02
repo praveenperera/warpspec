@@ -1014,14 +1014,6 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
         bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
     }
-    // TLC checks every concrete initial state before LiveCheck.checkTrace uses
-    // symmetry fingerprints. Our behavior checker compares concrete states
-    if plan.live.is_some() && P::meta().symmetry {
-        return Err(Report::new(crate::HostStop::need_skip_liveness(
-            "simulation with temporal PROPERTIES and SYMMETRY is not supported: TLC fingerprints the trace under symmetry",
-        )));
-    }
-
     let walked = match sim.replay {
         Some(id) => replay::<P>(plan, id)?,
         None => run_walks::<P>(plan, threads),

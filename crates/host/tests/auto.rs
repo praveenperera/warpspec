@@ -31,6 +31,18 @@ fn a_one_word_model_keeps_a_bitmap_unless_it_is_asked_for_a_table() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_model_takes_little_memory() {
+    for flags in [&[][..], &["--no-dense-bitmap"]] {
+        let (ran, peak) = Job::new("ewd998big_n2").workers(4).flags(flags).run_and_measure();
+        assert_eq!(ran.passed(), EWD, "{flags:?}");
+        assert!(peak < 64 << 20, "{flags:?}: {peak} bytes");
+        // the process alone takes more than this, so a smaller reading measured nothing
+        assert!(peak > 1 << 20, "{flags:?}: {peak} bytes");
+    }
+}
+
 #[test]
 fn past_the_budget_the_search_spills_and_keeps_tlc_counts() {
     for (model, ram, flags, want) in [

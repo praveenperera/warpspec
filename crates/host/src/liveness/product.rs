@@ -1136,6 +1136,8 @@ fn seek(
 mod tests {
     use super::*;
 
+    mod oracle;
+
     #[test]
     fn workers_leave_room_for_a_lassos_reversed_edges() {
         // 200 states, each with an edge to every state: 40,000 edges, so a lasso's reversed

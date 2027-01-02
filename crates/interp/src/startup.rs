@@ -309,9 +309,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::RequireBehavior => {
-                let needs_next = !(props.invariants.is_empty()
-                    && props.action_props.is_empty()
-                    && props.temporal.is_empty());
+                let needs_next = props.need_next();
                 if prog.plan.init.is_none()
                     && (needs_next || !props.init_props.is_empty() || !prog.hir.vars.is_empty())
                 {

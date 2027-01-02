@@ -619,7 +619,7 @@ impl Freezer<'_, '_> {
             schedule,
             replay: p.replay.as_ref().map(|r| FrozenReplay {
                 atoms: self.atoms(&r.atoms.state, &r.atoms.step),
-                formulas: r.formulas.iter().map(formula).collect(),
+                formulas: r.formulas.iter().map(|(_, f)| formula(f)).collect(),
             }),
         }
     }
