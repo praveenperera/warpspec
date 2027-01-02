@@ -7,3 +7,60 @@
 # change = "deleted"                       # or "not_run", or { weakened = "<sha256 it printed>" }
 # protected_by = ["warpspec/soundness_audit::module::other"]
 # reason = "what the other test checks"
+
+[[replaced]]
+test = "warpspec-interp/lib::par::pool::tests::finish_init_joins_peers_when_a_worker_panics"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::par::crew::tests::a_start_one_worker_fails_joins_the_others_first"]
+reason = "A worker that panics or gives up while starting still ends the start only after every other worker is joined"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::lease::tests::a_lease_outlives_the_layout_hold_it_was_taken_under"
+change = "deleted"
+protected_by = ["warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released"]
+reason = "Takes the layout alone while the lease lives, which keeps its runner, and reclaims the runner once the lease is released"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::lower::rep::capacity::tests::val_info_and_layout_handle_function_repr_with_tuple_sort"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/lib::pipeline::lower::rep::capacity::tests::layouts_bound_each_sequence_at_the_sort_of_its_place",
+    "warpspec-gen/lib::pipeline::schema::stored::tests::a_sort_beside_another_sorts_storage_is_no_part_of_a_layout",
+]
+reason = "The first makes the same checks of a tuple layout. No layout pairs a tuple sort with a function any more, which the second requires"
+
+[[replaced]]
+test = "warpspec-interp/lib::par::pool::tests::init_workers_keep_the_initial_state_level_for_enabled"
+change = { weakened = "725456d3ba4fac108af229830bad7d395c5bafe8c02ad7036130064f0cd1959a" }
+protected_by = ["warpspec/perf_interp_scaling::workers_share_a_search_with_temporal_properties"]
+reason = "Requires that four workers ran where four were asked for"
+
+[[replaced]]
+test = "warpspec-interp/lib::par::pool::tests::workers_keep_the_coordinators_invariant_indices"
+change = { weakened = "7e458230a52cc5a26402f3b8fa9f76d88b94f938cdea117f7fb36f29acfb3966" }
+protected_by = ["warpspec/perf_interp_scaling::workers_share_a_search_with_temporal_properties"]
+reason = "Requires that four workers ran where four were asked for"
+
+[[replaced]]
+test = "warpspec/check::variant_records_and_set_folds_match_tlc"
+change = { weakened = "969764888d84d26e3ff59aef5fe9b6b24ee5adb838ecd61e8df5104b376d6df5" }
+protected_by = ["warpspec/check::a_model_value_key_on_an_initial_tuple_is_tlcs_error"]
+reason = "RuntimeTupleModelKey had to stop here. It must give TLC's error, counts and trace there"
+
+[[replaced]]
+test = "warpspec/check::independent_evaluations_do_not_share_normalization"
+change = { weakened = "37ebb5001665c5170657e178b391e0c99a01a8ecec12f7ff31c3baf3318af3cc" }
+protected_by = ["warpspec/check::independent_evaluations_do_not_share_normalization"]
+reason = "It took a stop or an answer from every model. SubMembers must now answer, and a compiled engine may refuse only the other two"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::eligibility::tests::broken_evidence_and_internal_errors_are_damaged_not_declines"
+change = { weakened = "ccc130587a7e618659b98393282cc58845435b74dc9db98053dfb8ea28c986b7" }
+protected_by = ["warpspec/warpspec::dispatch::eligibility::tests::broken_evidence_and_internal_errors_are_damaged_not_declines"]
+reason = "The same errors must be the same damaged stops. Only the type that holds them has another name"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::eligibility::tests::pruned_init_retries_on_cpu_only_in_automatic_mode"
+change = { weakened = "4486cf9915dd467488c462d802f865a88fcce8dbd346c19c09393cf880f215da" }
+protected_by = ["warpspec/warpspec::dispatch::eligibility::tests::pruned_init_retries_on_cpu_only_in_automatic_mode"]
+reason = "The same answer, counts and trace after the same device stop. Only how the stop is settled changed"

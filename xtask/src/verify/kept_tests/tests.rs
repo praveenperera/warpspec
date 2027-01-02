@@ -265,6 +265,34 @@ fn a_test_that_only_lost_checks_fails() {
 }
 
 #[test]
+fn a_test_that_no_longer_wants_a_stop_is_kept() {
+    let source = |stop: &str, totals: &str| {
+        inventory(&format!(
+            r#"
+            #[test]
+            fn model_keys() {{
+                {stop}
+                let v = check("ListedKey");
+                {totals}
+                assert_eq!(v["exit_code"], 75);
+            }}
+            "#
+        ))
+    };
+    let was = source(
+        r#"use report::Outcome;
+        let v = check("TupleKey");
+        assert_eq!(v["result"], "stopped");
+        assert_eq!(v["error"]["kind"], "generation");"#,
+        "",
+    );
+    assert_eq!(problems(&was, &source("", ""), &BTreeMap::new()), []);
+    let totals = "let stopped = stop_totals(&v); assert_eq!(stopped, (1, 1));";
+    let was = source("", "assert_eq!(v.totals, (1, 1));");
+    assert_eq!(problems(&was, &source("", totals), &BTreeMap::new()), []);
+}
+
+#[test]
 fn each_test_a_macro_writes_is_known_by_name() {
     let source = |rows: &str| {
         format!(

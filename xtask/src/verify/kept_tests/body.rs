@@ -89,8 +89,8 @@ impl Body {
             (self.rows.iter().collect(), now.rows.iter().collect());
         let gone = left(&all, &all_now);
         if !gone.is_empty() && left(&all_now, &all).is_empty() {
-            let gone = gone.into_iter().map(Row::text).collect();
-            return Some(Weaker::OnlyLostRows { gone });
+            let gone: Vec<_> = lost_checks(&gone).into_iter().map(Row::text).collect();
+            return (!gone.is_empty()).then_some(Weaker::OnlyLostRows { gone });
         }
         // an input that gained an answer must not hide one that lost its own
         let (was, by_input) = (self.by_input(), now.by_input());
@@ -356,6 +356,22 @@ fn left<'a>(from: &[&'a Row], other: &[&Row]) -> Vec<&'a Row> {
         .collect()
 }
 
+/// The rows of `gone` that checked something, without those of an input that no longer has to
+/// be refused
+fn lost_checks<'a>(gone: &[&'a Row]) -> Vec<&'a Row> {
+    let refused: BTreeSet<&String> = (gone.iter())
+        .filter(|row| row.expects == Expects::Refusal)
+        .flat_map(|row| &row.about)
+        .collect();
+    (gone.iter().copied())
+        .filter(|row| {
+            row.expects != Expects::Refusal
+                && !matches!(row.tokens[0].as_str(), "use" | "continue" | "break")
+                && !row.about.iter().any(|input| refused.contains(input))
+        })
+        .collect()
+}
+
 /// Whether more of `now` expects a refusal than of `was`, where `was` expected something else
 fn refused_instead(was: &[&Row], now: &[&Row]) -> Option<Refused> {
     let refuses = |row: &&Row| row.expects == Expects::Refusal;
@@ -410,17 +426,23 @@ impl Expects {
         let exit = tokens
             .iter()
             .any(|t| matches!(t.trim_matches('"'), "code" | "exit" | "exit_code"));
-        let refuses = tokens.iter().any(|token| match token.as_bytes().first() {
-            Some(b'"') => {
-                let text = token.trim_matches('"').to_lowercase();
-                text == "stopped" || words(&text).any(|w| is_refusal(&w))
-            }
-            Some(b'1') => exit && token == "1",
-            _ => {
-                let words: Vec<_> = words(token).collect();
-                words.iter().any(|w| is_refusal(w)) || words.last().is_some_and(|w| w == "stopped")
-            }
-        });
+        let refuses = tokens
+            .iter()
+            .enumerate()
+            .any(|(at, token)| match token.as_bytes().first() {
+                Some(b'"') => {
+                    let text = token.trim_matches('"').to_lowercase();
+                    text == "stopped" || words(&text).any(|w| is_refusal(&w))
+                }
+                Some(b'1') => exit && token == "1",
+                // a variable `stopped` is a search that a failure ended
+                _ if token == "stopped" => tokens.get(at + 1).is_some_and(|next| next == "("),
+                _ => {
+                    let words: Vec<_> = words(token).collect();
+                    words.iter().any(|w| is_refusal(w))
+                        || words.last().is_some_and(|w| w == "stopped")
+                }
+            });
         if refuses { Self::Refusal } else { Self::Other }
     }
 }
