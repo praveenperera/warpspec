@@ -11,10 +11,9 @@ use std::cmp::Ordering;
 use values::*;
 use warpspec_intern::gm::{self, Lazy};
 use warpspec_intern::{
-    ArenaVal, Decline, DynVal, Handle, InternArena, NameOrder, OpFault, ResourceStop, RtError,
-    Snapshot,
+    ArenaVal, Decline, DynVal, Handle, Held, InternArena, NameOrder, OpFault, ResourceStop,
+    RtError, Snapshot,
 };
-use warpspec_value::canon::Held;
 
 fn h(a: &InternArena, v: DynVal) -> Handle {
     a.intern(&v).unwrap()

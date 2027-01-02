@@ -195,6 +195,8 @@ mod tests {
     use warpspec_intern::compiled::Seed;
     use warpspec_intern::gm::FAILED;
 
+    const ANY: u32 = warpspec_intern::Held::ANY.bits();
+
     #[test]
     fn only_an_exact_success_in_this_arena_is_reused() {
         let a = Arc::new(CompiledArena::new(Seed::default()));
@@ -267,10 +269,10 @@ mod tests {
                 panic!()
             };
             push(outer, Part::Pair(one, seq));
-            let (fun, true) = Literal::Function.finish(&a, outer) else {
+            let (fun, true) = Literal::Function(ANY).finish(&a, outer) else {
                 panic!()
             };
-            assert_eq!(a.apply(fun, one), (seq, true));
+            assert_eq!(a.apply(fun, one, ANY), (seq, true));
             assert_eq!(a.at(seq, 0), two);
             let invalid = begin();
             push(invalid, Part::One(FAILED));

@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn import_ids_are_unique_and_reversible() {
-        assert_eq!(IMPORT_HASH, 0x028d_12b4_80c4_99ff);
+        assert_eq!(IMPORT_HASH, 0x83ae_dbfe_5a1f_ee65);
         let mut seen = [false; 256];
         for import in HostFn::ALL
             .into_iter()
