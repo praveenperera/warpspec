@@ -35,6 +35,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
 use crate::fingerprint::{view_uses, view_value};
+use crate::level::{Level, LevelSemantics, Outer, expr_level};
 use crate::list::List;
 use crate::load::view::ViewLabels;
 use crate::load::{Program, ProgramCheck};
@@ -1972,6 +1973,8 @@ pub(crate) fn finish_walk(
     let started = walk.stats.initial.is_some();
     let failed = !matches!(walk.verdict, Verdict::Passed);
     let mut rows = None;
+    // the ALIAS's value on each state shown, which a lasso's counterexample holds
+    let mut values = Values::default();
     if failed {
         f.emit(m, OutputEvent::Header);
         if started
@@ -1985,7 +1988,12 @@ pub(crate) fn finish_walk(
         }
         for k in 0..states.len() {
             if let Some(rows) = &mut rows {
-                let row = f.simulated(k, states, |r| f.row(m, r, states, counts, WholeLast::Yes));
+                let row = f.simulated(k, states, |r| {
+                    let value = f.alias_row(m, r, states, counts)?;
+                    let row = Finalizers::shown_alias(m, &states[k], &value)?;
+                    values.push(value);
+                    Ok(row)
+                });
                 rows.push(row.map_err(stop)?);
             }
             f.emit(m, OutputEvent::Row);
@@ -1997,7 +2005,7 @@ pub(crate) fn finish_walk(
     });
     let end = verdict_end(&walk.verdict);
     let counterexample = match started {
-        true => f.simulated_counterexample(m, &walk.walked, end, counts),
+        true => f.simulated_counterexample(m, &walk.walked, &values, end, counts),
         false => Ok(Counterexample::Empty),
     }
     .map_err(stop)?;
@@ -2034,13 +2042,29 @@ impl Finalizers {
         show(request)
     }
 
+    /// Whether the cfg's ALIAS reads the state after the one shown
+    fn alias_reads_next(&self, m: &Machine<'_>) -> bool {
+        let ops = &m.prog.hir.ops;
+        let op = self.alias.as_ref().and_then(CfgOp::op);
+        op.is_some_and(|op| {
+            expr_level(
+                ops.defs(),
+                &ops[op].body,
+                &None,
+                LevelSemantics::TlcBound,
+                Outer::Formal,
+            ) >= Level::Action
+        })
+    }
+
     /// The counterexample TLC's simulator reads its POSTCONDITIONs with. It builds a finite
     /// behavior's whether any reads it or not, evaluating the ALIAS on each state again once
-    /// the behavior is printed
+    /// the behavior is printed. Its liveness checker keeps a lasso's `shown` values
     fn simulated_counterexample(
         &self,
         m: &Machine<'_>,
         walked: &Walked,
+        shown: &Values,
         end: CheckEnd,
         counts: SearchCounts,
     ) -> R<Counterexample> {
@@ -2069,8 +2093,7 @@ impl Finalizers {
                     None => Counterexample::Unreadable,
                 }
             }
-            // the simulator's liveness checker fails on a state its ALIAS replaced
-            Walked::Lasso(_) if self.alias.is_some() => Counterexample::SimulatedAlias,
+            Walked::Lasso(_) if self.alias_reads_next(m) => Counterexample::PrimedAlias,
             Walked::Lasso(lasso) => {
                 let closing = lasso.simulated_closing();
                 let steps = TraceSteps {
@@ -2078,7 +2101,14 @@ impl Finalizers {
                     reported,
                     close: Some(&closing),
                 };
-                Counterexample::States(steps.behavior(records(m, &lasso.states)?)?)
+                let states = match self.alias {
+                    Some(_) => shown.values(m, &lasso.states)?,
+                    None => Some(records(m, &lasso.states)?),
+                };
+                match states {
+                    Some(states) => Counterexample::States(steps.behavior(states)?),
+                    None => Counterexample::Unreadable,
+                }
             }
         })
     }

@@ -62,7 +62,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - With `--continue`, checks report invariant violations in discovery order and stop at the first deadlock or error in TLC's order.
 - `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends.
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
-- `CounterExample` in a `POSTCONDITION` includes each action's name and location, and `console |-> FALSE` after an evaluation error.
+- `CounterExample` in a `POSTCONDITION` includes each action's name and location, the step that closes a lasso, and `console |-> FALSE` after an evaluation error. An action that no definition names is `UnnamedAction`, and a simulated lasso holds the values its `ALIAS` showed.
 - A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module.
 - `-maxSetSize` counts the repeats TLC lists while it walks a nested lazy set, as well as its members. `UNION {(SUBSET {1, 2}) \cup (SUBSET {1, 2}), {{5}, {6}, {7}}}` has 7 members but lists 11 entries, so a check with `-maxSetSize 10` exits 75, as in TLC. A product, set of records or set of functions over such a set counts every combination of its repeats.
 - PlusCal macros can return inside a procedure, also when a procedure is named `null`. A bound name that shadows a recursive function is no longer read as a call to it.

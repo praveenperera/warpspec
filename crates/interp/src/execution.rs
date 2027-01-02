@@ -197,9 +197,9 @@ pub(crate) enum Counterexample {
     Empty,
     /// The trace to the failure, as TLC's counterexample records it
     States(Behavior),
-    /// A simulated behavior's lasso under an ALIAS, where TLC's liveness checker looks for the
-    /// cycle among states the ALIAS replaced and misses it
-    SimulatedAlias,
+    /// A simulated behavior's lasso under an ALIAS that reads the next state, where TLC's
+    /// liveness checker gives it the state before, and none on the first
+    PrimedAlias,
     /// The worker's ALIAS raised on a state, where TLC keeps an `_ALIASEvalError` record
     /// the interpreter does not build
     Unreadable,

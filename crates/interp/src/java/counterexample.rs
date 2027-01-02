@@ -3,7 +3,7 @@
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative};
 
-use crate::action::{Label, LabelArgs};
+use crate::action::{Label, LabelArgs, split::Naming};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Env, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, TraceBinding};
@@ -39,9 +39,10 @@ pub(crate) fn unnamed_action() -> SpecEntry {
 const UNREADABLE: &str = "a counterexample on whose state the worker's ALIAS raised, which TLC \
                           keeps as an _ALIASEvalError record";
 
-/// Why the counterexample of a simulated lasso under an ALIAS is refused
-const SIMULATED_ALIAS: &str = "the counterexample of a simulated lasso under an ALIAS, whose \
-                               cycle TLC's liveness checker misses";
+/// Why the counterexample of a simulated lasso under an ALIAS that reads the next state is
+/// refused
+const PRIMED_ALIAS: &str = "the counterexample of a simulated lasso under an ALIAS that reads \
+                            the next state, where TLC's simulator has none for the first";
 
 impl<'p> Machine<'p> {
     /// `TLCExt!Trace`: the states up to the one being evaluated, as the printer, the worker's
@@ -132,9 +133,9 @@ impl<'p> Machine<'p> {
                 ..
             }) => self.recorded(behavior, self.prog.generate_spec_te),
             Context::Postcondition(Final {
-                counterexample: Counterexample::SimulatedAlias,
+                counterexample: Counterexample::PrimedAlias,
                 ..
-            }) => Err(Fault::unsupported(SIMULATED_ALIAS)),
+            }) => Err(Fault::unsupported(PRIMED_ALIAS)),
             Context::Postcondition(Final {
                 counterexample: Counterexample::Unreadable,
                 ..
@@ -225,21 +226,23 @@ impl<'p> Machine<'p> {
                 return Err(refuse("takes an action the search did not keep".into()));
             }
         };
-        let sites = self.prog.sites.as_ref();
-        let site = sites.and_then(|s| s.action(&label.name));
-        let body = || {
-            let action = self
-                .actions
-                .get()?
-                .get(usize::try_from(label.split).ok()?)?;
-            self.prog.locations.get(&action.predicate().0.id())
+        // the split of Next says whether a definition names the action, as the label's own name
+        // for one written out in place is only how traces show it
+        let planned = usize::try_from(label.split)
+            .ok()
+            .and_then(|k| self.actions.get()?.get(k))
+            .ok_or_else(|| refuse(format!("takes {}, which no split of Next has", label.name)))?;
+        let site = match planned.naming() {
+            Naming::Defined => self.prog.sites.as_ref().and_then(|s| s.action(&label.name)),
+            Naming::Unnamed => None,
         };
+        let body = || self.prog.locations.get(&planned.predicate().0.id());
         // TLC places a step through an INSTANCE at the INSTANCE
         let at = site.as_ref().and_then(|s| s.instance).or_else(body);
         let at =
             at.ok_or_else(|| refuse(format!("takes {}, which has no known location", label.name)))?;
         let entry = self.spec_entry_record(&SpecEntry {
-            name: label.name.to_string(),
+            name: planned.tlc_name().to_string(),
             loc: at.clone(),
         })?;
         let args = match &label.args {
@@ -323,9 +326,9 @@ impl<'p> Machine<'p> {
                     self.budget().items(behavior.states().to_vec())?,
                 )),
                 Context::Postcondition(Final {
-                    counterexample: Counterexample::SimulatedAlias,
+                    counterexample: Counterexample::PrimedAlias,
                     ..
-                }) => Err(Fault::unsupported(SIMULATED_ALIAS)),
+                }) => Err(Fault::unsupported(PRIMED_ALIAS)),
                 Context::Postcondition(Final {
                     counterexample: Counterexample::Unreadable,
                     ..

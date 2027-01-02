@@ -840,10 +840,14 @@ Stutter == Init /\ [][Up]_x /\ WF_x(Up)
 Sits == Init /\ [][Up \/ Down(2)]_x
 Still == Init /\ [][x = 7 /\ x' = 8]_x
 Never == <>(x = 5)
+Next == ToMiddle
+Bare == Init /\ [][Next /\ x < 5]_x /\ WF_x(Next)
 NotTwo == (~<>(x = 2)) /\ (<>[](x = 2))
 Small == x < 2
 Shown == [x |-> x, twice |-> 2 * x]
 Raises == [x |-> 4 \div (x - 1)]
+Primed == [x |-> x, after |-> x']
+Loud == IF PrintT(<<"shown", x>>) THEN Raises ELSE <<>>
 Steps == {<<e[1], e[2].name, e[2].location.beginLine, e[3]>> : e \in CounterExample.action}
 Post == /\ PrintT(Steps)
         /\ PrintT(CounterExample.state)
@@ -1033,6 +1037,25 @@ const RECORDED: &[Recorded] = &[
 <<[x |-> 0, twice |-> 0], [x |-> 1, twice |-> 2], [x |-> 2, twice |-> 4]>>
 {}"#,
     },
+    Recorded {
+        name: "a step no definition names, in a spec that defines Next",
+        cfg: "SPECIFICATION Bare\nPROPERTY Never\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((1, 2)),
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "UnnamedAction", 16, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "UnnamedAction", 16, <<3, [x |-> 2]>>>>,
+  <<<<3, [x |-> 2]>>, "UnnamedAction", 16, <<2, [x |-> 1]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{ [ name |-> "UnnamedAction",
+    location |->
+        [ beginLine |-> 16,
+          beginColumn |-> 20,
+          endLine |-> 16,
+          endColumn |-> 32,
+          module |-> "M" ] ] }"#,
+    },
 ];
 
 /// A POSTCONDITION that read a temporal violation's `CounterExample`, or the actions of a Next
@@ -1072,6 +1095,112 @@ fn a_postcondition_reads_the_counterexample_tlc_records() {
                 }
             }
         }
+    }
+}
+
+/// TLC 2026.11.28's answers under `-simulate num=3 -depth 9`, each exit 13 by `Never`: the
+/// SPECIFICATION, the ALIAS, and what the check prints. The simulator records a lasso by what the
+/// ALIAS gave each state it showed, evaluated once, and a stutter by no action
+const SIMULATED: &[(&str, &str, &str)] = &[
+    (
+        "Middle",
+        "Shown",
+        r#"{ <<<<1, [x |-> 0, twice |-> 0]>>, "Up", 4, <<2, [x |-> 1, twice |-> 2]>>>>,
+  <<<<2, [x |-> 1, twice |-> 2]>>, "Up", 4, <<3, [x |-> 2, twice |-> 4]>>>>,
+  <<<<3, [x |-> 2, twice |-> 4]>>, "Down", 5, <<2, [x |-> 1, twice |-> 2]>>>> }
+{ <<1, [x |-> 0, twice |-> 0]>>,
+  <<2, [x |-> 1, twice |-> 2]>>,
+  <<3, [x |-> 2, twice |-> 4]>> }
+<<[x |-> 0, twice |-> 0], [x |-> 1, twice |-> 2], [x |-> 2, twice |-> 4]>>
+{ [ name |-> "Down",
+    location |->
+        [ beginLine |-> 5,
+          beginColumn |-> 12,
+          endLine |-> 5,
+          endColumn |-> 26,
+          module |-> "M" ],
+    context |-> [i |-> 1],
+    parameters |-> <<"i">> ] }"#,
+    ),
+    (
+        "Stutter",
+        "Shown",
+        r#"{ <<<<1, [x |-> 0, twice |-> 0]>>, "Up", 4, <<2, [x |-> 1, twice |-> 2]>>>>,
+  <<<<2, [x |-> 1, twice |-> 2]>>, "Up", 4, <<3, [x |-> 2, twice |-> 4]>>>>,
+  << <<3, [x |-> 2, twice |-> 4]>>,
+     "UnnamedAction",
+     0,
+     <<3, [x |-> 2, twice |-> 4]>> >> }
+{ <<1, [x |-> 0, twice |-> 0]>>,
+  <<2, [x |-> 1, twice |-> 2]>>,
+  <<3, [x |-> 2, twice |-> 4]>> }
+<<[x |-> 0, twice |-> 0], [x |-> 1, twice |-> 2], [x |-> 2, twice |-> 4]>>
+{ [ name |-> "UnnamedAction",
+    location |->
+        [ beginLine |-> 0,
+          beginColumn |-> 0,
+          endLine |-> 0,
+          endColumn |-> 0,
+          module |-> "--TLA+ BUILTINS--" ] ] }"#,
+    ),
+    (
+        "Middle",
+        "Loud",
+        r#"<<"shown", 0>>
+<<"shown", 1>>
+<<"shown", 2>>
+{<<<<1, [x |-> -4]>>, "Up", 4, <<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>>>, <<<<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>, "Up", 4, <<3, [x |-> 4]>>>>, <<<<3, [x |-> 4]>>, "Down", 5, <<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>>>}
+{<<1, [x |-> -4]>>, <<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>, <<3, [x |-> 4]>>}
+<<[x |-> -4], [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."], [x |-> 4]>>
+{ [ name |-> "Down",
+    location |->
+        [ beginLine |-> 5,
+          beginColumn |-> 12,
+          endLine |-> 5,
+          endColumn |-> 26,
+          module |-> "M" ],
+    context |-> [i |-> 1],
+    parameters |-> <<"i">> ] }"#,
+    ),
+];
+
+/// The report of simulating [`RECORDED_SPEC`] by `spec` under `alias`
+fn simulated(spec: &str, alias: &str, backend: &str) -> (Option<i32>, Value) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = format!(
+        "SPECIFICATION {spec}\nPROPERTY Never\nALIAS {alias}\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n"
+    );
+    let (spec, cfg) = write_spec(dir.path(), "M", RECORDED_SPEC, &cfg);
+    let walk = ["--simulate", "--num-traces", "3", "--depth", "9"].map(String::from);
+    check(&spec, &cfg, backend, &walk)
+}
+
+/// A POSTCONDITION read no counterexample of a simulated lasso under an ALIAS
+#[test]
+fn a_simulated_lasso_records_what_its_alias_showed() {
+    for (spec, alias, prints) in SIMULATED {
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = simulated(spec, alias, backend);
+            let at = format!("{spec} under {alias} on {backend}: {v}");
+            assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["violation"]["property"], "Never", "{at}");
+            let printed = v["prints"].as_array().unwrap_or_else(|| panic!("{at}"));
+            let printed: Vec<&str> = printed.iter().filter_map(Value::as_str).collect();
+            assert_eq!(printed.join("\n"), *prints, "{at}");
+        }
+    }
+}
+
+/// TLC's simulator gives a lasso's ALIAS the state before as its next state, and none on the
+/// first, where reading it is a NullPointerException. No counterexample of TLC's holds its
+/// values, so the POSTCONDITION is refused
+#[test]
+fn a_simulated_lasso_s_primed_alias_is_not_recorded() {
+    for backend in ["interp", AUTO_COLD] {
+        let (_, v) = simulated("Middle", "Primed", backend);
+        let why = "under an ALIAS that reads the next state";
+        assert!(v.to_string().contains(why), "{backend}: {v}");
+        assert_eq!(v["prints"], json!([]), "{backend}: {v}");
     }
 }
 
