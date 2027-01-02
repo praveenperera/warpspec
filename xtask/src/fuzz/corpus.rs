@@ -96,6 +96,25 @@ impl StageRecord {
             .then_some(m.distinct_states)
             .flatten()
     }
+
+    /// The verdict label for an optional stage record, or `"-"` when absent
+    pub(super) fn verdict_cell(record: Option<&Self>) -> &'static str {
+        record.map_or("-", |s| s.verdict.label())
+    }
+
+    /// The exit code for an optional stage record, or `"-"` when absent
+    pub(super) fn code_cell(record: Option<&Self>) -> String {
+        record
+            .and_then(|s| s.code)
+            .map_or_else(|| "-".to_string(), |c| c.to_string())
+    }
+
+    /// The complete distinct-state count for an optional stage record, or `"-"` when absent
+    pub(super) fn distinct_cell(record: Option<&Self>) -> String {
+        record
+            .and_then(Self::complete_distinct)
+            .map_or_else(|| "-".to_string(), |d| d.to_string())
+    }
 }
 
 #[derive(Deserialize)]
@@ -117,6 +136,32 @@ pub struct Entry {
     pub warpspec_crash: Option<String>,
     /// A copy of the entry, for `fuzztla print`
     pub file: PathBuf,
+}
+
+impl Entry {
+    /// The refusal message recorded in the adapter's crash sidecar, if any
+    pub(super) fn refusal_reason(&self) -> Option<String> {
+        match self.warpspec_crash.as_deref().and_then(adapter::parse_tag) {
+            Some(Tagged::Refused(_, message)) => Some(message),
+            _ => None,
+        }
+    }
+
+    /// The human-readable detail for this entry under `class`, for TSV rows
+    pub(super) fn detail(&self, class: &Class) -> String {
+        match class {
+            Class::Disagree(m) => m.to_string(),
+            Class::Fault(m) => m.clone(),
+            Class::Agree(b) => format!("same {}", b.label()),
+            Class::Refused(_) => self.refusal_reason().unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Sanitizes and truncates an entry detail for a single TSV cell
+pub(super) fn tsv_detail(detail: &str) -> String {
+    util::first_chars(&detail.replace(['\t', '\n'], " "), 200).to_string()
 }
 
 /// How warpspec's answer on an entry compares with TLC's
@@ -236,6 +281,15 @@ impl Class {
         match self {
             Self::Disagree(m) => m.triage().label(),
             _ => "",
+        }
+    }
+
+    /// The mismatch or fault description for a candidate bug, empty for other classes
+    pub fn bug_detail(&self) -> String {
+        match self {
+            Self::Disagree(m) => m.to_string(),
+            Self::Fault(m) => m.clone(),
+            _ => String::new(),
         }
     }
 }
@@ -647,7 +701,16 @@ impl Corpus {
 /// keeps no cfg, and whether it names a property follows its generator's state, which the
 /// module does not show
 pub fn extract(tools: &Tools, corpus: &Path, entry: &Entry, out: &Path) -> Result<()> {
-    let mut cmd = tools.fuzztla();
+    extract_with(tools.fuzztla(), corpus, entry, out)
+}
+
+/// Extracts `entry`'s archived module and cfg using the given `fuzztla` command
+pub(super) fn extract_with(
+    mut cmd: Command,
+    corpus: &Path,
+    entry: &Entry,
+    out: &Path,
+) -> Result<()> {
     cmd.arg("print")
         .arg(format!("--corpus={}", corpus.display()))
         .arg("--spec")
@@ -809,9 +872,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 *summary.refused.entry(r.label().into()).or_default() += 1;
                 let tlc = e.tlc.as_ref().map_or("none", |t| t.verdict.label());
                 *summary.refused_by_tlc.entry(tlc.into()).or_default() += 1;
-                if let Some(Tagged::Refused(_, m)) =
-                    e.warpspec_crash.as_deref().and_then(adapter::parse_tag)
-                {
+                if let Some(m) = e.refusal_reason() {
                     *reasons.entry(reason_key(&m)).or_default() += 1;
                 }
             }
@@ -830,7 +891,6 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
         if class != Class::Unchecked {
             summary.checked += 1;
         }
-        let verdict = |s: &Option<StageRecord>| s.as_ref().map_or("-", |s| s.verdict.label());
         if let (Some(t), Some(w)) = (&e.tlc, &e.warpspec)
             && t.verdict != Verdict::Crashed
             && w.verdict != Verdict::Crashed
@@ -844,44 +904,20 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 ))
                 .or_default() += 1;
         }
-        let detail = match &class {
-            Class::Disagree(m) => m.to_string(),
-            Class::Fault(m) => m.clone(),
-            Class::Agree(b) => format!("same {}", b.label()),
-            Class::Refused(_) => e
-                .warpspec_crash
-                .as_deref()
-                .and_then(adapter::parse_tag)
-                .and_then(|t| match t {
-                    Tagged::Refused(_, m) => Some(m),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
-        let distinct = |s: &Option<StageRecord>| {
-            s.as_ref()
-                .and_then(StageRecord::complete_distinct)
-                .map_or("-".to_string(), |d| d.to_string())
-        };
-        let code = |s: &Option<StageRecord>| {
-            s.as_ref()
-                .and_then(|s| s.code)
-                .map_or("-".to_string(), |c| c.to_string())
-        };
+        let detail = e.detail(&class);
         rows.push(format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             e.hash,
             class.label(),
             class.triage(),
-            verdict(&e.tlc),
-            verdict(&e.apalache),
-            verdict(&e.warpspec),
-            code(&e.tlc),
-            code(&e.warpspec),
-            distinct(&e.tlc),
-            distinct(&e.warpspec),
-            util::first_chars(&detail.replace(['\t', '\n'], " "), 200)
+            StageRecord::verdict_cell(e.tlc.as_ref()),
+            StageRecord::verdict_cell(e.apalache.as_ref()),
+            StageRecord::verdict_cell(e.warpspec.as_ref()),
+            StageRecord::code_cell(e.tlc.as_ref()),
+            StageRecord::code_cell(e.warpspec.as_ref()),
+            StageRecord::distinct_cell(e.tlc.as_ref()),
+            StageRecord::distinct_cell(e.warpspec.as_ref()),
+            tsv_detail(&detail)
         ));
         if class.is_bug() {
             summary.candidate_bugs += 1;
@@ -910,11 +946,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 "hash": e.hash,
                 "class": class.label(),
                 "triage": class.triage(),
-                "detail": match class {
-                    Class::Disagree(m) => m.to_string(),
-                    Class::Fault(m) => m.clone(),
-                    _ => String::new(),
-                },
+                "detail": class.bug_detail(),
                 "apalache": e.apalache.as_ref().map(|s| s.verdict.label()),
                 "dir": extracted.as_ref().ok().map(|_| dir.strip_prefix(out).unwrap_or(&dir).display().to_string()),
                 "extract_error": extracted.err().map(|e| e.to_string()),

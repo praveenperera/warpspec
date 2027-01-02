@@ -23,7 +23,6 @@ use color_eyre::eyre::{Context, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::adapter::{self, Tagged};
 use super::corpus::{self, Class, Corpus, Entry, Failure, StageRecord, Triage, Verdict, classify};
 use super::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
 use super::set_key;
@@ -562,7 +561,12 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
         }
-        match extract_with_bin(&fuzztla_bin, a.java_home.as_deref(), &corpus, entry, &dir) {
+        match corpus::extract_with(
+            fuzztla_command(&fuzztla_bin, a.java_home.as_deref()),
+            &corpus,
+            entry,
+            &dir,
+        ) {
             Ok(()) => {
                 bug.dir = Some(dir.strip_prefix(&out).unwrap_or(&dir).display().to_string());
                 let repro = json!({
@@ -643,34 +647,6 @@ fn fuzztla_command(bin: &Path, java_home: Option<&Path>) -> Command {
             .env("PATH", std::env::join_paths(paths).unwrap_or(path));
     }
     cmd
-}
-
-fn extract_with_bin(
-    fuzztla_bin: &Path,
-    java_home: Option<&Path>,
-    corpus: &Path,
-    entry: &Entry,
-    out: &Path,
-) -> Result<()> {
-    let mut cmd = fuzztla_command(fuzztla_bin, java_home);
-    cmd.arg("print")
-        .arg(format!("--corpus={}", corpus.display()))
-        .arg("--spec")
-        .arg(&entry.file);
-    let printed = util::capture_now(&mut cmd)?;
-    if !printed.status.success() {
-        bail!("fuzztla print {}: {}", entry.hash, printed.stderr);
-    }
-    let module = super::archive_dir(corpus).join(adapter::archive_key(&printed.stdout));
-    let verdict = entry.warpspec.as_ref().map(|w| w.verdict);
-    let checked = corpus::archived_check(&module, verdict)
-        .wrap_err_with(|| format!("extract {}", entry.hash))?;
-    fs::create_dir_all(out)?;
-    for file in ["FuzzInput.tla", "FuzzInput.cfg"] {
-        fs::copy(checked.join(file), out.join(file))
-            .wrap_err_with(|| format!("copy {}", checked.join(file).display()))?;
-    }
-    Ok(())
 }
 
 /// Classify `entries` into a [`ShardSummary`] tracking both overall and TLC-valid counts.
@@ -781,19 +757,9 @@ pub fn summarize_entries(
                 tlc_valid,
                 class: class.label(),
                 triage: class.triage().to_string(),
-                tlc_verdict: e
-                    .tlc
-                    .as_ref()
-                    .map_or("-".into(), |s| s.verdict.label().into()),
-                warpspec_verdict: e
-                    .warpspec
-                    .as_ref()
-                    .map_or("-".into(), |s| s.verdict.label().into()),
-                detail: match &class {
-                    Class::Disagree(m) => m.to_string(),
-                    Class::Fault(m) => m.clone(),
-                    _ => String::new(),
-                },
+                tlc_verdict: StageRecord::verdict_cell(e.tlc.as_ref()).into(),
+                warpspec_verdict: StageRecord::verdict_cell(e.warpspec.as_ref()).into(),
+                detail: class.bug_detail(),
                 dir: None,
                 extract_error: None,
             });
@@ -808,47 +774,22 @@ fn render_entries_tsv(entries: &[Entry]) -> Vec<String> {
         "hash\ttlc_valid\tclass\ttriage\ttlc\twarpspec\ttlc_code\twarpspec_code\ttlc_distinct\twarpspec_distinct\tdetail"
             .to_string(),
     ];
-    let verdict = |s: &Option<StageRecord>| s.as_ref().map_or("-", |s| s.verdict.label());
-    let code = |s: &Option<StageRecord>| {
-        s.as_ref()
-            .and_then(|s| s.code)
-            .map_or("-".to_string(), |c| c.to_string())
-    };
-    let distinct = |s: &Option<StageRecord>| {
-        s.as_ref()
-            .and_then(StageRecord::complete_distinct)
-            .map_or("-".to_string(), |d| d.to_string())
-    };
     for e in entries {
         let class = classify(e);
-        let detail = match &class {
-            Class::Disagree(m) => m.to_string(),
-            Class::Fault(m) => m.clone(),
-            Class::Agree(b) => format!("same {}", b.label()),
-            Class::Refused(_) => e
-                .warpspec_crash
-                .as_deref()
-                .and_then(adapter::parse_tag)
-                .and_then(|t| match t {
-                    Tagged::Refused(_, m) => Some(m),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
+        let detail = e.detail(&class);
         rows.push(format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             e.hash,
             is_tlc_valid(e),
             class.label(),
             class.triage(),
-            verdict(&e.tlc),
-            verdict(&e.warpspec),
-            code(&e.tlc),
-            code(&e.warpspec),
-            distinct(&e.tlc),
-            distinct(&e.warpspec),
-            util::first_chars(&detail.replace(['\t', '\n'], " "), 200),
+            StageRecord::verdict_cell(e.tlc.as_ref()),
+            StageRecord::verdict_cell(e.warpspec.as_ref()),
+            StageRecord::code_cell(e.tlc.as_ref()),
+            StageRecord::code_cell(e.warpspec.as_ref()),
+            StageRecord::distinct_cell(e.tlc.as_ref()),
+            StageRecord::distinct_cell(e.warpspec.as_ref()),
+            corpus::tsv_detail(&detail),
         ));
     }
     rows
