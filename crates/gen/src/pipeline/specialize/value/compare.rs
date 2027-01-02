@@ -667,17 +667,6 @@ impl<'a> Spec<'a> {
         (whole && self.keyed_alike(k, &dom)).then_some(GraphKeys::Mixed)
     }
 
-    /// Whether `k` is an untyped model value, which TLC finds unequal to every key of sort
-    /// `dom`
-    pub(super) fn foreign_model(&self, k: &CoreVal, dom: &Sort) -> bool {
-        sorts::of(k) == Sort::Model
-            && model_member(k, self.types.typed()) == Some(false)
-            && !matches!(
-                dom,
-                Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom
-            )
-    }
-
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone
     pub(super) fn keyed_alike(&self, k: &CoreVal, dom: &Sort) -> bool {
         comparable(&sorts::of(k), dom, self.types)

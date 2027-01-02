@@ -650,7 +650,12 @@ impl<'a> Spec<'a> {
                     return Ok(self.bool(false));
                 }
                 if let Sort::Function { dom, .. } = &fs
-                    && self.foreign_model(k, dom)
+                    && ks == Sort::Model
+                    && model_member(k, self.types.typed()) == Some(false)
+                    && !matches!(
+                        **dom,
+                        Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom
+                    )
                 {
                     return Ok(self.bool(false));
                 }

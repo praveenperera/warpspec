@@ -132,39 +132,50 @@ impl<'a> Spec<'a> {
                     "an EXCEPT with an empty path",
                 );
             };
-            if let Receiver::Unbuilt(c) = &receiver {
-                if ups.len() > 1 {
-                    let sort = sorts::of(key);
-                    if prior_keys
-                        .iter()
-                        .any(|other| !comparable(&sort, other, self.types))
-                    {
-                        return unsupported(
-                            DeclineRule::IncomparableOperands,
-                            "lazy EXCEPT clauses with incomparable keys",
-                        );
+            let agreed = |s: &Self, c| s.agreed_keys(kind, &fv, key, c).is_some();
+            let inside = match &receiver {
+                Receiver::Unbuilt(c) => {
+                    if ups.len() > 1 {
+                        let sort = sorts::of(key);
+                        if prior_keys
+                            .iter()
+                            .any(|other| !comparable(&sort, other, self.types))
+                        {
+                            return unsupported(
+                                DeclineRule::IncomparableOperands,
+                                "lazy EXCEPT clauses with incomparable keys",
+                            );
+                        }
+                        prior_keys.push(sort);
                     }
-                    prior_keys.push(sort);
+                    Some(self.in_bounds(c, key, st, id)?)
                 }
-                let inside = self.in_bounds(c, key, st, id)?;
-                fv = self.cond(
+                // the two forms take the same keys wherever neither test fails
+                Receiver::Either(c)
+                    if !agreed(self, Some(c))
+                        && let Some(graph) = kind.converted().graph_keys() =>
+                {
+                    self.unsettled(|s| s.has_key(&fv, graph, key, id))?;
+                    Some(self.unsettled(|s| s.in_bounds(c, key, st, id))?)
+                }
+                Receiver::Either(_) | Receiver::Built | Receiver::Value => None,
+            };
+            fv = match (inside, &receiver) {
+                (Some(inside), _) => self.cond(
                     inside,
                     |s| s.except_at(UpdateBase::InDomain(fv.clone()), update, &keys, env, st, id),
                     |_| Ok(fv.clone()),
-                )?;
-                continue;
-            }
-            let base = match &receiver {
-                Receiver::Built => UpdateBase::Listed(fv),
-                // no key of the graph equals this one, so only the test of the bounds can fail
-                Receiver::Either(c) if self.foreign_model(key, &sorts::domain(&sorts::of(&fv))) => {
-                    self.unsettled(|s| s.in_bounds(c, key, st, id))?;
-                    continue;
+                )?,
+                (None, Receiver::Built) => {
+                    self.except_at(UpdateBase::Listed(fv), update, &keys, env, st, id)?
                 }
-                Receiver::Either(c) => UpdateBase::Open(fv, Some(c)),
-                Receiver::Unbuilt(_) | Receiver::Value => UpdateBase::Open(fv, None),
+                (None, Receiver::Either(c) | Receiver::Unbuilt(c)) => {
+                    self.except_at(UpdateBase::Open(fv, Some(c)), update, &keys, env, st, id)?
+                }
+                (None, Receiver::Value) => {
+                    self.except_at(UpdateBase::Open(fv, None), update, &keys, env, st, id)?
+                }
             };
-            fv = self.except_at(base, update, &keys, env, st, id)?;
         }
         Ok(fv)
     }

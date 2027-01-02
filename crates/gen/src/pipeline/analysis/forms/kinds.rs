@@ -98,7 +98,7 @@ impl FuncKind {
     }
 
     /// This once TLC has built the graph of the function
-    fn converted(self) -> Self {
+    pub(crate) fn converted(self) -> Self {
         match self {
             Self::Lazy | Self::LazyListed => Self::Listed,
             Self::LazyInterval => Self::Interval,
