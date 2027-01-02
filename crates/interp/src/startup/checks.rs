@@ -379,14 +379,15 @@ fn written_arity(e: &Expr, args: &[Expr]) -> usize {
     args.len().saturating_sub(hidden)
 }
 
-/// The name TLC reports the operand `p` of a box by: its own, or none where the box takes the
-/// name of the part it stands in
+/// The name TLC reports the operand `p` of a box by: its own where the source writes it with no
+/// arguments, or none where the box takes the name of the part it stands in
 fn always_expr_name<'p>(
     prog: &'p crate::load::Program,
     p: &'p Expr,
     env: &Env<'p>,
 ) -> Option<String> {
-    if let Some(n) = prog.prop_call_names.get(&p.id()) {
+    let applied = matches!(&p.kind, ExprKind::CallLocal(_, args) if written_arity(p, args) > 0);
+    if !applied && let Some(n) = prog.prop_call_names.get(&p.id()) {
         return Some(n.clone());
     }
     match &p.kind {
