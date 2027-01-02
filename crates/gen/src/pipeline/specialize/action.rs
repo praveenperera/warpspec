@@ -545,8 +545,12 @@ impl<'a> Spec<'a> {
             ExprKind::Compose(a, b) => {
                 self.cdot_enabled(id)?;
                 let first = self.b.sites().len();
+                let next = st.mode == Mode::Next;
                 let action = self.compose([a, b], env, k, st)?;
-                self.b.composed_since(first);
+                // the worker sees only an error that leaves a composition of Next itself
+                if next {
+                    self.b.composed_since(first);
+                }
                 Ok(action)
             }
             ExprKind::Temporal(..) => unsupported("a temporal form in an action"),
