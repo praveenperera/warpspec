@@ -356,11 +356,7 @@ fn an_unlisted_set_of_an_operand_that_is_no_set_raises_nothing() {
             r"Len(<<W \cup C>>) = 1",
             Some(Decline::Runner("unsupported")),
         ),
-        (
-            "InUnion",
-            r"2 \in (C \cup UNION {W, C})",
-            Some(Decline::Runner("unsupported")),
-        ),
+        ("InUnion", r"2 \in (C \cup UNION {W, C})", None),
         ("InSubset", r"C \subseteq (W \cup C)", None),
         ("InEmptySubset", r"{} \subseteq (W \cup C)", None),
         (
@@ -370,21 +366,9 @@ fn an_unlisted_set_of_an_operand_that_is_no_set_raises_nothing() {
         ),
         ("FiltUnion", r"2 \in (C \cup {e \in W : e > 0})", None),
         ("PowerTuple", r"Len(<<SUBSET W>>) = 1", None),
-        (
-            "FuncSetTuple",
-            r"Len(<<[C -> W]>>) = 1",
-            Some(Decline::Runner("unsupported")),
-        ),
-        (
-            "RecSetTuple",
-            r"Len(<<[a : W]>>) = 1",
-            Some(Decline::Generation("set size:")),
-        ),
-        (
-            "ProdTuple",
-            r"Len(<<W \X C>>) = 1",
-            Some(Decline::Generation("set size:")),
-        ),
+        ("FuncSetTuple", r"Len(<<[C -> W]>>) = 1", None),
+        ("RecSetTuple", r"Len(<<[a : W]>>) = 1", None),
+        ("ProdTuple", r"Len(<<W \X C>>) = 1", None),
         ("DomCup", r"2 \in DOMAIN [e \in (W \cup C) |-> 1]", None),
     ] {
         check_operand(
@@ -854,7 +838,7 @@ fn the_domain_over_a_union_with_no_set_fails_once_asked() {
     check_formulas(
         &[(
             "DomainKept",
-            r"Len(<<DOMAIN [e \in (UNION {S,V}) |-> 1]>>) = 1",
+            r"Len(<<DOMAIN [e \in (UNION {S,V}) |-> 1 \div 0]>>) = 1",
         )],
         &[
             ("DomainMember", r"a \in DOMAIN [e \in (UNION {S,V}) |-> 1]"),

@@ -663,6 +663,23 @@ impl<'a> Spec<'a> {
             {
                 return self.value_by(&c.binds[0].set, &c.env, st, d);
             }
+            if d.is_evaluated()
+                && class.class.reduces() == Some(true)
+                && !class.always_reduces()
+                && !self.facts.effects.at(c.binds[0].set.id()).any()
+            {
+                // TLC builds the function, whose body may fail, only over a set it holds reduced
+                let set = self.set_val(&c.binds[0].set, &c.env, st)?;
+                let built = self.reducible(&set, id)?;
+                return self.cond(
+                    built,
+                    |s| {
+                        s.value(f, env, st)?;
+                        s.discarded_set(id)
+                    },
+                    |s| s.discarded_set(id),
+                );
+            }
             if !class.always_reduces() && !self.facts.effects.at(c.binds[0].set.id()).any() {
                 let dom = self.value_by(&c.binds[0].set, &c.env, st, d)?;
                 let is_set = self.is_set(&dom, id)?;
