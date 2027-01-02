@@ -1270,8 +1270,8 @@ class JobShards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             variables = Path(tmp) / "env"
             for system, part, shard, broken, kept in [
-                    ("windows", "cli", "1/4", lambda args: False, True),
-                    ("windows", "cli", "3/4", lambda args: "--no-run" not in args, True),
+                    ("windows", "cli", "1/3", lambda args: False, True),
+                    ("windows", "cli", "3/3", lambda args: "--no-run" not in args, True),
                     ("macos", "generator", None, lambda args: "--no-run" in args, False)]:
                 variables.write_text("")
                 with patch.dict(os.environ, GITHUB_ENV=str(variables)):
