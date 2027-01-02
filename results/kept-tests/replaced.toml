@@ -1823,3 +1823,339 @@ test = "warpspec-gen/maps::symmetry_over_map_values_stored_differently_is_refuse
 change = "deleted"
 protected_by = ["warpspec-gen/maps::symmetry_over_functions_of_different_ranges"]
 reason = "The compiled engines still decline the same model and the interpreter still gives its counts"
+
+[[replaced]]
+test = "warpspec-cuda/lib::search::tests::a_stopped_search_grows_refills_restarts_or_ends"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::bfs::growth::tests::tables_grow_fourfold_then_twofold_up_to_their_limit",
+    "warpspec-gpu/lib::bfs::growth::tests::frontiers_grow_fourfold_once_a_level_reaches_a_quarter",
+    "warpspec-gpu/lib::bfs::growth::tests::a_growth_halves_its_step_and_a_failed_one_fixes_the_size",
+    "warpspec-gpu/lib::bfs::growth::tests::a_paused_search_grows_what_reached_its_threshold",
+    "warpspec-gpu/lib::bfs::growth::tests::capacity_outranks_failures_while_its_buffer_can_grow",
+]
+reason = "The shared GPU growth rules are checked directly: when tables and frontiers grow, by how much, and when a full buffer outranks a failure"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::bfs_growth_helpers_and_decision_table"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::bfs::growth::tests::tables_grow_fourfold_then_twofold_up_to_their_limit",
+    "warpspec-gpu/lib::bfs::growth::tests::frontiers_grow_fourfold_once_a_level_reaches_a_quarter",
+    "warpspec-gpu/lib::bfs::growth::tests::a_growth_halves_its_step_and_a_failed_one_fixes_the_size",
+    "warpspec-gpu/lib::bfs::growth::tests::a_paused_search_grows_what_reached_its_threshold",
+    "warpspec-gpu/lib::bfs::growth::tests::capacity_outranks_failures_while_its_buffer_can_grow",
+]
+reason = "The shared GPU growth rules are checked directly: table and frontier steps, limits, failed growth, and what a paused search grows"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::two_pass_tracer_reconstructs_shortest_counterexample"
+change = { weakened = "407dc94350c445f03760302c06e7afec1af54a326183e4d47d18187f43ffd8c8" }
+protected_by = [
+    "warpspec-gpu/lib::mock::trace::two_pass_tracer_reconstructs_shortest_counterexample",
+]
+reason = "The same test still rebuilds the same shortest counterexample; it moved to another file and its expectations are spelled differently"
+
+[[replaced]]
+test = "warpspec-host/auto::a_checkpointed_run_grows_its_table"
+change = "deleted"
+protected_by = [
+    "warpspec-host/checkpoint::sigterm_pauses_at_the_next_level",
+    "warpspec-host/checkpoint::a_checkpoint_past_the_memory_budget_resumes_in_memory_and_in_files",
+]
+reason = "Other tests save checkpoints in runs without a fixed table size, past the memory budget too, and resume them with the same counts"
+
+[[replaced]]
+test = "warpspec-host/auto::a_small_model_grows_its_table_only_as_far_as_its_states_need"
+change = "deleted"
+protected_by = ["warpspec-host/auto::a_small_model_takes_little_memory"]
+reason = "A small model still has to finish with its counts in little memory without a table size; the hidden starting-size flag is gone"
+
+[[replaced]]
+test = "warpspec-host/auto::an_explicit_table_still_stops_when_full"
+change = { weakened = "8534a1470e19af47cc47cdde1f2da818a9eb6a1d3694075d63d735bafd5feafc" }
+protected_by = [
+    "warpspec-host/auto::an_explicit_table_still_stops_when_full",
+    "warpspec-host/chaos::too_small_capacities_stop_cleanly_at_every_thread_count",
+]
+reason = "The same test still requires a run with a fixed table to stop when it is full; another covers every thread count"
+
+[[replaced]]
+test = "warpspec-host/auto::auto_flags_need_an_auto_sized_table"
+change = "deleted"
+protected_by = [
+    "warpspec-host/auto::auto_flags_need_a_table_of_no_fixed_size",
+    "warpspec/check::check_auto_ram_reaches_the_cpu_search_and_skips_tier0",
+]
+reason = "The memory budget flags are still refused beside a fixed table size; only a hidden internal flag left the list"
+
+[[replaced]]
+test = "warpspec-host/auto::one_worker_doubles_in_place_spills_partway_through_a_block_and_keeps_tlc_counts"
+change = "deleted"
+protected_by = [
+    "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
+    "warpspec-host/chaos::lm_c6_keeps_its_counts_under_every_sizing",
+]
+reason = "Other tests run the same model on one worker and more past a small memory budget and require the move to disk and TLC's counts"
+
+[[replaced]]
+test = "warpspec-host/auto::symmetry_multi_worker_packed_frontier_grows_spills_and_keeps_hot_tier_in_memory"
+change = "deleted"
+protected_by = [
+    "warpspec-host/auto::symmetry_keeps_its_counts_past_the_budget",
+    "warpspec-host/chaos::voting_keeps_its_counts_under_every_sizing",
+    "warpspec-host/chaos::german_cmp_keeps_its_counts_under_every_sizing",
+]
+reason = "Models with SYMMETRY still have to keep their counts on several workers when they outgrow the memory budget and move to disk"
+
+[[replaced]]
+test = "warpspec-host/auto::the_table_doubles_from_a_tiny_start_and_keeps_tlc_counts"
+change = "deleted"
+protected_by = [
+    "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
+    "warpspec-host/chaos::lm_c6_keeps_its_counts_under_every_sizing",
+    "warpspec-host/fp128::wide_keys_match_the_plain_search_on_the_committed_models",
+]
+reason = "Other tests require TLC's counts for the same models from runs that start without a table size, on one worker and on several"
+
+[[replaced]]
+test = "warpspec-host/auto::zero_threads_run_one_and_keep_every_key_through_the_doublings"
+change = "deleted"
+protected_by = [
+    "warpspec-host/auto::zero_threads_run_one_worker",
+    "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
+    "warpspec-host/chaos::lm_c6_keeps_its_counts_under_every_sizing",
+]
+reason = "Zero threads still run one worker, and other tests require TLC's counts as the search grows"
+
+[[replaced]]
+test = "warpspec-host/chaos::a_table_at_full_load_passes_or_stops_cleanly"
+change = "deleted"
+protected_by = ["warpspec-host/chaos::a_table_of_exactly_the_states_there_are_holds_them"]
+reason = "A table of exactly as many slots as there are states now has to hold them all, where the old test also accepted a stop"
+
+[[replaced]]
+test = "warpspec-host/fp128::modes_that_keep_64_bit_keys_refuse_wide_keys"
+change = { weakened = "2a79edda7df8f230e5a5a14fcd18d836963dfa175b345d52d2289f077f91eeef" }
+protected_by = [
+    "warpspec-host/fp128::modes_that_keep_64_bit_keys_refuse_wide_keys",
+    "warpspec-host/fp128::wide_keys_spill_past_the_budget",
+    "warpspec/gpu_report::an_eligible_spec_is_eligible_on_a_machine_without_a_gpu",
+]
+reason = "The same refusals of 128-bit keys remain; a run past its memory budget now answers with TLC's counts, and GPU searches still refuse these keys"
+
+[[replaced]]
+test = "warpspec-host/lib::check_order::tests::pruned_checks_fold_into_a_safety_search_and_name_the_hosts_faults"
+change = { weakened = "fdbbe4f6cfb0651950268523486b72a01beb67322b422a73cd47d36eebbcd6c1" }
+protected_by = [
+    "warpspec-host/lib::check_order::tests::pruned_checks_fold_into_a_safety_search_and_name_the_hosts_faults",
+]
+reason = "The same test still checks how failures on discarded states count in a safety search; only the spelling of its expectations changed"
+
+[[replaced]]
+test = "warpspec-host/lib::check_order::tests::spill_level_gate_enforces_init_stop_before_level_one"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::check_order::tests::init_stop_precedence_distinguishes_eval_constraint_and_view",
+    "warpspec/soundness_audit::constraint_errors::a_later_constraint_error_refuses_modes_that_compute_all_of_init",
+    "warpspec/soundness_audit::constraint_errors::initial_states_report_first_violation_in_init_order_before_later_constraint_error",
+]
+reason = "Real specs whose initial states raise an error are checked with the search on disk, and the order of initial stops is checked directly"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_hashes_as_before_dense_key_bits"
+change = "deleted"
+code_gone = ["SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_hashes_as_before_fault_stages"
+change = "deleted"
+code_gone = ["FAULT_STAGE_LINES", "OVERFLOW_CURSOR_LINES", "SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_hashes_as_before_inv_one_code"
+change = "deleted"
+code_gone = ["INV_ONE_CODE_LINES", "SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_hashes_as_before_the_second_hash"
+change = "deleted"
+code_gone = ["SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_in_inits_order_hashes_as_before_init_at"
+change = "deleted"
+code_gone = ["SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_without_a_view_hashes_as_before_view_support"
+change = "deleted"
+code_gone = ["NO_VIEW_LINES", "SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::a_model_without_live_items_hashes_as_before_them"
+change = "deleted"
+code_gone = ["EMPTY_LIVE_ITEMS", "SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::init_constraint_error_counts_only_where_emitted"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::checkpoint::tests::the_source_hash_is_the_models_code_without_comments",
+]
+reason = "Any change to a model's code, such as a changed error on an initial state, still has to change the identity its checkpoints carry"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::the_module_flag_leaves_the_identity_as_before_it"
+change = "deleted"
+code_gone = ["SecondHash"]
+reason = "It compared saved checkpoints with those of older releases, which are now refused with a clear message"
+
+[[replaced]]
+test = "warpspec-host/lib::continue_check::tests::every_invariant_an_initial_state_fails"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::co_failing_invariants_are_reported_without_cargo",
+    "warpspec/soundness_audit::continue_invariants::continue_reports_what_tlc_continue_reports",
+    "warpspec/soundness_audit::continue_invariants::an_initial_invariant_error_stops_init_under_continue",
+]
+reason = "Other tests run `--continue` on specs whose initial state fails several invariants and require each one with its counts and text"
+
+[[replaced]]
+test = "warpspec-host/lib::continue_check::tests::every_invariant_with_tlc_totals"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::every_invariant_is_reported_with_tlc_counts_and_traces",
+    "warpspec/check::continue_search::wide_levels_give_the_same_report_on_any_thread_count",
+    "warpspec/soundness_audit::continue_invariants::continue_reports_what_tlc_continue_reports",
+    "warpspec/soundness_audit::interacting_failures::completed_continue_orders_same_depth_invariants_by_discovery",
+    "warpspec/soundness_audit::interacting_failures::no_trace_hides_every_continued_violation_trace",
+]
+reason = "Other tests require `--continue` to report every failed invariant with TLC's totals and a trace, on any number of threads"
+
+[[replaced]]
+test = "warpspec-host/lib::continue_check::tests::pruned_states_fail_each_time_generated"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::pruned_states_count_once_per_generated_copy",
+    "warpspec/soundness_audit::continue_invariants::continue_reports_what_tlc_continue_reports",
+    "warpspec/soundness_audit::continue_invariants::continued_recovery_uses_the_first_action_for_identical_pruned_states",
+]
+reason = "Other tests require a state that a CONSTRAINT discards to count as a failure each time it is generated, with TLC's totals"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::repeated_successors_pair_with_their_slots"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::search::tests::a_search_and_the_ordered_walk_make_successors_in_one_order",
+    "warpspec/check::dump_dot_and_coverage_match_tlc",
+    "warpspec/soundness_audit::first_stop::an_error_in_next_counts_where_tlc_meets_it",
+]
+reason = "Repeated successors still have to keep the action that built them: dumps, coverage and witness counts are compared with TLC's"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::contains_within_probes_past_collisions_and_stops_at_empty_or_cap"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::generated::tests::a_lookup_probes_past_collisions_and_stops_at_empty_or_cap",
+]
+reason = "A renamed test checks the same: a lookup passes colliding keys and stops at an empty slot or at its limit"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::fixed_table_full_stops_breaks_outer_loop_for_symmetry_and_view"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::full_table::full_stops_halts_level_cleanly_under_symmetry_view_and_runtime",
+    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+]
+reason = "Other tests fill a fixed table under SYMMETRY and under VIEW and require the stop before a later deadlock, on one worker and on four"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::single_worker_pending_grow_violation_outranks_later_deadlock"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::stop_cause::an_invariant_met_before_a_deadlock_in_one_level_wins",
+    "warpspec/soundness_audit::table_growth_order::table_growth_preserves_tlc_order_for_continue_failures",
+    "warpspec/soundness_audit::full_table::full_stops_halts_level_cleanly_under_symmetry_view_and_runtime",
+    "warpspec-host/auto::violations_past_the_spill_point_match_the_fixed_table",
+    "warpspec-host/lib::search::tests::every_model_answers_the_same_on_any_workers_table_and_span",
+]
+reason = "Other tests require an invariant failure met before a deadlock to be the answer, also when the table grows within that level"
+
+[[replaced]]
+test = "warpspec-host/lib::liveness::product::tests::view_ambiguous_component_detects_incomparable_sinks"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::liveness::product::tests::view_selects_one_of_two_accepting_sinks",
+]
+reason = "A test on the same graph requires one of its two accepting parts to be chosen, where the old code only reported that there were two"
+
+[[replaced]]
+test = "warpspec-host/lib::liveness::product::tests::view_stems_hold_every_shortest_stem_into_the_component"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::liveness::product::tests::view_selects_a_shortest_stem_into_the_component",
+]
+reason = "A test on the same graph requires a shortest path into the accepting part, where the old code listed every such path"
+
+[[replaced]]
+test = "warpspec-host/lib::spill::cpu::tests::a_level_table_one_states_successors_overflow_grows_and_keeps_the_counts"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::search::span::tests::sudden_high_fanout_grows_claims_and_settles_without_suspect_fallback",
+    "warpspec-host/spill::forced_spills_keep_tlc_counts",
+    "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
+    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+]
+reason = "Other tests give one state more successors than the search reserved room for, and require the same counts in memory and on disk"
+
+[[replaced]]
+test = "warpspec-host/lib::spill::cpu::tests::a_violation_among_one_states_overflowing_successors_is_found"
+change = "deleted"
+protected_by = [
+    "warpspec-host/auto::violations_past_the_spill_point_match_the_fixed_table",
+    "warpspec-host/lib::search::span::tests::high_fanout_early_stop_matches_serial_order",
+    "warpspec-host/stops::an_invariant_failed_before_the_table_fills_is_the_answer",
+    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+]
+reason = "Other tests require a violation among the many successors of one state to be found in one-worker order, in memory and on disk"
+
+[[replaced]]
+test = "warpspec-host/model_abi::model_libraries_are_cpu_only_and_checked"
+change = "deleted"
+protected_by = ["warpspec-host/model_abi::model_libraries_are_checked"]
+reason = "The same refusals of a bad model library are checked; only the line on a removed runner command went"
+
+[[replaced]]
+test = "warpspec-host/stops::failed_invariant_in_a_full_table_outranks_it"
+change = "deleted"
+protected_by = ["warpspec-host/stops::an_invariant_failed_before_the_table_fills_is_the_answer"]
+reason = "A renamed test requires the same: an invariant that fails before the table fills is the answer, not the full table"
+
+[[replaced]]
+test = "warpspec-kernels/lib::cset::tests::key_inverts_every_placement_of_every_layout"
+change = "deleted"
+protected_by = ["warpspec-store/lib::cset::tests::key_inverts_every_placement_of_every_layout"]
+reason = "The same test moved to another crate with its code, unchanged"
+
+[[replaced]]
+test = "warpspec-kernels/lib::cset::tests::keys_lists_exactly_what_add_stored"
+change = "deleted"
+protected_by = ["warpspec-store/lib::cset::tests::keys_lists_exactly_what_add_stored"]
+reason = "The same test moved to another crate with its code, unchanged"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::trace_sim::interp_traced"
+change = { weakened = "ec935ad8f73f69e580975844f0af71f549ee699c38ea2d369b361339db7769c9" }
+protected_by = [
+    "warpspec-ptx/lib::tests::trace_sim::trace_kernels_match_the_slot_functions",
+    "warpspec-ptx/lib::tests::trace_sim::ordered_trace_kernel_matches_the_interpreter",
+]
+reason = "The helper still compares every field of a successor with the interpreter: key, failure, kept, generated, error, place and discarded"
