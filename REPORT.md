@@ -25,18 +25,33 @@ WORKING
 | rows 14, 15 | expected answer | set size may exceed `-maxSetSize` |
 | row 16 | expected answer | compiled register or storage capacity |
 
-"Expected answer" is the exit code and counts of the brief's table. TLC itself has not been run here yet.
+"Expected answer" is the exit code and counts of the brief's table. 
 
 ## Now
-Pushed: the retry (`684171a7`) and four commits on top of it. Being tested: the fixed length of section 5, and the
-fixed domains of section 4 (`Present`).
+**A regression of this branch, already pushed:** `specs/regress/SparseGuardedCup.tla` answered 0, 100/25 at
+`7e32ce302` and now stops on forced `jit` with "a state of 2201 words". `pipeline_parity` found it after the push,
+because that suite had not finished when the commits went out. Being bisected; fixed before anything else is pushed.
+
+Pushed: the retry (`684171a7`) and four commits on top of it. Committed but held back: the fixed length of section 5.
+Not committed: the fixed domains of section 4 (`Present`) and `-maxSetSize` (section 6).
 
 | Rows | State on forced `jit` |
 | --- | --- |
 | `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry |
 | 11, 12, 13 | TLC's counts, pushed |
 | 3, 4, 5, 6, 9, 10 | TLC's exit code, counts, depth and trace length with section 4, not committed yet |
-| 1, 2, 14, 15, 16 | open, see `DESIGN.md` |
+| 14, 15 | TLC's counts (82/25, 227/137) with section 6, not committed yet |
+| 1, 2, 16 | open, see `DESIGN.md` |
+
+Open losses at 1,000 keys with section 4: a function of 1,000 keys inside another function times out (v0.4.0 61/35 in
+0.4 s), and a pair of such functions stops with "comparison of mixed value kinds" (v0.4.0 43/38).
+
+What TLC counts against `-maxSetSize` (TLC runs at 11 to 18, and the bytecode of the set classes): the limit in force is
+`max(10, n)`. A union lists the receiver's entries, repeats included, and then each member of the other operand that is
+not listed yet. A mapped set lists one entry for each binding. A difference walks only its left operand, and an intersection
+one of the two, so neither adds entries. An operand that fails does so before the union lists anything.
+WarpSpec gives TLC's answer or error at each limit tried, or its own typed stop where a receiver is only bounded and the
+limit lies between its members and that bound. It never reported TLC's error where TLC answers.
 
 Universes of 255, 256, 257 and 1,001 new members give TLC's counts on forced `jit`. At 3,999 the node budget refuses
 the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,001 or 3,999.
@@ -71,7 +86,8 @@ the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,00
 - `x \cup {[s EXCEPT ![i] = v]}` for `s` taken from a set (`FixInSet`, `QOne`): v0.4.0 and TLC answer 25/20 and 13/4,
   this branch stops with "unsupported construct in compiled model" on forced `jit`. The compiler refuses because TLC
   may hold the member as a function it has not converted ("EXCEPT on a possibly unconverted lazy function" in
-  `specialize/value/update.rs`). No size is involved. Left for the work on function forms.
+  `specialize/value/update.rs`). No size is involved. Differences of mapped sets that hold such a function (`DfFun`,
+  `DfRep`, `DfRight`, scratch specs, 2/2 in TLC and v0.4.0) stop the same way. Left for the work on function forms.
 
 ## Checks so far
 On the first commit, built alone in its own worktree unless marked:
@@ -85,7 +101,8 @@ On the first commit, built alone in its own worktree unless marked:
 | `tests/compiled_stop.rs` | 1 passed |
 | `tests/dispatch_soundness.rs`, `tests/dfid.rs`, `tests/cold_selection.rs` | 11, 41 and 5 passed, before the last edits to other test files |
 | `tests/tier0.rs` | 42 passed |
-| `tests/check.rs`, `warpspec-gen`, other root suites | running |
+| `tests/check.rs` | running; `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails, cause not known yet |
+| `warpspec-gen` with the fixed length | 3 failed: `regression_specs` (the regression above) and two new tests whose expectations were wrong, now corrected and passing; `io_replay` and `pipeline_init` need a run outside the worktree |
 
 ## Not run
 xtask clippy, `check-arch`, `check-internal-ids`, `soundness_audit` modules, the corpus comparison of compile time and
