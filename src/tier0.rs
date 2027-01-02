@@ -244,6 +244,7 @@ impl Found {
             Stop::Fault(_) => None,
             // the check's own startup, which ran on the same input, reports these
             Stop::InvariantLevel { .. }
+            | Stop::NoBehavior
             | Stop::Output(_)
             | Stop::Tautology
             | Stop::Spec(_)
@@ -264,6 +265,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::NoBehavior
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::Output(_)

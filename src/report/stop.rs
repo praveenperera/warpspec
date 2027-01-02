@@ -261,7 +261,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopTag::Kind(StopKind::Tautology),
             StopCause::Tautology { warned },
         ),
-        Stop::Unsupported(_) => {
+        Stop::Unsupported(_) | Stop::NoBehavior => {
             let (tag, why) = unsupported(output);
             hint = why;
             (tag, StopCause::Other)

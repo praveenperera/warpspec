@@ -69,6 +69,9 @@ pub enum Stop {
     MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
+    /// A random walk of a spec with no variables, which has no state to start from. TLC's
+    /// simulator stops there (exit 255), where its model checker passes with zero states
+    NoBehavior,
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
     /// A file the command would write is one it reads
@@ -106,6 +109,30 @@ pub enum Stop {
 }
 
 impl Stop {
+    /// The stop itself, without what startup showed before it
+    pub fn cause(&self) -> &Stop {
+        match self {
+            Stop::Startup { stop, .. } => stop.cause(),
+            Stop::Limit(_)
+            | Stop::MaybeEval(_)
+            | Stop::Unsupported(_)
+            | Stop::NoBehavior
+            | Stop::Fault(_)
+            | Stop::Output(_)
+            | Stop::InvariantLevel { .. }
+            | Stop::Tautology
+            | Stop::Spec(_)
+            | Stop::NumberTooBig { .. }
+            | Stop::OversizedCfgSet(_)
+            | Stop::Config(_)
+            | Stop::ConfigFile(..)
+            | Stop::MissingNext
+            | Stop::ConstantCheck { .. }
+            | Stop::TableFull(_)
+            | Stop::Memory(_) => self,
+        }
+    }
+
     /// What it says
     pub fn message(&self) -> std::borrow::Cow<'_, str> {
         match self {
@@ -124,6 +151,10 @@ impl Stop {
             Stop::InvariantLevel { message, .. } => message.as_str().into(),
             Stop::Tautology => {
                 "Temporal formula is a tautology (its negation is unsatisfiable).".into()
+            }
+            Stop::NoBehavior => {
+                "a spec with no variables has no initial state, so a random walk has no behavior"
+                    .into()
             }
             Stop::Output(clash) => clash.to_string().into(),
             Stop::TableFull(_) => "table full".into(),
@@ -146,6 +177,7 @@ impl Stop {
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
+            | Stop::NoBehavior
             | Stop::Fault(_)
             | Stop::Output(_)
             | Stop::InvariantLevel { .. }

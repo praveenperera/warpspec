@@ -3,7 +3,8 @@
 //!
 //! The blockers come from the same compiler, admission and flag rules a check runs through
 //! ([`Survey`], [`eligibility`]), so a spec the report calls eligible is one a check starts on
-//! the GPU. Startup runs as a check's does, except that no process runs and no file is
+//! the GPU. A spec with no behavior has nothing to start there, so only the flags block it
+//! ([`no_behavior`]). Startup runs as a check's does, except that no process runs and no file is
 //! written: a spec whose startup needs either stops the report ([`Withheld`]). What startup
 //! prints is never shown, even where it stops or settles the check
 
@@ -24,7 +25,7 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_interp::{
     self as interp, CompilerInput, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, Registers,
-    RunConfig, SeenStates, SourceDeps, StartupOutcome, StartupWrite, Stop,
+    RunConfig, SeenStates, SourceDeps, StartupOutcome, StartupWrite, Stop, Verdict,
 };
 use warpspec_lir::Blocker;
 use warpspec_lir::gpu::{Kind, Location, SubjectKind};
@@ -125,6 +126,9 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         walks: walk.is_some(),
     };
     let surveyed = |outcome: StartupOutcome<'_, LiveEffects>| match outcome {
+        StartupOutcome::Settled(done) if no_behavior(&done.verdict) => {
+            Ok(Surveyed::Blocked(survey.flags()))
+        }
         StartupOutcome::Settled(done) => Ok(Surveyed::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
@@ -145,6 +149,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
     let blockers = match result {
         Ok(Surveyed::Blocked(blockers)) => blockers,
         Ok(Surveyed::Settled(answer)) => return output.show(Ok(answer), Vec::new(), &effects),
+        Err(stop) if stop.cause() == &Stop::NoBehavior => survey.flags(),
         Err(stop) => return output.show(Err(stop.without_prints()), Vec::new(), &effects),
     };
     let device = device(cuda);
@@ -174,6 +179,30 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         Format::Text { .. } => print(eligibility::platform(cuda), &blockers, &device),
     }
     ExitCode::SUCCESS
+}
+
+/// Whether a startup that settled the check with `verdict` found no fault, which it does only
+/// for a spec with neither Init nor Next: its ASSUMEs hold and there is nothing to search
+fn no_behavior(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Passed => true,
+        Verdict::NoNextAction
+        | Verdict::Violated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. }
+        | Verdict::Continued(_) => false,
+    }
 }
 
 /// The report's JSON, docs/schema/gpu-report-v1.json
@@ -270,11 +299,16 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
+    /// The blockers of the flags alone, which are all that a spec with no behavior has
+    fn flags(&self) -> Vec<Blocker> {
+        self.plan.cpu_only.iter().map(|o| flag(*o)).collect()
+    }
+
     /// Every blocker, those of the flags and settings before those of the cfg and the spec
     fn blockers(&self, ready: &ReadyRun<'_, LiveEffects>) -> Result<Vec<Blocker>, Stop> {
         let deps = ready.source_deps();
         let places = Places::of(self.spec, deps, &self.libraries);
-        let mut found: Vec<Blocker> = self.plan.cpu_only.iter().map(|o| flag(*o)).collect();
+        let mut found = self.flags();
         if self.plan.spills_graph(ready.has_liveness()) {
             found.push(eligibility::live_spill());
         }

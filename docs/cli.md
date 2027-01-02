@@ -286,6 +286,8 @@ The report separates model eligibility from device availability. For example, a 
 
 The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or a `--threads` value that gives more than one thread, is a blocker of its own. `--threads auto` is a blocker too on a machine with more than one core. Leave `--threads` out to allow the GPU. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
 
+A spec with no behavior, such as one of `ASSUME`s alone, has nothing to search, so only the flags can block it. A check of it ends at startup and uses neither a GPU nor a CPU search.
+
 Some blockers appear only after others are fixed, because the model cannot be prepared for the GPU until then. The report stops where a check would start compiling kernels. A model that the GPU compiler refuses, or a search that outgrows the GPU's memory, is therefore reported as eligible, and a check of it goes to the CPU with that reason.
 
 If a model is over a size limit you can raise, the hint gives the value that admits it, such as `raise --max-code-mb to 20`. Other GPU blockers can still apply. A variable whose values have no fixed layout gets a hint about its bounds.

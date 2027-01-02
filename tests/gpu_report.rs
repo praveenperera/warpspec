@@ -57,8 +57,12 @@ fn validator() -> jsonschema::Validator {
 
 /// The `--json` report of `spec`, after its exit code and schema are checked
 fn report_json(spec: &str, args: &[&str]) -> Value {
-    let out = report(spec, &[args, &["--json"]].concat());
-    let v = json(&out);
+    valid(&report(spec, &[args, &["--json"]].concat()))
+}
+
+/// The report `out` printed as JSON, after its exit code and schema are checked
+fn valid(out: &Output) -> Value {
+    let v = json(out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     let errors: Vec<String> = validator().iter_errors(&v).map(|e| e.to_string()).collect();
     assert!(errors.is_empty(), "{errors:#?}\n{v:#}");
@@ -342,6 +346,72 @@ fn a_report_that_startup_ends_shows_no_print() {
             assert_eq!(out.status.code(), Some(code), "{v}");
             assert_eq!(v["error"]["message"], message, "{v}");
             assert_eq!(v["prints"], json!(["\"startup\""]), "{v}");
+        }
+    }
+}
+
+/// A spec with no Init and no Next has nothing to search, so the report is the flags' alone:
+/// it is no check's answer, and nothing its ASSUMEs or its cfg's finalizer print shows
+#[test]
+fn a_spec_with_no_behavior_gets_the_report() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("Assumes.tla"),
+        "---- MODULE Assumes ----\nEXTENDS Naturals, TLC\n\
+         ASSUME PrintT(\"startup\") /\\ 1 + 1 = 2\n\
+         ASSUME TLCSet(1, 7) /\\ TLCGet(1) = 7\n\
+         After == PrintT(\"after\")\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(dir.path().join("Empty.cfg"), "").expect("write the cfg");
+    std::fs::write(dir.path().join("After.cfg"), "POSTCONDITION After\n").expect("write the cfg");
+    let run = |cfg: &str, args: &[&str]| {
+        warpspec(&[&["check", "Assumes.tla", cfg, "--gpu-report"], args].concat())
+            .current_dir(dir.path())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .output()
+            .expect("run warpspec")
+    };
+    // the kinds and flags that block, by the options given
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&[], &[]),
+        (&["--simulate"], &[]),
+        (&["--skip-liveness"], &[]),
+        (&["--continue"], &["--continue"]),
+        (&["--fp128", "--threads", "2"], &["--fp128", "--threads"]),
+    ];
+    for cfg in ["Empty.cfg", "After.cfg"] {
+        for (args, flags) in cases {
+            let out = run(cfg, args);
+            let text = streams(&out);
+            assert_eq!(out.status.code(), Some(0), "{cfg} {args:?}: {text}");
+            let first = match flags.len() {
+                0 => format!("GPU eligible: yes ({BACKEND})\n"),
+                1 => format!("GPU eligible: no ({BACKEND}): 1 blocker\n"),
+                n => format!("GPU eligible: no ({BACKEND}): {n} blockers\n"),
+            };
+            assert!(text.starts_with(&first), "{cfg} {args:?}: {text}");
+            assert!(text.ends_with(NO_DEVICE), "{cfg} {args:?}: {text}");
+            let lines = 3 + 2 * flags.len();
+            assert_eq!(text.lines().count(), lines, "{cfg} {args:?}: {text}");
+
+            let out = run(cfg, &[args, &["--json"]].concat());
+            let v = valid(&out);
+            assert_eq!(streams(&out).lines().count(), 1, "{v}");
+            assert_eq!(v["kind"], "gpu_report", "{v}");
+            assert_eq!(v["eligible"], flags.is_empty(), "{v}");
+            let blocked: Vec<_> = v["blockers"]
+                .as_array()
+                .expect("blockers")
+                .iter()
+                .map(|b| (&b["kind"], &b["subject"]["kind"], &b["subject"]["name"]))
+                .collect();
+            let (mode, flag) = (json!("mode"), json!("flag"));
+            let names: Vec<Value> = flags.iter().map(|f| json!(f)).collect();
+            let expected: Vec<_> = names.iter().map(|n| (&mode, &flag, n)).collect();
+            assert_eq!(blocked, expected, "{v}");
+            assert_eq!(v["device"], no_device(), "{v}");
         }
     }
 }

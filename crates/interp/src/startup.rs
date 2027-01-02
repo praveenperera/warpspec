@@ -696,10 +696,7 @@ pub(crate) fn run_startup<'a>(
         // the exhaustive search passes with zero states, but TLC's simulator stops here
         // (exit 255)
         (StartupMode::RandomWalk, Some(_) | None) => {
-            return Err(Stop::Unsupported(
-                "a spec with no variables has no initial state, so a random walk has no behavior"
-                    .into(),
-            ));
+            return Err(Stop::NoBehavior);
         }
     };
     if mode == StartupMode::RandomWalk {
