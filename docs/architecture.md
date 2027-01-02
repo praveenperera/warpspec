@@ -73,7 +73,7 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 ### Memory, spill files and the cache
 
 - **Must hold:** one budget covers the visited index, the queue, the trace log and the liveness graph, and no cache entry is removed while a program in it runs.
-- **Owners:** `Storage::resolve` in `crates/host/src/storage.rs` turns a request and one memory reading (`crates/store/src/memory.rs`) into a `ResolvedStorage`. `src/cache/lease.rs` holds the cache rights, such as `ArtifactLease`.
+- **Owners:** `Storage::resolve` in `crates/host/src/storage.rs` turns a request and one memory reading (`crates/store/src/memory.rs`) into a `ResolvedStorage`. `src/cache/lease.rs` holds the cache rights, such as `SharedLayout` and `PublishPermit`.
 - **On failure:** a full fixed table or frontier stops with a capacity error and no verdict. A spill file that cannot be written is a runner fault. Neither starts a new search with other settings. Trimming skips a leased entry.
 - **Affects:** `src/runner/storage.rs`, `crates/host/src/search.rs`, `crates/store/src/spill.rs` and every command that reads or trims the cache.
 - **Tests:** `tests/live_spill.rs`, `crates/host/tests/spill.rs`, `tests/cache_eviction.rs` and `tests/code_cache.rs`.

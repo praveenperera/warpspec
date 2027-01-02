@@ -295,8 +295,7 @@ impl Fixture {
         );
         f.write("src/report/draft.rs", "pub fn close_stop() {}\n");
         f.write("src/report/fallback.rs", "pub enum FallbackKind {}\n");
-        f.write("src/cache.rs", "mod lease;\n");
-        f.write("src/cache/lease.rs", "pub struct ArtifactLease;\n");
+        f.write("src/cache.rs", "");
         f.write("src/tier0.rs", "pub struct Race;\n");
         f.write("crates/trace/src/lib.rs", "pub mod row;\npub mod search;\n");
         f.write("crates/trace/src/search.rs", "");
