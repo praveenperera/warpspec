@@ -1,10 +1,7 @@
 WORKING
 Mode: 1 "permissionMode":"auto"
 
-**New session took over on 2027-01-02.** Clone, push, toolchain (rustc 1.100.1), TLC built from `faafd1753` with Java 21, CommunityModules and the v0.4.0 binary all work. Free disk 60 GB. `cargo check --locked -p warpspec --tests` took 1 min 2 s. **Update:** the regression below is fixed (`RuntimeTupleModelKey` answers 2 again), and a wide class of unapproved stops (`x[i] = 5` on a function from a set of functions, a function of two arguments applied to one, `Append(x, 1) = 5`, a name bound to a member of such a set) is answered again by a new provenance module `crates/interp/src/eval/made.rs`. Now also: filters over a value that is no set stay unevaluated as in TLC, and `IsFiniteSet` answers on functions inside sets; both gave wrong verdicts in v0.4.0 and on the base. `warpspec-tlc-value` and `warpspec-interp` tests are running; root suites come next. First work was the regression below. Everything under this line is the earlier session's report.
-
-
-Branch `cloud/init-error-totals`, based on `7e32ce302792ae7a87953215552dada455f66dd8`. Everything is committed and pushed, and it builds. **It is not finished: one existing root test fails, and I caused it** (next section). Most root suites and the `xtask` suite have not run.
+**Status 2027-01-02, 15:05 UTC, code at `1de26de`.** The regression of the earlier session is fixed, and so are most unapproved stops it listed. Filters, function constructors and `UNION` over values that are no set, and `IsFiniteSet`, now follow TLC. All tests of `warpspec-interp` and `warpspec-tlc-value` passed before the last three commits, except those that need the absent `corpus/` folder; they run again at the end. Root suites and the `init-order` fuzz family are running on the final code. Two expectations in `tests/tool_frames.rs` change from a stop to TLC's exact totals. Everything under this line is the earlier session's report and will be replaced.
 
 # State in one page
 
