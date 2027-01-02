@@ -661,12 +661,12 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
             for check in checks {
                 let result = s.check(check).unwrap();
                 let expected = match (check, t, seed) {
-                    (Check::ColdAuto, Template::MixedFailures, _) => {
+                    (Check::ColdAuto, Template::MixedFailures, 0) => {
                         declined_auto_agrees(&mut s, &result)
                     }
                     (Check::Interp, Template::TlcgetKey, 0)
                     | (Check::Spill, Template::InitOrder, 1)
-                    | (Check::Bfs | Check::Jit | Check::Spill, Template::FilterFault, _) => {
+                    | (Check::Bfs | Check::Jit | Check::Spill, Template::FilterFault, 0) => {
                         result.terminal() == Terminal::Unsupported
                     }
                     (Check::Interp, Template::FilterFault, 0) => {
@@ -692,7 +692,9 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     | (_, Template::InfiniteCompare | Template::StoredFunction, 0)
                     | (
                         _,
-                        Template::Multiplicity
+                        Template::FilterFault
+                        | Template::MixedFailures
+                        | Template::Multiplicity
                         | Template::TlcgetKey
                         | Template::SetQuantifier
                         | Template::Subseq,

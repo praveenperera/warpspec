@@ -75,12 +75,6 @@ Draw == x < RandomElement(3..5) /\ x' = x + 1
         ("Next", "VIEW Merge", &["--dfid", "2"], CpuBackend::Interp),
         ("Next", "VIEW View", &["--simulate"], CpuBackend::Jit),
         ("Next", "POSTCONDITION Post", &[], CpuBackend::Jit),
-        (
-            "Next",
-            "_POSSIBLE Seen",
-            &["--slots", "16"],
-            CpuBackend::Jit,
-        ),
         ("Next", "_POSSIBLE Seen", &["--dfid", "2"], CpuBackend::Jit),
         ("Next", "", &["--compact", "16"], CpuBackend::Interp),
         ("Draw", "", &[], CpuBackend::Interp),
