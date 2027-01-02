@@ -628,14 +628,18 @@ impl<'a> Spec<'a> {
         if kind == FuncKind::LazyListed {
             return Some(GraphKeys::Listed);
         }
-        let ks = sorts::of(k);
-        let Sort::Function { dom, .. } = sorts::of(f) else {
-            return None;
+        let agreed = match (sorts::of(f), sorts::of(k)) {
+            // a list, an interval, a tuple and a lambda all find an integer by its value
+            (Sort::Seq(_) | Sort::Tuple(_), Sort::Int) => true,
+            // and a list, a record and a lambda a string
+            (Sort::Record(_) | Sort::Variants(_), Sort::Str) => true,
+            (Sort::Function { dom, .. }, Sort::Int) => *dom == Sort::Int,
+            (Sort::Function { dom, .. }, Sort::Set(_) | Sort::Model | Sort::Bool) => {
+                matches!(kind, FuncKind::Lazy | FuncKind::NonInterval) && self.keyed_alike(k, &dom)
+            }
+            _ => false,
         };
-        (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-            && matches!(ks, Sort::Set(_) | Sort::Model | Sort::Bool)
-            && self.keyed_alike(k, &dom))
-        .then_some(GraphKeys::Mixed)
+        agreed.then_some(GraphKeys::Mixed)
     }
 
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone

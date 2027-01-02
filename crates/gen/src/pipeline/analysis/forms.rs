@@ -670,6 +670,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Call(op, args) if args.is_empty() && kept(self.input, *op) => {
                 FunctionTarget::Reduce
             }
+            // Init built the value that a frozen variable keeps, whatever reads it now
+            ExprKind::Var(_) => FunctionTarget::Reduce,
             _ => return query(self),
         };
         self.under_target(target, query)

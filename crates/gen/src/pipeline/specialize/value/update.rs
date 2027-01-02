@@ -70,17 +70,11 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
-        let domain = if kind.is_built()
-            || kind == FuncKind::LazyListed
-            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-                || self.form_scope(st).takes_whole_key(self.input, f, env))
-                && self.constructor(f, env).is_none())
-        {
-            None
-        } else {
-            let Some(c) = self.constructor(f, env) else {
-                return unsupported("EXCEPT on a possibly unconverted lazy function");
-            };
+        let unbuilt = match kind.is_built() || kind == FuncKind::LazyListed {
+            true => None,
+            false => self.constructor(f, env),
+        };
+        let domain = if let Some(c) = unbuilt {
             let [b] = c.binds else {
                 return unsupported("EXCEPT on a multi-bound lazy function");
             };
@@ -92,6 +86,8 @@ impl<'a> Spec<'a> {
                 return unsupported("EXCEPT without a fresh, repeatable lazy function domain");
             }
             Some(self.set_val(&b.set, &c.env, st)?)
+        } else {
+            None
         };
         let mut fv = self.value(f, env, st)?;
         let mut prior_keys = Vec::new();

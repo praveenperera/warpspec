@@ -1267,3 +1267,203 @@ Inv == F(d)[0] = 1"#,
         want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// An EXCEPT of a function read out of another value, or chosen by an IF, finds its key by
+    /// value however TLC holds the function
+    updated_selections, agrees;
+    a_field => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [r.a EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    an_entry => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [q["x"] EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    an_if => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [(IF n = 1 THEN f ELSE Zero) EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    an_operator_argument => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [Pick(f, Zero) EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    an_entry_of_a_tuple => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [<<f, Zero>>[n + 1] EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"f":"<<0, 0>>","n":"0","q":"[x |-> <<[t |-> \"no\"], [t |-> \"no\"]>>, y |-> <<[t |-> \"no\"], [t |-> \"no\"]>>]","r":"[a |-> <<0, 0>>, b |-> {1}]"}"#, r#"{"f":"<<0, 0>>","n":"1","q":"[x |-> <<[t |-> \"no\"], [t |-> \"no\"]>>, y |-> <<[t |-> \"no\"], [t |-> \"no\"]>>]","r":"[a |-> <<1, 0>>, b |-> {1}]"}"#, r#"{"f":"<<0, 1>>","n":"2","q":"[x |-> <<[t |-> \"no\"], [t |-> \"no\"]>>, y |-> <<[t |-> \"no\"], [t |-> \"no\"]>>]","r":"[a |-> <<2, 0>>, b |-> {1}]"}"#]),
+    },
+    a_case => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [(CASE n = 1 -> f [] OTHER -> Mk(D)) EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    an_entry_of_a_written_function => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [[i \in D |-> [j \in D |-> n]][1] EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_field_of_a_written_record => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [[a |-> Mk(D)].a EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    the_head_of_a_sequence => Case {
+        body: r#"VARIABLES f, r, q, n
+D == {1, 2}
+NoV == [t |-> "no"]
+Zero == [i \in D |-> 0]
+Init == f = [i \in D |-> 0] /\ r = [a |-> [i \in D |-> 0], b |-> {1}] /\ q = [k \in {"x","y"} |-> [i \in D |-> NoV]] /\ n = 0
+Mk(s) == [i \in s |-> n]
+Pick(a, b) == IF n = 1 THEN a ELSE b
+Next == n < 2 /\ n' = n + 1 /\ f' = [f EXCEPT ![2] = n] /\ r' = [r EXCEPT !.a[1] = @ + 1] /\ UNCHANGED q
+Inv == LET u == [Head(<<f>>) EXCEPT ![1] = @] IN u = u /\ u[1] = u[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// An entry TLC never builds does not fail under an EXCEPT
+    updated_unbuilt_entries, agrees;
+    of_a_definition => Case {
+        body: r#"VARIABLES f, n
+D == {1, 2}
+Bad(i) == IF i = 2 THEN <<>>[1] ELSE i
+BadF == [i \in D |-> Bad(i)]
+Mk(s) == [i \in s |-> Bad(i)]
+Init == f = [i \in D |-> 0] /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == [Mk(D) EXCEPT ![1] = 5][1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    of_an_inner_function => Case {
+        body: r#"VARIABLES f, n
+D == {1, 2}
+Bad(i) == IF i = 2 THEN <<>>[1] ELSE i
+BadF == [i \in D |-> Bad(i)]
+Mk(s) == [i \in s |-> Bad(i)]
+Init == f = [i \in D |-> 0] /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == [[i \in D |-> [j \in D |-> Bad(j)]][1] EXCEPT ![1] = 5][1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    named_by_let => Case {
+        body: r#"VARIABLES f, n
+D == {1, 2}
+Bad(i) == IF i = 2 THEN <<>>[1] ELSE i
+BadF == [i \in D |-> Bad(i)]
+Mk(s) == [i \in s |-> Bad(i)]
+Init == f = [i \in D |-> 0] /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == LET u == [[i \in D |-> [j \in D |-> Bad(j)]][1] EXCEPT ![1] = 5] IN u[1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    of_a_field => Case {
+        body: r#"VARIABLES f, n
+D == {1, 2}
+Bad(i) == IF i = 2 THEN <<>>[1] ELSE i
+BadF == [i \in D |-> Bad(i)]
+Mk(s) == [i \in s |-> Bad(i)]
+Init == f = [i \in D |-> 0] /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == [[a |-> Mk(D)].a EXCEPT ![1] = 5][1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    two_levels_deep => Case {
+        body: r#"VARIABLES f, n
+D == {1, 2}
+Bad(i) == IF i = 2 THEN <<>>[1] ELSE i
+BadF == [i \in D |-> Bad(i)]
+Mk(s) == [i \in s |-> Bad(i)]
+Init == f = [i \in D |-> 0] /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == [[i \in D |-> [j \in D |-> Bad(j)]] EXCEPT ![1][1] = 5][1][1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    beside_the_update => Case {
+        body: r#"VARIABLES f, n
+D == {1, 2}
+Bad(i) == IF i = 2 THEN <<>>[1] ELSE i
+BadF == [i \in D |-> Bad(i)]
+Mk(s) == [i \in s |-> Bad(i)]
+Init == f = [i \in D |-> 0] /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == [[i \in D |-> [j \in D |-> Bad(j)]] EXCEPT ![1][1] = 5][2][1] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+}
