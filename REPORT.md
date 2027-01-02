@@ -37,6 +37,18 @@ Written for a session that has the brief and none of my memory. The product work
 | `soundness_audit.generator_record` | 7274706 | 4 passed, 0 failed, 0 ignored | 178s |
 | `soundness_audit.hostile_text` | 7274706 | 28 passed, 0 failed, 0 ignored | 229s |
 | `soundness_audit.init_effects` | 7274706 | 17 passed, 0 failed, 0 ignored | 231s |
+| `soundness_audit.gen_error_class` | 7274706 | 46 passed, 0 failed, 0 ignored | 1220s |
+| `soundness_audit.intern_order` | 7274706 | 16 passed, 0 failed, 0 ignored | 698s |
+| `soundness_audit.interacting_failures` | 7274706 | 30 passed, 0 failed, 0 ignored | 890s |
+| `soundness_audit.let_effects` | 7274706 | 3 passed, 0 failed, 0 ignored | 40s |
+| `soundness_audit.liveness_schedule` | 7274706 | 4 passed, 0 failed, 0 ignored | 2s |
+| `soundness_audit.java_folds` | 7274706 | 8 passed, 0 failed, 0 ignored | 273s |
+| `soundness_audit.invariant_order` | 7274706 | 5 passed, 0 failed, 0 ignored | 295s |
+| `soundness_audit.possible_dump` | 7274706 | 4 passed, 0 failed, 0 ignored | 1s |
+| `soundness_audit.print_order` | 7274706 | 10 passed, 0 failed, 0 ignored | 40s |
+| `soundness_audit.property_setup` | 7274706 | 3 passed, 0 failed, 0 ignored | 221s |
+| `soundness_audit.membership_kinds` | 7274706 | 4 passed, 0 failed, 0 ignored | 583s |
+| `soundness_audit.pruned_invariant` | 7274706 | 6 passed, 0 failed, 0 ignored | 580s |
 <!--/run-->
 
 ## State in short
