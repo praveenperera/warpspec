@@ -58,6 +58,9 @@ pull request, and `ci-required` needs them. See [local audit limits](../xtask/RE
 The interpreter's own unit tests run first and compile it unoptimized, since they take about a
 second at either level and the optimized build takes four times as long. Every suite that searches
 with the interpreter keeps it optimized there, and so do all tests of `ci.yml`.
+The checker that runs the sentinel models is built with the interpreter at level 1. Unoptimized, it
+would hide a slowdown that costs the same at every level, and the largest model would come too near
+its time limit.
 
 On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
 answers on one runner. It builds the product and runs the sentinel models only when the change
@@ -67,7 +70,9 @@ crate it builds from, or the models. `ci.yml` runs the slice's tests again and d
 The job starts from the crates the last push to `master` compiled. Cargo rebuilds a crate whose
 files are newer than its build, and a checkout makes every file new, so `scripts/ci_mtimes.py`
 gives each file whose Git object is in the cached record the time its content first came in. A
-changed or unknown file stays new and its crate is compiled. `ci.yml` does not use this cache.
+changed or unknown file stays new and its crate is compiled. That push compiles the unit tests with
+`ci_tests.py slice-units`, which builds them as the slice does, so that the slice can use them.
+`ci.yml` does not use this cache.
 
 Measured on January 2, 2027, on GitHub's free `ubuntu-24.04` runners: one run for each change, in
 seconds from the start of the run, its queue included.

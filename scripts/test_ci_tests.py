@@ -64,7 +64,7 @@ class WorkflowCommands(unittest.TestCase):
 
     HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
                 "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run",
-                "slice_plan", "run_slice", "script_tests")
+                "slice_plan", "run_slice", "slice_units", "script_tests")
 
     def commands(self):
         for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
@@ -91,7 +91,7 @@ class WorkflowCommands(unittest.TestCase):
                 self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
                 seen.add(argv[0])
         self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
-                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice",
+                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice", "slice-units",
                               "script-tests"}, seen)
 
     def test_the_script_tests_do_not_start_themselves(self):
@@ -307,6 +307,21 @@ class FastLocal(unittest.TestCase):
             with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE="ci-test"):
                 self.assertFalse([c for c in ci.slice_checks(edited, ci_slice.Slice()) if "--config" in c.command])
             self.assertFalse([c for c in ci.quick_checks(ci.workspace_at(ci.ROOT), edited) if "--config" in c.command])
+
+    def test_the_cache_holds_the_unit_tests_as_the_slice_builds_them(self):
+        text = (ci.ROOT / ".github/workflows/pr-fast-feedback.yml").read_text()
+        [step] = [s for s in text.split("\n      - ") if s.startswith("name: Compile what pull requests start from\n")]
+        [line] = re.findall(r"^ +python3 scripts/ci_tests\.py (slice-units .+)$", step, re.M)
+        with patch.object(ci.subprocess, "run") as run, redirect_stdout(io.StringIO()):
+            ci.dispatch(line.split())
+        built = [tuple(call.args[0]) for call in run.call_args_list]
+        edited = {f"crates/{crate}/src/lib.rs" for crate in ("gen", "interp", "tableau")}
+        with redirect_stderr(io.StringIO()):
+            tested = [check.command for check in ci.slice_checks(edited, ci_slice.Slice())]
+        self.assertEqual(len(tested), 3)
+        self.assertEqual(sorted(built), sorted((*command, "--no-run") for command in tested))
+        # a second build of them here would take a level of its own
+        self.assertNotRegex(step, r"cargo test .*(-p \S*warpspec-|crates/)")
 
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
