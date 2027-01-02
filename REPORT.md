@@ -14,7 +14,7 @@ Mode: 1 "permissionMode":"auto"
 | A hidden counter that grows (`CountedLogs`) | answers on `interp`, `jit`, `rustc`, `auto` |
 | Forced `jit` on `GrowingLogs` and `CountedLogs` | answers, exact and `--spill` |
 | A follower that reads `a[Len(b) + 1]` from a growing log | **new**, `9626c70d`, see below |
-| Forced `jit` with a hidden counter kept at a key failed with `a temporal counterexample leaves the model` | **new**, a fault of this branch, fixed in `720e5cf8` |
+| Forced `jit` with a hidden counter kept at a key failed with `a temporal counterexample leaves the model` | **new**, a fault of this branch, fixed in `720e5cfa` |
 | A hidden counter at a key or in a record field, the last entry `a[Len(a)]` and `i \in DOMAIN a` of a growing log | **new**, `2928a673`, see below |
 | A single `IOExec(..) = [..]` | answers as TLC and v0.4.0 |
 | `warpspec tlc -metadir` alone, `CSVRead`, proven bounds under `--no-auto-widen`, the last level under `--slots`, `MCDistributedReplicatedLog` | answers, from the first session |
@@ -22,7 +22,7 @@ Mode: 1 "permissionMode":"auto"
 **For the merge**
 
 - Three commits are from this session. `9626c70d` and `2928a673` change `crates/interp/src/live/shift.rs`, `docs/cli.md` and `tests/soundness_audit/view_liveness.rs` only.
-- `720e5cf8` is the only one in `crates/host` and stands alone. It changes `crates/host/src/trace/walk.rs` only, not `unreduced.rs` or `ordered.rs`. None of the three touches `liveness_step.rs`.
+- `720e5cfa` is the only one in `crates/host` and stands alone. It changes `crates/host/src/trace/walk.rs` only, not `unreduced.rs` or `ordered.rs`. None of the three touches `liveness_step.rs`.
 - `crates/interp/src/check/liveness_step.rs` and `crates/host/src/search/{unreduced,ordered}.rs` do change on this branch, in `d228ac37` (both parts), `98eb5b38` (`ordered.rs`) and `66e7e285` and `ffabdf15` (`liveness_step.rs`). These were pushed before the message that asked for commits of their own, and I may not rewrite them. `fix/remaining-lost-answers` will meet them there.
 - Where both branches answer a stop under `SYMMETRY` with a temporal property, the tests `symmetry_liveness::a_safety_part_under_symmetry_is_checked_on_every_state` and `everystate_cli_parity::lncheck_off_answers_temporal_properties_under_symmetry_and_view` say what must hold after the merge. TLC is wrong on two of their models (`MissedPath`, `SpuriousPath` in `docs/tlc-compatibility.md`).
 - The claim version is 11 here. If the other branch raised it too, take the next number.
