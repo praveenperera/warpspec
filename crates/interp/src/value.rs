@@ -167,6 +167,37 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
     }
 }
 
+/// Whether `v` holds a value TLC's state queue changes as it writes a state and reads it back
+/// ([`warpspec_tlc_value::order::read_back`])
+pub(crate) fn changes_when_read_back(v: &Value) -> bool {
+    // every value holding one is flagged as if it held a model value
+    v.has_model()
+        && match v {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(changes_when_read_back),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| changes_when_read_back(x)),
+            Value::Fun(kv, _) => {
+                (kv.iter()).any(|(k, x)| changes_when_read_back(k) || changes_when_read_back(x))
+            }
+            Value::LazyFun(_) | Value::Lazy(_) => true,
+        }
+}
+
+/// Whether `v` holds a filter TLC has not listed, which it tests by its predicate until then
+pub(crate) fn holds_unlisted_filter(v: &Value) -> bool {
+    let mut found = false;
+    if v.has_model() {
+        visit_lazy_values(v, &mut |l| {
+            found |= match &**l {
+                Lazy::Filter(_) | Lazy::FailedFilter(..) => true,
+                Lazy::Unreduced(_, _, Origin::Filter(_, listed)) => !listed.known(),
+                _ => false,
+            };
+        });
+    }
+    found
+}
+
 /// The functions `v` holds unbuilt or built from their entries
 pub(crate) fn lazy_functions(v: &Value) -> Vec<LazyFunId> {
     let mut ids = Vec::new();

@@ -158,8 +158,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.evidence.begin_row(i)?;
         let plan = self.evidence.row_plan();
         let parent_start = self.nodes.len();
+        self.dequeued(i)?;
         let s = self.nodes[i as usize].state.clone();
-        self.dequeued()?;
         let converted = self.m.functions_converted();
         if let Some(g) = &mut self.graph {
             g.expand();

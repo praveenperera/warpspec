@@ -22,7 +22,7 @@ use std::rc::{Rc, Weak};
 use warpspec_sema::Atom;
 use warpspec_value::{ArithmeticFault, Fault, R, TlcError};
 
-use crate::{Budget, Items, Lazy, LazySet, Origin, Value};
+use crate::{Budget, Items, Lazy, LazySet, Origin, Value, to_set_enum};
 use warpspec_value::LIST_LIMIT;
 
 /// The canonical slot of each entry in the order TLC visits a list's entries: the `i`th entry
@@ -547,6 +547,98 @@ pub fn kept_form(
         }
     };
     rebuilt.map(|v| share(v?)).transpose()
+}
+
+/// `v`, a value of a kept state, as TLC holds it once its state queue has written the state to
+/// disk and read it back, or None where that changes nothing. Writing a lazy set lists it
+/// (`convertAndCache`) and writing an unbuilt function builds it, so the value read holds
+/// no lazy set. A set TLC cannot write stops the check, as TLC's writer fails there
+pub fn read_back(v: &Value, b: Budget<'_>) -> R<Option<Value>> {
+    if !v.has_model() {
+        return Ok(None);
+    }
+    b.tick()?;
+    let entry = |x: &Value, changed: &mut bool| -> R<Value> {
+        let read = read_back(x, b)?;
+        *changed |= read.is_some();
+        Ok(read.unwrap_or_else(|| x.clone()))
+    };
+    let mut changed = false;
+    Ok(match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => None,
+        Value::Set(xs) => {
+            let out = read_entries(xs, b, |x| entry(x, &mut changed))?;
+            changed.then_some(Value::Set(out))
+        }
+        Value::Seq(xs, dom) => {
+            let out = read_entries(xs, b, |x| entry(x, &mut changed))?;
+            changed.then_some(Value::Seq(out, *dom))
+        }
+        Value::Rec(fs, form) => {
+            let out = read_entries(fs, b, |(a, x)| Ok((a.clone(), entry(x, &mut changed)?)))?;
+            changed.then_some(Value::Rec(out, *form))
+        }
+        Value::Fun(kv, dom) => {
+            let out = read_entries(kv, b, |(k, x)| {
+                Ok((entry(k, &mut changed)?, entry(x, &mut changed)?))
+            })?;
+            changed.then_some(Value::Fun(out, *dom))
+        }
+        Value::LazyFun(id) => match b.lazy_eval()?.fun_built(*id) {
+            Some(graph) => read_back(&graph, b)?,
+            None => None,
+        },
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(..) => None,
+            Lazy::Held(xs, _) => Some(listed_back(xs, b)?),
+            Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
+                return Err(unwritten());
+            }
+            Lazy::Unreduced(xs, walk, Origin::Enum) => match l.sorted_literal() {
+                Some(sorted) => Some(listed_back(sorted, b)?),
+                None => {
+                    let out = read_entries(xs, b, |x| entry(x, &mut changed))?;
+                    let set = Lazy::Unreduced(out, *walk, Origin::Enum);
+                    Some(Value::Lazy(LazySet::new(set)))
+                }
+            },
+            Lazy::Perms(_)
+            | Lazy::Subset(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cup(..)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Union(_)
+            | Lazy::Filter(_)
+            | Lazy::Unreduced(..)
+            | Lazy::FailedFilter(..) => {
+                let listed = to_set_enum(v.clone(), true, b).map_err(|f| match f {
+                    f if f.is_tlc_error() => unwritten(),
+                    f => f,
+                })?;
+                Some(read_back(&listed, b)?.unwrap_or(listed))
+            }
+        },
+    })
+}
+
+fn listed_back(xs: &Items<Value>, b: Budget<'_>) -> R<Value> {
+    let listed = Value::Set(xs.clone());
+    Ok(read_back(&listed, b)?.unwrap_or(listed))
+}
+
+fn read_entries<T>(xs: &Items<T>, b: Budget<'_>, mut read: impl FnMut(&T) -> R<T>) -> R<Items<T>> {
+    let mut out = b.vec(xs.len())?;
+    for x in xs.iter() {
+        out.push(read(x)?);
+    }
+    xs.updated(out, b)
+}
+
+fn unwritten() -> Fault {
+    Fault::unsupported("a stored set that fails as TLC's state queue writes it to disk")
 }
 
 /// Records that TLC has listed each filter or union it lists to fingerprint `v`, a value of a

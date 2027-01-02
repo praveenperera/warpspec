@@ -3,9 +3,9 @@
 //!
 //! Every packed bit-layout (`(count << 2) | outcome`), fault code, invariant code, search
 //! error bit, overflow site sentinel and stop reason lives here once so no two subsystems can
-//! silently drift, as does TLC's check order for each search mode ([`check_order`]), trace
-//! recovery ([`trace_recovery`]), and the single owner of a check's external effects from
-//! startup to publication ([`effect_gate`])
+//! silently drift, as does TLC's check order for each search mode ([`check_order`]), when
+//! its state queue writes a page ([`state_queue`]), trace recovery ([`trace_recovery`]), and the
+//! single owner of a check's external effects from startup to publication ([`effect_gate`])
 //!
 //! `cargo xtask check-arch` fails on a `pub fn` here that no production code reaches
 //!
@@ -62,6 +62,7 @@ mod kani_proofs;
 mod kani_stop_isolation;
 pub mod packed;
 pub mod search_counts;
+pub mod state_queue;
 pub mod stop;
 pub mod trace_recovery;
 pub mod walk;

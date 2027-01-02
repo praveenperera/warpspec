@@ -13,6 +13,7 @@ use std::rc::Rc;
 use crate::action::Label;
 use crate::check::failure::{At, Broken, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks};
+use crate::check::queue::StateQueue;
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
@@ -220,8 +221,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     }
 
     /// The window's parents as the workers read them, or None where one holds a string the
-    /// workers lack or can change in a liveness step before its own expansion
+    /// workers lack or can change in a liveness step or TLC's queue before its own expansion
     fn encode_parents(&self, w: Window<'_>) -> Option<Encoded> {
+        if (self.queue.as_ref()).is_some_and(StateQueue::can_change_states) {
+            return None;
+        }
         let mut fresh = false;
         let mut parents = w.pool.encoded();
         let level = &w.level[w.start..w.end];
@@ -468,9 +472,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         deferred: &mut DeferredInvs,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<EarlyStop>> {
-        self.dequeued()?;
         let at = w.start + off;
         let i = w.level[at];
+        self.dequeued(i)?;
         let _level = self.m.at_level(w.depth);
         let waiting = w.level.len() - at - 1;
         let parent = self.nodes[i as usize].state.clone();
