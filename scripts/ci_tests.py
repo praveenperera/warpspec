@@ -8,7 +8,7 @@ The jobs of `matrix` and `pr-plan` run these parts:
   crates-gen, crates-lir  the same for warpspec-gen and warpspec-lir, the two slowest crates
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
-  cache_eviction     cache_eviction and upgrade, each with its own cache
+  cache_eviction     cross_product, cache_eviction and upgrade, each with its own cache
   macos-cli K/2, windows-cli K/3
                      what the full batch runs of warpspec on hosted macOS and Windows: the suites in
                      PLATFORM_CLI, the unit tests and tlc.rs, packed by recorded duration
@@ -87,8 +87,8 @@ TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 PLATFORM_SUITES_PATH = ROOT / "scripts" / "ci_platform_suites.json"
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in. With the rustc
-# comparison off, check.rs takes 15 minutes on one thread and tlc.rs 6 on four
-SHARDED = {"check": 3, "tlc": 2, "cross_product": 1}
+# comparison off, check.rs takes 12 minutes on one thread and tlc.rs 1 on four
+SHARDED = {"check": 3, "tlc": 1}
 
 # Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
@@ -135,16 +135,15 @@ SHARDED_PARTS = {
     "rustc-cross_product": ("cross_product", RUSTC_SHARDS["rustc-cross_product"]),
 }
 
-# cross_product names a test for each backend, so its rustc cells are a job of their own. They
-# took 10 of the suite's 13 minutes. Its tests named for no backend go through several, so both
-# jobs run them
-RUSTC_CELL = "_on_rustc"
+# cross_product names a test for each backend, and its rustc cells took 10 of the suite's 13
+# minutes. They do nothing without TEST_RUSTC, and the job that sets it leaves out the cells of
+# the others. Its tests named for no backend go through several, so both jobs run them
 OTHER_CELLS = ("_on_jit", "_on_auto_cold")
 
 # The parts that build nothing of the workspace themselves: they wait for build-linux and run its
 # binaries, which WARPSPEC_PREBUILT_MANIFEST names. Every suite of warpspec is among them
 PREBUILT_CONSUMER_PARTS = frozenset({"cli", "cache_eviction", "check", "tlc", "soundness_audit",
-                                     "cross_product", "xtask"})
+                                     "xtask"})
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -171,7 +170,7 @@ NO_IGNORED = ("soundness_audit", "tlc")
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade")}
+CLI_JOBS = {"cache_eviction": ("cross_product", "cache_eviction", "upgrade")}
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
@@ -523,15 +522,16 @@ def linux_matrix(include_soundness=False, soundness_only=False, ids=""):
             shard = f"{k}/{CLI_SHARDS}"
             parts.append({"name": f"cli {shard}", "part": "cli", "shard": shard,
                           "cache": "", "save": False})
-        for suite, n in SHARDED.items():
-            for k in range(1, n + 1):
-                parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
-                              "cache": "", "save": False})
         parts.append({"name": "xtask", "part": "xtask", "shard": "",
                       "cache": "xtask", "save": True})
+        shards_of = {suite: [{"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
+                              "cache": "", "save": False} for k in range(1, n + 1)]
+                     for suite, n in SHARDED.items()}
+        parts += shards_of["check"]
         for suite in sorted(CLI_JOBS):
             parts.append({"name": suite, "part": suite, "shard": "",
                           "cache": "", "save": False})
+        parts += shards_of["tlc"]
     if include_soundness or soundness_only:
         selected = audit_selection(ids)
         for suite, n in RELEASE_ONLY_SHARDED.items():
@@ -625,7 +625,7 @@ def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
     """The suites outside the sharded ones that compare with the rustc backend"""
     suites = sorted(target.suite for target in workspace.gated_by(TEST_RUSTC)
                     if target.package == CLI and target.suite
-                    and target.suite not in {*ALL_SHARDED, *GPU_ONLY_SUITES})
+                    and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
     return shards(suites, RUSTC_SHARDS["rustc-cli"], load_timings("rustc-cli"))
 
 
@@ -1113,8 +1113,6 @@ def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
         return [name for name in names if "metal" not in name and "real_rustc" not in name]
-    if part == "cross_product":
-        return [name for name in names if not name.endswith(RUSTC_CELL)]
     if part == "rustc-cross_product":
         return [name for name in names if not name.endswith(OTHER_CELLS)]
     return names

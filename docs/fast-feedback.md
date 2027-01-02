@@ -58,8 +58,8 @@ does not exist.
 
 | Check | Jobs | On a focused pull request it runs when | Why it can wait | Where it runs instead |
 | --- | --- | --- | --- | --- |
-| Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `cross_product` 1 of 1, `tlc` 1 of 2, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
-| The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4, `tlc` 2 of 2 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
+| Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `tlc` 1 of 1, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
+| The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
 | macOS suites | `cli` 1–2 of 2, `generator`, `metal` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal` for the Metal crate | Linux runs the same tests, except for Metal | `ci.yml` `macos`: `full-ci` label or push to `master` |
 | Windows suites | `cli` 1–3 of 3, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
 | Standalone host and installed action | `action`, `host` | The change reaches the host crate, or what the action installs and checks | The change cannot fail them | `ci.yml` `action`, `ci.yml` `host`: `full-ci` label or push to `master` |

@@ -1254,7 +1254,7 @@ class JobShards(unittest.TestCase):
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
                          ["crates-gen", "crates-lir", "crates", *["cli"] * 4,
-                          *["check"] * 3, *["tlc"] * 2, "cross_product", "xtask", "cache_eviction"])
+                          "xtask", *["check"] * 3, "cache_eviction", "tlc"])
         cli = [job for job in jobs if job["part"] == "cli"]
         self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
         # those that restore no cache build nothing
@@ -1275,9 +1275,9 @@ class JobShards(unittest.TestCase):
             cargo.reset_mock()
             ci.main(["run", "cache_eviction"])
             calls = cargo.call_args_list
-            self.assertEqual([c.args[6] for c in calls], ["cache_eviction", "upgrade"])
-            self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
-            self.assertIn("--test-threads=1", calls[0].args)
+            self.assertEqual([c.args[6] for c in calls], ["cross_product", "cache_eviction", "upgrade"])
+            self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 3)
+            self.assertEqual(["--test-threads=1" in c.args for c in calls], [False, True, False])
 
     def test_cli_shards_run_every_other_suite_once(self):
         elsewhere = {"check", "tlc", "soundness_audit", "cache_eviction", "upgrade",
@@ -1509,24 +1509,16 @@ class JobShards(unittest.TestCase):
         source = (ci.ROOT / "tests/cross_product.rs").read_text()
         cells = re.findall(r'^    (\w+): &\w+, (?:"(\w+)"|AUTO_COLD);$', source, re.M)
         self.assertEqual(len(cells), 12)
-        self.assertEqual({name for name, _ in cells if name.endswith(ci.RUSTC_CELL)},
-                         {name for name, backend in cells if backend == "rustc"})
+        rustc = [name for name, backend in cells if backend == "rustc"]
         others = re.findall(r"^ *#\[test\]\n *fn (\w+)\(", source, re.M)
         self.assertIn("four_workers_keep_the_recorded_first_failure", others)
         names = [*(name for name, _ in cells), *others, "a_new_test"]
         tests = binary("cross_product", names)
-        ran = {}
         with patch.object(ci, "listed", return_value=tests), patch.dict(os.environ), \
                 patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
-            for part in ("cross_product", "rustc-cross_product"):
-                ci.main(["run", part, "1/1"])
-                ran[part] = run.call_args.args[1]
-        self.assertCountEqual(ran["rustc-cross_product"],
-                              ["interned_on_rustc", "nullable_on_rustc", "packed_on_rustc",
-                               "sparse_on_rustc", *others, "a_new_test"])
-        self.assertCountEqual(ran["cross_product"],
-                              [*(name for name, backend in cells if backend != "rustc"),
-                               *others, "a_new_test"])
+            ci.main(["run", "rustc-cross_product", "1/1"])
+        self.assertEqual(len(rustc), 4)
+        self.assertCountEqual(run.call_args.args[1], [*rustc, *others, "a_new_test"])
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/3"], ["4/3"], ["1/6"], ["1/3", "--", "filter"],
