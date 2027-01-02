@@ -168,7 +168,12 @@ fn wide_and_mixed_values_keep_tlc_counts() {
         ("WidenTooWide", (14, 14, 14)),
         ("TraceOption", (41, 41, 41)),
     ] {
-        for backend in [AUTO_COLD, "interp"] {
+        // TLC keeps the sets `log` is drawn from in forms the compilers do not tell apart
+        let listed = name.starts_with("Listed");
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            if listed && backend == "jit" {
+                continue;
+            }
             let v = check(
                 name,
                 backend,
