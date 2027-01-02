@@ -7257,7 +7257,7 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
         coverage(&framed(&outs[3]))[2],
         (
             2772,
-            "<Step line 6, col 1 to line 6, col 7 of module Params>: 5:8".to_string()
+            "<Step line 6, col 1 to line 6, col 7 of module Params>: 5:16".to_string()
         )
     );
     assert_eq!(
@@ -7304,14 +7304,12 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
     let tinit = framed(&touts[1]);
     let message = |f: &[(u16, u8, String)]| f.iter().find(|(c, ..)| *c == 2108).cloned();
     assert_eq!(message(&init), message(&tinit), "{}", touts[1]);
-    // TLC counts the states of an action behind `\E` its own way, so only the places compare
-    let places = |out: &str| -> Vec<String> {
-        coverage(&framed(out))
-            .into_iter()
-            .map(|(_, t)| t.split(">: ").next().unwrap_or_default().to_string())
-            .collect()
-    };
-    assert_eq!(places(&outs[3]), places(&touts[3]), "{}", touts[3]);
+    assert_eq!(
+        coverage(&framed(&outs[3])),
+        coverage(&framed(&touts[3])),
+        "{}",
+        touts[3]
+    );
 }
 
 /// A successor a CONSTRAINT or an ACTION_CONSTRAINT prunes counts under the action that
