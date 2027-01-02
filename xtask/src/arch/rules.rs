@@ -327,7 +327,7 @@ pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
 pub const CLI: &str = "warpspec";
 
 /// The harness of the command line's tests, which alone decides when a test runs `rustc`
-pub const TEST_HARNESS: &str = "tests/support/harness.rs";
+pub const TEST_HARNESS: &str = "tests/support/backends.rs";
 
 /// The `--cpu-backend` values that start no `rustc`. A list with one of them and `rustc` is a
 /// list of backends to run

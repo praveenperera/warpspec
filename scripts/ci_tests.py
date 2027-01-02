@@ -134,9 +134,11 @@ PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
 # The jobs they share, each of which builds warpspec: 10 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
 PLATFORM_SHARDS = {"macos": 2, "windows": 2}
+# the unit tests of the command, among the names of its suites
+UNIT_TESTS = "warpspec unit tests"
 # the suites those systems compared with the rustc backend when that left pull requests.
 # nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
-PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress")
+PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress", UNIT_TESTS)
 PLATFORM_RUSTC = {"macos": (*PLATFORM_COMPARED, "tlc"), "windows": PLATFORM_COMPARED}
 
 
@@ -664,15 +666,20 @@ def part_targets(workspace: Workspace, part: str, shard: str) -> set[Target]:
         return {Target(CLI, s) for s in suites} | ({Target(CLI, None)} if k == 1 else set())
     if part == "rustc-cli":
         k = parse_shard(part, shard, RUSTC_SHARDS[part])
-        return {Target(CLI, s) for s in rustc_cli_shards(workspace)[k - 1]}
+        return {command_target(s) for s in rustc_cli_shards(workspace)[k - 1]}
     suites = CLI_JOBS.get(part) or (SHARDED_PARTS[part][0],)
     return {Target(CLI, suite) for suite in suites}
 
 
+def command_target(suite: str) -> Target:
+    """The target of a suite of the command, or of its unit tests"""
+    return Target(CLI, None if suite == UNIT_TESTS else suite)
+
+
 def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
-    """The suites outside the sharded ones that compare with the rustc backend"""
-    suites = sorted(target.suite for target in workspace.gated_by(TEST_RUSTC)
-                    if target.package == CLI and target.suite
+    """The suites outside the sharded ones, and the unit tests, that compare with the rustc backend"""
+    suites = sorted(target.suite or UNIT_TESTS for target in workspace.gated_by(TEST_RUSTC)
+                    if target.package == CLI
                     and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
     return shards(suites, RUSTC_SHARDS["rustc-cli"], load_timings("rustc-cli"))
 
@@ -750,7 +757,7 @@ def compared_on(workflows: dict[str, str], system: str) -> set[Target]:
     if system == "windows" and f'{TEST_RUSTC}: "1"' in nightly \
             and re.search(r"^ +cargo test .*-p warpspec --test tlc$", nightly, re.M):
         suites.add("tlc")
-    return {Target(CLI, suite) for suite in suites}
+    return {command_target(suite) for suite in suites}
 
 
 def validate_platform_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
@@ -1360,10 +1367,6 @@ def run_cli(part: str, shard: str | None, extra: list[str]) -> None:
     print(f"{part} shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
     with every_command() as attempt:
         run_suites(attempt, [*([UNIT_TESTS] if part == "cli" and k == 1 else []), *suites], extra)
-
-
-# the unit tests of the command, among the names of its suites
-UNIT_TESTS = "warpspec unit tests"
 
 
 def warpspec_targets(suites: list[str]) -> list[str]:

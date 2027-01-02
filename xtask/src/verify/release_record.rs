@@ -587,7 +587,7 @@ pub struct SuiteEngines(());
 
 impl SuiteEngines {
     const ALL: [Engine; 3] = [Engine::Interp, Engine::Jit, Engine::Rustc];
-    /// What `tests/support/harness.rs` reads before it checks a case on the rustc runner
+    /// What `tests/support/backends.rs` reads before it checks a case on the rustc runner
     const TEST_RUSTC: &str = "WARPSPEC_TEST_RUSTC";
 
     pub(crate) const EVERY: Self = Self(());
@@ -1917,10 +1917,10 @@ mod tests {
     fn an_audit_shard_must_name_every_engine() {
         must_name_every_engine("/soundness_audit/shards/4");
 
-        // the test harness reads the variable the collectors set
-        let harness = include_str!("../../../tests/support/harness.rs");
+        // the tests' gate reads the variable the collectors set
+        let gate = include_str!("../../../tests/support/backends.rs");
         let name = format!("const TEST_RUSTC: &str = {:?};", SuiteEngines::TEST_RUSTC);
-        assert!(harness.contains(&name), "{name}");
+        assert!(gate.contains(&name), "{name}");
     }
 
     #[test]

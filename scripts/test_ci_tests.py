@@ -1343,7 +1343,8 @@ class RustcComparison(unittest.TestCase):
         for lost in sum(plan, []):
             with self.subTest(lost), patch.object(
                     ci, "rustc_cli_shards", return_value=[[s for s in shard if s != lost] for shard in plan]):
-                self.rejected(f"compares with the rustc backend in warpspec/{lost}\n")
+                name = ci.command_target(lost).suite or "unit tests"
+                self.rejected(f"compares with the rustc backend in warpspec/{name}\n")
         with patch.object(ci_impact.Workspace, "gated_by",
                           return_value=gated | {ci.Target("warpspec-gen", "new_suite")}):
             self.rejected("warpspec-gen/new_suite")
@@ -1361,7 +1362,17 @@ class RustcComparison(unittest.TestCase):
             build, tests = (args for _, args in ran)
             self.assertEqual(build, (*tests[:tests.index("--")], "--no-run"))
             self.assertEqual(re.findall(r"--test (\S+)", " ".join(tests)), sorted(suites))
+            self.assertIn("--bins", build)
             self.assertEqual(re.findall(r"--skip (\S+)", " ".join(tests)), skips)
+
+    def test_a_shard_runs_the_unit_tests_with_the_comparison(self):
+        plan = ci.rustc_cli_shards(self.workspace)
+        [k] = [k for k, suites in enumerate(plan, 1) if ci.UNIT_TESTS in suites]
+        ran = []
+        with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
+                patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
+            ci.main(["run", "rustc-cli", f"{k}/{len(plan)}"])
+        self.assertEqual([on for on, args in ran if "--bins" in args], ["1"])
 
     def test_a_system_without_the_comparison_is_refused(self):
         audit, nightly = self.workflows["soundness-audit.yml"], self.workflows["nightly-soundness.yml"]
