@@ -227,7 +227,7 @@ fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str| dir.path().join(name);
     let cfg = "INIT Init\nNEXT Next\nALIAS A\n";
-    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> x]";
+    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> TLCGet(\"distinct\")]";
     for (prints, kept) in [
         ("", None),
         ("ASSUME PrintT(\"start\")\n", Some("\"start\"\n")),
@@ -238,6 +238,8 @@ fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
         let out = run(&[
             "tlc",
             "-tool",
+            "--cpu-backend",
+            "jit",
             "-userFile",
             file("old.log").to_str().unwrap(),
             "-userFile",
