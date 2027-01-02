@@ -132,6 +132,9 @@ impl<'a> Spec<'a> {
         if let Some(chosen) = self.uniform_choice(b, body, env, st)? {
             return Ok(CoreVal::Static(chosen));
         }
+        if let Some(chosen) = self.first_subset(b, body, env, st)? {
+            return Ok(CoreVal::Static(chosen));
+        }
         // CHOOSE requests normalized enumeration. Unlike direct assignment it
         // forces a lazy product (or its filtered output) before the first test.
         let domain = if let ExprKind::SetFilter(bind, pred) = &b.set.kind

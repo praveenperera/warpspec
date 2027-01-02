@@ -348,8 +348,8 @@ impl PrimedDeps {
                         st.primed
                             .get(*idx)
                             .and_then(Option::as_ref)
-                            .map(|a| &a.value)
-                            == val.as_ref()
+                            .map(|a| (!a.unlisted()).then_some(&a.value))
+                            == val.as_ref().map(Some)
                     })
             }
         }

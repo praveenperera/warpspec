@@ -409,7 +409,7 @@ impl<'m> Ctx<'m> {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
             Judge::Keep => self.emission(b, BuildOutcome::Built),
             Judge::Prune => self.emission(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, Some(*site)),
+            Judge::Raise(site) | Judge::Unlisted(site) => self.fail(b, Some(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.judge(b, rest)

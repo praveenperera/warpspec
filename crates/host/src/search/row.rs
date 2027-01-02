@@ -299,7 +299,12 @@ fn pruned_stop<P: Spec>(mode: CheckMode, check: DecodedPrunedCode) -> RowStop {
 /// the claim does not carry
 pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> RowStop {
     match FaultKind::from_code(fault) {
-        Some(kind) => build_stop(kind, site, occurrence),
+        Some(kind) => match build_stop(kind, site, occurrence) {
+            RowStop::Fault(ExpansionFault::Fingerprint { .. }) => {
+                RowStop::Refusal("a successor TLC's simulator does not fingerprint")
+            }
+            stop => stop,
+        },
         None => RowStop::Damaged("unknown build fault"),
     }
 }
@@ -325,7 +330,11 @@ fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
             match site_ref {
                 SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => {}
                 SiteRef::Generated if constraint.is_some() => {}
-                SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated => {
+                SiteRef::Generated => {
+                    let fault = ClaimFault { site, raised };
+                    return RowStop::Fault(ExpansionFault::Fingerprint { occurrence, fault });
+                }
+                SiteRef::None | SiteRef::Fork | SiteRef::Truncated => {
                     return RowStop::Damaged("invalid raised fault site");
                 }
                 SiteRef::Incomplete => unreachable!("unassigned successor"),
@@ -642,7 +651,7 @@ impl<P: Spec> Expansion<'_, P> {
             return RowStop::Fault(failure);
         }
         let stop = build_stop(kind, site, at);
-        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. })) {
+        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. } | ExpansionFault::Fingerprint { .. })) {
             return RowStop::Refusal("incomplete depth-first action vector");
         }
         stop

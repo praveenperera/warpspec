@@ -314,7 +314,7 @@ impl<'a> Spec<'a> {
     }
 
     /// [`Self::region`] for a path a run takes only where a condition known at run time holds
-    fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+    pub(super) fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         self.conditional(|s| s.region(f))
     }
 
@@ -326,6 +326,9 @@ impl<'a> Spec<'a> {
             Cont::Compose(right, env, output, rest) => {
                 if st.primed.iter().any(Option::is_none) {
                     return unsupported("a partially assigned intermediate state");
+                }
+                if st.primed.iter().flatten().any(|x| x.unlisted()) {
+                    return unsupported("an intermediate state with a set TLC cannot list");
                 }
                 // Keep primed reads on the output and isolate cached local values
                 // from the previous unprimed state.
@@ -667,13 +670,28 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         match self.target(lhs, env, &st)? {
-            Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.value(rhs, env, &st)?;
-                let binding = self.binding(Given::Value, rhs, env, &st);
-                self.assign(v, x, &binding, k, st)
-            }
+            Some(v) if st.primed[v.index()].is_none() => self.assign_rhs(v, rhs, env, k, st),
             Some(_) | None => self.guard_value(e, env, k, st),
         }
+    }
+
+    /// Assigns the unassigned `v` the value of `rhs`
+    pub(super) fn assign_rhs(
+        &mut self,
+        v: VarId,
+        rhs: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        if self.unlisted(rhs, env, &st)?.is_some()
+            && let Some(walked) = self.assign_unlisted(v, rhs, env, &k, &st)?
+        {
+            return Ok(walked);
+        }
+        let x = self.value(rhs, env, &st)?;
+        let binding = self.binding(Given::Value, rhs, env, &st);
+        self.assign(v, x, &binding, k, st)
     }
 
     /// `x' \in set`, which assigns `x'` each member
@@ -918,7 +936,7 @@ impl<'a> Spec<'a> {
         Binding::Witness(Rc::new(WitnessValue { form, union }))
     }
 
-    fn assign(
+    pub(super) fn assign(
         &mut self,
         v: VarId,
         x: CoreVal,
@@ -1379,7 +1397,7 @@ impl<'a> Spec<'a> {
                 // a variable assigned earlier on the path compares its value with the
                 // current one
                 Some(x) => {
-                    let same = self.eq(x.observe().clone(), now, Some(e.id()))?;
+                    let same = self.eq(x.observe()?.clone(), now, Some(e.id()))?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);
                 }
@@ -1426,8 +1444,31 @@ impl<'a> Spec<'a> {
                 site,
             }));
         }
-        let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
+        // TLC lists the variables in order to fingerprint the state, and stops at the first
+        let unlisted = (st.primed.iter().flatten()).find_map(|x| match &x.facts {
+            Binding::Unlisted(u) => Some(u.clone()),
+            Binding::Stored | Binding::Witness(_) => None,
+        });
+        let end = match unlisted {
+            Some(u) => {
+                let message = u.message.to_string();
+                Judge::Unlisted(self.site(FaultCause::EvalError, message, Some(u.at)))
+            }
+            None => Judge::Keep,
+        };
         self.open();
+        let (state, facts): (Vec<CoreVal>, Vec<Binding<'a>>) = (st.primed.into_iter().flatten())
+            .enumerate()
+            .map(|(i, x)| match x.facts {
+                // the variable's own value keeps its place in a state that is never stored
+                Binding::Unlisted(_) => {
+                    let v = VarId::from_index(i);
+                    let sort = self.var_sort(v);
+                    (self.bind(CoreExpr::ReadVar(v), sort), x.facts)
+                }
+                Binding::Stored | Binding::Witness(_) => (x.value, Binding::Stored),
+            })
+            .unzip();
         // a register holds the value as the variable's stored form does
         let state: Vec<CoreVal> = (state.into_iter().enumerate())
             .map(|(i, v)| {
@@ -1468,7 +1509,13 @@ impl<'a> Spec<'a> {
             }
         };
         let before = std::mem::replace(&mut self.phase, phase);
-        let judge = self.judge(&cs, &state);
+        let candidate = St {
+            mode: st.mode,
+            primed: (facts.iter().zip(&state))
+                .map(|(facts, v)| Some(facts.bind(v.clone())))
+                .collect(),
+        };
+        let judge = self.judge(&cs, &candidate, &end);
         self.phase = before;
         let judge = judge?;
         Ok(prefix(
@@ -1477,19 +1524,20 @@ impl<'a> Spec<'a> {
         ))
     }
 
-    /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
-    /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
+    /// The constraints `cs` on `candidate`, in order: a false one prunes it with no later one
+    /// evaluated, and `end` follows where they all hold
+    fn judge(
+        &mut self,
+        cs: &[(&'a Expr, FaultStage, Mode)],
+        candidate: &St<'a>,
+        end: &Judge,
+    ) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
-            return Ok(Judge::Keep);
+            return Ok(end.clone());
         };
         let st = St {
             mode: *mode,
-            primed: state
-                .iter()
-                .cloned()
-                .map(|v| Some(Binding::Stored.bind(v)))
-                .collect(),
+            primed: candidate.primed.clone(),
         };
         let entries = self.entries;
         self.open();
@@ -1507,12 +1555,12 @@ impl<'a> Spec<'a> {
         let init_check = self.phase == EffectPhase::InitCheck && (guarded || r.is_err());
         let j = match r {
             Ok(v) => match static_bool(&v) {
-                Some(true) if guarded => self.conditional(|s| s.judge(rest, state)),
-                Some(true) => self.judge(rest, state),
+                Some(true) if guarded => self.conditional(|s| s.judge(rest, candidate, end)),
+                Some(true) => self.judge(rest, candidate, end),
                 Some(false) => Ok(Judge::Prune),
                 None => {
                     self.open();
-                    let then = self.conditional(|s| s.judge(rest, state));
+                    let then = self.conditional(|s| s.judge(rest, candidate, end));
                     let stmts = self.close();
                     then.map(|then| Judge::If {
                         cond: v,

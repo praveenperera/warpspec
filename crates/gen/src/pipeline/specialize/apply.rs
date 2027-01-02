@@ -417,7 +417,7 @@ impl<'a> Spec<'a> {
         self.recurse(plan, body, &inner, st, f)
     }
 
-    fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
+    pub(super) fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
         match c {
             Callable::Global(op) => self.facts.recursion.op(*op),
             Callable::Let(def, _) => self.facts.recursion.local(def),

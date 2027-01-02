@@ -50,6 +50,7 @@ pub(crate) mod sorts;
 mod steps;
 mod stored;
 mod undo;
+mod unlisted;
 mod value;
 mod varying;
 
@@ -209,6 +210,8 @@ struct Assignment<'a> {
 enum Binding<'a> {
     Stored,
     Witness(Rc<WitnessValue<'a>>),
+    /// The value holds a set TLC cannot list, so the assignment's own stands for nothing
+    Unlisted(unlisted::Unlisted),
 }
 
 impl<'a> Binding<'a> {
@@ -251,7 +254,7 @@ impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
         match &self.primed.get(v.index())?.as_ref()?.facts {
             Binding::Witness(w) => Some(w.form),
-            Binding::Stored => None,
+            Binding::Stored | Binding::Unlisted(_) => None,
         }
     }
 }
@@ -269,13 +272,23 @@ enum UnionOrder {
 }
 
 impl Assignment<'_> {
-    fn observe(&self) -> &CoreVal {
-        if let Binding::Witness(w) = &self.facts
-            && let Some(union) = &w.union
-        {
-            union.order.set(UnionOrder::Observed);
+    /// Whether the value is one TLC cannot list
+    fn unlisted(&self) -> bool {
+        matches!(self.facts, Binding::Unlisted(_))
+    }
+
+    /// The value, where it can be read
+    fn observe(&self) -> R<&CoreVal> {
+        match &self.facts {
+            Binding::Witness(w) => {
+                if let Some(union) = &w.union {
+                    union.order.set(UnionOrder::Observed);
+                }
+            }
+            Binding::Stored => {}
+            Binding::Unlisted(_) => return unsupported("a read of a set TLC cannot list"),
         }
-        &self.value
+        Ok(&self.value)
     }
 }
 

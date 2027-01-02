@@ -320,11 +320,11 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
+            Mode::Next if let Some(mid) = &self.intermediate => mid.primed[v.index()]
                 .as_ref()
                 .expect("complete intermediate")
                 .observe()
-                .clone()),
+                .cloned(),
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -382,7 +382,7 @@ impl<'a> Spec<'a> {
             Some(apart) => &program.fresh[apart],
         };
         match st.primed.get(v.index()) {
-            Some(Some(x)) => Ok(x.observe().clone()),
+            Some(Some(x)) => x.observe().cloned(),
             Some(None) | None if self.changing => self.fail(
                 FaultCause::EvalError,
                 warpspec_sema::messages::subscript_unassigned(name),

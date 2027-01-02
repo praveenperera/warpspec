@@ -351,6 +351,9 @@ pub enum Judge {
     Prune,
     /// A constraint raised on the candidate, which TLC counted
     Raise(FaultSiteId),
+    /// Every constraint holds, and TLC fails as it lists the candidate's values to fingerprint
+    /// it. The state stands in for one no stored form holds
+    Unlisted(FaultSiteId),
     Do(Vec<Stmt>, Box<Judge>),
     If {
         cond: CoreVal,
@@ -478,6 +481,7 @@ fn init_judge(
             Judge::Keep => return Ok(InitDecision::Keep),
             Judge::Prune => return Ok(InitDecision::Prune),
             Judge::Raise(site) => return Ok(raised(current, *site)),
+            Judge::Unlisted(_) => unreachable!("verified Init"),
             Judge::Do(stmts, rest) => {
                 if let ControlFlow::Break(site) = init_stmts(stmts, p, |e| {
                     checks.push(e);
@@ -1363,7 +1367,7 @@ pub fn prunes(a: &Action) -> bool {
         match j {
             Judge::Constraint { check, .. } => judge(check),
             Judge::Prune => true,
-            Judge::Keep | Judge::Raise(_) => false,
+            Judge::Keep | Judge::Raise(_) | Judge::Unlisted(_) => false,
             Judge::Do(_, rest) => judge(rest),
             Judge::If { then, els, .. } => judge(then) || judge(els),
         }

@@ -222,6 +222,7 @@ pub(crate) enum BoundEvidence {
 pub(super) enum AdmissionFault {
     Constraint,
     View(RaisedKind),
+    Fingerprint(RaisedKind),
 }
 
 /// Parent links were indexed on admission
@@ -328,6 +329,7 @@ impl WireReplay {
                     claim::ExpansionFault::Deadlock
                     | claim::ExpansionFault::Next { .. }
                     | claim::ExpansionFault::Constraint { .. }
+                    | claim::ExpansionFault::Fingerprint { .. }
                     | claim::ExpansionFault::Check(_) => {}
                 }
             }
@@ -957,7 +959,8 @@ impl WireReplay {
         let occurrence = match failure {
             claim::ExpansionFault::Next { occurrence, .. }
             | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
-            | claim::ExpansionFault::Constraint { occurrence, .. } => occurrence.clone(),
+            | claim::ExpansionFault::Constraint { occurrence, .. }
+            | claim::ExpansionFault::Fingerprint { occurrence, .. } => occurrence.clone(),
             _ => return Err(WitnessMismatch::UnexpectedGenerationFailure.into_fault()),
         };
         let split = split.ok_or_else(|| WitnessMismatch::MissingGenerationSplit.into_fault())?;

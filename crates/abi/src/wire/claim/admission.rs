@@ -416,6 +416,13 @@ impl<'a> AdmissionContext<'a> {
                 require(self.mode.succ_order().contains(&constraint.step()))?;
                 VisitEnd::Incomplete
             }
+            Some(ExpansionFault::Fingerprint { occurrence, fault }) => {
+                // as for a constraint's error
+                require(self.mode != CheckMode::Dfid)?;
+                builds.incomplete(&mut self.index, occurrence)?;
+                fault.admit(FaultContext::SuccessorState)?;
+                VisitEnd::Incomplete
+            }
             Some(ExpansionFault::Deadlock) => {
                 require(deadlocked)?;
                 VisitEnd::Settled
@@ -992,6 +999,10 @@ impl<'a> AdmissionContext<'a> {
                                         ExpandedState::Reached
                                     },
                                 )?;
+                            }
+                            // the simulator fingerprints no state
+                            ExpansionFault::Fingerprint { .. } => {
+                                return Err(ClaimError::Simulation);
                             }
                             ExpansionFault::Deadlock => require(self.request.deadlock)?,
                         }

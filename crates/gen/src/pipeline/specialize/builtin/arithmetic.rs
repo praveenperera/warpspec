@@ -16,6 +16,9 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 /// Most integers an interval whose bounds are known only at run time is listed over
 const INTERVAL_ROOM: i64 = 256;
 
+/// Most members of a set whose subsets are listed at compile time
+pub(in crate::pipeline::specialize) const LISTED_POWER: usize = 16;
+
 impl<'a> Spec<'a> {
     pub(in crate::pipeline::specialize) fn static_power(
         &mut self,
@@ -23,7 +26,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CanonValue> {
         let width = self.set_members(set, id)?.len();
-        if width > 16 {
+        if width > LISTED_POWER {
             return super::super::too_large("SUBSET of a set", Some(width), id);
         }
         self.op(ops::subset::<_, OpError>(self.tree, set), id)

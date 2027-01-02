@@ -1614,6 +1614,12 @@ pub enum ExpansionFault {
         constraint: ConstraintKind,
         fault: Fault,
     },
+    /// TLC counted the state this occurrence generated and failed to list a value of it for its
+    /// fingerprint. No stored form holds the state, and no emission lists it
+    Fingerprint {
+        occurrence: Occurrence,
+        fault: Fault,
+    },
     /// Last complete emission failed
     Check(SuccessorCheck),
     /// No emissions

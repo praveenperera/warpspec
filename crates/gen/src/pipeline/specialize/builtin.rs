@@ -16,6 +16,7 @@ mod injective;
 mod sequence;
 mod union;
 
+pub(super) use arithmetic::LISTED_POWER;
 use sequence::is_sequence;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;

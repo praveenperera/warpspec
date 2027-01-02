@@ -911,6 +911,9 @@ pub(super) trait Evidence: Sized {
         error: &Fault,
     ) -> R<()>;
 
+    /// Notes the `error` that listing a value of the next successor for its fingerprint raised
+    fn failed_fingerprint(&mut self, error: &Fault) -> R<()>;
+
     /// Check a constraint error on the initial candidate before admission
     fn failed_constraint(
         &mut self,
@@ -1023,6 +1026,11 @@ impl Evidence for Live {
         _: Option<u64>,
         _: &Fault,
     ) -> R<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn failed_fingerprint(&mut self, _: &Fault) -> R<()> {
         Ok(())
     }
 

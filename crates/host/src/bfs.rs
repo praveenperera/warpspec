@@ -399,6 +399,7 @@ impl Failure {
             ExpansionFault::Next { .. }
             | ExpansionFault::SuccessorUnassigned { .. }
             | ExpansionFault::Constraint { .. }
+            | ExpansionFault::Fingerprint { .. }
             | ExpansionFault::Check(
                 SuccessorCheck::View { .. } | SuccessorCheck::Constraint { .. } | SuccessorCheck::ActionConstraint { .. },
             ) => Self::Stop(Cause::Overflow),

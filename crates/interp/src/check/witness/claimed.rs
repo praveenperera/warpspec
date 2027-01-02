@@ -307,6 +307,12 @@ impl Evidence for Claimed {
         self.0.failed_view(b, state, split, error)
     }
 
+    fn failed_fingerprint(&mut self, error: &Fault) -> R<()> {
+        let raised = CheckRaised::of(error).and_then(CheckRaised::claimed);
+        self.0.admission_fault = raised.map(AdmissionFault::Fingerprint);
+        Ok(())
+    }
+
     fn failed_constraint(
         &mut self,
         m: &Machine<'_>,
@@ -730,6 +736,11 @@ impl WireReplay {
                     && b.successor.is_none()
                     && b.raised() == fault.raised
             }
+            (Failure::Next(b), _, Some(X::Fingerprint { fault, .. })) => {
+                self.admission_fault == Some(AdmissionFault::Fingerprint(fault.raised))
+                    && b.successor.is_none()
+                    && b.raised() == fault.raised
+            }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
                 let composed = b.in_compose && b.raised() == warpspec_abi::RaisedKind::Module;
                 !b.cause.constraint()
@@ -913,6 +924,9 @@ fn describe_claimed_failure(
             format!("successor view (raised {:?})", fault.raised)
         }
         (_, Some(X::SuccessorUnassigned { .. })) => "successor unassigned".into(),
+        (_, Some(X::Fingerprint { fault, .. })) => {
+            format!("successor fingerprint (raised {:?})", fault.raised)
+        }
         (_, Some(X::Next { fault, .. })) => {
             format!(
                 "next error (raised {:?} at site {})",
