@@ -357,7 +357,7 @@ Return == [](x = 2 => [](x # 0))
         (
             "NEXT Next\nCONSTRAINT Con\nPROPERTY Prop\n",
             255,
-            (3, 2, 2),
+            (2, 3, 2),
             &[0, 1, 2],
             "Prop",
         ),
@@ -365,7 +365,7 @@ Return == [](x = 2 => [](x # 0))
         (
             "NEXT Loop\nPROPERTY Back\nPROPERTY Return\n",
             13,
-            (4, 3, 3),
+            (3, 4, 3),
             &[0, 1, 2, 0],
             "Return",
         ),
@@ -486,7 +486,7 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         assert_eq!(out.status.code(), Some(12), "{at}");
         assert_eq!(v["violation"]["property"], "P1", "{at}");
         assert_eq!(xs(&v), [0], "{at}");
-        assert_eq!(counts(&v), (2, 1, 1), "{at}");
+        assert_eq!(counts(&v), (1, 2, 1), "{at}");
     }
 
     // 3. Effects stop at the failing parent without running later parents or replaying `Next`.
@@ -2402,28 +2402,22 @@ Prop == {prop}
 #[test]
 fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
     // TLC runs every solution of its liveness step before it reports the safety violation,
-    // so a later atom dividing by zero adds an exception error to it, which no answer can
-    // carry
+    // so a later atom dividing by zero adds an exception error to it, which leaves the exit,
+    // counts and trace of the violation
     for (next, prop, view, exit, count) in [
-        (
-            "x' = 1",
-            r#"<>(Cardinality({x, "a"}) = 1)"#,
-            "",
-            Some(255),
-            1,
-        ),
+        ("x' = 1", r#"<>(Cardinality({x, "a"}) = 1)"#, "", 255, 1),
         (
             r"IF x = 0 THEN x' = 1 ELSE x' = 1 \div 0",
             "~<>(x = 0)",
             "VIEW V",
-            Some(12),
+            12,
             2,
         ),
         (
             "x' = 1",
             r"~<>(x = 0) /\ []<>(1 \div x = 0)",
             "VIEW V",
-            None,
+            12,
             2,
         ),
     ] {
@@ -2442,10 +2436,10 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
                 assert_declined(backend, code, &v, Decline::RuntimeSort);
                 continue;
             }
-            let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
+            if matches!(backend, "jit" | "rustc") {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;
-            };
+            }
             assert_eq!(code, Some(exit), "{backend}: {v}");
             assert_eq!(crate::harness::closing(&v)["generated"], count, "{v}");
             assert_eq!(crate::harness::closing(&v)["distinct"], count, "{v}");
