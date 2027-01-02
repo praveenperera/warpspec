@@ -615,8 +615,8 @@ The collector also accepts older campaigns that have no seed.
 
 The collector checks the exact test list of each audit shard. The cross-product and audit
 captures build their tests from the checkout, or run the binaries of a
-`WARPSPEC_PREBUILT_MANIFEST` whose `commit_sha` is the commit of the checkout. They refuse a
-manifest with no commit, and `--inventory` refuses only another commit. The collector builds the previous
+`WARPSPEC_PREBUILT_MANIFEST` whose `commit_sha` is the commit of the checkout. They and
+`--inventory` refuse a manifest with no commit or with another one. The collector builds the previous
 stable release and candidate from Git archives and runs every exhaustive Examples model
 in four configurations: `default` (no backend flags, cold), `jit` (`--cpu-backend jit`),
 `cpu` (`--cpu`, cold) and `cpu_jit` (`--cpu --cpu-backend jit`). Allow 120 seconds per

@@ -103,19 +103,10 @@ fn inventory_of(names: &[&str]) -> Result<AuditTests> {
 /// What `scripts/ci_tests.py` writes beside the test binaries it prebuilt
 #[derive(Deserialize)]
 struct PrebuiltManifest {
-    /// The commit the binaries were built from, where the writer names one
-    commit_sha: Option<CommitSha>,
+    /// The commit the binaries were built from
+    commit_sha: CommitSha,
     warpspec: PathBuf,
     suites: BTreeMap<String, PathBuf>,
-}
-
-/// Who reads what the suites print
-#[derive(Clone, Copy)]
-enum Use<'a> {
-    /// Results recorded for this commit
-    Evidence(&'a CommitSha),
-    /// The test names of the checkout at this commit
-    Inventory(&'a CommitSha),
 }
 
 /// Where the `soundness_audit` and `cross_product` test binaries come from: built here from the
@@ -126,25 +117,22 @@ struct Suites {
 }
 
 impl Suites {
-    fn from_env(wanted: Use) -> Result<Self> {
+    fn from_env(head: &CommitSha) -> Result<Self> {
         let manifest = env::var_os("WARPSPEC_PREBUILT_MANIFEST").filter(|p| !p.is_empty());
         let profile = env::var("WARPSPEC_CARGO_PROFILE").ok();
-        Self::new(manifest.as_deref().map(Path::new), profile, wanted)
+        Self::new(manifest.as_deref().map(Path::new), profile, head)
     }
 
-    fn new(manifest: Option<&Path>, profile: Option<String>, wanted: Use) -> Result<Self> {
+    fn new(manifest: Option<&Path>, profile: Option<String>, head: &CommitSha) -> Result<Self> {
         let prebuilt = manifest.map(read::<PrebuiltManifest>).transpose()?;
-        let (Use::Evidence(head) | Use::Inventory(head)) = wanted;
-        match prebuilt.as_ref().map(|m| (&m.commit_sha, wanted)) {
-            Some((Some(built), _)) => ensure!(
+        if let Some(PrebuiltManifest {
+            commit_sha: built, ..
+        }) = &prebuilt
+        {
+            ensure!(
                 built == head,
                 "WARPSPEC_PREBUILT_MANIFEST names binaries of {built}, not of {head}"
-            ),
-            Some((None, Use::Evidence(_))) => bail!(
-                "WARPSPEC_PREBUILT_MANIFEST names no commit_sha, so its binaries are no evidence \
-                 for {head}. Unset it to build them from this checkout"
-            ),
-            Some((None, Use::Inventory(_))) | None => {}
+            );
         }
         Ok(Self {
             prebuilt,
@@ -190,7 +178,7 @@ fn inventory(root: &Path) -> Result<TestInventory> {
     let head = git(root, &["rev-parse", "HEAD"])?
         .parse()
         .map_err(Report::msg)?;
-    let suites = Suites::from_env(Use::Inventory(&head))?;
+    let suites = Suites::from_env(&head)?;
     inv.cross_product = audit_shards::listed(&suites.list(root, "cross_product")?)?
         .into_iter()
         .map(str::to_owned)
@@ -412,11 +400,11 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
     let result = match suite {
         Capture::Corpus => return corpus::capture(root, &head, work.path(), &path),
         Capture::CrossProduct => {
-            let suites = Suites::from_env(Use::Evidence(&head))?;
+            let suites = Suites::from_env(&head)?;
             test_result(root, &suites, head.clone(), None)?
         }
         Capture::Audit(index) => {
-            let suites = Suites::from_env(Use::Evidence(&head))?;
+            let suites = Suites::from_env(&head)?;
             test_result(root, &suites, head.clone(), Some(index))?
         }
         Capture::TlcSuite => {
@@ -1697,7 +1685,7 @@ mod tests {
         let head: CommitSha = HEAD.parse().unwrap();
         let path = manifest(root, &json!({"commit_sha": HEAD}));
         let profile = Some("ci-test".to_owned());
-        let suites = Suites::new(Some(&path), profile, Use::Evidence(&head)).unwrap();
+        let suites = Suites::new(Some(&path), profile, &head).unwrap();
 
         let direct = suites.command(root, "cross_product").unwrap();
         assert_eq!(
@@ -1737,20 +1725,19 @@ mod tests {
     fn prebuilt_binaries_of_another_commit_are_no_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let head: CommitSha = HEAD.parse().unwrap();
-        for (extra, evidence, inventory) in [
-            (json!({"commit_sha": HEAD}), true, true),
-            (json!({"commit_sha": "b".repeat(40)}), false, false),
-            (json!({"commit_sha": "HEAD"}), false, false),
-            (json!({}), false, true),
+        for (extra, accepted) in [
+            (json!({"commit_sha": HEAD}), true),
+            (json!({"commit_sha": "b".repeat(40)}), false),
+            (json!({"commit_sha": "HEAD"}), false),
+            (json!({}), false),
         ] {
             let path = manifest(dir.path(), &extra);
-            let accepts = |wanted| Suites::new(Some(&path), None, wanted).is_ok();
-            assert_eq!(accepts(Use::Evidence(&head)), evidence, "{extra}");
-            assert_eq!(accepts(Use::Inventory(&head)), inventory, "{extra}");
+            let suites = Suites::new(Some(&path), None, &head);
+            assert_eq!(suites.is_ok(), accepted, "{extra}");
         }
         let missing = dir.path().join("none.json");
-        assert!(Suites::new(Some(&missing), None, Use::Inventory(&head)).is_err());
-        assert!(Suites::new(None, None, Use::Evidence(&head)).is_ok());
+        assert!(Suites::new(Some(&missing), None, &head).is_err());
+        assert!(Suites::new(None, None, &head).is_ok());
     }
 
     /// A stand-in for the audit binary whose only test passes when it covers the rustc runner
@@ -1780,7 +1767,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let head: CommitSha = HEAD.parse().unwrap();
-        let suites = Suites::new(Some(&path), None, Use::Evidence(&head)).unwrap();
+        let suites = Suites::new(Some(&path), None, &head).unwrap();
         let shard = test_result(root, &suites, head, Some(1)).unwrap();
         assert_eq!(shard["engines"], json!(["interp", "jit", "rustc"]));
         assert_eq!(shard["passed"], 1);
