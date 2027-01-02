@@ -1,8 +1,8 @@
-READY: e4274b9f690be3927be61e0272b823a15e101bb3
+READY: 7ceeb5d8e53400daa854d3432c2194a121d88a61
 Mode: 1 "permissionMode":"auto"
 
 ## Ready for integration
-**What it closes.** Every row of the brief (17 models) gives TLC's exit, counts and depth on `jit`, `interp`, `auto`, `--compact` and `--spill`. The retry with a wider
+**What it closes.** On `2eca4f09`, every row of the brief (17 models) gives TLC's exit, counts and depth on `jit`, `interp`, `auto`, `--compact` and `--spill`. The retry with a wider
 layout has one owner (`src/dispatch/widen.rs`) and covers breadth-first search, `--continue`, `--dfid`, tier 0, `--fp128`, `--compact` and `--spill`. Its last step keeps a set no
 list holds whole in the arena (`2fff2b67`). `--simulate` and `--generate` still need `patches/random-walks.patch`, which their owner applies.
 
@@ -11,21 +11,18 @@ list holds whole in the arena (`2fff2b67`). `--simulate` and `--generate` still 
 - `src/dispatch/simulate.rs` calls `Widening::search_again` once the patch is in.
 - I did not merge the base or any other branch.
 
-**Checks on this code.** The commits after `0ddc41d7` change tests only.
+**Checks.** The code is that of `0ddc41d7`. The commits after it change tests and the place of one comment.
 | Check | Result |
 | --- | --- |
-| `cargo fmt --all -- --check`, `cargo xtask check-arch`, `cargo xtask check-internal-ids` | pass on `546ac650`; they run again on the tip |
-| clippy | running |
-| `warpspec-gen`: `lib` 89, `maps` 20, `pipeline_sparse_core` 12, `pipeline_actions` 6, `pipeline_layout` 16, `pipeline_maps` 11, `pipeline_placement` 11, `pipeline_values` 3, `pipeline_entries` 4, `set_builtins` 2, `finite_domains`, `let_provenance`, `layout_register_forms`, `set_vectors` 12, `hostile_text` 6, `pipeline_init` 21, `pipeline_parity` 53 | pass |
-| `warpspec-gen`: `pipeline_specialize` | 45 of 46 passed; the 46th was mine to change and passes alone |
-| `warpspec-gen`: `pipeline_e2e`, `context_matrix`, `pipeline_analysis` | running |
-| Root: binary's unit tests 200, `widen` 28, `set_room` 6, `set_widths` 7, `slot_widths` 9, `large_values` 14, `wide_functions` 4, `inferred_layouts` 2, `schema` 26 | pass |
-| Root `tier0` | 27 of 42 before my time limit. One of them failed and was a real defect: see `0ddc41d7`. It passes now |
-| Root `check` | 96 of 228 passed (93 on `d84e07f8`, 3 on the tip). `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails at the base too |
-| `soundness_audit` `same_level` | pass |
-
-**Still missing.** The rest of `check` and `tier0`; `bag_bounds_parity`, `dfid`, `metamorphic`, `compiled_admission`, `compiled_stop`, `sparse_limits`; 13 `soundness_audit` modules; the suites of
-`host`, `lir`, `cranelift` and `intern`; compile time, memory and state sizes against the base and v0.4.0 on the tip. No GPU, Metal or Kani check can run here.
+| `cargo fmt --all -- --check`, `check-arch`, `check-internal-ids` | pass on the tip |
+| clippy `-D warnings`, workspace and host | pass on `e4274b9f` |
+| clippy `-D warnings`, `xtask` | fails here with E0282 in `xtask/src/sentinel.rs:518`, a file this branch does not touch. This machine has Rust 1.100.1; the base's CI lint passes with 1.101.0 |
+| `warpspec-gen`, 21 suites: `lib` 89, `maps` 20, `pipeline_sparse_core` 12, `pipeline_actions` 6, `pipeline_layout` 16, `pipeline_maps` 11, `pipeline_placement` 11, `pipeline_values` 3, `pipeline_entries` 4, `set_builtins` 2, `finite_domains` 13, `let_provenance` 12, `layout_register_forms` 6, `set_vectors` 12, `hostile_text` 6, `pipeline_init` 21, `pipeline_parity` 53, `pipeline_e2e` 18, `pipeline_analysis` 16, `pipeline_specialize` 46, `context_matrix` 10 | pass. Most ran on binaries built just before `0ddc41d7`. One test each of the last two failed on an old expectation, was changed and passed alone |
+| Root: unit tests 200, `widen` 28, `set_room` 6, `set_widths` 7, `slot_widths` 9, `large_values` 14, `wide_functions` 4, `inferred_layouts` 2, `schema` 26 | pass before `0ddc41d7`, not repeated after it |
+| Root `tier0` | all 42 passed, in two parts: 27 before `0ddc41d7`, 15 after |
+| `soundness_audit`: `same_level` 7, `enabled_overflow` 2 | pass. Two tests of `same_level` were changed (below) and passed alone |
+| The 17 rows in five modes | TLC's answers on `2eca4f09`, not repeated on the tip |
+| Neighbour specs, 8 directories | `auto`: all equal TLC. `jit`, `--compact` and `--spill` with `jit`: equal but for the rows under "Left open" and `VIEW` with `--compact`, which is refused by design |
 
 ### New since the last report
 | Commit | What it does |
@@ -36,8 +33,79 @@ list holds whole in the arena (`2fff2b67`). `--simulate` and `--generate` still 
 | `e322886d` Expect one stored entry of a wide function | `WideFan` stores only the entry that varies, 1 word. The 3 KiB states the spill test is for are those of `WideSpan`, still required |
 | `740a9374` Expect TLC's violation past a wide sequence | `same_level::an_overflow_no_layout_holds_…` expected a stop where TLC reports `A`. It requires TLC's answer, counts and trace now and is named `an_overflow_beside_a_violation_widens_to_tlcs_or_stops_the_check`. `--no-auto-widen` must still stop |
 | `e4274b9f` Hand over a state no layout holds | The test of the hand-over to the interpreter needs a model `jit` refuses: 601 words, past the 512 |
+| `55428ca7` Put a comment back on its function | A comment only |
+| `7ceeb5d8` Expect TLC's error for a product of no set | Seven cells of `context_matrix` were listed as stops. They give TLC's error now, so the list is shorter. No cell is wrong |
 
-**One performance item, open.** Forced `jit` builds a set of 100,000 members, computed in an action, in 1.5 to 8 s (release). The base stopped there and `interp` takes 0.1 s. No answer is lost.
+## Left open
+I stopped here on the release owner's message. Nothing below is accepted as a loss, and nothing was marked as an expected stop.
+
+### Answers still lost against v0.4.0 on forced `jit`
+Exit code, then generated/distinct/depth. TLC, v0.4.0 and this branch were run again today for every row. In each of these rows this branch stops with exit 1.
+| Spec | TLC | v0.4.0 `jit` | Why this branch stops |
+| --- | --- | --- | --- |
+| **`Big5000`**: `Init == x = 1..5000`, `x' = x \ {j}` | 0, 25/8/4 | 0, 25/8/4 | **Of this task's class.** See below |
+| `bg5/A3`, `bg5/A4` (`1..40000`) | 0, 25/8/4 | 0, 25/8/4 | same |
+| `bg5/A6`, a function of two such sets | 0, 9/4/3 | 0, 9/4/3 | same |
+| `bg5/A8`, 3,000 pairs | 0, 25/8/4 | 0, 25/8/4 | same: a state of 1,201 words, past 512 |
+| `bg5/A7`, such a set in a record | 0, 25/8/4 | 0, 25/8/4 | "an Init value known only at run time" |
+| `bg5/A9`, a set of such sets | 0, 25/8/4 | 0, 25/8/4 | "a set temporary of 5000 members" |
+| `iv3/TwoKeyEx`, `EXCEPT` on a function of two bounds, 4,160 keys | 0, 4/4/4 | 0, 4/4/4 | "EXCEPT on a multi-bound lazy function", at the base too |
+| `ListedSeqOps` | 0, 3213/1802/13 | 0, 3213/1802/13 | a set's lazy TLC form (identity rules) |
+| `ListedSubSeqAlwaysError` | 255, 1/1/1 | 255, 1/1/1 | same |
+| `ListedSubSeqEdgeCases` | 0, 44/10/4 | 0, 44/10/4 | same |
+| `ListedSubSeqError` | 255, 7/6/3 | 255, 7/6/3 | same |
+| `SubsetFilterForms` | 0, 2/1/1 | 0, 2/1/1 | same |
+| `RuntimeTupleModelKey` | 75, 2/1/1 | 75, 1/1/1 | "an EXCEPT whose key's kind depends on the function's form"; on `auto` and `interp` too, and at the base |
+| `RecDataWalk` | 0, 469/36/3 | 0, 469/36/3 | recursion depth, at the base too |
+| `RecTreeSplit` | 0, 38/27/16 | 0, 38/27/16 | same |
+| `DeepRecursion` | 0, 2/1/1 | 0, 2/1/1 | same |
+| `RecRunaway`, `RecCacheGuard` | 255 (Java stack overflow), 2/2/2 | 76, 2/2/2 | same |
+| `IntOverflow` | 76, 129/129/129 | 76, 129/129/129 | default 64-bit integers. With `--tlc-ints` this branch gives 76 |
+
+**`Big5000` and its kind, found today.** A set of more than 4,096 members in `Init` stops at compile time. The compiler cannot count such an interval, guesses room for 16 members,
+and the initial state does not fit. The retry is never asked, since no search ran. `auto` gives TLC's answer through the interpreter. The base stopped too ("an interval of 5000 is too
+large"). The fix I had planned and **not written**:
+- In `src/dispatch/attempt.rs`, `generate`: on `DeclineReason::LayoutLimit`, ask `Widening` once for the layout with `set_whole`, and keep the first reason if that does not compile.
+- In `whole_sets` (`crates/gen/src/pipeline/schema.rs`): move a bounded set too where its list is longer than 64 members. That is for `A8`.
+- `A7` and `A9` need a look of their own. The error message should also not print the whole set.
+
+**From the first session, not run again today.** Each stops on `jit`. TLC and v0.4.0 agree on all of them:
+`((1..3) \ {id}) \cap @` 55/27/5; `x \cap S` with `S` read from the state 142/51/5; `{f} \subseteq {g, <<2>>}` 38/21/7; `FixInSet` 25/20; `QOne` 13/4; `[g EXCEPT ![1] = g[2]]` with
+run-time domains 49/20/7. `SnapshotFold` (TLC 1763/860/9) stops on mixed kinds too. v0.4.0's `rustc` also answered a state of more than 512 words, which this branch refuses.
+
+### TLC answers, v0.4.0's `jit` does not either
+| Spec | TLC | v0.4.0 `jit` | This branch |
+| --- | --- | --- | --- |
+| `iv3/Cons` | 0, 76/10/6 | stop | stop: "an Init value known only at run time" |
+| `sq/Rng1000` | 0, 4/4/4 | stop | stop: 250,001 nodes, past 250,000 |
+| `nr/Sets` | 0, 13/4/3 | stop | stop: 1,650 words |
+| `nr/Flip` | 0, 3/2/2 | no answer in 60 s | stop: 541 words |
+| `bs/SetPairs` | 0, 25/8/4 | stop | stop: a set's lazy TLC form |
+| `ini/Wide4kFn` | 0, 13/13/13 | stop | stop: "a value conversion that needs the runner's arena" |
+| `bg5/A5` | 0, 46/15/5 | stop | stop: as `Big5000` |
+
+### Work not done
+- `--simulate` and `--generate` do not widen until the owner of `src/dispatch/simulate.rs` applies `patches/random-walks.patch`.
+- Forced `jit` takes 1.5 to 8 s (release) to build a set of 100,000 members in an action. The base stopped there; `interp` takes 0.1 s.
+- **Compile time and peak memory against the base were never compared.** The brief forbids growth, and I cannot say that there is none. State sizes were last compared on `322a4bd9`.
+- Not every new test was shown failing without its fix (step 9 of the old list below). The corpus was not searched for more models hit by the `LockHS` bug.
+- `results/release-inventory.json`: not edited, and I have not worked out what it needs.
+
+### Checks that did not run
+- Root `check`: 96 of 228 tests passed (93 on `d84e07f8`, 3 on the tip) and 131 never ran. The other one, `a_model_value_key_on_an_initial_tuple_is_tlcs_error`, fails here and in the base's CI.
+- Root `bag_bounds_parity`: 6 of 12 passed before my time limit, none failed. Root `dfid`, `metamorphic`, `compiled_admission`, `compiled_stop`, `sparse_limits`, `handles`, `trap_reasons`,
+  `varying_maps`, `shape_union_soundness`, `integer_policy`, `view_identity` and `tlc`: not run. `tests/tlc.rs`, near line 7382, expects "interval of 1000001 is too large" and may need a look.
+- `soundness_audit`: `interval_set_rep` was stopped after 5 of 90 passed. `bounded_next_disj_guard` shows as failed there because I stopped its process; alone it passes. Not run: `interval_sizes`,
+  `tier0_values`, `filtered_init`, `full_table`, `startup_effects`, `evaluation_order`, `multiplicity`, `lazy_union`, `observed_sizes`, `continue_invariants`, `overrides`. The first three
+  hold "is too large" expectations that may have to become answers.
+- The other `warpspec-gen` suites (`perf_*`, `symmetry`, `pipeline_liveness`, `pipeline_application`, `analysis_models`, `corpus_coverage`, `stack_budget`, `io_replay`, `jit_perf_parity` and
+  others), and the suites of `host`, `sema`, `lir`, `cranelift` and `ptx`, which this branch changes.
+- `rustc` with sets kept whole. `Ind`, `IndInt` and the ninety-step sequence in all five modes on the tip.
+- No GPU, Metal (with 4 tests of v0.4.0's `tests/widen.rs`) or Kani check can run on this machine.
+
+**Failures of the base `7e32ce302` in its own CI**, so not of this branch: `a_model_value_key_on_an_initial_tuple_is_tlcs_error`, `random_walks_check_several_temporal_properties`,
+`startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, `operator_scope::unchanged_enabled_tuple_order_and_indirections_match_tlc`,
+`a_view_search_holds_each_set_its_states_repeat_once`.
 
 ## Second session: setup
 Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faafd1753` with Java 21, CommunityModules jar and the v0.4.0 binary in place,
@@ -61,7 +129,6 @@ Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faaf
 - All 17 rows on `47dba732` give TLC's exit, counts and depth on `jit`, `interp` and `auto`.
 - Root suites `widen`, `set_room`, `set_widths`, `slot_widths`, `wide_functions`, `inferred_layouts` passed on `74d73647`. `large_values` passes on `b0d20929`.
 - `warpspec-gen` on the code of `473d1260`: `pipeline_e2e` 18, `pipeline_init` 21 and `context_matrix` 10 passed. All suites run again on the final commit.
-- Running now: `tests/check.rs` in full on `d84e07f8`.
 - `tests/check.rs` in full on `d84e07f8` takes about an hour here. It found three tests whose specs the compiler stores in less room or answers now. None was weakened:
   - `a_wide_frontier_spills_within_a_byte_budget`: 11 of its 12 functions never change, which now takes no room (1 word, 390 at the base). Every entry of 13 functions
     varies over 31 bits now, 417 words. TLC gives 20,001/20,001/2.
