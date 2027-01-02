@@ -1,4 +1,7 @@
-HANDOVER: 386cc8094853b3b896abcabcfb7b1b7b032f5882
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+**New session, new VM.** Clone, push, toolchain (Rust 1.100.1), TLC (built from `faafd1753` with Java 21), CommunityModules jar and the v0.4.0 binary all work. 60 GB disk free. `cargo check --locked -p warpspec --tests` took 52 s. This session goes on with "Remaining steps" below; until it says otherwise, everything from here on is the earlier session's text.
 
 # ENABLED inside a parameterized instance
 
