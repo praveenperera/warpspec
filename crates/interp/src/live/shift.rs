@@ -78,6 +78,11 @@ impl Kind {
         }
     }
 
+    /// Whether it is a position past `P`, which is then as far past it on every trip
+    fn is_past_prefix(self) -> bool {
+        matches!(self, Self::Moving { past: Some(n), .. } if n >= 1)
+    }
+
     /// Whether each trip changes `self` and `other` alike, so that none changes how two such
     /// values compare
     fn alike(self, other: Self) -> bool {
@@ -423,14 +428,16 @@ impl<'p> Rules<'_, 'p> {
                 }
                 Some(whole)
             }
-            ExprKind::App(f, args) => {
-                self.fixed(args, scope)?;
-                match kind(f)? {
-                    Kind::Fixed(_) => FIXED,
-                    Kind::Logs => Some(Kind::Log),
-                    Kind::Moving { .. } | Kind::Log => None,
-                }
-            }
+            ExprKind::App(f, args) => match kind(f)? {
+                Kind::Fixed(_) => self.fixed(args, scope),
+                Kind::Logs => self.fixed(args, scope).map(|_| Kind::Log),
+                // the same entry on each trip, or none at all
+                Kind::Log => match &args[..] {
+                    [at] if kind(at)?.is_past_prefix() => FIXED,
+                    _ => None,
+                },
+                Kind::Moving { .. } => None,
+            },
             ExprKind::Unchanged(e) => self.changes(e, scope),
             ExprKind::SquareAct(a, v) | ExprKind::AngleAct(a, v) => {
                 self.fixed([&**a], scope)?;
@@ -521,8 +528,8 @@ impl<'p> Rules<'_, 'p> {
             }),
             (B::Concat | B::Append, [Log, Fixed(_)]) => Some(Log),
             // from past the prefix, to an end that moves with it
-            (B::SubSeq, [Log, Moving { past, .. }, Moving { step, .. }])
-                if past.is_some_and(|n| n >= 1) && *step == entries =>
+            (B::SubSeq, [Log, from, Moving { step, .. }])
+                if from.is_past_prefix() && *step == entries =>
             {
                 FIXED
             }

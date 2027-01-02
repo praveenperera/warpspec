@@ -613,6 +613,101 @@ Settles == {settles}
     }
 }
 
+/// A follower reads the next entry by its position, `a[Len(b) + 1]`. TLC `-workers 1` exits 13
+/// on each of these models with 3 states generated, 2 distinct, depth 2, and prints the loop
+/// from two empty logs to one entry and back. Past the prefix both logs hold, every trip reads
+/// the same entry, in a guard and in the property, so the trip repeats for ever and TLC is
+/// right.
+///
+/// It is wrong on `ReadBehind`, which reads at a count that starts behind the log's end: trip
+/// 90 meets another entry and `x` stays 0. With that entry fifth of six and no VIEW TLC itself
+/// passes: exit 0, 9 states generated, 9 distinct, depth 9. A position that may lie in the
+/// prefix has no answer
+#[test]
+fn an_entry_past_the_shared_prefix_is_the_same_on_every_trip() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = |name: &str, init: &str, read: &str, follow: &str, settles: &str, cfg: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences
+VARIABLES x, a, b
+vars == <<x, a, b>>
+Init == x = 0 /\ {init}
+Lead == x = 0 /\ {read} /\ x' = 1 /\ a' = Append(a, 7) /\ UNCHANGED b
+Follow == x = 1 /\ x' = 0 /\ b' = {follow} /\ UNCHANGED a
+Next == Lead \/ Follow
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+V == x
+Settles == <>[](x = 0{settles})
+====
+"
+        );
+        let cfg = format!("SPECIFICATION Spec\nPROPERTY Settles\nCHECK_DEADLOCK FALSE\n{cfg}");
+        write_spec(dir.path(), name, &module, &cfg)
+    };
+    let view = "VIEW V\n";
+    let empty = "a = <<>> /\\ b = <<>>";
+    let next = "Append(b, a[Len(b) + 1])";
+    let same = "(IF a[Len(b) + 1] = 7 THEN a ELSE b)";
+    let asks = " /\\ (Len(b) < Len(a) => a[Len(b) + 1] = 7)";
+    let spill = dir.path().join("spill");
+    let spill = ["--spill", arg(&spill)];
+    let runs = [
+        ("interp", &[][..]),
+        ("jit", &[]),
+        ("jit", &spill),
+        (AUTO_COLD, &[]),
+    ];
+    for (name, follow, settles) in [
+        ("ReadNext", next, ""),
+        ("ReadTest", same, ""),
+        ("ReadAsked", next, asks),
+    ] {
+        let (tla, cfg) = spec(name, empty, "TRUE", follow, settles, view);
+        for (backend, extra) in runs {
+            let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+            let at = format!("{name} {backend} {extra:?}");
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Settles", "{at}: {v}");
+            assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
+            let lasso = &v["lasso_trace"];
+            assert_eq!(lasso["stem"], serde_json::json!([]), "{at}: {v}");
+            let held =
+                |s: &Value| ["x", "a", "b"].map(|var| s["tla"][var].as_str().map(str::to_owned));
+            let cycle = lasso["cycle"].as_array().expect("a cycle");
+            let cycle: Vec<_> = cycle.iter().map(held).collect();
+            let states = [["0", "<<>>", "<<>>"], ["1", "<<7>>", "<<>>"]];
+            assert_eq!(
+                cycle,
+                states.map(|s| s.map(|x| Some(x.to_owned()))),
+                "{at}: {v}"
+            );
+            let back = serde_json::json!({"state": 1, "action": "Follow"});
+            assert_eq!(lasso["back_to"], back, "{at}: {v}");
+        }
+    }
+
+    let behind = |entries: usize, at: usize| {
+        format!("a = [i \\in 1..{entries} |-> IF i = {at} THEN 9 ELSE 7] /\\ b = 0")
+    };
+    let read = "a[b + 1] = 7";
+    let few = spec("ReadFew", &behind(6, 5), read, "b + 1", "", "");
+    let long = spec("ReadBehind", &behind(100, 90), read, "b + 1", "", view);
+    for (backend, extra) in runs {
+        let (code, v) = check_untimed(&few.0, &few.1, backend, extra);
+        let at = format!("{backend} {extra:?}");
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (9, 9, 9), "{at}: {v}");
+        let (code, v) = check_untimed(&long.0, &long.1, backend, extra);
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+        for field in ["stats", "violation", "trace", "lasso_trace"] {
+            assert!(v[field].is_null(), "{at}: {v}");
+        }
+    }
+}
+
 /// Numbers that count behind a VIEW never return to a value. TLC `-workers 1` exits 13 on each of
 /// these models with 3 states generated, 2 distinct, depth 2, and prints the loop from `x = 0`
 /// to `x = 1` and back.
