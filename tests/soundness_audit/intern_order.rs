@@ -15,7 +15,7 @@ use crate::gen_error_class::{
     Answer, Decline, EVERY_BACKEND, check_every_mode, forced, forced_run,
 };
 use crate::harness::{AUTO_COLD, counts, json, warpspec};
-use crate::support::{arg, check_all_modes, write_spec};
+use crate::support::{arg, check, check_all_modes, write_spec};
 
 /// The cfg lists `zb, ya, xc`, an order neither their text nor the spec's `{xc, zb, ya}`
 /// follows
@@ -1082,6 +1082,39 @@ fn cfg_replacements_that_read_files_are_refused_where_used() {
             }
             reset();
         });
+    }
+}
+
+/// A set's `deepCopy` is the set itself in TLC, and a function's shares its keys, so `PrintT`
+/// sorts the fields of a record it reaches there for good, where it copies a record or a tuple.
+/// The prints are TLC's (2026.12.07)
+#[test]
+fn a_print_leaves_the_members_of_a_set_sorted() {
+    let sorted = r#""[a |-> 1, b |-> 1]""#;
+    let written = r#""[b |-> 1, a |-> 1]""#;
+    let cases = [
+        ("r", "[a |-> 1, b |-> 1]", written),
+        ("<<r>>", "<<[a |-> 1, b |-> 1]>>", written),
+        ("{r}", "{[a |-> 1, b |-> 1]}", sorted),
+        ("<<{r}>>", "<<{[a |-> 1, b |-> 1]}>>", sorted),
+        ("{r} \\cup {}", "{[a |-> 1, b |-> 1]}", sorted),
+        (
+            "(r :> 1) @@ ([b |-> 3, a |-> 4] :> 2)",
+            "([a |-> 1, b |-> 1] :> 1 @@ [a |-> 4, b |-> 3] :> 2)",
+            sorted,
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (printed, shown, after) in cases {
+        let tla = format!(
+            "---- MODULE Printed ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nSeed == [a |-> 0, b |-> 0]\nASSUME LET r == [b |-> 1, a |-> Cardinality({{1}})] IN PrintT({printed}) /\\ PrintT(ToString(r))\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), "Printed", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", "auto"] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(0), "{backend} {printed}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([shown, after]), "{printed}");
+        }
     }
 }
 

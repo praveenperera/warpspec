@@ -406,23 +406,32 @@ impl Value {
         log.try_order(|| self.deep_normalize(b.with_mutable_order().with_order_log(log)))
     }
 
-    /// Render a normalized copy without publishing changes to the original function order
+    /// Renders TLC's normalized copy. What the copy shares with `self`, a set's members and a
+    /// function's keys, stays normalized, as in TLC
     pub fn with_print_copy<T>(
         &self,
         b: Budget<'_>,
         render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
     ) -> R<T> {
-        let log = OrderLog::default();
         let copy_b = if self.has_shared_mutable_order() {
-            b.with_order_log(&log)
+            b
         } else {
-            b.with_mutable_order().with_order_log(&log)
+            b.with_mutable_order()
         };
-        log.isolated(|| {
-            let copy = self.copy_for(CopyMode::Print, copy_b)?;
-            copy.deep_normalize(copy_b)?;
-            render(&copy, copy_b)
-        })
+        let copy = self.copy_for(CopyMode::Print, copy_b)?;
+        copy.deep_normalize(copy_b)?;
+        render(&copy, copy_b)
+    }
+
+    /// [`Self::with_print_copy`] for a reader TLC does not run, which leaves every order as it
+    /// was
+    pub fn with_isolated_copy<T>(
+        &self,
+        b: Budget<'_>,
+        read: impl FnOnce(&Self, Budget<'_>) -> R<T>,
+    ) -> R<T> {
+        let log = OrderLog::default();
+        log.isolated(|| self.with_print_copy(b.with_order_log(&log), read))
     }
 
     /// Read stored entries without publishing the conversion to the search.

@@ -122,7 +122,7 @@ pub(crate) fn replay_matches<'a>(
         };
         let same = if actual.needs_fingerprint_norm() {
             expected
-                .with_print_copy(budget, |want, b| value::eq(want, actual, b))
+                .with_isolated_copy(budget, |want, b| value::eq(want, actual, b))
                 .map_err(|f| {
                     Fault::unsupported(format!(
                         "compiled evidence cannot be compared with the started interpreter: {f}"
