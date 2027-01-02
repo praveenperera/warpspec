@@ -1,4 +1,4 @@
-WORKING: do not merge 727470614 yet. `cargo xtask package-check`, which CI runs, `package-smoke` and `publish` refuse the unpublished `warpspec-reference`. A fix is being tested; a READY line follows within the hour
+READY: a2413b173273f53fe1329eac5baff2d26339e256
 Mode: 1 "permissionMode":"auto"
 
 # Removal of the production rustc CPU backend
@@ -7,9 +7,11 @@ Mode: 1 "permissionMode":"auto"
 ## Ready to merge
 **Closes:** the whole brief. The product has no rustc CPU backend; rustc is a test reference in `crates/reference`; old requests stop by name in `check`, `tlc` and `conform`; what v0.4.0 left in a cache is counted and evicted; docs, schema, changelog, tools and workflows say so. No code is half done.
 
-**Checks at this commit:** `cargo fmt` and clippy `-D warnings` for the workspace and `xtask`, `check-arch`, `check-internal-ids`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 36 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules, no failure.
+**Replaces `72747061`:** there `package-check`, which CI runs, `package-smoke` and `publish` refused the unpublished `warpspec-reference`. `a2413b17` leaves it out of a release by name; any other crate marked unpublished still stops one.
 
-**Still missing:** the other 26 selected audit modules, 40 of 40 further modules that start the program themselves, the corpus tests and `xtask package-smoke`. These runs are going on. Nothing found so far needs another change to the code.
+**Checks:** `cargo fmt` and clippy `-D warnings` for `xtask` at this commit and for the workspace at `72747061` (only `xtask`, two crate READMEs and `docs/releasing.md` changed since), `package-check` and `publish-order` at this commit, `check-arch` and `check-internal-ids` at `72747061`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 43 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules. One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
+
+**Still missing:** the other 19 selected audit modules, 40 of 40 further modules that start the program themselves, the corpus tests and `xtask package-smoke`. These runs are going on. No known defect of this branch is open.
 
 **For whoever merges:**
 - A test from another branch that starts `warpspec` itself with `rustc` fails loudly after the merge with "`--cpu-backend rustc` was removed in 0.5.0". It is never a silently weaker check. Route it: `.cpu_backend_env(backend)` for `.env("WARPSPEC_CPU_BACKEND", backend)`, `.cpu_backend_arg(backend)` or `.args_on(args)` for `--cpu-backend` (trait `SelectCpu` in `tests/support/harness.rs`), or `harness::program(backend)` in place of `env!("CARGO_BIN_EXE_warpspec")`. `harness::warpspec` already routes.
@@ -21,6 +23,7 @@ Mode: 1 "permissionMode":"auto"
 **A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` and the corpus (`cargo fetch-corpus`, Examples at `286420be1`) are now installed, so tests the last session could not run can run here. Step 1 is fixed in `6b13db2` (test run going on), step 5 is done in `c3d611e`. Running: the 3 root suites, then the 56 audit modules, each by its own filter, and clippy of the workspace. At `c3d611e` passed so far: `warm_traced_cache` 7, `widen` 8, `cargo fmt` twice, clippy of `xtask`, `check-arch`, `check-internal-ids`.
 
 ## Found and fixed in this session
+- **The release tools refused the new crate** (`a2413b17`). An earlier report listed `package-check` as passed; that was wrong, it failed since `crates/reference` exists. Two new tests cover it, one over this checkout's own crates, and the first fails without the fix.
 - **The shared build of the reference could change the machine's Rust toolchain** (`7274706`). `tests/support/reference.rs` started `env!("CARGO")`, a toolchain's own cargo. In a test binary that is run directly, as `scripts/ci_tests.py` runs its shards, nothing then sets `RUSTUP_TOOLCHAIN`. rustup's `rustc` proxy picks a toolchain in each dependency's directory, and `proc-macro2`, `quote` and `sharded-slab` ship a `rust-toolchain.toml`. Here it replaced Rust 1.100.1 with a partial 1.101.0 in the middle of the runs. It now starts `cargo` as the user has it, like the reference's own builds. Shown in two copies of one toolchain: the old way fails while it downloads `rust-src`, the new way builds and changes nothing. Every run that failed from that moment is discarded and repeated on Rust 1.100.1, which I installed again and made the default. Eight test files of `crates/gen` start `env!("CARGO")` the same way; they did so on the base, and run under `cargo test`, which sets the variable, so I left them.
 - **A stale name**: `ArtifactLease` left the product but not `docs/architecture.md` and one `check-arch` fixture (`3257b10`).
 - **A cache written by the v0.4.0 binary itself** (a real rustc build, 183 MB): `cache status` counts its runner, build directory and runtime tree, one JIT check evicts the build directory and the tree, `cache clean` removes all three, `doctor` reports no problem.
@@ -63,6 +66,13 @@ Mode: 1 "permissionMode":"auto"
 | `soundness_audit.membership_kinds` | 7274706 | 4 passed, 0 failed, 0 ignored | 583s |
 | `soundness_audit.pruned_invariant` | 7274706 | 6 passed, 0 failed, 0 ignored | 580s |
 | `soundness_audit.record_order` | 7274706 | 15 passed, 0 failed, 0 ignored | 1008s |
+| `soundness_audit.replay_raise` | 727470614 | 17 passed, 0 failed, 0 ignored | 1771s |
+| `soundness_audit.runtime_effects` | 727470614 | 14 passed, 0 failed, 0 ignored | 66s |
+| `soundness_audit.runtime_class_sets` | 727470614 | 12 passed, 0 failed, 0 ignored | 1135s |
+| `soundness_audit.speculative` | 727470614 | 3 passed, 0 failed, 0 ignored | 3s |
+| `soundness_audit.skipped_liveness` | 727470614 | 1 passed, 0 failed, 0 ignored | 61s |
+| `soundness_audit.standard_replacement` | 727470614 | 2 passed, 0 failed, 0 ignored | 260s |
+| `soundness_audit.membership` | a2413b173 | 31 passed, 0 failed, 0 ignored | 3264s |
 <!--/run-->
 
 ## Commits (base `7e32ce302792ae7a87953215552dada455f66dd8`)
@@ -229,16 +239,16 @@ Each restored process test was shown to fail with its behavior removed (six muta
 `fuzz_diff`: the last whole run gave 18 of 19. `every_template_checks_fixed_inputs_without_sampling_until_agreement` failed there on `HostileText` because this machine has no locale set and Java then prints non-ASCII text wrongly. It passes alone with `LC_ALL=C.UTF-8`.
 
 ### Fail here
-- `generate_mode`: 3 of 29, my omission, step 1.
+- `soundness_audit startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`: **an answer the base lost, not this branch.** With `Init <- P` from an extended module and `P == x = 1 /\ PrintT("p")`, TLC `faafd175` and v0.4.0's JIT finish with 2 generated, 1 distinct and print `"p"`. The JIT of the base `7e32ce302` and of this branch stops with "unsupported effect: the compilation is granted no effects". `interp` and `auto` answer right. I ran the test on a build of the unchanged base: same failure. It belongs to whoever owns effects in compiled `Init`.
+- `node --test npm/scripts/npm.test.mjs`: 6 of 8 fail, the same 6 on the unchanged base ("Cargo.toml pins warpspec-intern at 0.2.1, not =0.2.1" in the test's own fixture). No workflow runs this file. The real command works with the new crate: `npm.mjs version 0.5.1` in a throwaway checkout moved every version and `cargo metadata --locked` accepted it.
 - `check`: 222 of 226 pass. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` fail because the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
-- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access covers this repository only. **Not verified.**
+- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: the corpus could be fetched in this session; they are queued.
 - `upgrade::release_without_a_working_binary_is_refused` (20 of 21 pass): `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified.** The code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
 - `single_binary::single_binary_without_cargo_or_path_checks_all_modes` is unstable: it failed 2 of 14 runs here and 2 of 14 runs of the unchanged base, side by side under load. The JIT sometimes answers a four-state model before tier 0. Both answers are right.
 
 ### Not run
-- Everything in steps 1 to 4 and 6 above.
 - GPU tests (`cuda_matrix` 27, `metal_matrix` 1, `device_walks` 5 and `cuda_package` 1 ignored): no GPU and no `ptxas`.
-- The ignored tests of `trace_validate` (33) and `xtask --lib` (4), `xtask package-smoke`, and the release-only checks of `AGENTS.md`.
+- The ignored tests of `trace_validate` (33) and `xtask --lib` (4), and the release-only checks of `AGENTS.md`.
 - Windows and macOS. The `pub(in super::super)` edits in `src/upgrade/platform/windows.rs` were never compiled.
 
 ## What the code does not show
