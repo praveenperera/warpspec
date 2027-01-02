@@ -1,34 +1,103 @@
 WORKING
 
-# State of this session
+# What changed in this session
 
-The branch starts at `0fa0f783`, the last commit of `cloud/default-losses`. The report of that session follows below and stays true unless this section says otherwise.
+The branch started at `0fa0f783`, the last commit of `cloud/default-losses`, which gained nothing since.
 
-| Task | State |
+| Commit | What it does |
 | --- | --- |
-| Item 1: `-lncheck off` with `VIEW` and `SYMMETRY` (`0fa0f783`) | checked against TLC and v0.4.0. Found a soundness bug: a safety part of a temporal property that names a symmetric value got a false pass. Fixed locally on interp and jit, tests running |
-| `0932bed0` Recover a VIEW's trace through unlisted sets | pushed, being checked here |
-| `47cdbe7c` Require a forced overflow stop only when fixed | pushed, being checked here |
-| `ffabdf15` Refuse a safety path that violates nothing | pushed, being checked here |
-| Item 2: a hidden counter that grows (`CountedLogs`) | done in `99b90656`: exit 13, 3 generated, 2 distinct, as TLC |
-| Item 3: forced `jit` on `GrowingLogs` and `CountedLogs` | done in `98eb5b38`, exact and `--spill`. Both versions refuse `--compact` under any VIEW |
-| `IOExec(..) = [..]` | open |
-| Final checks on the whole branch | open |
+| `99b90656` | item 2: a hidden counter that grows is reported (`CountedLogs`) |
+| `98eb5b38` | item 3: forced `jit` and `rustc` follow a growing cycle of views |
+| `d228ac37` | item 1: a soundness bug in `-lncheck off`, and a lost answer next to it |
+| `86439471` | the exception to `-lncheck off` in `AGENTS.md` |
+| `b578d26c` | a print leaves the members of a set sorted, as in TLC |
+| `4884b20e`, and its doc line | `IOExec(..) = [..]` answers again |
 
-## Machine
+# Item 1: `-lncheck off` with `VIEW` and `SYMMETRY`
 
-| What | Result |
-| --- | --- |
-| clone, push | work |
-| Rust | 1.100.1, preinstalled |
-| TLC | built from `faafd175` with Java 21, CommunityModules jar with the pinned hash |
-| WarpSpec v0.4.0 | release binary, checksum matches, runs |
-| `corpus/examples` | cloned at `286420be1` |
-| `cargo check --locked -p warpspec --tests` | 71 s from an empty target directory |
-| free disk | 59 GB at the start |
+Your example is right: exit 0, 7 generated, 4 distinct, depth 4 in TLC, v0.4.0 and here. I ran ten properties with and without the `VIEW`, on `interp`, `jit` and `auto`: violated Init and action properties, an action property that raises, asymmetric ones, and temporal ones. Exit, counts, depth, trace and error equal TLC's in every row but `NoB` below.
+
+**Action properties have no soundness problem of their own.** Under both options they are checked on the states TLC keeps, which the documentation already states as the user's claim, the same as for an invariant. They stay answered.
+
+**The commit had a soundness bug elsewhere.** A temporal property can have a safety part, such as `~<>P` beside `<>[]Q`. TLC checks that part during the search, so `-lncheck off` still gives a verdict on it. The commit also moved `SYMMETRY` *alone* with `-lncheck off` from the full graph to the reduced one. For a part that names one of the symmetric values:
+
+| `-lncheck off`, `SYMMETRY` alone | TLC | TLC without `SYMMETRY` | v0.4.0 (`jit`, `auto`) | `0fa0f783` | Now |
+| --- | --- | --- | --- | --- | --- |
+| `BB`: never `x = {b}` and later `y = {b}` | passes, 6/3, **wrong** | 12 | 12, 6/3 | **passed, wrong** | 12, 6/3 |
+| `NoB`: never `x = {b}` and later `y = {a}` | 12, **wrong** | passes, 10/7 | 0, 6/3 | stopped | 0, 6/3 |
+
+With the `VIEW` too, `BB` also passed wrongly. It and `NoB` now stop there, and nothing else does: dropping the `SYMMETRY` beside a `VIEW` does not give the full graph.
+
+**The same loss existed without `-lncheck off`.** v0.4.0's `jit` and `auto` answer such a violation (12, 6/3, depth 3, a path through `{b}`). This branch stopped, on every engine. Now `interp`, `jit`, `rustc` and `auto` give v0.4.0's answer and trace, in exact, `--spill` and `--compact`, with `ALIAS` and `POSTCONDITION`. The compiled engines claim the path and the interpreter verifies it.
+
+Tests: `a_safety_part_under_symmetry_is_checked_on_every_state` (new) and `lncheck_off_answers_temporal_properties_under_symmetry_and_view`. The old binary fails both, as the table shows. TLC's two wrong answers are recorded as `MissedPath` and `SpuriousPath`.
+
+# The three smaller commits
+
+Each was run on TLC, v0.4.0, a build from just before the commit, and now.
+
+| Commit | What it does | Proof |
+| --- | --- | --- |
+| `0932bed0` | When the trace of a violation under a `VIEW` is recovered, states are compared by value. They were compared by form, and `{a} \cup {b}` held unlisted differed from the same set listed. | `HiddenCount` with model values: TLC and v0.4.0 12, 5/5, three states. Before: stop. Now: TLC's answer on `interp` and `jit`. With `{1, 2, 3}` and strings it always answered. |
+| `ffabdf15` | Under a `VIEW`, a path to a violated safety part must really violate the property, or the check stops. | `CrossedPath`: TLC exits 12 with a path that violates nothing. Without the `VIEW` TLC finds no such path (7/5). v0.4.0 stops. Before: TLC's wrong 12. Now: stop. The neighbor `RealPath` gives TLC's 12, 5/3 and trace. |
+| `47cdbe7c` | One test only. A forced `jit` or `rustc` must stop on `OpenIntLimit` under `--no-auto-widen`, and no longer without the flag. | See open problems: without the flag v0.4.0's forced `jit` answers, and this branch still stops. |
+
+# Item 2: `CountedLogs`
+
+Exit 13, 3 generated, 2 distinct, depth 2, as TLC, on every engine. The rule in `shift.rs` now also covers integers: each trip moves each number by an amount of its own, and nothing that Next or the property reads may depend on the number itself, only on differences that the trips leave alone. A cap, a comparison with a fixed number and `%` on the counter still stop, as TLC's answer is wrong there.
+
+# Item 3: forced `jit`
+
+`GrowingLogs` and `CountedLogs` answer 13, 3/2, depth 2 with the interpreter's trace, in exact, `--spill` and `--no-trace`, and on `rustc`. There is no second proof. The compiled replay reports the trip it found, and the interpreter walks it, asks `shift.rs` and verifies the trace. A wrong claim is a fault, not an answer. `CappedLogs`, `AskedLogs`, `PrunedLogs` and the capped counters stay stops on `jit`.
+
+**`--compact`:** v0.4.0 and this branch both refuse it for liveness under any `VIEW`, with the same message, so there is nothing to restore.
+
+`ViewPrunedInitAct` was an expected stop on the compiled engines in `a_view_lasso_replays_through_states_the_constraints_prune`. TLC and v0.4.0 answer it (13, 4/2/2), and now so does `jit`, so I changed the expectation.
+
+# `IOExec(..) = [..]`
+
+**There was such a form, and it is restored: a single result.** All `IOExec`, `Serialize` and `Deserialize` results share one Java array of field names. TLC's first sort orders it with that result's values, which is right. Only other results end up with their values under the wrong names. So with `stderr` named first:
+
+| Form | TLC | v0.4.0 | Before | Now |
+| --- | --- | --- | --- | --- |
+| `ASSUME IOExec(c) = [..]`, either side, also in a set, tuple, `LET`, `\in` or function | 0, 2/1 | same | stop | 0, 2/1 |
+| `ASSUME IOExec(c).exitValue = 4`, then `ASSUME IOExec(c) = [..]` | 0, 2/1 | same | stop | 0, 2/1 |
+| `ASSUME IOExec(c) = [..]` twice | 10 | 0 | stop | stop |
+| `ASSUME IOExec(c) = [..]`, then `IOExec(d).exitValue = 5` | 10 | 0 | stop | stop |
+| `ASSUME IOExec(c) = IOExec(c)` | 10 | 0 | stop | stop |
+
+Your second example is in the group that stays a stop. About 110 forms over four orders of the names were compared.
+
+`b578d26c` came out of this. In TLC, `PrintT({r})` sorts the record `r` itself, so a later `ToString(r)` prints it sorted. This branch printed the written order, for any record. 25 forms now print as TLC.
+
+# Decisions
+
+- **Two expected stops became answers** in `records_sharing_their_names_stop_only_where_tlc_sorts_them`: `r = r` and `PrintT({r})` for a single `IOExec` result. TLC answers both. Five cases with two results replace them as stops.
+- **`BB` and `NoB` with both `VIEW` and `SYMMETRY` stop.** TLC's answers are wrong, and v0.4.0 refused them.
+- **Claim version is now 11**, since a lasso carries the trip through the views.
+
+CHECKS_HERE
+
+# Open problems
+
+- **Forced `--cpu-backend jit` on `OpenIntLimit` without `--no-auto-widen`** stops. v0.4.0 searched again with more room and gave TLC's answer (12, 51/51/51). `auto` answers. This is a loss of v0.4.0 outside my tasks: `47cdbe7c` only stops the test from demanding the stop.
+- **Hidden counters in other forms** stop although TLC and v0.4.0 are right: a guard `n \in Nat`, `n' \in {n + 1}`, a guard with `%` that always holds, `m' = m + n`, `n' = 2 * n + 1`, and counters inside a function or record. The brief asked for a narrow rule. The owner has to approve these or ask for more.
+- **`/dev/null` in this VM was replaced by a regular file** during the run, which made every `rustc` row fail. I restored it and it stayed a device. The cause is not known. A WarpSpec output written to `/dev/null` by a rename is possible, but I have no evidence for it.
+- From the earlier session and unchanged: two root tests fail that v0.4.0 answered (`check::a_model_value_key_on_an_initial_tuple_is_tlcs_error`, `check::random_walks_check_several_temporal_properties`), TLC's warning 2279 is not printed, an overflow message no longer names the variable, and `results/tlc-suite/baseline.tsv` lists `MCDistributedReplicatedLog` as unsupported.
+
+# What `results/release-inventory.json` needs
+
+A refresh on each platform (`docs/releasing.md`). New tests since the earlier report:
+
+- root `everystate_cli_parity`: `lncheck_off_answers_temporal_properties_under_symmetry_and_view`
+- `soundness_audit`: `symmetry_liveness::a_safety_part_under_symmetry_is_checked_on_every_state`, `intern_order::a_print_leaves_the_members_of_a_set_sorted`, `view::a_trace_through_unlisted_sets_is_recovered_under_a_view`, `view_liveness::a_hidden_count_repeats_only_where_nothing_reads_its_size`, `view_liveness::a_path_of_views_that_violates_nothing_is_no_counterexample`
+- `warpspec-abi`: `a_walk_of_views_gives_whole_turns_and_its_arrival`. `warpspec-interp`: `a_trip_moves_each_integer_by_an_amount_of_its_own`, `a_claimed_walk_of_views_closes_only_where_a_later_turn_repeats`. `warpspec-host`: `a_walk_shares_a_path_state_among_consecutive_nodes_of_a_view`
+
+I did not edit it.
 
 # Report of the earlier session
 
+It describes the branch at `0fa0f783`. Its open problems on forced `jit`, on `CountedLogs`, on `VIEW` with `SYMMETRY` and on `IOExec` are settled above, and so is its decision to refuse `VIEW` with `SYMMETRY` under `-lncheck off`.
 
 # Result
 
