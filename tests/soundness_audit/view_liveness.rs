@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, counts, json, repo, run};
+use crate::harness::{AUTO_COLD, ProbeOutrun, counts, json, probe_answered, repo, run};
 use crate::support::{arg, write_spec};
 
 /// Every CPU backend that checks liveness under a VIEW, tier 0 alone and through a cold default
@@ -42,12 +42,15 @@ fn check(spec: &str, cfg: &str, backend: &str, extra: &[&str]) -> (Option<i32>, 
     (out.status.code(), json(&out))
 }
 
-/// Asserts that tier 0 answered a check it can answer: on `interp` and on a cold default check
-/// in the exact mode, where nothing sends the check to the compiled pipeline
-fn assert_tier0(backend: &str, mode: &[&str], v: &Value, at: &str) {
-    if backend == "interp" || (backend == AUTO_COLD && mode.is_empty()) {
+/// Asserts which engine answered a check tier 0 can answer: the interpreter on `interp`, and
+/// on a cold default check in the exact mode tier 0's probe, or `outrun` where the compiled
+/// model was ready first
+fn assert_tier0(backend: &str, mode: &[&str], v: &Value, outrun: ProbeOutrun, at: &str) {
+    if backend == "interp" {
         assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
         assert_eq!(v["tier0"]["outcome"], "checked", "{at}: {v}");
+    } else if backend == AUTO_COLD && mode.is_empty() {
+        probe_answered(v, outrun, at);
     }
 }
 
@@ -239,7 +242,7 @@ fn view_liveness_selects_tlcs_sink_component() {
             assert_eq!(code, Some(13), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
             assert_eq!(counts(&v), (4, 10, 3), "{at}: {v}");
-            assert_tier0(backend, &mode, &v, &at);
+            assert_tier0(backend, &mode, &v, ProbeOutrun::Compiled, &at);
             let lasso = &v["lasso_trace"];
             let states: Vec<(Value, Value)> = ["stem", "cycle"]
                 .iter()
@@ -406,7 +409,7 @@ fn deep_aliased_views_replay_the_selected_concrete_cycle() {
             assert_eq!(code, Some(13), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
             assert_eq!(counts(&v), (3, 5, 2), "{at}: {v}");
-            assert_tier0(backend, &mode, &v, &at);
+            assert_tier0(backend, &mode, &v, ProbeOutrun::Compiled, &at);
             let lasso = &v["lasso_trace"];
             let xs: Vec<Value> = lasso["cycle"]
                 .as_array()
@@ -543,7 +546,7 @@ P == <>[](Len(log) = 200)
         let at = format!("{backend} {mode:?}");
         let (code, v) = check(&ring, backend, mode);
         assert_eq!(code, Some(13), "{at}: {v}");
-        assert_tier0(backend, mode, &v, &at);
+        assert_tier0(backend, mode, &v, ProbeOutrun::Fallback, &at);
         assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
         assert_eq!(
             v["violation"]["lasso"],
@@ -638,7 +641,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 assert_eq!(code, Some(13), "{at}: {v}");
                 assert_eq!(v["violation"]["property"], "Live", "{at}: {v}");
                 assert_eq!(counts(&v), want, "{at}: {v}");
-                assert_tier0(backend, &mode, &v, &at);
+                assert_tier0(backend, &mode, &v, ProbeOutrun::Fallback, &at);
                 assert_eq!(xy_states(&v, &at), expected, "{at}: {v}");
                 assert_eq!(
                     v["lasso_trace"]["back_to"]["state"],

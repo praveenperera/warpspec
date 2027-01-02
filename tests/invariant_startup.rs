@@ -100,13 +100,16 @@ G == [k \in D |-> k[1] + 1]
 H == IF n % 2 = 0 THEN F ELSE G
 U == [H EXCEPT ![K] = @ + 1]
 Safe == F[n % 2, 1] = n + (n % 2)
-UsesG == G[K] = (n % 2) + 1";
-    let compiled = check(model, "INVARIANT Safe", "jit", 0);
-    assert_eq!(compiled["cpu_backend"], "jit", "{compiled}");
-    assert_eq!(compiled["result"], "ok");
-    assert_eq!(counts(&compiled), (5, 6, 5));
+UsesG == G[K] = (n % 2) + 1
+UsesH == H[K] \in 0..5";
+    for invariant in ["INVARIANT Safe", "INVARIANT UsesG"] {
+        let compiled = check(model, invariant, "jit", 0);
+        assert_eq!(compiled["cpu_backend"], "jit", "{compiled}");
+        assert_eq!(compiled["result"], "ok", "{compiled}");
+        assert_eq!(counts(&compiled), (5, 6, 5), "{compiled}");
+    }
 
-    let stopped = check(model, "INVARIANT UsesG", "jit", 1);
+    let stopped = check(model, "INVARIANT UsesH", "jit", 1);
     assert_eq!(stopped["result"], "stopped", "{stopped}");
     assert_eq!(stopped["error"]["kind"], "generation");
     assert_eq!(stopped["error"]["reason"], "unsupported");
@@ -120,7 +123,7 @@ UsesG == G[K] = (n % 2) + 1";
     ] {
         assert!(stopped[field].is_null(), "{stopped}");
     }
-    let fallback = check(model, "INVARIANT UsesG", "auto", 0);
+    let fallback = check(model, "INVARIANT UsesH", "auto", 0);
     assert_eq!(fallback["cpu_backend"], "interp", "{fallback}");
     assert_eq!(fallback["result"], "ok");
     assert_eq!(counts(&fallback), (5, 6, 5));

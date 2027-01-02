@@ -1462,13 +1462,14 @@ Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
     }
 }
 
+/// TLC names the initial state for members of two kinds but not for module sets
 #[test]
 fn cardinality_forces_mixed_literals_in_invariants() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for predicate in [
-        r#"LET S == {1, "a"} IN Cardinality(S) = 2"#,
-        r#"Cardinality({2, 1, "a"}) = 3"#,
-        "Cardinality({Nat, STRING}) = 2",
+    for (predicate, names_state) in [
+        (r#"LET S == {1, "a"} IN Cardinality(S) = 2"#, true),
+        (r#"Cardinality({2, 1, "a"}) = 3"#, true),
+        ("Cardinality({Nat, STRING}) = 2", false),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {predicate}\n====\n"
@@ -1484,7 +1485,11 @@ fn cardinality_forces_mixed_literals_in_invariants() {
             if v["cpu_backend"] == "interp" {
                 assert_eq!(v["error"]["kind"], "evaluation", "{case}");
                 assert_eq!(v["error"]["invariant"], "Inv", "{case}");
-                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+                if names_state {
+                    assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+                } else {
+                    assert!(v["trace"].is_null(), "{case}");
+                }
             } else {
                 assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
                 assert!(v["trace"].is_null(), "{case}");

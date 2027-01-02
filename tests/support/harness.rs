@@ -200,6 +200,46 @@ pub fn tier0(args: &[&str]) -> Command {
     cmd
 }
 
+/// What ends a cold default check whose compiled model is ready before tier 0's probe is done
+#[derive(Clone, Copy, Debug)]
+pub enum ProbeOutrun {
+    /// The JIT, which needs no help from the interpreter
+    Compiled,
+    /// The interpreter's own run, after the JIT stops at something it does not support
+    Fallback,
+}
+
+/// Whether tier 0's probe answered `v`, a cold default check of a spec it can answer. On a
+/// loaded machine the compiled model can be ready first, and then `outrun` must end the check
+pub fn probe_answered(v: &Value, outrun: ProbeOutrun, at: &str) -> bool {
+    if v["tier0"]["outcome"] == "checked" {
+        assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+        assert_eq!(v["speculative"], "tier0", "{at}: {v}");
+        return true;
+    }
+    match outrun {
+        ProbeOutrun::Compiled => assert_probe_outrun(v, at),
+        ProbeOutrun::Fallback => {
+            assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+            assert!(v["speculative"].is_null(), "{at}: {v}");
+            assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
+            assert_eq!(v["tier0"]["fallback_kind"], "unsupported", "{at}: {v}");
+        }
+    }
+    false
+}
+
+/// Checks that the JIT ended `v` after the check gave tier 0's probe up
+pub fn assert_probe_outrun(v: &Value, at: &str) {
+    assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+    assert!(v["speculative"].is_null(), "{at}: {v}");
+    assert_eq!(v["tier0"]["outcome"], "promoted", "{at}: {v}");
+    assert_eq!(
+        v["tier0"]["reason"], "still searching when the compiled model was ready",
+        "{at}: {v}"
+    );
+}
+
 /// Runs `cmd` under an address-space limit (`RLIMIT_AS`) of `bytes`, so a test can check
 /// that a search too large for it stops with a report; only Linux, where the interpreter
 /// reads the memory the process holds, bounds its search by it
