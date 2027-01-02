@@ -242,6 +242,8 @@ const WALK: WalkRequest = WalkRequest {
     requested: NonZeroU64::MIN,
     selected_walk: None,
     actions: 1,
+    refuse_draws: false,
+    keep_behaviors: false,
 };
 
 #[test]

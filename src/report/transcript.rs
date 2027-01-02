@@ -171,6 +171,7 @@ pub(crate) enum Failure<'a> {
     },
     ActionProperty(&'a str),
     TemporalProperty(&'a str),
+    TemporalProperties(&'a warpspec_interp::ViolatedProperties),
     InvariantRaised {
         name: &'a str,
         error: &'a CheckError,
@@ -188,6 +189,8 @@ pub(crate) enum Failure<'a> {
     NextRaised(&'a CheckError),
     /// Next raised in a simulation
     WalkRaised(&'a CheckError),
+    /// An atom of a temporal property raised on a simulated behavior
+    WalkedAtomRaised(&'a TlcError),
     /// Init left a variable without a value
     InitIncomplete {
         message: String,
@@ -407,6 +410,7 @@ impl<'a> StopTranscript<'a> {
             StopCause::FullTable(printed) => (&[][..], printed.entries()),
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::Recovery(_)
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
@@ -1117,8 +1121,8 @@ impl<'a> Builder<'a> {
                 PropertyKind::Action => Failure::ActionProperty(property),
                 PropertyKind::SafetyTemporal => Failure::TemporalProperty(property),
             },
-            Verdict::LivenessViolated { property, .. } => {
-                self.failed(Failure::TemporalProperty(property));
+            Verdict::LivenessViolated { properties, .. } => {
+                self.failed(Failure::TemporalProperties(properties));
                 self.items.push(Item::Behavior(Behavior::Counterexample));
                 return Ok(());
             }
@@ -1188,6 +1192,9 @@ impl<'a> Builder<'a> {
                     }
                     None => Ok(()),
                 };
+            }
+            Verdict::LivenessError { error, .. } if self.simulation.is_some() => {
+                Failure::WalkedAtomRaised(error)
             }
             Verdict::LivenessError { error, stacked, .. } => Failure::LivenessRaised {
                 error,
@@ -1859,7 +1866,6 @@ mod tests {
         let lasso = Lasso {
             stem: 0,
             cycle: 2,
-            text: String::new(),
             json: serde_json::json!({"back_to":{"state":1}}),
         };
         assert_eq!(

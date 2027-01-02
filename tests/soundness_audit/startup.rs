@@ -886,8 +886,7 @@ Inv == x < 2
 const INIT_COMPOSITION: &str = "unsupported feature: a composition tested outside a step";
 const INIT_ENABLED: &str =
     "unsupported feature: an ENABLED outside a predicate over a stored state";
-const INTERPRETED_WALK: &str =
-    "this walk requires the interpreter for random or host values, properties or seeded draws";
+const INTERPRETED_WALK: &str = "this walk requires the interpreter for random or host values";
 
 #[test]
 fn init_arguments_share_cached_values_with_callbacks_and_composition() {

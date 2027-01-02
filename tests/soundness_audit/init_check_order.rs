@@ -13,9 +13,6 @@ use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 const INIT_BATCH: Decline = Decline::Runner("incomplete Init batch");
-const INIT_WALK: Decline = Decline::Generation(
-    "compiled walks require safety checks and a complete initial vector without VIEW",
-);
 
 /// Every search mode TLC's verdict must hold in, with `SPILL` for the spill directory
 const MODES: [&[&str]; 6] = [
@@ -102,13 +99,8 @@ fn a_pruned_initial_state_is_checked_in_inits_order() {
             }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("PrunedFirst", &tla, cfg, b, mode);
-            if forced(b) && (mode.contains(&"--dfid") || mode.contains(&"--simulate")) {
-                let why = if mode.contains(&"--dfid") {
-                    INIT_BATCH
-                } else {
-                    INIT_WALK
-                };
-                assert_declined(&at, code, &v, why);
+            if forced(b) && mode.contains(&"--dfid") {
+                assert_declined(&at, code, &v, INIT_BATCH);
                 continue;
             }
             assert_eq!(code, Some(12), "{at}: {v}");
@@ -167,10 +159,6 @@ fn an_initial_property_is_checked_in_inits_order() {
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitProperty", &tla, cfg, b, mode);
             if mode.contains(&"--simulate") {
-                if forced(b) {
-                    assert_unsupported(b, code, &v);
-                    continue;
-                }
                 assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
                 assert_eq!(code, Some(12), "{at}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
@@ -350,13 +338,8 @@ fn a_kept_initial_violation_stops_before_a_later_error() {
             }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitOrderAllKept", &tla, cfg, b, mode);
-            if forced(b) && (mode.contains(&"--dfid") || mode.contains(&"--simulate")) {
-                let why = if mode.contains(&"--dfid") {
-                    INIT_BATCH
-                } else {
-                    INIT_WALK
-                };
-                assert_declined(&at, code, &v, why);
+            if forced(b) && mode.contains(&"--dfid") {
+                assert_declined(&at, code, &v, INIT_BATCH);
                 continue;
             }
             assert_eq!(code, Some(12), "{at}: {v}");
@@ -403,7 +386,7 @@ CHECK_DEADLOCK FALSE\n";
 }
 
 /// BFS and DFID evaluate the constraint first (exit 75). Simulation checks
-/// invariants first (exit 12). Compiled walks and DFID need a complete batch.
+/// invariants first (exit 12). Compiled DFID needs a complete batch.
 #[test]
 fn simulation_checks_initial_invariants_before_a_constraint_error() {
     let cases = [
@@ -446,10 +429,6 @@ Keep == IF x = 1 THEN Assert(FALSE, \"late constraint\") ELSE TRUE\n\
                 }
             }
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
-            if forced(b) {
-                assert_walk_declined(b, code, &v, INIT_WALK);
-                continue;
-            }
             assert_eq!(code, Some(12), "{name} {b} sim: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{name} {b} sim: {v}");
             assert_eq!(
@@ -502,10 +481,6 @@ P == x # 0\n\
             ("PrunedPropertyFalse", false_tla),
         ] {
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
-            if forced(b) {
-                assert_unsupported(b, code, &v);
-                continue;
-            }
             assert_eq!(code, Some(0), "sim {name} {b}: {v}");
             let sim = &v["simulation"];
             assert_eq!(sim["traces_completed"], 5, "sim {name} {b}: {v}");
@@ -611,10 +586,6 @@ Inv == x # 0
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     for b in EVERY_BACKEND {
         let (code, v) = check("LateError", tla, cfg, b, MODES[5]);
-        if forced(b) {
-            assert_unsupported(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(255), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
         assert_eq!(v["simulation"]["states_generated"], 0, "{b}: {v}");
@@ -631,10 +602,6 @@ fn simulation_checks_kept_initial_state_properties() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
     for b in EVERY_BACKEND {
         let (code, v) = check("SimProps", tla, cfg, b, MODES[5]);
-        if forced(b) {
-            assert_unsupported(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(13), "{b}: {v}");
         assert_eq!(v["violation"]["kind"], "initial", "{b}: {v}");
         assert_eq!(v["violation"]["property"], "P", "{b}: {v}");

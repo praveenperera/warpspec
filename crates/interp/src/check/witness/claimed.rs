@@ -239,8 +239,8 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             self.evidence
                 .0
                 .cycle(self, plan, source, lasso, status, full_states)?;
-        self.m.set_effects(Effects::Run);
-        let shown = if violation.walk.is_some() {
+        let (properties, shown) = if violation.walk.is_some() {
+            self.m.set_effects(Effects::Run);
             let walked = WalkedStates {
                 plan,
                 states: &states,
@@ -251,15 +251,17 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             };
             let finalizers = self.finalizing.as_ref().map(|f| &f.finalizers);
             let counts = self.stop_counts();
-            LassoShown::Recovered(violation.print(self.m, walked, &replay, finalizers, counts)?)
+            let (properties, finalized) =
+                violation.print(self.m, walked, &replay, finalizers, counts)?;
+            (properties, LassoShown::Recovered(finalized))
         } else {
-            LassoShown::Unprinted(violation.states)
+            let properties = violation.name(self.m, plan)?;
+            self.m.set_effects(Effects::Run);
+            (properties, LassoShown::Unprinted(violation.states))
         };
-        let Violation {
-            property, lasso, ..
-        } = violation;
+        let lasso = violation.lasso;
         Ok(Explored::Lasso(
-            Verdict::LivenessViolated { property, lasso },
+            Verdict::LivenessViolated { properties, lasso },
             shown,
         ))
     }

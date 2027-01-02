@@ -527,6 +527,8 @@ fn walks(selected_walk: Option<u64>) -> Search {
         requested: nz(5),
         selected_walk,
         actions: 1,
+        refuse_draws: false,
+        keep_behaviors: false,
     })
 }
 fn sim(initial: u64, generated: u64, completed_walks: u64, end: WalkEnd) -> SearchExit {

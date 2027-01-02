@@ -4,10 +4,8 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -246,43 +244,6 @@ fn run_measured(args: &[&str]) -> (Output, u64) {
     }
 }
 
-/// The runner `warpspec check --build-only` builds for `spec`, and its one model's name, which
-/// the runner lists when asked for a model it does not have
-fn built_runner(spec: &str) -> (PathBuf, String) {
-    // one build for each spec, however often a test runs it
-    static BUILT: Mutex<BTreeMap<String, (PathBuf, String)>> = Mutex::new(BTreeMap::new());
-    if let Some(found) = BUILT.lock().expect("built runners").get(spec) {
-        return found.clone();
-    }
-    let built = run(&[
-        "check",
-        spec,
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--build-only",
-        "--json",
-    ]);
-    let v = json(&built);
-    assert_eq!(built.status.code(), Some(0), "{v}");
-    assert_eq!(v["result"], "built", "{v}");
-    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
-    let unknown = Command::new(&runner)
-        .args(["gen-cpu-bfs", "--model", "?"])
-        .output()
-        .expect("run the runner");
-    let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
-    let (_, names) = said.split_once("; have ").expect(&said);
-    // the report may end in a color code
-    let model = names.split(['\u{1b}', '\n']).next().expect("a model");
-    let found = (runner, model.trim().to_owned());
-    BUILT
-        .lock()
-        .expect("built runners")
-        .insert(spec.to_owned(), found.clone());
-    found
-}
-
 /// The rustc runner is compiled only into the cache, so with the cache off `--build-only`
 /// says it built nothing, while the JIT compiles without one and a kept runner is usable
 #[test]
@@ -309,9 +270,18 @@ fn a_build_with_the_cache_off_never_claims_a_rustc_runner() {
     let (code, v) = build("jit");
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["result"], "built", "{v}");
-    let (runner, model) = built_runner(spec);
+    let kept = json(&run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--build-only",
+        "--json",
+    ]));
+    assert_eq!(kept["result"], "built", "{kept}");
+    let runner = Path::new(kept["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
     assert!(runner.is_file(), "{}", runner.display());
-    assert!(!model.is_empty());
 }
 
 /// Asserts a check stopped with the `kind` of error naming `why` and gave no part of an answer.
@@ -367,39 +337,22 @@ fn declined_then_answered_with(
     v
 }
 
-/// What a `gen-cpu-bfs` of `spec`'s runner gives with `args`
-fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
-    let (runner, model) = built_runner(spec);
-    Command::new(runner)
-        .args([
-            "gen-cpu-bfs",
-            "--model",
-            &model,
-            "--skip-liveness",
-            "--no-trace",
-        ])
-        .args(args)
+/// The compiled engines, which share one search
+const COMPILED: [&str; 2] = ["jit", "rustc"];
+
+/// What `backend` reports for `spec` with `args`, with the files an automatic spill makes
+/// under `tmp`, which it must leave empty
+fn check_spilling_to(tmp: &Path, backend: &str, spec: &str, args: &[&str]) -> Value {
+    let base = ["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
+    let out = warpspec(&[&base[..], args].concat())
+        .env("TMPDIR", tmp)
         .output()
-        .expect("run the runner")
-}
-
-/// The JSON summary `runner_bfs_output` prints, and whether it succeeded
-fn runner_bfs(spec: &str, args: &[&str]) -> (bool, Value) {
-    let out = runner_bfs_output(spec, args);
-    let summary = stdout(&out)
-        .lines()
-        .last()
-        .and_then(|l| serde_json::from_str(l).ok())
-        .unwrap_or(Value::Null);
-    (out.status.success(), summary)
-}
-
-fn runner_counts(v: &Value) -> (u64, u64, u64) {
-    (
-        v["distinct"].as_u64().expect("distinct"),
-        v["generated_all"].as_u64().expect("generated"),
-        v["depth"].as_u64().expect("depth"),
-    )
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(v["cpu_backend"], backend, "{v}");
+    let left = std::fs::read_dir(tmp).expect("spill dir").count();
+    assert_eq!(left, 0, "{backend} {args:?} left files: {v}");
+    v
 }
 
 /// An empty directory under the target directory for the spill files of one check
@@ -511,28 +464,23 @@ fn a_small_memory_budget_keeps_tlcs_counts() {
         ("tests/specs/DenseSpill.tla", "16K", (8_192, 262_145, 4)),
         ("tests/specs/LevelEndSpill.tla", "6K", (4_097, 8_177, 3)),
     ] {
-        for threads in ["1", "4"] {
-            for dense in [true, false] {
-                let at = format!("{spec} --threads {threads} dense {dense}");
-                let dir = spill_dir("budget-spill");
-                let mut args = vec![
-                    "--threads",
-                    threads,
-                    "--auto-ram",
-                    ram,
-                    "--auto-spill-dir",
-                    dir.to_str().expect("utf-8"),
-                ];
-                if !dense {
-                    args.push("--no-dense-bitmap");
+        for backend in COMPILED {
+            for threads in ["1", "4"] {
+                for dense in [true, false] {
+                    let dir = spill_dir("budget-spill");
+                    let mut args = vec!["--threads", threads, "--auto-ram", ram];
+                    if !dense {
+                        args.push("--no-dense-bitmap");
+                    }
+                    let v = check_spilling_to(&dir, backend, spec, &args);
+                    assert_eq!(v["result"], "ok", "{v}");
+                    assert_eq!(counts(&v), want, "{v}");
+                    let index = &v["runner"]["index"];
+                    let kind = if dense { "bitmap" } else { "spill" };
+                    assert_eq!(index["kind"], kind, "{v}");
+                    // the budget held too little, so runs went to files
+                    assert_eq!(index["file_runs"].as_u64().is_some_and(|n| n > 0), !dense);
                 }
-                let (ok, v) = runner_bfs(spec, &args);
-                assert!(ok, "{at}: {v}");
-                assert_eq!(runner_counts(&v), want, "{at}: {v}");
-                let kind = if dense { "bitmap" } else { "spill" };
-                assert_eq!(v["extra"]["index"]["kind"], kind, "{at}: {v}");
-                let left = std::fs::read_dir(&dir).expect("spill dir").count();
-                assert_eq!(left, 0, "{at}");
             }
         }
     }
@@ -544,20 +492,15 @@ fn a_small_memory_budget_keeps_tlcs_counts() {
 #[test]
 fn a_view_run_spills_with_tlcs_counts() {
     let dir = spill_dir("view-spill");
-    let budget = [
-        "--auto-ram",
-        "128",
-        "--auto-spill-dir",
-        dir.to_str().expect("utf-8"),
-    ];
-    for (extra, kind) in [(&budget[..], "spill"), (&[][..], "narrow")] {
-        let args = [&["--threads", "4"][..], extra].concat();
-        let (ok, v) = runner_bfs("specs/regress/ViewHistory.tla", &args);
-        assert!(ok, "{v}");
-        assert_eq!(runner_counts(&v), (4, 7, 4), "{v}");
-        assert_eq!(v["extra"]["index"]["kind"], kind, "{v}");
+    for backend in COMPILED {
+        for (budget, kind) in [(&["--auto-ram", "128"][..], "spill"), (&[][..], "narrow")] {
+            let args = [&["--threads", "4"][..], budget].concat();
+            let v = check_spilling_to(&dir, backend, "specs/regress/ViewHistory.tla", &args);
+            assert_eq!(v["result"], "ok", "{v}");
+            assert_eq!(counts(&v), (4, 7, 4), "{v}");
+            assert_eq!(v["runner"]["index"]["kind"], kind, "{v}");
+        }
     }
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
 #[test]
@@ -1327,42 +1270,54 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     // Init's fifth state breaks Inv, and the budget holds no more than the start of the level.
     // A spill would write its runs to a file larger than the process may write, and that error
     // would stand in for the violation
-    let spec = "tests/specs/WideInitInv.tla";
-    let (runner, model) = built_runner(spec);
-    let dir = target().join("wideinitinv-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let mut cmd = Command::new(runner);
-    cmd.args([
-        "gen-cpu-bfs",
-        "--model",
-        &model,
-        "--skip-liveness",
-        "--no-trace",
-    ])
-    .args(["--threads", "4", "--auto-ram", "64K", "--auto-spill-dir"])
-    .arg(&dir);
-    // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
-    unsafe {
-        cmd.pre_exec(|| {
-            // past the limit a write fails with EFBIG rather than killing the process
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            let small = libc::rlimit {
-                rlim_cur: 4096,
-                rlim_max: 4096,
-            };
-            libc::setrlimit(libc::RLIMIT_FSIZE, &small);
-            Ok(())
-        });
-    }
-    let out = cmd.output().expect("run the runner");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("checker error: invariant violated: Inv"),
-        "{stderr}"
+    let dir = spill_dir("wideinitinv-spill");
+    // the JIT with no cache writes no file of its own
+    let check = |spec: &str, ram: &str| {
+        let mut cmd = warpspec(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--no-cache",
+            "--no-dense-bitmap",
+            "--threads",
+            "4",
+            "--auto-ram",
+            ram,
+            "--json",
+        ]);
+        cmd.env("TMPDIR", &dir);
+        // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                // past the limit a write fails with EFBIG rather than killing the process
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let small = libc::rlimit {
+                    rlim_cur: 4096,
+                    rlim_max: 4096,
+                };
+                libc::setrlimit(libc::RLIMIT_FSIZE, &small);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("run warpspec");
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        json(&out)
+    };
+    let v = check("tests/specs/WideInitInv.tla", "64K");
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(
+        v["runner"]["index"],
+        serde_json::json!({"kind": "spill", "flushes": 0, "file_runs": 0}),
+        "{v}"
     );
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    // a level that does spill meets the limit
+    let v = check("tests/specs/DenseSpill.tla", "16K");
+    assert_eq!(v["result"], "stopped", "{v}");
+    let why = v["error"]["message"].as_str().expect("a message");
+    assert!(why.contains("File too large"), "{v}");
 }
 
 /// A guard of 1500 conjuncts nests the model's IR 1500 deep, which lowering, compiling,
@@ -1434,11 +1389,21 @@ fn a_table_grows_within_a_wide_level_promptly() {
     // the level has many times the states the table starts with. The model's word fits a dense
     // bitmap, which never grows, so the table is asked for
     let spec = "tests/specs/FanFill.tla";
-    let (ok, v) = runner_bfs(spec, &["--threads", "4", "--no-dense-bitmap"]);
-    assert!(ok, "{v}");
-    assert_eq!(runner_counts(&v), (308_224, 615_424, 2));
-    assert_eq!(v["extra"]["index"]["kind"], "narrow", "{v}");
-    let secs = v["seconds"].as_f64().expect("seconds");
+    let v = json(&run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "4",
+        "--no-dense-bitmap",
+        "--json",
+    ]));
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (308_224, 615_424, 2));
+    assert_eq!(v["runner"]["index"]["kind"], "narrow", "{v}");
+    let secs = v["stats"]["seconds"].as_f64().expect("seconds");
     assert!(secs < 5.0, "{secs} s");
 }
 
@@ -1905,6 +1870,39 @@ fn room_holds_only_what_creeps_on_and_matches_tlc() {
                 assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
                 assert_eq!(v["trace"].as_array().map(Vec::len), Some(len), "{cfg}: {v}");
             }
+        }
+    }
+}
+
+/// Each check reads `Append(s, 1)` of a sequence already at the cap its CONSTRAINT gives it: an
+/// invariant of the initial state, and an action property on the step the CONSTRAINT prunes
+#[test]
+fn a_check_of_a_sequence_past_its_cap_matches_tlc() {
+    let cases = [
+        ("SeqCapEnabled", "SeqCapEnabled", 12, "Inv", 1),
+        ("PrunedSeqProp", "PrunedSeqProp", 13, "Prop", 2),
+        ("PrunedSeqGuard", "PrunedSeqGuardFold", 13, "PropFold", 2),
+        ("PrunedSeqGuard", "PrunedSeqGuardFork", 13, "PropFork", 2),
+        ("PrunedSeqGuard", "PrunedSeqGuardElem", 13, "PropElem", 2),
+    ];
+    for (spec, cfg, code, property, states) in cases {
+        let spec = format!("specs/regress/{spec}.tla");
+        let path = format!("specs/regress/{cfg}.cfg");
+        for backend in ["auto", "interp", "jit"] {
+            let out = run(&[
+                "check",
+                &spec,
+                &path,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{cfg} {backend}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{at}");
+            assert_eq!(v["violation"]["property"], property, "{at}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(states), "{at}");
         }
     }
 }
@@ -5016,8 +5014,8 @@ fn view_collapses_states_with_one_view() {
         );
     }
 
-    // --dfid keeps a state per view in an order TLC randomizes, and a compiled walk could not
-    // start from every initial state
+    // --dfid keeps a state per view in an order TLC randomizes, and a compiled walk may hold
+    // fewer initial states than TLC draws from
     for (mode, kind, why) in [
         (
             &["--dfid", "5"][..],
@@ -5027,7 +5025,7 @@ fn view_collapses_states_with_one_view() {
         (
             &["--simulate"],
             "generation",
-            "compiled walks require safety checks and a complete initial vector without VIEW",
+            "compiled walks check no state under VIEW",
         ),
     ] {
         for backend in harness::active_backends(&["jit", "rustc"]) {
@@ -7152,8 +7150,8 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         assert_eq!(simulation_counts(&auto), simulation_counts(&cpu), "{auto}");
 
         // the kernels check invariants and deadlock only, so --gpu refuses a model with
-        // PROPERTIES, and the default backend hands it to the CPU, which cannot yet report
-        // several temporal PROPERTIES of one walk as TLC does and stops too
+        // PROPERTIES, and the default backend hands it to the CPU, where fairness makes every
+        // one of them hold on each walk
         let live = [
             "check",
             "specs/regress/LiveCounter.tla",
@@ -7162,10 +7160,8 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         ];
         let why = "these walks require the interpreter for TLC runtime operations, properties or seeded draws";
         gpu_refuses(&live, ("generation", why), "cpu_only_builtin");
-        let v = cpu_answers(&live, 1, "cpu_only_builtin");
-        assert_eq!(v["error"]["kind"], "generation", "{v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-        assert!(v["simulation"].is_null(), "{v}");
+        let v = cpu_answers(&live, 0, "cpu_only_builtin");
+        assert_eq!(v["result"], "ok", "{v}");
 
         // without the PROPERTIES, the GPU simulates
         let out = run(&[&live[..], &["--gpu", "--skip-liveness", "--json"]].concat());
@@ -9098,16 +9094,13 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
             &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest"),
         )
         .expect("manifest JSON");
-        let data = dir.join(manifest["data"].as_str().expect("data dir"));
+        let saved = &manifest["checkpoint"];
+        let data = dir.join(format!("ckpt-{}", saved["seq"]));
         let arena = std::fs::metadata(data.join("arena.bin")).map(|m| m.len());
-        assert_eq!(
-            manifest["intern"]["bytes"].as_u64(),
-            arena.ok(),
-            "{manifest}"
-        );
+        assert_eq!(saved["intern"]["bytes"].as_u64(), arena.ok(), "{manifest}");
         // the sequences of InternSymSeqs all pack
         assert_eq!(
-            manifest["intern"].is_null(),
+            saved["intern"].is_null(),
             name == "checkpoint-packed",
             "{manifest}"
         );
@@ -9776,10 +9769,11 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
             &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest"),
         )
         .expect("manifest JSON");
-        let data = dir.join(manifest["data"].as_str().expect("data dir"));
+        let saved = &manifest["checkpoint"];
+        let data = dir.join(format!("ckpt-{}", saved["seq"]));
         let arena = std::fs::metadata(data.join("arena.bin")).expect("arena.bin");
         assert_eq!(
-            manifest["intern"]["bytes"].as_u64(),
+            saved["intern"]["bytes"].as_u64(),
             Some(arena.len()),
             "{name}"
         );
@@ -9855,29 +9849,33 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
     assert_eq!(out.status.code(), Some(13), "{v}");
     assert_eq!(lasso(&v), want, "{v}");
 
-    // a simulation cannot report a joint temporal violation as a single failed property
-    let (out, v) = check_on("auto", "specs/regress/InternLive.cfg", &walk);
-    let why = ("generation", "needs TLC’s joint violation report");
-    assert_stopped("InternLive --simulate", &out, &v, why);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-
-    for cfg in [
-        "tests/specs/InternLiveSingle.cfg",
-        "specs/regress/InternLiveFail.cfg",
-    ] {
-        let (out, v) = check_on("cranelift", cfg, &walk);
-        let why = ("generation", "this walk requires the interpreter");
-        assert_stopped(cfg, &out, &v, why);
-        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-        let (out, v) = check_on("auto", cfg, &walk);
-        assert_eq!(v["cpu_backend"], "interp", "{v}");
-        if cfg == "tests/specs/InternLiveSingle.cfg" {
-            assert_eq!(out.status.code(), Some(0), "{v}");
-        } else {
-            assert_eq!(out.status.code(), Some(13), "{v}");
-            assert_eq!(v["violation"]["property"], "NeverFull", "{v}");
-            assert_eq!(lasso(&v), want, "{v}");
+    for backend in ["auto", "cranelift"] {
+        for cfg in [
+            "specs/regress/InternLive.cfg",
+            "tests/specs/InternLiveSingle.cfg",
+        ] {
+            let (out, v) = check_on(backend, cfg, &walk);
+            assert_eq!(out.status.code(), Some(0), "{cfg} on {backend}: {v}");
+            let traces = v["simulation"]["traces_completed"]
+                .as_u64()
+                .expect("traces");
+            assert!(traces > 0, "{cfg} on {backend}: {v}");
+            assert_eq!(
+                v["simulation"]["states_generated"],
+                traces * 20 + 1,
+                "{cfg} on {backend}: {v}"
+            );
         }
+        let (out, v) = check_on(backend, "specs/regress/InternLiveFail.cfg", &walk);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "NeverFull", "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["properties"],
+            Value::from(vec!["NeverFull"]),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["simulation"]["states_generated"], 21, "{backend}: {v}");
+        assert_eq!(lasso(&v), want, "{backend}: {v}");
     }
 
     // TLC's simulator counts no distinct states, so the POSTCONDITION that reads them fails
@@ -14270,8 +14268,7 @@ fn a_checkpoint_master_saved_is_refused() {
 
 /// A checkpoint names the generated model, not how it was compiled: one saved under jit or
 /// rustc resumes under each of them and under auto to the uninterrupted run's counts. The
-/// model is 18 words, which the model ABI's drivers pad to 20 and rustc's runner does not,
-/// and the rustc runner's manifest orders its keys as the zero-rustc runner's does not
+/// model is 18 words, which the model ABI's drivers pad to 20 and rustc's runner does not
 #[test]
 fn checkpoints_resume_under_every_cpu_backend() {
     let dir = fresh_dir("checkpoint-backends");
@@ -14318,7 +14315,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
             serde_json::from_slice(&std::fs::read(ckpt.join("manifest.json")).expect("manifest"))
                 .expect("manifest json");
         assert_eq!(
-            manifest["identity"]["state_words"], 18,
+            manifest["checkpoint"]["identity"]["state_words"], 18,
             "{saved}: {manifest}"
         );
         for resume in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
@@ -14338,6 +14335,85 @@ fn checkpoints_resume_under_every_cpu_backend() {
             );
         }
     }
+}
+
+/// A checkpoint is refused by another build of its model, though the name, the state width and
+/// everything else it identifies are the same: one that computes the same states by other
+/// code, and one that checks another list of invariants
+#[test]
+fn a_checkpoint_is_refused_by_another_build_of_its_model() {
+    let dir = fresh_dir("checkpoint-rebuilt");
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(&path, text).expect("write input");
+        path.to_str().expect("utf-8 path").to_owned()
+    };
+    let module = |next: &str| {
+        format!(
+            "---- MODULE Steps ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 6 /\\ \\E d \\in 1..2 : x' = {next}\n\
+             Low == x < 20\nOdd == x /= 30\n====\n"
+        )
+    };
+    let spec = file("Steps.tla", &module("2 * x + d"));
+    let recoded = file("recoded/Steps.tla", &module("d + 2 * x"));
+    let head = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let odd = file("Odd.cfg", &format!("{head}INVARIANT Odd\n"));
+    let low = file("Low.cfg", &format!("{head}INVARIANT Low\n"));
+    let both = file("Both.cfg", &format!("{head}INVARIANTS Low Odd\n"));
+    let check = |spec: &str, cfg: &str, flag: &str, ckpt: &Path| {
+        let ckpt = ckpt.to_str().expect("utf-8 path");
+        warpspec(&["check", spec, cfg, "--cpu", flag, ckpt, "--json"])
+    };
+    let save = |name: &str, spec: &str, cfg: &str| -> (PathBuf, Value) {
+        let ckpt = dir.join(name);
+        let out = check(spec, cfg, "--checkpoint", &ckpt)
+            .env("TLAGPU_PAUSE_AT_DEPTH", "2")
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(3), "{name}: {v}");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(ckpt.join("manifest.json")).expect("manifest"))
+                .expect("manifest json");
+        (ckpt, manifest["checkpoint"]["identity"].clone())
+    };
+    let (saved, identity) = save("saved", &spec, &odd);
+    assert_eq!(identity["model"], "Steps", "{identity}");
+    for (name, spec, cfg) in [
+        ("other code", &recoded, &odd),
+        ("an added invariant", &spec, &both),
+        ("a replaced invariant", &spec, &low),
+    ] {
+        let (_, mut other) = save(name, spec, cfg);
+        assert_ne!(other["artifact"], identity["artifact"], "{name}");
+        other["artifact"] = identity["artifact"].clone();
+        assert_eq!(other, identity, "{name} changes the artifact alone");
+
+        let before = std::fs::read(saved.join("manifest.json")).expect("manifest");
+        let out = check(spec, cfg, "--recover", &saved)
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{name}: {v}");
+        assert_eq!(v["result"], "stopped", "{name}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("the checkpoint is of a different model")),
+            "{name}: {v}"
+        );
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{name}: {v}");
+        let after = std::fs::read(saved.join("manifest.json")).expect("manifest");
+        assert!(before == after, "{name} changed the checkpoint");
+    }
+    let out = check(&spec, &odd, "--recover", &saved)
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (13, 13, 4), "{v}");
 }
 
 /// A checkpoint saved by the retired pre-LIR emitter (3b56af78) is refused cleanly by its format

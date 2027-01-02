@@ -99,6 +99,8 @@ fn compiled_claims_distinguish_unmeasured_walks_from_serial_bfs() {
         requested: NonZeroU64::MIN,
         selected_walk: None,
         actions: 6,
+        refuse_draws: false,
+        keep_behaviors: false,
     }));
     let SearchExit::Simulate(result) = walk.claim().outcome() else { panic!("{:?}", walk.claim().outcome()) };
     assert_eq!(result.end, WalkEnd::Completed);
@@ -121,6 +123,7 @@ fn tables(dir: &std::path::Path) -> Vec<(&'static str, Storage)> {
         ("wide", one(Table::Wide, None)),
         ("compact", one(compact(1 << 14), None)),
         ("spilled", one(Table::Exact, spill(0))),
+        ("wide and spilled", one(Table::Wide, spill(0))),
         ("spilled as it fills", one(compact(16), spill(4096))),
     ]
 }

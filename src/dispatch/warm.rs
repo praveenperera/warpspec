@@ -287,6 +287,8 @@ fn build_request(
                 requested: NonZeroU64::new(sim.traces)?,
                 selected_walk: sim.replay,
                 actions,
+                refuse_draws: sim.refuse_draws,
+                keep_behaviors: sim.file.is_some(),
             };
             match wp.kind {
                 WalkKind::Simulate => Search::Simulate(w),

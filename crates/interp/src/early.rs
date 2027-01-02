@@ -96,7 +96,12 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
             Ok(Err(())) => known.decided = Some(Decided::NotBoolean),
             // a limit, the stack's depth here, a construct the interpreter declines, or an
             // error it cannot place yet: it is asked again later, where TLC asks it
-            Err(Fault::EffectRequired | Fault::Unsupported(_) | Fault::MaybeEval(_)) => return,
+            Err(
+                Fault::EffectRequired
+                | Fault::Unsupported(_)
+                | Fault::Recovery(..)
+                | Fault::MaybeEval(_),
+            ) => return,
             Err(
                 f @ (Fault::Internal(_)
                 | Fault::Eval(_)

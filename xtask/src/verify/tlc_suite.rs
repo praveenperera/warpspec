@@ -129,18 +129,7 @@ impl Backend {
     }
 
     fn command(self, binary: &Path) -> Command {
-        let mut cmd = Command::new(binary);
-        cmd.arg("check");
-        for key in [
-            "WARPSPEC_CPU_BACKEND",
-            "WARPSPEC_TIER0",
-            "WARPSPEC_TIER0_RACE",
-            "WARPSPEC_TIER0_MAX_MS",
-            "WARPSPEC_TIER0_MAX_STATES",
-            "WARPSPEC_COMPILE_MAX_MS",
-        ] {
-            cmd.env_remove(key);
-        }
+        let mut cmd = super::checked::check_command(binary);
         if let Some(engine) = self.forced() {
             cmd.args(["--cpu-backend", engine.label()]);
         } else {

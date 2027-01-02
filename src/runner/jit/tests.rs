@@ -461,8 +461,8 @@ Spec == Init /\\ [][Next]_x
     assert!(
         matches!(
             &report.verdict,
-            Verdict::LivenessViolated { property, lasso }
-                if property == "Live" && lasso.cycle > 0
+            Verdict::LivenessViolated { properties, lasso }
+                if properties == "Live" && lasso.cycle > 0
         ),
         "unexpected liveness verdict: {:?}",
         report.verdict
@@ -584,6 +584,8 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
                 requested: NonZeroU64::new(16).unwrap(),
                 selected_walk: None,
                 actions: 1,
+                refuse_draws: false,
+                keep_behaviors: false,
             });
             let run = JitRun::new(&package, &request).unwrap();
             assert!(run.model.traced.get().is_none());
