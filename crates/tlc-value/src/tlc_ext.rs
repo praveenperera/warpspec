@@ -115,8 +115,7 @@ fn size(n: impl TryInto<i32>, budget: Budget<'_>) -> R<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LazySet;
-    use crate::{Dom, Interner, Items};
+    use crate::{Dom, Interner, Items, LazySet, Origin};
 
     #[test]
     fn value_fp64_matches_tlc_fp0_exact() {
@@ -262,14 +261,22 @@ mod tests {
         assert_eq!(low(&nested), Ok(-1281910619));
         // incomparable set members fail evaluation; out-of-range ints overflow; unranked strings
         // after an unknown order mark the interner uncertain when sorted for fingerprinting
-        let mixed = Value::set_unsorted(Items::small(vec![Value::Int(1), st("zeta")]));
+        let mixed = Value::unreduced_walk(
+            Items::small(vec![Value::Int(1), st("zeta")]),
+            false,
+            Origin::Enum,
+        );
         assert!(matches!(fp.fingerprint(&mixed, b), Err(Fault::Eval(_))));
         assert!(matches!(
             fp.fingerprint(&Value::Int(i64::from(i32::MAX) + 1), b),
             Err(Fault::Overflow(_))
         ));
         i.unknown_order("unknown string rank".into());
-        let unranked = Value::set_unsorted(Items::small(vec![st("unranked1"), st("unranked2")]));
+        let unranked = Value::unreduced_walk(
+            Items::small(vec![st("unranked1"), st("unranked2")]),
+            false,
+            Origin::Enum,
+        );
         let _ = fp.fingerprint(&unranked, b);
         assert_eq!(i.check_order(), Err("unknown string rank".into()));
     }
