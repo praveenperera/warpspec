@@ -10,7 +10,7 @@
 //! and the rustc runner share the check, and tier 0 checks the same graph of views on its own,
 //! so each case holds on the interpreter, both compiled backends and a cold default check
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -423,14 +423,36 @@ fn deep_aliased_views_replay_the_selected_concrete_cycle() {
     }
 }
 
-/// MCDistributedReplicatedLog's VIEW drops the logs' common prefix, so each view stands for
-/// states whose unbounded logs differ, and TLC replays its InSync counterexample through them:
-/// TLC `-workers 1` exits 13 with InSync violated, 271 states generated, 37 distinct, depth 4,
-/// under `-fp 0`, `1`, `34` and `104`, whose lassos differ
-/// Copy and Extend only grow the logs. Returning to the same view with a longer
-/// common prefix cannot certify a concrete loop, even without trace output
+/// The report of checking `tla` with `cfg` on `backend`, with tier 0 given time to finish
+fn check_untimed(tla: &Path, cfg: &Path, backend: &str, extra: &[&str]) -> (Option<i32>, Value) {
+    // the unoptimized test binary takes longer than tier 0's default time limit to search
+    let out = crate::harness::warpspec(&[
+        "check",
+        arg(tla),
+        arg(cfg),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ])
+    .args(extra)
+    .env("WARPSPEC_TIER0_MAX_MS", "600000")
+    .output()
+    .expect("run warpspec");
+    (out.status.code(), json(&out))
+}
+
+/// MCDistributedReplicatedLog's VIEW drops the logs' common prefix, so its counterexample to
+/// InSync never returns to a state: every trip leaves the logs longer. TLC `-workers 1` exits
+/// 13 with InSync violated, 271 states generated, 37 distinct, depth 4, under `-fp 0`, `1`,
+/// `34` and `104`, whose lassos differ. Nothing in the model reads how long the prefix is, so
+/// the trip repeats for ever and the violation is real. The witness is checked as such: each
+/// step is one of Next's, no two logs are level all along the cycle, and the last step leads to
+/// the state the cycle starts at, with the same entries put behind every log's prefix
 #[test]
-fn unbounded_sequences_under_a_view_require_concrete_closure() {
+fn logs_that_grow_behind_a_view_violate_as_tlc_reports() {
     let dir = repo().join("corpus/examples/specifications/FiniteMonotonic");
     let tla = dir.join("MCDistributedReplicatedLog.tla");
     let cfg = dir.join("MCDistributedReplicatedLog.cfg");
@@ -439,36 +461,149 @@ fn unbounded_sequences_under_a_view_require_concrete_closure() {
         (AUTO_COLD, &[]),
         ("interp", &["--no-trace"]),
     ] {
-        // the unoptimized test binary takes longer than tier 0's default time limit to search
-        let out = crate::harness::warpspec(&[
-            "check",
-            arg(&tla),
-            arg(&cfg),
-            "--cpu",
-            "--threads",
-            "1",
-            "--cpu-backend",
-            backend,
-            "--json",
-        ])
-        .args(extra)
-        .env("WARPSPEC_TIER0_MAX_MS", "600000")
-        .output()
-        .expect("run warpspec");
-        let v = json(&out);
+        let (code, v) = check_untimed(&tla, &cfg, backend, extra);
         let at = format!("MCDistributedReplicatedLog {backend} {extra:?}");
-        assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("no concrete cycle"),
-            "{at}: {v}"
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "InSync", "{at}: {v}");
+        assert_eq!(counts(&v), (37, 271, 4), "{at}: {v}");
+        let lasso = &v["lasso_trace"];
+        if extra.contains(&"--no-trace") {
+            assert!(lasso.is_null(), "{at}: {v}");
+            continue;
+        }
+        let states = |part: &str| -> Vec<[usize; 3]> {
+            let logs = |s: &Value| {
+                ["n1", "n2", "n3"].map(|n| {
+                    let log = &s["vars"]["cLogs"][n];
+                    log.as_array().expect("a log").len()
+                })
+            };
+            let part = lasso[part].as_array().expect("states");
+            part.iter().map(logs).collect()
+        };
+        let (stem, cycle) = (states("stem"), states("cycle"));
+        assert_eq!(stem, [[0, 0, 0]], "{at}: {v}");
+        assert_eq!(lasso["back_to"]["state"], 2, "{at}: {v}");
+        // Extend lengthens a longest log to at most Lag past the shortest. Copy gives a
+        // shorter log all of its lag to another, or all but one
+        let steps = |s: [usize; 3], t: [usize; 3]| {
+            let moved: Vec<usize> = (0..3).filter(|&i| s[i] != t[i]).collect();
+            let &[i] = moved.as_slice() else {
+                return false;
+            };
+            let extend = s[i] == *s.iter().max().unwrap() && t[i] > s[i];
+            let copy = s.iter().any(|&j| j > s[i] && (j - 1..=j).contains(&t[i]));
+            (extend && t[i] <= s.iter().min().unwrap() + 3) || copy
+        };
+        let walk: Vec<_> = stem.iter().chain(&cycle).copied().collect();
+        for pair in walk.windows(2) {
+            assert!(steps(pair[0], pair[1]), "{at}: {pair:?}: {v}");
+        }
+        let (first, last) = (cycle[0], cycle[cycle.len() - 1]);
+        let closes = |by: usize| by > 0 && steps(last, first.map(|n| n + by));
+        assert!((1..=3).any(closes), "{at}: {v}");
+        let apart = [(0, 1), (0, 2), (1, 2)]
+            .iter()
+            .any(|&(i, j)| cycle.iter().all(|s| s[i] != s[j]));
+        assert!(apart, "{at}: {v}");
+    }
+}
+
+/// A follower copies a leader's log and the VIEW drops what both hold, so each trip, one
+/// append and one copy, returns to the first view with longer logs. TLC `-workers 1` exits 13
+/// on each of these models with 3 states generated, 2 distinct, depth 2, and prints the loop
+/// from two empty logs to one entry and back.
+///
+/// Where nothing reads how long the logs are, the trip repeats for ever and TLC is right. It
+/// is wrong where the leader stops at 200 entries: the follower catches up for good. TLC
+/// itself passes that model without the VIEW, here with 5 entries: exit 0, 11 generated, 11
+/// distinct, depth 11. It is wrong too where the property asks for more than 200 entries. A
+/// CONSTRAINT on the length, and another variable that changes, prove nothing either
+#[test]
+fn a_growing_log_repeats_only_where_nothing_reads_its_length() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let level = "<>[](logs[1] = logs[2])";
+    let spec = |name: &str, guard: &str, n: &str, settles: &str, cfg: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences
+VARIABLES logs, n
+vars == <<logs, n>>
+Init == logs = [i \in {{1, 2}} |-> <<>>] /\ n = 0
+Extend == /\ logs[1] = logs[2]
+          /\ {guard}
+          /\ logs' = [logs EXCEPT ![1] = Append(@, TRUE)]
+          /\ n' = {n}
+Follow == /\ Len(logs[2]) < Len(logs[1])
+          /\ logs' = [logs EXCEPT ![2] = @ \o SubSeq(logs[1], Len(@) + 1, Len(logs[1]))]
+          /\ UNCHANGED n
+Next == Extend \/ Follow
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Ahead == [i \in {{1, 2}} |-> SubSeq(logs[i], Len(logs[2]) + 1, Len(logs[i]))]
+Short == Len(logs[1]) < 200
+Settles == {settles}
+====
+"
         );
-        for field in ["stats", "violation", "trace", "lasso_trace"] {
-            assert!(v[field].is_null(), "{at}: {v}");
+        let cfg = format!("SPECIFICATION Spec\nPROPERTY Settles\nCHECK_DEADLOCK FALSE\n{cfg}");
+        write_spec(dir.path(), name, &module, &cfg)
+    };
+    let view = "VIEW Ahead\n";
+    let (tla, cfg) = spec("GrowingLogs", "TRUE", "n", level, view);
+    for (backend, extra) in [
+        ("interp", &[][..]),
+        ("interp", &["--no-trace"]),
+        (AUTO_COLD, &[]),
+    ] {
+        let at = format!("GrowingLogs {backend} {extra:?}");
+        let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Settles", "{at}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
+        let lasso = &v["lasso_trace"];
+        if extra.contains(&"--no-trace") {
+            assert!(lasso.is_null(), "{at}: {v}");
+            continue;
+        }
+        assert_eq!(lasso["stem"], serde_json::json!([]), "{at}: {v}");
+        let cycle: Vec<_> = lasso["cycle"]
+            .as_array()
+            .expect("a cycle")
+            .iter()
+            .map(|s| s["tla"]["logs"].as_str().expect("the logs"))
+            .collect();
+        assert_eq!(cycle, ["<<<<>>, <<>>>>", "<<<<TRUE>>, <<>>>>"], "{at}: {v}");
+        let back = serde_json::json!({"state": 1, "action": "Follow"});
+        assert_eq!(lasso["back_to"], back, "{at}: {v}");
+    }
+
+    let few = spec("FewLogs", "Len(logs[1]) < 5", "n", level, "");
+    let capped = spec("CappedLogs", "Len(logs[1]) < 200", "n", level, view);
+    let long = "<>[](Len(logs[1]) > 200)";
+    let asked = spec("AskedLogs", "TRUE", "n", long, view);
+    let pruned = format!("{view}CONSTRAINT Short\n");
+    let pruned = spec("PrunedLogs", "TRUE", "n", level, &pruned);
+    let counted = spec("CountedLogs", "TRUE", "(n + 1)", level, view);
+    for backend in ["interp", "jit", AUTO_COLD] {
+        let (code, v) = check_untimed(&few.0, &few.1, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (11, 11, 11), "{backend}: {v}");
+        // the interpreter owns the proof, and the compiled backends widen an open log for long
+        // before they refuse
+        let open: &[_] = if backend == "interp" {
+            &[&asked, &counted]
+        } else {
+            &[]
+        };
+        for (tla, cfg) in [&capped, &pruned].into_iter().chain(open.iter().copied()) {
+            let (code, v) = check_untimed(tla, cfg, backend, &[]);
+            let at = format!("{} {backend}", tla.display());
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            for field in ["stats", "violation", "trace", "lasso_trace"] {
+                assert!(v[field].is_null(), "{at}: {v}");
+            }
         }
     }
 }

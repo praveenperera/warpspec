@@ -575,7 +575,8 @@ pub struct ViewWitness<S, L> {
 }
 
 /// Lift a normalized view walk to a concrete cycle at the same product position.
-/// A first trip may be transient, so only a repeated concrete cycle entry closes it
+/// A first trip may be transient, so only a repeated concrete cycle entry closes it: two states
+/// `same` says every later trip goes alike from
 pub fn replay_view<S, L, E>(
     stem: &[u32],
     cycle: &[u32],

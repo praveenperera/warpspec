@@ -19,6 +19,7 @@ mod graph;
 mod labels;
 mod order;
 mod product;
+mod shift;
 
 pub(crate) use ahead::{ReadAhead, ReadPlan, Reader, StepRow};
 pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
@@ -423,7 +424,8 @@ pub(crate) fn render_walk<'a>(
     ))
 }
 
-/// Replay the selected view walk until a concrete cycle closes
+/// Replay the selected view walk until a concrete cycle closes, or until a trip ends in a state
+/// from which it can go on for ever ([`shift`])
 fn render_views<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
@@ -434,11 +436,12 @@ fn render_views<'p>(
 ) -> R<(Lasso, LassoStates)> {
     normalize_walk(&mut stem, &mut cycle);
     let initial = rp.initial(stem.first().copied().unwrap_or(cycle[0]))?;
+    let growth = shift::Growth::new(m, g);
     let witness = warpspec_tableau::product::replay_view(
         &stem,
         &cycle,
         initial,
-        u32::eq,
+        |&s, &t| s == t || growth.repeats(&rp.state(s), &rp.state(t)),
         |&s, to| {
             rp.first_of_view(s, to)?.ok_or_else(|| {
                 product::view_refusal(": replay has no concrete successor in the next view")
