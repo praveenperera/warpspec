@@ -4200,3 +4200,63 @@ protected_by = [
     "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
 ]
 reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec-interp/startup_reachability::a_definition_nothing_runs_never_makes_a_function_look_shared"
+change = "deleted"
+protected_by = ["warpspec-interp/startup_reachability::a_compiler_is_told_what_startup_built_of_a_function"]
+reason = "Checks the same four readers. The snapshot of such a function was declined where a check read a second definition of it. A compiler is now told in every case what startup built, whoever reads it"
+
+[[replaced]]
+test = "warpspec-lir/lower::normalized_fn_declines_before_either_target"
+change = "deleted"
+protected_by = ["warpspec-lir/lower::normalized_fn_declines_gpu_and_fails_inv_on_the_successor"]
+reason = "Checks the same counts and the same failed invariant of the interpreter. The module compiles now and must fail the invariant on the successor, and a GPU target still declines it"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::a_product_requests_the_graph_only_after_tuple_conversion_fails"
+change = { weakened = "02f6543542aa245f02ea67373c44b519282c64b4b669512169bafd25f84d7033" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::a_product_requests_the_graph_only_after_tuple_conversion_fails"]
+reason = "Each case named here stopped every forced compiled search before, which a shared helper asserted. The case now names the reason itself, and the interpreter and the default check must give the same answer as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::conversion_belongs_to_the_run_not_the_worker"
+change = { weakened = "4189ebeae304a386e498746b2ff02b736ee8684aded4002c1de9ead3e9f9e81a" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::conversion_belongs_to_the_run_not_the_worker"]
+reason = "Each case named here stopped every forced compiled search before, which a shared helper asserted. The case now names the reason itself, and the interpreter and the default check must give the same answer as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::conversion_changes_the_domain_test_and_lookup_key"
+change = { weakened = "59a7aa554f844a7235e89f59b6011ed3184a3c6bff93c0208985371ffe26fe22" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::conversion_changes_the_domain_test_and_lookup_key"]
+reason = "Each case named here stopped every forced compiled search before, which a shared helper asserted. The case now names the reason itself, and the interpreter and the default check must give the same answer as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::startup_keeps_the_recursive_function_and_the_domain_read_before_conversion"
+change = { weakened = "04a4841ee9d630a0c62f3f94478487f52c0fd415236e90a5683b61d8945f350a" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::startup_keeps_the_recursive_function_and_the_domain_read_before_conversion"]
+reason = "Each case named here stopped every forced compiled search before, which a shared helper asserted. The case now names the reason itself, and the interpreter and the default check must give the same answer as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::a_failed_selection_must_not_succeed_by_printing_the_shared_function"
+change = { weakened = "a1238f986b729f5c00eb36968d90802b15bb9b4ddb48ac0a22d0701cdbfb05ce" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::a_failed_selection_must_not_succeed_by_printing_the_shared_function"]
+reason = "The compiled searches stopped on SharedSelectNext before too. They now stop at the EXCEPT, not before the search"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain"
+change = { weakened = "af8d715a53f71f9f5719b739581e94c09f331027b76bc40267b75b19a12efa89" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain"]
+reason = "The compiled searches stopped on each of these cases before too. PreFingerprintInit and PreFingerprintNext stopped on every engine, and the interpreter and the default check must now pass them"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::container_projections_drop_unused_origins_and_view_normalizes_direct_functions"
+change = { weakened = "c5b5bed30b948c3ec907e309c6ee6b6e171f39cd911baf7f71b5698d653f71ce" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::container_projections_drop_unused_origins_and_view_normalizes_direct_functions"]
+reason = "ViewDropsFunction stopped on every engine before. Only the forced compiled searches still stop there"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_graph_for_selection"
+change = { weakened = "735b1b4e2b682a880d21068e1abe151c41836d674984a1c8fc96c0a775313977" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_graph_for_selection"]
+reason = "The compiled searches stopped on DomainAfterExcept before too, for another reason"
