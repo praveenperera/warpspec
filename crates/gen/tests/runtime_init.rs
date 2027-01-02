@@ -13,9 +13,11 @@ use warpspec_gen::pipeline::lower::init::{InitEnd, InitStage, InitStates};
 use warpspec_gen::pipeline::lower::{init_states, lower_raw};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::types::CompiledArtifact;
-use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
-use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+use warpspec_gen::pipeline::types::{CompiledArtifact, LowerError};
+use warpspec_gen::pipeline::{
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+};
+use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::Int;
 use warpspec_lir::verify::{INITIAL_CONSTRAINT, INITIAL_STATES};
@@ -144,15 +146,15 @@ impl Sink for Collect<'_> {
     }
 }
 
-/// The listed states of a check, and the native and interpreted walks of each block size
-fn walks(name: &str, body: &str, cfg: &str) -> Walked {
+/// What startup leaves of a check
+fn started(name: &str, body: &str, cfg: &str) -> std::sync::Arc<StartupSnapshot> {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join(format!("{name}.tla"));
     let source =
         format!("---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets\n{body}\n====\n");
     std::fs::write(&spec, source).unwrap();
     std::fs::write(spec.with_extension("cfg"), format!("{cfg}\n")).unwrap();
-    let snapshot = startup(
+    startup(
         &spec,
         &spec.with_extension("cfg"),
         RunConfig::recorded(Options::default(), Limits::default()),
@@ -161,7 +163,25 @@ fn walks(name: &str, body: &str, cfg: &str) -> Walked {
             StartupOutcome::Settled(_) => panic!("{name}: settled at startup"),
         },
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Why no run walks the Init of a check
+fn declined(name: &str, body: &str) -> DeclineReason {
+    let snapshot = started(name, body, INIT_NEXT);
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let input = snapshot.compiler_input(request).unwrap();
+    let layout = infer_schema(analyze(&input, CompileOptions::default()).unwrap()).unwrap();
+    match specialize(layout) {
+        Err(LowerError::Declined(why)) => why,
+        Err(other) => panic!("{name}: {other:?}"),
+        Ok(core) => (verify_core(core).unwrap().program().initial.clone()).unwrap_err(),
+    }
+}
+
+/// The listed states of a check, and the native and interpreted walks of each block size
+fn walks(name: &str, body: &str, cfg: &str) -> Walked {
+    let snapshot = started(name, body, cfg);
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let input = snapshot.compiler_input(request).unwrap();
     let facts = analyze(&input, CompileOptions::default()).unwrap();
@@ -357,4 +377,30 @@ fn quantifiers_of_init_visit_contexts_as_listed() {
         INIT_NEXT,
     );
     assert_eq!(w.states.len(), 30 * 3 * 4);
+}
+
+/// TLC asks the filter inside a product for a member before it gives out the row built from the
+/// member before, so an error in the filter comes one row sooner than nested loops would give
+#[test]
+fn a_filter_inside_a_product_is_left_to_the_interpreter() {
+    for (name, set) in [
+        ("Tuples", "{D \\in SUBSET (1..3) : P(D)} \\X {1, 2}"),
+        ("Records", "[a : {1, 2}, b : {D \\in SUBSET (1..3) : P(D)}]"),
+        ("Maps", "[{1, 2} -> {D \\in SUBSET (1..3) : P(D)}]"),
+    ] {
+        let body = format!(
+            "VARIABLES s, n\n\
+             P(E) == IF E = {{3}} THEN 1 \\div 0 = 1 ELSE E # {{1}}\n\
+             Init == n = 0 /\\ s \\in {set}\n\
+             Next == UNCHANGED <<s, n>>"
+        );
+        let why = declined(name, &body);
+        assert!(
+            matches!(
+                why,
+                DeclineReason::UnsupportedFeature { .. } | DeclineReason::IdentitySensitive { .. }
+            ),
+            "{name}: {why:?}"
+        );
+    }
 }

@@ -3276,6 +3276,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             def: Def::ReadRegister {
                 key: register(),
                 site: state,
+                unset: None,
             },
         }]),
         None
