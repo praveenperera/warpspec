@@ -440,9 +440,7 @@ impl Checks {
             action: if props { live.action } else { &[] },
         }
     }
-
 }
-
 
 /// A deduplication key for a spec state: its own words plus level when runtime operators run
 type StateKey = (Vec<u64>, u64);
