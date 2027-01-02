@@ -708,6 +708,137 @@ Settles == <>[](x = 0{settles})
     }
 }
 
+/// Hidden counts in a function or a record, and the last entry of a growing log. TLC `-workers 1`
+/// exits 13 on each of these models with 2 distinct states, depth 2, and prints the loop from
+/// `x = 0` to `x = 1` and back.
+///
+/// It is right where no guard can tell how far a count is: one process counts at a time, a second
+/// function follows the first key by key, a function constructor moves each key by its own
+/// amount, or a record counts in one field. The last entry of a log is the same on every trip
+/// but the first, which starts without one, so the cycle shown is the second trip, as `n = 1` in
+/// its first state shows.
+///
+/// It is wrong on the others. A guard caps a count or a length, compares the counts at two keys
+/// that move by different amounts, or reads the count at a key another variable names, and some
+/// later trip cannot be taken. With a cap at 5 trips and no VIEW TLC itself passes `FewKeys`:
+/// exit 0, 51 states generated, 41 distinct, depth 11
+#[test]
+fn hidden_counts_at_a_key_repeat_only_where_nothing_reads_their_size() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = |name: &str, init: &str, up: &str, down: &str, cfg: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences
+VARIABLES x, n, c, d
+vars == <<x, n, c, d>>
+P == {{1, 2}}
+Zero == [p \in P |-> 0]
+Inc(f, p) == [f EXCEPT ![p] = f[p] + 1]
+Init == x = 0 /\ n = 0 /\ {init}
+Up == x = 0 /\ x' = 1 /\ n' = n + 1 /\ {up}
+Down == x = 1 /\ x' = 0 /\ n' = n /\ {down}
+Next == Up \/ Down
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+V == x
+Settles == <>[](x = 0)
+====
+"
+        );
+        let cfg = format!("SPECIFICATION Spec\nPROPERTY Settles\nCHECK_DEADLOCK FALSE\n{cfg}");
+        write_spec(dir.path(), name, &module, &cfg)
+    };
+    let view = "VIEW V\n";
+    let spill = dir.path().join("spill");
+    let spill = ["--spill", arg(&spill)];
+    let runs = [
+        ("interp", &[][..]),
+        ("jit", &[]),
+        ("jit", &spill),
+        (AUTO_COLD, &[]),
+    ];
+    let zero = r"c = Zero /\ d = Zero";
+    let logs = r"c = <<>> /\ d = <<>>";
+    let record = r#"c = [sent |-> 0, kind |-> "a"] /\ d = 0"#;
+    let stay = "UNCHANGED <<c, d>>";
+    let at =
+        |guard: &str| format!(r"\E p \in P : {guard} /\ c' = [c EXCEPT ![p] = @ + 1] /\ d' = d");
+    let follow = r"\E p \in P : d[p] < c[p] /\ d' = [d EXCEPT ![p] = c[p]] /\ c' = c";
+    let apart = r"c' = [p \in P |-> IF p = 1 THEN c[p] + 2 ELSE c[p] - 1] /\ d' = d";
+    let sent = r"c' = [c EXCEPT !.sent = @ + 1] /\ d' = d";
+    let kind = r#"c.kind = "a" /\ c.sent = n /\ UNCHANGED <<c, d>>"#;
+    let put = r"c' = Append(c, 7) /\ d' = d";
+    let next = r"Len(d) + 1 \in DOMAIN c /\ d' = Append(d, c[Len(d) + 1]) /\ c' = c";
+    let last = r"(IF Len(c) = 0 THEN FALSE ELSE c[Len(c)] = 7) /\ d' = c /\ c' = c";
+    for (name, init, up, down, generated, first) in [
+        ("CountKey", zero, &*at("TRUE"), stay, 4, 0),
+        (
+            "CountCall",
+            zero,
+            r"(\E p \in P : c' = Inc(c, p)) /\ d' = d",
+            stay,
+            4,
+            0,
+        ),
+        ("CountFollow", zero, &*at("c[p] = d[p]"), follow, 4, 0),
+        ("CountEach", zero, apart, stay, 3, 0),
+        ("CountField", record, sent, kind, 3, 0),
+        ("ReadDomain", logs, put, next, 3, 0),
+        ("ReadLast", logs, put, last, 3, 1),
+        (
+            "ReadEnd",
+            logs,
+            put,
+            r"c[Len(c)] = 7 /\ UNCHANGED <<c, d>>",
+            3,
+            1,
+        ),
+    ] {
+        let (tla, cfg) = spec(name, init, up, down, view);
+        for (backend, extra) in runs {
+            let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+            let at = format!("{name} {backend} {extra:?}");
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Settles", "{at}: {v}");
+            assert_eq!(counts(&v), (2, generated, 2), "{at}: {v}");
+            let lasso = &v["lasso_trace"];
+            let held = |s: &Value| ["x", "n"].map(|var| s["vars"][var].as_i64());
+            let cycle = lasso["cycle"].as_array().expect("a cycle");
+            let cycle: Vec<_> = cycle.iter().map(held).collect();
+            let trip = [[0, first], [1, first + 1]].map(|s| s.map(Some));
+            assert_eq!(cycle, trip, "{at}: {v}");
+            assert_eq!(lasso["back_to"]["action"], "Down", "{at}: {v}");
+        }
+    }
+
+    let (tla, cfg) = spec("FewKeys", zero, &at("n < 5"), stay, "");
+    for (backend, extra) in runs {
+        let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+        assert_eq!(code, Some(0), "{backend} {extra:?}: {v}");
+        assert_eq!(counts(&v), (41, 51, 11), "{backend} {extra:?}: {v}");
+    }
+    let crossed = r"c[1] < c[2] + 200 /\ c' = [c EXCEPT ![1] = @ + 1] /\ d' = d";
+    let named = r"c[d] + 200 > c[3 - d] /\ c' = [c EXCEPT ![3 - d] = @ + 1] /\ d' = d";
+    let length = r"Len(c) < 200 /\ UNCHANGED <<c, d>>";
+    for (name, init, up, down) in [
+        ("CappedKey", zero, &*at("c[p] < 200"), stay),
+        ("CrossedKeys", zero, crossed, stay),
+        ("NamedKey", r"c = Zero /\ d = 1", named, stay),
+        ("CappedLast", logs, put, length),
+    ] {
+        let (tla, cfg) = spec(name, init, up, down, view);
+        for (backend, extra) in runs {
+            let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+            let at = format!("{name} {backend} {extra:?}");
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            for field in ["stats", "violation", "trace", "lasso_trace"] {
+                assert!(v[field].is_null(), "{at}: {v}");
+            }
+        }
+    }
+}
+
 /// Numbers that count behind a VIEW never return to a value. TLC `-workers 1` exits 13 on each of
 /// these models with 3 states generated, 2 distinct, depth 2, and prints the loop from `x = 0`
 /// to `x = 1` and back.
