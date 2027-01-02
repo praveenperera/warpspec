@@ -124,14 +124,7 @@ fn fan_fill_spill_to_files_keeps_tlc_counts() {
 /// about 200 MiB past the plain search's peak
 #[test]
 fn a_wide_frontier_spills_within_a_byte_budget() {
-    // no compiled backend takes WideFan's function over 1,024 values, so twelve functions over
-    // 64 hold its states' width, and the interpreter answers WideFan itself
-    declined_then_answered(
-        "tests/specs/WideFan.tla",
-        ("generation", "a function over more than 64 values"),
-        0,
-        (20_001, 20_001, 2),
-    );
+    // the width in one function over 1,024 values, and in twelve over 64
     let vars: Vec<String> = (1..=12).map(|v| format!("v{v}")).collect();
     let init: String = vars
         .iter()
@@ -160,6 +153,13 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     let spec = spec.to_str().expect("utf-8");
     let dir = target().join("spill-wide");
     std::fs::create_dir_all(&dir).expect("spill dir");
+    for spec in ["tests/specs/WideFan.tla", spec] {
+        spills_within_a_byte_budget(spec, &dir);
+    }
+}
+
+/// Checks `spec`, whose one state has 20,000 successors of 3 KiB, whole and spilling to `dir`
+fn spills_within_a_byte_budget(spec: &str, dir: &Path) {
     let check = |extra: &[&str]| {
         let base = [
             "check",
@@ -194,7 +194,7 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     let index = &spilled["runner"]["index"];
     assert_eq!(index["kind"], "spill", "{spilled}");
     assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    assert_eq!(std::fs::read_dir(dir).expect("spill dir").count(), 0);
     // only Linux's resident set leaves out what the system has compressed or reclaimed late
     if cfg!(target_os = "linux") {
         assert!(
@@ -4654,10 +4654,13 @@ fn wide_inits_and_runtime_permutations_match_tlc() {
             "{spec} {backend}: {v}"
         );
     }
-    // whether TLC enumerates the sets that repeat turns on how it stores them
+    // the functions from a sequence's domain to itself, whose size the state decides
     declined_then_answered(
         "specs/regress/PermsOfRuntime.tla",
-        ("generation", "identity-sensitive: "),
+        (
+            "generation",
+            "a set of functions over a set known only at run time",
+        ),
         0,
         (120, 588, 1),
     );
@@ -9258,7 +9261,8 @@ fn assert_tlc_verdict(
 
 /// `--max-code-mb` and `--max-temps` set the generator's limits and key the cached model: a
 /// set over 400 values packs as a bitset under the default limit and matches TLC, and a limit
-/// the model passes stops generation, naming the flag that raises it
+/// the model passes stops generation, naming the flag that raises it. Over 600 values the code
+/// is more than 1 MB
 #[test]
 fn generator_limits_are_flags_that_key_the_model() {
     let spec = "specs/regress/CodeLimit.tla";
@@ -9287,6 +9291,24 @@ fn generator_limits_are_flags_that_key_the_model() {
 
     // the model the default limit cached is not the one a 1 MB limit gives
     let (out, v) = check(&["--max-code-mb", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let larger = dir.path().join("CodeLimit.tla");
+    let text = std::fs::read_to_string(spec).expect("the spec");
+    std::fs::write(&larger, text.replace("1..400", "1..600")).expect("write the spec");
+    std::fs::copy("specs/regress/CodeLimit.cfg", larger.with_extension("cfg")).expect("the cfg");
+    let check_larger = |extra: &[&str]| {
+        let spec = larger.to_str().expect("a UTF-8 path");
+        let args = ["check", spec, "--cpu", "--cpu-backend", "jit", "--json"];
+        let out = run(&[&args[..], extra].concat());
+        let v = json(&out);
+        (out, v)
+    };
+    let (out, v) = check_larger(&[]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (1002, 1602, 3), "{v}");
+    let (out, v) = check_larger(&["--max-code-mb", "1"]);
     let why = (
         "capacity",
         "generated Rust bytes (--max-code-mb): ",
@@ -9295,9 +9317,9 @@ fn generator_limits_are_flags_that_key_the_model() {
     assert_stopped("--max-code-mb 1", &out, &v, (why.0, why.1));
     assert_stopped("--max-code-mb 1", &out, &v, (why.0, why.2));
     // a higher limit lets it through
-    let (out, v) = check(&["--max-code-mb", "2"]);
+    let (out, v) = check_larger(&["--max-code-mb", "2"]);
     assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+    assert_eq!(counts(&v), (1002, 1602, 3), "{v}");
 
     let (out, v) = check(&["--max-temps", "200"]);
     assert_stopped(
@@ -13938,15 +13960,15 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     }
 }
 
-/// The compiled searches decline a function over more than 64 keys, and one whose state is
-/// past 512 words, with no part of an answer, and the default check gives TLC's
+/// The compiled searches hold a function over 140 keys, and decline one whose state is past 512
+/// words with no part of an answer. The default check gives TLC's answer for both
 #[test]
-fn a_function_too_wide_to_compile_is_answered_as_tlc() {
+fn a_wide_function_is_answered_as_tlc() {
     // TLC: Inv violated with x[1] = 2 and x[last] = 1 after 8 generated, 7 distinct, at depth
     // 4; and with no invariant 13 generated, 9 distinct, depth 5
     for (spec, why, last) in [
-        ("WideTrace", "a function over more than 64 values", 139),
-        ("WideMax", "past the 512 a search holds", 1023),
+        ("WideTrace", None, 139),
+        ("WideMax", Some("past the 512 a search holds"), 1023),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         for (cfg, result, code, want) in [
@@ -13955,7 +13977,9 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
         ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", &tla, &cfg, "--int-bits", "32", "--cpu", "--json"];
-            for backend in ["jit", "rustc"] {
+            let compiled = ["jit", "rustc"];
+            for backend in compiled {
+                let Some(why) = why else { continue };
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
@@ -13966,11 +13990,16 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
                     assert!(v[part].is_null(), "{part}: {cfg} {backend}: {v}");
                 }
             }
-            for backend in ["auto", AUTO_COLD] {
+            let answer = compiled.iter().filter(|_| why.is_none());
+            for &backend in ["auto", AUTO_COLD].iter().chain(answer) {
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
-                assert_eq!(v["cpu_backend"], "interp", "{cfg} {backend}: {v}");
+                if why.is_some() {
+                    assert_eq!(v["cpu_backend"], "interp", "{cfg} {backend}: {v}");
+                } else if compiled.contains(&backend) {
+                    assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}");
+                }
                 assert_eq!(v["result"], result, "{cfg} {backend}: {v}");
                 assert_eq!(counts(&v), want, "{cfg} {backend}: {v}");
                 let ends: Vec<(i64, i64)> = (v["trace"].as_array().into_iter().flatten())
