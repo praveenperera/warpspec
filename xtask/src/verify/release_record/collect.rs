@@ -61,13 +61,13 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(output(Command::new("git").current_dir(dir).args(args))?
         .trim_end()
         .to_owned())
 }
 
-fn revision(dir: &Path) -> Result<CommitSha> {
+pub(crate) fn revision(dir: &Path) -> Result<CommitSha> {
     ensure!(
         Path::new(&git(dir, &["rev-parse", "--show-toplevel"])?).canonicalize()?
             == dir.canonicalize()?,
@@ -292,7 +292,7 @@ fn campaign(path: &Path, commit_sha: CommitSha) -> Result<Campaign> {
     })
 }
 
-fn build(root: &Path) -> Result<PathBuf> {
+pub(crate) fn build(root: &Path) -> Result<PathBuf> {
     let target = root.join("target/release-evidence");
     util::run_checked(
         util::cargo()
@@ -775,7 +775,7 @@ fn check(
     )
 }
 
-fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
+pub(crate) fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
     fs::create_dir(dir)?;
     let archive = dir.join("source.tar");
     util::run_checked(

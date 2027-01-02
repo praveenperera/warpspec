@@ -1,0 +1,729 @@
+//! The tracked record: TLC's answer to each case, and what the baseline release did in every
+//! mode
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
+use super::options::{self, List, Lists};
+use crate::verify::expected::{BugSource, TlcBug, documented_bug};
+use crate::verify::release_record::Sha256Digest;
+
+/// Where the record lives, relative to the root
+pub(crate) const DIR: &str = "results/kept-answers";
+
+/// Every model the record must hold
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Panel {
+    /// TLC's revision, which captured every answer
+    pub tlc: String,
+    pub baseline: Baseline,
+    #[serde(rename = "case")]
+    cases: Vec<Case>,
+}
+
+/// The release whose answers must be kept
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Baseline {
+    pub version: String,
+    /// The Linux x86-64 release archive's digest
+    pub archive_sha256: Sha256Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Case {
+    pub id: CaseId,
+    /// The root module, relative to the repository
+    pub spec: PathBuf,
+    /// The configuration beside it, without its extension
+    pub cfg: String,
+    #[serde(default, skip_serializing_if = "Flags::is_default")]
+    pub flags: Flags,
+}
+
+/// A case's name, which is also its file's
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct CaseId(String);
+
+impl TryFrom<String> for CaseId {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        if text.is_empty() || !text.chars().all(plain) {
+            return Err(format!("{text:?} is not a case name"));
+        }
+        Ok(Self(text))
+    }
+}
+
+impl CaseId {
+    pub fn file(&self) -> String {
+        format!("{}.json", self.0)
+    }
+}
+
+impl fmt::Display for CaseId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// WarpSpec options that could change the answer, none of which TLC has
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct Flags {
+    /// WarpSpec's `--tlc-ints`; TLC always has 32-bit integers
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tlc_ints: bool,
+    /// WarpSpec's `--slots`: states the visited table holds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
+    /// WarpSpec's `--int-bits`: bits an integer of a state is stored in
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub int_bits: Option<u8>,
+    /// WarpSpec's `--set-cap`: members a stored set holds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_cap: Option<u32>,
+    /// WarpSpec's `--no-auto-widen`: a value past its room stops the check
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_auto_widen: bool,
+}
+
+impl Flags {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What runs a check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Engine {
+    Interp,
+    /// The default choice on an empty cache, where the interpreter's probe may answer
+    AutoCold,
+    /// The default choice on a cache that holds the compiled model
+    AutoWarm,
+    /// The default choice without the probe, so it shows whether the compiled model answers
+    AutoUnprobed,
+    Jit,
+}
+
+impl Engine {
+    /// Whether two engines race, so that either may answer
+    pub fn is_race(self) -> bool {
+        match self {
+            Self::AutoCold | Self::AutoWarm => true,
+            Self::Interp | Self::AutoUnprobed | Self::Jit => false,
+        }
+    }
+}
+
+/// How a check searches and where it keeps what it has seen
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    Plain,
+    /// Visited states in a hash table, searched by four threads
+    Table,
+    /// 128-bit fingerprints
+    Fp128,
+    Compact,
+    Spill,
+    /// Saves a checkpoint at every level
+    Checkpoint,
+    /// Resumes the last checkpoint `Checkpoint` saved
+    Recover,
+    /// Searches on after a violation
+    Continue,
+    Dfid,
+    Simulate,
+    Generate,
+}
+
+/// The TLC search a mode answers
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum_macros::Display)]
+#[strum(serialize_all = "kebab-case")]
+pub(super) enum Search {
+    Breadth,
+    Continue,
+    Deepening,
+    Simulate,
+    Generate,
+}
+
+macro_rules! every_mode {
+    ($($field:ident: $mode:ident = ($engine:ident, $way:ident)),+ $(,)?) => {
+        /// One way to run a check: an engine and a way to search
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+            strum_macros::Display,
+        )]
+        #[serde(rename_all = "snake_case")]
+        #[strum(serialize_all = "kebab-case")]
+        pub(super) enum Mode {
+            $($mode,)+
+        }
+
+        /// A value for each mode, so none can be left out
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(super) struct PerMode<T> {
+            $($field: T,)+
+        }
+
+        impl Mode {
+            pub const ALL: &[Self] = &[$(Self::$mode),+];
+
+            pub fn engine(self) -> Engine {
+                match self { $(Self::$mode => Engine::$engine,)+ }
+            }
+
+            pub fn way(self) -> Way {
+                match self { $(Self::$mode => Way::$way,)+ }
+            }
+        }
+
+        impl<T> PerMode<T> {
+            pub fn try_from_fn<E>(mut value: impl FnMut(Mode) -> Result<T, E>) -> Result<Self, E> {
+                Ok(Self { $($field: value(Mode::$mode)?,)+ })
+            }
+
+            pub fn get(&self, mode: Mode) -> &T {
+                match mode { $(Mode::$mode => &self.$field,)+ }
+            }
+
+            #[cfg(test)]
+            pub fn get_mut(&mut self, mode: Mode) -> &mut T {
+                match mode { $(Mode::$mode => &mut self.$field,)+ }
+            }
+
+            pub fn iter(&self) -> impl Iterator<Item = (Mode, &T)> {
+                Mode::ALL.iter().map(|&mode| (mode, self.get(mode)))
+            }
+        }
+    };
+}
+
+every_mode!(
+    interp: Interp = (Interp, Plain),
+    auto_cold: AutoCold = (AutoCold, Plain),
+    auto_warm: AutoWarm = (AutoWarm, Plain),
+    auto_unprobed: AutoUnprobed = (AutoUnprobed, Plain),
+    jit: Jit = (Jit, Plain),
+    jit_table: JitTable = (Jit, Table),
+    auto_fp128: AutoFp128 = (AutoCold, Fp128),
+    jit_fp128: JitFp128 = (Jit, Fp128),
+    auto_compact: AutoCompact = (AutoCold, Compact),
+    jit_compact: JitCompact = (Jit, Compact),
+    auto_spill: AutoSpill = (AutoCold, Spill),
+    jit_spill: JitSpill = (Jit, Spill),
+    auto_checkpoint: AutoCheckpoint = (AutoCold, Checkpoint),
+    jit_checkpoint: JitCheckpoint = (Jit, Checkpoint),
+    auto_recover: AutoRecover = (AutoCold, Recover),
+    jit_recover: JitRecover = (Jit, Recover),
+    auto_continue: AutoContinue = (AutoCold, Continue),
+    jit_continue: JitContinue = (Jit, Continue),
+    auto_dfid: AutoDfid = (AutoCold, Dfid),
+    jit_dfid: JitDfid = (Jit, Dfid),
+    auto_simulate: AutoSimulate = (AutoCold, Simulate),
+    jit_simulate: JitSimulate = (Jit, Simulate),
+    auto_generate: AutoGenerate = (AutoCold, Generate),
+    jit_generate: JitGenerate = (Jit, Generate),
+);
+
+impl Mode {
+    pub fn search(self) -> Search {
+        match self.way() {
+            Way::Plain
+            | Way::Table
+            | Way::Fp128
+            | Way::Compact
+            | Way::Spill
+            | Way::Checkpoint
+            | Way::Recover => Search::Breadth,
+            Way::Continue => Search::Continue,
+            Way::Dfid => Search::Deepening,
+            Way::Simulate => Search::Simulate,
+            Way::Generate => Search::Generate,
+        }
+    }
+}
+
+/// The modes one check runs every case in
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, strum_macros::Display)]
+#[strum(serialize_all = "kebab-case")]
+pub enum Scope {
+    /// Each engine's plain search, for pull requests
+    Engines,
+    /// Every engine, storage and search, for releases
+    #[default]
+    Full,
+}
+
+impl Scope {
+    pub(super) fn modes(self) -> &'static [Mode] {
+        match self {
+            Self::Engines => &[Mode::Interp, Mode::AutoCold, Mode::AutoUnprobed, Mode::Jit],
+            Self::Full => Mode::ALL,
+        }
+    }
+
+    pub(super) fn leaves_out(self) -> impl Iterator<Item = Mode> {
+        let runs = self.modes();
+        Mode::ALL
+            .iter()
+            .copied()
+            .filter(|mode| !runs.contains(mode))
+    }
+}
+
+/// What TLC answered to one search
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Tlc {
+    Answered(Answer),
+    /// An answer that depends on the seed: each verdict TLC reached
+    Walks(Vec<Verdict>),
+    /// TLC crashed or does not support the search, so it decides nothing
+    NoAnswer {
+        exit: i32,
+        message: String,
+    },
+    /// TLC ran out of time or memory, so whether it has an answer is not known
+    NotCaptured(Limit),
+}
+
+impl Tlc {
+    /// What random walks under several seeds show: one answer where the seed changes nothing
+    pub fn of_walks(answers: Vec<Self>) -> Self {
+        if let [first, rest @ ..] = answers.as_slice()
+            && rest.iter().all(|other| other == first)
+        {
+            return first.clone();
+        }
+        if let Some(cut) = answers.iter().find(|a| matches!(a, Self::NotCaptured(_))) {
+            return cut.clone();
+        }
+        let mut verdicts = Vec::new();
+        let mut none = None;
+        for answer in answers {
+            match answer {
+                Self::Answered(answer) => verdicts.push(answer.verdict()),
+                Self::Walks(more) => verdicts.extend(more),
+                Self::NoAnswer { .. } | Self::NotCaptured(_) => none = Some(answer),
+            }
+        }
+        verdicts.sort();
+        verdicts.dedup();
+        match none {
+            Some(none) if verdicts.is_empty() => none,
+            Some(_) | None => Self::Walks(verdicts),
+        }
+    }
+
+    /// The parts of `got` that are not TLC's in `mode`; none where TLC gave no answer
+    pub fn differences(&self, got: &Answer, mode: Mode) -> Option<Vec<Aspect>> {
+        match self {
+            Self::Answered(tlc) => Some(tlc.differences(got, mode)),
+            Self::Walks(verdicts) => {
+                let verdict = got.verdict();
+                Some(if verdicts.contains(&verdict) {
+                    Vec::new()
+                } else if verdicts.iter().any(|v| v.exit == verdict.exit) {
+                    vec![Aspect::Failure]
+                } else {
+                    vec![Aspect::Exit, Aspect::Failure]
+                })
+            }
+            Self::NoAnswer { .. } | Self::NotCaptured(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PerSearch {
+    pub breadth: Tlc,
+    pub r#continue: Tlc,
+    pub deepening: Tlc,
+    pub simulate: Tlc,
+    pub generate: Tlc,
+}
+
+impl PerSearch {
+    pub fn get(&self, search: Search) -> &Tlc {
+        match search {
+            Search::Breadth => &self.breadth,
+            Search::Continue => &self.r#continue,
+            Search::Deepening => &self.deepening,
+            Search::Simulate => &self.simulate,
+            Search::Generate => &self.generate,
+        }
+    }
+}
+
+/// What the baseline release did in one mode
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Was {
+    /// Exactly TLC's answer
+    MatchedTlc(By),
+    /// Another answer than TLC's, or an answer where TLC gives none
+    Answered { answer: Answer, by: By },
+    /// No answer: the release refused the mode
+    Stopped { kind: String, message: String },
+    /// The release ran out of time or memory, so what it gives is not known
+    NotCaptured(Limit),
+}
+
+impl Was {
+    /// The engine that answered, if one did
+    pub fn by(&self) -> Option<&By> {
+        match self {
+            Self::MatchedTlc(by) | Self::Answered { by, .. } => Some(by),
+            Self::Stopped { .. } | Self::NotCaptured(_) => None,
+        }
+    }
+}
+
+/// One case's row
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Row {
+    pub case: Case,
+    /// TLC's revision
+    pub tlc_revision: String,
+    /// The SHA-256 of the spec, the cfg and every local module they load
+    pub inputs: BTreeMap<String, Sha256Digest>,
+    pub tlc: PerSearch,
+    /// The release `was` describes
+    pub baseline: String,
+    pub was: PerMode<Was>,
+}
+
+impl Row {
+    fn check(&self) -> Result<()> {
+        for (mode, was) in self.was.iter() {
+            let tlc = self.tlc.get(mode.search());
+            match was {
+                Was::MatchedTlc(_) => ensure!(
+                    !matches!(tlc, Tlc::NoAnswer { .. } | Tlc::NotCaptured(_)),
+                    "{mode}: nothing to match, as TLC gave no answer"
+                ),
+                Was::Answered { answer, .. } => ensure!(
+                    tlc.differences(answer, mode).is_none_or(|d| !d.is_empty()),
+                    "{mode}: recorded apart from TLC's answer without differing from it"
+                ),
+                Was::Stopped { .. } | Was::NotCaptured(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a run of the baseline release departs from what the row says it did
+    pub fn baseline_drift(&self, mode: Mode, run: &Run) -> Option<String> {
+        let now = match classify(self.tlc.get(mode.search()), mode, run.clone()) {
+            Ok(now) => now,
+            Err(unread) => return Some(format!("{unread:#}")),
+        };
+        let was = self.was.get(mode);
+        let same_engine = |a: &By, b: &By| mode.engine().is_race() || a.engine == b.engine;
+        let same = match (was, &now) {
+            (Was::Stopped { kind: a, .. }, Was::Stopped { kind: b, .. }) => a == b,
+            (Was::MatchedTlc(a), Was::MatchedTlc(b)) => same_engine(a, b),
+            (Was::Answered { answer, by }, Was::Answered { answer: now, by: b }) => {
+                answer == now && same_engine(by, b)
+            }
+            (
+                Was::MatchedTlc(_)
+                | Was::Answered { .. }
+                | Was::Stopped { .. }
+                | Was::NotCaptured(_),
+                _,
+            ) => *was == now,
+        };
+        (!same).then(|| format!("recorded {was:?}, but it gives {now:?}"))
+    }
+}
+
+/// The record's word for a run of the baseline. It has none for a report nobody can read, which
+/// would pass for a mode without an answer
+pub(super) fn classify(tlc: &Tlc, mode: Mode, run: Run) -> Result<Was> {
+    Ok(match run {
+        Run::Answered { answer, by } => match tlc.differences(&answer, mode) {
+            Some(differs) if differs.is_empty() => Was::MatchedTlc(by),
+            Some(_) | None => Was::Answered { answer, by },
+        },
+        Run::Stopped { kind, message } => Was::Stopped { kind, message },
+        Run::CutOff(limit) => Was::NotCaptured(limit),
+        Run::NoReport { detail } => bail!("{mode}: no readable report: {detail}"),
+    })
+}
+
+/// The whole record, with one row for every case of the panel and no other
+#[derive(Debug)]
+pub(super) struct Record {
+    pub panel: Panel,
+    pub rows: BTreeMap<CaseId, Row>,
+    pub options: BTreeMap<CaseId, options::Row>,
+}
+
+impl Panel {
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join(DIR).join("panel.toml");
+        let text =
+            fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+        let panel: Self =
+            toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?;
+        let mut ids = BTreeSet::new();
+        for case in &panel.cases {
+            ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
+        }
+        Ok(panel)
+    }
+
+    pub fn cases(&self) -> &[Case] {
+        &self.cases
+    }
+}
+
+impl Record {
+    pub fn load(root: &Path) -> Result<Self> {
+        let panel = Panel::load(root)?;
+        let lists = option_lists(root)?;
+        let record = Self {
+            panel,
+            rows: read_rows(&root.join(DIR).join("cases"), |row: &Row| &row.case.id)?,
+            options: read_rows(&root.join(DIR).join("options"), |row: &options::Row| {
+                &row.list.id
+            })?,
+        };
+        record.check(&lists)?;
+        for row in record.rows.values() {
+            let now = inputs(root, &row.case)?;
+            ensure!(
+                now.digests() == row.inputs,
+                "{}: its spec, cfg or a module it loads changed since TLC answered",
+                row.case.id
+            );
+        }
+        for row in record.options.values() {
+            ensure!(
+                row.list.inputs(root)?.digests() == row.inputs,
+                "{}: its model changed since TLC answered",
+                row.list.id
+            );
+        }
+        Ok(record)
+    }
+
+    fn check(&self, lists: &[List]) -> Result<()> {
+        for case in self.panel.cases() {
+            let row = self
+                .rows
+                .get(&case.id)
+                .ok_or_else(|| eyre!("case {} has no row", case.id))?;
+            ensure!(
+                row.case == *case,
+                "{}: the row is for another model",
+                case.id
+            );
+            ensure!(
+                row.tlc_revision == self.panel.tlc,
+                "{}: another TLC",
+                case.id
+            );
+            ensure!(
+                row.baseline == self.panel.baseline.version,
+                "{}: another baseline",
+                case.id
+            );
+            row.check().wrap_err_with(|| format!("case {}", case.id))?;
+        }
+        ensure!(
+            self.rows.len() == self.panel.cases().len(),
+            "a row is for no case of the panel"
+        );
+        for list in lists {
+            let row = self
+                .options
+                .get(&list.id)
+                .ok_or_else(|| eyre!("option list {} has no row", list.id))?;
+            row.check(list, &self.panel.tlc, &self.panel.baseline.version)
+                .wrap_err_with(|| format!("option list {}", list.id))?;
+            ensure!(
+                !self.rows.contains_key(&list.id),
+                "{} names a case and an option list",
+                list.id
+            );
+        }
+        ensure!(
+            self.options.len() == lists.len(),
+            "a row is for no option list"
+        );
+        Ok(())
+    }
+
+    /// The digest that ties evidence to this record
+    pub fn digest(&self) -> Result<Sha256Digest> {
+        let rows: Vec<_> = self.rows.values().collect();
+        let options: Vec<_> = self.options.values().collect();
+        Ok(sha256(&serde_json::to_vec(&(rows, options))?))
+    }
+}
+
+/// The command lines of `options.toml`
+pub(super) fn option_lists(root: &Path) -> Result<Vec<List>> {
+    let path = root.join(DIR).join("options.toml");
+    let text = fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    let lists: Lists =
+        toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?;
+    let mut ids = BTreeSet::new();
+    for list in &lists.runs {
+        ensure!(ids.insert(&list.id), "{} is listed twice", list.id);
+    }
+    Ok(lists.runs)
+}
+
+/// The rows of `dir`, each in the file its id names
+fn read_rows<T: DeserializeOwned>(
+    dir: &Path,
+    id: impl Fn(&T) -> &CaseId,
+) -> Result<BTreeMap<CaseId, T>> {
+    let mut rows = BTreeMap::new();
+    for entry in fs::read_dir(dir).wrap_err_with(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let row: T = serde_json::from_str(&fs::read_to_string(&path)?)
+            .wrap_err_with(|| format!("parsing {}", path.display()))?;
+        let id = id(&row).clone();
+        ensure!(
+            path.file_name().and_then(|s| s.to_str()) == Some(id.file().as_str()),
+            "{} holds row {id}",
+            path.display()
+        );
+        rows.insert(id, row);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> Sha256Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Sha256Digest::from_hasher(hasher)
+}
+
+/// The files a case loads, by name, all from the spec's directory
+pub(super) struct Inputs(BTreeMap<String, Vec<u8>>);
+
+/// Reads the spec, the cfg and every module beside them whose name one of them mentions
+pub(super) fn inputs(root: &Path, case: &Case) -> Result<Inputs> {
+    inputs_naming(root, case, &[])
+}
+
+/// The same, with the modules `words` mention
+pub(super) fn inputs_naming(root: &Path, case: &Case, words: &[String]) -> Result<Inputs> {
+    ensure!(
+        case.spec
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "{}: {} is not a path inside the repository",
+        case.id,
+        case.spec.display()
+    );
+    let spec = root.join(&case.spec);
+    let dir = spec.parent().ok_or_else(|| eyre!("no spec directory"))?;
+    let module = spec
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| eyre!("{}: no module name", case.id))?;
+    let read = |name: &str| {
+        let path = dir.join(name);
+        fs::read(&path).wrap_err_with(|| format!("{}: reading {}", case.id, path.display()))
+    };
+    let cfg = format!("{}.cfg", case.cfg);
+    let mut files = BTreeMap::from([(cfg.clone(), read(&cfg)?)]);
+    let mentioned = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|word| !word.is_empty() && dir.join(format!("{word}.tla")).is_file())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut open = vec![module.to_owned()];
+    open.extend(words.iter().flat_map(|text| mentioned(text)));
+    while let Some(module) = open.pop() {
+        let name = format!("{module}.tla");
+        if files.contains_key(&name) {
+            continue;
+        }
+        let bytes = read(&name)?;
+        open.extend(mentioned(&String::from_utf8_lossy(&bytes)));
+        files.insert(name, bytes);
+    }
+    Ok(Inputs(files))
+}
+
+impl Inputs {
+    pub fn digests(&self) -> BTreeMap<String, Sha256Digest> {
+        self.0
+            .iter()
+            .map(|(name, bytes)| (name.clone(), sha256(bytes)))
+            .collect()
+    }
+
+    pub fn holds(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Whether the model may draw values at random, with an operator of `TLC` or `Randomization`
+    pub fn draw_values(&self) -> bool {
+        const DRAWS: &[u8] = b"Random";
+        (self.0.values()).any(|text| text.windows(DRAWS.len()).any(|word| word == DRAWS))
+    }
+
+    /// Writes a private copy, since runs leave files beside the spec
+    pub fn write(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        for (name, bytes) in &self.0 {
+            fs::write(dir.join(name), bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Case {
+    /// The documented soundness bug that makes TLC's answer to this search wrong
+    pub fn tlc_bug(&self, search: Search) -> Option<TlcBug> {
+        let cfg = self.spec.with_file_name(format!("{}.cfg", self.cfg));
+        let bug = documented_bug(BugSource::RegressManifest, cfg.to_str()?)
+            .or_else(|| documented_bug(BugSource::IntegrationTest, &self.cfg))?;
+        let walks = matches!(search, Search::Simulate | Search::Generate);
+        let affected = match bug {
+            // a walk visits states, not the graph of views or orbits
+            TlcBug::SymmetryLiveness | TlcBug::ViewLiveness => !walks,
+            TlcBug::SimulationInitialProperty => walks,
+            TlcBug::LazyExcept
+            | TlcBug::UnicodeFingerprint
+            | TlcBug::TemporalDnfLimit
+            | TlcBug::NonPermutationSymmetry => true,
+        };
+        affected.then_some(bug)
+    }
+
+    pub fn module(&self) -> Result<&str> {
+        self.spec
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| eyre!("{}: no module name", self.id))
+    }
+}

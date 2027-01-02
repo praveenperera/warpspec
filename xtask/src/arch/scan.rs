@@ -93,7 +93,7 @@ impl Omit {
 
 /// The file a `mod name;` declared with `attrs` loads, where `decl_dir` is the declaring
 /// file's directory and `child_dir` the directory its submodules live in
-pub(super) fn mod_file(
+pub(crate) fn mod_file(
     attrs: &[Attribute],
     name: &str,
     decl_dir: &Path,
@@ -122,7 +122,7 @@ pub(super) fn mod_file(
 }
 
 /// The directory the submodules of the file at `path` live in
-pub(super) fn child_dir_of(path: &Path, is_root: bool) -> PathBuf {
+pub(crate) fn child_dir_of(path: &Path, is_root: bool) -> PathBuf {
     let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if is_root || stem == "mod" {
