@@ -1177,5 +1177,6 @@ pub fn generated_claim<M: Registry>(
     if model != request.installed_model() {
         color_eyre::eyre::bail!("request does not identify the installed model");
     }
+    let model = M::name_of(model);
     M::with(model, generated::ClaimSearch { model, request, storage })??.encode()
 }
