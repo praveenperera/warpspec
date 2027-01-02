@@ -265,6 +265,18 @@ impl<'a> Spec<'a> {
         result
     }
 
+    /// Whether evaluating `name` here gives what every earlier evaluation in the walk of Next gave.
+    /// TLC reads the value it kept in the state a composition's first action leads to, where that
+    /// state is the one it started from
+    pub(super) fn reads_as_before(
+        &self,
+        name: NameId,
+        effects: EffectSummary,
+        st: &St<'a>,
+    ) -> bool {
+        self.reads_alike(self.evaluations.of(name), effects, false, st)
+    }
+
     /// Whether evaluating a name again gives the value TLC may have kept: it only reads, from a
     /// state of the same level, and no register changed since. Init's level depends on what
     /// evaluates it

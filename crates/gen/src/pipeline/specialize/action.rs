@@ -1129,14 +1129,18 @@ impl<'a> Spec<'a> {
             return self.act(arg.expr, &arg.env, k, st);
         }
         // the formula requires a Boolean even when the first use accepted any value
-        let Some(result) = at.and_then(|f| f.id()).and_then(|frame| {
+        let frame = at.and_then(|f| f.id());
+        let effects = self.effects_of(arg.expr, &arg.env);
+        let Some(result) = frame.and_then(|frame| {
             self.cached_local(frame, slot.idx, &st, Demand::Value)
-                .or_else(|| match self.effects_of(arg.expr, &arg.env).any() {
+                .or_else(|| match effects.any() {
                     true => self.kept_name((frame, slot.idx), &st),
                     false => None,
                 })
         }) else {
-            if self.repeatable_guard(arg.expr, &arg.env, &st)? {
+            let alike = !effects.any()
+                || frame.is_some_and(|f| self.reads_as_before((f, slot.idx), effects, &st));
+            if alike && self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);
             }
             return LazyArgument::uncertain();
