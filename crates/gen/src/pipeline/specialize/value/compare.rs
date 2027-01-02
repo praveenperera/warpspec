@@ -1,20 +1,24 @@
 //! Equality, order and inclusion of two values
 
+use std::collections::VecDeque;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
-use super::super::sets::TupleWidth;
+use super::super::sets::{TupleWidth, ranked_fields};
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
 use super::build::{all_static, module_set};
-use crate::pipeline::analysis::{FuncKind, GraphKeys};
+use crate::pipeline::analysis::{FuncKind, GraphKeys, LazyParts};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
 use crate::pipeline::types::{DeclineReason, TrapReason};
+
+/// A part of a lazy set: its value, and the expression and scope that gave it
+type Part<'a> = (CoreVal, &'a Expr, Env<'a>);
 
 /// TLC's error where no member of a `CHOOSE`'s set satisfies its predicate, the empty set
 /// included
@@ -104,14 +108,15 @@ impl<'a> Spec<'a> {
         Ok(Comparison::Value(value))
     }
 
+    /// Whether `item` equals `x`, TLC asking `item`
     pub(in crate::pipeline::specialize) fn compare_value(
         &mut self,
-        x: CoreVal,
         item: Comparison,
+        x: CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         match item {
-            Comparison::Value(y) => self.eq(x, y, id),
+            Comparison::Value(y) => self.eq(y, x, id),
             Comparison::ModuleSet
                 if sorts::of(&x) == Sort::Model
                     && model_member(&x, self.types.typed()) == Some(false) =>
@@ -191,10 +196,10 @@ impl<'a> Spec<'a> {
         if module_set(b) && !module_set(a) {
             let x = self.value(a, env, st)?;
             let item = self.comparison_value(b, env, st)?;
-            return self.compare_value(x, item, id);
+            return self.compare_value(item, x, id);
         }
-        if let Some(bases) = self.power_bases([a, b], env, st) {
-            return self.equal_powersets(bases, st, id);
+        if let Some(equal) = self.equal_by_parts([a, b], env, st, id)? {
+            return Ok(equal);
         }
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
@@ -223,16 +228,142 @@ impl<'a> Spec<'a> {
         })
     }
 
-    fn equal_powersets(
+    /// Whether `a` and `b` are equal where TLC keeps both as lazy sets of one class. It compares
+    /// two powersets by what they are powersets of, which neither has to be a set, and any other
+    /// two by whether each is empty and then part by part
+    fn equal_by_parts(
         &mut self,
-        [x, y]: [(&'a Expr, Env<'a>); 2],
+        sides: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let [a, b] = sides.map(|e| self.inspected(e, env, st).lazy_parts());
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(None);
+        };
+        // the sets TLC tests for being empty, in order, and the pairs it then compares
+        let (tested, pairs) = match (a, b) {
+            (LazyParts::Subset(a), LazyParts::Subset(b)) => {
+                let [x, y] = [self.lazy_part(a, st)?, self.lazy_part(b, st)?];
+                self.compared(&sorts::of(&x.0), &sorts::of(&y.0), id, |_| false)?;
+                return self.equal_parts([x, y], st, id).map(Some);
+            }
+            (LazyParts::Functions(a), LazyParts::Functions(b)) => {
+                let ([d, r], [e, s]) = (a, b);
+                let [d, r] = [self.lazy_part(d, st)?, self.lazy_part(r, st)?];
+                let [e, s] = [self.lazy_part(e, st)?, self.lazy_part(s, st)?];
+                let tested = vec![
+                    [vec![d.0.clone()], vec![e.0.clone()]],
+                    [vec![r.0.clone()], vec![s.0.clone()]],
+                ];
+                (tested, Some(vec![[d, e], [r, s]]))
+            }
+            (LazyParts::Tuples(a), LazyParts::Tuples(b)) => {
+                let a = self.lazy_parts(a, st)?;
+                let b = self.lazy_parts(b, st)?;
+                let tested = vec![[&a, &b].map(|xs| xs.iter().map(|x| x.0.clone()).collect())];
+                let pairs = (a.len() == b.len())
+                    .then(|| a.into_iter().zip(b).map(|(a, b)| [a, b]).collect());
+                (tested, pairs)
+            }
+            (LazyParts::Records(a), LazyParts::Records(b)) => {
+                let mut sides = Vec::with_capacity(2);
+                for fields in [a, b] {
+                    let (names, sets): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                    let names = (names.into_iter())
+                        .map(|n| self.ranked_name(self.input.program.names.text(n)))
+                        .collect::<R<Vec<_>>>()?;
+                    let sets = self.lazy_parts(sets, st)?;
+                    sides.push(ranked_fields(names.into_iter().zip(sets).collect())?);
+                }
+                let tested = vec![[0, 1].map(|i: usize| {
+                    sides[i]
+                        .iter()
+                        .map(|(_, x)| x.0.clone())
+                        .collect::<Vec<_>>()
+                })];
+                let names = |i: usize| sides[i].iter().map(|(n, _)| n);
+                let pairs = names(0).eq(names(1)).then(|| {
+                    (sides[0].iter().zip(sides[1].iter()))
+                        .map(|((_, a), (_, b))| [a.clone(), b.clone()])
+                        .collect()
+                });
+                (tested, pairs)
+            }
+            (
+                LazyParts::Subset(_)
+                | LazyParts::Functions(_)
+                | LazyParts::Tuples(_)
+                | LazyParts::Records(_),
+                _,
+            ) => return Ok(None),
+        };
+        self.by_parts(tested.into(), pairs, st, id).map(Some)
+    }
+
+    /// The first set of `tested` that is empty on one side decides, and then the `pairs`, none
+    /// where the sides have different parts
+    fn by_parts(
+        &mut self,
+        mut tested: VecDeque<[Vec<CoreVal>; 2]>,
+        pairs: Option<Vec<[Part<'a>; 2]>>,
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let x = self.value(x.0, &x.1, st)?;
-        let y = self.value(y.0, &y.1, st)?;
-        self.compared(&sorts::of(&x), &sorts::of(&y), id, |_| false)?;
-        self.eq(x, y, id)
+        if let Some([a, b]) = tested.pop_front() {
+            let a = self.any_empty(a, id)?;
+            let b = self.any_empty(b, id)?;
+            let other = b.clone();
+            return self.cond(
+                a,
+                |_| Ok(b),
+                |s| {
+                    let differ = s.bool(false);
+                    s.cond(other, |_| Ok(differ), |s| s.by_parts(tested, pairs, st, id))
+                },
+            );
+        }
+        let mut equal = self.bool(pairs.is_some());
+        for pair in pairs.into_iter().flatten() {
+            equal = self.short(true, equal, |s| s.equal_parts(pair, st, id))?;
+        }
+        Ok(equal)
+    }
+
+    /// Whether one of `sets` has no member, tested left to right
+    fn any_empty(&mut self, sets: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {
+        let none = self.tree.set(Vec::new());
+        let none = CoreVal::Static(self.op(none, id)?);
+        let mut found = self.bool(false);
+        for set in sets {
+            if let CoreVal::Static(c) = &set
+                && let Some(xs) = members(c)
+            {
+                let empty = self.bool(xs.is_empty());
+                found = self.short(false, found, |_| Ok(empty))?;
+                continue;
+            }
+            if !matches!(sorts::of(&set), Sort::Set(_)) || !self.always_sorted(&set) {
+                return unsupported("a lazy set over a part that may be no set TLC can sort");
+            }
+            let none = none.clone();
+            found = self.short(false, found, |s| s.eq(set, none, id))?;
+        }
+        Ok(found)
+    }
+
+    fn lazy_part(&mut self, (e, env): (&'a Expr, Env<'a>), st: &St) -> R<Part<'a>> {
+        Ok((self.value(e, &env, st)?, e, env))
+    }
+
+    fn lazy_parts(&mut self, parts: Vec<(&'a Expr, Env<'a>)>, st: &St) -> R<Vec<Part<'a>>> {
+        parts.into_iter().map(|p| self.lazy_part(p, st)).collect()
+    }
+
+    fn equal_parts(&mut self, [a, b]: [Part<'a>; 2], st: &St, id: Option<ExprId>) -> R<CoreVal> {
+        let held = [&a, &b].map(|(_, e, env)| self.held(st, e, env));
+        self.holding_all(held, |s| s.eq(a.0, b.0, id))
     }
 
     /// The function `c`, built once the other operand `b` is evaluated, and that operand
@@ -266,43 +397,13 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        if sorts::of(&y).is_function() && self.func_kind(st, a, env) == FuncKind::Record {
-            match self.func_kind(st, b, env).converts_empty_to_record() {
-                Some(true) => {}
-                converts => match self.empty_function(&y) {
-                    Some(false) => {}
-                    Some(true) if converts == Some(false) => {
-                        return self.fail(
-                            FaultCause::EvalError,
-                            "Cannot compare a record with an interval function".into(),
-                            id,
-                        );
-                    }
-                    _ => {
-                        return mixed(
-                            id,
-                            "record comparison with a possibly empty interval function".into(),
-                        );
-                    }
-                },
-            }
-        }
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
             s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)
         })?;
-        self.eq(x, y, id)
-    }
-
-    /// What `SUBSET x` and `SUBSET y` are powersets of. TLC compares two powersets by these
-    /// alone, so neither has to be a set
-    fn power_bases(
-        &mut self,
-        sides: [&'a Expr; 2],
-        env: &Env<'a>,
-        st: &St,
-    ) -> Option<[(&'a Expr, Env<'a>); 2]> {
-        let [a, b] = sides.map(|e| self.inspected(e, env, st).power_base());
-        Some([a?, b?])
+        if comparable(&sorts::of(&x), &sorts::of(&y), self.types) {
+            return self.eq(x, y, id);
+        }
+        self.holding([a, b], env, st, |s| s.eq(x, y, id))
     }
 
     /// TLC's `a = b`
@@ -313,7 +414,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let equal = self.op(self.tree.eq(x, y), id)?;
+            let equal = self.op(canon::eq(&self.told(), x, y), id)?;
             return Ok(self.bool(equal));
         }
         match self.compares(&a, &b) {
@@ -325,7 +426,7 @@ impl<'a> Spec<'a> {
                     && !comparable(&sorts::of(&a), &sorts::of(&b), self.types)
                     && !self.same_register(&a, &b)
                 {
-                    return self.on_arena(ArenaOp::Eq, [a, b], id);
+                    return self.whole_eq([a, b], id);
                 }
             }
             Compared::Unknown => {
@@ -352,7 +453,7 @@ impl<'a> Spec<'a> {
                         );
                     }
                     if !self.same_register(&a, &b) {
-                        return self.on_arena(ArenaOp::Eq, [a, b], id);
+                        return self.whole_eq([a, b], id);
                     }
                 }
             }
@@ -388,6 +489,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => return self.eq(a, b, id),
             },
@@ -439,7 +541,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(a), CoreVal::Static(b)) = (&x, &set) {
-            let r = ops::mem::<_, OpError>(self.tree, a, b);
+            let r = ops::mem::<_, OpError>(&self.told(), a, b);
             let r = self.op(r, id)?;
             return Ok(self.bool(r));
         }
@@ -477,7 +579,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let r = ops::is_subseteq::<_, OpError>(self.tree, x, y);
+            let r = ops::is_subseteq::<_, OpError>(&self.told(), x, y);
             let r = self.op(r, id)?;
             return Ok(self.bool(r));
         }
@@ -574,6 +676,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => self.fail(

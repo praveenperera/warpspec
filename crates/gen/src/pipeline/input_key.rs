@@ -272,7 +272,7 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
                 self.tag(4);
                 self.canon_name(name);
             }
-            Node::Set(xs) => {
+            Node::Set(xs) | Node::Unsorted(xs) => {
                 self.tag(5);
                 self.list(xs, Self::canon_value);
             }

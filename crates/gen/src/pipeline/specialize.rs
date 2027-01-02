@@ -67,7 +67,7 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
+use warpspec_value::canon::{AdmissionError, CanonValue, Held, Node, Read, Reader, Tree};
 
 use super::admission::order_sensitive;
 use super::analysis;
@@ -357,9 +357,11 @@ pub(crate) struct Spec<'a> {
     depth: u32,
     types: ModelTypes,
     /// Every model value a run may name, none where some constant has no canonical form
-    models: Option<CanonValue>,
+    models: Option<Rc<[CanonValue]>>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// Which classes TLC may hold the functions of the values compared now in
+    functions: Held,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -435,7 +437,11 @@ impl<'a> Spec<'a> {
             loops: 0,
             depth: 0,
             unlisted: false,
-            types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
+            functions: Held::ANY,
+            types: ModelTypes::of(
+                models.as_deref(),
+                input.names.iter().chain(input.made_models),
+            ),
             models,
             regs: None,
             int_registers: BTreeSet::new(),

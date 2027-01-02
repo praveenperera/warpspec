@@ -62,10 +62,32 @@ impl SortId {
     pub const UNTYPED_MODEL: SortId = SortId(6);
     /// Integers mixed with untyped model values
     pub const INT_OR_MODEL: SortId = SortId(7);
+    /// Members or keys that TLC compares with each other though their sorts do not join, such
+    /// as `<<1, "a">>` and `<<2, TRUE>>`
+    pub const MIXED: SortId = SortId(8 | SortId::UNPROVEN);
+    /// Members that no sort of TLC's gets through, such as `1` and `"a"`
+    pub const UNSORTED: SortId = SortId(9 | SortId::UNPROVEN | SortId::HOLDS_UNSORTED);
+    /// A set of [`SortId::UNSORTED`] members ([`super::Node::Unsorted`])
+    pub const UNSORTED_SET: SortId = SortId(10 | SortId::UNPROVEN | SortId::HOLDS_UNSORTED);
 
-    /// The id's index in its table, for a store that keeps it beside each value
-    pub fn raw(self) -> u32 {
-        self.0
+    /// The bit of a sort that [`SortId::MIXED`] or [`SortId::UNSORTED`] is part of: two values
+    /// of one such sort may still not compare, so it joins with no sort
+    const UNPROVEN: u32 = 1 << 31;
+    /// The bit of a sort that [`SortId::UNSORTED`] is part of: TLC fails to compare even a
+    /// value with itself when it reaches such a set
+    const HOLDS_UNSORTED: u32 = 1 << 30;
+
+    fn index(self) -> usize {
+        (self.0 & !(SortId::UNPROVEN | SortId::HOLDS_UNSORTED)) as usize
+    }
+
+    /// Whether the value is or holds a set TLC cannot sort
+    pub fn holds_unsorted(self) -> bool {
+        self.0 & SortId::HOLDS_UNSORTED != 0
+    }
+
+    fn unproven(self) -> bool {
+        self.0 & SortId::UNPROVEN != 0
     }
 }
 
@@ -78,6 +100,10 @@ pub enum Sort {
     UntypedModel,
     /// Integers mixed with untyped model values
     IntOrModel,
+    /// Values of sorts that do not join, which their collection compared pair by pair
+    Mixed,
+    /// The members of a set TLC cannot sort
+    Unsorted,
     Bool,
     Int,
     Str,
@@ -87,6 +113,32 @@ pub enum Sort {
     Set(SortId),
     /// Functions: sequences, records and other functions
     Fcn(FcnSort),
+}
+
+impl Sort {
+    /// The [`SortId::UNPROVEN`] and [`SortId::HOLDS_UNSORTED`] bits of the sort: its parts'
+    fn bits(&self) -> u32 {
+        let of = |s: &SortId| s.0 & (SortId::UNPROVEN | SortId::HOLDS_UNSORTED);
+        let row = |r: &Row| r.head.iter().fold(of(&r.rest), |bits, s| bits | of(s));
+        match self {
+            Sort::Mixed => of(&SortId::MIXED),
+            Sort::Unsorted => of(&SortId::UNSORTED),
+            Sort::Never
+            | Sort::UntypedModel
+            | Sort::IntOrModel
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model(_) => 0,
+            Sort::Set(elem) => of(elem),
+            Sort::Fcn(f) => match &f.class {
+                FcnClass::Empty => 0,
+                FcnClass::Tuples(xs) => xs.iter().fold(0, |bits, (_, r)| bits | row(r)),
+                FcnClass::Records(xs) => xs.iter().fold(0, |bits, (_, r)| bits | row(r)),
+                FcnClass::Funs(xs) => xs.iter().fold(0, |bits, (_, k, r)| bits | of(k) | row(r)),
+            },
+        }
+    }
 }
 
 /// The sort of a collection of functions
@@ -187,6 +239,9 @@ impl Sorts {
             (SortId::EMPTY_SET, Sort::Set(SortId::NEVER)),
             (SortId::UNTYPED_MODEL, Sort::UntypedModel),
             (SortId::INT_OR_MODEL, Sort::IntOrModel),
+            (SortId::MIXED, Sort::Mixed),
+            (SortId::UNSORTED, Sort::Unsorted),
+            (SortId::UNSORTED_SET, Sort::Set(SortId::UNSORTED)),
         ] {
             assert_eq!(t.intern(s), want, "the fixed sorts take their ids in order");
         }
@@ -209,7 +264,7 @@ impl Sorts {
     ///
     /// When the id is not one of this table's
     pub fn get(&self, id: SortId) -> Sort {
-        self.read().sorts[id.0 as usize].clone()
+        self.read().sorts[id.index()].clone()
     }
 
     /// How many sorts the table holds
@@ -285,7 +340,7 @@ impl Sorts {
     pub fn elem(&self, set: SortId) -> Option<SortId> {
         match set {
             SortId::EMPTY_SET => Some(SortId::NEVER),
-            _ => match &self.read().sorts[set.0 as usize] {
+            _ => match &self.read().sorts[set.index()] {
                 Sort::Set(e) => Some(*e),
                 _ => None,
             },
@@ -295,7 +350,7 @@ impl Sorts {
     /// The sort of the keys of one function of sort `fun` other than a tuple or record, or
     /// `None` when it is no such sort
     pub fn fun_key(&self, fun: SortId) -> Option<SortId> {
-        match &self.read().sorts[fun.0 as usize] {
+        match &self.read().sorts[fun.index()] {
             Sort::Fcn(FcnSort {
                 class: FcnClass::Funs(by_size),
                 ..
@@ -310,6 +365,9 @@ impl Sorts {
         if let Some(j) = fast_join(a, b) {
             return Some(j);
         }
+        if a.unproven() || b.unproven() {
+            return None;
+        }
         let key = (a.min(b), a.max(b));
         if let Some(&j) = self.read().joins.get(&key) {
             return j;
@@ -320,30 +378,6 @@ impl Sorts {
     /// Whether values of sorts `a` and `b` are comparable
     pub fn compatible(&self, a: SortId, b: SortId) -> bool {
         self.join(a, b).is_some()
-    }
-
-    /// Whether TLC fails comparing a value of sort `a` with one of sort `b` whichever is the
-    /// receiver: they are of two kinds and one is a Boolean, integer or string. TLC's classes
-    /// for those compare only within their kind, and its sets and functions convert neither,
-    /// so `1 = "a"`, `"a" = 1`, `{} = 0` and `<<>> = 0` all fail. A model value keeps the
-    /// pair open, as a typed one's comparison depends on its letter
-    pub fn clash(&self, a: SortId, b: SortId) -> bool {
-        /// The kind TLC's class of a value of this sort has, none for a model value
-        fn kind(s: &Sort) -> Option<u8> {
-            match s {
-                Sort::Never | Sort::UntypedModel | Sort::IntOrModel | Sort::Model(_) => None,
-                Sort::Bool => Some(0),
-                Sort::Int => Some(1),
-                Sort::Str => Some(2),
-                Sort::Set(_) => Some(3),
-                Sort::Fcn(_) => Some(4),
-            }
-        }
-        let t = self.read();
-        match (kind(&t.sorts[a.0 as usize]), kind(&t.sorts[b.0 as usize])) {
-            (Some(x), Some(y)) => x != y && x.min(y) <= 2,
-            _ => false,
-        }
     }
 
     /// The join of every sort in `sorts`, or `None` when two of them do not join
@@ -358,13 +392,17 @@ impl Sorts {
 
 /// Joins that depend only on fixed sort ids and need no table lookup
 fn fast_join(a: SortId, b: SortId) -> Option<SortId> {
-    if a == b || b == SortId::NEVER {
+    if b == SortId::NEVER {
         return Some(a);
     }
     if a == SortId::NEVER {
         return Some(b);
     }
+    if a == b {
+        return (!a.unproven()).then_some(a);
+    }
     match (a, b) {
+        _ if a.unproven() || b.unproven() => None,
         (SortId::INT, SortId::UNTYPED_MODEL | SortId::INT_OR_MODEL)
         | (SortId::UNTYPED_MODEL | SortId::INT_OR_MODEL, SortId::INT)
         | (SortId::UNTYPED_MODEL, SortId::INT_OR_MODEL)
@@ -384,7 +422,11 @@ impl Table {
         if let Some(&id) = self.ids.get(&sort) {
             return id;
         }
-        let id = SortId(u32::try_from(self.sorts.len()).expect("fewer than 2^32 sorts"));
+        let index = u32::try_from(self.sorts.len())
+            .ok()
+            .filter(|i| i & (SortId::UNPROVEN | SortId::HOLDS_UNSORTED) == 0)
+            .expect("fewer than 2^30 sorts");
+        let id = SortId(index | sort.bits());
         self.sorts.push(sort.clone());
         self.ids.insert(sort, id);
         id
@@ -394,14 +436,14 @@ impl Table {
         if let Some(j) = fast_join(a, b) {
             return Some(j);
         }
+        if a.unproven() || b.unproven() {
+            return None;
+        }
         let key = (a.min(b), a.max(b));
         if let Some(&j) = self.joins.get(&key) {
             return j;
         }
-        let (x, y) = (
-            self.sorts[a.0 as usize].clone(),
-            self.sorts[b.0 as usize].clone(),
-        );
+        let (x, y) = (self.sorts[a.index()].clone(), self.sorts[b.index()].clone());
         let joined = match (x, y) {
             (Sort::Set(p), Sort::Set(q)) => self.join(p, q).map(|e| self.intern(Sort::Set(e))),
             (Sort::Fcn(f), Sort::Fcn(g)) => self.join_fcn(f, g).map(|s| self.intern(Sort::Fcn(s))),

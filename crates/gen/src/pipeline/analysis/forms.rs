@@ -33,8 +33,8 @@ use super::effects::EffectFacts;
 pub(crate) use class::{SetClass, UnionOrder};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
-pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
+pub(super) use variables::{disorders, variables};
 
 /// How many names and calls a form is followed through
 const DEPTH: u32 = 32;
@@ -55,7 +55,12 @@ pub(crate) enum SetForm<'a, F> {
     /// `STRING`
     Strings,
     /// `lo..hi`
-    Interval(&'a Expr, &'a Expr, F),
+    Interval {
+        whole: &'a Expr,
+        lo: &'a Expr,
+        hi: &'a Expr,
+        frames: F,
+    },
     /// `Seq(base)`
     Sequences(Box<SetForm<'a, F>>),
     /// `SUBSET base`
@@ -93,11 +98,23 @@ pub(crate) enum SetForm<'a, F> {
     },
 }
 
+/// The parts of a lazy set. TLC compares two of one class by these alone
+pub(crate) enum LazyParts<T> {
+    /// A `SubsetValue`
+    Subset(T),
+    /// A `SetOfFcnsValue`, its domain and range
+    Functions([T; 2]),
+    /// A `SetOfTuplesValue`
+    Tuples(Vec<T>),
+    /// A `SetOfRcdsValue`, its fields as written
+    Records(Vec<(warpspec_sema::hir::Name, T)>),
+}
+
 impl<'a, F> SetForm<'a, F> {
     /// Whether testing membership in this form may enter a powerset or an opaque non-reducible set
     pub(crate) fn tests_subsets(&self) -> bool {
         match self {
-            Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
+            Self::Nat | Self::Int | Self::Strings | Self::Interval { .. } => false,
             Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
             Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
@@ -112,15 +129,51 @@ impl<'a, F> SetForm<'a, F> {
         }
     }
 
-    /// The expression this is the powerset of the value of
-    pub(crate) fn power_base(self) -> Option<(&'a Expr, F)> {
+    /// The parts TLC keeps this set by, where it keeps it lazily as a set of its own class and
+    /// each part is a value
+    pub(crate) fn lazy_parts(self) -> Option<LazyParts<(&'a Expr, F)>> {
+        let value = |form: Self| match form {
+            Self::Value { expr, frames, .. } => Some((expr, frames)),
+            Self::Interval { whole, frames, .. } => Some((whole, frames)),
+            Self::Sourced(_)
+            | Self::SharedDomain
+            | Self::Nat
+            | Self::Int
+            | Self::Strings
+            | Self::Sequences(_)
+            | Self::Subset(_)
+            | Self::FuncSet(..)
+            | Self::RecordSet(_)
+            | Self::Product(_)
+            | Self::Union { .. }
+            | Self::Intersect(..)
+            | Self::Difference(..)
+            | Self::Filter { .. }
+            | Self::BigUnionProduct { .. } => None,
+        };
         match self {
-            Self::Sourced(inner) => inner.power_base(),
-            Self::Subset(base) => match *base {
-                Self::Value { expr, frames, .. } => Some((expr, frames)),
-                _ => None,
-            },
-            _ => None,
+            Self::Sourced(inner) => inner.lazy_parts(),
+            Self::Subset(base) => value(*base).map(LazyParts::Subset),
+            Self::FuncSet(d, r) => Some(LazyParts::Functions([value(*d)?, value(*r)?])),
+            Self::Product(parts) => (parts.into_iter().map(value))
+                .collect::<Option<_>>()
+                .map(LazyParts::Tuples),
+            Self::RecordSet(fields) => (fields.into_iter())
+                .map(|(name, form)| Some((name, value(form)?)))
+                .collect::<Option<_>>()
+                .map(LazyParts::Records),
+            Self::SharedDomain
+            | Self::Nat
+            | Self::Int
+            | Self::Strings
+            | Self::Interval { .. }
+            | Self::Sequences(_)
+            | Self::Union { .. }
+            | Self::Intersect(..)
+            | Self::Difference(..)
+            | Self::Filter { .. }
+            | Self::BigUnionProduct { .. }
+            | Self::Value { .. } => None,
         }
     }
 
@@ -128,7 +181,7 @@ impl<'a, F> SetForm<'a, F> {
     pub(crate) fn for_each_frame(&self, f: &mut impl FnMut(&F)) {
         match self {
             Self::SharedDomain | Self::Nat | Self::Int | Self::Strings => {}
-            Self::Interval(_, _, frames)
+            Self::Interval { frames, .. }
             | Self::BigUnionProduct { frames, .. }
             | Self::Value { frames, .. } => f(frames),
             Self::Sequences(inner) | Self::Subset(inner) | Self::Sourced(inner) => {
@@ -178,8 +231,8 @@ pub(crate) enum LazyForm {
 /// One EXCEPT clause and the function TLC selects from before it binds `@`
 #[derive(Clone, Copy)]
 pub(crate) struct ExceptUpdate<'a> {
-    base: &'a Expr,
-    earlier: &'a [(Vec<PathEl>, Expr)],
+    pub(crate) base: &'a Expr,
+    pub(crate) earlier: &'a [(Vec<PathEl>, Expr)],
     pub(crate) path: &'a [PathEl],
     pub(crate) value: &'a Expr,
 }
@@ -253,6 +306,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         self.origin(slot)
     }
+    /// [`ShapeFrames::origin`], for a question only a value without functions settles
+    fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        self.origin(slot)
+    }
     /// How TLC represents the function `slot` was given, where evaluating it proved that
     fn func_kind(&self, _slot: LocalSlot) -> Option<FuncKind> {
         None
@@ -316,9 +373,26 @@ enum Asked {
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set), regardless of
     /// tuples or functions inside
     EnumSets,
+    /// TLC holds no function in it, in a key or in an entry, in this class
+    Without(HeldClass),
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
+}
+
+/// A class TLC may hold a function in, which the values do not tell from another
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldClass {
+    /// A `RecordValue`
+    Record,
+    /// An `FcnRcdValue` on strings
+    OnStrings,
+    /// An `FcnRcdValue` on `1..n`
+    OnIndices,
+    /// A `TupleValue`
+    Tuple,
+    /// An `FcnRcdValue` on a domain that is no interval, and is empty or has an integer
+    OnList,
 }
 
 /// What the assignments of the search say of each variable, or of a single witness value
@@ -337,6 +411,13 @@ pub(crate) struct VarForms<T = Holders> {
     records: T,
     enum_sets: T,
     non_interval: T,
+    no_record: T,
+    not_on_strings: T,
+    not_on_indices: T,
+    no_tuple: T,
+    not_on_list: T,
+    /// Whether a function may hold its keys out of order
+    disorders: bool,
 }
 
 impl<T> VarForms<T> {
@@ -355,6 +436,12 @@ impl<T> VarForms<T> {
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
+            no_record: f(Asked::Without(HeldClass::Record)),
+            not_on_strings: f(Asked::Without(HeldClass::OnStrings)),
+            not_on_indices: f(Asked::Without(HeldClass::OnIndices)),
+            no_tuple: f(Asked::Without(HeldClass::Tuple)),
+            not_on_list: f(Asked::Without(HeldClass::OnList)),
+            disorders: true,
         }
     }
 
@@ -373,6 +460,11 @@ impl<T> VarForms<T> {
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
+            Asked::Without(HeldClass::Record) => &self.no_record,
+            Asked::Without(HeldClass::OnStrings) => &self.not_on_strings,
+            Asked::Without(HeldClass::OnIndices) => &self.not_on_indices,
+            Asked::Without(HeldClass::Tuple) => &self.no_tuple,
+            Asked::Without(HeldClass::OnList) => &self.not_on_list,
         }
     }
 }
@@ -799,9 +891,12 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::Nat, args) if args.is_empty() => SetForm::Nat,
             ExprKind::Builtin(B::IntSet, args) if args.is_empty() => SetForm::Int,
             ExprKind::Builtin(B::Strings, args) if args.is_empty() => SetForm::Strings,
-            ExprKind::Builtin(B::Range, args) if args.len() == 2 => {
-                SetForm::Interval(&args[0], &args[1], frames.clone())
-            }
+            ExprKind::Builtin(B::Range, args) if args.len() == 2 => SetForm::Interval {
+                whole: e,
+                lo: &args[0],
+                hi: &args[1],
+                frames: frames.clone(),
+            },
             ExprKind::Builtin(B::Seq, args) if args.len() == 1 => {
                 let inner = self.inspect(&args[0], effects, frames, false, next);
                 SetForm::Sequences(Box::new(inner))
@@ -887,6 +982,14 @@ impl<'a, 'v> Forms<'a, 'v> {
                 value(e, frames.clone())
             }
             ExprKind::Builtin(B::BigUnion, args) if args.len() == 1 => {
+                let class = self.class(e, frames, next);
+                if class.reduces() == Some(true) {
+                    return SetForm::Value {
+                        expr: e,
+                        frames: frames.clone(),
+                        class,
+                    };
+                }
                 if let Some((arg, arg_env)) =
                     unwrap_set(self.input, self.vars, effects, &args[0], frames)
                 {

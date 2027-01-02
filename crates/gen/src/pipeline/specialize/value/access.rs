@@ -25,6 +25,18 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 /// the run
 pub(in crate::pipeline::specialize) const SEQ_ROOM: u32 = 64;
 
+/// The room a sequence built element by element takes
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::pipeline::specialize) enum Room {
+    /// At most this many elements, in a register of its own
+    Most(u32),
+    /// As many as the longest stored sequence of its sort, which bounds its register
+    Stored,
+    /// Any number, which the arena holds. A state kept there stores no sequence that could
+    /// bound a register
+    Whole,
+}
+
 impl<'a> Spec<'a> {
     pub(super) fn application_value(
         &mut self,
@@ -102,6 +114,7 @@ impl<'a> Spec<'a> {
             | Node::Int(_)
             | Node::Str(_)
             | Node::Model(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -178,7 +191,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(x)) = (&f, &k) {
-            let r = ops::apply::<_, OpError>(self.tree, g, x);
+            let r = ops::apply::<_, OpError>(&self.told(), g, x);
             return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
@@ -363,7 +376,17 @@ impl<'a> Spec<'a> {
                 return unsupported("a tuple key that may exceed the arity of a lazy function");
             }
         }
-        self.apply(fv, k, id)
+        let holds = |s: &mut Self| s.apply(fv.clone(), k.clone(), id);
+        let known = match &fs {
+            Sort::Function { dom, .. } => comparable(&sorts::of(&k), dom, self.types),
+            Sort::Dynamic => false,
+            _ => true,
+        };
+        if known {
+            return holds(self);
+        }
+        let held = [self.held(st, f, env), self.held_key(st, args, env)];
+        self.holding_all(held, holds)
     }
 
     /// TLC's error where `key` is not in the evaluated `domain` of a function
@@ -410,6 +433,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => return self.fail(FaultCause::ModuleError, error.into(), id),
             },
@@ -427,13 +451,13 @@ impl<'a> Spec<'a> {
         ) {
             return unsupported("SelectSeq of a value whose sort is no sequence");
         }
-        let shape = self.shape(&value);
-        let cap = self.shapes.run(shape).1;
+        let room = self.room(&value);
         let len = match &value {
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 let site = self.site(FaultCause::ModuleError, error.into(), id);
                 let tuple = CoreExpr::Arena {
                     op: ArenaOp::TupleLen,
+                    held: self.functions,
                     args: vec![value.clone()],
                     site,
                 };
@@ -442,7 +466,7 @@ impl<'a> Spec<'a> {
             CoreVal::Static(_) | CoreVal::Dynamic(..) => self.length(&value, id)?,
         };
         let limit = self.vector_limit();
-        self.sequence_walk(len, cap, id, |s, i, acc| {
+        self.sequence_walk(len, room, id, |s, i, acc| {
             let within = static_int(&i).is_some_and(|i| u64::try_from(i).is_ok_and(|i| i <= limit));
             let x = s.apply(value.clone(), i, id)?;
             let inner = s.push_env(&outer, vec![Bound::value(x.clone())]);
@@ -506,26 +530,44 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// The room a sequence of some of the elements of `seq` takes
+    pub(in crate::pipeline::specialize) fn room(&mut self, seq: &CoreVal) -> Room {
+        let shape = self.shape(seq);
+        match self.shapes.run(shape).1 {
+            Some(most) => Room::Most(most),
+            None if self.has_arena() => Room::Whole,
+            None => Room::Stored,
+        }
+    }
+
     /// Runs `step` at each position up to `len` in order, unrolled and stopping the run where
-    /// more than `cap` are live, or as a loop where no stored form gives a `cap`
+    /// more than the most that fit are live, or as a loop where that number is not known
     pub(in crate::pipeline::specialize) fn sequence_walk(
         &mut self,
         len: CoreVal,
-        cap: Option<u32>,
+        room: Room,
         id: Option<ExprId>,
         step: impl Fn(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let Some(cap) = cap else {
-            let seed = self.make_seq(vec![], id)?;
-            let lo = self.int(1)?;
-            let (bound, i) = self.bound(Domain::Interval { lo, hi: len });
-            let bounds = vec![bound];
-            return self.fold_loop(
-                seed,
-                FoldSource::Members(IterPlan { bounds }),
-                id,
-                |s, acc| step(s, i.clone(), acc),
-            );
+        let cap = match room {
+            Room::Most(cap) => cap,
+            Room::Stored | Room::Whole => {
+                let seed = self.make_seq(vec![], id)?;
+                let sort = match room {
+                    Room::Whole => Sort::Dynamic,
+                    Room::Stored | Room::Most(_) => sorts::of(&seed),
+                };
+                let lo = self.int(1)?;
+                let (bound, i) = self.bound(Domain::Interval { lo, hi: len });
+                let bounds = vec![bound];
+                return self.fold_loop_as(
+                    sort,
+                    seed,
+                    FoldSource::Members(IterPlan { bounds }),
+                    id,
+                    |s, acc| step(s, i.clone(), acc),
+                );
+            }
         };
         if cap as usize > super::super::MAX_UNROLL {
             return unsupported("a sequence walk too large to unroll");
@@ -666,6 +708,23 @@ impl<'a> Spec<'a> {
                 let positive = self.compare(CoreBinOp::Ge, k.clone(), self.int(1)?, id)?;
                 let within = self.compare(CoreBinOp::Le, k.clone(), len, id)?;
                 return Ok(self.connect(true, positive, within));
+            }
+            Sort::Dynamic if ks == Sort::Str && self.has_arena() => {
+                // a name is found among the keys of a record and of a function on strings
+                // alike, and fails on every function with other keys. Only the empty function
+                // takes it in one form and fails in another
+                let dom = self.domain(f.clone(), id)?;
+                let empty = self.is_empty_set(&dom, id)?;
+                return self.cond(
+                    empty,
+                    |_| {
+                        mixed(
+                            id,
+                            "an EXCEPT at a name, which the empty function's form decides".into(),
+                        )
+                    },
+                    |s| s.on_arena_or_trap(ArenaOp::In, [k.clone(), dom.clone()], id),
+                );
             }
             Sort::Function { .. } => false,
             Sort::Seq(_) | Sort::Tuple(_) => ks == Sort::Int,

@@ -31,14 +31,15 @@ use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, RankedFields, Reader, ops};
+use warpspec_value::canon::{CanonValue, Held, Node, RankedFields, Reader, ops};
 
 use super::builtin::holds_set;
 use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
-use super::varying::varies;
+use super::value::comparable;
+use super::varying::{ModelTypes, varies};
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
     ExceptUpdate, FuncKind, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, computed,
@@ -46,7 +47,7 @@ use crate::pipeline::analysis::{
     unwrap_set,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -132,6 +133,26 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
         self.origin(slot)
     }
+
+    fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        if let Some((Bound::Val(v), _)) = lookup(self, slot)
+            && functionless(&sorts::of(&v.value))
+        {
+            return Origin::Functionless;
+        }
+        let mut at = self;
+        for _ in 0..slot.depth {
+            let Some(f) = at else { return Origin::Unknown };
+            at = &f.next;
+        }
+        match at.as_ref().map(|frame| &frame.from) {
+            Some(Source::PartOf(update, outer)) => Origin::PartOf(*update, outer.clone()),
+            Some(Source::MemberOf(scoped)) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Some(Source::Startup) => Origin::Settled,
+            Some(Source::Unknown) | None => Origin::Unknown,
+        }
+    }
+
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         let mut at = self;
         for _ in 0..slot.depth {
@@ -207,6 +228,56 @@ pub(super) enum SetVal<'a> {
     Sourced(Box<SetVal<'a>>),
 }
 
+impl SetVal<'_> {
+    /// Whether the sorts show that TLC compares a value of `sort` with each member by value
+    /// alone, however it holds them
+    fn compares_all(&self, sort: &Sort, types: ModelTypes) -> bool {
+        match self {
+            SetVal::Value(set) => match sorts::of(set) {
+                Sort::Set(elem) => comparable(sort, &elem, types),
+                _ => false,
+            },
+            SetVal::Listed(xs) => xs.iter().all(|x| comparable(sort, &sorts::of(x), types)),
+            SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Interval(..) => true,
+            SetVal::Sequences(set) => match sort {
+                Sort::Seq(elem) => set.compares_all(elem, types),
+                _ => false,
+            },
+            SetVal::Subset(set) => match sort {
+                Sort::Set(elem) => set.compares_all(elem, types),
+                _ => false,
+            },
+            SetVal::Product(sets) => match sort {
+                Sort::Tuple(xs) => {
+                    sets.len() == xs.len()
+                        && sets.iter().zip(xs).all(|(s, x)| s.compares_all(x, types))
+                }
+                _ => false,
+            },
+            SetVal::FuncSet(domain, range) => match sort {
+                Sort::Function { dom, range: to } => {
+                    domain.compares_all(dom, types) && range.compares_all(to, types)
+                }
+                _ => false,
+            },
+            SetVal::RecordSet(sets) => match sort {
+                Sort::Record(fields) => sets.iter().all(|(name, set)| {
+                    (fields.iter())
+                        .any(|(n, x)| n.as_str() == name.as_str() && set.compares_all(x, types))
+                }),
+                _ => false,
+            },
+            SetVal::Union(sets) => sets.iter().all(|s| s.compares_all(sort, types)),
+            SetVal::Intersect(a, b) | SetVal::Difference(a, b) => {
+                a.compares_all(sort, types) && b.compares_all(sort, types)
+            }
+            SetVal::Filter { base, .. } => base.compares_all(sort, types),
+            SetVal::Doubtful(set) | SetVal::Sourced(set) => set.compares_all(sort, types),
+            SetVal::Opaque => false,
+        }
+    }
+}
+
 /// The field sets of a record set in their names' rank order
 type SetVals<'a> = RankedFields<SetVal<'a>>;
 
@@ -218,8 +289,14 @@ impl<'a> Spec<'a> {
                 self.set_members(c, id)?;
                 Ok(v)
             }
+            CoreVal::Dynamic(_, Sort::Set(elem)) if comparable(elem, elem, self.types) => Ok(v),
+            // TLC sorts the set to list it, which raises its error where two members do not
+            // compare
+            CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) if self.has_arena() => {
+                self.on_arena(ArenaOp::SetSize, [v.clone()], id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
             }
@@ -274,6 +351,57 @@ impl<'a> Spec<'a> {
             e,
             env,
         )
+    }
+
+    /// `f` on values of the expressions `es`, which alone it compares. One expression gives
+    /// every value compared, and TLC compares two sets by their parts only where it has listed
+    /// neither
+    pub(super) fn holding<T>(
+        &mut self,
+        es: impl IntoIterator<Item = &'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let each: Vec<Held> = es.into_iter().map(|e| self.held(st, e, env)).collect();
+        self.holding_all(each, f)
+    }
+
+    /// How TLC may hold the value of `e`
+    pub(super) fn held(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> Held {
+        self.form_scope(st).held(self.input, e, env)
+    }
+
+    /// `f` on values held as `each` says, as [`Self::holding`]
+    pub(super) fn holding_all<T>(
+        &mut self,
+        each: impl IntoIterator<Item = Held>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let each: Vec<Held> = each.into_iter().collect();
+        let unlisted = each.iter().filter(|held| held.unlisted).count() >= each.len().min(2);
+        let held = each.into_iter().fold(Held::NONE, Held::join);
+        self.told_of(Held { unlisted, ..held }, f)
+    }
+
+    /// How TLC may hold the key `args` of an application or an update stand for
+    pub(super) fn held_key(&self, st: &St, args: &'a [Expr], env: &Env<'a>) -> Held {
+        let parts = args.iter().map(|arg| self.held(st, arg, env));
+        let key = parts.fold(Held::NONE, Held::join);
+        let tuples = key.tuples || args.len() > 1;
+        Held { tuples, ..key }
+    }
+
+    /// `f` on values of other expressions than those compared now
+    pub(super) fn holding_any<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.told_of(Held::ANY, f)
+    }
+
+    fn told_of<T>(&mut self, held: Held, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.functions, held);
+        let r = f(self);
+        self.functions = outer;
+        r
     }
 
     /// How TLC represents the function `e` evaluates to
@@ -405,7 +533,14 @@ impl<'a> Spec<'a> {
         if capacity as usize > MAX_UNROLL {
             return too_large("a set temporary", Some(capacity as usize), id);
         }
-        Ok(self.bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))
+        Ok(self.bind(
+            CoreExpr::Set(Box::new(SetExpr {
+                capacity,
+                source,
+                held: self.functions,
+            })),
+            sort,
+        ))
     }
 
     /// Evaluate the comprehension in a fresh scope for each live context
@@ -419,6 +554,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (binds, sets) = domains;
+        let result = body;
         if let ([bind], [base], None) = (binds, sets.as_slice(), &self.regs) {
             let folded = match kind {
                 Collect::Filter => {
@@ -456,11 +592,15 @@ impl<'a> Spec<'a> {
                 }
             },
         };
-        let set = self.produce(
-            SetSource::Comprehension { kind, plan, body },
-            sorts::set(elem.clone()),
-            id,
-        )?;
+        let source = SetSource::Comprehension { kind, plan, body };
+        let sort = sorts::set(elem.clone());
+        let set = match kind {
+            Collect::Map if elem == Sort::Dynamic => {
+                let inner = member_frames(binds, env);
+                self.holding([result], &inner, st, |s| s.produce(source, sort, id))?
+            }
+            Collect::Map | Collect::Filter => self.produce(source, sort, id)?,
+        };
         if let (Collect::Filter, Some(base), CoreVal::Dynamic(t, _)) = (kind, filtered, &set) {
             let base = self.shape(&base);
             let member = self.shapes.elem(base);
@@ -545,7 +685,12 @@ impl<'a> Spec<'a> {
             SetForm::Nat => Ok(SetVal::Nat),
             SetForm::Int => Ok(SetVal::Int),
             SetForm::Strings => Ok(SetVal::Strings),
-            SetForm::Interval(lo, hi, env) => {
+            SetForm::Interval {
+                lo,
+                hi,
+                frames: env,
+                ..
+            } => {
                 let lo_val = self.value(lo, &env, st)?;
                 let lo_val = self.integer(lo_val, FaultCause::EvalError, Some(lo.id()))?;
                 let hi_val = self.value(hi, &env, st)?;

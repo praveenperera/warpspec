@@ -1942,13 +1942,6 @@ fn set_and_mixed_kind_matrix() {
     const EXPECTED_DECLINED: &[(&str, Decline)] =
         &[("ViewMerge_CrossWrongType", Decline::Interned)];
     const EXPECTED_STOPPED: &[&str] = &[
-        "DirectInv_CrossWrongType",
-        "DirectNext_CrossWrongType",
-        "IfMixed_CrossWrongType",
-        "InstanceTop_CrossWrongType",
-        "LetRepeated_CrossWrongType",
-        "OpRepeated_CrossWrongType",
-        "QuantCommaExists_CrossWrongType",
         "ViewMerge_EqMixedKind",
         "ViewMerge_InMixedKind",
         "ViewMerge_InWrongType",

@@ -289,6 +289,7 @@ impl<'m> Ctx<'m> {
                 | Node::Int(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => None,
@@ -413,6 +414,7 @@ impl<'m> Ctx<'m> {
                     | Node::Str(_)
                     | Node::Model(_)
                     | Node::Set(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => self
@@ -593,6 +595,7 @@ impl<'m> Ctx<'m> {
                     | Node::Str(_)
                     | Node::Model(_)
                     | Node::Set(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => Ok(fv),
@@ -789,6 +792,7 @@ fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
         | Node::Int(_)
         | Node::Model(_)
         | Node::Set(_)
+        | Node::Unsorted(_)
         | Node::Seq(_)
         | Node::Rec(_)
         | Node::Fun(_) => None,

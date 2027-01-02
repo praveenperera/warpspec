@@ -110,6 +110,8 @@ impl Bound<'_> {
 pub struct LazyArgument<'a> {
     pub expr: &'a Expr,
     pub env: Env<'a>,
+    /// Whether the body it is an argument of names it once, outside any binder
+    pub once: bool,
     bound_loop_depth: u32,
     usage: Rc<Cell<ArgumentUse>>,
 }
@@ -137,9 +139,15 @@ impl<'a> LazyArgument<'a> {
         Self {
             expr,
             env: env.clone(),
+            once: false,
             bound_loop_depth,
             usage: Rc::new(Cell::new(ArgumentUse::Unevaluated)),
         }
+    }
+
+    /// The argument of a parameter the body reads at most `once`
+    pub(super) fn read_once(self, once: bool) -> Self {
+        Self { once, ..self }
     }
 
     fn record(&self, spec: &mut Spec, next: ArgumentUse) -> ArgumentUse {

@@ -52,5 +52,5 @@ pub use seed::{CheckpointError, Leases, Model, RunOccupancy, SeedImage, SeedMism
 pub use snapshot::{Name, RestoreError, Snapshot, SnapshotError};
 pub use symmetry::{Perm, Permuter};
 pub use value::{ArenaVal, DynVal, Handle, ModelId, StrId};
-pub use warpspec_value::canon::{Decline, OpFault, ResourceStop};
+pub use warpspec_value::canon::{Decline, Held, OpFault, ResourceStop};
 pub use warpspec_value::{MAX_SUBSET_BASE, is_name, str_lit, write_str_lit};

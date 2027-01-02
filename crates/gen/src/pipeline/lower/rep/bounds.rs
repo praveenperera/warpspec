@@ -117,13 +117,13 @@ impl ValInfo {
                     })
                     .collect(),
             ),
-            (Sort::Set(elem), Node::Set(xs)) => {
+            (Sort::Set(elem), Node::Set(xs) | Node::Unsorted(xs)) => {
                 let joined = xs.iter().fold(Self::Bottom, |acc, x| {
                     acc.join(&Self::from_const_as(elem, x))
                 });
                 Self::Set(Box::new(joined))
             }
-            (_, Node::Set(xs)) => {
+            (_, Node::Set(xs) | Node::Unsorted(xs)) => {
                 let joined = xs.iter().fold(Self::Bottom, |acc, x| {
                     acc.join(&Self::from_const_as(&sorts::of_value(x), x))
                 });

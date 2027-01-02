@@ -2,11 +2,12 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId};
+use warpspec_value::canon::{OpError, ops};
 
 use super::super::env::Env;
 use super::super::{R, Spec, St, members, sorts};
 use super::{comparison_is_total, unsupported_builtin};
-use crate::pipeline::core_ir::{CoreBinOp, CoreVal, Domain, Sort};
+use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreVal, Domain, Sort};
 
 impl<'a> Spec<'a> {
     /// The Java override compares each field set as an image in its own right.
@@ -52,21 +53,34 @@ impl<'a> Spec<'a> {
         Ok(ok)
     }
 
-    /// A canonical function loses the original order of a merge and the
-    /// distinction between tuple, interval and listed domains. TLC can sort
-    /// the images or stop at the first repeated image, depending on that
-    /// representation. Compile only when comparing images cannot fail.
+    /// Whether the values of `f` differ two by two. Where their sorts do not show that they
+    /// compare, [`ops::is_injective`] tells what TLC makes of them
     pub(in crate::pipeline::specialize) fn is_injective(
         &mut self,
         f: CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if let CoreVal::Static(c) = &f {
+            let r = ops::is_injective::<_, OpError>(&self.told(), c);
+            let r = self.op(r, id)?;
+            return Ok(self.bool(r));
+        }
         let sort = sorts::of(&f);
-        // An empty set may have lost the element sort of a record set.
-        let possible_record_set = matches!(&sort, Sort::Set(elem)
-            if matches!(**elem, Sort::Bottom | Sort::Dynamic | Sort::Record(_) | Sort::Variants(_)));
-        if sort == Sort::Dynamic || possible_record_set {
-            return unsupported_builtin("IsInjective needs a known function or record set", id);
+        let known = match &sort {
+            // an empty set may have lost the element sort of a record set
+            Sort::Set(elem) => !matches!(
+                **elem,
+                Sort::Bottom | Sort::Dynamic | Sort::Record(_) | Sort::Variants(_)
+            ),
+            Sort::Dynamic | Sort::Symbol => false,
+            _ if sort.is_function() => comparison_is_total(&sorts::apply(&sort), self.types),
+            _ => true,
+        };
+        if !known {
+            return match self.has_arena() {
+                true => self.on_arena(ArenaOp::IsInjective, [f], id),
+                false => unsupported_builtin("IsInjective of values of mixed kinds", id),
+            };
         }
         if !sort.is_function() {
             return self.fail(
@@ -74,10 +88,6 @@ impl<'a> Spec<'a> {
                 "IsInjective expected a function".into(),
                 id,
             );
-        }
-        let image = sorts::apply(&sort);
-        if !comparison_is_total(&image, self.types) {
-            return unsupported_builtin("IsInjective may compare incompatible function images", id);
         }
         let different = |s: &mut Self, i, j| {
             let a = s.apply(f.clone(), i, id)?;

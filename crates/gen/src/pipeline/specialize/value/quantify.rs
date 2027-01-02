@@ -169,6 +169,7 @@ impl<'a> Spec<'a> {
                 let site = self.site(ArenaOp::First.fault_cause(), CHOOSE_NONE.into(), id);
                 let first = CoreExpr::Arena {
                     op: ArenaOp::First,
+                    held: self.functions,
                     args: vec![chosen],
                     site,
                 };

@@ -9,7 +9,7 @@ use super::super::mask::{Universe, UniverseId};
 use super::bounds::ValInfo;
 use super::capacity::{Rooms, Transfer};
 use super::flow::{collect_bounds, visit_program};
-use super::{Compounds, Kind, Rep, Universes, canonical, index, unsupported};
+use super::{Compounds, Kind, Rep, Universes, index, unsupported};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::visit::{Seen, Use};
 use crate::pipeline::core_ir::{
@@ -350,20 +350,22 @@ impl Universes {
                 }
             }
         }
+        // the values of one kind once each, in an order TLC agrees with on every two it orders. A
+        // comparison TLC stops at is the business of the operation that makes it
+        let of_kind = |xs: &[CanonValue], k| {
+            let xs: Vec<_> = (xs.iter())
+                .filter(|v| Kind::of_value(v) == Some(k))
+                .cloned()
+                .collect();
+            tree.listed(&xs)
+        };
         let mut u = Universes {
             compared: Compared::default(),
             seed: needs_arena
                 .then(|| std::cell::RefCell::new(super::super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
-            int_keys: canonical(
-                fun_keys
-                    .iter()
-                    .filter(|v| Kind::of_value(v) == Some(Kind::Int))
-                    .cloned()
-                    .collect(),
-                tree,
-            )?,
+            int_keys: of_kind(&fun_keys, Kind::Int),
             strs: Vec::new(),
             models: Vec::new(),
             symbols: Vec::new(),
@@ -376,19 +378,13 @@ impl Universes {
             seq_packs: HashMap::new(),
             domain_seq_cap,
         };
-        // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
-            let xs = seen
-                .iter()
-                .filter(|v| Kind::of_value(v) == Some(k))
-                .cloned()
-                .collect();
-            *u.values_mut(k) = canonical(xs, tree)?;
+            *u.values_mut(k) = of_kind(&seen, k);
         }
         if (stored.vars().iter()).any(|v| sorts::contains(v.sort(), &Sort::Symbol)) {
             // the register conversion keeps model ranks and offsets string ranks
             let symbols: Vec<_> = u.models.iter().chain(&u.strs).cloned().collect();
-            if canonical(symbols.clone(), tree)? != symbols {
+            if tree.listed(&symbols) != symbols {
                 return Err(unsupported("mixed symbols without a common order".into()).into());
             }
             index(symbols.len()).map_err(|_| unsupported("too many scalar symbols".into()))?;
@@ -412,12 +408,12 @@ impl Universes {
                 }
                 .into());
             }
-            let keys = fun_keys
+            let keys: Vec<_> = fun_keys
                 .iter()
                 .filter(|v| sorts::join(&sort, &sorts::of_value(v)) == sort)
                 .cloned()
                 .collect();
-            let keys = canonical(keys, tree)?;
+            let keys = tree.listed(&keys);
             u.compounds.push(Compounds { sort, keys });
         }
         // DOMAIN of a function or a variant record yields its whole domain, which a temporary of
@@ -547,13 +543,8 @@ impl Universes {
                 ),
             }
             let values = match domain {
-                Domain::Known => covering(&sort, values, &registers.set_members, tree),
-                Domain::Inferred => canonical(values, tree),
-            };
-            // An inferred product can contain incomparable values that never occur together.
-            let values = match (domain, values) {
-                (Domain::Inferred, Err(DeclineReason::IdentitySensitive { .. })) => continue,
-                (_, result) => result?,
+                Domain::Known => covering(&sort, &values, &registers.set_members, tree),
+                Domain::Inferred => tree.listed(&values),
             };
             if values.is_empty() || values.len() > MAX_SET_BITS {
                 continue;
@@ -573,11 +564,11 @@ impl Universes {
 /// computes it
 fn covering(
     sort: &Sort,
-    stored: Vec<CanonValue>,
+    stored: &[CanonValue],
     computed: &[(Sort, Vec<CanonValue>)],
     tree: &Tree,
-) -> Result<Vec<CanonValue>, DeclineReason> {
-    let stored = canonical(stored, tree)?;
+) -> Vec<CanonValue> {
+    let stored = tree.listed(stored);
     let listed: HashSet<&CanonValue> = stored.iter().collect();
     let besides: Vec<CanonValue> = (computed.iter())
         .filter(|(s, _)| s == sort)
@@ -586,10 +577,9 @@ fn covering(
         .cloned()
         .collect();
     if stored.len() + besides.len() > MAX_SET_BITS {
-        return Ok(stored);
+        return stored;
     }
-    // values that no two sets of a run hold together may have no order
-    Ok(canonical([&stored[..], &besides].concat(), tree).unwrap_or(stored))
+    tree.listed(&[&stored[..], &besides].concat())
 }
 
 /// Whether the integers `xs`, in order, leave none out between the first and the last
@@ -606,6 +596,7 @@ pub fn ints(xs: &[CanonValue]) -> Vec<i64> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -645,7 +636,9 @@ fn compound_domains(sort: &Sort, out: &mut Vec<Sort>) {
 fn function_keys(v: &CanonValue, out: &mut Vec<CanonValue>) {
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| function_keys(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| function_keys(x, out))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| function_keys(x, out)),
         Node::Fun(kv) => {
             for (k, x) in kv {
@@ -662,7 +655,9 @@ pub(super) fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
     out.push(v);
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| nested(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| nested(x, out))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| nested(x, out)),
         Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
             nested(k, out);
@@ -726,7 +721,7 @@ pub(super) fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &
             }
         }
         // a value of another shape than its sort is held whole, and its parts in their own forms
-        (_, Node::Set(xs) | Node::Seq(xs)) => {
+        (_, Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs)) => {
             (xs.iter()).for_each(|x| held_parts(&sorts::of_value(x), x, f));
         }
         (_, Node::Rec(fs)) => {
@@ -783,7 +778,9 @@ pub(super) fn scalars(
 ) {
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => out.push(v.clone()),
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| scalars(x, out, fields)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| scalars(x, out, fields))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(key, x)| {
             fields.insert(key.as_str().to_owned());
             scalars(x, out, fields)

@@ -42,7 +42,7 @@ impl Shapes<'_, Guessed> {
     /// many members a set could be drawn from does not tell that
     fn longest(&self, id: ShapeId) -> Option<u32> {
         let len = |v: &CanonValue| match v.node() {
-            Node::Set(xs) | Node::Seq(xs) => u32::try_from(xs.len()).ok(),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => u32::try_from(xs.len()).ok(),
             Node::Bool(_)
             | Node::Int(_)
             | Node::Str(_)

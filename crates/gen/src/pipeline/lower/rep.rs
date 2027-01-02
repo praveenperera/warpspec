@@ -14,7 +14,6 @@ mod meet;
 mod packed;
 mod sequence;
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use capacity::Rooms;
@@ -23,7 +22,7 @@ use sequence::SeqSpec;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
 use warpspec_lir::ir::{ConstVal, Int, Ty};
-use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
+use warpspec_value::canon::{CanonValue, Node};
 
 use super::compare::Compared;
 use super::mask::{Present, Universe, UniverseId, words};
@@ -81,7 +80,7 @@ impl Kind {
             Node::Int(_) => Some(Kind::Int),
             Node::Str(_) => Some(Kind::Str),
             Node::Model(_) => Some(Kind::Model),
-            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
+            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
         }
     }
 }
@@ -332,63 +331,6 @@ impl Universes {
         let k = Kind::of_value(v)?;
         self.values(k).iter().position(|x| x == v)
     }
-}
-
-/// `xs` merge sorted in TLC's order, declined at the first pair it cannot compare. The order is
-/// partial until then, which the standard sorts may panic on
-fn ordered(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, CheckError> {
-    if xs.len() <= 1 {
-        return Ok(xs);
-    }
-    let right = ordered(xs.split_off(xs.len() / 2), tree)?;
-    let left = ordered(xs, tree)?;
-    let mut out = Vec::with_capacity(left.len() + right.len());
-    let (mut left, mut right) = (left.into_iter().peekable(), right.into_iter().peekable());
-    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-        let next = match tree.cmp(a, b)? {
-            Ordering::Less | Ordering::Equal => left.next(),
-            Ordering::Greater => right.next(),
-        };
-        out.extend(next);
-    }
-    out.extend(left.chain(right));
-    Ok(out)
-}
-
-/// Distinct values of one sort in TLC's order, strictly increasing so a position names one
-/// value and a mask walk meets each member once; values TLC cannot order decline
-fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, DeclineReason> {
-    let unordered = || DeclineReason::IdentitySensitive {
-        op: None,
-        expr: None,
-        why: "values TLC cannot order against each other".into(),
-    };
-    // TLC orders model values of two types through no third value, so an untyped one between
-    // them would leave the sort without a total order
-    let types: std::collections::BTreeSet<char> = xs
-        .iter()
-        .filter_map(|v| match v.node() {
-            Node::Model(m) => m.model_type(),
-            Node::Bool(_)
-            | Node::Int(_)
-            | Node::Str(_)
-            | Node::Set(_)
-            | Node::Seq(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => None,
-        })
-        .collect();
-    if types.len() > 1 {
-        return Err(unordered());
-    }
-    let mut xs = ordered(xs, tree).map_err(|_| unordered())?;
-    xs.dedup();
-    for w in xs.windows(2) {
-        if tree.cmp(&w[0], &w[1]).map_err(|_| unordered())? != Ordering::Less {
-            return Err(unordered());
-        }
-    }
-    Ok(xs)
 }
 
 /// A register field or universe index must fit the LIR operand
@@ -766,7 +708,12 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
                 })
                 .collect()
         }
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Unsorted(_) => None,
     }
 }
 
@@ -802,27 +749,6 @@ mod tests {
             seq_packs: HashMap::new(),
             domain_seq_cap: 0,
         }
-    }
-
-    #[test]
-    fn canonical_declines_incomparable_values_without_a_total_order() {
-        let tree = Tree::new(NameTable::new([]));
-        let ints = |ns: &[i32]| -> Vec<CanonValue> { ns.iter().map(|&n| tree.int(n)).collect() };
-        assert_eq!(
-            canonical(ints(&[3, 1, 2, 3, 1]), &tree),
-            Ok(ints(&[1, 2, 3]))
-        );
-        // no third value orders an integer against a set of integers
-        let mixed = (0..64)
-            .map(|i| match i * 7 % 3 {
-                0 => tree.set(ints(&[i])).unwrap(),
-                _ => tree.int(63 - i),
-            })
-            .collect();
-        assert!(matches!(
-            canonical(mixed, &tree),
-            Err(DeclineReason::IdentitySensitive { .. })
-        ));
     }
 
     #[test]

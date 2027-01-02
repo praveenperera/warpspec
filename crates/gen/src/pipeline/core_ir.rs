@@ -564,6 +564,7 @@ fn walk_init(
                     | Node::Int(_)
                     | Node::Str(_)
                     | Node::Model(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => return Err(dynamic_init().into()),
@@ -842,7 +843,7 @@ fn digest(expr: &CoreExpr) -> u64 {
         CoreExpr::Unary(op, _) => op.hash(&mut h),
         CoreExpr::Binary(op, ..) => op.hash(&mut h),
         CoreExpr::Insert { key, .. } => key.hash(&mut h),
-        CoreExpr::Arena { op, .. } => op.hash(&mut h),
+        CoreExpr::Arena { op, held, .. } => (op, held).hash(&mut h),
         CoreExpr::Val(_)
         | CoreExpr::Select { .. }
         | CoreExpr::Set(_)
@@ -886,11 +887,14 @@ fn same(a: &CoreExpr, b: &CoreExpr) -> bool {
     match (a, b) {
         (CoreExpr::Convert { value: x, .. }, CoreExpr::Convert { value: y, .. }) => x == y,
         (
-            CoreExpr::Arena { op, args, .. },
+            CoreExpr::Arena { op, held, args, .. },
             CoreExpr::Arena {
-                op: o, args: xs, ..
+                op: o,
+                held: h,
+                args: xs,
+                ..
             },
-        ) => op == o && args == xs,
+        ) => op == o && held == h && args == xs,
         _ => a == b,
     }
 }
@@ -1533,6 +1537,7 @@ mod tests {
         };
         let expr = CoreExpr::Set(Box::new(SetExpr {
             capacity: 1,
+            held: warpspec_value::canon::Held::ANY,
             source: SetSource::Comprehension {
                 kind: Collect::Map,
                 plan: IterPlan {

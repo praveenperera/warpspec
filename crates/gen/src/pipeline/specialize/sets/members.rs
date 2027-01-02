@@ -5,7 +5,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
-use super::super::env::{Bound, Env};
+use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::mixed;
 use super::super::varying::varies;
 use super::super::{
@@ -43,7 +43,12 @@ impl<'a> Spec<'a> {
         let r = self.order_free(known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
             s.raising(s.raising.source_demoted(), |s| {
-                s.all_members(left_val, &target, elem_kind, st, id)
+                let member = sorts::elem(&sorts::of(&left_val));
+                let test = |s: &mut Self| s.all_members(left_val, &target, elem_kind, st, id);
+                match target.compares_all(&member, s.types) {
+                    true => test(s),
+                    false => s.holding([left, right], env, st, test),
+                }
             })
         });
         self.unlisted = outer;
@@ -197,6 +202,38 @@ impl<'a> Spec<'a> {
         (!settled).then_some([&**c, &**yes, &**no])
     }
 
+    /// The members `s` lists and the scope they are written in, where TLC evaluates that
+    /// enumeration for this use of `s` alone: as written, through an argument read nowhere
+    /// else, or through a definition it evaluates at each use
+    fn listed_afresh(&mut self, s: &'a Expr, env: &Env<'a>) -> R<Option<(&'a [Expr], Env<'a>)>> {
+        self.charge(1)?;
+        match &s.kind {
+            ExprKind::SetEnum(items) => Ok(Some((items, env.clone()))),
+            ExprKind::Label(x) => self.listed_afresh(x, env),
+            ExprKind::Local(slot) => match lookup(env, *slot) {
+                Some((Bound::Lazy(arg), _)) if arg.once => self.listed_afresh(arg.expr, &arg.env),
+                Some((Bound::Let(def), Some(at)))
+                    if def.params.is_empty() && !def.recursive && at.evaluates_per_use() =>
+                {
+                    self.no_let_effects(def)?;
+                    self.listed_afresh(&def.body, &Some(at))
+                }
+                Some(_) | None => Ok(None),
+            },
+            ExprKind::Call(op, args)
+                if !self.facts.effects.op(*op).any()
+                    && let def = &self.input.program.ops[*op]
+                    && !def.rec_fn
+                    && !def.recursive
+                    && (!args.is_empty() || (!def.constant && !def.startup_reads_state)) =>
+            {
+                let (body, at) = self.call_frame(&Callable::Global(*op), args, env)?;
+                self.listed_afresh(body, &at)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// [`Self::member_of`] for the value `xv` of `x`
     fn value_member_of(
         &mut self,
@@ -214,22 +251,24 @@ impl<'a> Spec<'a> {
             );
         }
         let id = Some(s.id());
+        let set = s;
         let form = self.inspected(s, env, st);
         let x_kind = self.func_kind(st, x, env);
-        // a fresh enumeration has not been normalized. TLC evaluates all
-        // elements, then tests them left to right until the first hit
-        if let ExprKind::SetEnum(items) = &s.kind
+        // TLC lists an enumeration in order only once something needs that order. It evaluates
+        // all of a fresh one, then tests each member against the value until the first hit
+        if let Some((items, at)) = self.listed_afresh(s, env)?
             && items.len() <= MAX_UNROLL
-            && !super::super::value::contains_model(&sorts::of(&xv))
             && !self.may_be_unlisted(st, x, env, &xv)
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(self.comparison_value(item, env, st)?);
+                values.push(self.comparison_value(item, &at, st)?);
             }
             let mut found = self.bool(false);
             for item in values {
-                found = self.short(false, found, |s| s.compare_value(xv.clone(), item, id))?;
+                found = self.short(false, found, |sp| {
+                    sp.holding([x, s], env, st, |sp| sp.compare_value(item, xv.clone(), id))
+                })?;
             }
             return Ok(found);
         }
@@ -237,7 +276,14 @@ impl<'a> Spec<'a> {
         let sv = self.form_val(form, st)?;
         let unlisted = self.may_be_unlisted(st, x, env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
-        let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
+        let r = self.order_free(known, id, |s| {
+            let compares = sv.compares_all(&sorts::of(&xv), s.types);
+            let test = |s: &mut Self| s.member(xv, &sv, x_kind, st, id);
+            match compares {
+                true => test(s),
+                false => s.holding([x, set], env, st, test),
+            }
+        });
         self.unlisted = outer;
         r
     }
@@ -374,10 +420,7 @@ impl<'a> Spec<'a> {
             }),
             SetVal::Strings => match sorts::of(&x) {
                 Sort::Str => Ok(self.bool(true)),
-                Sort::Model => match model_member(&x, self.types.typed()) {
-                    Some(false) => Ok(self.bool(false)),
-                    Some(true) | None => self.model_fault(&x, id),
-                },
+                Sort::Model => self.no_member(&x, id),
                 Sort::Symbol | Sort::Dynamic => {
                     unsupported("a STRING membership of a value of varying shape")
                 }
@@ -475,10 +518,7 @@ impl<'a> Spec<'a> {
                 }
                 let sort = sorts::of(&x);
                 if sort == Sort::Model {
-                    return match model_member(&x, self.types.typed()) {
-                        Some(false) => Ok(self.bool(false)),
-                        Some(true) | None => self.model_fault(&x, id),
-                    };
+                    return self.no_member(&x, id);
                 }
                 if matches!(sort, Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_)) {
                     return self.fail(
@@ -514,9 +554,11 @@ impl<'a> Spec<'a> {
                 (_, Sort::Set(_) | Sort::Dynamic) | (CoreVal::Static(_), _) => {
                     self.all_members(x, base, FuncKind::Unknown, st, id)
                 }
-                (CoreVal::Dynamic(..), _) => {
-                    unsupported("membership in a powerset of a value that may be no set")
-                }
+                (CoreVal::Dynamic(..), _) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a value that is no set is in a powerset".into(),
+                    id,
+                ),
             },
             SetVal::FuncSet(d, r) => {
                 let dom = match &**d {
@@ -627,7 +669,8 @@ impl<'a> Spec<'a> {
                         | Node::Int(_)
                         | Node::Str(_)
                         | Node::Model(_)
-                        | Node::Set(_) => {}
+                        | Node::Set(_)
+                        | Node::Unsorted(_) => {}
                     },
                     (CoreVal::Dynamic(..), Sort::Tuple(xs)) if xs.is_empty() => {
                         return empty_result(self);
@@ -689,14 +732,12 @@ impl<'a> Spec<'a> {
             }
             SetVal::Product(factors) => match (&x, sorts::of(&x)) {
                 (CoreVal::Static(c), _) => match c.node() {
-                    Node::Model(_) => match model_member(&x, self.types.typed()) {
-                        Some(false) => Ok(self.bool(false)),
-                        Some(true) | None => self.model_fault(&x, id),
-                    },
+                    Node::Model(_) => self.no_member(&x, id),
                     Node::Bool(_)
                     | Node::Int(_)
                     | Node::Str(_)
                     | Node::Set(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => match super::super::tuple_parts(c) {
@@ -762,10 +803,7 @@ impl<'a> Spec<'a> {
                 (CoreVal::Dynamic(..), Sort::Symbol) => {
                     unsupported("a product membership of a value of varying shape")
                 }
-                (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.types.typed()) {
-                    Some(false) => Ok(self.bool(false)),
-                    Some(true) | None => self.model_fault(&x, id),
-                },
+                (CoreVal::Dynamic(..), Sort::Model) => self.no_member(&x, id),
                 (CoreVal::Dynamic(..), Sort::Dynamic) if self.has_arena() => {
                     // Len accepts strings. The product test rejects them and
                     // distinguishes non-tuple functions from model values
@@ -879,10 +917,7 @@ impl<'a> Spec<'a> {
     ) -> R<Option<CoreVal>> {
         match sorts::of(x) {
             Sort::Int => Ok(Some(x.clone())),
-            Sort::Model => match model_member(x, self.types.typed()) {
-                Some(false) => Ok(None),
-                Some(true) | None => self.model_fault(x, id),
-            },
+            Sort::Model => self.no_member(x, id).map(|_| None),
             Sort::Symbol | Sort::Dynamic => {
                 unsupported("an integer membership of a value of varying shape")
             }
@@ -905,20 +940,29 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// TLC's error comparing a typed model value with a value of another kind, or a decline
-    /// where whether it is typed is known only at run time
-    pub(super) fn model_fault<T>(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<T> {
-        match x {
-            CoreVal::Static(c) => self.fail(
-                FaultCause::EvalError,
-                format!(
-                    "Attempted to compare the typed model value {c} with a value of another kind"
-                ),
-                id,
-            ),
-            CoreVal::Dynamic(..) => {
-                unsupported("a model value that may be typed, compared with another kind")
-            }
+    /// FALSE, as TLC answers whether the model value `x` is in a set of values of another kind,
+    /// or the error it raises where `x` is typed
+    pub(super) fn no_member(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let none = self.bool(false);
+        if model_member(x, self.types.typed()) == Some(false) {
+            return Ok(none);
         }
+        let label = "Attempted to compare a typed model value with a value of another kind";
+        if let CoreVal::Static(_) = x {
+            return self.fail(FaultCause::EvalError, label.into(), id);
+        }
+        let Some(untyped) = self.models.as_ref().map(|models| {
+            let untyped = |m: &&CanonValue| match m.node() {
+                Node::Model(m) => m.model_type().is_none(),
+                _ => false,
+            };
+            models.iter().filter(untyped).cloned().collect()
+        }) else {
+            return unsupported("a model value where some constant has no canonical form");
+        };
+        let untyped = self.op(self.tree.set(untyped), id)?;
+        let compares = self.contains(x.clone(), CoreVal::Static(untyped), id)?;
+        self.check(compares, FaultCause::EvalError, label.into(), id)?;
+        Ok(none)
     }
 }

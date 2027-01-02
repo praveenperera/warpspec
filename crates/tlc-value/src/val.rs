@@ -335,7 +335,10 @@ impl Value {
         Ok(Value::tuple(budget.items(xs)?))
     }
 
-    /// Build over an already normalized set enumeration without comparing its keys again
+    /// Build over an already normalized set enumeration
+    ///
+    /// The set's own sort chose which of two members it asked to compare itself with the other.
+    /// `FcnRcdValue.sort` asks others, so it may fail on keys a set holds in order
     pub fn on_normalized_domain(
         mut kv: Vec<(Value, Value)>,
         dom: Dom,
@@ -345,7 +348,23 @@ impl Value {
             normalize_in_place(k, budget)?;
             normalize_in_place(v, budget)?;
         }
+        if kv.iter().any(|(k, _)| k.receiver_matters()) {
+            crate::function::sort_sorted(&kv, budget)?;
+        }
         fun_sorted(kv, dom, budget)
+    }
+
+    /// Whether TLC may compare this value with another and fail only where one of the two is
+    /// the receiver: a typed model value takes no value of another kind, and a record only
+    /// what it can convert to one
+    fn receiver_matters(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
+            Value::Model(m) => compare::model_type(m).is_some(),
+            Value::Set(xs) => xs.iter().any(Value::receiver_matters),
+            Value::Seq(xs, _) => xs.iter().any(Value::receiver_matters),
+            Value::Rec(..) | Value::Fun(..) | Value::LazyFun(_) | Value::Lazy(_) => true,
+        }
     }
 
     /// A function from its graph, keys in any order and distinct, in its canonical form, its

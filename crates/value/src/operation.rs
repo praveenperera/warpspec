@@ -181,6 +181,30 @@ impl FcnKind {
         }
     }
 
+    /// Whether the class holds a domain `1..n` or `a..b` by its bounds, so that comparing it with
+    /// a listed domain of the same size takes only integers
+    #[inline]
+    pub const fn on_interval(self) -> bool {
+        match self {
+            Self::Tuple | Self::IntervalFcn => true,
+            Self::Record | Self::DomainFcn => false,
+        }
+    }
+
+    /// Whether `equals` and `compareTo` of this class fail on a function of class `arg` with
+    /// this domain before they compare sizes. `RecordValue` converts the argument with
+    /// `toRcd()`; the others take any function, by `toTuple()` or `toFcnRcd()`
+    #[inline]
+    pub const fn refuses_function(self, arg: FcnKind, domain: GraphDomain) -> bool {
+        match self {
+            Self::Record => {
+                !arg.converts_to_record()
+                    || !matches!(domain, GraphDomain::Empty | GraphDomain::Fields)
+            }
+            Self::Tuple | Self::IntervalFcn | Self::DomainFcn => false,
+        }
+    }
+
     /// Whether `toRcd()` succeeds on a function of this class whose keys are all strings, which
     /// those of an empty function are
     #[inline]
@@ -262,6 +286,120 @@ impl GraphDomain {
             Self::Fields => Top::Str,
         };
         crate::clash(keys, key) == Some(crate::Clash::Error)
+    }
+}
+
+/// Which classes TLC may hold the functions of an operation's operands in, where a canonical
+/// value leaves more than one
+///
+/// Each field starts at whatever TLC allows, and a caller that proves the operands hold no
+/// function of a class takes it away
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Held {
+    /// Whether a function on `1..n`, the empty one included, may be a `TupleValue`
+    pub tuples: bool,
+    /// Whether a function on strings may be a `RecordValue`
+    pub records: bool,
+    /// Whether a function on strings may be an `FcnRcdValue`, as `[x \in S |-> e]` builds
+    pub functions_on_strings: bool,
+    /// Whether a function may be an `FcnRcdValue` on an interval, the empty one included
+    pub functions_on_intervals: bool,
+    /// Whether a nonempty sequence may be an `FcnRcdValue`, on an interval or a listed domain
+    pub functions_on_indices: bool,
+    /// Whether the empty function or one with an integer key may be an `FcnRcdValue` on a
+    /// domain that is no interval
+    pub functions_on_lists: bool,
+    /// Whether a set may be one TLC has not listed, such as `S \X T`. It compares two of those
+    /// by their parts, which can fail where their members differ and differ where those fail
+    pub unlisted: bool,
+    /// Whether a function may hold its keys out of order, as `@@` leaves them, or as TLC
+    /// enumerates a union it has not listed for the domain of `[x \in S |-> e]`
+    pub disordered: bool,
+    /// Whether a set of integers may be an interval, whose union with other sets TLC lists only
+    /// when it is asked for its members
+    pub intervals: bool,
+}
+
+impl Held {
+    /// Every class
+    pub const ANY: Held = Held {
+        tuples: true,
+        records: true,
+        functions_on_strings: true,
+        functions_on_intervals: true,
+        functions_on_indices: true,
+        functions_on_lists: true,
+        unlisted: true,
+        disordered: true,
+        intervals: true,
+    };
+
+    /// What holds of values without functions or sets
+    pub const NONE: Held = Held::from_bits(0);
+
+    /// The facts as the bits of a word, which [`Held::from_bits`] reads
+    pub const fn bits(self) -> u32 {
+        self.records as u32
+            | (self.functions_on_strings as u32) << 1
+            | (self.functions_on_intervals as u32) << 2
+            | (self.functions_on_indices as u32) << 3
+            | (self.tuples as u32) << 4
+            | (self.functions_on_lists as u32) << 5
+            | (self.unlisted as u32) << 6
+            | (self.disordered as u32) << 7
+            | (self.intervals as u32) << 8
+    }
+
+    /// The facts [`Held::bits`] gave as `bits`
+    pub const fn from_bits(bits: u32) -> Self {
+        Held {
+            records: bits & 1 != 0,
+            functions_on_strings: bits & 2 != 0,
+            functions_on_intervals: bits & 4 != 0,
+            functions_on_indices: bits & 8 != 0,
+            tuples: bits & 16 != 0,
+            functions_on_lists: bits & 32 != 0,
+            unlisted: bits & 64 != 0,
+            disordered: bits & 128 != 0,
+            intervals: bits & 256 != 0,
+        }
+    }
+
+    /// What holds of the operands these facts hold of and of those `o` does
+    #[must_use]
+    pub const fn join(self, o: Self) -> Self {
+        Self::from_bits(self.bits() | o.bits())
+    }
+
+    /// Whether a function with this domain may be of class `kind`. Every class may hold it where
+    /// the facts leave none, as then there is no such function
+    pub const fn admits(self, kind: FcnKind, domain: GraphDomain) -> bool {
+        self.leaves(kind, domain) || {
+            let kinds = domain.kinds();
+            let mut i = 0;
+            while i < kinds.len() {
+                if self.leaves(kinds[i], domain) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    const fn leaves(self, kind: FcnKind, domain: GraphDomain) -> bool {
+        let indices = self.functions_on_indices || !matches!(domain, GraphDomain::Sequence);
+        match (kind, domain) {
+            (FcnKind::Tuple, _) => self.tuples,
+            (FcnKind::Record, _) => self.records,
+            (FcnKind::IntervalFcn, _) => self.functions_on_intervals && indices,
+            (FcnKind::DomainFcn, GraphDomain::Fields) => self.functions_on_strings,
+            (FcnKind::DomainFcn, GraphDomain::Listed) => true,
+            (
+                FcnKind::DomainFcn,
+                GraphDomain::Empty | GraphDomain::Sequence | GraphDomain::Integers,
+            ) => self.functions_on_lists && indices,
+        }
     }
 }
 

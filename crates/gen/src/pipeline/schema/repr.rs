@@ -14,6 +14,7 @@ use super::stored::WORD_MEMBERS;
 use crate::pipeline::admission::{DeclineReason, EncodingLimit};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::options::{CompileOptions, LimitSource};
+use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
 
 /// Integers a set may draw from for it to be a bitset whatever its size. A wider range is a
@@ -254,6 +255,18 @@ pub(crate) fn repr_of(
                 bits,
             ))
         }
+        // such a set may be one TLC cannot sort, which the arena holds as a value held whole.
+        // Model values of several types have a register form, whose sets a state write checks
+        (Sort::Set(e), Bounds::SetCap { elem, .. })
+            if sorts::has_dynamic(e) && !orders_all(elem, tree) =>
+        {
+            interned()
+        }
+        (Sort::Function { dom, .. }, Bounds::Map { universe, .. })
+            if sorts::has_dynamic(dom) && !tree.orders_all(universe) =>
+        {
+            interned()
+        }
         (Sort::Set(s), Bounds::SetCap { max_len, elem }) => {
             if let Some(universe) = universe(s, elem, tree) {
                 let bits = Width::new(u32::try_from(universe.len()).map_err(|_| limit(var))?);
@@ -354,7 +367,7 @@ pub(crate) fn repr_of(
             let n = u32::try_from(universe.len()).map_err(|_| limit(var))?;
             Ok((
                 VarRepr::Map {
-                    universe: universe.clone(),
+                    universe: tree.listed(universe),
                     range: Box::new(rr),
                 },
                 rw.try_mul(n, var)?.try_add(Width::new(n), var)?,
@@ -576,12 +589,26 @@ fn integers(
         .collect()
 }
 
+/// Whether TLC orders every two values within `bounds`, as far as their listed parts tell
+fn orders_all(bounds: &Bounds, tree: &Tree) -> bool {
+    match bounds {
+        Bounds::FiniteDomain(vs) => tree.orders_all(vs),
+        Bounds::SeqLen { elem, .. } => orders_all(elem, tree),
+        Bounds::SetCap { elem, .. } => orders_all(elem, tree),
+        Bounds::Tuple(parts) => parts.iter().all(|b| orders_all(b, tree)),
+        Bounds::Record(fields) => fields.values().all(|b| orders_all(b, tree)),
+        Bounds::Function { keys, range } => tree.orders_all(keys) && orders_all(range, tree),
+        Bounds::Map { universe, range } => tree.orders_all(universe) && orders_all(range, tree),
+        Bounds::None | Bounds::IntRange { .. } | Bounds::Dynamic => true,
+    }
+}
+
 /// The members a set of this element sort and bounds can draw from, in TLC's order, when few
 /// enough to keep one bit each
 fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> {
     match (sort, elem) {
         (Sort::Bool, _) => Some(vec![tree.bool(false), tree.bool(true)]),
-        (_, Bounds::FiniteDomain(vs)) if vs.len() <= MAX_SET_BITS => Some(vs.clone()),
+        (_, Bounds::FiniteDomain(vs)) if vs.len() <= MAX_SET_BITS => Some(tree.listed(vs)),
         (
             Sort::Int,
             Bounds::IntRange {

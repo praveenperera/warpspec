@@ -15,6 +15,8 @@ pub fn of_value(v: &CanonValue) -> Sort {
         Node::Str(_) => Sort::Str,
         Node::Model(_) => Sort::Model,
         Node::Set(xs) => set(join_all(xs.iter().map(of_value))),
+        // no register lists a set that cannot be listed
+        Node::Unsorted(_) => Sort::Dynamic,
         Node::Seq(xs) => {
             let sorts: Vec<Sort> = xs.iter().map(of_value).collect();
             match sorts.split_first() {

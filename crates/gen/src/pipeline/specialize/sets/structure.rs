@@ -5,9 +5,7 @@ use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
 
 use super::super::value::{comparable, mixed};
-use super::super::{
-    Halt, MAX_UNROLL, R, Spec, St, model_member, sorts, static_int, too_large, unsupported,
-};
+use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int, too_large, unsupported};
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{ArenaOp, CoreVal, Sort};
@@ -136,8 +134,11 @@ impl<'a> Spec<'a> {
         let have = self.on_arena_or_trap(ArenaOp::Domain, [x.clone()], id)?;
         if x_kind.converts_empty_to_record() != Some(true) {
             let empty = self.op(self.tree.set(Vec::new()), id)?;
-            let is_empty =
-                self.on_arena_or_trap(ArenaOp::Eq, [have.clone(), CoreVal::Static(empty)], id)?;
+            let is_empty = self.on_arena_or_trap(
+                ArenaOp::Eq { reflexive: true },
+                [have.clone(), CoreVal::Static(empty)],
+                id,
+            )?;
             let not_empty = self.not(is_empty);
             self.trap_unless(
                 not_empty,
@@ -147,7 +148,7 @@ impl<'a> Spec<'a> {
             )?;
         }
         let names = [have.clone(), CoreVal::Static(names)];
-        let here = self.on_arena_or_trap(ArenaOp::Eq, names, id)?;
+        let here = self.on_arena_or_trap(ArenaOp::Eq { reflexive: true }, names, id)?;
         self.cond(
             here,
             |s| {
@@ -259,6 +260,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Fun(_) => return Ok(RecordNames::Unknown),
             },
@@ -299,10 +301,7 @@ impl<'a> Spec<'a> {
             | Sort::Variants(_)
             | Sort::Record(_)
             | Sort::Function { .. } => Ok(true),
-            Sort::Model => match model_member(x, self.types.typed()) {
-                Some(false) => Ok(false),
-                Some(true) | None => self.model_fault(x, id),
-            },
+            Sort::Model => self.no_member(x, id).map(|_| false),
             Sort::Symbol | Sort::Dynamic => {
                 unsupported("a set-of-functions membership of a value of varying shape")
             }

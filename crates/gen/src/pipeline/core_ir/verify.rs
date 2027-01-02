@@ -12,7 +12,6 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -501,13 +500,13 @@ impl CoreProgram {
     }
 }
 
-/// Whether every listed universe within `repr` is strictly ascending in TLC's order, which a
-/// walk over a set's bits relies on
+/// Whether every listed universe within `repr` holds its values once each in canonical order,
+/// which a walk over a set's bits relies on. That is TLC's order on every two values TLC orders
 fn ordered_universes(repr: &VarRepr, tree: &Tree) -> bool {
     match repr {
-        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => universe
-            .windows(2)
-            .all(|w| tree.cmp(&w[0], &w[1]) == Ok(Ordering::Less)),
+        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => {
+            tree.listed(universe) == *universe
+        }
         VarRepr::SparseSet { elem, .. } => ordered_universes(elem, tree),
         VarRepr::Seq { elem, .. } | VarRepr::Function { range: elem, .. } => {
             ordered_universes(elem, tree)
@@ -885,7 +884,8 @@ impl Verifier<'_> {
                         | Node::Int(_)
                         | Node::Str(_)
                         | Node::Model(_)
-                        | Node::Set(_) => false,
+                        | Node::Set(_)
+                        | Node::Unsorted(_) => false,
                     };
                 }
                 match sorts::of(f) {
@@ -1039,7 +1039,7 @@ impl Verifier<'_> {
                 self.site(*site, r)?;
                 sorts::has_dynamic(sort) || sorts::has_dynamic(&sorts::of(value))
             }
-            CoreExpr::Arena { op, args, site } => {
+            CoreExpr::Arena { op, args, site, .. } => {
                 self.site(*site, r)?;
                 let (want, result) = op.sorts();
                 *sort == result
@@ -1274,6 +1274,7 @@ fn known_bool(v: &CoreVal) -> Option<bool> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -1314,6 +1315,7 @@ fn static_int(v: &CoreVal) -> Option<i32> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -1336,6 +1338,7 @@ fn total_on(e: &CoreExpr) -> bool {
                 | Node::Int(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => false,
