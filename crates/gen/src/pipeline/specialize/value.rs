@@ -153,6 +153,17 @@ impl Demand {
         }
     }
 
+    /// What a set TLC walks as it holds it, and never sorts, is asked for where it lists the set
+    /// made of it: the base of a filter, the domain of a set of functions
+    pub(super) fn of_walked(self) -> Self {
+        match self {
+            Self::Listed | Self::Normalized | Self::Sorted | Self::Assignment => Self::Listed,
+            Self::SameKind => Self::SameKind,
+            Self::Evaluated => Self::Evaluated,
+            Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => Self::Value,
+        }
+    }
+
     /// Whether a value already evaluated on a dominating path under `self` (yielding `val`)
     /// satisfies a later use with demand `needed`
     pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {

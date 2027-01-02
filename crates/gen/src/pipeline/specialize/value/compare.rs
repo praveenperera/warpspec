@@ -8,7 +8,6 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
 use super::super::sets::TupleWidth;
-use super::super::sorts::Kind;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{
@@ -253,7 +252,7 @@ impl<'a> Spec<'a> {
         // before any member
         if !same_kind && let Some(same_size) = self.same_size([&x, &y], id)? {
             return self.short(true, same_size, |s| {
-                match s.first_difference([&x, &y], id)? {
+                match s.first_difference([a, b], [&x, &y], env, st, id)? {
                     Some(equal) => Ok(equal),
                     None => s.equal_values([a, b], [x, y], env, st, id),
                 }
@@ -280,29 +279,30 @@ impl<'a> Spec<'a> {
         self.eq(x, y, id).map(Some)
     }
 
-    /// What the first members two known sets of one size do not share settle: TLC compares no
-    /// later ones where these are unequal, and fails where they are of two kinds
-    fn first_difference(&mut self, sets: [&CoreVal; 2], id: Option<ExprId>) -> R<Option<CoreVal>> {
-        let [CoreVal::Static(a), CoreVal::Static(b)] = sets else {
+    /// What the first members two known sets of one size do not share settle. Where they are a
+    /// tuple and a function, the value core does not know which of them is a `TupleValue`
+    fn first_difference(
+        &mut self,
+        [a, b]: [&'a Expr; 2],
+        sets: [&CoreVal; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let [CoreVal::Static(x), CoreVal::Static(y)] = sets else {
             return Ok(None);
         };
-        let (Some(xs), Some(ys)) = (members(a), members(b)) else {
+        let (Some(xs), Some(ys)) = (members(x), members(y)) else {
             return Ok(None);
         };
+        if let Ok(equal) = self.tree.eq(x, y) {
+            return Ok(Some(self.bool(equal)));
+        }
         let Some((x, y)) = xs.iter().zip(ys.iter()).find(|(x, y)| x != y) else {
             return Ok(None);
         };
-        match (sorts::kind_of_value(x), sorts::kind_of_value(y)) {
-            // an untyped model value is unequal to any other value
-            (None, _) | (_, None) if !self.types.typed() => Ok(Some(self.bool(false))),
-            (Some(a), Some(b)) if a != b => self.fail(
-                FaultCause::EvalError,
-                format!("Attempted to check equality of {x} with {y}"),
-                id,
-            ),
-            (Some(Kind::Bool | Kind::Int | Kind::Str), Some(_)) => Ok(Some(self.bool(false))),
-            (Some(Kind::Set | Kind::Function), Some(_)) | (None, _) | (_, None) => Ok(None),
-        }
+        let kinds = [a, b].map(|set| self.member_func_kind(st, set, env));
+        self.tuple_is_function(kinds, [x, y], id)
     }
 
     /// Whether a `TupleValue` equals the function on other keys that TLC compares it with. Of
@@ -310,21 +310,16 @@ impl<'a> Spec<'a> {
     /// that is no integer
     fn tuple_is_function(
         &mut self,
-        [a, b]: [&'a Expr; 2],
-        values: [&CoreVal; 2],
-        env: &Env<'a>,
-        st: &St,
+        [a, b]: [FuncKind; 2],
+        [x, y]: [&CanonValue; 2],
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
-        let [CoreVal::Static(x), CoreVal::Static(y)] = values else {
-            return Ok(None);
-        };
         let (tuple, elements, graph) = match (x.node(), y.node()) {
             (Node::Seq(elements), Node::Fun(graph)) => (a, elements, graph),
             (Node::Fun(graph), Node::Seq(elements)) => (b, elements, graph),
             _ => return Ok(None),
         };
-        if self.func_kind(st, tuple, env) != FuncKind::Tuple {
+        if tuple != FuncKind::Tuple {
             return Ok(None);
         }
         if elements.len() != graph.len() {
@@ -512,8 +507,11 @@ impl<'a> Spec<'a> {
                 },
             }
         }
-        if let Some(equal) = self.tuple_is_function([a, b], [&x, &y], env, st, id)? {
-            return Ok(equal);
+        if let [CoreVal::Static(x), CoreVal::Static(y)] = [&x, &y] {
+            let kinds = [a, b].map(|e| self.func_kind(st, e, env));
+            if let Some(equal) = self.tuple_is_function(kinds, [x, y], id)? {
+                return Ok(equal);
+            }
         }
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
             s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)

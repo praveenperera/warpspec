@@ -169,7 +169,7 @@ impl<'a> Spec<'a> {
         Ok(n > 0)
     }
 
-    /// The members of `e`, a union whose parts the model tells but whose members no one value
+    /// The members of `e`, a set literal or a union whose members the model tells but no one value
     /// holds together, in no order TLC gives them
     pub(in crate::pipeline::specialize) fn loose_members(
         &mut self,
@@ -183,6 +183,22 @@ impl<'a> Spec<'a> {
         let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
             return Ok(None);
         };
+        if let ExprKind::SetEnum(xs) = &e.kind {
+            return self.probe(|s| {
+                let mut all: Vec<CanonValue> = Vec::with_capacity(xs.len());
+                for x in xs {
+                    match s.value(x, &env, st) {
+                        Ok(CoreVal::Static(v)) if all.contains(&v) => {}
+                        Ok(CoreVal::Static(v)) => all.push(v),
+                        Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
+                            return Ok(Trial::Proof(None));
+                        }
+                        Err(h @ Halt::Halted(_)) => return Err(h),
+                    }
+                }
+                Ok(Trial::Proof(Some(all)))
+            });
+        }
         let ExprKind::Builtin(op @ (BuiltinId::Union | BuiltinId::BigUnion), args) = &e.kind else {
             return Ok(None);
         };

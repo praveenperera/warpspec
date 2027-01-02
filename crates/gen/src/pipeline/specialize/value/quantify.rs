@@ -6,7 +6,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
 use super::super::sets::TupleWidth;
-use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::super::{Halt, R, Spec, St, Trial, members, sorts, static_bool, unsupported};
 use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
@@ -249,10 +249,68 @@ impl<'a> Spec<'a> {
             }
         }
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
-        let set = self.domain_set(&b.set, env, st, d, id)?;
+        let base = |s: &mut Self| s.domain_set(&b.set, env, st, d.of_walked(), id);
+        let set = match self.or_declined(base)? {
+            Some(set) => set,
+            None => match self.loose_filter(b, p, env, st, d, id)? {
+                Some(kept) => return Ok(kept),
+                None => base(self)?,
+            },
+        };
         let computed = class.class.reduces() == Some(true)
             || (d.tests_empty()
                 && matches!(&set, CoreVal::Static(c) if members(c).is_some_and(|xs| xs.len() <= 1)));
         self.order_free(computed, id, |s| s.filter_with(b, set, p, env, st, e))
+    }
+
+    /// `{b : p}` where no one value holds the members of its base together and the model tells
+    /// which of them `p` keeps. TLC tests every member, so one whose test fails is its error in
+    /// any order
+    fn loose_filter(
+        &mut self,
+        b: &'a Bind,
+        p: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let Some(xs) = self.loose_members(&b.set, env, st)? else {
+            return Ok(None);
+        };
+        let keeps = |s: &mut Self, x: &CanonValue| -> R<CoreVal> {
+            let env = s.bind_context(std::slice::from_ref(b), std::slice::from_ref(x), env, id)?;
+            s.truth(p, &env, st, "a set filter's predicate")
+        };
+        let kept = self.probe(|s| {
+            let mut kept = Vec::with_capacity(xs.len());
+            for x in &xs {
+                let Some(keep) = static_bool(&keeps(s, x)?) else {
+                    return Ok(Trial::Proof(None));
+                };
+                if keep {
+                    kept.push(x.clone());
+                }
+            }
+            Ok(Trial::Proof(Some(kept)))
+        });
+        match kept {
+            Ok(Some(kept)) => {
+                if d.lists_whole() {
+                    self.sorted_together(&kept, id)?;
+                }
+                self.op(self.tree.set(kept), id)
+                    .map(|set| Some(CoreVal::Static(set)))
+            }
+            Ok(None) | Err(Halt::Decline(_)) => Ok(None),
+            Err(Halt::Fails(_)) => {
+                self.scanned(xs.len(), false, id, |s, i| {
+                    keeps(s, &xs[i])?;
+                    Ok(s.bool(true))
+                })?;
+                Ok(None)
+            }
+            Err(h @ Halt::Halted(_)) => Err(h),
+        }
     }
 }

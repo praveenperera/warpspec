@@ -627,7 +627,7 @@ impl<'a> Spec<'a> {
             self.value_by(r, r_env, st, Demand::Evaluated)?;
             return self.discarded_set(id);
         }
-        let dom = self.value_by(d, d_env, st, demand.of_operand())?;
+        let dom = self.value_by(d, d_env, st, demand.of_walked())?;
         let dom_static_empty = matches!(
             &dom,
             CoreVal::Static(dc) if matches!(dc.node(), Node::Set(xs) if xs.is_empty())

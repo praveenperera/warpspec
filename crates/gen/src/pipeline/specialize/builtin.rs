@@ -123,8 +123,13 @@ impl<'a> Spec<'a> {
                 self.union_operand(a, env, st, Demand::Value)?
             } else if b == B::Cardinality {
                 self.value_by(a, env, st, Demand::Normalized)?
-            } else if b == B::IsFiniteSet || (b == B::Subseteq && i == 0) {
+            } else if b == B::IsFiniteSet {
                 self.listed(a, env, st)?
+            } else if b == B::Subseteq && i == 0 {
+                match self.or_declined(|s| s.listed(a, env, st))? {
+                    Some(left) => left,
+                    None => return self.subset_of(a, &args[1], env, st, id),
+                }
             } else {
                 self.value(a, env, st)?
             };
@@ -149,8 +154,9 @@ impl<'a> Spec<'a> {
             self.value_by(set, env, st, Demand::Evaluated)?;
             return self.discarded_set(id);
         }
+        // TLC sorts the set before it lists its subsets
         let sub_demand = match d.lists() {
-            true => Demand::Listed,
+            true => Demand::Sorted,
             false => Demand::Value,
         };
         let v = self.value_by(set, env, st, sub_demand)?;
