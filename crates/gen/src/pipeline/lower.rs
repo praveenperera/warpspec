@@ -161,6 +161,11 @@ pub(super) fn lower_under(
         decoder,
         core.program().traps(),
         core.program().temps.len(),
+        core.program()
+            .run_constants
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
     )?;
     Ok((package, weight))
 }
@@ -587,7 +592,12 @@ fn module(
         // specialization can fold a startup register into a constant. witness
         // verification runs the original predicate and constraints, not the fold
         let facts = core.layout().program();
-        meta.init_replay = if std::iter::once(facts.search.init)
+        meta.init_replay = if warpspec_sema::run_constants::roots_observe_runtime(
+            &input.program.names,
+            input.program.ops.as_slice(),
+            std::iter::once(facts.search.init)
+                .chain(input.checks.constraints.iter().map(|c| c.expr)),
+        ) && std::iter::once(facts.search.init)
             .chain(input.checks.constraints.iter().map(|c| c.expr))
             .any(|e| facts.effects.at(e.id()).reads_registers)
         {

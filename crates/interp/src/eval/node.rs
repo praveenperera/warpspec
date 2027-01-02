@@ -666,7 +666,11 @@ impl<'p> Machine<'p> {
                     let def = &self.prog.hir.ops[*op];
                     if def.recursive
                         || def.params.len() != args.len()
-                        || !expr_targets_tlc_get(&def.body, &self.prog.hir.ops, 4)
+                        || !warpspec_sema::run_constants::expr_targets_tlc_get(
+                            &def.body,
+                            &self.prog.hir.ops,
+                            4,
+                        )
                     {
                         return Ok(None);
                     }
@@ -703,22 +707,5 @@ impl<'p> Machine<'p> {
             Ok(false)
         })?;
         Ok(found)
-    }
-}
-
-fn expr_targets_tlc_get(
-    e: &Expr,
-    ops: &warpspec_sema::hir::Ops,
-    depth: usize,
-) -> bool {
-    match &e.kind {
-        ExprKind::Builtin(BuiltinId::TlcGet, _) => true,
-        ExprKind::Label(inner) => expr_targets_tlc_get(inner, ops, depth),
-        ExprKind::Let(_, body) => expr_targets_tlc_get(body, ops, depth),
-        ExprKind::Call(op, _) if depth > 0 => {
-            let def = &ops[*op];
-            !def.recursive && expr_targets_tlc_get(&def.body, ops, depth - 1)
-        }
-        _ => false,
     }
 }

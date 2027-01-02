@@ -218,6 +218,18 @@ impl<'a> Infer<'a, '_> {
             }
             ExprKind::App(f, args) => self.app(f, args, cx),
             ExprKind::Field(r, n) => {
+                if let Some((tlc_args, tcx)) = self.unwrap_tlc_get(r, cx, 8)
+                    && let [arg] = tlc_args
+                {
+                    let key = self.eval(arg, tcx);
+                    if self.known_str(key).as_deref() == Some("config") {
+                        let field = self.input.program.names.text(*n);
+                        return self.resolve_config_field_shape(field);
+                    }
+                    let rv = self.tlc_get_shape(key);
+                    let key = self.string(self.input.program.names.text(*n));
+                    return self.s.apply(rv, key);
+                }
                 let r = self.eval(r, cx);
                 let key = self.string(self.input.program.names.text(*n));
                 self.s.apply(r, key)
@@ -623,6 +635,23 @@ impl<'a> Infer<'a, '_> {
 
     /// `f[args]`, a constructor's body read for the key alone, as TLC reads it
     fn app(&mut self, f: &'a Expr, args: &'a [Expr], cx: Cx) -> ShapeId {
+        if args.len() == 1
+            && let Some((tlc_args, tcx)) = self.unwrap_tlc_get(f, cx, 8)
+            && let [arg] = tlc_args
+        {
+            let key = self.eval(arg, tcx);
+            if self.known_str(key).as_deref() == Some("config") {
+                let field_shape = self.eval(&args[0], cx);
+                return match self.known_str(field_shape) {
+                    Some(field) => self.resolve_config_field_shape(&field),
+                    None if self.s.known(field_shape).is_some() => Shapes::BOTTOM,
+                    None => Shapes::DYNAMIC,
+                };
+            }
+            let fv = self.tlc_get_shape(key);
+            let k = self.key(args, cx);
+            return self.s.apply(fv, k);
+        }
         let key = self.key(args, cx);
         if let Some((cons_id, bind, body)) = self.constructor(f, cx.env, 32)
             && let Some(env) = self.bind_key(bind, key, body.env, args.len(), cons_id)
@@ -723,8 +752,154 @@ impl<'a> Infer<'a, '_> {
             let (elem, len) = self.s.run(s);
             return self.s.add(Shape::Seq { elem, len });
         }
+        if let (B::TlcGet, [arg]) = (b, args) {
+            let key = self.eval(arg, cx);
+            return self.tlc_get_shape(key);
+        }
+        if let (B::Domain, [arg]) = (b, args)
+            && let Some((tlc_args, tcx)) = self.unwrap_tlc_get(arg, cx, 8)
+            && let [tlc_arg] = tlc_args
+        {
+            let key = self.eval(tlc_arg, tcx);
+            if self.known_str(key).as_deref() == Some("config") {
+                let rc = warpspec_sema::run_constants::RunConstants::new(
+                    &self.input.jvm,
+                    self.input.config,
+                );
+                let items: Vec<String> = rc.config_domain().iter().map(|s| (*s).to_owned()).collect();
+                return self.run_constant_shape(
+                    warpspec_sema::run_constants::RunConstantValue::StrSet(items),
+                );
+            }
+            let fv = self.tlc_get_shape(key);
+            return self.s.builtin(B::Domain, &[fv]);
+        }
         let xs: Vec<ShapeId> = args.iter().map(|a| self.eval(a, cx)).collect();
         self.s.builtin(b, &xs)
+    }
+
+    fn made_string(&mut self, text: &str) -> ShapeId {
+        let tree = self.s.tree;
+        match tree.str(tree.names().name(text)) {
+            Ok(v) => self.s.value(v),
+            Err(_) => Shapes::DYNAMIC,
+        }
+    }
+
+    fn known_str(&self, id: ShapeId) -> Option<String> {
+        match self.s.known(id)?.node() {
+            Node::Str(s) => Some(s.as_str().to_owned()),
+            _ => None,
+        }
+    }
+
+    fn run_constant_shape(
+        &mut self,
+        val: warpspec_sema::run_constants::RunConstantValue,
+    ) -> ShapeId {
+        use warpspec_sema::run_constants::RunConstantValue;
+        match val {
+            RunConstantValue::Bool(b) => self.s.bool(b),
+            RunConstantValue::Int(n) => self.s.int(Span::new(n, n)),
+            RunConstantValue::Str(s) => self.made_string(&s),
+            RunConstantValue::StrSet(items) => {
+                let tree = self.s.tree;
+                let vals: Option<Vec<CanonValue>> = items
+                    .iter()
+                    .map(|s| tree.str(tree.names().name(s)).ok())
+                    .collect();
+                match vals.and_then(|vs| tree.set(vs).ok()) {
+                    Some(set) => self.s.value(set),
+                    None => Shapes::DYNAMIC,
+                }
+            }
+        }
+    }
+
+    fn resolve_config_field_shape(&mut self, field: &str) -> ShapeId {
+        let rc = warpspec_sema::run_constants::RunConstants::new(
+            &self.input.jvm,
+            self.input.config,
+        );
+        match rc.resolve_config_field(field) {
+            Ok((_, val)) => self.run_constant_shape(val),
+            Err(warpspec_sema::run_constants::RunConstantError::Eval(_)) => Shapes::BOTTOM,
+            Err(warpspec_sema::run_constants::RunConstantError::Unsupported(_)) => Shapes::DYNAMIC,
+        }
+    }
+
+    fn tlc_get_shape(&mut self, key: ShapeId) -> ShapeId {
+        if let Some(name) = self.known_str(key) {
+            match warpspec_sema::run_constants::classify_tlc_get_key(&name) {
+                Some(warpspec_sema::run_constants::RunConstantKey::JvmProperty) => {
+                    let rc = warpspec_sema::run_constants::RunConstants::new(
+                        &self.input.jvm,
+                        self.input.config,
+                    );
+                    return match rc.resolve_jvm_property(&name) {
+                        Ok(val) => self.run_constant_shape(val),
+                        Err(warpspec_sema::run_constants::RunConstantError::Eval(_)) => {
+                            Shapes::BOTTOM
+                        }
+                        Err(warpspec_sema::run_constants::RunConstantError::Unsupported(_)) => {
+                            Shapes::DYNAMIC
+                        }
+                    };
+                }
+                Some(warpspec_sema::run_constants::RunConstantKey::Config) => {
+                    return Shapes::DYNAMIC;
+                }
+                None => {}
+            }
+        }
+        self.s.builtin(BuiltinId::TlcGet, &[key])
+    }
+
+    fn unwrap_tlc_get(
+        &mut self,
+        mut e: &'a Expr,
+        mut cx: Cx,
+        depth: u32,
+    ) -> Option<(&'a [Expr], Cx)> {
+        for _ in 0..depth {
+            match &e.kind {
+                ExprKind::Builtin(BuiltinId::TlcGet, args) => return Some((args, cx)),
+                ExprKind::Label(inner) => e = inner,
+                ExprKind::Let(g, body) => {
+                    cx.env = self.let_frame(g, cx.env, BinderSite::Let(e.id()));
+                    e = body;
+                }
+                ExprKind::Local(slot) => match self.lookup(cx.env, *slot)? {
+                    (Slot::Lazy(scoped), _) => {
+                        e = scoped.expr;
+                        cx.env = scoped.env;
+                    }
+                    (Slot::Let(d), at) if d.params.is_empty() => {
+                        e = &d.body;
+                        cx.env = at;
+                    }
+                    _ => return None,
+                },
+                ExprKind::Call(op, args) if !kept(self.input, *op) => {
+                    let def = &self.input.program.ops[*op];
+                    if def.recursive
+                        || def.params.len() != args.len()
+                        || !warpspec_sema::run_constants::expr_targets_tlc_get(
+                            &def.body,
+                            &self.input.program.ops,
+                            4,
+                        )
+                    {
+                        return None;
+                    }
+                    let (body, next_cx) = self.enter(Callee::Global(*op), args, cx)?;
+                    e = body;
+                    cx = next_cx;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     pub(super) fn fold(&mut self, method: FoldMethod, args: &'a [Expr], cx: Cx) -> ShapeId {

@@ -215,6 +215,7 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
         invariants: vec![],
         live: None,
         sites: vec![],
+        run_constants: Default::default(),
         temps: vec![sort.clone()],
         view: Some(Block {
             stmts: vec![Stmt::Let {

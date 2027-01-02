@@ -48,7 +48,7 @@ pub(crate) mod visit;
 use crate::pipeline::DeclineRule;
 use visit::{Seen, Visit};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -811,6 +811,9 @@ pub struct CoreProgram {
     pub sites: Vec<FaultSite>,
     /// The sort of each temporary, by id
     pub temps: Vec<Sort>,
+    /// Run constants folded into this compiled program, with their resolved outcome
+    pub run_constants:
+        BTreeMap<warpspec_sema::run_constants::RunConstant, warpspec_sema::run_constants::RunConstantOutcome>,
 }
 
 impl CoreProgram {
@@ -1294,6 +1297,7 @@ impl CoreBuilder {
             live: parts.live,
             sites: self.sites,
             temps: self.temps,
+            run_constants: parts.run_constants,
         }
     }
 }
@@ -1306,6 +1310,8 @@ pub struct CoreParts {
     pub invariants: Vec<Invariant>,
     pub view: Option<Block>,
     pub live: Option<LiveProgram>,
+    pub run_constants:
+        BTreeMap<warpspec_sema::run_constants::RunConstant, warpspec_sema::run_constants::RunConstantOutcome>,
 }
 
 /// Calls `f` on each operand of `expr`, in order

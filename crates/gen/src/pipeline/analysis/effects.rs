@@ -60,7 +60,8 @@ pub(crate) struct EffectFacts {
 impl EffectFacts {
     pub fn of(input: &CompilerInput<'_>, graph: &CallGraph<'_>) -> Self {
         let ops = input.program.ops.as_slice();
-        let calls = CallFacts::in_search(ops, &graph.roots, |id| kept(input, id));
+        let calls =
+            CallFacts::in_search_in(&input.program.names, ops, &graph.roots, |id| kept(input, id));
         let mut marked = HashMap::new();
         let mut mark = |id: ExprId, needs: CompilerNeeds| {
             if !needs.is_empty() {

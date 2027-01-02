@@ -203,6 +203,7 @@ fn specialize_search<'i, 's>(
     let init_reads = s.init_reads;
     let budget = s.budget;
     let unrolled = s.unrolled;
+    let run_constants = std::mem::take(&mut s.run_constants);
     let (builder, stored) = s.into_stored(&input.startup.tree);
     let program = builder.finish(CoreParts {
         vars,
@@ -211,6 +212,7 @@ fn specialize_search<'i, 's>(
         invariants,
         view,
         live,
+        run_constants,
     });
     // an otherwise valid guard may have a continuation that needs ordinary
     // enumeration. Decline it before handing the program to the verifier

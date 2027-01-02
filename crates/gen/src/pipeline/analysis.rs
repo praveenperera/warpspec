@@ -857,7 +857,15 @@ fn admission(
         ExprKind::Const(c) => {
             consts.insert(*c);
         }
-        ExprKind::Builtin(BuiltinId::TlcGet, _) => reads_registers = true,
+        ExprKind::Builtin(BuiltinId::TlcGet, _)
+            if !warpspec_sema::run_constants::expr_is_static_run_constant_tlc_get(
+                e,
+                &input.program.names,
+                input.program.ops.as_slice(),
+            ) =>
+        {
+            reads_registers = true;
+        }
         _ => {}
     });
     for c in consts {
@@ -896,6 +904,11 @@ fn admission(
         }
     }
     if reads_registers
+        && warpspec_sema::run_constants::roots_observe_runtime(
+            &input.program.names,
+            input.program.ops.as_slice(),
+            graph.roots.iter().copied(),
+        )
         && let Some((key, Err(err))) = startup.registers.iter().find(|(_, v)| v.is_err())
     {
         return Err(DeclineReason::StartupAdmission {

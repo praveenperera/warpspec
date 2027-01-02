@@ -3028,6 +3028,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         view: None,
         live: None,
         sites: vec![site.clone()],
+        run_constants: Default::default(),
         temps,
     };
     let int2 = vec![Sort::Int, Sort::Int];

@@ -571,6 +571,18 @@ impl<'a> Spec<'a> {
                 |s| s.function_domain(no, env, st, id),
             );
         }
+        if let Some((tlc_args, tenv)) = self.unwrap_tlc_get(f, env)?
+            && let [tlc_arg] = tlc_args
+        {
+            let key = self.value(tlc_arg, &tenv, st)?;
+            if let CoreVal::Static(k) = &key
+                && super::static_str(k).as_deref() == Some("config")
+            {
+                return self.resolve_config_domain_run_constant(id);
+            }
+            let value = self.tlc_get(key, id)?;
+            return self.domain(value, id);
+        }
         let value = self.value(f, env, st)?;
         self.domain(value, id)
     }

@@ -4,6 +4,7 @@
 use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::{ProbeModule, VerifiedModule};
+use warpspec_sema::run_constants::{RunConstant, RunConstantOutcome};
 use warpspec_sema::startup::{
     CompileRequest, EffectGrant, ModelPurpose, PackedModel, StartupIdentity,
 };
@@ -43,6 +44,7 @@ pub struct CompiledPackage {
     decoder: Layout,
     traps: Vec<Trap>,
     temps: usize,
+    run_constants: Vec<(RunConstant, RunConstantOutcome)>,
     arena: Option<std::sync::Arc<RunArena>>,
 }
 
@@ -69,6 +71,7 @@ impl CompiledPackage {
         decoder: Layout,
         traps: Vec<Trap>,
         temps: usize,
+        run_constants: Vec<(RunConstant, RunConstantOutcome)>,
     ) -> Result<Self, LowerError> {
         let request = target.request;
         let (module, purpose) = match &artifact {
@@ -118,11 +121,17 @@ impl CompiledPackage {
             decoder,
             traps,
             temps,
+            run_constants,
             arena: None,
             artifact,
             target,
             plan,
         })
+    }
+
+    /// Run constants folded into this package, with the outcome they resolved to
+    pub fn run_constants(&self) -> &[(RunConstant, RunConstantOutcome)] {
+        &self.run_constants
     }
 
     /// Every point at which a run of the model stops without an answer because the compiler
@@ -341,6 +350,7 @@ mod tests {
                 decoder.clone(),
                 Vec::new(),
                 0,
+                Vec::new(),
             )
         };
         for target in [
@@ -382,6 +392,7 @@ mod tests {
                 decoder.clone(),
                 Vec::new(),
                 0,
+                Vec::new(),
             ),
             CompiledPackage::new(
                 super::StartupIdentity {
@@ -398,6 +409,7 @@ mod tests {
                 decoder.clone(),
                 Vec::new(),
                 0,
+                Vec::new(),
             ),
         ];
         let whys: Vec<String> = mismatched

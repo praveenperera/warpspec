@@ -1389,6 +1389,7 @@ mod tests {
             live: None,
             sites: vec![],
             temps: vec![Sort::Int],
+            run_constants: Default::default(),
         };
         let repeated = program(CoreVal::Static(tree.int(1)));
         assert_eq!(
@@ -1433,6 +1434,7 @@ mod tests {
             live: None,
             sites: vec![],
             temps: vec![Sort::Int, Sort::Bool],
+            run_constants: Default::default(),
         };
         let ordinary = program(LoopPlan::Enumerate(iter.clone()));
         assert_eq!(

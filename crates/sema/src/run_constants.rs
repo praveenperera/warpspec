@@ -129,6 +129,14 @@ pub enum RunConstantError {
     Unsupported(String),
 }
 
+/// Deterministic outcome of resolving a run constant for a specific run: either a value or a
+/// TLC evaluation error (for example, selecting a simulate-only config field in BFS mode).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RunConstantOutcome {
+    Value(RunConstantValue),
+    EvalError(String),
+}
+
 /// Single-owner view over the run's JVM properties and checker options.
 #[derive(Clone, Copy, Debug)]
 pub struct RunConstants<'a> {
@@ -278,6 +286,16 @@ impl<'a> RunConstants<'a> {
             )),
         }
     }
+
+    /// Resolves `constant` to a deterministic [`RunConstantOutcome`] (value or TLC eval error),
+    /// returning `Err(why)` only when the value cannot be synthesized soundly.
+    pub fn resolve_outcome(&self, constant: &RunConstant) -> Result<RunConstantOutcome, String> {
+        match self.resolve(constant) {
+            Ok(v) => Ok(RunConstantOutcome::Value(v)),
+            Err(RunConstantError::Eval(msg)) => Ok(RunConstantOutcome::EvalError(msg)),
+            Err(RunConstantError::Unsupported(why)) => Err(why),
+        }
+    }
 }
 
 /// Which run constants a search may read, used to isolate compiler cache keys without
@@ -299,6 +317,21 @@ type StringEnv = Vec<Vec<Option<String>>>;
 
 const MAX_STATIC_DEPTH: u8 = 12;
 const MAX_VISITED_CALLS: usize = 256;
+
+/// Returns whether `e` directly evaluates a `TLCGet(...)` expression (unwrapping labels,
+/// `LET` bodies, and non-recursive wrapper calls up to `depth`).
+pub fn expr_targets_tlc_get(e: &Expr, ops: &crate::hir::Ops, depth: usize) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(BuiltinId::TlcGet, _) => true,
+        ExprKind::Label(inner) => expr_targets_tlc_get(inner, ops, depth),
+        ExprKind::Let(_, body) => expr_targets_tlc_get(body, ops, depth),
+        ExprKind::Call(op, _) if depth > 0 => {
+            let def = &ops[*op];
+            !def.recursive && expr_targets_tlc_get(&def.body, ops, depth - 1)
+        }
+        _ => false,
+    }
+}
 
 /// Evaluates an HIR expression to a constant string when it is built only from string
 /// literals, `\o` concatenation, lexical bindings to constant strings, and non-recursive

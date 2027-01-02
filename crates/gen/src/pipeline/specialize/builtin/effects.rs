@@ -209,7 +209,177 @@ impl<'a> Spec<'a> {
         }
     }
 
-    pub(super) fn tlc_get(&mut self, key: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(in crate::pipeline::specialize) fn unwrap_tlc_get(
+        &mut self,
+        mut e: &'a Expr,
+        env: &Env<'a>,
+    ) -> R<Option<(&'a [Expr], Env<'a>)>> {
+        let mut cur = env.clone();
+        for _ in 0..8 {
+            match &e.kind {
+                ExprKind::Builtin(BuiltinId::TlcGet, args) => {
+                    return Ok(Some((args.as_slice(), cur)));
+                }
+                ExprKind::Label(inner) => e = inner,
+                ExprKind::Let(g, body) => {
+                    cur = super::super::env::let_frame(&mut self.frames, g, &cur);
+                    e = body;
+                }
+                ExprKind::Local(slot) => match super::super::env::lookup(&cur, *slot) {
+                    Some((Bound::Lazy(arg), _)) => {
+                        e = arg.expr;
+                        cur = arg.env;
+                    }
+                    Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                        self.no_let_effects(def)?;
+                        e = &def.body;
+                        cur = at;
+                    }
+                    _ => return Ok(None),
+                },
+                ExprKind::Call(op, args)
+                    if !crate::pipeline::analysis::kept(self.input, *op) =>
+                {
+                    let def = &self.input.program.ops[*op];
+                    if def.recursive
+                        || def.params.len() != args.len()
+                        || !warpspec_sema::run_constants::expr_targets_tlc_get(
+                            &def.body,
+                            &self.input.program.ops,
+                            4,
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    let (body, next_env) = self.call_frame(
+                        &super::super::env::Callable::Global(*op),
+                        args,
+                        &cur,
+                    )?;
+                    e = body;
+                    cur = next_env;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn run_constant_val(
+        &mut self,
+        constant: warpspec_sema::run_constants::RunConstant,
+        outcome: warpspec_sema::run_constants::RunConstantOutcome,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        use warpspec_sema::run_constants::{RunConstantOutcome, RunConstantValue};
+        self.run_constants.insert(constant, outcome.clone());
+        match outcome {
+            RunConstantOutcome::EvalError(msg) => self.fail(FaultCause::EvalError, msg, id),
+            RunConstantOutcome::Value(RunConstantValue::Bool(b)) => Ok(self.bool(b)),
+            RunConstantOutcome::Value(RunConstantValue::Int(n)) => match i32::try_from(n) {
+                Ok(i) => Ok(CoreVal::Static(self.tree.int(i))),
+                Err(_) => unsupported(
+                    DeclineRule::OperandSort,
+                    "a run-constant integer outside signed 32-bit range",
+                ),
+            },
+            RunConstantOutcome::Value(RunConstantValue::Str(s)) => {
+                let name = self.tree.names().name(&s);
+                let val = self
+                    .tree
+                    .str(name)
+                    .map_err(|d| Halt::from(super::super::decline(d, id)))?;
+                Ok(CoreVal::Static(val))
+            }
+            RunConstantOutcome::Value(RunConstantValue::StrSet(items)) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for s in items {
+                    let name = self.tree.names().name(&s);
+                    let val = self
+                        .tree
+                        .str(name)
+                        .map_err(|d| Halt::from(super::super::decline(d, id)))?;
+                    vals.push(val);
+                }
+                let set = self.op(self.tree.set(vals), id)?;
+                Ok(CoreVal::Static(set))
+            }
+        }
+    }
+
+    fn resolve_run_constant(
+        &mut self,
+        constant: warpspec_sema::run_constants::RunConstant,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let rc = warpspec_sema::run_constants::RunConstants::new(
+            &self.input.jvm,
+            self.input.config,
+        );
+        match rc.resolve_outcome(&constant) {
+            Ok(outcome) => self.run_constant_val(constant, outcome, id),
+            Err(why) => Err(Halt::Decline(Decline::path(
+                TrapReason::Unsupported,
+                DeclineReason::UnsupportedEffect { op: None, why },
+            ))),
+        }
+    }
+
+    pub(in crate::pipeline::specialize) fn resolve_config_field_run_constant(
+        &mut self,
+        field: &str,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let Some(cf) = warpspec_sema::run_constants::ConfigField::parse(field) {
+            return self.resolve_run_constant(
+                warpspec_sema::run_constants::RunConstant::ConfigField(cf),
+                id,
+            );
+        }
+        let rc = warpspec_sema::run_constants::RunConstants::new(
+            &self.input.jvm,
+            self.input.config,
+        );
+        match rc.resolve_config_field(field) {
+            Ok((cf, v)) => self.run_constant_val(
+                warpspec_sema::run_constants::RunConstant::ConfigField(cf),
+                warpspec_sema::run_constants::RunConstantOutcome::Value(v),
+                id,
+            ),
+            Err(warpspec_sema::run_constants::RunConstantError::Eval(msg)) => {
+                self.fail(FaultCause::EvalError, msg, id)
+            }
+            Err(warpspec_sema::run_constants::RunConstantError::Unsupported(why)) => {
+                Err(Halt::Decline(Decline::path(
+                    TrapReason::Unsupported,
+                    DeclineReason::UnsupportedEffect { op: None, why },
+                )))
+            }
+        }
+    }
+
+    pub(in crate::pipeline::specialize) fn resolve_config_domain_run_constant(
+        &mut self,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.resolve_run_constant(warpspec_sema::run_constants::RunConstant::ConfigDomain, id)
+    }
+
+    pub(in crate::pipeline::specialize) fn tlc_get(
+        &mut self,
+        key: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let CoreVal::Static(k) = &key
+            && let Some(name) = static_str(k)
+            && warpspec_sema::run_constants::classify_tlc_get_key(&name)
+                == Some(warpspec_sema::run_constants::RunConstantKey::JvmProperty)
+        {
+            return self.resolve_run_constant(
+                warpspec_sema::run_constants::RunConstant::JvmProperty(name),
+                id,
+            );
+        }
         let reg = self.register(&key)?;
         if let Some(regs) = &self.regs {
             self.init_reads = true;

@@ -142,13 +142,24 @@ impl Reach {
     }
 
     /// Adds what every node written in `e` does by itself
-    fn gather(&mut self, e: &Expr) {
-        self.join(&Self::of_node(e));
-        e.each_child(&mut |child| self.gather(child));
+    fn gather(&mut self, names: Option<(&crate::hir::Names, &[OpDef])>, e: &Expr) {
+        self.join(&Self::of_node_in(names, e));
+        e.each_child(&mut |child| self.gather(names, child));
     }
 
     fn of_node(e: &Expr) -> Self {
+        Self::of_node_in(None, e)
+    }
+
+    fn of_node_in(names: Option<(&crate::hir::Names, &[OpDef])>, e: &Expr) -> Self {
         match &e.kind {
+            ExprKind::Builtin(BuiltinId::TlcGet, _)
+                if names.is_some_and(|(table, ops)| {
+                    crate::run_constants::expr_is_static_run_constant_tlc_get(e, table, ops)
+                }) =>
+            {
+                Self::default()
+            }
             ExprKind::Builtin(b, _) => Self::builtin(*b),
             ExprKind::Var(v) | ExprKind::Primed(v) => Self {
                 reads: BTreeSet::from([*v]),
@@ -196,18 +207,20 @@ impl CallHost for AsWritten {
 /// computed again, a LET definition counts where it is named, and an operator parameter may be
 /// any operator the search passes
 #[derive(Debug)]
-pub struct InSearch<K> {
+pub struct InSearch<'p, K> {
+    /// Name table and ops used to recognize statically-constant `TLCGet` keys as pure
+    pub names: Option<(&'p crate::hir::Names, &'p [OpDef])>,
     /// Whether startup kept the operator's value
     pub kept: K,
     /// What the whole search may do, for a call the walk cannot follow
     pub whole: Reach,
 }
 
-impl<K: Fn(OpId) -> bool> CallHost for InSearch<K> {
+impl<K: Fn(OpId) -> bool> CallHost for InSearch<'_, K> {
     type Fact = Reach;
 
     fn direct(&self, e: &Expr) -> Reach {
-        Reach::of_node(e)
+        Reach::of_node_in(self.names, e)
     }
 
     fn unknown(&self) -> Reach {
@@ -230,19 +243,39 @@ impl<'p> CallFacts<'p, AsWritten> {
     }
 }
 
-impl<'p, K: Fn(OpId) -> bool> CallFacts<'p, InSearch<K>> {
+impl<'p, K: Fn(OpId) -> bool> CallFacts<'p, InSearch<'p, K>> {
     /// What each of `ops` may do in a search of `roots`, where `kept` says which values startup
     /// left
     pub fn in_search(ops: &'p [OpDef], roots: &[&Expr], kept: K) -> Self {
+        Self::in_search_with(None, ops, roots, kept)
+    }
+
+    /// Like [`Self::in_search`], recognizing statically constant run-constant `TLCGet` keys
+    /// through `names` as pure.
+    pub fn in_search_in(
+        names: &'p crate::hir::Names,
+        ops: &'p [OpDef],
+        roots: &[&Expr],
+        kept: K,
+    ) -> Self {
+        Self::in_search_with(Some((names, ops)), ops, roots, kept)
+    }
+
+    fn in_search_with(
+        names: Option<(&'p crate::hir::Names, &'p [OpDef])>,
+        ops: &'p [OpDef],
+        roots: &[&Expr],
+        kept: K,
+    ) -> Self {
         let reached = crate::hir::reachable(ops, roots.iter().copied(), |op| !kept(op));
         let mut whole = Reach::default();
-        roots.iter().for_each(|e| whole.gather(e));
+        roots.iter().for_each(|e| whole.gather(names, e));
         for (i, op) in ops.iter().enumerate() {
             if reached[i] && !kept(OpId::from_index(i)) {
-                whole.gather(&op.body);
+                whole.gather(names, &op.body);
             }
         }
-        Self::of(ops, InSearch { kept, whole })
+        Self::of(ops, InSearch { names, kept, whole })
     }
 }
 

@@ -381,6 +381,11 @@ pub(crate) struct Spec<'a> {
     /// Whether Init read a register, which a run replaying Init would have to read from the
     /// registers startup left
     init_reads: bool,
+    /// Run constants folded into constants during specialization, with their resolved outcomes
+    run_constants: BTreeMap<
+        warpspec_sema::run_constants::RunConstant,
+        warpspec_sema::run_constants::RunConstantOutcome,
+    >,
 }
 
 impl<'a> Spec<'a> {
@@ -452,6 +457,7 @@ impl<'a> Spec<'a> {
             regs: None,
             int_registers: BTreeSet::new(),
             init_reads: false,
+            run_constants: BTreeMap::new(),
         };
         for v in &layout.schema.vars {
             let shape = s.stored(&v.repr);

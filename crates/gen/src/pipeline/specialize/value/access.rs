@@ -87,6 +87,20 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if let Some((tlc_args, tenv)) = self.unwrap_tlc_get(record, env)?
+            && let [arg] = tlc_args
+        {
+            let key = self.value(arg, &tenv, st)?;
+            if let CoreVal::Static(k) = &key
+                && static_str(k).as_deref() == Some("config")
+            {
+                let field = self.input.program.names.text(name);
+                return self.resolve_config_field_run_constant(field, id);
+            }
+            let r = self.tlc_get(key, id)?;
+            let k = CoreVal::Static(self.string(name)?);
+            return self.apply(r, k, id);
+        }
         let r = self.value(record, env, st)?;
         let k = CoreVal::Static(self.string(name)?);
         self.apply(r, k, id)
@@ -362,6 +376,38 @@ impl<'a> Spec<'a> {
                 }
                 Ok(selected)
             });
+        }
+        if args.len() == 1
+            && let Some((tlc_args, tenv)) = self.unwrap_tlc_get(f, env)?
+            && let [tlc_arg] = tlc_args
+        {
+            let key = self.with_target(Entry::Value.function_target(), |s| {
+                s.value(tlc_arg, &tenv, st)
+            })?;
+            if let CoreVal::Static(k) = &key
+                && static_str(k).as_deref() == Some("config")
+            {
+                let field_val = self.key(args, env, st, id)?.value;
+                return match &field_val {
+                    CoreVal::Static(fv) => match static_str(fv) {
+                        Some(field) => self.resolve_config_field_run_constant(&field, id),
+                        None => self.fail(
+                            FaultCause::EvalError,
+                            format!(
+                                "Attempted to apply TLCGet(\"config\") to non-field key {fv}"
+                            ),
+                            id,
+                        ),
+                    },
+                    CoreVal::Dynamic(..) => unsupported(
+                        DeclineRule::EffectPlacement,
+                        "a TLCGet(\"config\") field key known only at run time",
+                    ),
+                };
+            }
+            let fv = self.tlc_get(key, id)?;
+            let k = self.key(args, env, st, id)?.value;
+            return self.apply(fv, k, id);
         }
         let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, env, st))?;
         let fs = sorts::of(&fv);
