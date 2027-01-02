@@ -926,7 +926,7 @@ pub fn is_injective<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
                 .enumerate()
                 .flat_map(|(i, x)| values().skip(i + 1).map(move |y| (x, y)))
                 .find(|(x, y)| compare(s, *x, *y) == Compared::Fails)
-                .map_or((f, f), |pair| pair);
+                .unwrap_or((f, f));
             OpFault::KindClash {
                 op: "check equality of",
                 a: to_tlc_string(s, a),

@@ -233,40 +233,34 @@ impl SetVal<'_> {
     /// alone, however it holds them
     fn compares_all(&self, sort: &Sort, types: ModelTypes) -> bool {
         match self {
-            SetVal::Value(set) => match sorts::of(set) {
-                Sort::Set(elem) => comparable(sort, &elem, types),
-                _ => false,
-            },
+            SetVal::Value(set) => {
+                matches!(sorts::of(set), Sort::Set(elem) if comparable(sort, &elem, types))
+            }
             SetVal::Listed(xs) => xs.iter().all(|x| comparable(sort, &sorts::of(x), types)),
             SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Interval(..) => true,
-            SetVal::Sequences(set) => match sort {
-                Sort::Seq(elem) => set.compares_all(elem, types),
-                _ => false,
-            },
-            SetVal::Subset(set) => match sort {
-                Sort::Set(elem) => set.compares_all(elem, types),
-                _ => false,
-            },
-            SetVal::Product(sets) => match sort {
-                Sort::Tuple(xs) => {
-                    sets.len() == xs.len()
-                        && sets.iter().zip(xs).all(|(s, x)| s.compares_all(x, types))
-                }
-                _ => false,
-            },
-            SetVal::FuncSet(domain, range) => match sort {
-                Sort::Function { dom, range: to } => {
-                    domain.compares_all(dom, types) && range.compares_all(to, types)
-                }
-                _ => false,
-            },
-            SetVal::RecordSet(sets) => match sort {
-                Sort::Record(fields) => sets.iter().all(|(name, set)| {
+            SetVal::Sequences(set) => {
+                matches!(sort, Sort::Seq(elem) if set.compares_all(elem, types))
+            }
+            SetVal::Subset(set) => {
+                matches!(sort, Sort::Set(elem) if set.compares_all(elem, types))
+            }
+            SetVal::Product(sets) => {
+                matches!(sort, Sort::Tuple(xs) if sets.len() == xs.len()
+                    && sets.iter().zip(xs).all(|(s, x)| s.compares_all(x, types)))
+            }
+            SetVal::FuncSet(domain, range) => {
+                matches!(sort, Sort::Function { dom, range: to }
+                    if domain.compares_all(dom, types) && range.compares_all(to, types))
+            }
+            SetVal::RecordSet(sets) => {
+                let Sort::Record(fields) = sort else {
+                    return false;
+                };
+                sets.iter().all(|(name, set)| {
                     (fields.iter())
                         .any(|(n, x)| n.as_str() == name.as_str() && set.compares_all(x, types))
-                }),
-                _ => false,
-            },
+                })
+            }
             SetVal::Union(sets) => sets.iter().all(|s| s.compares_all(sort, types)),
             SetVal::Intersect(a, b) | SetVal::Difference(a, b) => {
                 a.compares_all(sort, types) && b.compares_all(sort, types)

@@ -207,10 +207,14 @@ impl<'a> Spec<'a> {
     /// else, or through a definition it evaluates at each use
     fn listed_afresh(&mut self, s: &'a Expr, env: &Env<'a>) -> R<Option<(&'a [Expr], Env<'a>)>> {
         self.charge(1)?;
-        match &s.kind {
-            ExprKind::SetEnum(items) => Ok(Some((items, env.clone()))),
-            ExprKind::Label(x) => self.listed_afresh(x, env),
-            ExprKind::Local(slot) => match lookup(env, *slot) {
+        if let ExprKind::SetEnum(items) = &s.kind {
+            return Ok(Some((items, env.clone())));
+        }
+        if let ExprKind::Label(x) = &s.kind {
+            return self.listed_afresh(x, env);
+        }
+        if let ExprKind::Local(slot) = &s.kind {
+            return match lookup(env, *slot) {
                 Some((Bound::Lazy(arg), _)) if arg.once => self.listed_afresh(arg.expr, &arg.env),
                 Some((Bound::Let(def), Some(at)))
                     if def.params.is_empty() && !def.recursive && at.evaluates_per_use() =>
@@ -219,20 +223,20 @@ impl<'a> Spec<'a> {
                     self.listed_afresh(&def.body, &Some(at))
                 }
                 Some(_) | None => Ok(None),
-            },
-            ExprKind::Call(op, args)
-                if !self.facts.effects.op(*op).any()
-                    && let def = &self.input.program.ops[*op]
-                    && !def.rec_fn
-                    && !def.recursive
-                    && (!args.is_empty() || (!def.constant && !def.startup_reads_state)) =>
-            {
-                let (body, at) = self.call_frame(&Callable::Global(*op), args, env)?;
-                self.listed_afresh(body, &at)
-            }
-            _ => Ok(None),
+            };
         }
     }
+        if let ExprKind::Call(op, args) = &s.kind
+            && !self.facts.effects.op(*op).any()
+            && let def = &self.input.program.ops[*op]
+            && !def.rec_fn
+            && !def.recursive
+            && (!args.is_empty() || (!def.constant && !def.startup_reads_state))
+        {
+            let (body, at) = self.call_frame(&Callable::Global(*op), args, env)?;
+            return self.listed_afresh(body, &at);
+        }
+        Ok(None)
 
     /// [`Self::member_of`] for the value `xv` of `x`
     fn value_member_of(
@@ -952,10 +956,8 @@ impl<'a> Spec<'a> {
             return self.fail(FaultCause::EvalError, label.into(), id);
         }
         let Some(untyped) = self.models.as_ref().map(|models| {
-            let untyped = |m: &&CanonValue| match m.node() {
-                Node::Model(m) => m.model_type().is_none(),
-                _ => false,
-            };
+            let untyped =
+                |m: &&CanonValue| matches!(m.node(), Node::Model(m) if m.model_type().is_none());
             models.iter().filter(untyped).cloned().collect()
         }) else {
             return unsupported("a model value where some constant has no canonical form");

@@ -898,7 +898,10 @@ impl<'a> Spec<'a> {
 
     /// `op` on the values `a` and `b`, the second of `right`. TLC computes each at once or not as
     /// `classes` say, and is `known` to list both in order
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands, what TLC does with each and the scope they are read in"
+    )]
     fn combine_values(
         &mut self,
         op: SetOp,

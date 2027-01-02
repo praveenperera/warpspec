@@ -73,8 +73,12 @@ impl<'a> Spec<'a> {
                 Sort::Bottom | Sort::Dynamic | Sort::Record(_) | Sort::Variants(_)
             ),
             Sort::Dynamic | Sort::Symbol => false,
-            _ if sort.is_function() => comparison_is_total(&sorts::apply(&sort), self.types),
-            _ => true,
+            Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. } => comparison_is_total(&sorts::apply(&sort), self.types),
+            Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => true,
         };
         if !known {
             return match self.has_arena() {

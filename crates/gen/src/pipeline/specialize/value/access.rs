@@ -380,7 +380,17 @@ impl<'a> Spec<'a> {
         let known = match &fs {
             Sort::Function { dom, .. } => comparable(&sorts::of(&k), dom, self.types),
             Sort::Dynamic => false,
-            _ => true,
+            Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Symbol
+            | Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Set(_) => true,
         };
         if known {
             return holds(self);
