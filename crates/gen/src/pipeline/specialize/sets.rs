@@ -247,7 +247,12 @@ impl<'a> Spec<'a> {
                 Ok(v)
             }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                let is_set = self.is_set(&v, id)?;
+                let why = "Attempted to enumerate a value that is no set".into();
+                self.check(is_set, FaultCause::EvalError, why, id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
             }

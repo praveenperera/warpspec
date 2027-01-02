@@ -40,6 +40,8 @@ impl<'a> Spec<'a> {
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, env, st)?;
+        // TLC evaluates both operands, then fails on a left one it cannot list before any test
+        let left_val = self.enumerable(left_val, id)?;
         let pure_right = !self.facts.effects.at(right.id()).any();
         // A set with at most one member has only one enumeration order
         let single_or_empty =
