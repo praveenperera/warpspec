@@ -101,6 +101,20 @@ v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two 
   the keys it swaps. A constructor over more than 256 members is read once for each of 64 runs of neighbouring keys.
 - **The layout check** tests each leaf against every other, since the variables share words now.
 
+## 9. The first size of a guessed set: written
+- **Owner:** `Seen` in `analysis/shape/project.rs`. It keeps two readings of a variable: every shape before widening, which
+  tells the range of its integers, and the initial states alone, which tell how large its sets and sequences start.
+- A set of a few members drawn from many starts at Init's size plus room, and the retry grows it. How many members it could be
+  drawn from says nothing about how many it has.
+- Where the guess stops, the retry first tries one bit for each integer of a closed range, then a longer list.
+
+## 10. Values of many slots: written
+- **Lowering.** `state/table.rs`: from 64 scalar slots on, the fields of a sequence or function are read, written and compared by
+  one loop over a constant table of word, offset, mask and bounds, not by code for each slot. Packed sequences and maps with a presence
+  keep their own code.
+- **JIT.** A value of more than 64 scalars lives in memory and is copied by loops (`Val::Mem` in `crates/cranelift/src/lower.rs`).
+  Its time was quadratic in the register allocator before.
+
 ## States of more than 512 words
 Nothing here needs them: rows 9 and 10 need exactly 512 once the length is gone. The session that measures wider states
 only has to keep `MAX_WORDS` in `crates/abi/src/lib.rs` the single limit. A layout past it must stay

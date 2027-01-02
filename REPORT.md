@@ -28,26 +28,33 @@ WORKING
 "Expected answer" is the exit code and counts of the brief's table. 
 
 ## Now
-The pushed branch had a regression of its own for about an hour: `specs/regress/SparseGuardedCup.tla` (0, 100/25) stopped
-with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a variable may hold as if it bounded how many
-members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
-`pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
+Pushed up to `d22ac054`. Done: the retry, rows 11 to 13, the fixed length (section 5), `-maxSetSize` (section 6), functions
+over more than 64 keys, products a bound walks (row 16), a width for each slot (`Near512`), the first size of a guessed
+set, and loops for values of many slots (sections 9 and 10).
+**All 16 rows and `Near512` gave TLC's exit code, counts and depth in every mode asked for on `322a4bd9`.** They have to run
+again on the final tree.
 
-Pushed up to `322a4bd9`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
-(section 6), one length kept through an update, the bound of a part an update narrows, the
-conversion to a set that never has a member, large literals, functions over more than 64 keys, constant domains, and
-functions over many possible keys whose domain changes (rows 1 and 2), products a bound walks (row 16), and a width for each slot (`Near512`).
-**All 16 rows and `Near512` give TLC's exit code, counts and depth in every mode asked for.**
+### Mistakes of mine that were on the pushed branch
+| Commits | What was wrong | Fixed in |
+| --- | --- | --- |
+| `72af32b9` to `3c9fdf36`, about an hour | `SparseGuardedCup` stopped with "a state of 2201 words" | `3c9fdf36` |
+| `b4b0e88f` to `d01f671a`, 11:18 to 12:08 UTC | `SparseComp`, `SparseGuardedCup`, `SparseInts`, `SparseUnion` stopped with "a state of 2182 to 2530 words": the number of members a set could be drawn from counted as a size seen. I pushed without `pipeline_parity`, which covers them | `d01f671a` |
+| `97f764e7` to `c9e7e23c` | a debug line (`eprintln!("DBG ...")`) was printed | `c9e7e23c` |
+| `97f764e7` to `4c3192cb` | states were reordered where that saved no word; three `warpspec-gen` tests caught it | `4c3192cb` |
 
-The `warpspec-gen` suites ran on `1711d2a5` without its test row: every suite passed, `pipeline_parity` among them, except
-`misguess_context_operator_parity`. `%` of two known integers is exact now and the seeded mutation hits another hint, so
-its row names that hint, and it passes with no wrong answer among the mutations. The ten root suites run on that commit
-passed. So did the LIR, PTX and Cranelift suites, except `compile_fail` of Cranelift (this machine's `rustc` words a diagnostic
-differently). All `warpspec-gen` suites and nine root suites, `tests/check.rs` among them, are running on `322a4bd9`. On `99fef6b8`: `warpspec-gen --lib`, clippy for that crate, `check-arch` and
-`check-internal-ids` are clean, and `tests/wide_functions.rs` passes. Its other suites have not run yet.
+`7e32ce302` is the base. An earlier timing of mine compared with a build that was not that commit. Those numbers are withdrawn
+and appear nowhere below.
+
+### Found now: sets of more than 4,096 members, a loss, open
+A set known at compile time with more than 4,096 members is refused: "an interval of 10000 is too large", "a set of records of
+10000 is too large". Of 23 small specs (interval and record set under `\in`, `\E`, `\A`, `CHOOSE`, `{x \in S : P}`, `\cup`, `\`, `#`,
+`Cardinality`, in `Init` and in `Next`), v0.4.0's `jit` gives TLC's answer on 22 and runs out of time on one. This branch answers 7.
+From the corpus: `LargeConst`, `CompactFull`, `WorkerFailures`, `ViewPressure`. The default check answers through the
+interpreter. `--compact` stops. This is the next thing I work on.
 
 ### The rows on `322a4bd9`: exit code, generated/distinct/depth
-The TLC column is the brief's table, which the interpreter also gives. The states of each trace (rows 2, 4, 8, 10) are equal to
+TLC itself was run on all 17 models and agrees with the brief's table (`LockHS` and `MCPaxos` with the `tlapm` modules on
+its library path). The states of each trace (rows 2, 4, 8, 10) are equal to
 v0.4.0's and the interpreter's, value by value.
 
 | Model | TLC | v0.4.0 `jit` | `jit` | `interp` | `auto` | `--compact` | `--spill` |
@@ -74,17 +81,25 @@ v0.4.0's and the interpreter's, value by value.
 `gen` on 937 corpus and regression models. v0.4.0 and this branch both lay out 712 of them, in 1559 and 1209 words in all. Against
 `7e32ce302` none is wider. 31 are wider than in v0.4.0, **all far below 512 words**:
 `MemberOrder` 5 to 37, `MemberSuffix` 5 to 37, `MemberSuffixView` 5 to 37, `SparseNested` 4 to 34, `SparseStoreWide` 2 to 24, `QuantPacked` 4 to 26, `SeqSubset` 1 to 20, `SlidingPuzzles` 1 to 19, `SlidingPuzzles_anim` 1 to 19, `CopySelect` 1 to 12, `SetUnrelated` 2 to 10, `RuntimeFcn` 2 to 9, `SparseMem` 6 to 12, `TraceValues` 2 to 8, `InternActionEarlyInv` 2 to 6, `SparseGuardedCup` 1 to 4, `SeqOfConstSet` 1 to 3, `SparseComp` 2 to 4, `MCCheckpointCoordination` 5 to 6, `MCEWD687a` 1 to 2, `APLamportMutex` 10 to 11, `IdentityInst` 1 to 2, `InternActionError` 1 to 2, `MixedKindLeaf` 1 to 2, `NestedHandles` 1 to 2, `SparseInts` 6 to 7, `SparseUnion` 4 to 5, `SymQueueGrow` 1 to 2, `VariantMsgs` 2 to 3, `PrunedTruncatedWide` 2 to 3, `SeqLimit` 16 to 17.
-The large steps are sets held as 32 listed members where v0.4.0 held the set as an interned handle or as a shorter list. I have
-not changed that rule: no model is refused for it.
+Since then a small set of many possible members is a set of bits again (`MemberOrder`, `MemberSuffix`, `MemberSuffixView` 37 to 5
+words, and smaller `TraceValues`, `SetUnrelated`, `CopySelect`, `QuantPacked`). The table is of `322a4bd9` and will be made again.
 
 ### Neighbours of `Near512`
 22 specs, compared with TLC on forced `jit`: slots at both ends, keys from 0, pairs as keys, counting down, every value replaced by
-another slot's, `CONSTRAINT`, `SYMMETRY`, a failing step, a violated invariant, a wide part beside Booleans, and the function in a
-tuple, a record and another function. 14 agree. The others:
-- `SymKeys` and `ViewAll` stop: "expansion needs 250005 nodes, exceeding the limit of 250000". **v0.4.0 answers `SymKeys`** (13/3/3). Open.
-- The function in a tuple, a record or another function (2,700 entries in all) gives no answer within 60 s in a debug build. Compile
-  time grows with the square of the entries, and did before this change (360 entries: 7 to 15 s, before and after). Release timing is next.
-- `Flip` and `Sets` need 541 and 1,650 words. v0.4.0 refused both for their width too.
+another slot's, `CONSTRAINT`, `SYMMETRY`, `VIEW`, a failing step, a violated invariant, a wide part beside Booleans, and the function in
+a tuple, a record and another function. On `d22ac054` 20 agree, `SymKeys` and `ViewAll` among them. `Flip` (541 words) and `Sets`
+(1,650 words) are refused, as in v0.4.0. 18 more specs of values with many slots agree on `jit`; `--compact` refuses the one
+with a `VIEW`, as v0.4.0 does.
+
+### Compile time
+Values of many slots, debug build: the function in another function 41 s to 2.0 s, in a tuple or a record from no answer in 60 s
+to about 1 s. Still slow: a `VIEW` over such a function spends 32.8 s in the LIR interpreter, which computes the initial views. **Open.**
+
+The corpus, release build of `4d914623` against v0.4.0, while other builds ran: the 689 models both compile take 67.8 s in all
+(v0.4.0: 179.1 s). Summed peak memory is 29,909 MB (v0.4.0: 27,081 MB). Slower than v0.4.0, in seconds: `PConProof` 1.11 to
+4.26, `MCYoYoNoPruning` 1.48 to 3.39, `MCFlashWithMutexLive` 0.97 to 2.74, `RecTreeSplit` 0.04 to 1.03, `MCVoting` 0.45 to 1.34,
+`SnapshotFold` 0.41 to 1.26, `VoteProof` 0.68 to 1.43, `MC` 1.09 to 1.75, `APFlashWithMutex` 0.30 to 0.90, `2PCwithBTM` 0.07 to
+0.56. Whether any of it is this branch's needs the comparison with `7e32ce302`, which is being built.
 
 `specs/regress/SnapshotFold.tla` stops on forced `jit` ("comparison of mixed value kinds"), as it did before these changes. v0.4.0
 answers 1763/860/9. It belongs to the rule of mixed kinds.
@@ -203,6 +218,10 @@ On the first commit, built alone in its own worktree unless marked:
 | `2b113a69` (its tree before a change of one fixture) | `schema`, `bag_bounds_parity`, `v050_boundary_parity`, `trap_reasons` passed |
 | State sizes, 937 corpus and regression models, `gen` before and after functions over 64 keys | 1,649 words to 1,642 in all, none wider, two more models compile |
 | A checkpoint saved by a `7e32ce302` build | refused by the new build ("of a different model"); one saved by the new build resumes |
+
+| `d22ac054`: `tests/set_widths.rs`, `tests/slot_widths.rs`, clippy of `warpspec-gen` with `-D warnings` | 6 and 9 passed, clean |
+| `4d914623`: `warpspec-cranelift`, all suites | passed except `compile_fail` as above |
+| `d22ac054`: `warpspec-gen`, all suites | running, no failure so far |
 
 ## Not run
 xtask clippy, `check-arch`, `check-internal-ids`, `soundness_audit` modules, the corpus comparison of compile time and
