@@ -1,13 +1,28 @@
-WORKING
+READY: b8d831856bfb81decd864017b91ace7a0c787638
 Mode: 1 auto
 
-**State of this session.** Work in progress is at `b8d8318`, "Ask each set a choice gives if it is finite" on `cloud/union-lazy-operands`. It is **not** the `GREEN` commit: its full `warpspec-gen` suite is running now. Done so far, on top of `d9eaee6d`:
+**Ready to merge early; its full checks are still running.** This is not yet the `GREEN:` commit, as the whole `warpspec-gen` suite has not finished on it. That line follows when it has.
 
-- `a239914` Charge what a loose walk of a set lists: settles the three failing `warpspec-gen` tests (each run once alone: pass; the run of the whole suite is not finished).
-- `e336211` Ask each branch and part whether it is finite: the six random models that stopped first (s40/r170, s45/r223, s46/r124, s46/r191, s45/r285, s47/r078) now answer as TLC on `auto`, `jit` and `interp`. Seed 47 (300 models): 299 same, 1 stop that both old builds also stop on, 0 wrong.
-- `b8d8318` Ask each set a choice gives if it is finite: `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`. It also corrects a wrong answer: `IsFiniteSet(Seq(V))` passed on `auto` and `jit` where TLC fails.
+**What it closes**, on top of `d9eaee6d`:
 
-`Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. Inside `sets/finite.rs` the private helpers changed; `finite_lazy` takes one more argument, the `IsFiniteSet` expression.
+- `a239914` Charge what a loose walk of a set lists: a compiled model could pass where TLC raises its `-maxSetSize` error. Also settles the three `warpspec-gen` tests that failed.
+- `e336211` Ask each branch and part whether it is finite: the six random models that stopped first on forced `jit` (s40/r170, s45/r223, s46/r124, s46/r191, s45/r285, s47/r078).
+- `b8d8318` Ask each set a choice gives if it is finite: a **wrong answer** on `auto` and `jit`, `IsFiniteSet(Seq(V))`, passed where TLC fails; and stops on `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`.
+
+**Checks that ran**
+
+| Check | Commit | Result |
+| --- | --- | --- |
+| Random models, seeds 40, 45, 46, 47 (1,200), against TLC | `b8d8318` | `auto` 1,199 same, 1 stop; `jit` 1,198 same, 2 stops; `interp` 1,199 same, 1 stop; **0 wrong**; no model stops that the base or v0.4.0 answers |
+| 110 formulas on `IsFiniteSet`, `\subseteq`, choices, all three engines | `b8d8318` | 0 wrong; 1 forced-`jit` stop that only the base answers, `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` |
+| `warpspec-gen` suite | `b8d8318` | 5 of 42 binaries done, all pass, the rest running; on the earlier `a239914`, 20 binaries done, all pass |
+| The eight lost models | `e336211` | same as TLC on `auto`, `jit`, `interp` |
+
+**Still missing**: the rest of the `warpspec-gen` suite; the other 13 seeds (3,900 models, running) and the 1,508 earlier models; `soundness_audit` modules (`lazy_set_ops` first), root suites, the value and interpreter crates, `xtask`; fmt, clippy, `check-arch`, `check-internal-ids`; new audit cases for the rules above.
+
+**Known and open**: forced `jit` stops on some functions over a non-set held in a tuple or record literal, or chosen by an `IF`, that v0.4.0 answers (18 of 44 formulas in Appendix B). `auto` and `interp` answer all of them.
+
+**For whoever merges**: `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. `finite_lazy` takes one more argument, the `IsFiniteSet` expression. The one edit in `specialize/builtin.rs` is that call; `builtin/fold.rs` is unchanged since `d9eaee6d`. The base is not merged here.
 
 Everything below is the earlier session's report, not yet checked again.
 
