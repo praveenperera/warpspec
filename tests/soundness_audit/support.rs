@@ -475,13 +475,32 @@ pub fn check_every_run(
     others: &[(&str, &str)],
     extra: &[&str],
 ) -> Vec<(Run, Option<i32>, Value)> {
+    check_runs(tla, cfg, others, extra, RunCache::new())
+}
+
+/// [`check_every_run`] of a module whose compiled model holds what its startup drew, so every
+/// check compiles its own
+pub fn check_every_redrawn_run(
+    tla: &str,
+    cfg: &str,
+    extra: &[&str],
+) -> Vec<(Run, Option<i32>, Value)> {
+    check_runs(tla, cfg, &[], extra, RunCache::expecting(Warm::Redraws))
+}
+
+fn check_runs(
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    extra: &[&str],
+    mut cache: RunCache,
+) -> Vec<(Run, Option<i32>, Value)> {
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, text) in others {
         write_module(dir.path(), name, text);
     }
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
     let spill = dir.path().join("spill");
-    let mut cache = RunCache::new();
     Run::active()
         .into_iter()
         .map(|r| {

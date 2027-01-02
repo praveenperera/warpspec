@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::gen_error_class::Answer;
 use crate::harness::{AUTO_COLD, json as parse, refusal_kind, run};
-use crate::support::{Run, arg, check_every_run, tlc, write_spec};
+use crate::support::{Run, arg, check_every_redrawn_run, check_every_run, tlc, write_spec};
 
 /// The trace's variable records, or `None` when the report has no trace
 fn trace(v: &Value) -> Option<Vec<Value>> {
@@ -631,7 +631,7 @@ Post == PrintT(<<"POST", Pick>>)
 #[test]
 fn the_alias_replays_the_startup_draw() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
-    for (run, code, v) in check_every_run(REDRAW, cfg, &[], &["--threads", "1"]) {
+    for (run, code, v) in check_every_redrawn_run(REDRAW, cfg, &["--threads", "1"]) {
         let at = format!("{run:?}: {v}");
         assert_eq!(code, Some(12), "{at}");
         assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
