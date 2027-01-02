@@ -384,9 +384,16 @@ fn runs_in(
                 let runs = (row.modes(args.scope))
                     .filter(|&mode| wanted(&row.case.id, mode))
                     .map(|mode| {
-                        let run = warpspec.run(&row.case, &inputs, mode, |answer, states| {
-                            replays.judge(&row.tlc, mode, answer, states)
-                        })?;
+                        let ask = || {
+                            warpspec.run(&row.case, &inputs, mode, |answer, states| {
+                                replays.judge(&row.tlc, mode, answer, states)
+                            })
+                        };
+                        let run = if inputs.draw_values() {
+                            run::drawn(row.tlc.get(mode.search()), mode, ask)?
+                        } else {
+                            ask()?
+                        };
                         Ok((mode, run))
                     })
                     .collect::<Result<_>>()?;
@@ -933,7 +940,7 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             }
             None => None,
         };
-        let tlc = run::tlc(&judge, case, &inputs)?;
+        let (tlc, tlc_by_default) = run::tlc(&judge, case, &inputs)?;
         let replays = Replays::new(&judge, case, &inputs)?;
         let was = PerMode::try_from_fn(|mode| {
             let run = warpspec.run(case, &inputs, mode, |answer, states| {
@@ -946,6 +953,7 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             tlc_revision: panel.tlc.clone(),
             inputs: inputs.digests(),
             tlc,
+            tlc_by_default,
             baseline: panel.baseline.version.clone(),
             was,
         };

@@ -654,10 +654,12 @@ build's, and `shows`, the states of one trace, allows that trace alone. None can
 bug listed in `docs/tlc-compatibility.md`, giving it fails. These rules cover what TLC does not
 decide:
 
-- The reference is what TLC's plain command line finds. It loads `_TLCTrace` and the modules that
-  extends, which changes what some cfg replacements name and the order of strings. `-tool`, whose
-  output the check reads, leaves it out unless `-generateSpecTE` is given too, so `capture` gives
-  both. `warpspec tlc -tool` is held to `-tool` alone.
+- The reference is TLC with `-noGenerateSpecTE`. By default TLC loads `_TLCTrace` and the modules
+  that extends with every model, which changes the order of strings, and a cfg replacement such as
+  `R <- \leq` then names the standard operator in place of the module's own. `capture` runs the plain
+  search of each case both ways and stores the default's answer as `tlc_by_default` where it is
+  another one. That is a note: a build that gives it is `WRONG`, unless `differences.toml` has an
+  entry.
 - Another cycle than TLC's is right where TLC replays it as a fair behavior that violates the
   property. Where v0.4.0 showed TLC's own, a change to another one fails until it is listed.
 - The lines TLC prints again while it rebuilds a counterexample are compared as
@@ -666,7 +668,9 @@ decide:
 - `--dfid`, `--simulate` and `--generate` are not held to TLC's totals.
 - TLC draws its walks, and the order in which `-dfid` explores, at random. Where sixteen seeds
   (four for a crossing) do not all give one answer, the row has `walks` in place of `answered`, as
-  the next section says. A model that draws values at random has them for every search.
+  the next section says. A model that draws values at random has them for every search. Where
+  a build's answer to such a model is not TLC's, `check` asks once more, as `check --seed` is for
+  walks alone.
 - TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
   support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
 - After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.

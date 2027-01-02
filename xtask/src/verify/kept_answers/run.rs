@@ -15,6 +15,7 @@ use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, W
 use super::replay::{Judge, Replay, Replays};
 use super::walks::Ending;
 use crate::util::{self, Waited};
+use crate::verify::trace_validate::driver::TraceSpec;
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
 /// One run's limit. What an unbounded search, as after `-continue`, would use in full
@@ -48,11 +49,11 @@ const SEEDS: [&str; 16] = [
 /// Every walk of a crossing meets its outcome, so few seeds show what depends on them
 const MATRIX_SEEDS: usize = 4;
 
-/// TLC's answers to the case, which `inputs` holds
-pub(super) fn tlc(judge: &Judge, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
+/// TLC's answers to the case, which `inputs` holds, and the one of its defaults where that differs
+pub(super) fn tlc(judge: &Judge, case: &Case, inputs: &Inputs) -> Result<(PerSearch, Option<Tlc>)> {
     let replays = Replays::new(judge, case, inputs)?;
     let oracle = &inputs.oracle(judge.oracle());
-    let run_on = |inputs: &Inputs, search: Search, flags: &[&str]| {
+    let run_with = |inputs: &Inputs, trace_spec: TraceSpec, search: Search, flags: &[&str]| {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
         let flags: Vec<String> = (["-tool", "-fp", "0", "-aril", "0"].iter().chain(flags))
@@ -61,7 +62,7 @@ pub(super) fn tlc(judge: &Judge, case: &Case, inputs: &Inputs) -> Result<PerSear
         let (module, cfg) = case.asked_of_tlc()?;
         let spec = dir.path().join(format!("{module}.tla"));
         let cfg = dir.path().join(format!("{cfg}.cfg"));
-        let ran = match oracle.tool_run(&spec, &cfg, &flags)? {
+        let ran = match oracle.tool_run(&spec, &cfg, trace_spec, &flags)? {
             ToolRun::Exited { exit, stdout } => ToolRun::Exited {
                 exit,
                 stdout: (oracle.directories().iter().map(PathBuf::as_path))
@@ -81,6 +82,8 @@ pub(super) fn tlc(judge: &Judge, case: &Case, inputs: &Inputs) -> Result<PerSear
         }
         answer::of_tool_run(ran, search)
     };
+    let run_on =
+        |inputs: &Inputs, search, flags: &[&str]| run_with(inputs, TraceSpec::None, search, flags);
     let run = |search, flags: &[&str]| run_on(inputs, search, flags);
     let unaliased = inputs.unaliased(case.asked_of_tlc()?.1);
     let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
@@ -138,13 +141,36 @@ pub(super) fn tlc(judge: &Judge, case: &Case, inputs: &Inputs) -> Result<PerSear
         }
         all => all,
     };
-    Ok(PerSearch {
-        breadth: searched(Search::Breadth, &[])?,
+    let breadth = searched(Search::Breadth, &[])?;
+    let by_default = match &breadth {
+        Tlc::Answered(_) => {
+            let given = run_with(inputs, TraceSpec::Written, Search::Breadth, &["-seed", "0"])?;
+            (given != breadth).then_some(given)
+        }
+        Tlc::Walks(_) | Tlc::NoAnswer { .. } | Tlc::NotCaptured(_) => None,
+    };
+    let tlc = PerSearch {
+        breadth,
         r#continue: searched(Search::Continue, &["-continue"])?,
         deepening,
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
-    })
+    };
+    Ok((tlc, by_default))
+}
+
+/// The run of a model that draws values at random. `check` has a seed for walks alone, so any other
+/// search may draw what ends it otherwise than TLC's sixteen seeds did, as 1 of 1,001 values does in
+/// `SeedVerdict`. A build that is wrong is so again
+pub(super) fn drawn(known: &Tlc, mode: Mode, ask: impl Fn() -> Result<Run>) -> Result<Run> {
+    match ask()? {
+        Run::Answered { answer, .. }
+            if (known.differences(&answer, mode)).is_some_and(|parts| !parts.is_empty()) =>
+        {
+            ask()
+        }
+        run => Ok(run),
+    }
 }
 
 /// How TLC's output says the search of a crossing ended
@@ -155,7 +181,7 @@ pub(super) fn ended(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<Opt
     let cfg = dir.path().join(format!("{}.cfg", case.cfg));
     let flags = ["-tool", "-fp", "0", "-seed", "0"].map(str::to_owned);
     let oracle = oracle.clone().without_library();
-    match oracle.tool_run(&spec, &cfg, &flags)? {
+    match oracle.tool_run(&spec, &cfg, TraceSpec::None, &flags)? {
         ToolRun::Exited { exit, stdout } => Outcome::of_tlc(exit, &stdout),
         ToolRun::TimedOut | ToolRun::Killed => bail!("TLC did not finish"),
     }

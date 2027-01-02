@@ -77,3 +77,36 @@ modes = [
 ]
 reason = "TLC's cycle closes only under the VIEW, and its step back is none of the model's"
 documented = "Counterexamples TLC shows in part"
+
+[[difference]]
+case = "StringTokenOrder"
+part = "trace"
+modes = [
+  "auto_checkpoint",
+  "auto_cold",
+  "auto_compact",
+  "auto_continue",
+  "auto_dfid",
+  "auto_fp128",
+  "auto_generate",
+  "auto_recover",
+  "auto_simulate",
+  "auto_spill",
+  "auto_unprobed",
+  "auto_warm",
+  "interp",
+  "jit",
+  "jit_checkpoint",
+  "jit_compact",
+  "jit_continue",
+  "jit_dfid",
+  "jit_fp128",
+  "jit_generate",
+  "jit_recover",
+  "jit_simulate",
+  "jit_spill",
+  "jit_table",
+]
+reason = "TLC orders strings by where it first read each. By default it reads its trace module before the model, and WarpSpec keeps that order, so it takes the step to \"a\" first, and TLC with -noGenerateSpecTE the one to \"z\""
+shows = [{ phase = "FALSE", x = '"init"' }, { phase = "TRUE", x = '"a"' }]
+documented = "Counterexamples that depend on the order of strings"

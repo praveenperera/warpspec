@@ -123,6 +123,7 @@ fn record() -> Record {
             "breadth": tlc, "continue": tlc, "deepening": tlc, "simulate": tlc, "generate": tlc,
         }))
         .unwrap(),
+        tlc_by_default: None,
         baseline: panel.baseline.version.clone(),
         was,
         case,
@@ -314,6 +315,52 @@ fn a_stop_where_the_baseline_answered_is_a_lost_answer() {
         Judgement::default(),
         "the baseline stopped too"
     );
+}
+
+/// As on a model that defines `\leq` itself, where TLC's trace module brings the standard one in
+#[test]
+fn an_answer_tlc_gives_only_by_default_is_wrong() {
+    let mut passes = answer();
+    passes["exit"] = 0.into();
+    passes["failure"] = serde_json::Value::Null;
+    passes["trace"] = serde_json::json!([]);
+    passes["trace_prints"] = serde_json::json!([]);
+
+    let mut record = record();
+    case(&mut record).tlc_by_default = Some(Tlc::Answered(parsed(passes.clone())));
+    let evidence = kept_but(&record, Mode::AutoCold, gave(passes));
+    let failures = judged(&record, &evidence);
+    let [
+        Failure::Mode {
+            mode: Mode::AutoCold,
+            why: why @ Loss::NotTlcs(_),
+            ..
+        },
+    ] = &failures[..]
+    else {
+        panic!("{failures:?}");
+    };
+    assert!(why.to_string().contains("exit"), "{why}");
+}
+
+#[test]
+fn a_model_that_draws_values_is_wrong_only_if_it_is_so_twice() {
+    let known = Tlc::Answered(parsed(answer()));
+    let mut passes = answer();
+    passes["exit"] = 0.into();
+    passes["failure"] = serde_json::Value::Null;
+    let asked = |given: [serde_json::Value; 2]| {
+        let times = std::cell::Cell::new(0);
+        let run = run::drawn(&known, Mode::Jit, || {
+            let run = gave(given[times.get()].clone());
+            times.set(times.get() + 1);
+            Ok(run)
+        });
+        (run.unwrap(), times.get())
+    };
+    assert_eq!(asked([answer(), passes.clone()]), (gave(answer()), 1));
+    assert_eq!(asked([passes.clone(), answer()]), (gave(answer()), 2));
+    assert_eq!(asked([passes.clone(), passes.clone()]), (gave(passes), 2));
 }
 
 /// As today's `InternSym --dfid`: the answer is right, and no longer the compiled model's

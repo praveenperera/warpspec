@@ -166,10 +166,6 @@ impl List {
         inputs.write(dir.path())?;
         let [spec, cfg] = self.files()?;
         let mut flags = vec!["-tool".to_owned()];
-        if let Ask::Check { .. } = self.ask {
-            // `check` is held to TLC's plain command line, which loads `_TLCTrace`
-            flags.push("-generateSpecTE".to_owned());
-        }
         flags.extend_from_slice(args);
         flags.extend(["-config".to_owned(), cfg, spec]);
         answer::of_tool_run(oracle.run_in(dir.path(), &flags)?, self.search()).map(Some)

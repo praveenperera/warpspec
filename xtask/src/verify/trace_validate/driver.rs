@@ -267,7 +267,7 @@ impl ResultRecord {
 /// and the modules that extends in every run, which can change what a cfg's replacement names and
 /// the order of strings
 #[derive(Clone, Copy)]
-enum TraceSpec {
+pub(crate) enum TraceSpec {
     /// As on TLC's plain command line, where `-tool` alone writes none
     Written,
     None,
@@ -462,10 +462,15 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
 
 /// Runs TLC on `model` with `flags` and returns its exit code and `-tool` output. The search is the one
 /// TLC makes without `-tool`, and may write files beside the model
-pub(super) fn tool_run(oracle: &Oracle, model: &Model<'_>, flags: &[String]) -> Result<ToolRun> {
+pub(super) fn tool_run(
+    oracle: &Oracle,
+    model: &Model<'_>,
+    trace_spec: TraceSpec,
+    flags: &[String],
+) -> Result<ToolRun> {
     pinned_jars(oracle)?;
     let scratch = tempfile::tempdir()?;
-    let mut invocation = invocation(oracle, model, scratch.path(), TraceSpec::Written)?;
+    let mut invocation = invocation(oracle, model, scratch.path(), trace_spec)?;
     // a deep recursion must not overflow the stack in one run and answer in the next
     for arg in ["-Dtlc2.tool.impl.Tool.cdot=true", "-Xss64m"] {
         invocation.jvm.push(JvmArg::parse(arg)?);

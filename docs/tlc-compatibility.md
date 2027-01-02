@@ -67,6 +67,10 @@ TLC keeps a fingerprint for each state and finds the states again by evaluating 
 - **A step that depends on a register.** `Next` takes a step only where `TLCGet(0) = 2`, and an invariant set that register during the search. When TLC rebuilds the trace, the register has another value, so TLC does not find the last state and prints the trace without it. WarpSpec shows that state too.
 - **A cycle that closes only under the `VIEW`.** With `VIEW x`, TLC ends a cycle at a state with the same `x` as an earlier one, whatever the other variables are. The step back may be none of the model's. For `Init == x = 0 /\ n = 0` and `Next == x' = 1 - x /\ n' = (n + 1) % 4`, TLC prints the cycle (0, 0), (1, 1), though `Next` leads from (1, 1) to (0, 2). WarpSpec shows a cycle of four states, in which each step is one of `Next`. Where `Init` gives two states with one `VIEW` and the `CONSTRAINT` leaves out the first, both tools may still start the trace from that one.
 
+## Counterexamples that depend on the order of strings
+
+TLC orders strings by where it first read each one. By default it reads its trace module `_TLCTrace` and the modules that extends before the model, so a name in those comes before the model's own strings. With `-noGenerateSpecTE` it does not read them. For `x' \in {"z", "a"}`, TLC takes the step to `"a"` first by default, and the step to `"z"` with that option. WarpSpec has the default's order. Where the order only decides which of two right counterexamples is shown, either is right.
+
 ## Several operators of one name
 
 A module can hold more than one operator of a name, such as its own `K` beside the `K` that a bare `INSTANCE Z` copies in. SANY warns and points each use at the declaration its own module reads. A cfg override such as `K <-[Z] Ten` therefore changes what Z's definitions read and leaves the module's own alone. WarpSpec follows the same rule, and refuses these cases with exit 1 and no answer:

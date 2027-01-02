@@ -497,6 +497,10 @@ pub(super) struct Row {
     /// The SHA-256 of the spec, the cfg and every local module they load
     pub inputs: BTreeMap<String, Sha256Digest>,
     pub tlc: PerSearch,
+    /// What the plain search ends in with TLC's defaults, which load `_TLCTrace` and the modules it
+    /// extends, where that is another answer. A build is not held to it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tlc_by_default: Option<Tlc>,
     /// The release `was` describes
     pub baseline: String,
     pub was: PerMode<Was>,

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::driver::{self, Driver, PrintedRun};
+use super::driver::{self, Driver, PrintedRun, TraceSpec};
 use super::report::{
     self, Action, Closing, Counterexample, PrefixKind, PropertyPrefix, Step, Witness,
 };
@@ -129,9 +129,10 @@ impl Oracle {
         &self,
         spec: &Path,
         cfg: &Path,
+        trace_spec: TraceSpec,
         flags: &[String],
     ) -> color_eyre::Result<ToolRun> {
-        driver::tool_run(self, &Model { spec, cfg }, flags)
+        driver::tool_run(self, &Model { spec, cfg }, trace_spec, flags)
     }
 
     /// Runs TLC in `dir` with exactly `args`, outside the cache, since they may write files
