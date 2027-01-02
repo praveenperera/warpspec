@@ -5,9 +5,10 @@
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
-use crate::runner::storage::{self, Memory, Storage, Table as Keys};
+use crate::runner::storage::{Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use warpspec_gen::pipeline::types::GenerationLimit;
+use warpspec_host::Memory;
 use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
 
 pub(super) enum Refusal {
@@ -165,21 +166,20 @@ pub(super) struct Plan {
     pub(super) storage: Storage,
     pub(super) depth: Option<NonZeroU32>,
     /// The option that bars the interpreter whatever the spec
-    barred: Option<NeedsCompiled>,
-    live_spill_ram: Option<u64>,
+    pub(super) barred: Option<NeedsCompiled>,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
     pub(super) graph: Option<&'static str>,
     /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
-    draws_graph: bool,
+    pub(super) draws_graph: bool,
     /// Whether an effect-free run of the interpreter beside this check can answer in its place
     pub(super) probes: bool,
     /// Whether a CPU engine may answer
-    admits_cpu: bool,
+    pub(super) admits_cpu: bool,
     /// Whether TLC's message stream takes its runtime events from the interpreter at once,
     /// where a compiled engine was not asked for
-    streams_from_interpreter: bool,
+    pub(super) streams_from_interpreter: bool,
 }
 
 /// A [`Plan`] joined with the spec that loaded, which settles who may search for the check
@@ -235,12 +235,22 @@ impl Plan {
     /// Whether a spec that builds a temporal graph, as `has_liveness` says, builds it under a
     /// memory budget, which only the compiled CPU search can spill past
     pub(super) fn spills_graph(&self, has_liveness: bool) -> bool {
-        has_liveness && self.live_spill_ram.is_some()
+        has_liveness && self.storage.live_ram.is_some()
     }
 
     /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
     pub(super) fn refuses_view(&self, has_view: bool) -> bool {
         has_view && matches!(self.storage.table, Keys::Compact(_))
+    }
+
+    /// The storage a breadth-first search of this check runs on. A fixed table bounds only the
+    /// search TLC would bound, as `bounded_by_slots` says of the spec's checks
+    pub(super) fn search_storage(&self, bounded_by_slots: bool) -> Storage {
+        let compact = matches!(self.storage.table, Keys::Compact(_));
+        Storage {
+            slots: self.storage.slots.filter(|_| compact || bounded_by_slots),
+            ..self.storage.clone()
+        }
     }
 
     /// This plan for the spec `ready` loaded, or why no engine can check it under these options
@@ -405,25 +415,23 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             "checkpoint recovery is not supported with simulation".into(),
         ));
     }
-    let storage = storage::policy(
-        Storage {
-            table,
-            slots: slots.and_then(NonZeroU64::new),
-            frontier: frontier.and_then(NonZeroU64::new),
-            workers: NonZeroUsize::new(workers as usize),
-            spill: None,
-            checkpoint,
-            graph: graph.is_some(),
-            live_dir: None,
-        },
+    let storage = Storage {
+        table,
+        slots: slots.and_then(NonZeroU64::new),
+        frontier: frontier.and_then(NonZeroU64::new),
+        workers: NonZeroUsize::new(workers as usize),
         memory,
-    )
+        live_ram: r.storage.live_spill_ram,
+        cache: crate::cache::root(r.storage.cache_dir.clone()).ok(),
+        checkpoint,
+        graph: graph.is_some(),
+    }
+    .admit()
     .map_err(|e| Refusal::Storage(e.to_string()))?;
     Ok(Plan {
         storage,
         depth,
         barred: needs_compiled(&r.asked()),
-        live_spill_ram: r.storage.live_spill_ram,
         cpu_only,
         graph,
         draws_graph: r

@@ -608,6 +608,7 @@ fn parse(
         table: Table::Growing,
         spill: None,
         live_spill_ram: request::live_spill_ram(&env).map_err(ArgError::Tlc)?,
+        cache_dir: None,
     };
     let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
     let compile = request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?;

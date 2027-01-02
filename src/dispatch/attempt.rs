@@ -11,11 +11,7 @@ use super::{
     invariant_overflow, prepare_cached_jit, stats_at, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
-use crate::{
-    engine, report,
-    request::Cpu,
-    runner::{dfid, storage::Table as Keys},
-};
+use crate::{engine, report, request::Cpu, runner::dfid};
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
@@ -253,10 +249,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             None => request,
         };
         let warm_code_key = cache_key.as_ref().map(|key| key.key().clone());
-        let mut storage = options.storage.clone();
-        if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
-            storage.slots = None;
-        }
+        let storage = options.search_storage(self.ready.bounded_by_slots());
         let tier0 = &mut *self.engines.tier0;
         let output = &mut *self.output;
         let cache = self.engines.cache;

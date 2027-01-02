@@ -56,31 +56,18 @@ use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
 impl LiveSpill {
-    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
-    /// directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM` bytes, else three
-    /// quarters of the memory available when the run began, so a graph too large for this
-    /// machine goes to disk rather than to the OOM killer, which may take other processes with
-    /// it; no budget where the system does not report its available memory
-    pub fn auto(dir: Option<std::path::PathBuf>) -> Result<Self> {
+    /// The pass of a standalone driver without `--spill`: spilling under `dir` (the warpspec
+    /// cache's spill directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM`
+    /// bytes, else the budget of a graph that shares memory with no search. `warpspec check`
+    /// settles its graph's in [`crate::Storage::resolve`]
+    pub fn standalone(dir: Option<std::path::PathBuf>) -> Result<Self> {
         let ram = match std::env::var("WARPSPEC_LIVE_SPILL_RAM") {
             Ok(v) => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3),
+            Err(std::env::VarError::NotPresent) => crate::storage::graph_alone(crate::memory::MemorySnapshot::capture()),
             Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
         };
-        Ok(Self { dir: dir.unwrap_or_else(default_spill_root), ram })
+        Ok(Self { dir: dir.unwrap_or_else(|| crate::storage::spill_dir(None)), ram })
     }
-}
-
-/// `spill` under the directory `warpspec check` caches in by default: `$WARPSPEC_CACHE_DIR`,
-/// `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on
-/// Windows), as a runner started on its own has no `--cache-dir` to go by. The system temp
-/// directory only when none of these is set, as it may be memory
-pub fn default_spill_root() -> std::path::PathBuf {
-    use std::path::PathBuf;
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = if cfg!(windows) { var("LOCALAPPDATA").map(|d| d.join("warpspec")) } else { var("HOME").map(|d| d.join(".cache").join("warpspec")) };
-    let root = var("WARPSPEC_CACHE_DIR").or_else(|| var("XDG_CACHE_HOME").map(|d| d.join("warpspec"))).or(home).unwrap_or_else(std::env::temp_dir);
-    root.join("spill")
 }
 
 /// What one expansion worker produced: per expanded state its successors, each with its
@@ -1484,8 +1471,8 @@ fn search<P: Spec>(
 ) -> Result<Value> {
     use warpspec_abi::check_order::TemporalGraph;
     let m = P::meta();
-    if m.live.checks.is_empty() || TemporalGraph::select(m.symmetry, m.view)
-        .map_err(crate::HostStop::unsupported)? == TemporalGraph::Direct {
+    if m.live.checks.is_empty() || m.temporal_graph()
+        .map_err(|why| crate::HostStop::unsupported(why.to_string()))? == TemporalGraph::Direct {
         return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
     }
     // a cycle of orbits can satisfy fairness without a corresponding behavior, so the
