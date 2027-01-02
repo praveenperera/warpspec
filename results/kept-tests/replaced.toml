@@ -3423,12 +3423,6 @@ words_gone = ["verify gpu-modal"]
 reason = "The command that ran the GPU checks on a rented machine is gone, and no command replaces it"
 
 [[replaced]]
-test = "xtask/lib::bench::tlamc::tests::mode_words_follow_the_shell_expansion"
-change = "deleted"
-words_gone = ["-interpret -x"]
-reason = "The benchmark against the tla-mc checker is gone, and with it the words that chose the mode of that checker"
-
-[[replaced]]
 test = "xtask/shards::the_repo_kernels_crate_gates_its_builtin_models"
 change = "deleted"
 words_gone = ["gen_live_kernels live_counter"]
