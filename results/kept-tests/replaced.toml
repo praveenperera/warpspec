@@ -2505,3 +2505,316 @@ protected_by = [
     "warpspec/warpspec::upgrade::tests::only_a_newer_release_is_available",
 ]
 reason = "The order of versions and the refused spellings are checked as before; a second test holds available, up to date and ahead"
+
+[[replaced]]
+test = "warpspec/alias::a_state_the_generator_cannot_fold_prints_its_variables_alone"
+change = "deleted"
+protected_by = [
+    "warpspec/alias::alias_reads_distinct_after_search",
+    "warpspec/alias::an_error_on_one_state_leaves_the_rest_aliased",
+]
+reason = "An alias the compiler once could not fold is now evaluated on every state, as TLC prints it"
+
+[[replaced]]
+test = "warpspec/alias::an_alias_the_generator_cannot_fold_is_refused"
+change = "deleted"
+protected_by = ["warpspec/alias::alias_reads_distinct_after_search"]
+reason = "The refused alias now answers with TLC's value of the distinct state count"
+
+[[replaced]]
+test = "warpspec/codegen_budget::snapshot_fold_generates_within_budget_and_matches_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/codegen_budget::snapshot_fold_stays_within_budget",
+    "warpspec/codegen_budget::a_fold_over_subset_generates_a_bounded_model",
+]
+reason = "The same spec keeps its time and memory limits, TLC's counts and both verdicts; only the text of the generated model is no longer read"
+
+[[replaced]]
+test = "warpspec/everystate_cli_parity::simulate_depth_minus_one_walks_past_default_depth"
+change = { weakened = "181861a9c0e773091254f7315fff15bfbc2723ee183c3d20dfd13f5555062c76" }
+protected_by = ["warpspec/everystate_cli_parity::simulate_depth_minus_one_walks_past_default_depth"]
+reason = "The walk gives the same answers; reading the configured depth of -1 now gives TLC's value instead of a refusal"
+
+[[replaced]]
+test = "warpspec/gpu_report::a_simulation_with_properties_is_blocked"
+change = "deleted"
+protected_by = ["warpspec/gpu_report::properties_block_walks_and_not_a_search"]
+reason = "The GPU report still names a property as the reason a walk cannot run on a GPU"
+
+[[replaced]]
+test = "warpspec/gpu_report::flags_a_check_refuses_together_stop_the_report"
+change = "deleted"
+protected_by = ["warpspec/gpu_report::flags_a_check_refuses_stop_the_report"]
+reason = "Flags a check refuses still stop the GPU report; the one pair dropped here is now supported"
+
+[[replaced]]
+test = "warpspec/parity_modes_and_determinism::strong_fairness_dnf_limit_exits_255_like_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/parity_modes_and_determinism::strong_fairness_past_tlcs_dnf_limit_gives_the_sound_answer",
+]
+reason = "The check now answers past TLC's 32-bit overflow in sizing a fairness formula, a documented TLC limit"
+
+[[replaced]]
+test = "warpspec/parity_modes_and_determinism::tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform"
+change = { weakened = "8fb2cc4a0658fc4a6748904f55b3d9f64e84292b2e64be72e96d93b98dd1d71d" }
+protected_by = [
+    "warpspec/parity_modes_and_determinism::tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform",
+]
+reason = "The same flags are checked with the same counts, files and exits, on a spec the compiler still declines"
+
+[[replaced]]
+test = "warpspec/tier0::a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error"
+change = "deleted"
+protected_by = ["warpspec/tier0::a_cfg_replacing_standard_operators_is_no_cfg_error"]
+reason = "The same configurations that replace standard operators answer with the same counts"
+
+[[replaced]]
+test = "warpspec/tier0::a_compiled_check_the_generator_refuses_or_overflows_falls_back"
+change = "deleted"
+protected_by = ["warpspec/tier0::a_compiled_check_the_generator_refuses_falls_back"]
+reason = "The spec once refused now compiles with the same counts, and refused specs still fall back to the interpreter"
+
+[[replaced]]
+test = "warpspec/tier0::a_replaced_standard_operator_a_library_module_reads_is_declined"
+change = "deleted"
+protected_by = ["warpspec/tier0::a_replacement_of_nat_with_bags_in_scope_matches_tlc"]
+reason = "A replaced operator a library module reads now gives TLC's answer"
+
+[[replaced]]
+test = "warpspec/tier0::a_warm_check_never_skips_tier0_where_the_tiers_disagreed"
+change = { weakened = "8c4197fde9874b2a6cb0efe4d953a6ca2aee03f8f39c4f8a79b99ef8296b2d2c" }
+protected_by = [
+    "warpspec/tier0::a_warm_check_never_skips_tier0_where_the_tiers_disagreed",
+    "warpspec/soundness_audit::tier0_values::a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found",
+]
+reason = "The two engines no longer disagree on this spec; each gives TLC's violation, cold and warm"
+
+[[replaced]]
+test = "warpspec/tier0::forcing_the_interpreter_stops_on_what_it_does_not_evaluate"
+change = "deleted"
+protected_by = [
+    "warpspec/tier0_liveness::liveness_under_symmetry_is_checked_over_every_state",
+    "warpspec/tier0::forced_interpreter_checks_without_a_limit",
+]
+reason = "Liveness under symmetry now answers in the interpreter over every state, and the forced interpreter still has no state limit"
+
+[[replaced]]
+test = "warpspec/tier0_io::a_cold_check_declines_writes_and_the_compiled_check_makes_each_once"
+change = "deleted"
+protected_by = ["warpspec/tier0_io::a_compiled_check_starts_from_startup_s_one_run_of_its_effects"]
+reason = "A cold check still runs on the JIT with the same counts, and makes its file row, command and print once"
+
+[[replaced]]
+test = "warpspec/tier0_io::a_fallback_redoes_nothing_the_generator_did"
+change = "deleted"
+protected_by = ["warpspec/tier0_io::a_fallback_redoes_nothing_startup_did"]
+reason = "A spec that writes a file at startup and then leaves the compiler now answers, and still writes and prints once"
+
+[[replaced]]
+test = "warpspec/tier0_liveness::a_fairness_subscript_the_action_leaves_unassigned_is_declined"
+change = "deleted"
+protected_by = [
+    "warpspec/tier0_liveness::a_fairness_subscript_the_action_leaves_unassigned_is_an_error",
+]
+reason = "Every engine, the interpreter included, now reports TLC's error 255 where the interpreter stopped"
+
+[[replaced]]
+test = "warpspec/tier0_liveness::both_tier0_routes_give_tlcs_verdict_and_counts"
+change = "deleted"
+protected_by = [
+    "warpspec/tier0_liveness::the_interpreter_alone_and_a_cold_check_give_tlcs_verdict_and_counts",
+]
+reason = "The same specs keep their exits, counts and violated properties; three counterexamples now start where TLC's do"
+
+[[replaced]]
+test = "warpspec/tier0_liveness::skip_liveness_checks_safety_only"
+change = { weakened = "3b8e0a498c28aeb20dbd9d88225e33c021e654b217a610cf227e88859759f5cb" }
+protected_by = ["warpspec/tier0_liveness::skip_liveness_checks_safety_only"]
+reason = "The exit, counts, missing counterexample and note are still required; only the name of the engine that answered is not"
+
+[[replaced]]
+test = "warpspec/tlc::a_draw_under_a_given_seed_is_refused"
+change = "deleted"
+protected_by = ["warpspec/tlc::startup_draw_under_a_given_seed_matches_java"]
+reason = "A random draw at startup under a given seed now gives TLC's own value instead of a refusal"
+
+[[replaced]]
+test = "warpspec/tlc::a_handed_on_error_closes_with_tier0s_totals"
+change = "deleted"
+protected_by = ["warpspec/tlc::a_cold_error_closes_with_tlcs_totals"]
+reason = "The same two errors keep TLC's exits and closing totals, with TLC's message and state now checked too"
+
+[[replaced]]
+test = "warpspec/tlc::a_simulation_s_walk_counts_are_not_tlcs"
+change = { weakened = "f692d8d8e4f12b8a94c785f6fd9b176a450100f3ad967c165dfb4748f0137d24" }
+protected_by = ["warpspec/tlc::a_simulation_s_walk_counts_are_not_tlcs"]
+reason = "Both walks were refused before and still are on every engine; the JIT only words one refusal differently"
+
+[[replaced]]
+test = "warpspec/tlc::an_unknown_possible_replay_comes_before_the_postconditions_and_dumps"
+change = "deleted"
+protected_by = [
+    "warpspec/tlc::a_failing_possible_predicate_comes_before_the_postconditions_and_dumps",
+]
+reason = "Where the order of failures was unknown and the check stopped, it now gives TLC's failure first"
+
+[[replaced]]
+test = "warpspec/tlc::an_unknown_possible_replay_stops_before_the_search_verdict"
+change = "deleted"
+protected_by = ["warpspec/tlc::a_failing_possible_predicate_comes_before_the_search_verdict"]
+reason = "Three refused specs now give TLC's error, state and totals, and still hide the later failure"
+
+[[replaced]]
+test = "warpspec/tlc::possible_refuses_a_register_an_assume_set"
+change = "deleted"
+protected_by = ["warpspec/tlc::possible_reports_an_empty_count_after_an_assume_sets_a_record"]
+reason = "The refused spec now gives TLC's exit, message and totals"
+
+[[replaced]]
+test = "warpspec/tlc::possible_refuses_what_tlc_does_as_it_explores"
+change = "deleted"
+protected_by = ["warpspec/tlc::possible_predicates_fail_and_print_as_tlc_explores"]
+reason = "Both refused specs now fail and print as TLC does"
+
+[[replaced]]
+test = "warpspec/tlc::tool_frames_the_aliass_warnings"
+change = "deleted"
+protected_by = ["warpspec/tlc::tool_shows_the_variables_without_warning_for_a_non_record_alias"]
+reason = "States under an alias that is no record still show their variables, now in TLC's own frames without an added warning"
+
+[[replaced]]
+test = "warpspec/tlc::tool_frames_what_tlc_frames_past_the_verdict"
+change = { weakened = "500d056fd8a7bd2b1ec939ea65997f42dddbd3b289168018a456fb06cfee0b6a" }
+protected_by = [
+    "warpspec/tlc::tool_frames_what_tlc_frames_past_the_verdict",
+    "warpspec/tlc::tool_nests_the_cause_of_a_failed_assumption",
+]
+reason = "A depth-first bound of one state is refused by choice; the other bounds now print TLC's progress frames too"
+
+[[replaced]]
+test = "warpspec/tlc::what_tlc_would_answer_unknowably_is_refused"
+change = "deleted"
+protected_by = ["warpspec/tlc::the_first_failing_initial_state_ends_the_possible_counts"]
+reason = "The refused spec now gives TLC's violation and counts"
+
+[[replaced]]
+test = "warpspec/tlc_ints::a_numeral_past_tlcs_integers_is_tlcs_error"
+change = "deleted"
+protected_by = [
+    "warpspec/tlc_ints::an_oversized_numeral_is_a_startup_error_before_layout",
+    "warpspec/integer_policy::configuration_and_unused_module_literals",
+]
+reason = "The same numeral error and its place are required on every engine, and the spec still passes with 64-bit integers"
+
+[[replaced]]
+test = "warpspec/tlc_ints::a_range_too_wide_to_stage_narrows_the_room"
+change = "deleted"
+protected_by = ["warpspec/tlc_ints::full_width_sequence_values_keep_tlc_counts"]
+reason = "The spec keeps TLC's four states with full 32-bit room, so the note about a narrowed range has no use"
+
+[[replaced]]
+test = "warpspec/tlc_ints::an_overflow_names_its_action_and_trace"
+change = "deleted"
+protected_by = [
+    "warpspec/tlc_ints::arithmetic_errors_are_not_layout_failures",
+    "warpspec/schema::every_kind_of_report_matches_the_schema",
+]
+reason = "The overflow still names its action and shows the state before it, on every engine"
+
+[[replaced]]
+test = "warpspec/tlc_ints::without_the_flag_the_encoding_overflows_first"
+change = "deleted"
+protected_by = ["warpspec/eval_errors::an_encoding_overflow_names_the_limit_a_value_passed"]
+reason = "A count past the default room still stops the JIT as an encoding overflow, and the default check now finishes it"
+
+[[replaced]]
+test = "warpspec/upgrade::checksums_refused_by_the_server_stop_the_upgrade"
+change = "deleted"
+protected_by = ["warpspec/upgrade::missing_checksums_stop_the_upgrade"]
+reason = "An upgrade whose checksums the server refuses still stops, names the file, and fetches nothing"
+
+[[replaced]]
+test = "warpspec/upgrade::linked_generator_entry_is_refused"
+change = "deleted"
+protected_by = ["warpspec/upgrade::release_without_a_working_binary_is_refused"]
+reason = "An archive that holds a link where its program should be is still refused; archives no longer hold a second program"
+
+[[replaced]]
+test = "warpspec/upgrade::published_pre_0_3_release_installs"
+change = "deleted"
+protected_by = ["warpspec/upgrade::releases_before_0_3_are_refused"]
+reason = "Version 0.2.1 can no longer be installed: it is refused by name, with the oldest supported release, and nothing is fetched or replaced"
+
+[[replaced]]
+test = "warpspec/upgrade::verified_release_replaces_both_binaries"
+change = "deleted"
+protected_by = ["warpspec/upgrade::verified_release_replaces_the_binary"]
+reason = "An upgrade still replaces the program, keeps its mode and leaves nothing behind; releases ship no second program"
+
+[[replaced]]
+test = "warpspec/widen::a_concatenation_fills_the_variable_it_is_stored_in"
+change = "deleted"
+protected_by = ["warpspec/widen::intermediate_sequences_and_pruned_successors_keep_every_element"]
+reason = "The same spec ends in the same deadlock with the same lengths on every engine"
+
+[[replaced]]
+test = "warpspec/widen::a_family_copy_cut_before_a_later_error_widens_for_the_cut"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::trace_rebuild::the_matching_action_sets_the_limit_of_recovery",
+    "warpspec/widen::full_carriers_do_not_prune_a_violation",
+]
+reason = "The JIT still reports the violation before the division by zero, with the one-state trace TLC prints"
+
+[[replaced]]
+test = "warpspec/widen::a_narrow_integer_widens_to_tlcs_counts"
+change = "deleted"
+protected_by = [
+    "warpspec/widen::a_proved_width_is_selected_before_search",
+    "warpspec/widen::locked_layout_names_the_first_field_before_search",
+]
+reason = "The counter's width is now proved before the search, so the same counts need no second one; a fixed narrow width still stops and names it"
+
+[[replaced]]
+test = "warpspec/widen::a_trim_past_the_widest_carrier_stops_rather_than_prunes"
+change = "deleted"
+protected_by = ["warpspec/widen::full_carriers_do_not_prune_a_violation"]
+reason = "A sequence past the widest encoding stopped the check; it now reports the violation TLC finds"
+
+[[replaced]]
+test = "warpspec/widen::a_wider_run_finds_the_violation_past_an_overflow"
+change = "deleted"
+protected_by = ["warpspec/widen::the_first_violation_in_tlc_order_wins"]
+reason = "The same violation and trace are required on every engine, now in one search"
+
+[[replaced]]
+test = "warpspec/widen::an_append_an_assignment_only_reads_widens_rather_than_prunes"
+change = "deleted"
+protected_by = ["warpspec/widen::intermediate_sequences_and_pruned_successors_keep_every_element"]
+reason = "The same deadlock, values and lengths are required on every engine, now in one search"
+
+[[replaced]]
+test = "warpspec/widen::an_append_read_past_its_cap_but_never_stored_widens_rather_than_prunes"
+change = "deleted"
+protected_by = ["warpspec/widen::intermediate_sequences_and_pruned_successors_keep_every_element"]
+reason = "The same deadlock, values and lengths are required on every engine, now in one search"
+
+[[replaced]]
+test = "warpspec/cross_product::PACKED"
+change = { weakened = "79c6ee2212e85924f4ca90dd6e43d0cf73f3535c78fa74c7de4a4091e7214890" }
+protected_by = [
+    "warpspec/cross_product::packed_on_jit",
+    "warpspec/cross_product::packed_on_auto_cold",
+]
+reason = "The same spec keeps every recorded TLC answer, with no new refusal on any engine or storage mode"
+
+[[replaced]]
+test = "warpspec/cross_product::SPARSE"
+change = { weakened = "be9f3660eab0544c4572e40258e1d29150812e5527be39dcd458aab8d5933de8" }
+protected_by = [
+    "warpspec/cross_product::sparse_on_jit",
+    "warpspec/cross_product::sparse_on_auto_cold",
+]
+reason = "The same states and verdicts are required with larger numbers that keep the set sparse, and one violation now has its trace"
