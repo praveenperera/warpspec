@@ -171,9 +171,11 @@ impl<'p> Machine<'p> {
                 | Value::Model(_)
                 | Value::Set(_)
                 | Value::Lazy(_)
-                | Value::LazyFun(_)
-                // a record field of a command's result, no function under either reading
-                | Value::Misread(_) => {}
+                | Value::LazyFun(_) => {}
+                Value::Misread(read) => {
+                    read.look();
+                    return Err(Fault::unsupported(warpspec_tlc_value::order::MISREAD));
+                }
             }
         }
         if totals.is_empty() {

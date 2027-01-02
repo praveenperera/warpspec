@@ -214,7 +214,7 @@ impl<'p> Machine<'p> {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
             }
-            Callable::Val(v, _) => v.domain(self.budget()),
+            Callable::Val(v, _) => self.domain_of(&v),
         }
     }
 
@@ -241,6 +241,9 @@ impl<'p> Machine<'p> {
             && let Some(entry) = self.recursive_entry(e, env, cx)?
         {
             return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
+        }
+        if let Some(value) = self.conditional(None, e, env, cx) {
+            return value.map(|v| Callable::Val(v, ValueSource::Unknown));
         }
         if let Branch::Into { expr, env: inner } = self.branch(e, env, cx)? {
             return self.eval_lazy_mode(expr, inner.as_ref().unwrap_or(env), cx, mode);

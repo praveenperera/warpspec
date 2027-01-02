@@ -162,6 +162,31 @@ impl Value {
 }
 
 impl Value {
+    /// Whether nothing tells `self` from `other`: equal scalars, sets that list equal members
+    /// and intervals alike, or a compound value both hold. Reads no entry as TLC does, so a
+    /// record [`crate::order::SharedNames`] sorted the names of may be either
+    pub fn is_one_with(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
+            (Value::Set(a), Value::Set(b)) => {
+                Items::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && (a.stored().iter().zip(b.stored())).all(|(x, y)| x.is_one_with(y)))
+            }
+            (Value::Seq(a, d), Value::Seq(b, e)) => d == e && Items::ptr_eq(a, b),
+            (Value::Rec(a, f), Value::Rec(b, g)) => f == g && Items::ptr_eq(a, b),
+            (Value::Fun(a, d), Value::Fun(b, e)) => d == e && Items::ptr_eq(a, b),
+            (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
+            (Value::Lazy(a), Value::Lazy(b)) => {
+                LazySet::ptr_eq(a, b)
+                    || matches!((&**a, &**b), (Lazy::Interval(p, q), Lazy::Interval(r, t)) if p == r && q == t)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether two values are equal and built alike: the same kind, the same domain form,
     /// and a set kept unlisted only as the one same set. A value may stand for another only
     /// where they are identical, as equal values built differently can differ in what
