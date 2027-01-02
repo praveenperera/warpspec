@@ -2,6 +2,15 @@ use serde_json::Value;
 use std::{fs, process::Command};
 use warpspec_cranelift::wscode::Artifact;
 
+/// Flips every byte of a file the cache wrote past the 8 that say it did. Without those it would
+/// be somebody else's, which no check replaces
+fn damage(path: &std::path::Path) {
+    let mut bytes = fs::read(path).unwrap();
+    assert!(bytes.len() > 8);
+    bytes[8..].iter_mut().for_each(|byte| *byte = !*byte);
+    fs::write(path, bytes).unwrap();
+}
+
 #[test]
 fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
     let dir = tempfile::tempdir().unwrap();
@@ -40,7 +49,7 @@ fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
     let files = entries();
     assert_eq!(files.len(), 1);
     let good = fs::read(&files[0]).unwrap();
-    fs::write(&files[0], "damaged").unwrap();
+    damage(&files[0]);
     assert_eq!(check(&[]).0, Some(0));
     assert_eq!(fs::read(&files[0]).unwrap(), good);
     assert_eq!(entries(), files);
@@ -168,9 +177,10 @@ fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
     let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
     assert_eq!(failed["error"]["kind"], "build", "{failed}");
     let status = run(&["cache", "status"]);
-    let entries = status["entries"].as_array().unwrap();
+    let entries = status["entry_list"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(entries[0]["area"], "target", "{status}");
+    assert_eq!(status["entries"], 1, "{status}");
+    assert_eq!(entries[0]["area"], "build", "{status}");
     assert_eq!(entries[0]["old"], false, "{status}");
     assert!(!root.join("selected/v1/models").exists());
     assert_eq!(run(&["cache", "clean", "--models"])["removed_count"], 0);
@@ -437,7 +447,7 @@ Small == x < 4
     let key = warm["cache"]["key"].as_str().unwrap();
     let meta_path = cache.join(format!("v1/meta/{key}.wsmeta"));
     assert!(meta_path.is_file());
-    fs::write(&meta_path, b"corrupt wsmeta bytes").unwrap();
+    damage(&meta_path);
     let (code_recover, recover) = run(&[]);
     assert_eq!(code_recover, Some(12), "{recover}");
     assert_eq!(recover["trace"], cold["trace"], "{recover}");
@@ -887,7 +897,7 @@ Next == A \\/ B
 
     // Corrupting .wswarm falls through cleanly and still answers accurately
     for path in warm_files() {
-        fs::write(&path, b"corrupt-warm-entry").unwrap();
+        damage(&path);
     }
     let (c3, r3) = run(&["--threads", "1"]);
     assert_eq!(c3, Some(0), "{r3}");
