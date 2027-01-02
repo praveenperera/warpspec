@@ -225,7 +225,7 @@ crate::support::case_tests! {
 }
 
 /// `Assert` writes its message before it raises, so a set there that TLC cannot sort is the
-/// error it reports. A compiled search stops at a message known only at run time
+/// error it reports. A compiled search stops at any other message known only at run time
 #[test]
 fn a_failed_assert_sorts_its_message_first() {
     for (next, exit, counts) in [
