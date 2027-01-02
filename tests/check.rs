@@ -13324,16 +13324,22 @@ fn cpu_backends_agree_on_liveness() {
     // the temporal failures carry their lassos
     assert!(lassos >= 12, "{lassos} lasso traces");
 
-    // a fairness action that takes its argument unevaluated is left to the interpreter
-    declined_then_answered_with(
-        &[
+    // a fairness action that takes its argument unevaluated
+    for backend in ["jit", "rustc", "auto"] {
+        let out = run(&[
+            "check",
             "specs/regress/FairScope.tla",
             "specs/regress/FairScopeArgs.cfg",
-        ],
-        ("generation", "is a deferred Argument"),
-        0,
-        (1, 2, 1),
-    );
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+    }
     // the products fit 64-bit integers but no compiled register, and the search deadlocks at
     // x = 3 before either property is judged
     for cfg in ["LiveAtomStateOverflow", "LiveAtomStepOverflow"] {
