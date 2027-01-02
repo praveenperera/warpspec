@@ -20,7 +20,8 @@ Branch `cloud/cli-losses`, from `7e32ce302`. TLC is tlaplus `faafd1753` with Com
 | `c68d074a` | `Finished in 01min 02s` again past one second, and milliseconds under `-tool` |
 | `6b3988d8` | Changelog and documents for the retired interfaces |
 | `e20fe111` | Restored tests of TLC's option parsing |
-| `5dfeaaf8` | `-dumpTrace` with `-continue`, and `-dumpTrace` and `-difftrace` with `-simulate` and `-generate` |
+| `5dfeaaf8`, `6203e728` | `-dumpTrace` and `-difftrace` with `-continue`, `-simulate` and `-generate` |
+| `b10b4859`, `5e7762be` | Moves the sorting of walked states to its owner, and removes blank lines |
 
 ## Comparison with TLC and 0.4.0
 
@@ -35,6 +36,7 @@ Branch `cloud/cli-losses`, from `7e32ce302`. TLC is tlaplus `faafd1753` with Com
 | 5. `WARPSPEC_LIVE_SPILL_RAM` on an interpreter-only temporal check | no such setting | answers | exit 1 | 0.4.0's answer and a note |
 | `conform`, log `{"x":1}` on the brief's spec | no such command | 0 | exit 1 | 0 |
 | `-continue -dumpTrace`, deadlock | 11, both files | 11, both files | exit 1 | 11, files equal byte for byte |
+| `-continue -difftrace`, two violations | 0, both traces diffed | 0, only the first trace | exit 1 | 0, both traces as TLC prints them |
 | `-simulate -dumpTrace -difftrace`, invariant / deadlock / lasso | 12 / 11 / 13 | same | exit 1 | same exits, lines and JSON |
 | `-simulate`, initial state holds `{1, "a"}` | 255 | 0 (wrong) | 0 (wrong) | 255 |
 
@@ -82,7 +84,7 @@ None of these is fixed here, and none has approval.
 | `takes_tlcs_options` | now `dumps_take_tlcs_formats_and_extensions`, `options_a_search_does_not_use_are_named`, `every_name_of_no_spec_te_is_read` |
 | `continued_and_simulated_traces_are_aliased` | `a_continued_violation_is_aliased_as_tlc_aliases_it` and `simulated_traces_are_aliased`, extended with the primed name |
 | `coverage_emits_code_2777_after_five_minutes` | now `coverage_ends_with_tlcs_note_after_five_minutes` |
-| `diffs_a_trace_as_tlc_difftrace_does` | now `a_walk_dumps_and_diffs_its_trace_as_tlc` and `a_trace_dump_holds_every_value_as_tlcs_json` |
+| `diffs_a_trace_as_tlc_difftrace_does` | now `a_walk_dumps_and_diffs_its_trace_as_tlc`, `a_continued_check_diffs_every_trace_as_tlc` and `a_trace_dump_holds_every_value_as_tlcs_json` |
 | `reads_values_as_tlc_prints_them_into_tlcs_json` | now `a_trace_dump_holds_every_value_as_tlcs_json` |
 | `exit_codes_follow_tlcs_search_mode` | now `error_exits_follow_the_search_mode`, end to end |
 | `prints_times_as_tlc` | now `prints_run_times_as_tlc` and `utc_dates_follow_the_calendar` |
@@ -99,11 +101,36 @@ Other tests that went:
 - `_POSSIBLE` with `-continue` is refused, as in 0.4.0. So is an `ALIAS` that reads `TLCGet("action")`, and one that reads counters on a violation shown again.
 - `check --continue` exits 11 for a deadlock after violations, as documented. 0.4.0 exited 12.
 - `-checkpoint 1 -dfid 3` is refused, as in 0.4.0. TLC answers.
-- `WARPSPEC_CACHE_MAX=unlimited warpspec cache prune` exits 0, where 0.4.0 exited 1. I did not look into it.
+- `WARPSPEC_CACHE_MAX=unlimited warpspec cache prune` removes nothing and exits 0. 0.4.0 exited 1 and asked for `--max-bytes` or `--max-age`. I did not change it.
 - Differences that change no answer: TLC prints variables in its own hash order, wraps long values, and drops stuttering steps from simulated traces.
 
 `results/release-inventory.json` needs its lists refreshed on each platform: `soundness_audit` gained, lost and renamed tests in `conformance`, `init_order`, `intern_order`, `interacting_failures` and `sim_order`. I did not edit it.
 
+## Status
+
+- **Done:** all tasks in the brief are committed and pushed, at `5e7762be`. No source edit is pending.
+- **Now:** the filtered `soundness_audit` modules are running. The full `check` suite runs after them.
+- **Left:** those two results, a rerun of the `single_binary` test below, `check-arch` and `check-internal-ids` on the last commit, and the final report.
+- **Slowing it down:** nothing hangs. Tests that build with the rustc backend take most of the time (`generate_mode` alone took 28 minutes). Disk and memory are fine.
+
 ## Checks
 
-To be filled in. The remaining suites are running.
+| Check | Result |
+| --- | --- |
+| Clippy, `-D warnings`: workspace | clean at `6203e728` |
+| Clippy, `-D warnings`: `xtask` and `crates/host` | clean at `5dfeaaf8` |
+| `cargo fmt --all -- --check` | clean at `5dfeaaf8` |
+| `cargo xtask check-arch` | clean at the tree of `b10b4859` |
+| `cargo xtask check-internal-ids` | clean at `5dfeaaf8` |
+| `scripts` unit tests | 68 passed |
+| `crates/host`, `--lib` | 230 passed at `5dfeaaf8` |
+| `tlc` 130, `tool_frames` 72, `cli_surface` 45, `alias` 19, `tlc_ints` 10 | passed |
+| `gen_outputs`, `codegen_budget`, `cache_doctor`, `live_spill`, `--bins` (204) | passed |
+| `conform` 46, `generate_mode` 28, `parity_modes_and_determinism`, `print_order`, `pruned_sim_and_rep_join` | passed |
+| `single_binary` | 1 passed, 1 failed: `single_binary_without_cargo_or_path_checks_all_modes` expects the interpreter to answer first, and the JIT did, with exit 0. The machine was busy. To be rerun alone |
+| interp, value, tlc-value, abi, trace, intern and lir crates | passed but for the tests in the next two rows |
+| 8 interp tests in `community`, `parity` and `scoped_corpus` | fail: the example corpus is not on this machine |
+| 9 lir tests in `diff_fuzz` | fail: clang's AddressSanitizer library is not on this machine. My change in that crate is one message |
+| Filtered `soundness_audit`, full `check` | running or waiting |
+
+The new tests, run against the source of `7e32ce302`, fail as they should. The exceptions restore coverage of behavior that was not lost, such as `error_exits_follow_the_search_mode`.
