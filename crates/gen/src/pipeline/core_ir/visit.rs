@@ -2,8 +2,8 @@
 //! A visitor can take over a region when its result depends on control flow.
 
 use super::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Effect, End, FoldPlan,
-    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Effect, End, EntryKeys,
+    FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
 };
 use warpspec_value::canon::CanonValue;
 
@@ -183,7 +183,10 @@ pub(crate) trait Visit<'a> {
                     }
                     self.block(body);
                 }
-                FoldPlan::Entries { elem, .. } => {
+                FoldPlan::Entries { elem, keys, .. } => {
+                    if let EntryKeys::Listed(keys) = keys {
+                        keys.iter().for_each(|key| self.seen(Seen::Key(key)));
+                    }
                     self.yields(body, elem);
                     self.block(body);
                 }

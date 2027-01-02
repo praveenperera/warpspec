@@ -360,11 +360,14 @@ pub(crate) struct Spec<'a> {
     branching: HashSet<ExprId>,
     /// What is written out of the code a program may write once
     written: expansion::Written,
-    /// Whether a conditional copied the rest of a path that [`expansion::Written::Once`] might
-    /// write once
+    /// Whether a conditional copied the rest of a path, or a function its body, that
+    /// [`expansion::Written::Once`] might write once
     copies: bool,
     /// Whether a recursion was unfolded past the calls the values of its first one allow
     deepens: bool,
+    /// The traps for a result wider than an integer register. Each depends on nothing but the
+    /// result, so it stops the run at the same value however the code around it is written
+    overflows: Vec<super::core_ir::FaultSiteId>,
     /// The conditionals whose branches do not join
     unjoined: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
@@ -461,6 +464,7 @@ impl<'a> Spec<'a> {
             written: expansion::Written::Copied,
             copies: false,
             deepens: false,
+            overflows: Vec::new(),
             unjoined: HashSet::new(),
             changing: false,
             in_method: false,

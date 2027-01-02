@@ -16,8 +16,8 @@ use crate::pipeline::analysis::{
     BitCall, MAX_SET_BITS, ProvenShape, ProvenShapes, RecursionPlan, Row, Shape, Span, joined,
 };
 use crate::pipeline::core_ir::{
-    ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp,
-    SetSource, Sort, TempId,
+    ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, EntryKeys,
+    SetOp, SetSource, Sort, TempId,
 };
 use crate::pipeline::types::{INT_SET, VarRepr};
 
@@ -554,10 +554,13 @@ impl Spec<'_> {
         t
     }
 
-    /// The shape of a sequence of `len` entries of the shape `elem`
-    pub(super) fn sequence_shape(&mut self, elem: ProvenShape, len: u32) -> ProvenShape {
-        self.shapes
-            .add(Shape::Tuple((0..len).map(|_| elem).collect()))
+    /// The shape of a function with a value of the shape `elem` at each of `keys`
+    pub(super) fn entries_shape(&mut self, keys: &EntryKeys, elem: ProvenShape) -> ProvenShape {
+        let each = vec![elem; keys.count()];
+        match keys {
+            EntryKeys::Positions(_) => self.shapes.add(Shape::Tuple(each.into())),
+            EntryKeys::Listed(keys) => self.shapes.function(keys.clone(), each),
+        }
     }
 
     /// The shape of the members a loop over `domain` visits

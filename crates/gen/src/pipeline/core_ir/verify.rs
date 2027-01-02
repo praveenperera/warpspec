@@ -26,8 +26,8 @@ use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 
 use super::{
     Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
-    Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
-    Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
+    Domain, EffectPhase, EffectSite, End, EntryKeys, FaultSiteId, FoldPlan, FoldSource, Generated,
+    IterPlan, Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
@@ -762,13 +762,28 @@ impl Verifier<'_> {
                                 v.scopes.last_mut().expect("fold scope").insert(*acc);
                                 sort
                             }
-                            FoldPlan::Entries { elem, at, len } => {
-                                if *len == 0 {
-                                    return Err(CoreVerifyError::Plan(
-                                        "a sequence of no entries".into(),
-                                    ));
+                            FoldPlan::Entries { elem, at, keys } => {
+                                let wrong = |why: &str| Err(CoreVerifyError::Plan(why.into()));
+                                let sort = keys.sort();
+                                match keys {
+                                    EntryKeys::Positions(len) if *len == 0 => {
+                                        return wrong("a sequence of no entries");
+                                    }
+                                    EntryKeys::Positions(_) => {}
+                                    EntryKeys::Listed(keys) => {
+                                        if !matches!(sort, Sort::Int | Sort::Model) {
+                                            return wrong("entries at keys of no listed kind");
+                                        }
+                                        if keys.iter().any(|k| sorts::of_value(k) != sort) {
+                                            return wrong("entries at keys of two kinds");
+                                        }
+                                        let once: HashSet<_> = keys.iter().collect();
+                                        if once.len() != keys.len() {
+                                            return wrong("two entries at one key");
+                                        }
+                                    }
                                 }
-                                v.define(*at, &Sort::Int)?;
+                                v.define(*at, &sort)?;
                                 elem
                             }
                         };

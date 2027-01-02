@@ -46,7 +46,7 @@ use coerce::Conversion;
 use iterate::Witnesses;
 use warpspec_abi::FaultKind;
 use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
-use warpspec_lir::ir::Int;
+use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::codec::Codecs;
@@ -55,14 +55,14 @@ use super::live::Edit;
 use super::mask::UniverseId;
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
-use super::rep::{Rep, Universes};
+use super::rep::{Keys, Rep, Universes};
 use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite, FaultSiteId, FoldPlan,
-    FoldSource, SetSource, Stmt, TempId,
+    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, EntryKeys, FaultSite, FaultSiteId,
+    FoldPlan, FoldSource, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
@@ -523,9 +523,9 @@ impl<'m> Ctx<'m> {
                 let init = self.operand_in(b, seed, &rep)?;
                 (rep, init)
             }
-            FoldPlan::Entries { at, len, .. } => {
+            FoldPlan::Entries { at, keys, .. } => {
                 let rep = Rep::of(&plan.sort(), self.u())?;
-                return self.entries(b, acc, (*at, *len), body, rep);
+                return self.entries(b, acc, (*at, keys), body, rep);
             }
         };
         let local = b.let_val(&format!("v{}", acc.0), seed)?;
@@ -566,16 +566,20 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// Binds `acc` to the `len` entries `body` yields where `at` is the position, each written
-    /// in its place
+    /// Binds `acc` to the entries `body` yields where `at` is each of `keys`, each written in
+    /// its place
     fn entries(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         acc: TempId,
-        (at, len): (TempId, u32),
+        (at, keys): (TempId, &EntryKeys),
         body: &Block,
         rep: Rep,
     ) -> LR<()> {
+        let len = match keys {
+            EntryKeys::Positions(len) => *len,
+            EntryKeys::Listed(keys) => return self.entries_at(b, acc, (at, keys), body, rep),
+        };
         let Rep::Seq(elem, spec) = &rep else {
             return bug("entries of no sequence");
         };
@@ -608,6 +612,69 @@ impl<'m> Ctx<'m> {
         if pack.is_none() {
             b.assign(local.place().field(0)?, u64v(u64::from(len)))?;
         }
+        self.bind(acc, local, rep)
+    }
+
+    /// [`Self::entries`] of a function on the listed `keys`
+    fn entries_at(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        acc: TempId,
+        (at, keys): (TempId, &[CanonValue]),
+        body: &Block,
+        rep: Rep,
+    ) -> LR<()> {
+        let Rep::Fun(kind, range) = &rep else {
+            return bug("entries at keys of no represented function");
+        };
+        // the register and the list have the keys in one order
+        let mut slots = self.u().keys(*kind).iter().zip(0u64..);
+        let Some(slots) = (keys.iter())
+            .map(|key| slots.find_map(|(x, slot)| (x == key).then_some(slot)))
+            .collect::<Option<Vec<u64>>>()
+        else {
+            return bug("an entry of a function whose registers have no slot for its key");
+        };
+        let ints: Option<Vec<u64>> = (keys.iter())
+            .map(|key| match key.node() {
+                Node::Int(i) => Some(i64::from(i).cast_unsigned()),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            })
+            .collect();
+        let slot_of = Column::of(b, "slots", &slots)?;
+        let key_of = match &ints {
+            Some(ints) => Some(Column::of(b, "keys", ints)?),
+            None => None,
+        };
+        let key_rep = match (&key_of, kind) {
+            (Some(_), _) => Rep::Int,
+            (None, Keys::Scalar(kind)) => Rep::Atom(*kind),
+            (None, Keys::Compound(_)) => return bug("entries at compound keys"),
+        };
+        let local = b.let_val(&format!("v{}", acc.0), rep.zero(self.u())?)?;
+        carry(|k| {
+            b.for_range_val("entry", u64v(0), u64v(keys.len() as u64), |b, i| {
+                let mut x = self.clone();
+                let slot = b.let_val("slot", slot_of.at(i.clone())?)?;
+                let key = match &key_of {
+                    Some(key_of) => key_of.at(i)?.cast(Int::I64)?,
+                    // a model value's register is its place among the keys
+                    None => slot.get().cast(Int::U32)?,
+                };
+                let key = b.let_val(&format!("v{}", at.0), key)?;
+                k.hold(x.bind(at, key, key_rep.clone()))?;
+                k.hold(x.block_then(b, body, &|cx, b, v| {
+                    let v = cx.operand_in(b, v, range)?;
+                    Self::put_at(b, &local, slot.get(), v)
+                }))
+            })
+        })?;
         self.bind(acc, local, rep)
     }
 
@@ -827,4 +894,30 @@ fn row_sort(sort: &Sort, row: &Rep) -> Sort {
         .iter()
         .find(|named| named.keys().eq(fields.iter().map(|(n, _)| n)))
         .map_or(Sort::Dynamic, |named| Sort::Record(named.clone()))
+}
+
+/// One number for each entry of a loop, read by the place of the entry
+enum Column {
+    /// Each one more than the last
+    From(u64),
+    Listed(StagedLocal),
+}
+
+impl Column {
+    fn of(b: &mut BlockBuilder<'_, '_>, name: &str, xs: &[u64]) -> LR<Self> {
+        let first = xs.first().copied().unwrap_or_default();
+        if (0..).zip(xs).all(|(i, &x)| x == first.wrapping_add(i)) {
+            return Ok(Self::From(first));
+        }
+        let xs = xs.iter().copied().map(u64v).collect();
+        let xs = StagedVal::array(Ty::Int(Int::U64), xs)?;
+        Ok(Self::Listed(b.let_val(name, xs)?))
+    }
+
+    fn at(&self, i: StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::From(first) => i.wrapping_add(u64v(*first)),
+            Self::Listed(xs) => xs.get().index(i),
+        }
+    }
 }

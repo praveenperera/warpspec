@@ -9,6 +9,7 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
+use super::super::expansion::Written;
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
@@ -18,17 +19,18 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FaultSite, FoldPlan, FoldSource,
+    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, EntryKeys, FoldPlan, FoldSource,
     SetSource, SiteCause, Sort, Stmt,
 };
 use crate::pipeline::types::TrapReason;
 
-/// The longest sequence written out entry by entry whatever its entries are
-const WRITTEN: u32 = 64;
+/// The most entries of a function that are written out one by one whatever they are, while the
+/// program does not outgrow the compiler
+const WRITTEN: usize = 64;
 
 /// How many entries of a longer one may have to be computed when the run is there before they
 /// run their one body in a loop
-const COMPUTED: u32 = 8;
+const COMPUTED: usize = 8;
 
 impl<'a> Spec<'a> {
     pub(super) fn set_literal(
@@ -306,19 +308,14 @@ impl<'a> Spec<'a> {
         self.function_entries(binds, body, env, st, &statics, (width, raising))
     }
 
-    /// The sequence of what `entry` gives at each position up to `len`, in order. A long one
-    /// whose entries have to be computed when the run is there runs the one body in a loop.
-    /// Otherwise its entries are written out, which keeps what is known of each
+    /// The sequence of what `entry` gives at each position up to `len`, in order
     fn positions(
         &mut self,
         len: u32,
         id: Option<ExprId>,
         entry: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        if len > WRITTEN
-            && self.computes_most(len, &entry)?
-            && let Some(xs) = self.walked_positions(len, &entry)?
-        {
+        if let Some(xs) = self.walked(EntryKeys::Positions(len), &entry)? {
             return Ok(xs);
         }
         let mut xs = Vec::new();
@@ -329,17 +326,20 @@ impl<'a> Spec<'a> {
         self.make_seq(xs, id)
     }
 
-    /// Whether more than [`COMPUTED`] of the entries are no constants
+    /// Whether more than [`COMPUTED`] of the entries at `keys` are no constants
     fn computes_most(
         &mut self,
-        len: u32,
+        keys: &EntryKeys,
         entry: &impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<bool> {
         let found = self.trial(|s| {
             let mut computed = 0;
-            for at in 1..=len {
-                let at = s.int(at as usize)?;
-                computed += u32::from(matches!(entry(s, at)?, CoreVal::Dynamic(..)));
+            for i in 0..keys.count() {
+                let at = match keys {
+                    EntryKeys::Positions(_) => s.int(i + 1)?,
+                    EntryKeys::Listed(keys) => CoreVal::Static(keys[i].clone()),
+                };
+                computed += usize::from(matches!(entry(s, at)?, CoreVal::Dynamic(..)));
                 if computed > COMPUTED {
                     return Ok(true);
                 }
@@ -353,21 +353,43 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// [`Self::positions`] as a loop, none where its entries have no common form, or where the
-    /// one body stops without an answer, as an entry written out may not
-    fn walked_positions(
+    /// The function of what `entry` gives at each of `keys`, its body run in a loop. None for a
+    /// short one, or one whose entries are mostly known now: written out, they keep what is
+    /// known of each. None also where the entries have no common form, or where the one body
+    /// stops without an answer as an entry written out may not: one that overflows an integer
+    /// does so either way
+    fn walked(
         &mut self,
-        len: u32,
+        keys: EntryKeys,
         entry: &impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<Option<CoreVal>> {
-        let (lo, hi) = (self.int(1)?, self.int(len as usize)?);
-        let (bound, at) = self.bound(Domain::Interval { lo, hi });
-        let trapped = |site: &FaultSite| matches!(site.cause, SiteCause::Trap { .. });
+        let written = match self.written {
+            Written::Copied => WRITTEN,
+            Written::Once | Written::Shallow => COMPUTED,
+        };
+        self.copies |= (COMPUTED + 1..=written).contains(&keys.count());
+        if keys.count() <= written || !self.computes_most(&keys, entry)? {
+            return Ok(None);
+        }
+        let domain = match &keys {
+            EntryKeys::Positions(len) => Domain::Interval {
+                lo: self.int(1)?,
+                hi: self.int(*len as usize)?,
+            },
+            EntryKeys::Listed(keys) => Domain::Set(
+                self.op(self.tree.set(keys.clone()), None)
+                    .map(CoreVal::Static)?,
+            ),
+        };
+        let (bound, at) = self.bound(domain);
         let form = self.trial(|s| {
             let first = s.b.sites().len();
             let v = s.looped(|s| entry(s, at.clone()))?;
             let elem = sorts::of(&v);
-            let fits = !sorts::has_dynamic(&elem) && !s.b.sites()[first..].iter().any(trapped);
+            let trapped = s.b.sites()[first..].iter().any(|site| {
+                matches!(site.cause, SiteCause::Trap { .. }) && !s.overflows.contains(&site.id)
+            });
+            let fits = !sorts::has_dynamic(&elem) && !trapped;
             Ok(fits.then(|| (elem, s.shape(&v))))
         });
         let (elem, shape) = match form {
@@ -376,11 +398,11 @@ impl<'a> Spec<'a> {
             Ok(Some(form)) => form,
         };
         let body = self.looped(|s| s.block(|s| entry(s, at.clone())))?;
-        let shape = self.sequence_shape(shape, len);
+        let shape = self.entries_shape(&keys, shape);
         let plan = FoldPlan::Entries {
             elem,
             at: bound.elem,
-            len,
+            keys,
         };
         let sort = plan.sort();
         let acc = self.temp(sort.clone(), shape);
@@ -401,17 +423,14 @@ impl<'a> Spec<'a> {
         if let ([bind], [keys]) = (binds, statics)
             && !bind.tuple
             && bind.n == 1
-            && let Some(len) = positions_to(keys)
-            && len > WRITTEN
+            && let Some(keys) = entry_keys(keys)
         {
             let entry = |s: &mut Self, at| {
                 let inner = s.bind_loop(binds, vec![at], width, env, id)?;
                 s.raising(raising, |s| s.value(body, &inner, st))
             };
-            if self.computes_most(len, &entry)?
-                && let Some(xs) = self.walked_positions(len, &entry)?
-            {
-                return Ok(xs);
+            if let Some(f) = self.walked(keys, &entry)? {
+                return Ok(f);
             }
         }
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
@@ -915,15 +934,20 @@ impl<'a> Spec<'a> {
     }
 }
 
-/// The `n` where `keys` is `1..n`, the keys of a sequence
-fn positions_to(keys: &CanonValue) -> Option<u32> {
+/// The members of the set `keys` as the keys a loop visits, none where it cannot
+fn entry_keys(keys: &CanonValue) -> Option<EntryKeys> {
     let Node::Set(xs) = keys.node() else {
         return None;
     };
-    (1..)
+    let positions = (1..)
         .zip(xs)
-        .all(|(at, x)| matches!(x.node(), Node::Int(i) if i == at))
-        .then(|| u32::try_from(xs.len()).ok())?
+        .all(|(at, x)| matches!(x.node(), Node::Int(i) if i == at));
+    if positions {
+        return u32::try_from(xs.len()).ok().map(EntryKeys::Positions);
+    }
+    let listed = xs.iter().all(|x| matches!(x.node(), Node::Int(_)))
+        || xs.iter().all(|x| matches!(x.node(), Node::Model(_)));
+    listed.then(|| EntryKeys::Listed(xs.to_vec()))
 }
 
 /// The record field `name` as the key it is

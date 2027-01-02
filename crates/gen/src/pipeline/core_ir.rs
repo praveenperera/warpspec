@@ -203,10 +203,44 @@ pub enum FoldPlan {
         seed: CoreVal,
         source: FoldSource,
     },
-    /// A sequence of `len` entries of the sort `elem`, each what the body yields where `at`
-    /// is its position, from the first to the last. The accumulator is visible once all are
-    /// written, so no step copies the entries before it
-    Entries { elem: Sort, at: TempId, len: u32 },
+    /// A function with a value of the sort `elem` at each of `keys`, each what the body yields
+    /// where `at` is its key, from the first to the last. The accumulator is visible once all
+    /// are written, so no step copies the entries before it
+    Entries {
+        elem: Sort,
+        at: TempId,
+        keys: EntryKeys,
+    },
+}
+
+/// The keys a loop over the entries of a function visits
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EntryKeys {
+    /// The positions of a sequence of this length, which has at least one
+    Positions(u32),
+    /// Integers or model values, every one once, in TLC's order. They are not the positions of
+    /// a sequence
+    Listed(Vec<CanonValue>),
+}
+
+impl EntryKeys {
+    /// How many keys there are
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Positions(len) => *len as usize,
+            Self::Listed(keys) => keys.len(),
+        }
+    }
+
+    /// The sort of each key
+    pub fn sort(&self) -> Sort {
+        match self {
+            Self::Positions(_) => Sort::Int,
+            Self::Listed(keys) => keys
+                .first()
+                .map_or(Sort::Bottom, super::specialize::sorts::of_value),
+        }
+    }
 }
 
 impl FoldPlan {
@@ -215,7 +249,13 @@ impl FoldPlan {
         match self {
             Self::Quantifier { .. } => Sort::Bool,
             Self::Value { sort, .. } => sort.clone(),
-            Self::Entries { elem, .. } => Sort::Seq(Box::new(elem.clone())),
+            Self::Entries { elem, keys, .. } => match keys {
+                EntryKeys::Positions(_) => Sort::Seq(Box::new(elem.clone())),
+                EntryKeys::Listed(_) => Sort::Function {
+                    dom: Box::new(keys.sort()),
+                    range: Box::new(elem.clone()),
+                },
+            },
         }
     }
 }

@@ -29,6 +29,7 @@ pub(super) struct SpecMark {
     branches: usize,
     unjoined: usize,
     joined: u32,
+    overflows: usize,
     init_reads: bool,
     init_expansion: InitExpansion,
     primed: Option<env::ReadMark>,
@@ -120,6 +121,7 @@ impl<'a> Spec<'a> {
             branches: log.branches.len(),
             unjoined: log.unjoined.len(),
             joined: self.joined,
+            overflows: self.overflows.len(),
             init_reads: self.init_reads,
             init_expansion: self.init_expansion,
             primed: self.primed_reads.last().map(env::PrimedReads::mark),
@@ -137,6 +139,7 @@ impl<'a> Spec<'a> {
     pub(super) fn discard_code(&mut self, mark: SpecMark) {
         self.b.rewind(mark.core);
         self.joined = mark.joined;
+        self.overflows.truncate(mark.overflows);
         self.init_expansion = mark.init_expansion;
         let log = self.changes.as_mut().expect("active mark");
         for (key, previous) in log.registers.drain(mark.registers..).rev() {

@@ -142,6 +142,101 @@ Next == n < 4 /\ n' = n + 1 /\ F(n)[7] = n /\ F(n)[300] = 90000 /\ F(n) # F(n + 
     });
 }
 
+/// A body of `n` terms over the key `i`, its place `at` among the keys and the number `k`
+fn terms(n: usize, at: &str) -> String {
+    let terms: Vec<String> = (1..=n)
+        .map(|t| format!("((({at} + {t}) * k) % {})", t % 90 + 2))
+        .collect();
+    terms.join(" + ")
+}
+
+/// The keys may be any integers or the model values of a constant set. A program that outgrows
+/// the compiler with the body written out at each of fewer keys runs it in a loop too
+#[test]
+fn a_heavy_body_is_compiled_once_for_keys_of_any_kind() {
+    on_checker_stack(|| {
+        let heavy = |at: &str| terms(700, at);
+        case(
+            "Shifted",
+            &format!(
+                r"F(k) == [i \in (-9)..40 |-> {}]
+Init == n = 0
+Next == n < 3 /\ n' = n + 1 /\ LET f == F(n) IN
+  f # [i \in (-9)..40 |-> i] /\ DOMAIN f = (-9)..40 /\ (f[n - 9] = 0 <=> n = 0)",
+                heavy("(i + 10)")
+            ),
+        )
+        .compiles(End::Pass, (4, 4, 4));
+        case(
+            "Scattered",
+            &format!(
+                r"Dom == {{i * i : i \in 0..49}}
+F(k) == [i \in Dom |-> {}]
+Init == n = 0
+Next == n < 3 /\ n' = n + 1
+  /\ LET g == F(n)
+         f == [g EXCEPT ![(n + 2) * (n + 2)] = @ + 5] IN
+     /\ f # g /\ f[(n + 2) * (n + 2)] = g[(n + 2) * (n + 2)] + 5
+     /\ f[(n + 3) * (n + 3)] = g[(n + 3) * (n + 3)]",
+                heavy("i")
+            ),
+        )
+        .compiles(End::Pass, (4, 4, 4));
+        // the third step's function fails at 36
+        Case::new(
+            "ScatteredFails",
+            &format!(
+                r"EXTENDS Integers
+VARIABLES n, f
+Dom == {{i * i : i \in 0..49}}
+F(k) == [i \in Dom |-> (10 \div (IF k = 3 /\ i \in {{36, 49}} THEN i - 36 ELSE 1)) + {}]
+Init == n = 0 /\ f = [i \in Dom |-> 0]
+Next == n < 5 /\ n' = n + 1 /\ f' = F(n + 1)",
+                heavy("i")
+            ),
+            CFG,
+        )
+        .compiles(End::NextError, (3, 3, 3));
+        let names: Vec<String> = (1..=40).map(|i| format!("m{i:02}")).collect();
+        let of = names.join(", ");
+        Case::new(
+            "ModelValues",
+            &format!(
+                r"EXTENDS Integers
+CONSTANTS M, m07
+VARIABLES n, m
+F(k) == [i \in M |-> IF i = m07 THEN 0 ELSE {}]
+Init == n = 0 /\ m \in {{m07, CHOOSE x \in M : x # m07}}
+Next == n < 3 /\ n' = n + 1 /\ m' = m /\ (F(n + 1)[m] = 0 <=> m = m07)",
+                heavy("(IF i = m THEN 1 ELSE 2)")
+            ),
+            &format!("CONSTANTS M = {{{of}}}\nm07 = m07\n{CFG}"),
+        )
+        .compiles(End::Pass, (8, 8, 4));
+    });
+}
+
+/// A state stores the function the loop made
+#[test]
+fn a_heavy_stored_function_keeps_its_entries() {
+    on_checker_stack(|| {
+        Case::new(
+            "StoredShifted",
+            &format!(
+                r"EXTENDS Integers
+VARIABLES n, f
+F(k) == [i \in 0..40 |-> [a |-> ({}) % 5, b |-> i >= k]]
+Init == n = 0 /\ f = [i \in 0..40 |-> [a |-> i % 5, b |-> TRUE]]
+Next == n < 5 /\ \E j \in 1..3 :
+  f[j].b /\ n' = n + j /\ f' = [F(n + 1) EXCEPT ![n + j].a = 4]",
+                terms(1000, "i")
+            ),
+            CFG,
+        )
+        .compiles(End::Pass, (15, 21, 4));
+    });
+}
+
 /// A key of a long sequence is compared with its length, and no set of its positions is built
 #[test]
 fn a_long_sequence_is_read_at_any_key() {

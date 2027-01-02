@@ -13,9 +13,11 @@ use super::{InitExpansion, MAX_UNROLL, Spec, Specialized, UNROLLS};
 /// What is written out of the code a program may write once
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Written {
-    /// The rest of a path once in each branch of a conditional action
+    /// The rest of a path once in each branch of a conditional action, and the body of a short
+    /// function once for each key
     Copied,
-    /// The rest of a path once after the branches, where they join
+    /// The rest of a path once after the branches, where they join, and the body of a function
+    /// in a loop
     Once,
     /// As [`Self::Once`], with a recursion no argument of which shrinks unfolded only as far as
     /// the values of its first call allow

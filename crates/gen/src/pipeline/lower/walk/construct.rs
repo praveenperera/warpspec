@@ -1,6 +1,6 @@
 //! Building a sequence, a record or one more entry of a function, and the first member of a set
 
-use warpspec_lir::build::{BlockBuilder, StagedVal};
+use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
 use warpspec_value::canon::CanonValue;
 
 use super::super::mask::Bits;
@@ -139,13 +139,23 @@ impl Ctx<'_> {
         let Some(j) = u.key_index(*k, key) else {
             return bug("a key put into a function whose registers have no slot for it");
         };
-        let j = j as u64;
         let base_val = self.operand_in(b, base, rep)?;
         let f = b.let_val("put", base_val)?;
-        let keys = f.get().field(0)?.bit_or(u64v(1 << j))?;
         let val = self.operand_in(b, value, r)?;
-        b.assign(f.place().field(1)?.index(u64v(j))?, val)?;
-        b.assign(f.place().field(0)?, keys)?;
+        Self::put_at(b, &f, u64v(j as u64), val)?;
         Ok(f.get())
+    }
+
+    /// Gives the function `f` the value `val` at the key in the register slot `slot`
+    pub(super) fn put_at(
+        b: &mut BlockBuilder<'_, '_>,
+        f: &StagedLocal,
+        slot: StagedVal,
+        val: StagedVal,
+    ) -> LR<()> {
+        let keys = f.get().field(0)?;
+        let keys = keys.bit_or(u64v(1).shift_left(slot.clone())?)?;
+        b.assign(f.place().field(1)?.index(slot)?, val)?;
+        Ok(b.assign(f.place().field(0)?, keys)?)
     }
 }

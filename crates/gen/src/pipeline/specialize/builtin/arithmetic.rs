@@ -177,12 +177,16 @@ impl<'a> Spec<'a> {
         let le = self.bind(CoreExpr::Binary(CoreBinOp::Le, r.clone(), hi), Sort::Bool);
         let ok = self.connect(true, ge, le);
         match self.input.config.integers {
-            warpspec_sema::IntegerPolicy::Math => self.trap_unless(
-                ok,
-                TrapReason::Capacity,
-                "integer exceeds the canonical width",
-                id,
-            )?,
+            warpspec_sema::IntegerPolicy::Math => {
+                let first = self.b.sites().len();
+                self.trap_unless(
+                    ok,
+                    TrapReason::Capacity,
+                    "integer exceeds the canonical width",
+                    id,
+                )?;
+                (self.overflows).extend(self.b.sites()[first..].iter().map(|site| site.id));
+            }
             warpspec_sema::IntegerPolicy::Tlc32 => self.check(
                 ok,
                 FaultCause::ModuleError,

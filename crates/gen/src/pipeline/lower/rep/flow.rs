@@ -11,7 +11,7 @@ use super::sequence::collection_sorts;
 use crate::pipeline::core_ir::visit::{Seen, Use, Visit};
 use crate::pipeline::core_ir::{
     Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
-    FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
+    EntryKeys, FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
 };
 use crate::pipeline::schema::{Stored, StoredLayout};
 use crate::pipeline::specialize::sorts;
@@ -122,15 +122,29 @@ impl Visit<'_> for Bounds<'_> {
                         }
                         (*acc, sort, info)
                     }
-                    FoldPlan::Entries { at, len, .. } => {
-                        let (min, max) = (1, i64::from(*len));
-                        self.infos.insert(*at, ValInfo::Int { min, max });
-                        let info = ValInfo::Seq {
-                            max_len: Some(*len),
-                            elem: Box::new(self.result(body)),
+                    FoldPlan::Entries { at, keys, .. } => {
+                        let (sort, keys_sort) = (plan.sort(), keys.sort());
+                        let key = match keys {
+                            EntryKeys::Positions(len) => ValInfo::Int {
+                                min: 1,
+                                max: i64::from(*len),
+                            },
+                            EntryKeys::Listed(keys) => (keys.iter())
+                                .map(|key| ValInfo::from_const_as(&keys_sort, key))
+                                .fold(ValInfo::Bottom, |all, key| all.join(&key)),
                         };
-                        let sort = plan.sort();
-                        self.rooms.reserve_seq(&sort, *len);
+                        self.infos.insert(*at, key);
+                        let elem = Box::new(self.result(body));
+                        let info = match keys {
+                            EntryKeys::Positions(len) => {
+                                self.rooms.reserve_seq(&sort, *len);
+                                ValInfo::Seq {
+                                    max_len: Some(*len),
+                                    elem,
+                                }
+                            }
+                            EntryKeys::Listed(_) => ValInfo::Fun(elem),
+                        };
                         self.rooms.widen_from_info(&sort, &info);
                         self.infos.insert(*acc, info);
                         continue;
