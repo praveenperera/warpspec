@@ -269,12 +269,18 @@ impl Universes {
             Seen::State(..) => {}
         });
         // DOMAIN lists every key a function of its sort may have in the form of that sort
+        let mut doms: Vec<&Sort> = Vec::new();
         for sort in &program.temps {
-            if let Sort::Function { dom, .. } = sort {
-                for key in &fun_keys {
-                    if sorts::join(dom, &sorts::of_value(key)) == **dom {
-                        rooms.constant_as(dom, key, Transfer::Both);
-                    }
+            if let Sort::Function { dom, .. } = sort
+                && !doms.contains(&&**dom)
+            {
+                doms.push(dom);
+            }
+        }
+        for dom in doms {
+            for key in &fun_keys {
+                if sorts::join(dom, &sorts::of_value(key)) == *dom {
+                    rooms.constant_as(dom, key, Transfer::Both);
                 }
             }
         }
