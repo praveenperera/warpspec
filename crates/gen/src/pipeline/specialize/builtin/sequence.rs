@@ -275,7 +275,7 @@ impl<'a> Spec<'a> {
             // doubling a constant a few times over fills memory. an operand that has no
             // length fails below
             if let (Ok(n), Ok(added)) = (ops::len(self.tree, p), added)
-                && n + added > super::super::MAX_UNROLL
+                && n + added > super::super::MAX_LISTED
             {
                 return super::super::too_large("a sequence", Some(n + added), id);
             }

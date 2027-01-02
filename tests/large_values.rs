@@ -384,3 +384,29 @@ fn a_filtered_power_set_lists_what_it_keeps() {
     let tests = [("Inv", "x \\subseteq {7, 14, 21} /\\ Cardinality(x) <= 3")];
     holds("Drawn", drawn, &tests, (8, 20, 1));
 }
+
+/// A constant sequence may have as many elements as a set may have members
+#[test]
+fn a_constant_sequence_doubles() {
+    let behavior = format!(
+        "RECURSIVE D(_, _)\n\
+         D(s, n) == IF n = 0 THEN s ELSE D(s \\o s, n - 1)\n{CYCLE}"
+    );
+    let tests = [("Inv", "Len(D(<<1>>, 13)) + x = 8192 + x")];
+    holds("Doubled", &behavior, &tests, (3, 4, 3));
+}
+
+/// A quantifier over 6,561 functions, and a join of 24 copies of what the state holds
+#[test]
+fn sets_of_functions_and_joined_copies_have_room() {
+    let tests = [("Inv", "\\E f \\in [1..4 -> 1..9] : f[1] = x + 1")];
+    holds("FunctionSet", CYCLE, &tests, (3, 4, 3));
+    let behavior = "Init == x = <<1, 2>>\n\
+         Next == Len(x) < 3 /\\ x' = Append(x, 99000000)\n\
+         Six(s) == s \\o s \\o s \\o s \\o s \\o s\n";
+    let tests = [(
+        "Inv",
+        "Len(Six(x) \\o Six(x) \\o Six(x) \\o Six(x)) = 24 * Len(x)",
+    )];
+    holds("Copies", behavior, &tests, (2, 2, 2));
+}
