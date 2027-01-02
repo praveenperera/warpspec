@@ -365,7 +365,9 @@ impl<T: Summary> Walk<'_, T> {
 pub(crate) struct ExecutionPlan {
     /// Initial predicates, which a diagnostic expansion of Next does not repeat
     pub initial: Uses,
-    /// Next, the constraints, fingerprints, invariants and action properties
+    /// What makes, keeps and identifies a successor: Next, the constraints and the fingerprints
+    pub expansion: Uses,
+    /// The expansion, the invariants and the action properties
     pub successors: Uses,
     /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness
     pub temporal: Uses,
@@ -441,7 +443,8 @@ impl ExecutionPlan {
                 .iter()
                 .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
         );
-        let successors = all(&mut m.successor_reads())
+        let expansion = all(&mut m.successor_reads());
+        let successors = expansion
             .with(successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
         let temporal = props
             .temporal
@@ -464,6 +467,7 @@ impl ExecutionPlan {
             .map_or(Uses::ALL, |roots| all(&mut roots.into_iter()));
         Self {
             initial,
+            expansion,
             successors,
             temporal,
             recovery,
@@ -515,6 +519,12 @@ impl ExecutionPlan {
             true => Err(PlanRefusal::DiagnosticExpansion),
             false => Ok(()),
         }
+    }
+
+    /// Whether expanding a state a second time at its level can make or keep other successors
+    /// than the search did
+    pub(crate) fn expansion_may_differ(&self) -> bool {
+        self.may_differ(self.expansion.without(Uses::LEVEL), self.all_phases())
     }
 
     /// TLC evaluates the temporal PROPERTIES again on a safety-temporal trace to name the

@@ -454,6 +454,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
             return self.decline(why);
         }
+        if self.policy.may_interpret().is_some() && ready.replays_past_claim(&claim) {
+            return self.decline(Fallback::new(
+                FallbackKind::Unsettled,
+                "TLC expands the state the error was raised on again, where its registers can \
+                 give other successors"
+                    .into(),
+            ));
+        }
         let (registers, effects) = match searched(ready, input, registers)? {
             Ok(searched) => searched,
             Err(why) => return self.decline(why),

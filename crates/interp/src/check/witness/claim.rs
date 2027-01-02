@@ -257,6 +257,33 @@ impl<'a> Terminal<'a> {
     }
 }
 
+/// Whether TLC expands the state `exit` stopped on a second time, to rebuild the call stack of an
+/// error raised there
+pub(crate) fn expands_again(exit: &claim::SearchExit) -> bool {
+    use claim::{ExpansionFault, Predicate, SuccessorCheck};
+    if matches!(exit, claim::SearchExit::Dfid(_)) {
+        return false;
+    }
+    let Ok(Terminal::Expansion { failure, .. }) = Terminal::of(exit) else {
+        return false;
+    };
+    match failure {
+        ExpansionFault::Next { .. } | ExpansionFault::Constraint { .. } => true,
+        ExpansionFault::Check(check) => match check {
+            SuccessorCheck::Constraint { .. }
+            | SuccessorCheck::ActionConstraint { .. }
+            | SuccessorCheck::View { .. }
+            | SuccessorCheck::Unclassified { .. } => true,
+            SuccessorCheck::Invariant { predicate, .. }
+            | SuccessorCheck::ActionProperty { predicate, .. } => match predicate {
+                Predicate::Raised { .. } => true,
+                Predicate::Violated {} | Predicate::EncodingOverflow { .. } => false,
+            },
+        },
+        ExpansionFault::SuccessorUnassigned { .. } | ExpansionFault::Deadlock => false,
+    }
+}
+
 pub(crate) enum BoundEvidence {
     Passed {
         stats: super::claimed::ClaimTotals,

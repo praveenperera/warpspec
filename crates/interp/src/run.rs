@@ -111,7 +111,7 @@ use crate::check::PrintLog;
 use crate::check::{
     BoundEvidence, ClaimedRow, ClaimedRows, Ending, Finalizing, Found, Limits, Lookups, Report,
     SearchInput, SearchedEffects, SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry,
-    Verdict, WireReplay, after_startup, conclude, settle_result, stop,
+    Verdict, WireReplay, after_startup, conclude, expands_again, settle_result, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -670,7 +670,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     }
 
     /// As [`Self::walk`], from the first behavior a compiled search left unsettled.
-    /// `behaviors` are those before it, where the run writes each to a file
+    /// `behaviors` are those before it, where the run writes each to a file. A model that
+    /// prints or uses registers walks them all again, as what they did went with the exit
     pub fn resume_walk(
         self,
         input: &BoundInput<'run, '_>,
@@ -678,8 +679,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         resume: crate::Resume,
         behaviors: &[claim::Path],
     ) -> Result<FinalReport, Stop> {
-        if self.needs_tlc_runtime() {
+        if self.transcript_needs_interpreter() {
             return Err(self.rejected());
+        }
+        if reach::observes_runtime(&self.m) {
+            return self.walk();
         }
         let files = self.claimed_files(input, model, resume.before.completed_walks, behaviors)?;
         self.finish_walk(Walks::Run(Some(resume)), files)
@@ -862,6 +866,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         (self.phase.walk.is_none() && self.phase.started.plan.is_some())
             || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
             || reach::observes_host(&self.m)
+    }
+
+    /// Whether TLC expands the state `claim` stopped on again and can find there a successor the
+    /// search never made. The claim does not tell whether the search had seen that state
+    pub fn replays_past_claim(&self, claim: &claim::ExitClaim) -> bool {
+        self.phase.started.exec.expansion_may_differ() && expands_again(claim.outcome())
     }
 
     /// Whether a walk stops where it depends on a draw of TLC's own
