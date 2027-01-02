@@ -6,6 +6,7 @@
 //! one was faster. The parallel code reports no failure: it settles the rows before the first
 //! that may fail, which [`row`] then decides as one worker would have
 
+mod action;
 mod bitmap;
 mod claims;
 mod direct;
@@ -16,6 +17,7 @@ pub(crate) mod lineage;
 mod ordered;
 pub(crate) mod pace;
 pub(crate) mod pool;
+mod recover;
 mod revisit;
 mod roots;
 mod route;

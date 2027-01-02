@@ -669,7 +669,7 @@ impl<P: Spec> Expansion<'_, P> {
                             failure @ SuccessorCheck::Invariant { predicate: Predicate::Violated {}, .. },
                         )) = stop
                     {
-                        self.record(emission, failure);
+                        self.record(emission, failure, b.state)?;
                         continue;
                     }
                     stop
@@ -710,8 +710,12 @@ impl<P: Spec> Expansion<'_, P> {
         Ok(pending)
     }
 
-    fn record(&mut self, emission: u64, failure: SuccessorCheck) {
-        self.rows.events.push(Event::Successor { row: self.index as u64, emission, failure });
+    /// Notes the false invariant at `state`, whose trace TLC prints before it searches on
+    fn record(&mut self, emission: u64, failure: SuccessorCheck, state: &P::St) -> Result<(), RowStop> {
+        let row = self.index as u64;
+        self.rows.events.push(Event::Successor { row, emission, failure });
+        let lineage = self.lineage.as_deref().ok_or(RowStop::Damaged("a continued search without lineage"))?;
+        super::recover::recover(self.seen, self.table, lineage, row, state)
     }
 
     fn check_kept(&mut self, state: &P::St, new: bool, emission: u64) -> Result<Option<RowStop>, RowStop> {
@@ -723,7 +727,7 @@ impl<P: Spec> Expansion<'_, P> {
                 }
                 let failure = invariant_check(which, Fate::Kept, predicate);
                 if mode == CheckMode::Continue && predicate == (Predicate::Violated {}) {
-                    self.record(emission, failure);
+                    self.record(emission, failure, state)?;
                 } else {
                     return Ok(Some(RowStop::Fault(ExpansionFault::Check(failure))));
                 }

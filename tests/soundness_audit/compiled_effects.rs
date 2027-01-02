@@ -322,23 +322,17 @@ fn a_continued_search_prints_between_its_traces_as_tlc_does() {
     }
 }
 
-/// Recovering a trace runs Next's writes again, so a continued search goes on from registers the
-/// compiled search never had. TLC 2026.12.27 -continue gives 13 generated and 8 distinct
+/// Recovering a trace runs Next's writes again, and a continued search goes on from the registers
+/// that leaves. TLC 2026.12.27 -continue gives 13 generated and 8 distinct
 #[test]
-fn a_continued_trace_that_changes_a_register_needs_the_interpreter() {
+fn a_continued_search_reads_what_recovering_a_trace_wrote() {
     let files = ["tla", "cfg"].map(|e| format!("specs/regress/RuntimeRegisterTrace.{e}"));
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let args = ["--cpu-backend", backend, "--continue"];
         let (code, v) = report(&mut tier0(&arguments(&files, &args)));
-        if forced(backend) {
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-            assert!(v["violations"].is_null(), "{backend}: {v}");
-        } else {
-            assert_eq!(code, Some(12), "{backend}: {v}");
-            let counts = ["distinct", "generated"].map(|k| v["stats"][k].as_u64());
-            assert_eq!(counts, [Some(8), Some(13)], "{backend}: {v}");
-        }
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        let counts = ["distinct", "generated"].map(|k| v["stats"][k].as_u64());
+        assert_eq!(counts, [Some(8), Some(13)], "{backend}: {v}");
     }
 }
 

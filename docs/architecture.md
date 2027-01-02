@@ -742,7 +742,7 @@ Each effect and register read of a successor has a number, in the order of the w
 - Breadth-first: an action's successors one at a time, each followed by its CONSTRAINT, ACTION_CONSTRAINT, invariants and action PROPERTIES. Nothing runs after the first failure
 - `--dfid`: all successors of one action, then the checks of each, then the next action. The compiled walk runs the CONSTRAINT as it builds a successor, so `crates/host/src/rt/ahead.rs` holds those effects until the successor is checked. An action and a check that share a register stop the search (`SHARED_REGISTER` in `crates/host/src/search/row.rs`)
 - `--simulate`: one successor at a time, checks before CONSTRAINT, to the first action that keeps one. `--generate` builds every successor before it draws
-- `--continue`: TLC prints each trace as it meets a false invariant and evaluates Init and Next again to do so. The interpreter repeats the listed rows and makes each proposed line as it comes to it, so the recovery's lines stand between them. Where a recovery changes a register, the search that follows would read a value the compiled one never had, and the claim is refused
+- `--continue`: TLC prints each trace as it meets a false invariant and evaluates Init and Next again to do so. The interpreter repeats the listed rows and makes each proposed line as it comes to it, so the recovery's lines stand between them. The search reads the registers that recovery leaves, which `crates/host/src/search/recover.rs` writes from `recovery_requirements`
 - Temporal PROPERTIES: TLC expands a state again when the search reaches it with a new tableau node, and prints again. `crates/host/src/search/revisit.rs` finds those states by the rule in `warpspec_tableau::tlc_graph`
 
 ### Values

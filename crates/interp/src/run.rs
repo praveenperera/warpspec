@@ -759,8 +759,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// Whether the continued search needs checks or effects absent from the wire history
     pub fn continue_needs_interpreter(&self) -> bool {
+        // the search reads what the ALIAS of each trace left, which only the interpreter evaluates
+        let alias = |id| (self.prog.uses.op(id)).any_of(crate::uses::Uses::WRITES_REGISTERS);
         self.prog.continue_search.is_some()
-            && (!self.prog.prop_parts.is_empty() || self.transcript_needs_interpreter())
+            && (!self.prog.prop_parts.is_empty()
+                || self.prog.plan.alias.as_ref().is_some_and(|a| a.op().is_none_or(alias))
+                || self.transcript_needs_interpreter())
     }
 
     /// Whether the search touches anything of TLC's runtime, prints and registers included

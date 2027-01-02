@@ -18,9 +18,9 @@ use warpspec_abi::wire::PrintedValues as Line;
 use warpspec_tableau::tlc_graph::{Expand, TlcGraph};
 use warpspec_tableau::tlc_schedule::Particle;
 
-use super::row::check_ordered_walk;
+use super::action::Action;
 use super::visited::Visited;
-use crate::generated::{BuildOutcome, Spec};
+use crate::generated::Spec;
 use crate::rt::{self, Nested, Used};
 
 const ORDER: &str = "a temporal check that expands several states again in an order TLC's fingerprints give, whose prints or register values depend on it";
@@ -55,14 +55,6 @@ pub(super) struct Revisits {
     actions: Vec<Action>,
     /// TLC stops at the last expansion, on a violation the orbits alone do not prove
     stops: bool,
-}
-
-/// One of the actions TLC splits Next into
-#[derive(Clone, Copy)]
-struct Action {
-    id: u32,
-    /// The last effect through it
-    cut: u32,
 }
 
 /// The atoms of a state, undefined where one raised
@@ -119,18 +111,11 @@ impl Revisits {
         let meta = P::meta();
         let recovery = meta.runtime?.recovery?;
         let revisits = recovery.revisits?;
-        let ids = meta.tlc_action_ids;
-        let last = |&(slot, &id): &(usize, &u32)| id != warpspec_abi::NO_SLOT && ids.get(slot + 1) != Some(&id);
         Some(Self {
             counters: revisits.counters,
             invariants: recovery.checks.invariants,
             graphs: revisits.tableaux.iter().map(graph).collect(),
-            actions: ids
-                .iter()
-                .enumerate()
-                .filter(last)
-                .map(|(slot, &id)| Action { id, cut: recovery.through.get(slot).copied().unwrap_or(0) })
-                .collect(),
+            actions: Action::all::<P>(recovery.through),
             stops: false,
         })
     }
@@ -337,40 +322,14 @@ impl<P: Spec> Expand for Expansion<'_, P> {
     }
 
     fn next_states(&mut self, action: usize, s: &Self::State) -> std::result::Result<Vec<Self::State>, Stop> {
-        let Action { id, cut } = self.actions[action];
-        let ids = P::meta().tlc_action_ids;
-        let (mut built, mut visited, mut failed) = (Vec::new(), 0u64, false);
-        let (walked, lines) = rt::generate(rt::ActionCut::through(cut), || {
-            P::ordered_builds(&s.state, &mut |b| {
-                visited = visited.saturating_add(u64::from(b.copies));
-                match ids.get(b.slot as usize) {
-                    Some(of) if *of == id => {}
-                    Some(of) => {
-                        rt::generated(false);
-                        return *of > id;
-                    }
-                    None => {
-                        failed = true;
-                        return true;
-                    }
-                }
-                let kept = match b.outcome {
-                    BuildOutcome::Intermediate => return false,
-                    BuildOutcome::Kept => true,
-                    BuildOutcome::Pruned { .. } => false,
-                    BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
-                        failed = true;
-                        return true;
-                    }
-                };
-                built.push((*b.state, b.copies, kept));
-                rt::generated(true);
-                false
+        let mut built = Vec::new();
+        let lines = self.actions[action]
+            .build::<P>(&s.state, |b| {
+                built.push((*b.state, b.copies, b.kept));
+                true
             })
-        });
-        if failed || check_ordered_walk(walked, visited).is_err() || lines.len() != built.len() {
-            return Err(Stop::Refused(FAILED));
-        }
+            .filter(|lines| lines.len() == built.len())
+            .ok_or(Stop::Refused(FAILED))?;
         let level = s.level + 1;
         let mut next = Vec::new();
         for ((state, copies, kept), lines) in built.into_iter().zip(lines) {
