@@ -887,13 +887,14 @@ impl<'a> AdmissionContext<'a> {
                         .saturating_mul(stats.max_depth_reached)
                 && stats.total_depth <= available,
         )?;
-        let init = stats.initial;
+        let (init, kept) = (stats.initial.generated, stats.initial.kept);
+        counts(kept <= init)?;
         match &s.end {
             WalkEnd::EmptyInit => {
                 counts(init == 0 && available == 0 && stats.completed_walks == 0)?
             }
             WalkEnd::AllPrunedInit => {
-                counts(init > 0 && available == 0 && stats.completed_walks == 0)?
+                counts(init > 0 && kept == 0 && available == 0 && stats.completed_walks == 0)?
             }
             WalkEnd::Init(failure) => {
                 counts(stats.completed_walks == 0 && available == 0)?;
@@ -925,12 +926,12 @@ impl<'a> AdmissionContext<'a> {
                     }
                 }
             }
-            WalkEnd::Completed => counts(init > 0 && stats.completed_walks == requested)?,
+            WalkEnd::Completed => counts(kept > 0 && stats.completed_walks == requested)?,
             WalkEnd::Failure { .. }
             | WalkEnd::Lasso(_)
             | WalkEnd::TemporalEvalError { .. }
             | WalkEnd::SafetyTemporal { .. } => {
-                counts(init > 0 && stats.completed_walks < requested)?;
+                counts(kept > 0 && stats.completed_walks < requested)?;
                 let needed = match &s.end {
                     WalkEnd::Lasso(l) => {
                         counts(l.initial < init)?;
@@ -944,12 +945,12 @@ impl<'a> AdmissionContext<'a> {
                         require(self.request.liveness)?;
                         self.name(List::Temporal, property)?;
                         fault.admit(FaultContext::TemporalAction)?;
-                        self.walk(path, stats.initial)?
+                        self.walk(path, init)?
                     }
                     WalkEnd::SafetyTemporal { path, property } => {
                         require(self.request.liveness)?;
                         self.name(List::Temporal, property)?;
-                        self.walk(path, stats.initial)?
+                        self.walk(path, init)?
                     }
                     WalkEnd::Failure {
                         path,
@@ -1002,7 +1003,7 @@ impl<'a> AdmissionContext<'a> {
                         if stats.completed_walks == 0 && path.steps.is_empty() {
                             counts(generated == available)?
                         }
-                        self.walk(path, stats.initial)?
+                        self.walk(path, init)?
                             .checked_add(generated)
                             .ok_or(ClaimError::Counts)?
                     }
@@ -1295,6 +1296,7 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search_counts::WalkRoots;
     use std::vec;
 
     #[test]
@@ -1321,7 +1323,7 @@ mod tests {
         };
         let exit = SimulationExit {
             stats: WalkStats {
-                initial: 1,
+                initial: WalkRoots::all(1),
                 generated: 2,
                 completed_walks: 0,
                 max_depth_reached: 0,

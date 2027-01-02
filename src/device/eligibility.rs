@@ -17,6 +17,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{ops::ControlFlow, path::Path as FsPath, sync::Arc, time::Instant};
+use warpspec_abi::search_counts::WalkRoots;
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
@@ -416,7 +417,7 @@ pub(super) fn dispatch_walks<'a>(
         return ready.walk().map(report::Completion::finished);
     }
     ready
-        .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim)
+        .accept_walk(&walked.bound, &package, walked.roots, walked.claim)
         .map(report::Completion::finished)
 }
 
@@ -485,7 +486,7 @@ pub(super) fn walk_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker>
 /// A device's walks with the run they are bound to
 struct Walked<'run, 's> {
     bound: BoundInput<'run, 's>,
-    init_generated: u64,
+    roots: WalkRoots,
     claim: ExitClaim,
 }
 
@@ -512,7 +513,7 @@ fn walks<'run, 's>(
     )?;
     Ok(Walked {
         bound,
-        init_generated: lir(package)?.meta.init_generated,
+        roots: lir(package)?.meta.walk_roots(),
         claim,
     })
 }

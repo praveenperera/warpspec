@@ -6216,6 +6216,7 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
             &[][..],
             &["--compact", "1024"][..],
             &["--compact", "1024", "--spill", spill][..],
+            &["--simulate"][..],
         ] {
             let out = warpspec(&[&["check", spec, "--gpu", "--json"][..], extra].concat())
                 .env("WARPSPEC_CUDA_BACKEND", compiler)
@@ -6474,7 +6475,7 @@ mod metal {
     #[test]
     fn an_initial_state_the_constraint_prunes_fails_on_metal() {
         // Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so
-        // every Metal search must too, with no initial state to expand
+        // every Metal search and the simulation must too, with no initial state to expand
         let spec = "specs/regress/SpillAllPruned.tla";
         let cpu = json(&run(&["check", spec, "--cpu", "--json"]));
         assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
@@ -6484,6 +6485,7 @@ mod metal {
             &[][..],
             &["--compact", "1024"][..],
             &["--compact", "1024", "--spill", spill][..],
+            &["--simulate"][..],
         ] {
             let args = [&["check", spec, "--gpu", "--json"][..], extra].concat();
             let out = run(&args);

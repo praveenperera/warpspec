@@ -107,7 +107,6 @@ pub(crate) struct CachedInputs<'a> {
     pub(crate) layout: &'a Layout,
     pub(crate) intern: Option<&'a warpspec_lir::ir::Intern>,
     pub(crate) init_stop: Option<&'a InitStop>,
-    pub(crate) unkeyed_init: &'a [warpspec_abi::wire::claim::UnkeyedInit],
     pub(crate) checks_liveness: bool,
 }
 
@@ -213,7 +212,6 @@ impl JitRun {
             cached.layout.clone(),
             cached.intern.cloned(),
             cached.init_stop.cloned(),
-            cached.unkeyed_init.to_vec(),
             lazy_module,
         )?);
         let tables = Tables::new(&model, cached.meta)?;
@@ -569,7 +567,6 @@ impl JitModel {
         layout: Layout,
         intern: Option<warpspec_lir::ir::Intern>,
         init_stop: Option<InitStop>,
-        unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
         lazy_module: impl FnOnce() -> Result<VerifiedModule, String> + Send + 'static,
     ) -> Result<Self, JitError> {
         let hosts = artifact.model.hosts(meta.runtime.is_some().then(runtime));
@@ -604,7 +601,7 @@ impl JitModel {
             layout,
             init: meta.init.clone(),
             init_stop,
-            unkeyed_init,
+            unkeyed_init: meta.unkeyed_init.clone(),
             hosts,
             pruned: OnceLock::new(),
         })

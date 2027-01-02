@@ -585,7 +585,6 @@ fn prepare_cached_jit(
         layout: &cached.layout,
         intern: cached.intern.as_ref(),
         init_stop: cached.init_stop.as_ref(),
-        unkeyed_init: &cached.unkeyed_init,
         checks_liveness: cached.checks_liveness,
     };
     let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;

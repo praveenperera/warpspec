@@ -73,7 +73,7 @@ impl Candidate {
             (Search::Simulate(walks) | Search::Generate(walks), SearchExit::Simulate(exit))
                 if matches!(exit.end, WalkEnd::Completed) =>
             {
-                (exit.stats.initial, Some(walks.actions))
+                (exit.stats.initial.generated, Some(walks.actions))
             }
             _ => return None,
         };

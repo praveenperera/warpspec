@@ -17,6 +17,7 @@ pub mod runner;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -28,6 +29,8 @@ use device::{
 use harness::json;
 use runner::jit::JitRun;
 use serde_json::{Value, json};
+use warpspec_abi::check_order::Fate;
+use warpspec_abi::search_counts::WalkRoots;
 use warpspec_abi::walk::Rng;
 use warpspec_abi::wire::claim::{
     ExitClaim, ExpansionFault, Request, Search, SearchExit, SimulationExit, SuccessorCheck,
@@ -94,6 +97,31 @@ Inv == x # 4
 ====
 ";
 const INV: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+/// The constraint prunes every other initial state, so a behavior's draw and the place of its
+/// first state in Init's order differ
+const GATE: &str = r"---- MODULE Gate ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..5
+Jump == x < 20 /\ x' = x + 2
+Slip == x' = x + 1
+Next == Jump \/ Slip
+Odd == x % 2 = 1
+None == x > 50
+Any == x < 30
+Low == x < 9
+Two == x # 2
+Three == x # 3
+====
+";
+const GATE_ANY: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANT Any\n";
+const GATE_LOW: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANT Low\n";
+/// The pruned initial state 2 fails, before the kept one that does
+const GATE_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANTS Three Two\n";
+const GATE_KEPT: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANT Three\n";
+/// No behavior can start, and the initial state 2 still fails
+const GATE_NONE: &str = "INIT Init\nNEXT Next\nCONSTRAINT None\nINVARIANT Two\n";
 
 /// The step that raises is one of two actions' choices
 const CHOICE: &str = r"---- MODULE Choice ----
@@ -232,15 +260,13 @@ fn with_case(
             cpu: &cpu,
         });
         let Some(claim) = claim else { return Ok(None) };
-        let init_generated = package.lir().unwrap().meta.init_generated;
-        Ok(Some(
-            ready
-                .accept_walk(&bound, &package, init_generated, claim)
-                .map(|done| {
-                    let stats = done.simulation.expect("walks").stats;
-                    (done.report.verdict, stats.states_generated)
-                }),
-        ))
+        let roots = package.lir().unwrap().meta.walk_roots();
+        Ok(Some(ready.accept_walk(&bound, &package, roots, claim).map(
+            |done| {
+                let stats = done.simulation.expect("walks").stats;
+                (done.report.verdict, stats.states_generated)
+            },
+        )))
     });
     result.expect("startup")
 }
@@ -284,7 +310,7 @@ impl Device {
             totals: Totals {
                 completed: stats.completed_walks,
                 steps: stats.total_depth,
-                generated: stats.generated - stats.initial,
+                generated: stats.generated - stats.initial.generated,
                 max_depth: stats.max_depth_reached,
             },
             failed: None,
@@ -307,7 +333,7 @@ impl Device {
             let alone = (case.cpu)(Some(id));
             let alone = simulation(&alone);
             assert_eq!(alone.end, walks.end, "behavior {id} alone");
-            let mut generated = alone.stats.generated - alone.stats.initial;
+            let mut generated = alone.stats.generated - alone.stats.initial.generated;
             let (err, code) = match failure {
                 ExpansionFault::Check(SuccessorCheck::Invariant { .. }) => (
                     ERR_INVARIANT,
@@ -512,6 +538,11 @@ fn cases() -> Vec<(&'static str, &'static str, Ask)> {
                 (GRID, TURN, ask(kind, 60, 12, seed)),
                 (GRID, START, ask(kind, 60, 12, seed)),
                 (STUCK, NEXT, ask(kind, 40, 20, seed)),
+                (GATE, GATE_ANY, ask(kind, 20, 4, seed)),
+                (GATE, GATE_LOW, ask(kind, 20, 12, seed)),
+                (GATE, GATE_PRUNED, ask(kind, 20, 4, seed)),
+                (GATE, GATE_KEPT, ask(kind, 20, 4, seed)),
+                (GATE, GATE_NONE, ask(kind, 20, 4, seed)),
                 // too short to get stuck in
                 (STUCK, NEXT, ask(kind, 40, 3, seed)),
             ]);
@@ -552,7 +583,7 @@ fn label(exit: &SearchExit) -> &'static str {
 
 /// Runs `claim` over every case and requires the CPU's claim, accepted by the interpreter
 fn agree(claim: impl Fn(&Case<'_>) -> ExitClaim + Sync) {
-    let mut ends = std::collections::BTreeSet::new();
+    let mut ends = BTreeSet::new();
     for (src, cfg, ask) in cases() {
         let mut end = "";
         let mut generated = 0;
@@ -601,6 +632,50 @@ fn honest_walks_settle_into_the_cpu_s_claim() {
         assert_eq!(device.opened, usize::from(failed));
         exit.into_claim()
     });
+}
+
+#[test]
+fn a_walk_names_its_first_state_by_its_place_in_init() {
+    let end = |cfg, seed| {
+        let mut end = None;
+        with_case(GATE, cfg, ask(WalkKind::Simulate, 20, 12, seed), |case| {
+            let claim = Device::new(case).settle(case).unwrap().into_claim();
+            let exit = simulation(claim.outcome());
+            end = Some((exit.stats.initial, exit.end.clone()));
+            None
+        });
+        end.unwrap()
+    };
+    let roots = |kept| WalkRoots { generated: 6, kept };
+    let mut ordinals = BTreeSet::new();
+    for seed in 0..8 {
+        let (initial, walked) = end(GATE_LOW, seed);
+        assert_eq!(initial, roots(3));
+        let WalkEnd::Failure { path, .. } = walked else {
+            panic!("{walked:?}")
+        };
+        assert_eq!(path.initial.state, [path.initial.ordinal]);
+        ordinals.insert(path.initial.ordinal);
+    }
+    assert_eq!(ordinals, BTreeSet::from([1, 3, 5]));
+    for (cfg, kept, place) in [(GATE_PRUNED, 3, 2), (GATE_KEPT, 3, 3), (GATE_NONE, 0, 2)] {
+        let (initial, walked) = end(cfg, 1);
+        assert_eq!(initial, roots(kept), "{cfg}");
+        let WalkEnd::Init(WalkInit::Check {
+            initial,
+            failure: InitialCheck::Invariant { fate, .. },
+        }) = walked
+        else {
+            panic!("{cfg}{walked:?}")
+        };
+        assert_eq!(
+            (initial.ordinal, initial.state),
+            (place, vec![place]),
+            "{cfg}"
+        );
+        // TLC's simulator checks the invariants before the CONSTRAINT
+        assert_eq!(fate, Fate::Kept, "{cfg}");
+    }
 }
 
 /// The stop of a settlement whose device `damage` changed first
@@ -766,8 +841,8 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
 }
 
 #[test]
-fn walks_from_a_pruned_initial_state_are_declined_before_any_kernel() {
-    let src = GRID.replace(r"x \in 0..2", r"x \in 5..6");
+fn walks_with_no_state_to_start_from_are_declined_before_any_kernel() {
+    let src = GRID.replace(r"x \in 0..2", r"x \in 6..7");
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Bound\n";
     with_case(&src, cfg, ask(WalkKind::Simulate, 5, 5, 7), |case| {
         let gpu = case.package.runnable_gpu(Dialect::Cuda).unwrap();
@@ -1002,7 +1077,7 @@ fn the_gpu_settles_the_cpu_s_claims() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_gpu_stops_on_the_lowest_failing_behavior() {
-    let mut first = std::collections::BTreeSet::new();
+    let mut first = BTreeSet::new();
     for seed in 0..12 {
         with_case(
             RAISE,

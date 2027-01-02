@@ -22,15 +22,17 @@ use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, WALK_FAILED};
 use warpspec_gpu::sim::{CHUNK, Failed, SimOptions, SimOutcome, Walker};
 use warpspec_lir::RunnableGpu;
 use warpspec_lir::gpu::step_rule_blocker;
+use warpspec_lir::meta::InitRow;
 use warpspec_trace::{Build, Candidate, Expand};
 
 use super::result::{Failure, TraceExpandError, expand_stop, fault, invariant};
-use super::{DeviceExit, DeviceRequest, DeviceStop, Disagreement, Evidence, Mismatch};
+use super::{DeviceExit, DeviceRequest, DeviceStop, Disagreement, Evidence, Metadata, Mismatch};
 
 /// Why a GPU's walks give no answer where the CPU may still give one
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkDecline {
-    /// The walks need Init's complete vector, none of it pruned or empty, without VIEW
+    /// The walks need every state Init generated, one of them kept or failing a check, without
+    /// VIEW
     Initial,
     /// A value passed the compiled encoding
     Encoding,
@@ -50,7 +52,7 @@ impl fmt::Display for WalkDecline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Initial => {
-                "GPU walks require a nonempty initial vector with no pruned state and no VIEW"
+                "GPU walks require a complete initial vector without VIEW, with a state the constraints keep"
             }
             Self::Encoding => "the GPU walk exceeds the compiled encoding",
             Self::Trap(reason) => return write!(f, "the GPU walk stopped: {reason}"),
@@ -192,29 +194,44 @@ where
 {
     let meta = request.run.meta();
     let mut stats = WalkStats {
-        initial: meta.init_generated,
+        initial: meta.walk_roots(),
         generated: meta.init_generated,
         completed_walks: 0,
         max_depth_reached: 0,
         total_depth: 0,
     };
     let codes = device.init_codes().map_err(DeviceStop::of_search)?;
-    if codes.len() as u64 != meta.init_generated {
+    if codes.len() != meta.init_states() {
         return Err(Disagreement::InitLength {
-            generated: meta.init_generated,
+            generated: meta.init_states() as u64,
             ordered: codes.len() as u64,
         }
         .into());
     }
     let options = request.options();
-    if let Some(ordinal) = codes.iter().position(|&c| c != 0) {
-        let failure = match invariant(&request.run, codes[ordinal], Fate::Kept)? {
+    let rows = (meta.init_rows())
+        .map_err(|e| DeviceStop::Metadata(Metadata::Init(e)))?
+        .ok_or(DeviceStop::Walk(WalkDecline::Initial))?;
+    // the simulator checks each state before the constraints decide whether a walk starts there
+    let failed = rows.iter().enumerate().find_map(|(ordinal, row)| {
+        let (state, code, fate) = match *row {
+            InitRow::Kept(i) => (
+                &meta.init[i * meta.words..][..meta.words],
+                codes[i],
+                Fate::Kept,
+            ),
+            InitRow::Pruned { state, code } => (state, code, Fate::Pruned),
+        };
+        (code != 0).then_some((ordinal as u64, state, code, fate))
+    });
+    if let Some((ordinal, state, code, fate)) = failed {
+        let failure = match invariant(&request.run, code, fate)? {
             Failure::Check {
-                check: (which, fate, predicate),
+                check: (which, _, predicate),
                 ..
             } => InitialCheck::Invariant {
                 which,
-                fate,
+                fate: Fate::Kept,
                 predicate,
             },
             Failure::Encoding {
@@ -226,11 +243,14 @@ where
             }
         };
         let initial = Initial {
-            ordinal: ordinal as u64,
-            state: initial_state(request, ordinal as u64)?,
+            ordinal,
+            state: state.to_vec(),
         };
         let end = WalkEnd::Init(WalkInit::Check { initial, failure });
         return exit(request, stats, end, device.device_name());
+    }
+    if stats.initial.kept == 0 {
+        return Err(DeviceStop::Walk(WalkDecline::Initial));
     }
     let out = device.walk(&options).map_err(DeviceStop::of_search)?;
     check_totals(&options, &out)?;
@@ -262,13 +282,19 @@ fn exit(
     Ok(DeviceExit::of_walks(device, claim))
 }
 
-fn initial_state(request: &WalkRequest<'_>, ordinal: u64) -> Result<Vec<u64>, DeviceStop> {
+/// The kept state a behavior draws by `draw`, at its place among everything Init generated
+fn drawn(request: &WalkRequest<'_>, draw: u64) -> Result<Initial, DeviceStop> {
     let meta = request.run.meta();
-    usize::try_from(ordinal)
-        .ok()
-        .and_then(|i| meta.init.chunks(meta.words).nth(i))
-        .map(<[u64]>::to_vec)
-        .ok_or_else(|| WalkMismatch::State(0).into())
+    let at = usize::try_from(draw).map_err(|_| WalkMismatch::State(0))?;
+    let state = meta
+        .init
+        .chunks(meta.words)
+        .nth(at)
+        .ok_or(WalkMismatch::State(0))?;
+    Ok(Initial {
+        ordinal: meta.init_at.get(at).copied().map_or(draw, u64::from),
+        state: state.to_vec(),
+    })
 }
 
 /// Whether the totals can be those of the behaviors before the first that failed
@@ -327,13 +353,12 @@ where
     }
     let mut rng = Rng::for_trace(o.seed, failed.id);
     let mut retries = Rng::retries(o.seed, failed.id);
-    let ordinal = rng.below(request.run.meta().init_generated);
-    let state = initial_state(request, ordinal)?;
-    if states[0] != state {
+    let initial = drawn(request, rng.below(request.run.meta().walk_roots().kept))?;
+    if states[0] != initial.state {
         return Err(WalkMismatch::State(0).into());
     }
     let mut path = Path {
-        initial: Initial { ordinal, state },
+        initial,
         steps: Vec::new(),
     };
     let mut tracer = open()?;

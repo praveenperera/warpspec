@@ -10,7 +10,7 @@ use crate::error::R;
 use crate::eval::{Machine, Stage};
 use crate::startup::Started;
 use crate::value::Value;
-use warpspec_abi::search_counts::WalkStats;
+use warpspec_abi::search_counts::{WalkRoots, WalkStats};
 use warpspec_abi::wire::claim;
 
 pub(super) fn invalid() -> Stop {
@@ -56,7 +56,8 @@ pub(super) enum Claimed {
 }
 
 pub(super) struct Witness {
-    pub(super) initial_count: u64,
+    pub(super) roots: WalkRoots,
+    /// The first state's place among Init's, kept and pruned alike
     pub(super) ordinal: u64,
     pub(super) initial: Vec<Value>,
     pub(super) steps: Vec<Transition>,
@@ -160,7 +161,7 @@ impl Evidence {
         Ok(Self {
             stats,
             witness: Some(Witness {
-                initial_count: stats.initial,
+                roots: stats.initial,
                 ordinal: initial.ordinal,
                 initial: state,
                 steps: steps
@@ -275,7 +276,7 @@ impl Evidence {
             WalkResult {
                 verdict: Verdict::Passed,
                 stats: SimStats {
-                    initial: Some((stats.initial, stats.initial)),
+                    initial: Some(stats.initial),
                     ..Default::default()
                 },
                 trace: None,
@@ -284,7 +285,7 @@ impl Evidence {
         };
         let seconds = start.elapsed().as_secs_f64();
         found.stats = SimStats {
-            initial: found.stats.initial.map(|_| (stats.initial, stats.initial)),
+            initial: found.stats.initial.map(|_| stats.initial),
             traces_completed: stats.completed_walks,
             states_generated: stats.generated,
             max_depth_reached: stats.max_depth_reached,
