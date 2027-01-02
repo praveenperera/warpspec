@@ -1,4 +1,8 @@
-HANDOVER: 3fcf7b14cbd828db87fcdcc25522b3db94cc8a11
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+**New session took over on 2027-01-02.** Clone, push, toolchain (rustc 1.100.1), TLC built from `faafd1753` with Java 21, CommunityModules and the v0.4.0 binary all work. Free disk 60 GB. `cargo check --locked -p warpspec --tests` took 1 min 2 s. First work: the regression below. Everything under this line is the earlier session's report.
+
 
 Branch `cloud/init-error-totals`, based on `7e32ce302792ae7a87953215552dada455f66dd8`. Everything is committed and pushed, and it builds. **It is not finished: one existing root test fails, and I caused it** (next section). Most root suites and the `xtask` suite have not run.
 
