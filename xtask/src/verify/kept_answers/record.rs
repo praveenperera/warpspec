@@ -266,16 +266,18 @@ impl Mode {
 pub enum Scope {
     /// Each engine's plain search, for pull requests
     Engines,
-    /// Every engine, storage and search, for releases
+    /// Every engine, storage and search, for the nightly run
     #[default]
     Full,
+    /// The same, where only a documented difference from TLC is accepted
+    Release,
 }
 
 impl Scope {
     pub(super) fn modes(self) -> &'static [Mode] {
         match self {
             Self::Engines => &[Mode::Interp, Mode::AutoCold, Mode::AutoUnprobed, Mode::Jit],
-            Self::Full => Mode::ALL,
+            Self::Full | Self::Release => Mode::ALL,
         }
     }
 
@@ -429,6 +431,18 @@ impl Row {
             }
         }
         Ok(())
+    }
+
+    /// The modes of `scope` in which the row has an answer, or a stop, to hold a build to. In the
+    /// others neither TLC nor the baseline finished
+    pub fn modes(&self, scope: Scope) -> impl Iterator<Item = Mode> {
+        scope.modes().iter().copied().filter(|&mode| {
+            let no_answer = match self.tlc.get(mode.search()) {
+                Tlc::NoAnswer { .. } | Tlc::NotCaptured(_) => true,
+                Tlc::Answered(_) | Tlc::Walks(_) => false,
+            };
+            !(no_answer && matches!(self.was.get(mode), Was::NotCaptured(_)))
+        })
     }
 
     /// Where a run of the baseline release departs from what the row says it did

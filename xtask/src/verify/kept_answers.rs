@@ -9,6 +9,7 @@
 
 mod allowed;
 mod answer;
+mod differences;
 mod history;
 mod judge;
 mod options;
@@ -28,6 +29,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use self::answer::Run;
+use self::differences::Differences;
 use self::judge::{Evidence, Failure, Judgement, Runs, Shards};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
@@ -117,7 +119,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
             let evidence = serde_json::from_slice(&fs::read(&args.evidence)?)
                 .wrap_err_with(|| format!("parsing {}", args.evidence.display()))?;
             let shard = args.shard.unwrap_or(Shards::ALL);
-            report(&record, (args.scope, shard), &commit, &evidence)
+            report(root, &record, (args.scope, shard), &commit, &evidence)
         }
         Command::Baseline(args) => baseline(root, &args),
         Command::History { base } => history::check(root, &base),
@@ -174,8 +176,8 @@ fn runs(
         rows.par_iter()
             .map(|row| {
                 let inputs = record::inputs(root, &row.case)?;
-                let runs = (args.scope.modes().iter())
-                    .map(|&mode| Ok((mode, warpspec.run(&row.case, &inputs, mode)?)))
+                let runs = (row.modes(args.scope))
+                    .map(|mode| Ok((mode, warpspec.run(&row.case, &inputs, mode)?)))
                     .collect::<Result<_>>()?;
                 Ok((row.case.id.clone(), runs))
             })
@@ -203,6 +205,7 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
             .wrap_err_with(|| format!("writing {}", path.display()))?;
     }
     report(
+        root,
         &record,
         (args.run.scope, args.run.shard()),
         &commit,
@@ -211,18 +214,24 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
 }
 
 fn report(
+    root: &Path,
     record: &Record,
     (scope, shard): (Scope, Shards),
     commit: &CommitSha,
     evidence: &Evidence,
 ) -> Result<bool> {
+    let differences = Differences::load(root)?;
+    differences.check(|id| record.rows.contains_key(id) || record.options.contains_key(id))?;
     let Judgement { failures, excused } = judge::judge(
         record,
         &record.digest()?,
         (scope, shard),
         commit,
         evidence,
-        allowed::ENTRIES,
+        judge::Reviewed {
+            stops: allowed::ENTRIES,
+            differences: &differences,
+        },
     );
     for excused in &excused {
         println!("{excused}");
@@ -231,7 +240,7 @@ fn report(
         println!("{failure}");
     }
     println!(
-        "{commit}: {} cases in {} modes and {} option lists, {} failures, {} excused stops",
+        "{commit}: {} cases in {} modes and {} option lists, {} failures, {} listed above that lose nothing",
         evidence.runs.len(),
         scope.modes().len(),
         evidence.options.len(),
@@ -262,6 +271,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
     .map_err(Report::msg)?;
     let evidence = evidence(root, &record, args, &bin, &commit)?;
     let shard = args.shard();
+    let none = Differences::default();
     let mut kept = true;
     let mut matched = 0;
     for row in shard.of(&record) {
@@ -278,7 +288,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
             kept = false;
             println!("DRIFT {id}: {drift}");
         }
-        let passes = row.loss(&row.was).is_none();
+        let passes = row.loss(&row.was, &none).is_none();
         matched += usize::from(passes && matches!(row.was.run, Run::Answered { .. }));
     }
     let judged = judge::judge(
@@ -287,7 +297,10 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
         (args.scope, shard),
         &commit,
         &evidence,
-        &[],
+        judge::Reviewed {
+            stops: &[],
+            differences: &none,
+        },
     );
     for failure in &judged.failures {
         let excused = match failure {
@@ -296,13 +309,15 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
             }
             Failure::Options { list, .. } => {
                 let row = &record.options[list];
-                row.loss(&row.was).is_some()
+                row.loss(&row.was, &none).is_some()
             }
             Failure::StaleCommit { .. }
             | Failure::OtherRecord
             | Failure::MissingCase(_)
             | Failure::MissingMode { .. }
-            | Failure::UnknownCase(_) => false,
+            | Failure::UnknownCase(_)
+            | Failure::StaleDifference { .. }
+            | Failure::Undocumented { .. } => false,
         };
         if !excused {
             kept = false;

@@ -593,26 +593,37 @@ Pull requests run every case with `--scope engines`, which has four modes: `inte
 and without the interpreter's probe, and `jit`. They cover the answers, the prints, the registers
 and the engine that answers. The scope leaves out a warm cache, the hash table, `--fp128`,
 `--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate` and
-`--generate`, and the check prints that list. The nightly run and releases run all 24 modes.
+`--generate`, and the check prints that list. The nightly run uses `--scope full`, with
+all 24 modes, and a release `--scope release`, which also refuses undocumented differences.
 
 | Result | Meaning |
 |---|---|
 | `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
 | `BROKEN` | The run ran out of time or memory, or wrote no readable report |
-| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record |
+| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record. `STALE` also names an entry that no longer applies |
+| `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
+| `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
 | `EXCUSED` | The build stops where v0.4.0's verdict was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
 
 TLC decides what is right, so an answer that differs from TLC's fails even where v0.4.0 gave the
-same one, and an answer must have the counts and names v0.4.0 left out. Where TLC's answer is a
-bug listed in `docs/tlc-compatibility.md`, giving it fails. Four rules cover what TLC does not
+same one. `results/kept-answers/differences.toml` lists the known differences, one entry for each
+case and part (`counts`, `depth`, `trace`, `prints`, `repeated-prints`, `registers` or
+`other-properties`), with the modes and a reason. An entry holds only while the part is what
+v0.4.0 gave, and fails once it is TLC's. None can name a wrong verdict. A release also needs
+`documented`, a heading of `docs/tlc-compatibility.md`. Where TLC's answer is a
+bug listed in `docs/tlc-compatibility.md`, giving it fails. These rules cover what TLC does not
 decide:
 
 - The lines TLC prints again while it rebuilds a counterexample are compared as
   `repeated-prints`, apart from the search's own. A resumed search may print only the end of the
   sequence.
 - `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with three
-  seeds, and where the seed changes its answer, a walk is held to the verdicts it gave.
+  seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
+  that draws values at random is treated the same in every search.
+- TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
+  support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
+- Where TLC names no invariant, no property or no totals, any that WarpSpec gives are accepted.
 - TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
   `docs/cli.md` says. That difference alone is not a failure.
 - WarpSpec's integers have 64 bits by default, so a model on which TLC's 32-bit integers

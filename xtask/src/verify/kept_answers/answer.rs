@@ -21,7 +21,7 @@ use crate::verify::traces::canon_tla;
 #[serde(deny_unknown_fields)]
 pub(super) struct Answer {
     exit: VerdictExit,
-    /// None where the tool reports no totals
+    /// None where the tool reports no totals, or a search of no state
     pub counts: Option<Counts>,
     /// None for a pass
     pub failure: Option<Failure>,
@@ -73,6 +73,13 @@ pub(super) struct Counts {
     pub depth: u64,
 }
 
+impl Counts {
+    /// None where the search made no state, which a tool may also report as no totals
+    fn of_states(self) -> Option<Self> {
+        (self.generated > 0).then_some(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Failure {
@@ -85,7 +92,8 @@ pub(super) enum Failure {
     Postcondition(String),
     /// A `_POSSIBLE` predicate that nothing witnessed
     Possible(String),
-    /// An evaluation or startup error, naming the invariant whose evaluation failed
+    /// An evaluation or startup error, naming the invariant whose evaluation failed. TLC
+    /// sometimes names none
     Error {
         invariant: Option<String>,
     },
@@ -106,27 +114,36 @@ pub(super) struct Verdict {
     pub failure: Option<Failure>,
 }
 
-/// A part of an answer that is compared on its own
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    strum_macros::Display,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
+/// Something two answers can differ in
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Aspect {
     Exit,
     Failure,
+    /// The verdict is the same
+    Part(Part),
+}
+
+impl fmt::Display for Aspect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exit => f.write_str("exit"),
+            Self::Failure => f.write_str("failure"),
+            Self::Part(part) => part.fmt(f),
+        }
+    }
+}
+
+/// A part of an answer that is compared on its own, apart from the verdict
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum_macros::Display, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub(super) enum Part {
     /// Some of the properties one behavior violates are not named
     OtherProperties,
     Counts,
+    Depth,
     Trace,
     Prints,
     /// The search's prints are right, and those of rebuilding the trace are not
@@ -228,17 +245,26 @@ impl Answer {
         } else {
             self.registers == got.registers
         };
+        let (states, depth) = match (&self.counts, &got.counts) {
+            (None, _) => (true, true),
+            (Some(_), None) => (false, true),
+            (Some(want), Some(got)) => (
+                (want.generated, want.distinct) == (got.generated, got.distinct),
+                want.depth == got.depth,
+            ),
+        };
         let same = |same: bool, aspect| (!same).then_some(aspect);
         [
             same(self.exit_in(mode) == got.exit, Aspect::Exit),
             self.failure_difference(got),
-            same(self.counts == got.counts, Aspect::Counts),
+            same(states, Aspect::Part(Part::Counts)),
+            same(depth, Aspect::Part(Part::Depth)),
             same(
                 self.trace == got.trace && self.back_to == got.back_to,
-                Aspect::Trace,
+                Aspect::Part(Part::Trace),
             ),
             self.print_difference(got, resumed),
-            same(registers, Aspect::Registers),
+            same(registers, Aspect::Part(Part::Registers)),
         ]
         .into_iter()
         .flatten()
@@ -264,10 +290,11 @@ impl Answer {
             (Some(Failure::Properties(want)), Some(Failure::Properties(_))) if want.is_empty() => {
                 None
             }
+            (Some(Failure::Error { invariant: None }), Some(Failure::Error { .. })) => None,
             (Some(Failure::Properties(want)), Some(Failure::Properties(got)))
                 if !got.is_empty() && got.iter().all(|name| want.contains(name)) =>
             {
-                Some(Aspect::OtherProperties)
+                Some(Aspect::Part(Part::OtherProperties))
             }
             _ => Some(Aspect::Failure),
         }
@@ -281,11 +308,11 @@ impl Answer {
         }
         let searched: Vec<_> = self.prints.iter().collect();
         let only_repeats = !self.trace_prints.is_empty() && got.starts_with(&searched);
-        Some(if only_repeats {
-            Aspect::RepeatedPrints
+        Some(Aspect::Part(if only_repeats {
+            Part::RepeatedPrints
         } else {
-            Aspect::Prints
-        })
+            Part::Prints
+        }))
     }
 
     fn all_prints(&self) -> Vec<&String> {
@@ -314,11 +341,11 @@ fn split_registers(lines: Vec<String>) -> Result<(Vec<String>, Vec<Register>)> {
 
 static FAILED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?x)^(?: (?P<inv>Invariant)\s(?P<i>\S+)\sis\sviolated
-        | (?:Action\sproperty|Temporal\sproperty|Property)\s(?P<p>\S+)\s(?:is|was)\sviolated
+        r"(?x)^(?: Invariant\s(?P<i>.+?)\sis\sviolated
+        | (?:Action\sproperty|Temporal\sproperty|Property)\s(?P<p>.+?)\s(?:is|was)\sviolated
         | (?P<plural>Temporal\sproperties)(?:\s(?P<many>.+))?\swere\sviolated
         | (?P<dead>Deadlock\sreached)
-        | Evaluating\sinvariant\s(?P<e>\S+)\sfailed
+        | Evaluating\sinvariant\s(?P<e>.+?)\sfailed
         | (?:Evaluating\spostcondition|Postcondition)\s(?P<post>\S+)\sat\s
         | The\s_POSSIBLE\spredicate\s(?P<possible>\S+)\sat\s )",
     )
@@ -337,6 +364,8 @@ const UNEXPECTED_EXCEPTION: &str = "1000";
 const STACK_OVERFLOW: &str = "1005";
 /// What TLC says of a search that does not take the model's properties
 const UNSUPPORTED: &str = " mode does not support ";
+/// What TLC writes between an error and the initial state it met it on
+const AT_INITIAL_STATE: &str = "While working on the initial state:\n";
 const OUT_OF_MEMORY: [&str; 3] = ["1001", "1002", "1003"];
 /// What an error holds that TLC wrote inside another message
 const JAVA_OUT_OF_MEMORY: &str = "java.lang.OutOfMemoryError";
@@ -410,6 +439,11 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
             .find(|m| m.severity == 1 && initial_failure(m))
     {
         let (_, state) = alone.text.split_once('\n').unwrap_or_default();
+        trace.push(assignments(state));
+    }
+    if trace.is_empty()
+        && let Some((_, state)) = error.and_then(|m| m.text.split_once(AT_INITIAL_STATE))
+    {
         trace.push(assignments(state));
     }
     let searched = error.map_or(output.printed.len(), |first| first.printed_before);
@@ -521,11 +555,12 @@ fn tlc_counts(messages: &[ToolMessage]) -> Result<Option<Counts>> {
             .parse()
             .wrap_err_with(|| format!("reading {text:?}"))
     };
-    Ok(Some(Counts {
+    Ok(Counts {
         generated: number(&totals.text, "states generated")?,
         distinct: number(&totals.text, "distinct states found")?,
         depth: number(&depth.text, ".")?,
-    }))
+    }
+    .of_states())
 }
 
 fn assignments(state: &str) -> State {
@@ -593,10 +628,11 @@ pub(super) fn of_report(exit: i32, stdout: &str, search: Search) -> Result<Run> 
     };
     let (trace, back_to) = report_trace(&report)?;
     let mut lines = Vec::new();
-    for print in report["prints"]
+    let searched = report["prints"]
         .as_array()
-        .ok_or_else(|| eyre!("the report has no prints"))?
-    {
+        .ok_or_else(|| eyre!("the report has no prints"))?;
+    let after = report["postcondition"]["printed"].as_array();
+    for print in searched.iter().chain(after.into_iter().flatten()) {
         let print = print.as_str().ok_or_else(|| eyre!("a print is no text"))?;
         lines.extend(print.lines().map(str::to_owned));
     }
@@ -648,11 +684,12 @@ fn report_counts(report: &Value) -> Result<Option<Counts>> {
             .as_u64()
             .ok_or_else(|| eyre!("the report's totals have no {name}"))
     };
-    Ok(Some(Counts {
+    Ok(Counts {
         generated: number("generated")?,
         distinct: number("distinct")?,
         depth: number("depth")?,
-    }))
+    }
+    .of_states())
 }
 
 fn report_trace(report: &Value) -> Result<(Vec<State>, Option<usize>)> {

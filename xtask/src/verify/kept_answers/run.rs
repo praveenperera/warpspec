@@ -13,8 +13,8 @@ use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, W
 use crate::util::{self, Waited};
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
-/// One run's limit
-pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
+/// One run's limit. What an unbounded search, as after `-continue`, would use in full
+pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
 const TLC_INT_OVERFLOW: &str = "Overflow when computing";

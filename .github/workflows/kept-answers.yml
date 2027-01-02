@@ -1,6 +1,6 @@
 # The previous release and this build on every model of results/kept-answers, against TLC's
-# recorded answers. A caller picks the scope: `engines` for a pull request, `full` at night and for
-# a release
+# recorded answers. A caller picks the scope: `engines` for a pull request, `full` at night and
+# `release` for a release
 
 name: Kept answers
 
@@ -11,7 +11,7 @@ on:
   workflow_call:
     inputs:
       scope:
-        description: engines or full
+        description: engines, full or release
         type: string
         required: true
       runner:
