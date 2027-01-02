@@ -1057,3 +1057,232 @@ fn local_integers_shadowing_tlc_trace_dependency_is_refused() {
         );
     }
 }
+
+#[test]
+fn bundled_modules_load_without_lib_and_local_module_wins() {
+    let beh = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let bundled = "---- MODULE Main ----\nEXTENDS Naturals, FiniteSetsExt, Functions, DyadicRationals, TLCExt\nASSUME Max({1, 3}) = 3\nASSUME Half(One) = [num |-> 1, den |-> 2]\nASSUME TLCNoOp(2) = 2\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+    let own_main = "---- MODULE Main ----\nEXTENDS Functions\nASSUME Marker = 7\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+    let own_functions = "---- MODULE Functions ----\nMarker == 7\n====\n";
+    let missing = "---- MODULE Main ----\nEXTENDS NoSuchModule\nASSUME TRUE\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+
+    for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (p, c) = write_spec(dir.path(), "Main", bundled, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "bundled on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "bundled on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "bundled on {backend}: {v}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("Functions.tla"), own_functions).unwrap();
+        let (p, c) = write_spec(dir.path(), "Main", own_main, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "local Functions on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "local Functions on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "local Functions on {backend}: {v}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (p, c) = write_spec(dir.path(), "Main", missing, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(150), "missing module on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "spec", "missing on {backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("cannot find source file for module NoSuchModule"),
+            "missing on {backend}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn local_standard_and_proof_copy_refusals_and_layout_copies() {
+    let tlc_mod = modified("TLC", "PrintT(out) == TRUE", "PrintT(out) == FALSE");
+    let tlc_main = "---- MODULE Counter ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x <= 3\n====\n";
+    let natind_main = "---- MODULE Counter ----\nEXTENDS Naturals, NaturalsInduction\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x <= 3\n====\n";
+    let helper = "---- MODULE Helper ----\nASSUME FALSE\n====\n";
+    let refused: &[(&str, &str, &str, &str)] = &[
+        (
+            "TLC",
+            &tlc_mod,
+            tlc_main,
+            "local copy of standard module TLC differs from the built-in one",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nAXIOM FALSE\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS contains an ASSUME",
+        ),
+        (
+            "NaturalsInduction",
+            "---- MODULE NaturalsInduction ----\nASSUME FALSE\n====\n",
+            natind_main,
+            "local proof module NaturalsInduction contains an ASSUME",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nLen(s) == 999\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS defines Len, which shadows an operator the generator evaluates itself",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nINSTANCE Helper\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS contains an INSTANCE, which the generator skips",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nH == INSTANCE Helper\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS contains an INSTANCE",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nEXTENDS Helper\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS EXTENDS Helper, which the generator skips",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\n---- MODULE Inner ----\nASSUME FALSE\n====\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS contains a nested module, which the generator skips",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nCONSTANT C\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS declares C, which the generator skips",
+        ),
+        (
+            "TLAPS",
+            "---- MODULE TLAPS ----\nVARIABLE y\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS declares y",
+        ),
+    ];
+
+    for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
+        for &(module, text, tla, reason) in refused {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("Helper.tla"), helper).unwrap();
+            std::fs::write(dir.path().join(format!("{module}.tla")), text).unwrap();
+            let (code, v) = check(dir.path(), tla, backend);
+            assert_refused(module, (code, v), reason, backend);
+        }
+    }
+
+    let naturals = warpspec_syntax::standard_source("Naturals").expect("built-in Naturals");
+    let tlaps_builtin = warpspec_modules::source("TLAPS").expect("built-in TLAPS");
+    let accepted = [
+        ("Naturals", naturals.replace('\n', "\r\n"), COUNTER),
+        ("Naturals", naturals.replacen('\n', " \n", 1), COUNTER),
+        ("TLAPS", tlaps_builtin.to_string(), COUNTER_TLAPS),
+    ];
+    for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
+        for (module, text, tla) in &accepted {
+            let (code, v) = beside(module, text, tla, backend);
+            assert_eq!(code, Some(0), "{module} layout copy on {backend}: {v}");
+            assert_eq!(v["result"], "ok", "{module} layout copy on {backend}: {v}");
+            assert_eq!(
+                counts(&v),
+                (4, 4, 4),
+                "{module} layout copy on {backend}: {v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_module_parameters_locals_and_standard_name_stay_apart() {
+    let beh = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let leaf = "---- MODULE Leaf ----\nEXTENDS Naturals\nCONSTANTS a, b, C\nValue == a + C\n====\n";
+    let middle = "---- MODULE Middle ----\nCONSTANT C\nP(a, b) == INSTANCE Leaf\nOuter == P(2, 3)!Value\n====\n";
+    let param_ok = "---- MODULE Main ----\nVARIABLE x\nP(a) == INSTANCE Middle WITH C <- a\nASSUME P(1)!Outer = 3\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+    let param_bad = "---- MODULE Main ----\nVARIABLE x\nP(a) == INSTANCE Middle WITH C <- a\nASSUME P(1)!Outer = 4\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+    let mod_a =
+        "---- MODULE A ----\nLOCAL C == 1\n---- MODULE Inner ----\nValue == C\n====\n====\n";
+    let nested_local = "---- MODULE Main ----\nEXTENDS A\nVARIABLE x\nC == 2\nI == INSTANCE Inner\nASSUME I!Value = 1\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+    let nested_nat = "---- MODULE Main ----\n---- MODULE Naturals ----\nNat == {42}\n====\nINSTANCE Naturals\nVARIABLE x\nASSUME 42 \\in Nat\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+
+    for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("Leaf.tla"), leaf).unwrap();
+        std::fs::write(dir.path().join("Middle.tla"), middle).unwrap();
+        let (p, c) = write_spec(dir.path(), "Main", param_ok, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "nestedparam ok on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "nestedparam ok on {backend}: {v}");
+
+        let (p, c) = write_spec(dir.path(), "Main", param_bad, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(10), "nestedparam bad on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "assumption",
+            "nestedparam bad on {backend}: {v}"
+        );
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("Assumption line 4, col 8 to line 4, col 21 of module Main is false"),
+            "nestedparam bad on {backend}: {msg}"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("A.tla"), mod_a).unwrap();
+        let (p, c) = write_spec(dir.path(), "Main", nested_local, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "nestedlocal on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "nestedlocal on {backend}: {v}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (p, c) = write_spec(dir.path(), "Main", nested_nat, beh);
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(150), "nestednat default on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "spec",
+            "nestednat default on {backend}: {v}"
+        );
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("Multiply-defined module 'Naturals'"),
+            "nestednat default on {backend}: {msg}"
+        );
+
+        let tlc_backend = if backend == crate::harness::AUTO_COLD {
+            "auto"
+        } else {
+            backend
+        };
+        let tlc_out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+            .env("WARPSPEC_CPU_BACKEND", tlc_backend)
+            .env("WARPSPEC_NO_GPU", "1")
+            .args([
+                "tlc",
+                "-workers",
+                "1",
+                "-noGenerateSpecTE",
+                "-config",
+                arg(&c),
+                arg(&p),
+            ])
+            .output()
+            .expect("run warpspec tlc -noGenerateSpecTE");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&tlc_out.stdout),
+            String::from_utf8_lossy(&tlc_out.stderr)
+        );
+        assert_eq!(
+            tlc_out.status.code(),
+            Some(1),
+            "nestednat -noGenerateSpecTE on {tlc_backend}: {text}"
+        );
+        assert!(
+            text.contains("a nested module is named Naturals"),
+            "nestednat -noGenerateSpecTE on {tlc_backend}: {text}"
+        );
+    }
+}

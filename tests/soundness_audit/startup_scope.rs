@@ -1234,3 +1234,294 @@ fn check_kept(backend: &str, tla: &str) -> (Option<i32>, serde_json::Value) {
     ]);
     (out.status.code(), json(&out))
 }
+
+#[test]
+fn local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc() {
+    type MultiCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, Option<&'a str>);
+    let beh = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let body = "\nVARIABLE x\nInit == x = 0\nNext == x' = x";
+    let cases: &[MultiCase] = &[
+        (
+            "with",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nStep == 5\nINSTANCE Sub WITH c <- Step\nASSUME Val = 6 /\\ Step = 5",
+                ),
+                (
+                    "Sub",
+                    "EXTENDS Naturals\nCONSTANT c\nLOCAL Step == 1\nVal == c + Step",
+                ),
+            ],
+            "",
+            None,
+        ),
+        (
+            "binder",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals, Mid\nStep(n) == n + 1\nASSUME Bump(1) = 3 /\\ Step(1) = 2",
+                ),
+                (
+                    "Mid",
+                    "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nINSTANCE Lib\nBump(n) == Step(n)",
+                ),
+                ("Lib", "Any == \\E Step \\in {1} : Step = 1"),
+            ],
+            "",
+            None,
+        ),
+        (
+            "bags_sum",
+            &[(
+                "Main",
+                "EXTENDS Naturals, Bags\nSum(a, b) == a + b\nASSUME Sum(1, 2) = 3 /\\ BagCardinality(SetToBag({1, 2, 3})) = 3",
+            )],
+            "",
+            None,
+        ),
+        (
+            "scopedcfg",
+            &[
+                ("Main", "EXTENDS Naturals, Lib\nCap == 4\nASSUME Use = 4"),
+                (
+                    "Lib",
+                    "EXTENDS Naturals\nLOCAL Cap == 6\nLimit == 3\nUse == Limit + 0 * Cap",
+                ),
+            ],
+            "CONSTANT Limit <- [Lib] Cap\n",
+            None,
+        ),
+        (
+            "scopedvalue",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Other\nINSTANCE Lib\nPick == 9\nASSUME Read = 2 /\\ Pick = 9 /\\ OtherPick = 3",
+                ),
+                ("Lib", "LOCAL Pick == 1\nRead == Pick"),
+                ("Other", "LOCAL Pick == 3\nOtherPick == Pick"),
+            ],
+            "CONSTANT Pick = [Lib]2\n",
+            None,
+        ),
+        (
+            "scopedtwo",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Global\nINSTANCE A\nINSTANCE B\nASSUME ReadA = 1 /\\ ReadB = 3 /\\ Other = 9",
+                ),
+                ("Global", "Pick == 9\nOther == 7"),
+                ("A", "LOCAL Pick == 1\nReadA == Pick"),
+                ("B", "LOCAL Pick == 2\nReadB == Pick"),
+            ],
+            "CONSTANT Pick = [B]3\nCONSTANT Other <- [Global] Pick\n",
+            None,
+        ),
+        (
+            "withconstant",
+            &[
+                ("Main", "INSTANCE Mid WITH Pick <- 5\nASSUME Read = 1"),
+                ("Mid", "CONSTANT Pick\nINSTANCE Inner\nMidRead == Pick"),
+                ("Inner", "LOCAL Pick == 1\nRead == Pick"),
+            ],
+            "",
+            None,
+        ),
+        (
+            "scopedalike",
+            &[
+                (
+                    "Main",
+                    "INSTANCE A\nINSTANCE B\nASSUME ReadA = 1 /\\ ReadB = 3",
+                ),
+                ("A", "LOCAL Pick == 1\nReadA == Pick"),
+                ("B", "LOCAL Pick == 1\nReadB == Pick"),
+            ],
+            "CONSTANT Pick = [B]3\n",
+            None,
+        ),
+        (
+            "twice",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nINSTANCE Lib\nStep(n) == n + 1\nASSUME Step(1) = 2",
+                ),
+                ("Lib", "EXTENDS Naturals\nStep(n) == n + 2"),
+            ],
+            "",
+            Some("Operator Step already defined or declared"),
+        ),
+    ];
+
+    for &(name, files, extra_cfg, spec_err) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for &(module, src) in files {
+            let full = if module == "Main" {
+                format!("---- MODULE {module} ----\n{src}{body}\n====\n")
+            } else {
+                format!("---- MODULE {module} ----\n{src}\n====\n")
+            };
+            std::fs::write(dir.path().join(format!("{module}.tla")), full).unwrap();
+        }
+        let cfg = format!("{extra_cfg}{beh}");
+        let spec = dir.path().join("Main.tla");
+        let conf = dir.path().join("Main.cfg");
+        std::fs::write(&conf, cfg).unwrap();
+
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            match spec_err {
+                None => {
+                    assert_eq!(code, Some(0), "{name} on {backend}: {v}");
+                    assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+                    assert_eq!(counts(&v), (1, 2, 1), "{name} on {backend}: {v}");
+                }
+                Some(want) => {
+                    assert_eq!(code, Some(150), "{name} on {backend}: {v}");
+                    assert_eq!(v["error"]["kind"], "spec", "{name} on {backend}: {v}");
+                    let msg = v["error"]["message"].as_str().expect("error message");
+                    assert!(msg.contains(want), "{name} on {backend}: {msg}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_local_definitions_and_non_set_function_domains_match_tlc() {
+    let cases: &[(&str, &[(&str, &str)], i32, &str, &str)] = &[
+        (
+            "localreduce",
+            &[(
+                "Main",
+                "EXTENDS Naturals, DyadicRationals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nReduce(r) == [num |-> 0, den |-> 1]\nInv == Half(One) = Zero",
+            )],
+            151,
+            "config",
+            "The invariant of Inv is equal to FALSE",
+        ),
+        (
+            "identity",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals, Lib\nVARIABLE x\nInit == x = 0\nNext == x' = x\nF(z) == 10\nInv == Value = 10",
+                ),
+                (
+                    "Lib",
+                    "LOCAL F(z) == 7\nLOCAL I == INSTANCE Base WITH F <- F\nValue == I!FromBase(0)",
+                ),
+                ("Base", "CONSTANT F(_)\nFromBase(n) == F(n)"),
+            ],
+            151,
+            "config",
+            "The invariant of Inv is equal to FALSE",
+        ),
+        (
+            "domain",
+            &[(
+                "Main",
+                "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == ~([i \\in {1} |-> 1] \\in [x -> {1}])",
+            )],
+            75,
+            "evaluation",
+            "Attempted to check equality of integer 0 with set {1}",
+        ),
+    ];
+
+    for &(name, files, exit, kind, want) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for &(module, src) in files {
+            std::fs::write(
+                dir.path().join(format!("{module}.tla")),
+                format!("---- MODULE {module} ----\n{src}\n====\n"),
+            )
+            .unwrap();
+        }
+        let spec = dir.path().join("Main.tla");
+        let conf = dir.path().join("Main.cfg");
+        std::fs::write(&conf, INV_CFG).unwrap();
+
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(exit), "{name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{name} on {backend}: {v}");
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(msg.contains(want), "{name} on {backend}: {msg}");
+        }
+    }
+}
+
+#[test]
+fn parameterized_instance_false_assumes_match_tlc() {
+    let body = "\nVARIABLE x\nInit == x = 0\nNext == x' = x";
+    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+        (
+            "opsubst",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nF(v) == v + 1\nInc(v) == v + 2\nP(k) == INSTANCE N WITH F <- Inc\nASSUME P(1)!Get = 2",
+                ),
+                ("N", "CONSTANTS k, F(_)\nGet == F(k)"),
+            ],
+            "Assumption line 6, col 8 to line 6, col 19 of module Main is false",
+        ),
+        (
+            "local",
+            &[
+                ("Main", "P(k) == INSTANCE Child\nASSUME P(0)!Value = 2"),
+                (
+                    "Parent",
+                    "EXTENDS Naturals\nCONSTANT k\nLOCAL Scale(v) == v + 1\nValue == Scale(k)",
+                ),
+                ("Child", "EXTENDS Parent, Naturals\nScale(v) == v + 2"),
+            ],
+            "Assumption line 3, col 8 to line 3, col 21 of module Main is false",
+        ),
+        (
+            "infix",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\na \\oplus b == a + b\nP(k) == INSTANCE N\nASSUME P(1)!Get = 3",
+                ),
+                (
+                    "N",
+                    "EXTENDS Naturals\nCONSTANT k\na \\oplus b == a * b\nGet == k \\oplus 2",
+                ),
+            ],
+            "Assumption line 5, col 8 to line 5, col 19 of module Main is false",
+        ),
+    ];
+
+    for &(name, files, want) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for &(module, src) in files {
+            let full = if module == "Main" {
+                format!("---- MODULE {module} ----\n{src}{body}\n====\n")
+            } else {
+                format!("---- MODULE {module} ----\n{src}\n====\n")
+            };
+            std::fs::write(dir.path().join(format!("{module}.tla")), full).unwrap();
+        }
+        let spec = dir.path().join("Main.tla");
+        let conf = dir.path().join("Main.cfg");
+        std::fs::write(&conf, NO_INV_CFG).unwrap();
+
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(10), "{name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "assumption", "{name} on {backend}: {v}");
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(msg.contains(want), "{name} on {backend}: {msg}");
+        }
+    }
+}
