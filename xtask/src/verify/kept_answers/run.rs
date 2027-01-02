@@ -9,12 +9,20 @@ use std::time::Duration;
 use color_eyre::eyre::Result;
 
 use super::answer::{self, Limit, Run};
+use super::gpu::{self, GpuBackend, Said};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
 use crate::util::{self, Waited};
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
 /// One run's limit. What an unbounded search, as after `-continue`, would use in full
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The limit of one question to the GPU compiler. The baseline evaluates the constants of a few
+/// models for more than a minute on a fast machine before it can say
+const GPU_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The slowest case v0.4.0 has an answer for takes it 7 minutes
+const BASELINE_GPU_TIMEOUT: Duration = Duration::from_secs(1200);
 
 /// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
 const TLC_INT_OVERFLOW: &str = "Overflow when computing";
@@ -127,6 +135,37 @@ pub(super) fn hermetic(cmd: &mut Command, dir: &Path) {
         .env("WARPSPEC_NO_GPU", "1");
 }
 
+/// Which GPU a binary is asked about
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AskGpu {
+    Named(GpuBackend),
+    /// The one it picks itself on this system, since the baseline cannot be told another
+    Hosts,
+}
+
+impl AskGpu {
+    pub fn backend(self) -> GpuBackend {
+        match self {
+            Self::Named(backend) => backend,
+            Self::Hosts => GpuBackend::HOST,
+        }
+    }
+
+    fn limit(self) -> Duration {
+        match self {
+            Self::Named(_) => GPU_TIMEOUT,
+            Self::Hosts => BASELINE_GPU_TIMEOUT,
+        }
+    }
+
+    fn flag(self) -> String {
+        match self {
+            Self::Named(backend) => format!("--gpu-report={}", backend.name()),
+            Self::Hosts => "--gpu-report".to_owned(),
+        }
+    }
+}
+
 /// A WarpSpec binary under test
 pub(super) struct Warpspec {
     pub bin: PathBuf,
@@ -144,6 +183,26 @@ impl Warpspec {
             self.capture(case, mode, Way::Checkpoint, &[], dir.path())?;
         }
         self.capture(case, mode, mode.way(), &[], dir.path())
+    }
+
+    /// Asks whether the GPU `asked` can check the case, without a GPU and without a search
+    pub fn gpu_report(&self, case: &Case, inputs: &Inputs, asked: AskGpu) -> Result<Said> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        inputs.write(dir)?;
+        let mut cmd = self.check(case, dir)?;
+        cmd.args([&asked.flag(), "--json"]);
+        let no_report = |detail| Said::NoReport { detail };
+        let out = match util::capture(&mut cmd, Some(asked.limit()))? {
+            Waited::TimedOut => return Ok(no_report("ran out of time".to_owned())),
+            Waited::Done(out) => out,
+        };
+        let Some(exit) = out.status.code() else {
+            return Ok(no_report(format!("ended by a signal: {}", out.status)));
+        };
+        let report = without_dir(&out.stdout, dir);
+        Ok(gpu::of_report(asked.backend(), exit, &report)
+            .unwrap_or_else(|e| no_report(format!("exit {exit}, {e:#}"))))
     }
 
     fn capture(
@@ -171,29 +230,37 @@ impl Warpspec {
     }
 
     fn command(&self, case: &Case, engine: Engine, way: Way, dir: &Path) -> Result<Command> {
-        let mut cmd = Command::new(&self.bin);
-        hermetic(&mut cmd, dir);
+        let mut cmd = self.check(case, dir)?;
         if engine == Engine::AutoUnprobed {
             cmd.env("WARPSPEC_TIER0", "off");
         }
+        cmd.args(["--cpu", "--json"]);
+        let threads = if way == Way::Table && !case.flags.one_worker {
+            "4"
+        } else {
+            "1"
+        };
+        cmd.args(["--threads", threads]);
+        cmd.args(["--cpu-backend", engine_flag(engine)]);
+        cmd.args(way_flags(way));
+        Ok(cmd)
+    }
+
+    /// `check` on the case in `dir`, with the flags it has in every mode
+    fn check(&self, case: &Case, dir: &Path) -> Result<Command> {
+        let mut cmd = Command::new(&self.bin);
+        hermetic(&mut cmd, dir);
         cmd.arg("check")
             .arg(format!("{}.tla", case.module()?))
-            .arg(format!("{}.cfg", case.cfg))
-            .args(["--cpu", "--json"]);
+            .arg(format!("{}.cfg", case.cfg));
         let Flags {
             tlc_ints,
             slots,
             int_bits,
             set_cap,
             no_auto_widen,
-            one_worker,
+            one_worker: _,
         } = case.flags;
-        let threads = if way == Way::Table && !one_worker {
-            "4"
-        } else {
-            "1"
-        };
-        cmd.args(["--threads", threads]);
         if tlc_ints {
             cmd.arg("--tlc-ints");
         }
@@ -212,8 +279,6 @@ impl Warpspec {
         let cache = dir.join("cache");
         fs::create_dir_all(&cache)?;
         cmd.arg("--cache-dir").arg(cache);
-        cmd.args(["--cpu-backend", engine_flag(engine)]);
-        cmd.args(way_flags(way));
         Ok(cmd)
     }
 }

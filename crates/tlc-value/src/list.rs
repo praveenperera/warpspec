@@ -25,6 +25,19 @@ pub trait Part {
     fn part_needs_fp(&self) -> bool {
         false
     }
+    /// Whether the part is itself a [`crate::Value::Misread`]
+    #[inline(always)]
+    fn part_misread(&self) -> bool {
+        false
+    }
+
+    /// Notes that the parts of `list` are looked into, where an answer may not rest on them
+    #[inline(always)]
+    fn look_into(_list: &List<Self>)
+    where
+        Self: Sized,
+    {
+    }
 }
 
 /// A shared, immutable list of parts: one allocation holding a header and the parts after
@@ -59,8 +72,10 @@ struct Header {
     model: Cell<Flag>,
     /// Whether any part holds an unlisted lazy value or lazy function, once computed.
     needs_fp: Cell<Flag>,
-    // a record literal made by the call-stack tool can be a key deep inside a function
-    record_source: Cell<bool>,
+    // a literal the call-stack tool made can be a part deep inside a function
+    sourced: Cell<Flag>,
+    /// Whether a part is a [`crate::Value::Misread`] itself
+    misread: Cell<bool>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -124,7 +139,8 @@ impl<T> List<T> {
                 len,
                 model: Cell::new(Flag::Unknown),
                 needs_fp: Cell::new(Flag::Unknown),
-                record_source: Cell::new(false),
+                sourced: Cell::new(Flag::Unknown),
+                misread: Cell::new(false),
             });
         }
         Some(ptr)
@@ -471,13 +487,35 @@ impl Hasher for Prehashed {
     }
 }
 impl<T> List<T> {
-    pub(crate) fn record_source(&self) -> &Cell<bool> {
-        &self.header().record_source
+    /// Whether the value TLC holds these parts in has a source, `None` where nothing told
+    pub(crate) fn sourced(&self) -> Option<bool> {
+        match self.header().sourced.get() {
+            Flag::Unknown => None,
+            Flag::No => Some(false),
+            Flag::Yes => Some(true),
+        }
+    }
+
+    pub(crate) fn set_sourced(&self, sourced: bool) {
+        let flag = if sourced { Flag::Yes } else { Flag::No };
+        self.header().sourced.set(flag);
     }
 
     /// The order TLC holds the parts in
+    #[inline]
     pub(crate) fn order(&self) -> &crate::order::Order {
         self.header().order.get()
+    }
+
+    /// Whether a part is a [`crate::Value::Misread`] itself, as [`Self::mark_misread`] said
+    #[inline]
+    pub(crate) fn holds_misread(&self) -> bool {
+        self.header().misread.get()
+    }
+
+    /// Notes that a part is a [`crate::Value::Misread`]
+    pub(crate) fn mark_misread(&self) {
+        self.header().misread.set(true);
     }
 
     /// This freshly built list, held in `order`

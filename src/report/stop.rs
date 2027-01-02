@@ -5,13 +5,13 @@
 use super::render::Unread;
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use crate::dispatch::{DeviceWork, Path};
 use crate::runner::rustc::NoCargo;
 use std::process::ExitCode;
 use warpspec_abi::{
     stop::StopKind,
     wire::{StopDisposition, StopTag},
 };
-use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{Postconditions, PrintLog, SpecError, Stop};
 use warpspec_syntax::cfg::ErrorKind;
 
@@ -44,10 +44,6 @@ pub(crate) enum StopCause<'a> {
         warned: &'a [String],
     },
     /// The value `name` left the compiled encoding
-    Encoding {
-        name: &'a str,
-        limit: EncodingLimit,
-    },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding(Option<warpspec_abi::TrapReason>),
     /// One of the `_POSSIBLE` predicates and POSTCONDITIONs stopped the check
@@ -88,9 +84,13 @@ pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
 impl Output {
     /// Reports a model compiled into the cache with no search run, which answers nothing about
     /// the spec
-    pub(crate) fn built(self) -> ExitCode {
+    pub(crate) fn built(mut self) -> ExitCode {
+        self.end_progress();
+        self.warn_of_cache();
         if self.json {
             println!("{}", super::draft::built(&self));
+        } else if let Some(what) = self.built_on_device() {
+            println!("Compiled the model; no search ran (--build-only).\nnote: {what}");
         } else {
             let kept = match &self.cache {
                 Some(_) => "",
@@ -99,6 +99,19 @@ impl Output {
             println!("Compiled the model; no search ran{kept} (--build-only).");
         }
         ExitCode::SUCCESS
+    }
+
+    /// What a build compiled for a GPU, where it did
+    fn built_on_device(&self) -> Option<&str> {
+        match &self.path.as_ref()?.path {
+            Path::Device(run) => match &run.work {
+                DeviceWork::Built(what) => Some(what),
+                DeviceWork::Ran(_) => None,
+            },
+            Path::Compiled(_) | Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_) => {
+                None
+            }
+        }
     }
 }
 
@@ -169,18 +182,6 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
     publish(output, tag, &message, output.hint, startup, cause)
 }
 
-pub(super) fn encoding(
-    output: &Output,
-    startup: &[Vec<String>],
-    name: &str,
-    limit: EncodingLimit,
-) -> ExitCode {
-    let tag = StopTag::Kind(StopKind::EncodingOverflow);
-    let message = format!("Encoding overflow: {name} {limit}");
-    let cause = StopCause::Encoding { name, limit };
-    publish(output, tag, &message, None, startup, cause)
-}
-
 pub(super) fn runner_encoding(
     output: &Output,
     startup: &[Vec<String>],
@@ -249,6 +250,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             warned,
         } => return shown(output, stop, prints, warned),
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
+        Stop::Output(_) => (StopTag::Kind(StopKind::Usage), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
             hint = Some("Check temporal formulas with PROPERTY.");
             (
@@ -260,7 +262,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopTag::Kind(StopKind::Tautology),
             StopCause::Tautology { warned },
         ),
-        Stop::Unsupported(_) => {
+        Stop::Unsupported(_) | Stop::NoBehavior => {
             let (tag, why) = unsupported(output);
             hint = why;
             (tag, StopCause::Other)
@@ -446,14 +448,6 @@ mod tests {
             let runs = [
                 Err(Stop::Fault("broken claim".into())),
                 Ok(Completion::RunnerFault("failed runner".into())),
-                Ok(Completion::Encoding {
-                    name: "x".into(),
-                    limit: EncodingLimit::Integer {
-                        source: warpspec_gen::pipeline::types::LimitSource::Requested,
-                        bits: 9,
-                        available: 8,
-                    },
-                }),
                 Ok(Completion::RunnerEncoding {
                     message: "a value left the JIT runner's encoding (capacity)".into(),
                     reason: Some(warpspec_abi::TrapReason::Capacity),

@@ -50,7 +50,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla
 ```
 
-The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
+The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to see what this machine can check on, without creating a cache.
 
 For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. The [install script](scripts/install.sh) installs the [agent skill](skills/warpspec/SKILL.md) when you pass `--skill-dir DIR`.
 
@@ -116,14 +116,14 @@ The GPU can check safety with `VIEW` or `SYMMETRY`. Temporal checks with either 
 ```bash
 warpspec check Spec.tla                              # check a spec
 warpspec check Spec.tla --gpu-report                 # report model eligibility and device availability
-warpspec check Spec.tla --build-only                 # compile for the CPU without searching
+warpspec check Spec.tla --build-only                 # compile without searching
 warpspec tlc -workers auto -config MC.cfg Spec.tla   # TLC-compatible CLI
 warpspec sany Spec.tla                               # parse and check without Java
 warpspec pcal -wf Spec.tla                           # translate PlusCal without Java
 warpspec conform Spec.tla Spec.cfg run.jsonl         # check a JSONL trace against a spec
 warpspec java -cp tla2tools.jar tlc2.TLC Spec.tla    # drop-in shim for java TLA+ scripts
 warpspec gen Spec.tla Spec.cfg Out.rs                # write a Rust model and its manifest
-warpspec cache status                                # inspect managed cache entries
+warpspec cache status                                # the cache's size by area and its limit
 warpspec upgrade                                     # update to the latest release
 ```
 
@@ -147,7 +147,7 @@ See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, pl
 
 A set can have more than 64 members. A sparse set such as `{1, 1000000}` stores the two members in TLC order. A filter can reduce a larger temporary before storage. For example, `--set-cap 2` lets the compiled search keep a sparse set of two members. The compiler uses proven bounds to size the state. If no bound is known, a candidate that exceeds the sparse set capacity stops the compiled search even if a constraint would discard it.
 
-Use `--no-auto-widen` to limit the compiled layout. A proven bound above an explicit `--int-bits`, `--seq-words` or `--set-cap` limit stops the check with `encoding_overflow`. If a default capacity is too small, automatic selection uses the interpreter and preserves startup effects. A forced compiled search or a search with `--compact` or `--spill` stops instead.
+The `--int-bits`, `--seq-words` and `--set-cap` options set the room of variables with no proven bound. A proven bound always keeps the room it needs, with or without `--no-auto-widen`. If a value exceeds the selected room, automatic selection uses the interpreter and preserves startup effects. A forced compiled search or a search with `--compact` or `--spill` stops with `encoding_overflow`.
 
 Compiled checks need a finite storage layout for each variable. The compiler can infer it from a `TypeOK`-style invariant or from `Init` and `Next`. If it cannot, automatic selection can use the interpreter. Checkpointing, coverage, and TLC runtime operators run on the CPU.
 

@@ -42,6 +42,15 @@ fn check_text(dir: &TempDir) -> Command {
     cmd
 }
 
+fn tlc(dir: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.current_dir(dir.path())
+        .args(["tlc", "-workers", "1", "Ring"])
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CACHE_DIR");
+    cmd
+}
+
 /// A cold automatic check races tier 0 against the JIT, so either may answer it. A named
 /// engine must answer itself
 fn assert_answered_by(report: &Value, engine: &str) {
@@ -206,16 +215,7 @@ fn tlc_continues_in_occurrence_order_and_exits_zero() {
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
-        &["--simulate", "--diff-trace"][..],
-        &["--simulate", "--dump-trace-json", "x.json"],
-        &["--gpu", "--simulate", "--diff-trace"],
-        &["--gpu", "--simulate", "--dump-trace-json", "x.json"],
-        &["--gpu", "--simulate", "--dump-trace-tla", "Trace.tla"],
-        &["--gpu", "--generate", "--diff-trace"],
-        &["--gpu", "--generate", "--dump-trace-json", "x.json"],
-        &["--gpu", "--generate", "--dump-trace-tla", "Trace.tla"],
-        &["--build-only", "--simulate"],
-        &["--build-only", "--gpu"],
+        &["--build-only", "--cpu", "--simulate"][..],
         &["--build-only", "--cpu-backend", "interp"],
     ] {
         let r = run(check(&dir).args(flags), 1);
@@ -311,13 +311,14 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
             ]),
             (8, 18),
         ),
-        // the first state that fails ends the graph, the counts and the totals
+        // the first state that fails ends the graph and the totals. TLC then counts Init and the
+        // steps to it again, twice
         (
             "Two",
             12,
             json!([
-                ["Init", 2, 2],
-                ["Add", 2, 2],
+                ["Init", 4, 4],
+                ["Add", 2, 6],
                 ["Swap", 0, 0],
                 ["Never", 0, 0]
             ]),
@@ -333,7 +334,7 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                     check(&dir).args(["--cpu-backend", cpu, "--coverage", flag, "out"]),
                     code,
                 );
-                let expected = if cpu == "auto" { "interp" } else { cpu };
+                let expected = if cpu == "auto" { "jit" } else { cpu };
                 assert_eq!(r["cpu_backend"], expected, "{r}");
                 let row = |a: &Value| json!([a["action"], a["distinct"], a["generated"]]);
                 let got: Vec<_> = r["coverage"].as_array().unwrap().iter().map(row).collect();
@@ -344,13 +345,10 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                 );
                 let pruned = r["coverage_constraint_pruned"].as_u64().unwrap();
                 assert_eq!(pruned, if code == 0 { 2 } else { 0 }, "{cpu}: {r}");
-                let sum = |k: &str| {
-                    let rows = r["coverage"].as_array().unwrap().iter();
-                    rows.map(|a| a[k].as_u64().unwrap()).sum::<u64>()
-                };
                 let totals = harness::closing(&r);
-                assert_eq!(totals["distinct"], sum("distinct"), "{cpu}: {r}");
-                assert_eq!(totals["generated"], sum("generated"), "{cpu}: {r}");
+                let totals = json!([totals["distinct"], totals["generated"]]);
+                let counted = if code == 0 { [8, 22] } else { [4, 4] };
+                assert_eq!(totals, json!(counted), "{cpu}: {r}");
                 let holds = if key == "dump_dot" {
                     json!({"path":"out","nodes":graph.0,"edges":graph.1})
                 } else {
@@ -372,6 +370,86 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
         assert!(states.starts_with("State 1:\n/\\ x = 0\n/\\ y = 0\n\nState 2:\n"));
         assert!(states.contains(&format!("\nState {}:\n", graph.0)));
         assert!(!states.contains(&format!("\nState {}:\n", graph.0 + 1)));
+    }
+}
+
+/// A dump shows a set TLC prints by its definition so wherever the interpreter may run, which
+/// for `SUBSET S` is a large one. A set that is none of those leaves the check on the JIT
+#[test]
+fn a_dump_keeps_the_notation_of_a_described_set() {
+    for (set, backend, shown, listed) in [
+        ("0..x", "interp", "s = 0..1", "s = {0, 1}"),
+        ("SUBSET {x}", "interp", "s = {{}, {1}}", "s = {{}, {1}}"),
+        (
+            "SUBSET (0..11)",
+            "interp",
+            "s = SUBSET (0..11)",
+            "s = {{}, {0}, {1}, {2}",
+        ),
+        ("{x, x + 2}", "jit", "s = {1, 3}", "s = {1, 3}"),
+    ] {
+        let dir = model();
+        let module = format!(
+            "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = {{}}\n\
+             Next == x < 3 /\\ x' = x + 1 /\\ s' = {set}\n====\n"
+        );
+        fs::write(dir.path().join("Ring.tla"), module).unwrap();
+        for flag in ["--dump-states", "--dump-dot"] {
+            let written = |cpu: &str, ran: &str| {
+                let args = ["--no-deadlock", "--cpu-backend", cpu, flag, "out"];
+                let r = run(check(&dir).args(args), 0);
+                assert_eq!(r["cpu_backend"], ran, "{set} {cpu}: {r}");
+                assert_eq!(r["stats"]["distinct"], 4, "{set} {cpu}: {r}");
+                fs::read_to_string(dir.path().join("out")).unwrap()
+            };
+            let interp = written("interp", "interp");
+            assert!(interp.contains(shown), "{set}: {interp}");
+            assert_eq!(written("auto", backend), interp, "{set}");
+            let jit = written("jit", "jit");
+            assert!(jit.contains(listed), "{set}: {jit}");
+        }
+        // coverage writes no state, so no notation is lost
+        let r = run(
+            check(&dir).args(["--no-deadlock", "--cpu", "--coverage"]),
+            0,
+        );
+        assert_eq!(r["cpu_backend"], "jit", "{set}: {r}");
+    }
+}
+
+/// A row past the one a check ends at is never built where the model keeps an arena: the
+/// successors of `{0, 1, 2}` here include one the JIT declines, and TLC stops before them
+#[test]
+fn a_row_past_the_violation_costs_an_arena_model_no_answer() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        "---- MODULE Ring ----
+EXTENDS Integers, FiniteSets
+VARIABLE f
+Init == f \\in {[i \\in 0..n |-> 0] : n \\in 0..3}
+Same == f' = [k \\in DOMAIN f \\cup {4} |-> 0]
+Mixed == Cardinality(DOMAIN f) >= 3 /\\ f' = [k \\in DOMAIN f \\cup {\"a\"} |-> 0]
+Next == Same \\/ Mixed
+Inv == DOMAIN f # {0, 1, 4}
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        for graph in [&["--coverage"][..], &["--dump-dot", "out"]] {
+            let args = ["--cpu-backend", "jit", "--threads", threads];
+            let r = run(check(&dir).args(args).args(graph), 12);
+            assert_eq!(r["violation"]["property"], "Inv", "{threads}: {r}");
+            let totals = harness::closing(&r);
+            assert_eq!(totals["generated"], 6, "{threads}: {r}");
+            assert_eq!(totals["distinct"], 6, "{threads}: {r}");
+        }
     }
 }
 
@@ -838,8 +916,8 @@ Post == PrintT(Total)
     }
 }
 
-/// Only threads the user asked for keep a check off the GPU: the default leaves it a
-/// candidate, and still fills the cores of a check that falls back to the CPU
+/// No count of threads keeps a check off the GPU, and the default still fills the cores of a
+/// check that falls back to the CPU
 #[test]
 fn default_threads_leave_the_gpu_a_candidate() {
     let cores = std::thread::available_parallelism().unwrap().get();
@@ -847,7 +925,7 @@ fn default_threads_leave_the_gpu_a_candidate() {
     let off_gpu =
         |args: &[&str], code| run(check(&dir).args(args).env("WARPSPEC_NO_GPU", "1"), code);
     let named = |blocker: &Value| blocker["subject"]["name"].clone();
-    for (flags, eligible) in [(&[][..], true), (&["--threads", "2"], false)] {
+    for flags in [&[][..], &["--threads", "1"], &["--threads", "2"]] {
         let out = check(&dir)
             .arg("--gpu-report")
             .args(flags)
@@ -856,36 +934,23 @@ fn default_threads_leave_the_gpu_a_candidate() {
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["eligible"], eligible, "{flags:?}: {report}");
-        let blockers: Vec<_> = report["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(named)
-            .collect();
-        assert_eq!(
-            blockers,
-            flags.first().into_iter().copied().collect::<Vec<_>>()
-        );
+        assert_eq!(report["eligible"], true, "{flags:?}: {report}");
+        assert_eq!(report["blockers"], json!([]), "{flags:?}: {report}");
     }
 
-    // with no device, the machine is what stops a default --gpu check
-    for (flags, blocker) in [
-        (&["--gpu"][..], "WARPSPEC_NO_GPU"),
-        (&["--gpu", "--threads", "2"], "--threads"),
-    ] {
+    // with no device, the machine is what stops a --gpu check
+    for flags in [&["--gpu"][..], &["--gpu", "--threads", "2"]] {
         let r = off_gpu(flags, 1);
         assert_eq!(r["result"], "stopped", "{r}");
-        assert_eq!(named(&r["gpu_ineligible"]["blockers"][0]), blocker, "{r}");
+        let blocker = named(&r["gpu_ineligible"]["blockers"][0]);
+        assert_eq!(blocker, "WARPSPEC_NO_GPU", "{r}");
         assert!(r["stats"].is_null(), "{r}");
     }
-    for (flags, blocker, threads) in [
-        (&[][..], "WARPSPEC_NO_GPU", cores),
-        (&["--threads", "2"], "--threads", 2),
-    ] {
+    for (flags, threads) in [(&[][..], cores), (&["--threads", "2"], 2)] {
         let r = off_gpu(flags, 0);
         assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback", "{r}");
-        assert_eq!(named(&r["gpu_ineligible"]["blockers"][0]), blocker, "{r}");
+        let blocker = named(&r["gpu_ineligible"]["blockers"][0]);
+        assert_eq!(blocker, "WARPSPEC_NO_GPU", "{r}");
         assert_eq!(r["backend"], "cpu", "{r}");
         assert_eq!(r["threads"], threads, "{r}");
         assert_eq!(r["stats"]["generated"], 4, "{r}");
@@ -908,30 +973,42 @@ fn default_threads_leave_the_gpu_a_candidate() {
 #[test]
 fn cpu_storage_and_depth_are_resolved_before_device_selection() {
     let dir = model();
-    for flags in [
-        &["--compact", "2^10"][..],
-        &["--compact", "2^10", "--slots", "1"],
-        &["--spill", "spill"],
-        &["--spill", "spill", "--spill-ram", "0"],
-        &["--auto-ram", "0"],
-        &["--fp128"],
-        &["--no-dense-bitmap"],
-        &["--dfid", "4"],
-        &["--slots", "2^6"],
-        &["--frontier", "1"],
-        &["--threads", "2"],
+    let off_gpu = |args: &[&str]| {
+        let mut cmd = check(&dir);
+        cmd.env("WARPSPEC_NO_GPU", "1").args(args);
+        cmd
+    };
+    // the flags both devices take reach the machine's GPU, and those of the CPU search alone
+    // are refused before it
+    for (flags, on_gpu) in [
+        (&["--compact", "2^10"][..], true),
+        (&["--compact", "2^10", "--slots", "1"], true),
+        (&["--spill", "spill"], false),
+        (&["--spill", "spill", "--spill-ram", "0"], false),
+        (&["--auto-ram", "0"], false),
+        (&["--fp128"], false),
+        (&["--no-dense-bitmap"], true),
+        (&["--dfid", "4"], false),
+        (&["--slots", "2^6"], true),
+        (&["--frontier", "1"], true),
+        (&["--threads", "2"], true),
     ] {
-        let refused = run(check(&dir).args(flags).arg("--gpu"), 1);
+        let refused = run(off_gpu(flags).arg("--gpu"), 1);
         assert_eq!(refused["gpu_ineligible"]["outcome"], "refused", "{refused}");
-        assert_eq!(refused["gpu_ineligible"]["blockers"][0]["kind"], "mode");
-        assert_eq!(
-            refused["gpu_ineligible"]["blockers"][0]["subject"]["name"],
-            flags[0]
-        );
-        assert_eq!(refused["error"]["reason"], "unsupported");
+        let blocker = &refused["gpu_ineligible"]["blockers"][0];
+        let (kind, subject) = match on_gpu {
+            true => ("device", "WARPSPEC_NO_GPU"),
+            false => ("mode", flags[0]),
+        };
+        assert_eq!(blocker["kind"], kind, "{refused}");
+        assert_eq!(blocker["subject"]["name"], subject, "{refused}");
+        match on_gpu {
+            true => assert_eq!(refused["error"]["kind"], "gpu_unavailable"),
+            false => assert_eq!(refused["error"]["reason"], "unsupported"),
+        }
         assert!(refused["stats"].is_null());
         for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
-            let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
+            let r = run(off_gpu(flags).args(["--cpu-backend", cpu]), 0);
             assert_answered_by(&r, cpu);
             if cpu == "auto" {
                 assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback");
@@ -1213,8 +1290,9 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
 fn a_cfg_that_reads_only_once_keeps_its_refusals() {
     use std::{io::Write, process::Stdio};
     let dir = model();
-    let spec = "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
-                Next == x' = (x + 1) % 3\nShown == [y |-> x]\nSeen == x\n====\n";
+    let spec = "---- MODULE Ring ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+                Next == x' = (x + 1) % 3\nShown == [y |-> TLCGet(\"distinct\")]\nSeen == x\n\
+                ====\n";
     fs::write(dir.path().join("Ring.tla"), spec).unwrap();
     let base = "INIT Init\nNEXT Next\n";
     let piped = |cfg: &str, args: &[&str], code| {
@@ -1229,12 +1307,12 @@ fn a_cfg_that_reads_only_once_keeps_its_refusals() {
         assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let dot = ["--dump-dot", "graph.dot"];
+    let dot = ["--cpu-backend", "jit", "--dump-dot", "graph.dot"];
     let cases = [
         (
             "ALIAS Shown\n",
             &dot[..],
-            "a DOT state graph under the cfg's ALIAS is not supported",
+            "the cfg's ALIAS labels each node of a DOT state graph",
         ),
         (
             "VIEW Seen\n",
@@ -1318,20 +1396,76 @@ fn environment_policies_cannot_be_silently_ignored() {
     );
     assert_eq!(cpu_run["result"], "ok");
 
-    // invalid values fail as usage errors (exit 1)
-    for key in [
-        "WARPSPEC_CACHE_MAX",
-        "WARPSPEC_CODE_CACHE_MAX",
-        "WARPSPEC_LIVE_SPILL_RAM",
-        "WARPSPEC_CUDA_BACKEND",
+    // a value a setting cannot read leaves the default, and a note names both
+    for (key, value) in [
+        ("WARPSPEC_CACHE_MAX", "5Q"),
+        ("WARPSPEC_CODE_CACHE_MAX", "5Q"),
+        ("WARPSPEC_LIVE_SPILL_RAM", "5Q"),
+        ("WARPSPEC_CUDA_BACKEND", "oxide"),
+        ("WARPSPEC_TIER0", "maybe"),
+        ("WARPSPEC_TIER0_RACE", "maybe"),
+        ("WARPSPEC_TIER0_MAX_MS", "-1"),
+        ("WARPSPEC_TIER0_MAX_STATES", "many"),
+        ("WARPSPEC_COMPILE_MAX_MS", "1s"),
+        ("WARPSPEC_PROGRESS_INTERVAL", "0"),
     ] {
-        let r = run(check(&dir).env(key, "bad"), 1);
+        let named = |text: &str| text.contains(key) && text.contains(&format!("{value:?}"));
+        let r = run(check(&dir).env(key, value), 0);
+        assert_eq!(r["result"], "ok", "{key}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{key}: {r}");
+        let notes = r["notes"].as_array().unwrap().iter();
+        let notes = notes.filter(|n| n.as_str().is_some_and(&named)).count();
+        assert_eq!(notes, 1, "{key}: {r}");
+
+        let out = tlc(&dir).env(key, value).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{key}: {out:?}");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        // `warpspec tlc` reads no CUDA compiler
+        let expected = usize::from(key != "WARPSPEC_CUDA_BACKEND");
+        assert_eq!(
+            stderr.lines().filter(|l| named(l)).count(),
+            expected,
+            "{stderr}"
+        );
+        assert!(!stdout.contains(key), "{stdout}");
+    }
+    // where a value chooses the engine, no default stands in for it
+    for (flag, key) in [
+        (None, "WARPSPEC_CPU_BACKEND"),
+        (Some("--gpu"), "WARPSPEC_CUDA_BACKEND"),
+    ] {
+        let r = run(check(&dir).args(flag).env(key, "bad"), 1);
         assert_eq!(r["result"], "stopped", "{key}: {r}");
         assert_eq!(r["error"]["kind"], "usage", "{key}: {r}");
         assert!(
             r["error"]["message"].as_str().unwrap().contains(key),
             "{key}: {r}"
         );
+    }
+}
+
+/// 0.4.0 ran each search in a child process under `WARPSPEC_ISOLATE_RUNNER=1`. Searches run
+/// inside warpspec now, so the check says once that the variable does nothing
+#[test]
+fn the_retired_isolation_setting_is_named_once() {
+    let dir = model();
+    for value in ["1", "0"] {
+        let named = |text: &str| text.matches("WARPSPEC_ISOLATE_RUNNER").count();
+        let set = |cmd: &mut Command| {
+            cmd.env("WARPSPEC_ISOLATE_RUNNER", value);
+            cmd.output().unwrap()
+        };
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let out = set(&mut check(&dir));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(named(&text(&out.stdout)), 1, "{out:?}");
+        let out = set(&mut tlc(&dir));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(named(&text(&out.stderr)), 1, "{out:?}");
+        assert_eq!(named(&text(&out.stdout)), 0, "{out:?}");
     }
 }
 

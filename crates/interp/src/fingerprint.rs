@@ -122,6 +122,14 @@ impl StateKey {
     }
 }
 
+/// `TLCState.deepNormalize()`: sorts what every value of a state holds, in place
+pub(crate) fn normalize<'v>(
+    mut values: impl Iterator<Item = &'v Value>,
+    budget: Budget<'_>,
+) -> R<()> {
+    values.try_for_each(|v| order::settle(v.clone(), budget).map(drop))
+}
+
 /// Fingerprints state `t`, at TLC level `level`, as TLC does to a state it reaches: the key
 /// it is told apart by and the state TLC keeps, raising TLC's error where fingerprinting
 /// fails. `perms` are the SYMMETRY's permutations
@@ -137,9 +145,7 @@ pub(crate) fn state_key<'p>(
     // not, which raises where its members do not compare
     t.values().try_for_each(|v| unsorted(v, budget))?;
     if let Some(view) = &prog.plan.view {
-        for v in t.values() {
-            order::settle(v.clone(), budget)?;
-        }
+        normalize(t.values(), budget)?;
         if perms.is_empty() {
             let _level = m.at_level(level);
             return Ok(StateKey {
@@ -185,8 +191,8 @@ pub(crate) fn state_key<'p>(
     if perms.is_empty() {
         // TLC fingerprints the state, which lists the filters and unions it holds
         match &rebuilt {
-            Some(state) => state.iter().for_each(value::fingerprinted),
-            None => t.values().for_each(value::fingerprinted),
+            Some(state) => state.iter().try_for_each(value::fingerprinted)?,
+            None => t.values().try_for_each(value::fingerprinted)?,
         }
         return Ok(StateKey {
             key: None,
@@ -195,8 +201,8 @@ pub(crate) fn state_key<'p>(
     }
     let built = rebuilt.unwrap_or_else(|| t.to_list());
     let reach_matters = !raised.is_empty() || !unbuilt.is_empty();
-    let orbit =
-        min_orbit(&built, perms, reach_matters, budget).map_err(|f| m.orbit_fault(f, &built))?;
+    let orbit = min_orbit(&built, perms, reach_matters, budget)
+        .map_err(|f| m.orbit_fault(f, &built, perms))?;
     if !raised.is_empty() {
         let reached = raised.into_iter().find(|(i, _)| orbit.reached[*i]);
         return Err(reached.map_or_else(
@@ -243,7 +249,7 @@ pub(crate) fn state_key<'p>(
         });
     }
     // without a VIEW, TLC fingerprints every variable of `minvals`, listing the filters it holds
-    built.iter().for_each(value::fingerprinted);
+    built.iter().try_for_each(value::fingerprinted)?;
     let best = Value::tuple(Items::small_shared(orbit.state));
     Ok(StateKey {
         key: Some(order::settle_listed(best, budget)?),
@@ -301,7 +307,7 @@ fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
 fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
     let key = order::settle_listed(v, budget)?;
     unfingerprintable(&key, budget)?;
-    value::fingerprinted(&key);
+    value::fingerprinted(&key)?;
     Ok(key)
 }
 

@@ -6,32 +6,42 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 ### Upgrading from 0.4.0
 
-- `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts.
-- A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
+- `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts, so drop the option. `warpspec tlc` checks them this way too, as it did with `--sound-symmetry-liveness`, which it still accepts.
+- A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone. `warpspec tlc -lncheck off`, which searches for no cycle, still answers, unless the merged states disagree on a safety part such as `~<>P`.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
 - Checkpoints saved by earlier versions are refused. Start those checks again.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
-- `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
-- `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
+- `--dump-dot` under an `ALIAS` labels each state with the value of the `ALIAS`, as TLC does. It wrote the variables. The `ALIAS` is evaluated for each state, so its prints and register writes count. A forced `jit` or `rustc` stops with exit 1 if the `ALIAS` reads more than the state and its level.
+- `WARPSPEC_ISOLATE_RUNNER` has no effect any more, and a check that finds it set says so in a note. Every compiled CPU search runs inside `warpspec`, so unset the variable.
+- The separate program `warpspec-gen` is gone. Run `warpspec gen Spec.tla Spec.cfg Out.rs` instead, which takes the same paths and its options `--int-bits`, `--tlc-ints`, `--seq-words`, `--seq-cap-room`, `--set-cap`, `--lib`, `--skip-liveness`, `--max-code-mb`, `--max-temps`, `--emit-lir`, `--emit-msl` and `--emit-cuda`. Use `warpspec check --gpu-report` for `--gpu-eligibility`. The options that `warpspec check` alone passed to it, such as `--meta-out` and `--explain-error`, are gone with it.
+- The C interface of the `warpspec-intern` crate is gone. Call the Rust methods of `InternArena` instead, which each C function wrapped.
+- The public Rust interfaces of `warpspec-abi`, `warpspec-cachefile`, `warpspec-cranelift`, `warpspec-gen`, `warpspec-gpu`, `warpspec-interp`, `warpspec-lir`, `warpspec-ptx`, `warpspec-sema`, `warpspec-syntax`, `warpspec-tableau` and `warpspec-value` changed without replacements for the old names. A program built on them can run `warpspec check --json` or `warpspec gen`, or pin `=0.4.0`.
 
 ### Compiler and backends
 
+- Automatic selection runs `--coverage`, `--dump-dot` and `--dump-states` on the JIT. A compiled search logs its steps in a byte or a few each. A dump with a set TLC may write by its definition, such as `1..3`, still comes from the interpreter.
+- `--coverage` counts what TLC counts after the search: the states it generates again when it checks temporal properties, rebuilds a counterexample or replays an error. Init's row gives every state `Init` gave and, as `generated`, those with the candidates it rejected. With a temporal property, `--dump-states` writes each expanded state again after its successors, as TLC does.
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
 - The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
-- More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
+- More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
 - The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
 - These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
+- The CPU backends run models that step to a set TLC cannot list, such as `x' = SUBSET (1..32)` or `x' = Nat`. They give TLC's error (exit 75) for that successor, or go on where a constraint excludes it. `CHOOSE` over such a `SUBSET` compiles where one of its first 4,096 subsets satisfies the predicate.
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.
 - A `SYMMETRY` of more than 40,320 permutations, such as `Permutations(A) \cup Permutations(B)` over 6 and 5 model values, is checked on every engine, the interpreter included, and in every storage mode where no value of a state relates model values of two sets permuted apart. Otherwise the check stops with exit 1 and gives the number of permutations.
 - `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.
 - Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
-- A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
+- A GPU check that cannot order a failure within 2^26 states, or within a higher `--trace-limit`, goes to the CPU. So does one that lacks the memory to. This holds with `--gpu` too, and the report names the GPU that searched and the CPU that settled the check (`gpu_ineligible.outcome` is `cpu_settled`).
+- A GPU search that fills a table, a frontier or a compact set that cannot grow is run again on the CPU under the same options. `--gpu` stops and names the option to raise. A violation found in the same level is still reported.
+- `--gpu --threads 1` runs under a `VIEW`. GPU searches keep the state TLC keeps for each view.
+- NVRTC now compiles the search of a model with `PROPERTIES` too, under `WARPSPEC_CUDA_BACKEND=nvrtc`. Direct PTX kernels check its liveness.
+- An NVRTC download replaces a damaged copy in the cache.
 
 ### Interpreter
 
@@ -42,29 +52,40 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order where `T` may fail on a member.
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
+- A whole `IOExec`, `IOEnvExec`, `Serialize` or `Deserialize` result prints, compares and goes into sets with its fields in TLC's order. The check stops only where the spec reads a field of a second such result that TLC reads wrongly, after it sorted the first.
+- `TLCEval` of a record prints it in TLC's order of the fields from then on, also where the argument reads a bound name.
+- `Print` and `PrintT` of a set leave the records and functions in it in TLC's order, so a later `ToString` or `ToJson` of one of them gives TLC's text.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
 - `SYMMETRY` with a `VIEW` that leaves out a stored function is refused where the answer depends on the order TLC compares variables in.
 
 ### Checks and TLC parity
 
 - A cfg set with more entries than `-maxSetSize` allows, or a declared constant's cfg set whose members TLC cannot compare, exits 255 at startup, as in TLC. Repeats written in a cfg set or an `INSTANCE ... WITH` count toward the limit wherever TLC keeps them. The size error comes before any later cfg error and every error in the spec, including a syntax error.
-- With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict.
+- With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict, unless the cycle only makes logs grow behind a prefix, or moves numbers by a fixed amount, and nothing in the model can measure how far.
 - `UNCHANGED` across substitutions, such as `UNCHANGED I!vars` with `I == INSTANCE L WITH v <- x`, follows TLC's evaluation order, inside `ENABLED` too.
+- `TLCEval` of a set too large for TLC to list, such as `SUBSET (1..32)` or `[1..90 -> BOOLEAN]`, exits 75, as in TLC.
 - `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state.
 - Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`.
 - An error raised while TLC builds a function, such as `[i \in {1, 2} |-> 1 \div 0]`, exits 75, and `<`, `<=`, `>` and `>=` on an operand that is no integer, such as `x < TRUE`, exit 255 on every backend.
 - When a constraint excludes a successor, a check still reports an assertion failure in an action property (exit 14) or a standard module error such as division by zero (exit 255).
+- An evaluation error on an initial state that a function raises is reported with exit 75 and TLC's counts: a key outside its domain or of another kind, an `EXCEPT` at such a key, or a comparison of two functions or sets that fails between scalars. So is an error on a part of a value drawn from a set of functions, records or subsets, such as `x[1] = 5` for `x` in `[1..2 -> SUBSET {1, 2}]`, and arithmetic on a value that is no integer, which 0.4.0 mostly reported without counts. Where a tuple, record or set inside the function raises it and `Init` gives more states, TLC's count can change when a set gets a name, and the check stops with exit 1. 0.4.0 could report a wrong count there, and for a function that `{} \cup f` returned.
+- Building a function on a listed set sorts its keys as TLC does, so `[k \in {[a |-> 0], <<1, 2>>} |-> 0]` exits 75. TLC cannot compare that record with that tuple.
 - Errors inside a filter TLC keeps lazy, such as `F == {k \in Nat : 1 \div y = k}`, keep TLC's exit code and state counts. Where the interpreter cannot tell which apply, the check stops with exit 1.
+- A filter over a value that is no set fails only where something lists it, as in TLC, so `{} \cap {i \in 1 : TRUE} = {}` holds. `IsFiniteSet` is true of a filter over a function or a tuple, and of `SUBSET <<1, 2>>`. 0.4.0 exited 75 for these. A forced compiled run stops with exit 1 where such a filter reads the state.
 - In a step, `x' \subseteq S` with `x'` already assigned fails as TLC's membership test in `SUBSET S` does.
 - A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state. An entry that reads the state is an evaluation error (exit 75).
 - A `PROPERTY` that folds to `FALSE`, such as `IF FALSE THEN <>FALSE ELSE FALSE`, is violated on the first state with exit 12. One that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct.
+- `--cpu-backend interp` answers an invariant that is no Boolean on a successor the `CONSTRAINT` leaves out with TLC's error and exit 75. It stopped with exit 1 before.
 - Temporal properties with deeply nested `~>` and `[]<>` start without a long expansion before `Init`.
 - `--dfid` starts each depth with fresh worker registers, and when TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error. An error on an initial state that TLC's second pass over `Init` misses stops the check with exit 1, where TLC exits 0.
 - With `--continue`, checks report invariant violations in discovery order and stop at the first deadlock or error in TLC's order.
-- `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends.
+- `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends. An `ALIAS` that reads `TLCGet("generated")` or `TLCGet("queue")` gets TLC's counts at each violation.
+- An `ALIAS` whose `_format` Java rejects no longer hides which state it fails on. `warpspec tlc` prints the states before it and TLC's exception, and `warpspec check` gives Java's exception in `alias.error`. The exit code stays the violation's. `%b`, `%h`, `%c`, `%n`, `%%` and widths up to 1,048,576 print as in Java.
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
-- `CounterExample` in a `POSTCONDITION` includes each action's name and location, and `console |-> FALSE` after an evaluation error.
+- `CounterExample` in a `POSTCONDITION` includes each action's name and location, the step that closes a lasso, and `console |-> FALSE` after an evaluation error. An action that no definition names is `UnnamedAction`, and a simulated lasso holds the values its `ALIAS` showed.
 - A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module.
+- `-dumpTrace` works with `-continue`, and writes the files where a deadlock ends the search. `-difftrace` diffs the trace of every violation there.
+- A simulation whose initial state holds a set TLC cannot sort, such as `{1, "a"}`, exits 255 with TLC's error before the first behavior, also where nothing reads the set.
 - `-maxSetSize` counts the repeats TLC lists while it walks a nested lazy set, as well as its members. `UNION {(SUBSET {1, 2}) \cup (SUBSET {1, 2}), {{5}, {6}, {7}}}` has 7 members but lists 11 entries, so a check with `-maxSetSize 10` exits 75, as in TLC. A product, set of records or set of functions over such a set counts every combination of its repeats.
 - PlusCal macros can return inside a procedure, also when a procedure is named `null`. A bound name that shadows a recursive function is no longer read as a call to it.
 
@@ -75,6 +96,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `check --json` gives `tier0.fallback_kind` when the interpreter answers in place of the compiled pipeline: `declined`, `unsupported`, `unsettled`, `encoding` or `limit`. An `encoding` fallback can also name its trap in `tier0.fallback_trap`.
 - JSON reports include `error.reason` to identify why a check stopped, and `invariants_before_stop` for violations a `--continue` check found before it stopped. `threads` gives how many threads the interpreter searched on. A stopped report never presents a partial search as a result.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without a retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
+- A check names an environment setting it cannot read, such as `WARPSPEC_TIER0=maybe` or `WARPSPEC_CACHE_MAX=5Q`, in a note and runs with the default. It used to ignore most of them without a word.
+- A temporal check that only the interpreter can run says in a note that `WARPSPEC_LIVE_SPILL_RAM` or `--spill` had no effect, since the interpreter keeps the state graph in memory.
 - A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.
 - `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name, and reports the worker's level separately from graph depth. An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780.
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused.
@@ -86,8 +109,12 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec tlc --cpu-backend jit` and `rustc` stop with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
 - When an evaluation error stops `Init`, `-dump` keeps the initial states accepted before the error, as TLC does.
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
-- Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.
+- `check`, `gen` and `warpspec tlc` refuse an output that is the spec, the cfg, an imported module or another output, through links too, or a new file that would hide a module. `check --dump-dot Spec.tla` used to replace the spec. See [output paths](docs/cli.md#output-paths).
+- `warpspec doctor` also says when the cache layout is unusable, and lists damaged code images in `cache.corrupt`. It no longer fails for missing runtime sources, which only `--cpu-backend rustc` needs. The cuda-oxide fields are gone.
+- `warpspec cache status --json` names every entry in `entry_list`.
+- The reports of `warpspec doctor --json` and `warpspec cache --json` have [published schemas](docs/schema).
 - File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories.
+- `warpspec check --gpu-report=cuda` and `--gpu-report=metal` report on that GPU from any system. A Linux machine can say whether a Mac's GPU would take a spec. Without a value the report is for the GPU a check on the system uses, as before.
 
 ### Speed and memory
 
@@ -155,6 +182,7 @@ warpspec now ships as a single `warpspec` binary with the `tla-gpu-gen` generato
 - `--cpu-backend auto` no longer falls back to the rustc runner. Only `--cpu-backend rustc` compiles with rustc; see `docs/cli.md`.
 - When a value outgrows warpspec's state encoding past every widening, the check stops with exit 1 instead of TLC's evaluation-error exit 75 (`result` `stopped`, `error.kind` `encoding_overflow`, `1000:1` under `warpspec tlc -tool`).
 - The cache now lives under `v1/` in the cache directory, so the first check after upgrading rebuilds it. Entries that 0.2 and earlier wrote directly in the cache directory are never trimmed; `warpspec cache status` lists them as legacy, and `warpspec cache clean --legacy` removes them once no older warpspec is running.
+- `check` and `tlc` go on without a cache they cannot use and print one warning with the reason on stderr. With `--cpu-backend jit`, 0.4.0 stopped with a usage error.
 - Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` use model ABI version 15. Versions 1 to 14 still load, with the limits listed in `docs/architecture.md`.
 
 ### Backends and performance

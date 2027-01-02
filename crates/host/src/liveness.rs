@@ -56,18 +56,33 @@ use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
 impl LiveSpill {
-    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
-    /// directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM` bytes, else three
-    /// quarters of the memory available when the run began, so a graph too large for this
-    /// machine goes to disk rather than to the OOM killer, which may take other processes with
-    /// it; no budget where the system does not report its available memory
+    /// The pass of a runner started on its own without `--spill`, within the budget its
+    /// environment gives
     pub fn auto(dir: Option<std::path::PathBuf>) -> Result<Self> {
-        let ram = match std::env::var("WARPSPEC_LIVE_SPILL_RAM") {
-            Ok(v) => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3),
-            Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
-        };
-        Ok(Self { dir: dir.unwrap_or_else(default_spill_root), ram })
+        Ok(Self::within(dir, environment_ram()?))
+    }
+
+    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
+    /// directory when None) once the graph passes `ram` bytes, else three quarters of the
+    /// memory available when the run began, so a graph too large for this machine goes to disk
+    /// rather than to the OOM killer, which may take other processes with it; no budget where
+    /// the system does not report its available memory
+    pub(crate) fn within(dir: Option<std::path::PathBuf>, ram: Option<u64>) -> Self {
+        let ram = ram.unwrap_or_else(|| crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3));
+        Self { dir: dir.unwrap_or_else(default_spill_root), ram }
+    }
+}
+
+/// The variable that gives the liveness pass's memory budget
+pub(crate) const SPILL_RAM_ENV: &str = "WARPSPEC_LIVE_SPILL_RAM";
+
+/// The budget [`SPILL_RAM_ENV`] gives, none where it is unset or blank
+pub(crate) fn environment_ram() -> Result<Option<u64>> {
+    match std::env::var(SPILL_RAM_ENV) {
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) => crate::spill::parse_bytes(&v).map(Some).map_err(|e| eyre!("{SPILL_RAM_ENV}: {e}")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => bail!("{SPILL_RAM_ENV}: {e}"),
     }
 }
 
@@ -1082,17 +1097,34 @@ fn alias_agrees<P: Spec>(rep: &P::St, s: &P::St) -> bool {
     agrees
 }
 
+/// The concrete states of a walk of views, and the slot of each step, up to where the cycle
+/// returned to a state or through its last whole turn
+type Followed<P> = std::result::Result<
+    warpspec_tableau::product::ViewWitness<<P as Spec>::St, u32>,
+    warpspec_tableau::product::OpenWalk<<P as Spec>::St, u32, color_eyre::Report>,
+>;
+
 fn view_error(why: &str) -> color_eyre::Report {
     crate::HostStop::unsupported(format!("liveness under VIEW: {why}")).into()
 }
 
 /// Validate the concrete path before committing its verdict or counting its steps
-fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Result<Lasso<P::St>> {
-    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle);
+fn replay_view<P: Spec>(g: &Graph, stem: Vec<u32>, cycle: Vec<u32>) -> Result<Lasso<P::St>> {
+    let witness = follow_views::<P>(g, stem, cycle).map_err(|walk| walk.why)?;
+    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
+    let cycle = states.split_off(witness.first);
+    Lasso::new(states, cycle)
+}
+
+/// Follow a walk of views through concrete states as TLC's replay does, each step of it with the
+/// temporal predicates the graph recorded, until the cycle returns to a state
+fn follow_views<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Followed<P> {
+    let back = cycle[0];
+    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle, back);
     let graph = g.view(P::meta());
     let initial = g.state::<P>(stem.first().copied().unwrap_or(cycle[0]));
     let refuse = |why: &str| color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under VIEW: replay {why}")));
-    let witness = warpspec_tableau::product::replay_view(
+    warpspec_tableau::product::replay_view(
         &stem, &cycle, initial, |s, t| s.as_ref() == t.as_ref(),
         |s, to| trace::lasso_step::<P>(s, &g.state::<P>(to)).ok_or_else(|| refuse("has no concrete successor in the next view")),
         |from, to, s, t| {
@@ -1120,10 +1152,7 @@ fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> R
             Ok(())
         },
         || refuse("did not close a concrete cycle in 64 trips"),
-    )?;
-    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
-    let cycle = states.split_off(witness.first);
-    Lasso::new(states, cycle)
+    )
 }
 
 impl Graph {
@@ -1482,9 +1511,9 @@ fn search<P: Spec>(
     tot: &mut Totals,
     mem: &Mem,
 ) -> Result<Value> {
-    use warpspec_abi::check_order::TemporalGraph;
+    use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
     let m = P::meta();
-    if m.live.checks.is_empty() || TemporalGraph::select(m.symmetry, m.view)
+    if m.live.checks.is_empty() || TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view)
         .map_err(crate::HostStop::unsupported)? == TemporalGraph::Direct {
         return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
     }

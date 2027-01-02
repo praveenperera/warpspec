@@ -29,7 +29,7 @@ use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::init::InitReplay;
 use crate::check::recovery::render::Head;
 use crate::check::report::Trace;
-use crate::check::search::Search;
+use crate::check::search::{RowCounts, Search};
 use crate::check::store::Admitted;
 use crate::check::verdict::{
     CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
@@ -260,13 +260,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let initial = if batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(crate::eval::Stage::Ordered);
-            let built = enumerate_init(
-                m,
-                init,
-                &mut next,
-                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
-                None,
-            );
+            let mut collect = |vars: &[Option<Value>], act: &_| all.collect(m, vars, act);
+            let mut sink = Sink::Batch(&mut collect);
+            let built = m.output.regenerated.of_init(self.graph.is_some(), || {
+                enumerate_init(m, init, &mut next, &mut sink, None)
+            });
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
                 return self.failed_generation(f.fault, &mut level).map(T::from);
@@ -277,6 +275,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         } else {
             None
         };
+        let reports = self.graph.is_some();
         let res = {
             let this = &mut *self;
             let (found, level, unprintable, live_init_err) =
@@ -376,7 +375,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     .as_mut()
                     .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
                 m.enter_stage(crate::eval::Stage::Ordered);
-                let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+                let out = m.output.regenerated.of_init(reports, || {
+                    enumerate_init(m, init, &mut next, &mut sink, fork)
+                });
                 m.enter_stage(crate::eval::Stage::Search);
                 out
             }
@@ -465,6 +466,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if let Some(g) = &mut self.graph {
             let states = level.iter().map(|&id| &*self.nodes[id as usize].state);
             g.init(self.m, self.stats.generated, states)?;
+            self.orbit_step(true)?;
         }
         self.within_limits()?;
 
@@ -570,7 +572,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Admitted::New(id) => id,
                     Admitted::Seen(id) => {
                         if let Some(g) = &mut self.live
-                            && g.view
+                            && g.view()
                         {
                             g.check_alias(self.m, id, norm.as_ref().unwrap_or(&t))?;
                         }
@@ -578,17 +580,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 };
                 level.push_within_capacity(id);
-                if let Some(g) = &mut self.live {
-                    let _level = self.m.at_level(1);
-                    let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    if let Some((atom, err)) = failed {
-                        let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
-                        return Ok(Initial::LiveError(InitAtomError {
-                            state: id,
-                            atom,
-                            error,
-                        }));
-                    }
+                if let Some(g) = &mut self.graph {
+                    let state = &self.nodes[id as usize].state;
+                    g.initial(self.m, state, self.stats.generated, level.len() as u64)?;
+                }
+                if let Some((atom, err)) = self.liveness_init(id)? {
+                    let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
+                    return Ok(Initial::LiveError(InitAtomError {
+                        state: id,
+                        atom,
+                        error,
+                    }));
                 }
                 (At::Kept(id), norm.unwrap_or(t))
             }
@@ -621,7 +623,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let name = name.clone();
                         let passed = self.evidence.violation(k, &name)?;
                         let f = Failure::Invariant(k, at.clone(), Breach::False);
+                        // the states of Init are counted one by one
+                        self.row = Some(RowCounts {
+                            generated: 0,
+                            queue: level.len() as u64,
+                        });
                         let decision = self.recover(RecoverFrom::Continued(&f, passed))?;
+                        self.row = None;
                         let mut trace = self.render(&self.path(&at), Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         let display = self.take_display();

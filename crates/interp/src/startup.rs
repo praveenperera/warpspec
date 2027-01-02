@@ -668,10 +668,16 @@ pub(crate) fn run_startup<'a>(
         Ok(plan) => plan,
         Err(e) => return settled(e.into()),
     };
-    m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
+    {
+        let mut messages = m.output.messages.borrow_mut();
+        messages.temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
+        messages.cycle_search = m.prog.cycle_search;
+    }
     let under_symmetry = match mode {
-        StartupMode::Search => prog.plan.symmetry.as_ref().and(plan.as_ref()),
-        StartupMode::RandomWalk => None,
+        StartupMode::Search if prog.cycle_search == warpspec_abi::check_order::CycleSearch::Run => {
+            prog.plan.symmetry.as_ref().and(plan.as_ref())
+        }
+        StartupMode::Search | StartupMode::RandomWalk => None,
     }
     .map(|p| UnderSymmetry {
         tableau: p.tableau_props.clone(),
@@ -702,10 +708,7 @@ pub(crate) fn run_startup<'a>(
         // the exhaustive search passes with zero states, but TLC's simulator stops here
         // (exit 255)
         (StartupMode::RandomWalk, Some(_) | None) => {
-            return Err(Stop::Unsupported(
-                "a spec with no variables has no initial state, so a random walk has no behavior"
-                    .into(),
-            ));
+            return Err(Stop::NoBehavior);
         }
     };
     if mode == StartupMode::RandomWalk {

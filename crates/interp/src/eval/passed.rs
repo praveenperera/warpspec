@@ -138,9 +138,10 @@ impl Kept {
 /// How many values `v` is made of
 fn parts(v: &Value) -> usize {
     1 + match v {
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().map(parts).sum(),
-        Value::Rec(fs, _) => fs.iter().map(|(_, x)| parts(x)).sum(),
-        Value::Fun(kv, _) => kv.iter().map(|(k, x)| parts(k) + parts(x)).sum(),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().map(parts).sum(),
+        Value::Rec(fs, _) => fs.stored().iter().map(|(_, x)| parts(x)).sum(),
+        Value::Misread(m) => m.readings().into_iter().map(parts).sum(),
+        Value::Fun(kv, _) => kv.stored().iter().map(|(k, x)| parts(k) + parts(x)).sum(),
         Value::Bool(_)
         | Value::Int(_)
         | Value::Str(_)

@@ -4,7 +4,7 @@ use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_built_function};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
@@ -35,7 +35,7 @@ impl<'p> Machine<'p> {
         let (b, frame) = lookup(env, s);
         match b {
             Binding::Val(v) => Ok(v.clone()),
-            Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
+            Binding::Thunk(x, tenv) => self.held(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
                 match memo.argument(cx, self.budget())? {
                     Some(Callable::Val(v, _)) => return Ok(v),
@@ -55,7 +55,7 @@ impl<'p> Machine<'p> {
                     }
                     None => {}
                 }
-                let v = self.eval(x, tenv, cx)?;
+                let v = self.held(x, tenv, cx)?;
                 memo.put(cx, &v);
                 Ok(v)
             }
@@ -88,7 +88,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 let fenv = self.let_env(d, *from, frame);
-                let v = self.eval(&d.body, &fenv, cx)?;
+                let v = self.held(&d.body, &fenv, cx)?;
                 if keep {
                     memo.put(cx, &v);
                 }
@@ -101,6 +101,14 @@ impl<'p> Machine<'p> {
                 _ => Err(Fault::unsupported("an operator used as a value")),
             },
         }
+    }
+
+    /// Whether each use of the definition with this body is a function of its own that TLC holds
+    /// unbuilt here. One built at another use differs: it has no value at a key longer than its
+    /// bounds
+    fn holds_afresh(&self, body: &Expr) -> bool {
+        self.lazy.keep.get()
+            && matches!(&body.kind, ExprKind::FuncCons(binds, _) if binds.len() > 1)
     }
 
     pub(super) fn call_global_lazy(
@@ -138,7 +146,7 @@ impl<'p> Machine<'p> {
                 mode
             };
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
+            if frames.is_some() || self.holds_afresh(&op.body) {
                 return self.eval_lazy_mode(&op.body, &frames, cx, body_mode);
             }
             // use `subst` / `state_memo` only when already cached; never force an uncached
@@ -239,10 +247,10 @@ impl<'p> Machine<'p> {
         Ok(result)
     }
 
-    /// Applies `target` to `args`, evaluating the body lazily under `result_mode` when `Some`
+    /// Applies `target`, which `f` evaluated to, to `args`, evaluating the body lazily under `result_mode` when `Some`
     pub(super) fn apply_callable(
         &self,
-        target: Callable<'p>,
+        (f, target): (&'p Expr, Callable<'p>),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -264,11 +272,18 @@ impl<'p> Machine<'p> {
                     return Err(Fault::eval(reason));
                 }
                 let k = self.function_key(args, env, cx)?;
+                // evaluating the key can give `fv` a source
+                let source = match source {
+                    ValueSource::Built(_) => source,
+                    _ if self.adopted(&fv) => ValueSource::Unknown,
+                    _ => source,
+                };
                 if let Value::LazyFun(id) = fv {
                     return self
                         .lazy_fun_apply(id, &k, cx.control)
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
+                self.tests_key_width(&fv, &k)?;
                 return fv
                     .select_placing_miss(&k, self.budget(), |miss, reason| {
                         // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
@@ -283,7 +298,9 @@ impl<'p> Machine<'p> {
                                 Some(at.expr()),
                                 formatted,
                             ),
+                            // the tuple or record raises it itself, whatever its parts hold
                             ValueSource::Unsourced
+                            | ValueSource::Parts
                             | ValueSource::Decoded
                             | ValueSource::Closure(_) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
@@ -302,6 +319,17 @@ impl<'p> Machine<'p> {
                             && !k.needs_fingerprint_norm()
                         {
                             self.raised_on(source, &[], fault);
+                        } else if is_built_function(&fv) {
+                            let own = match source {
+                                ValueSource::Built(_) | ValueSource::Unsourced => source,
+                                ValueSource::Parts
+                                | ValueSource::Decoded
+                                | ValueSource::Closure(_)
+                                | ValueSource::Unknown => self.source_of(&fv),
+                            };
+                            let unknown = |_: &Value| ValueSource::Unknown;
+                            let made = self.made(f, env, cx);
+                            self.raised_by_lookup((&fv, &k), (own, &made), unknown, fault);
                         }
                     })
                     .map(|v| {
@@ -324,6 +352,7 @@ impl<'p> Machine<'p> {
             } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &key)?;
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
@@ -332,7 +361,7 @@ impl<'p> Machine<'p> {
             sets: &sets,
             body,
         };
-        let (key, inner) = self.bind_lambda_key(of, &fenv, &key, Applying::Value, || {
+        let (key, inner) = self.bind_lambda_key(of, (&fenv, cx), &key, Applying::Value, || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -420,14 +449,14 @@ impl<'p> Machine<'p> {
             }
             // what TLC's context decides differs between uses, so no value is kept
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
-                return self.eval(&op.body, &frames, cx);
+            if frames.is_some() || self.holds_afresh(&op.body) {
+                return self.held(&op.body, &frames, cx);
             }
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
                     return Ok(v);
                 }
-                let v = self.eval(&op.body, &None, cx)?;
+                let v = self.held(&op.body, &None, cx)?;
                 memo.put(cx, &v);
                 return Ok(v);
             }
@@ -436,21 +465,21 @@ impl<'p> Machine<'p> {
                     Memoized::Hit(v) => return Ok(v),
                     Memoized::Miss(key) => key,
                 };
-                let v = self.eval(&op.body, &None, cx)?;
+                let v = self.held(&op.body, &None, cx)?;
                 if let Some(key) = key {
                     memo.put(key, &v);
                 }
                 return Ok(v);
             }
-            return self.eval(&op.body, &None, cx);
+            return self.held(&op.body, &None, cx);
         }
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
-            return self.eval(entry.body, &entry.env, entry.state.context(cx));
+            return self.held(entry.body, &entry.env, entry.state.context(cx));
         }
         let slots = self.global_args(id, args, env, cx)?;
         let fenv = push(&None, slots);
-        self.eval(&op.body, &fenv, cx)
+        self.held(&op.body, &fenv, cx)
     }
 
     /// The value of the application `applied` of the operator value `c` to `args`
@@ -473,12 +502,12 @@ impl<'p> Machine<'p> {
                     return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
                 }
                 let fenv = push(lenv, slots);
-                self.eval(&l.body, &fenv, cx)
+                self.held(&l.body, &fenv, cx)
             }
             Closure::Let(d, frame) => {
                 let fenv = Some(frame.clone());
                 if d.params.is_empty() {
-                    return self.eval(&d.body, &fenv, cx);
+                    return self.held(&d.body, &fenv, cx);
                 }
                 let slots = args
                     .iter()
@@ -486,7 +515,7 @@ impl<'p> Machine<'p> {
                     .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
                     .collect::<R<Vec<_>>>()?;
                 let fenv = push(&fenv, slots);
-                self.eval(&d.body, &fenv, cx)
+                self.held(&d.body, &fenv, cx)
             }
             Closure::Undefined => Err(self.undefined_application(applied)),
         }
@@ -611,8 +640,7 @@ impl<'p> Machine<'p> {
             sets,
             body,
             env: fenv,
-            // an action walks the entry on the step being built, not on the function's state
-            state: _,
+            state,
             walk,
         } = target
         else {
@@ -626,21 +654,24 @@ impl<'p> Machine<'p> {
                     "an action through a stored unbuilt function without its closure",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+            let Callable::Val(v, _) = self.apply_callable((f, target), args, env, cx, None)? else {
                 unreachable!("a built function returns a value")
             };
             return Ok(ActionApplication::Value(v));
         };
         walk.begin()?;
+        // an action walks the entry on the step being built, not on the function's state
         let arg = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &arg)?;
         let of = Constructor {
             binds,
             sets: &sets,
             body,
         };
-        let (arg, out) = self.bind_lambda_key(of, &fenv, &arg, Applying::Action(f), || {
-            self.build_func_cons(binds, &sets, body, &fenv, cx)
-        })?;
+        let (arg, out) =
+            self.bind_lambda_key(of, (&fenv, cx), &arg, Applying::Action(f), || {
+                self.build_func_cons(binds, &sets, body, &fenv, cx)
+            })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
     }

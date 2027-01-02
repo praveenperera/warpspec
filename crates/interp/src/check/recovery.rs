@@ -1,6 +1,7 @@
 //! TLC's recovery of a counterexample from fingerprints, and what prints with it
 
 pub(super) mod init;
+pub(super) mod lasso;
 pub(super) mod path;
 pub(super) mod render;
 pub(super) mod step;
@@ -12,8 +13,8 @@ use std::rc::Rc;
 
 use warpspec_abi::check_order::{CheckMode, KeepCallStack, ReplayRule};
 use warpspec_abi::finalization::{
-    self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, SearchCounts, WalkEnd, Witness,
-    WitnessPlan, WorkerFailure,
+    self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, PrinterFailure, SearchCounts, WalkEnd,
+    Witness, WitnessPlan, WorkerFailure,
 };
 use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
@@ -21,9 +22,13 @@ use warpspec_abi::trace_recovery::{
 };
 
 use crate::action::Label;
+use crate::check::recovery::path::WalkFor;
 use crate::check::{PrintAt, PrintPhase};
+use crate::diag::RepeatedDisplay;
 use crate::error::{Fault, R, TlcError};
-use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
+use crate::finalize::{
+    Finalized, Finalizers, LassoStates, PrefixStates, Printer, Rows, TraceSteps, Values,
+};
 use crate::list::List;
 use crate::value::Value;
 
@@ -94,6 +99,9 @@ pub(crate) enum Ending {
     /// A temporal property's lasso, which TLC's liveness checker prints once the search is
     /// done
     Lasso(LassoStates),
+    /// The finite path to a violated safety part of a temporal property, which only a search
+    /// over every state met
+    Prefix(PrefixStates),
     /// The search printed no trace
     NoTrace { initial: u64 },
 }
@@ -111,6 +119,43 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             labels: BTreeMap::new(),
         });
         Some(display)
+    }
+
+    /// Recovers the trace to a violation the diagnostic pass meets again, apart from the
+    /// finalizers' results on the failure that pass replays
+    pub(super) fn recover_repeated(
+        &self,
+        passed: &Failure,
+        step: ContinueStep,
+    ) -> R<(RecoveredTrace, Option<RepeatedDisplay>)> {
+        let Some(f) = &self.finalizing else {
+            return Ok((self.recover(RecoverFrom::Continued(passed, step))?, None));
+        };
+        f.finalizers.admit_repeated(self.m)?;
+        let (done, interrupted) = (f.done.take(), f.interrupted.take());
+        let recovered = self.recover(RecoverFrom::Continued(passed, step))?;
+        let display = self.take_display();
+        f.interrupted.set(interrupted);
+        *f.done.borrow_mut() = done;
+        Ok((recovered, display.map(RepeatedDisplay::Trace)))
+    }
+
+    /// The row TLC shows for an initial state whose violation its second pass over Init reports
+    /// again
+    pub(super) fn show_initial_again(&self, state: &List<Value>) -> R<Option<RepeatedDisplay>> {
+        let Some(f) = &self.finalizing else {
+            return Ok(None);
+        };
+        let fin = &f.finalizers;
+        fin.admit_repeated(self.m)?;
+        let log = &self.m.output.prints;
+        let before = log.len();
+        let failure = InitialFailure::new(fin.has_alias(), false);
+        let shown = fin.initial(self.m, failure, state, self.stop_counts())?;
+        Ok(Some(RepeatedDisplay::Initial {
+            alias: shown.alias,
+            prints: log.split_off(before),
+        }))
     }
 
     /// TLC's recovery of the trace to the failure `from`, made before the call-stack replay reads
@@ -172,6 +217,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | Failure::ActionPropertyError { at, .. } => self.path(at),
         };
         let parent = expanded(path.len().saturating_sub(1));
+        let mut unprinted = None;
         let failure = match f {
             Failure::Deadlock(_) => TraceFailure::Deadlock(expanded(path.len())),
             Failure::Liveness { .. } => TraceFailure::EvalError(EvalErrorSite::Expansion(
@@ -193,6 +239,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         &path,
                         TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from)),
                         None,
+                        None,
                         failure_end(f),
                     );
                 }
@@ -203,9 +250,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             path.len(),
                         ))),
                         Some((values, label)),
+                        None,
                         failure_end(f),
                     );
                 }
+                unprinted = b.unprinted.as_ref();
                 TraceFailure::EvalError(EvalErrorSite::Expansion(expanded(path.len()), deadlock))
             }
             Failure::Invariant(_, _, Breach::False) => {
@@ -225,13 +274,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Failure::Property(..) if path.len() == 1 => TraceFailure::InitialProperty,
             Failure::Property(..) => TraceFailure::ActionProperty(parent),
         };
-        self.recover_path(&path, failure, None, failure_end(f))
+        self.recover_path(&path, failure, None, unprinted, failure_end(f))
     }
 
     /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
     pub(super) fn stop_counts(&self) -> SearchCounts {
         let mut counts = crate::finalize::search_counts(self.m, &self.stats);
-        counts.duration = self.start.elapsed().as_secs();
+        if let Some(row) = self.row {
+            counts.generated += row.generated;
+            counts.queue = row.queue;
+        }
         counts
     }
 
@@ -244,6 +296,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         path: &[Step],
         failure: TraceFailure,
         partial: Option<(&[Option<Value>], &Label)>,
+        unprinted: Option<&List<Value>>,
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
         let finalizing = self
@@ -359,12 +412,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let prints = m.output.prints.next();
         // each pass fails on the same step, so the last error raised is TLC's
         let notes = RefCell::new(RecoveryNotes::default());
-        let pass = |counterexample, printer: Option<&mut Printer<'_, '_>>| {
+        let pass = |counterexample: Option<tr::CounterexampleRecovery>,
+                    printer: Option<&mut Printer<'_, '_>>| {
             self.walk(
                 path,
                 &plan,
                 partial,
-                counterexample,
+                counterexample.map_or(WalkFor::Printer, WalkFor::Worker),
                 printer,
                 &mut notes.borrow_mut(),
             )
@@ -402,6 +456,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
             RecoveryPasses::Twice(_) => display_pass()?.0,
         };
+        if let Some(to) = unprinted {
+            self.rebuild_unprinted(path, to)?;
+        }
         let effects = if writes + made.1 == m.registers.writes.get()
             && prints.index() + made.0 == m.output.prints.len()
         {
@@ -420,6 +477,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         );
         let pruned = path.last().is_some_and(|step| step.2);
         let walk = decided.counterexample(pruned, self.prog.observe_counterexample);
+        // nothing shows a walk the worker makes that is not followed below, but it counts
+        if self.prog.coverage
+            && walk.is_none()
+            && let Some(walk) = decided.counterexample(pruned, tr::WorkerObservers::Present)
+        {
+            let mut notes = RecoveryNotes::default();
+            m.unobserved(|| {
+                self.walk(path, &plan, partial, WalkFor::Count(walk), None, &mut notes)
+            })?;
+        }
         let decided = match (finalizing, printed) {
             (Some(finalizing), Some(printed)) => {
                 let fin = &finalizing.finalizers;
@@ -434,9 +501,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // where no action gives the last step again, TLC's printer has no state to show,
                 // but the search's own path is still the counterexample
                 let interrupted = match &printed {
-                    finalization::DisplayEnd::Interrupted(_, failure) => {
-                        failure.kind() != tr::RecoveryFailureKind::NullSuccessor
-                    }
+                    finalization::DisplayEnd::Interrupted(_, failure) => match failure {
+                        PrinterFailure::Recovery { kind, .. } => {
+                            *kind != tr::RecoveryFailureKind::NullSuccessor
+                        }
+                        PrinterFailure::Row { .. } => false,
+                    },
                     finalization::DisplayEnd::Complete(_) | finalization::DisplayEnd::Exited(_) => {
                         false
                     }

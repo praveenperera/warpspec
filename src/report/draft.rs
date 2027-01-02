@@ -8,10 +8,9 @@ use super::transcript::StopTranscript;
 use super::{
     Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
 };
-use crate::dispatch::{Engine, Path};
+use crate::dispatch::{DeviceWork, Engine, Path};
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
-use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
 
 /// What a report says of the check, with all of the run it may carry. Only an answer comes with
@@ -140,7 +139,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::Other
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
-        | StopCause::Encoding { .. }
         | StopCause::RunnerEncoding(_)
         | StopCause::Checks(_)
         | StopCause::Overflow(_)
@@ -160,15 +158,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         | StopCause::FullTable(_) => {}
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
-        StopCause::Encoding { name, limit } => {
-            let kind = match limit {
-                EncodingLimit::Integer { .. } => "int",
-                EncodingLimit::Sequence { .. } => "seq_len",
-                EncodingLimit::Set { .. } => "set_cap",
-            };
-            out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
-        }
         StopCause::RunnerEncoding(reason) => {
             out["error"]["invariant"] = Value::Null;
             out["error"]["cause"] = trap_cause(*reason);
@@ -269,9 +258,15 @@ fn envelope<'a>(
         out["mode"] = json!(r.mode);
         out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
     }
+    for setting in &output.settings {
+        note(&mut out, setting.to_string());
+    }
+    if let Some(unspilled) = output.unspilled() {
+        note(&mut out, unspilled.to_string());
+    }
     kind.carry(output, &mut out);
     if let Some(r) = &output.request {
-        if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {
+        if let Some(decline) = output.decline.as_ref().filter(|d| d.went_to_cpu()) {
             note(&mut out, decline.note());
         }
         if let Some(Started { path, at, by }) = &output.path {
@@ -289,12 +284,29 @@ fn envelope<'a>(
                 out["timings"]["build_s"] = json!(model.build.as_secs_f64());
             }
             let cpu = match path {
-                Path::Device(backend, name) => {
-                    out["backend"] = json!(match backend {
+                Path::Device(run) => {
+                    match &run.work {
+                        DeviceWork::Ran(search) => {
+                            if halt.is_none() && !search.is_null() {
+                                out["runner"]["extra"] = search.clone();
+                            }
+                        }
+                        DeviceWork::Built(what) => note(&mut out, what.as_str()),
+                    }
+                    if let Some(why) = &run.instead_of_ptx {
+                        note(
+                            &mut out,
+                            format!(
+                                "compiled with NVRTC: the direct PTX backend cannot run this \
+                                 model ({why})"
+                            ),
+                        );
+                    }
+                    out["backend"] = json!(match run.backend {
                         crate::device::Backend::Metal => "metal",
                         crate::device::Backend::Cuda(_) => "gpu",
                     });
-                    out["device"] = json!(name);
+                    out["device"] = json!(run.name);
                     return out;
                 }
                 Path::Compiled(Engine::Jit) => "jit",

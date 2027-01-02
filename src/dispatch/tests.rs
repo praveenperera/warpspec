@@ -1,6 +1,7 @@
 use super::plan::{NeedsCompiled, test_support::may_interpret};
 use super::policy::{AfterDecline, FallbackDecision, Policy};
 use super::*;
+use crate::request::settings::Setting;
 use std::fs;
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
@@ -294,10 +295,10 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env_remove(tier0::ENV)
-        .env_remove(tier0::ENV_RACE)
-        .env_remove(tier0::ENV_MAX_MS)
-        .env_remove(tier0::ENV_MAX_STATES)
+        .env_remove(Setting::Tier0.name())
+        .env_remove(Setting::Tier0Race.name())
+        .env_remove(Setting::Tier0MaxMs.name())
+        .env_remove(Setting::Tier0MaxStates.name())
         .output()
         .unwrap();
     assert!(
@@ -433,7 +434,8 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
         .unwrap()
         .unwrap()
         .path();
-    fs::write(&meta_file, b"corrupt metadata").unwrap();
+    let good = fs::read(&meta_file).unwrap();
+    fs::write(&meta_file, &good[..good.len() / 2]).unwrap();
     let (recover_calls, recover_answer) = run_once(&[]);
     assert_eq!(
         recover_calls, 1,
@@ -444,6 +446,17 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
     // subsequent run hits the freshly rewritten metadata and skips compile again
     let (after_recover_calls, _) = run_once(&[]);
     assert_eq!(after_recover_calls, 0);
+
+    // a file at that name without warpspec's header is somebody else's: it is never used and
+    // never replaced, and every run answers by compiling
+    fs::write(&meta_file, b"mine").unwrap();
+    for _ in 0..2 {
+        let (foreign_calls, foreign_answer) = run_once(&[]);
+        assert_eq!(foreign_calls, 1);
+        assert_eq!(foreign_answer.verdict(), &interp::Verdict::Passed);
+        assert_eq!(fs::read(&meta_file).unwrap(), b"mine");
+    }
+    fs::remove_file(&meta_file).unwrap();
 
     // --no-cache and --cache-max 0 still compile normally
     let (no_cache_calls, _) = run_once(&["--no-cache"]);
@@ -1005,7 +1018,7 @@ fn stopped(decision: FallbackDecision) -> Option<(&'static str, String)> {
 #[test]
 fn a_policy_decides_every_fallback_the_same_way_each_time() {
     use warpspec_abi::TrapReason;
-    let barred = NeedsCompiled::GraphSpill;
+    let barred = NeedsCompiled::Checkpoint;
     for (kind, forced) in [
         (FallbackKind::Routed(Route::TlcRuntime), "declined"),
         (FallbackKind::Declined(report::Decline::Runner), "declined"),
@@ -1044,20 +1057,12 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
 
 #[test]
 fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
-    use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit, LimitSource};
+    use warpspec_gen::pipeline::types::{Budget, GenerationLimit};
     let n = |n| NonZeroU64::new(n).unwrap();
     let budget = |limit| DeclineReason::Budget {
         what: Budget::Temporaries,
         size: 6,
         limit,
-    };
-    let encoding = |source| DeclineReason::Encoding {
-        name: "x".into(),
-        limit: EncodingLimit::Integer {
-            source,
-            bits: 9,
-            available: 8,
-        },
     };
     for policy in [
         Policy::PreferJit(may_interpret()),
@@ -1072,14 +1077,6 @@ fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
             policy
                 .limited(&budget(GenerationLimit::Automatic(n(5))))
                 .is_none()
-        );
-        assert!(matches!(
-            policy.limited(&encoding(LimitSource::Requested)),
-            Some(Ok(report::Completion::Encoding { name, .. })) if name == "x"
-        ));
-        assert_eq!(
-            policy.limited(&encoding(LimitSource::Default)).is_some(),
-            policy.may_interpret().is_none()
         );
         assert!(policy.limited(&DeclineReason::IntegerWidth).is_none());
     }

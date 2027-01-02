@@ -1,9 +1,9 @@
-//! What a `warpspec-gen` run tells warpspec, as typed JSON in the file `--meta-out` names
+//! What the compiler tells warpspec about a model, as typed data
 //!
-//! The generator's stderr carries spec text (strings, record keys, printed values), so warpspec
-//! never reads a control fact from it: a string spelling one of its lines could otherwise
+//! The compiler's messages carry spec text (strings, record keys, printed values), so warpspec
+//! never reads a control fact from them: a string spelling one of their lines could otherwise
 //! forge a note, an effect or the symmetry mode. Every fact warpspec acts on travels here
-//! instead, and stderr stays human output
+//! instead
 
 use std::fmt;
 

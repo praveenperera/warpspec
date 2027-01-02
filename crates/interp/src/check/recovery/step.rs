@@ -22,7 +22,7 @@ use crate::check::recovery::render::Head;
 use crate::check::recovery::{RecoverFrom, replay_stack};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
-use crate::check::verdict::{CheckRaised, Replay};
+use crate::check::verdict::{CheckError, CheckRaised, Replay};
 use crate::check::witness::{Evidence, RowStanding, VerifiedFailure, require};
 
 /// The stopped worker and the diagnostic input it left behind
@@ -58,7 +58,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // only invariant errors carry a separate diagnostic exit in the report
         let expected = match &**failure {
             Failure::Next(b) => Some(b.cause.raised()),
-            Failure::ActionPropertyError { raised, .. } => raised.kind(),
+            Failure::ActionPropertyError { raised, .. } => Some(raised.kind()),
             Failure::Deadlock(_)
             | Failure::Invariant(..)
             | Failure::Property(..)
@@ -131,14 +131,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut step = 0u64;
         m.start_diagnostic(DiagnosticPass::Step);
         let met = 'actions: {
-            for index in 0..actions.len() {
+            for (index, action) in actions.iter().enumerate() {
                 let mut states = Vec::new();
                 let mut collect = |vars: &[Option<Value>], act: &crate::action::Act| {
-                    if self.prog.dfid.is_some() {
-                        Batch::check_size(states.len(), self.prog.max_set_size)?;
-                    } else if states.len() as u64 >= self.prog.max_set_size {
-                        return Err(recovery("a diagnostic action larger than TLC's StateVec"));
-                    }
+                    Batch::check_size(states.len(), self.prog.max_set_size)?;
                     if states.len() == states.capacity() {
                         let growth = states.len().max(4);
                         m.limits
@@ -160,7 +156,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let built = crate::action::diagnostic_action(m, s, buf, index, &mut collect);
                 buf.fill(None);
                 if let Err(f) = built {
-                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).map(CheckRaised::kind) else {
                         return Err(f.fault);
                     };
                     break 'actions Replay::Raised {
@@ -168,6 +164,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         kind: Some(kind),
                     };
                 }
+                m.output
+                    .regenerated
+                    .successors(&action.act.name, states.len() as u64);
                 if matches!(counts, ReplayCounts::AddVectors) {
                     self.stats.credit(states.len() as u64)?;
                 }
@@ -227,7 +226,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Option<Replay>> {
         // constraints and fingerprinting (including VIEW and symmetry) are
         // part of admitting a successor, before any invariant is evaluated
-        let admission_error = |f: Fault| match CheckRaised::of(&f).and_then(CheckRaised::kind) {
+        let admission_error = |f: Fault| match CheckRaised::of(&f).map(CheckRaised::kind) {
             Some(kind) => Ok(Some(Replay::Raised {
                 check: ReplayCheck::Next,
                 kind: Some(kind),
@@ -272,6 +271,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
+            let found = label.name.clone();
             let repeated = match self.evidence.standing(self.m.budget(), succ_seq, &t)? {
                 RowStanding::New => false,
                 RowStanding::CheckedRepeat => true,
@@ -292,6 +292,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     )?,
                     Admitted::Seen(_)
                 );
+            if !seen {
+                self.m.output.regenerated.found(&found);
+            }
             if let Some(norm) = norm {
                 t = norm;
             }
@@ -320,23 +323,21 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let steps = self.path(&at);
                         let passed = Failure::Invariant(k, at, Breach::False);
                         let step = failure.replayed_step();
-                        let decision = self.recover(RecoverFrom::Continued(&passed, step))?;
+                        let (decision, display) = self.recover_repeated(&passed, step)?;
                         let mut trace = self.render(&steps, Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         if let Some(cont) = &mut self.cont {
-                            cont.diagnostic(name, trace);
+                            cont.diagnostic(name, trace, display);
                         }
                     }
                 },
-                Some((_, Breach::Error { message, raised })) => match raised.kind() {
-                    Some(kind) => {
-                        return stop(Replay::Raised {
-                            check,
-                            kind: Some(kind),
-                        });
-                    }
-                    None => return Err(refused(&message)),
-                },
+                Some((_, Breach::Error { raised, message })) => {
+                    self.place_non_boolean(raised, message);
+                    return stop(Replay::Raised {
+                        check,
+                        kind: Some(raised.kind()),
+                    });
+                }
             }
         }
         if let Some((_, breach)) = self.action_properties(s, St::Full(&t), depth)? {
@@ -344,15 +345,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Breach::False if on_false == ReplayFalse::Ends => {
                     return stop(Replay::Violated(ViolatedCheck::ActionProperty));
                 }
-                Breach::Error { message, raised } => match raised.kind() {
-                    Some(kind) => {
-                        return stop(Replay::Raised {
-                            check: ReplayCheck::ActionProperty,
-                            kind: Some(kind),
-                        });
-                    }
-                    None => return Err(refused(&message)),
-                },
+                Breach::Error { raised, message } => {
+                    self.place_non_boolean(raised, message);
+                    return stop(Replay::Raised {
+                        check: ReplayCheck::ActionProperty,
+                        kind: Some(raised.kind()),
+                    });
+                }
                 Breach::False => {}
             }
         }
@@ -360,6 +359,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             *queued += 1;
         }
         Ok(None)
+    }
+
+    /// Places a check whose value is no Boolean outside the expressions of the replay, since
+    /// TLC tests the value once its evaluation has returned. An error inside the evaluation
+    /// has its place already
+    fn place_non_boolean(&self, raised: CheckRaised, message: CheckError) {
+        match raised {
+            CheckRaised::NotBoolean => self.m.freeze(message, None),
+            CheckRaised::Undefined
+            | CheckRaised::Method
+            | CheckRaised::Tlc
+            | CheckRaised::Sourced
+            | CheckRaised::Runtime
+            | CheckRaised::Module
+            | CheckRaised::Overflow
+            | CheckRaised::Assert => {}
+        }
     }
 
     /// What a false check does to TLC's replay in this search's mode: it ends it, or under

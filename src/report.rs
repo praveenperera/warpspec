@@ -22,6 +22,7 @@ pub(crate) mod transcript;
 use crate::dispatch::{CheckEffects, Path};
 
 use crate::progress::{self, Deepening, Human, Reporter};
+use crate::request::settings::{GraphBudget, Note};
 use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::Answer;
 use answer::ResolveStop;
@@ -41,7 +42,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop, Verdict};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -63,10 +64,6 @@ pub(crate) enum Completion {
     NoCargo,
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
-    Encoding {
-        name: String,
-        limit: warpspec_gen::pipeline::types::EncodingLimit,
-    },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding {
         message: String,
@@ -180,6 +177,8 @@ pub(crate) struct Output {
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
+    /// Where the check may keep what it compiles
+    keeping: crate::cache::health::Keeping,
     request: Option<Invocation>,
     usage_mode: Option<&'static str>,
     json: bool,
@@ -198,6 +197,12 @@ pub(crate) struct Output {
     no_trace: bool,
     continued: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     trace_limit: Option<u64>,
+    progress_interval: Option<Duration>,
+    /// What the check says about the settings it read
+    settings: Vec<Note>,
+    /// The budget the options give a temporal check's state graph, which only a compiled
+    /// search keeps
+    pub(crate) graph_budget: Option<GraphBudget>,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -426,6 +431,7 @@ impl Output {
             None if self.json || self.quiet => return,
             None => Human::for_stderr(),
         };
+        let cadence = cadence.or_every(self.progress_interval);
         self.progress = Some(Reporter::start(render, cadence));
     }
 
@@ -436,6 +442,7 @@ impl Output {
             return;
         }
         let (render, cadence) = Human::for_stderr();
+        let cadence = cadence.or_every(self.progress_interval);
         self.progress = Some(Reporter::start(render, cadence));
     }
 
@@ -482,7 +489,7 @@ impl Output {
     /// already started
     pub(crate) fn spent_building(&mut self, build: Duration) {
         if let Some(model) = &mut self.model {
-            model.build = build;
+            model.build += build;
         }
         if let Some(started) = &mut self.path {
             started.at += build;
@@ -494,18 +501,76 @@ impl Output {
         self.progress.as_ref().map(Reporter::first)
     }
 
+    /// Names on stderr each setting the check ignores, which `--json` reports among its notes
+    /// and `--quiet` leaves out
+    pub(crate) fn show_settings(&self) {
+        if self.notes_on_stderr() {
+            for note in &self.settings {
+                eprintln!("note: {note}");
+            }
+        }
+    }
+
+    fn notes_on_stderr(&self) -> bool {
+        // `warpspec tlc` keeps stdout for TLC's messages and is quiet about its own
+        !self.json && (!self.quiet || self.tlc.is_some())
+    }
+
+    /// The budget of a temporal check's state graph, where the interpreter searched without it
+    fn unspilled(&self) -> Option<Note> {
+        let started = self.path.as_ref()?;
+        let interpreted = match started.path {
+            Path::Interpreter | Path::Fallback(_) => true,
+            Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_) => false,
+        };
+        self.graph_budget
+            .filter(|_| interpreted)
+            .map(Note::GraphInMemory)
+    }
+
     /// Ends the live reports, so nothing they show comes after the answer begins
     fn end_progress(&mut self) {
-        let note = (!self.json && !self.quiet && self.tlc.is_none())
-            .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
+        let declined = (!self.json && !self.quiet && self.tlc.is_none())
+            .then(|| self.decline.as_ref().filter(|d| d.went_to_cpu()))
             .flatten()
             .map(|d| d.note());
-        match (self.progress.take(), note) {
-            (Some(reporter), Some(note)) => reporter.note(note),
-            (None, Some(note)) => eprintln!("{note}"),
-            (_, None) => {}
+        let unspilled = self.unspilled().filter(|_| self.notes_on_stderr());
+        let reporter = self.progress.take();
+        for note in declined
+            .into_iter()
+            .chain(unspilled.map(|note| format!("note: {note}")))
+        {
+            match &reporter {
+                Some(reporter) if self.tlc.is_none() => reporter.note(note),
+                Some(_) | None => eprintln!("{note}"),
+            }
         }
+        drop(reporter);
+        self.warn_of_cache();
         self.deepened = progress::take_deepened();
+    }
+
+    /// Records where the check may keep what it compiles
+    pub(crate) fn keep_in(&mut self, keeping: crate::cache::health::Keeping) {
+        self.keeping = keeping;
+    }
+
+    /// Warns on stderr, once, that the check could not use the cache it was given. Only code
+    /// that came from the cache shows that it could. The answer does not depend on the cache,
+    /// so nothing else changes, not even where stderr takes no more text. `tlc` has no option
+    /// for fewer notes, and its messages go to stdout
+    fn warn_of_cache(&mut self) {
+        let keeping = std::mem::take(&mut self.keeping);
+        let silent = self.json || (self.quiet && self.tlc.is_none());
+        if silent || self.cache.as_ref().is_some_and(|code| code.hit) {
+            return;
+        }
+        if let Some(why) = keeping.problem() {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("warning: the cache cannot be used: {why}\n"),
+            );
+        }
     }
 
     /// Records the cache entry the compiled code came from, once its runner has exited
@@ -559,6 +624,7 @@ impl Output {
             comparison: None,
             compile_deadline: None,
             cache: None,
+            keeping: crate::cache::health::Keeping::Nothing,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
                 cfg: r.cfg.display().to_string(),
@@ -579,6 +645,9 @@ impl Output {
             no_trace: r.effects.no_trace,
             continued: matches!(r.mode, Mode::Continue).then_some(r.options.continue_policy),
             trace_limit: r.features.trace_limit,
+            progress_interval: r.settings.progress_interval,
+            settings: r.settings.notes.clone(),
+            graph_budget: None,
         }
     }
 
@@ -612,9 +681,6 @@ impl Output {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
             }
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
-            Ok(Completion::Encoding { name, limit }) => {
-                stop::encoding(&self, &startup, &name, limit)
-            }
             Ok(Completion::RunnerEncoding { message, reason }) => {
                 stop::runner_encoding(&self, &startup, &message, reason)
             }
@@ -716,6 +782,18 @@ impl Completion {
     }
     pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
         Self::Answer(Answer::Settled(Box::new(report)), Box::default())
+    }
+    /// Whether this is the answer that the model passes
+    pub(crate) fn passed(&self) -> bool {
+        match self {
+            Self::Answer(answer, _) => *answer.verdict() == Verdict::Passed,
+            Self::Paused(_)
+            | Self::RunnerFault(_)
+            | Self::NoCargo
+            | Self::Overflow(_)
+            | Self::RunnerEncoding { .. }
+            | Self::Declined(_) => false,
+        }
     }
     /// The stop of a check whose only engine is the compiler, which declined it for `why`
     pub(crate) fn declined(why: String) -> Self {

@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/praveenperera/warpspec/blob/master/docs/schema/cache-cleanup-v1.json",
+  "title": "warpspec cache clean --json and cache prune --json",
+  "description": "The JSON object `warpspec cache clean --json` and `warpspec cache prune --json` print on stdout. A command that fails prints `{\"error\": ...}` and exits 1 instead; one that `refused` or `failed` to remove something prints this and exits 1. A field added is a compatible change, so objects may carry keys this schema does not list and readers should ignore them; a field removed, renamed or retyped makes a new file.",
+  "type": "object",
+  "required": [
+    "cache_dir",
+    "exists",
+    "dry_run",
+    "areas",
+    "legacy_only",
+    "max_age_days",
+    "max_bytes",
+    "refused",
+    "removed",
+    "removed_count",
+    "freed_bytes",
+    "failed",
+    "leased_count",
+    "remaining_count",
+    "remaining_bytes"
+  ],
+  "properties": {
+    "cache_dir": {
+      "type": "string"
+    },
+    "exists": {
+      "type": "boolean"
+    },
+    "dry_run": {
+      "type": "boolean",
+      "description": "Whether `removed` only lists what would go"
+    },
+    "areas": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "models",
+          "code",
+          "build",
+          "runtime",
+          "kernels",
+          "digests",
+          "nvrtc"
+        ]
+      },
+      "description": "The areas the command was about"
+    },
+    "legacy_only": {
+      "type": "boolean",
+      "description": "Whether it was only about what older releases wrote outside the layout"
+    },
+    "max_age_days": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "The age `prune` was given"
+    },
+    "max_bytes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "The size `prune` was given or took from the environment"
+    },
+    "refused": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why nothing, or not all that was selected, was removed"
+    },
+    "removed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "area",
+          "bytes",
+          "last_used"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "area": {
+            "enum": [
+              "models",
+              "code",
+              "build",
+              "runtime",
+              "kernels",
+              "digests",
+              "nvrtc"
+            ]
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_used": {
+            "$ref": "#/$defs/stamp"
+          }
+        }
+      }
+    },
+    "removed_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "freed_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "error"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "Entries that could not be removed"
+    },
+    "leased_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Entries kept because a running check uses them"
+    },
+    "remaining_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Selected entries still in the cache"
+    },
+    "remaining_bytes": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "stamp": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "A time, null where there is none",
+      "required": [
+        "unix",
+        "utc"
+      ],
+      "properties": {
+        "unix": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds since the epoch"
+        },
+        "utc": {
+          "type": "string",
+          "description": "The same time as RFC 3339 UTC"
+        }
+      }
+    }
+  }
+}

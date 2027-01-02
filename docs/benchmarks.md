@@ -289,7 +289,7 @@ The default suite runs `warpspec check SPEC CFG --json --cpu --cpu-backend jit -
 | Peak memory | The largest resident size the kernel recorded for the process |
 | Cold compile time | `timings.total_s` minus `run_s`, with an empty cache |
 
-`timings.search_s` is not compared. In v0.4.0 it starts with the compiled search, but from v0.5 it starts before the model is compiled. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. On Linux, peak memory is read from the child's post-exec `/proc/<pid>/status` `VmHWM` at exit rather than `wait4`'s `ru_maxrss`, so the benchmark tool's own memory never raises small models' peaks.
+`timings.search_s` is not compared. It leaves out the trace and the checks after the search, which `run_s` includes. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. On Linux, peak memory is read from the child's post-exec `/proc/<pid>/status` `VmHWM` at exit rather than `wait4`'s `ru_maxrss`, so the benchmark tool's own memory never raises small models' peaks.
 
 The cases and their expected answers are in `specs/bench/cases.toml`. Missing files in the selected suite are an error.
 

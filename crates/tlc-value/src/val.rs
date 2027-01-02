@@ -47,11 +47,13 @@ mod sort;
 mod tests;
 mod write;
 
+use crate::SetSource;
+use std::rc::Rc;
 use warpspec_sema::Atom;
 use warpspec_value::error::Fault;
 use warpspec_value::error::R;
-use warpspec_value::kind::LIST_LIMIT;
 
+use crate::order::Misread;
 use convert::normalize_in_place;
 use items::no_values;
 use sort::{ConcreteOrder, concrete_order, permute};
@@ -69,16 +71,20 @@ pub use convert::{
 };
 pub(crate) use convert::{Listing, fun_in_order};
 pub(crate) use graph::IntervalCheck;
-pub(crate) use identity::interval_len;
+pub(crate) use identity::{interval_len, oversized_interval};
 pub use items::Items;
 pub(crate) use lazy::mark_converted;
 pub use lazy::{Lazy, LazySet, Listed, Origin, SetOrder, Walk};
 pub use member::{member, search_set, subseteq, union_finite, walkable};
 pub use report::{
     check_diagnostic, contains_failed_filter, failed_filter_error, filter_failure,
-    holds_unlisted_union, holds_unsorted, tlc_prints, unprintable_initial, unsorted_error,
+    holds_unlisted_union, holds_unsorted, may_print_described, tlc_prints, unprintable_initial,
+    unsorted_error,
 };
-pub use size::{lazy_len, set_len, tlc_is_empty, tlc_size};
+pub use size::{
+    SetCount, check_interval_size, holds_unsized, lazy_count, lazy_len, listing_size, set_count,
+    set_len, tlc_is_empty, tlc_size,
+};
 pub use sort::{ModelUpdate, sort_dedup_with, strictly_sorted, try_sort_by};
 pub(crate) use sort::{concrete, unsorted, untyped_model};
 pub use write::TLC_LISTED_SUBSET_BASE;
@@ -112,6 +118,9 @@ pub enum Value {
     LazyFun(LazyFunId),
     /// A set not listed
     Lazy(LazySet),
+    /// What a record field gives whose name TLC's Java sorted away from its value. Only what
+    /// passes a value on without looking at it asks for one ([`Value::held`])
+    Misread(Rc<Misread>),
 }
 
 /// The form a function keeps its domain in, as shown by `DOMAIN`: TLC keeps the interval
@@ -195,7 +204,7 @@ impl Value {
 
     /// A tuple, whose domain is the interval `1..n`
     pub fn tuple(xs: Items<Value>) -> Value {
-        Value::Seq(xs, Dom::Tuple)
+        Value::Seq(xs.noting_misread(), Dom::Tuple)
     }
 
     pub fn kind(&self) -> Kind {
@@ -206,6 +215,7 @@ impl Value {
             Value::Model(_) => Kind::Model,
             Value::Set(_) | Value::Lazy(_) => Kind::Set,
             Value::Seq(..) | Value::Rec(..) | Value::Fun(..) | Value::LazyFun(_) => Kind::Fcn,
+            Value::Misread(m) => m.look().kind(),
         }
     }
 
@@ -220,6 +230,7 @@ impl Value {
             Value::Seq(..) => "tuple",
             Value::Rec(..) => "record",
             Value::Fun(..) | Value::LazyFun(_) => "function",
+            Value::Misread(m) => m.look().describe(),
         }
     }
 
@@ -337,7 +348,8 @@ impl Value {
         Ok(Value::tuple(budget.items(xs)?))
     }
 
-    /// Build over an already normalized set enumeration without comparing its keys again
+    /// Build over an already normalized set enumeration, in the order of its members, with the
+    /// error TLC raises where it cannot sort them as a function's keys
     pub fn on_normalized_domain(
         mut kv: Vec<(Value, Value)>,
         dom: Dom,
@@ -347,6 +359,7 @@ impl Value {
             normalize_in_place(k, budget)?;
             normalize_in_place(v, budget)?;
         }
+        crate::function::check_sorted_domain(&kv, budget)?;
         fun_sorted(kv, dom, budget)
     }
 
@@ -387,7 +400,7 @@ impl Value {
             return Ok(Value::empty_seq());
         }
         fs.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Value::Rec(budget.items(fs)?, form))
+        Ok(Value::Rec(budget.items(fs)?.noting_misread(), form))
     }
 
     /// A record literal in written field order, as TLC's RcdConstructor builds it: the
@@ -403,14 +416,88 @@ impl Value {
         Value::insertion_record(fs, budget)
     }
 
-    /// Mark a fresh record literal built by TLC's diagnostic pass, including one
-    /// that a later function lookup will compare as a domain key
-    pub fn diagnostic_record(fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
-        let record = Self::written_record(fs, budget)?;
-        if let Self::Rec(fields, RecordForm::Record) = &record {
-            fields.0.record_source().set(true);
+    /// This value, just made, with whether TLC gives it a source. Its call-stack tool gives one
+    /// to each tuple, record and set a literal makes, which the value keeps as a part deep
+    /// inside another, and a module's Java or an `EXCEPT` makes one without
+    pub fn with_source(self, sourced: bool) -> Value {
+        match &self {
+            // empty parts may be shared
+            Self::Set(parts) | Self::Seq(parts, Dom::Tuple) if !parts.is_empty() => {
+                parts.0.set_sourced(sourced);
+            }
+            Self::Lazy(l) => {
+                if let Lazy::Unreduced(written, _, Origin::Enum) = &**l {
+                    written.0.set_sourced(sourced);
+                }
+            }
+            Self::Rec(fields, RecordForm::Record) => fields.0.set_sourced(sourced),
+            _ => {}
         }
-        Ok(record)
+        self
+    }
+
+    /// Whether TLC gives this value itself, not its parts, a source, `None` where that is
+    /// unknown. It gives none to a scalar or to a function it has built
+    pub fn sourced(&self) -> Option<bool> {
+        match self {
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::Fun(..) => {
+                Some(false)
+            }
+            Self::Set(parts) | Self::Seq(parts, Dom::Tuple) => parts.0.sourced(),
+            Self::Rec(fields, RecordForm::Record) => fields.0.sourced(),
+            Self::Seq(..) | Self::Rec(_, RecordForm::Function) => Some(false),
+            Self::Lazy(l) => match (l.source(), &**l) {
+                (SetSource::None, _) => Some(false),
+                (SetSource::Expression, Lazy::Unreduced(written, _, Origin::Enum)) => {
+                    written.0.sourced()
+                }
+                (SetSource::Expression, _) => None,
+            },
+            Self::LazyFun(_) => None,
+            Self::Misread(m) => match m.readings().map(Self::sourced) {
+                [own, beside] if own == beside => own,
+                _ => None,
+            },
+        }
+    }
+
+    /// The value a set operator returned, as the new set with a source of its own that TLC makes:
+    /// its members are copied where an operand may share them
+    pub fn with_operator_source(self, budget: Budget<'_>) -> R<Value> {
+        let set = match &self {
+            Self::Set(xs) => Self::Set(budget.items_of(xs)?),
+            Self::Lazy(l) => match &**l {
+                Lazy::Unreduced(written, Walk::Elements, Origin::Enum) => {
+                    Self::unreduced_walk(budget.items_of(written)?, false, Origin::Enum)
+                }
+                _ => self,
+            },
+            _ => self,
+        };
+        Ok(set.with_source(true))
+    }
+
+    /// Calls `f` on this value and each part of it that is already listed
+    pub fn each_listed_part(&self, f: &mut impl FnMut(&Value)) {
+        f(self);
+        match self {
+            Self::Set(xs) | Self::Seq(xs, _) => xs.iter().for_each(|x| x.each_listed_part(f)),
+            Self::Rec(fs, _) => fs.iter().for_each(|(_, x)| x.each_listed_part(f)),
+            Self::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
+                k.each_listed_part(f);
+                x.each_listed_part(f);
+            }),
+            Self::Lazy(l) => {
+                if let Lazy::Unreduced(written, _, Origin::Enum) = &**l {
+                    written.iter().for_each(|x| x.each_listed_part(f));
+                    if let Some(sorted) = l.sorted_literal() {
+                        f(&Self::set_sorted(sorted.clone()));
+                    }
+                }
+            }
+            Self::Misread(m) => m.look().each_listed_part(f),
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {}
+        }
     }
 
     /// Whether a value is a set, listed or not
@@ -442,8 +529,9 @@ impl Value {
             Value::Rec(fs, _) => fs.needs_fingerprint_norm(),
             Value::Fun(kv, _) => kv.needs_fingerprint_norm(),
             Value::LazyFun(_) => true,
+            Value::Misread(_) => true,
             Value::Lazy(l) => match &**l {
-                Lazy::Interval(a, b) => interval_len(*a, *b) > LIST_LIMIT,
+                Lazy::Interval(a, b) => oversized_interval(*a, *b),
                 Lazy::Held(xs, _) => xs.needs_fingerprint_norm(),
                 Lazy::Unreduced(_, _, Origin::Enum) => true,
                 _ => true,

@@ -422,12 +422,16 @@ mod tests {
             ArtifactLease::take(&publish(&entry, b"leased").unwrap()).unwrap()
         };
         let clean = |removal: Removal<'_>| {
-            let trimmed =
-                eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal).unwrap();
-            (trimmed.entries, trimmed.leased)
+            let trimmed = eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal);
+            assert!(trimmed.failed.is_empty());
+            (trimmed.removed.len(), trimmed.leased)
         };
         // the lease outlives the layout hold it was taken under, which others may then take
-        let clean_alone = || clean(Removal::Under(&ExclusiveLayout::try_hold(root).unwrap()));
+        let clean_alone = || {
+            clean(Removal::Under(
+                &ExclusiveLayout::try_hold(root).unwrap().unwrap(),
+            ))
+        };
 
         assert_eq!(clean(Removal::DryRun), (1, 1));
         assert_eq!(state_of(&unused, "B:1"), "complete");

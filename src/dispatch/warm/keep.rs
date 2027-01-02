@@ -73,7 +73,7 @@ impl Candidate {
             (Search::Simulate(walks) | Search::Generate(walks), SearchExit::Simulate(exit))
                 if matches!(exit.end, WalkEnd::Completed) =>
             {
-                (exit.stats.initial, Some(walks.actions))
+                (exit.stats.initial.generated, Some(walks.actions))
             }
             _ => return None,
         };
@@ -172,4 +172,5 @@ fn plain_pass(report: &Report) -> bool {
         && finalized.is_none()
         && pending_writes.is_empty()
         && messages.evaluation.is_none()
+        && messages.also_violated.is_none()
 }

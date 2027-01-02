@@ -57,6 +57,7 @@ mod load;
 mod memory;
 mod par;
 mod reach;
+mod regenerated;
 mod render;
 mod run;
 mod simulate;
@@ -79,37 +80,38 @@ pub use capability::{
     Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
-    Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
-    InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit,
-    NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
-    PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace,
-    Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    Cancel, CheckError, CheckMessages, DumpedSets, GraphWritten, InitCount, InitDiagnostic,
+    InitReported, InitStep, InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso,
+    Limits, MemoryLimit, NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER,
+    PossibleRegisters, PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner,
+    RecoveredTrace, Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
     ActionCoverage, CommandCheck, ContinueDisplay, ContinueFailure, ContinueKind, ContinueRaise,
-    CoverageReport, DumpFormat, DumpOption, DumpReport, TraceDump, TraceFormat,
+    CoverageReport, DumpFormat, DumpOption, DumpReport, RepeatedDisplay, RepeatedViolation,
+    TraceDump, TraceFormat,
 };
 pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;
 pub use finalize::{
     AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
-    PostconditionHeld, PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
+    PostconditionHeld, PostconditionOutcome, Postconditions, RowFault, Transcript, WitnessOutcome,
 };
 pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
 pub use load::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, SourceDeps, ViewTraceOption,
-    WorkerChoice,
+    AfterAssigned, CycleSearch, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, OutputClash,
+    OutputPath, Outputs, SourceDeps, ViewTraceOption, WorkerChoice, settled,
 };
 pub use render::ShownState;
 pub use run::{
-    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind, Phase,
-    Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
-    RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof,
-    VerifiedSearchExit, startup, startup_walk,
+    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind,
+    NodeLabels, Phase, Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity,
+    RunRegisters, RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport,
+    UnusedProof, VerifiedSearchExit, startup, startup_walk,
 };
 pub use simulate::{SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
 pub use snapshot::{
@@ -306,7 +308,7 @@ pub fn check_with_progress<C: RunGrant + Send, F: FnMut(Progress)>(
             let prog = load::load(spec, cfg, &options, load::LoadMode::Bfs)?;
             let host = capability::host_of(grant);
             let result = check::run(&prog, host.authority(), limits, stack, start);
-            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            prog.check_order().map_err(Stop::Unsupported)?;
             result
         },
         |stop| stop,
@@ -340,7 +342,7 @@ pub fn simulate<C: RunGrant + Send>(
             )?;
             let host = capability::host_of(grant);
             let result = simulate::run(&prog, host.authority(), sim, limits, stack);
-            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            prog.check_order().map_err(Stop::Unsupported)?;
             result
         },
         |stop| stop,
@@ -368,8 +370,7 @@ pub fn conform<C: RunGrant + Send>(
                 .map_err(ConformStop::Stop)?;
             let host = capability::host_of(grant);
             let result = conform::run(&prog, host.authority(), conform, limits, stack);
-            prog.interner
-                .check_order()
+            prog.check_order()
                 .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;
             result
         },

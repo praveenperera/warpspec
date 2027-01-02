@@ -8,12 +8,12 @@
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::wire::LivenessStats;
-use warpspec_abi::wire::claim::Lasso;
+use warpspec_abi::wire::claim::{Check, Lasso, Path};
 
-use super::evidence::lasso_from_lineage;
+use super::evidence::{finite_path_from_lineage, lasso_from_lineage};
 use super::frontier::Discovered;
 use super::lineage::Lineage;
-use super::row::check_ordered_walk;
+use super::row::{check_ordered_walk, named_check};
 use super::visited::{Admitted, IndexStop, Numbering, Visited};
 use crate::Storage;
 use crate::check_order::Item;
@@ -25,6 +25,8 @@ use crate::liveness::claim::{Generated, Next, Recorder};
 pub(super) enum Outcome {
     Passed { stats: LivenessStats },
     Lasso { lasso: Lasso, stats: LivenessStats },
+    /// A finite path that violates the safety part of `property`
+    Prefix { property: Check, path: Path, stats: LivenessStats },
     Full(IndexStop),
 }
 
@@ -50,7 +52,7 @@ impl Drop for MuteGuard {
 
 fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
     crate::HostStop::unsupported(format!(
-        "under the SYMMETRY, the search over every state for the temporal PROPERTIES met an error on a state the search by orbits did not stand for, which TLC never reaches: {what}"
+        "under the SYMMETRY, the search over every state for the temporal PROPERTIES met an error on a state the search by orbits did not stand for: {what}"
     ))
     .into()
 }
@@ -99,14 +101,18 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
     let mut expanded = 0usize;
     let mut level_end = states.len();
     let mut level = 1u64;
-    table.start_level(level_end);
+    if let Err(stop) = table.start_level(level_end) {
+        return Ok(Outcome::Full(stop));
+    }
 
     let mut kept: Vec<(u32, P::St)> = Vec::new();
     while expanded < states.len() {
         if expanded == level_end {
             level += 1;
             level_end = states.len();
-            table.start_level(level_end);
+            if let Err(stop) = table.start_level(level_end) {
+                return Ok(Outcome::Full(stop));
+            }
             states.start_level(true);
             states.drop_before(expanded)?;
         }
@@ -215,7 +221,11 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         match recorder.expanded(index as u32, &state, initial, &kept)? {
             Next::Passed => {}
             Next::Atom(_) => return Err(unreduced_stop("evaluating a temporal property")),
-            Next::Safety { .. } => return Err(unreduced_stop("a safety-temporal violation")),
+            Next::Safety { check, path } => {
+                let property = named_check(check, meta.live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
+                let path = finite_path_from_lineage::<P>(&lineage, &table, &path)?;
+                return Ok(Outcome::Prefix { property, path, stats: recorder.stats() });
+            }
         }
         expanded += 1;
     }
@@ -596,7 +606,7 @@ mod tests {
                     assert_eq!(stats.states, 2);
                     assert_eq!(stats.edges, 2);
                 }
-                Outcome::Lasso { .. } => panic!("unexpected lasso"),
+                Outcome::Lasso { .. } | Outcome::Prefix { .. } => panic!("unexpected violation"),
                 Outcome::Full(stop) => panic!("unexpected capacity stop: {stop:?}"),
             }
         }

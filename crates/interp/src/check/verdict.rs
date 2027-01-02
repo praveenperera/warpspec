@@ -468,18 +468,18 @@ impl CheckRaised {
         })
     }
 
-    /// The class of TLC's exception, which gives the exit where TLC's replay raises it; none
-    /// for a value that is no Boolean, which TLC finds past the evaluation
-    pub(crate) fn kind(self) -> Option<RaisedKind> {
+    /// The class of TLC's exception, which gives the exit where TLC's replay raises it
+    pub(crate) fn kind(self) -> RaisedKind {
         match self {
             CheckRaised::Method
             | CheckRaised::Tlc
             | CheckRaised::Sourced
             | CheckRaised::Undefined
-            | CheckRaised::Runtime => Some(RaisedKind::Core),
-            CheckRaised::Module | CheckRaised::Overflow => Some(RaisedKind::Module),
-            CheckRaised::Assert => Some(RaisedKind::Assert),
-            CheckRaised::NotBoolean => None,
+            // `Tool.isValid` raises it with `Assert.fail`, as the evaluator raises its errors
+            | CheckRaised::NotBoolean
+            | CheckRaised::Runtime => RaisedKind::Core,
+            CheckRaised::Module | CheckRaised::Overflow => RaisedKind::Module,
+            CheckRaised::Assert => RaisedKind::Assert,
         }
     }
 
@@ -488,15 +488,14 @@ impl CheckRaised {
     pub(crate) fn claimed(self) -> Option<RaisedKind> {
         match self {
             CheckRaised::Undefined => Some(RaisedKind::Undefined),
-            // TLC's test for a Boolean raises a core error of its own
-            CheckRaised::NotBoolean => Some(RaisedKind::Core),
-            CheckRaised::Method
+            CheckRaised::NotBoolean
+            | CheckRaised::Method
             | CheckRaised::Tlc
             | CheckRaised::Sourced
             | CheckRaised::Runtime
             | CheckRaised::Module
             | CheckRaised::Overflow
-            | CheckRaised::Assert => self.kind(),
+            | CheckRaised::Assert => Some(self.kind()),
         }
     }
 

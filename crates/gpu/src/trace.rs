@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_abi::{FaultKind, PrunedCodes, SiteRef, TRUNCATED_SITE, classify_site};
-use warpspec_lir::meta::{InitEvidence, InitItem, ModelMeta, PrunedFail};
+use warpspec_lir::meta::{InitEvidence, InitRow, ModelMeta, PrunedFail};
 use warpspec_lir::traced::Outcome;
 use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{
@@ -178,10 +178,30 @@ pub struct OrderedRecords {
     pub inv: Vec<u32>,
 }
 
+/// One initial state of the ordered stream
+enum Root {
+    /// The kept state at this index of `init`, which the device judges
+    Kept(usize),
+    /// A state the constraints prune, judged when the model was compiled
+    Pruned { state: Vec<u64>, code: u32 },
+}
+
+impl From<InitRow<'_>> for Root {
+    fn from(row: InitRow<'_>) -> Self {
+        match row {
+            InitRow::Kept(i) => Self::Kept(i),
+            InitRow::Pruned { state, code } => Self::Pruned {
+                state: state.to_vec(),
+                code,
+            },
+        }
+    }
+}
+
 /// Why a device's ordered records are not builds a trace search can read
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderedRecordError {
-    /// The device retains kept Init words only, and a constraint pruned at least one state
+    /// The model does not record the words of an initial state its constraints prune
     PrunedInit,
     /// A column is not as long as the records it holds
     Length,
@@ -244,7 +264,7 @@ impl fmt::Display for OrderedRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::PrunedInit => {
-                f.write_str("the GPU does not retain constraint-pruned initial states")
+                f.write_str("the model does not record an initial state its constraints prune")
             }
             Self::Length => f.write_str("ordered records of unequal lengths"),
             Self::Outcome { at } => write!(f, "ordered record {at} has no valid outcome"),
@@ -473,6 +493,8 @@ pub struct Tracer<D> {
     words: usize,
     init: Vec<u64>,
     evidence: InitEvidence,
+    /// Init's complete order, or None where the model misses a pruned state
+    roots: Option<Vec<Root>>,
     actions: Vec<u32>,
     init_generated: u64,
     init_pruned: Vec<u32>,
@@ -529,6 +551,10 @@ impl<D: TraceDevice> Tracer<D> {
         let init = meta
             .init_evidence()
             .map_err(|e| D::stopped_error(e.to_string()))?;
+        let roots = meta
+            .init_rows()
+            .map_err(|e| D::stopped_error(e.to_string()))?
+            .map(|rows| rows.into_iter().map(Root::from).collect());
         Ok(Self {
             dev,
             recovery: RecoveryCounts::default(),
@@ -544,6 +570,7 @@ impl<D: TraceDevice> Tracer<D> {
                 .collect(),
             init_at: meta.init_at.clone(),
             evidence: init,
+            roots,
             actions: meta.tlc_action_ids.clone(),
             init_generated: meta.init_generated,
             // every ordered record carries the whole cursor, pruned or not
@@ -583,26 +610,24 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 "wide keys require an ordered Init stream".into(),
             ));
         }
-        // construction checked the ordinals against the generated count, and init checks both device columns
+        // construction placed every state, and init checks both device columns
         let states = self.init()?;
-        if (self.evidence.kept() as u64) < self.init_generated {
-            return Err(OrderedRecordError::PrunedInit.into());
-        }
-        let mut roots = Vec::with_capacity(states.len());
-        for (at, item) in self.evidence.items() {
-            let InitItem::Kept(i) = item else {
-                return Err(OrderedRecordError::PrunedInit.into());
-            };
-            if at as usize != roots.len() {
-                return Err(D::stopped_error("invalid Init ordinal".into()));
-            }
-            roots.push(
-                states
-                    .initial(i, self.words)
-                    .ok_or(OrderedRecordError::Length)?,
-            );
-        }
-        Ok(Some(roots))
+        let roots = self.roots.as_ref().ok_or(OrderedRecordError::PrunedInit)?;
+        roots
+            .iter()
+            .map(|root| {
+                Ok(match root {
+                    Root::Kept(i) => states
+                        .initial(*i, self.words)
+                        .ok_or(OrderedRecordError::Length)?,
+                    Root::Pruned { state, code } => Candidate::Pruned {
+                        state: state.clone(),
+                        code: *code,
+                    },
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>, Self::Error> {

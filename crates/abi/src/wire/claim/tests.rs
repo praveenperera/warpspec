@@ -1,5 +1,5 @@
 use super::*;
-use crate::search_counts::DfidIteration;
+use crate::search_counts::{DfidIteration, WalkRoots};
 use serde_json::json;
 use std::vec;
 
@@ -108,6 +108,33 @@ fn dispatch_measurements_ride_beside_the_outcome() {
     assert_eq!(measured.workers_ran(), 3);
     assert_eq!(measured.parallel_batches(), 2);
     assert_eq!(decoded.outcome(), &outcome);
+}
+
+#[test]
+fn the_search_time_rides_beside_the_outcome() {
+    let request = request(Search::Bfs);
+    let outcome = stopped(
+        Stop::Unsettled {
+            reason: NonEmpty(String::from("cannot test membership")),
+            trap: None,
+            stage: None,
+        },
+        Progress::Unavailable,
+    );
+    let claim = ExitClaim::new(request.clone(), outcome.clone()).unwrap();
+    assert_eq!(claim.seconds(), 0.0);
+    let decode = |claim: &ExitClaim| {
+        let encoded = serde_json::to_vec(claim).unwrap();
+        ExitClaim::decode(&encoded, &request).unwrap()
+    };
+    assert_eq!(decode(&claim).seconds(), 0.0);
+    let took = core::time::Duration::from_millis(1500);
+    let decoded = decode(&claim.clone().with_elapsed(took));
+    assert_eq!(decoded.seconds(), 1.5);
+    assert_eq!(decoded.outcome(), &outcome);
+    // a time past the field's width keeps its widest value
+    let most = claim.with_elapsed(core::time::Duration::MAX);
+    assert_eq!(decode(&most).seconds(), most.seconds());
 }
 
 const STAGES: [(TrapStage, &str); 5] = [
@@ -317,7 +344,7 @@ fn claims_bind_startup_completion_and_pause_to_the_request() {
             search,
             SearchExit::Simulate(SimulationExit {
                 stats: WalkStats {
-                    initial: 1,
+                    initial: WalkRoots::all(1),
                     generated: 2,
                     completed_walks: 1,
                     max_depth_reached: 1,

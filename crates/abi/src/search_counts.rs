@@ -303,6 +303,30 @@ impl DfidCounts {
     }
 }
 
+/// The initial states of a simulation, counted before any behavior starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "wire",
+    derive(Serialize, Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct WalkRoots {
+    /// Raw Init vector length
+    pub generated: u64,
+    /// The ones the constraints keep, from which each behavior draws its first state
+    pub kept: u64,
+}
+
+impl WalkRoots {
+    /// An Init of `n` states, none pruned
+    pub const fn all(n: u64) -> Self {
+        Self {
+            generated: n,
+            kept: n,
+        }
+    }
+}
+
 /// Walk statistics do not imply a minimum number of steps per walk
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
@@ -311,8 +335,8 @@ impl DfidCounts {
     serde(deny_unknown_fields)
 )]
 pub struct WalkStats {
-    /// Raw Init vector length
-    pub initial: u64,
+    /// Init's states before any behavior starts
+    pub initial: WalkRoots,
     /// Init plus complete successor emissions, including pruned states
     pub generated: u64,
     /// Number finished before the current exit
@@ -326,7 +350,7 @@ pub struct WalkStats {
 impl WalkStats {
     /// Complete emissions across all executed walks
     pub fn successors(self) -> Option<u64> {
-        self.generated.checked_sub(self.initial)
+        self.generated.checked_sub(self.initial.generated)
     }
 }
 

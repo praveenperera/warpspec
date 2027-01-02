@@ -558,18 +558,87 @@ pub fn same_module_text(a: &str, b: &str) -> bool {
         return true;
     }
     let (la, lb) = (lexer::lex(a), lexer::lex(b));
-    if la.error.is_some() || lb.error.is_some() || la.tokens.len() != lb.tokens.len() {
-        return false;
+    la.error.is_none()
+        && lb.error.is_none()
+        && placed(a, &la.tokens, &[]).eq(placed(b, &lb.tokens, &[]))
+}
+
+/// The tokens of `text` outside the ranges `without`, each with its column and whether it
+/// starts a line
+fn placed<'a>(
+    text: &'a str,
+    tokens: &'a [lexer::Token],
+    without: &'a [Range],
+) -> impl Iterator<Item = (lexer::Tk, &'a str, u32, bool)> {
+    let starts_line = |i: usize| i == 0 || tokens[i - 1].end_line < tokens[i].begin_line;
+    tokens
+        .iter()
+        .enumerate()
+        .filter(move |(_, t)| !without.iter().any(|r| holds(r, t)))
+        .map(move |(i, t)| (t.kind, t.text(text), t.begin_col, starts_line(i)))
+}
+
+fn holds(range: &Range, token: &lexer::Token) -> bool {
+    let at = (token.begin_line, token.begin_col);
+    (range.begin_line, range.begin_col) <= at && at <= (range.end_line, range.end_col)
+}
+
+/// The operators `module`, parsed from `text`, defines beside everything the module text
+/// `original` holds, or none where the two differ in anything else
+///
+/// Without these definitions, and the RECURSIVE declarations of their names alone, the texts
+/// are the same by the rule of [`same_module_text`]. No token of `original` spells one of the
+/// names, so each token of it reads as it does without them
+pub fn definitions_added(
+    original: &str,
+    text: &str,
+    module: &ast::Module,
+) -> Option<Vec<std::rc::Rc<str>>> {
+    let (old, new) = (lexer::lex(original), lexer::lex(text));
+    if old.error.is_some() || new.error.is_some() {
+        return None;
     }
-    let starts_line =
-        |toks: &[lexer::Token], i: usize| i == 0 || toks[i - 1].end_line < toks[i].begin_line;
-    (0..la.tokens.len()).all(|i| {
-        let (x, y) = (&la.tokens[i], &lb.tokens[i]);
-        x.kind == y.kind
-            && x.text(a) == y.text(b)
-            && x.begin_col == y.begin_col
-            && starts_line(&la.tokens, i) == starts_line(&lb.tokens, i)
-    })
+    let spelled: std::collections::HashSet<&str> =
+        old.tokens.iter().map(|t| t.text(original)).collect();
+    let is_own = |name: &str| {
+        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !spelled.contains(name)
+    };
+    let (mut names, mut ranges) = (Vec::new(), Vec::new());
+    for unit in &module.units {
+        match unit {
+            ast::Unit::Def(def) if is_own(&def.name.name) => {
+                match &def.kind {
+                    ast::DefKind::Op { .. } | ast::DefKind::Fcn { .. } => {}
+                    ast::DefKind::Instance { .. } => return None,
+                }
+                names.push(def.name.name.clone());
+                ranges.push(def.range);
+            }
+            ast::Unit::Recursive(decls) if decls.iter().all(|d| is_own(&d.name.name)) => {
+                let (first, last) = (decls.first()?.range, decls.last()?.range);
+                let at = new.tokens.iter().position(|t| holds(&first, t))?;
+                let keyword = new.tokens[at.checked_sub(1)?].range();
+                ranges.push(Range {
+                    begin_line: keyword.begin_line,
+                    begin_col: keyword.begin_col,
+                    ..last
+                });
+            }
+            ast::Unit::Def(_)
+            | ast::Unit::Recursive(_)
+            | ast::Unit::Variables { .. }
+            | ast::Unit::Constants { .. }
+            | ast::Unit::Instance { .. }
+            | ast::Unit::Assume { .. }
+            | ast::Unit::Theorem(_)
+            | ast::Unit::Module(_)
+            | ast::Unit::UseOrHide(_)
+            | ast::Unit::Separator => {}
+        }
+    }
+    placed(original, &old.tokens, &[])
+        .eq(placed(text, &new.tokens, &ranges))
+        .then_some(names)
 }
 
 /// Whether `name` is one of the standard modules built into this crate, the ones

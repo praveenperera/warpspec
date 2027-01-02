@@ -37,7 +37,7 @@
         "metal",
         "cuda"
       ],
-      "description": "The GPU backend this build of warpspec has: Metal on macOS, CUDA elsewhere"
+      "description": "The GPU backend the report answers for: the one `--gpu-report=cuda` or `--gpu-report=metal` names, otherwise the one a check on this system uses, Metal on macOS and CUDA elsewhere"
     },
     "spec": {
       "type": "string",

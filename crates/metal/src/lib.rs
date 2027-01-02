@@ -198,6 +198,7 @@ impl Model {
             invariant_failed: false,
             pruned: Default::default(),
             init_at: Vec::new(),
+            unkeyed_init: Vec::new(),
             tlc_action_ids: Vec::new(),
             cursor_words: 1,
             symmetry: false,

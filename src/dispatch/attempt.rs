@@ -1,5 +1,4 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
-use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
     name_symmetry, take_over,
@@ -20,13 +19,15 @@ use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledRegisters, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects,
+    NodeLabels, PackedModel, ReadyRun, Stop,
 };
 use warpspec_lir::ir::InitReplay;
 
@@ -63,22 +64,6 @@ pub(super) fn execute<'a>(
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         return interpret_only(ready, plan.interpreter(), output);
     };
-    // a compiled search hands its whole graph over once it ends, which costs memory for every
-    // step, where the interpreter writes each step as it takes it
-    if let Some(flag) = plan.options.graph
-        && let Some(may) = policy.may_interpret()
-    {
-        let flag = if output.tlc.is_some() {
-            tlc_flag(flag)
-        } else {
-            flag
-        };
-        let why = Fallback::new(
-            FallbackKind::Routed(Route::Graph),
-            format!("{flag} follows each step of the search"),
-        );
-        return interpret(ready, may, Some(why), output);
-    }
 
     Attempt {
         ready,
@@ -107,6 +92,25 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 FallbackKind::Routed(Route::Continue),
                 "continued checks with properties or runtime effects require the interpreter"
                     .into(),
+            ));
+        }
+        // the interpreter labels each node as its search finds the state. A compiled search gives
+        // its states once it ended, with no more of it for the ALIAS to read, and each set of one
+        // without the notation TLC may print it in
+        let labels = match (self.ready.node_labels(), self.policy.may_interpret()) {
+            (NodeLabels::Variables, _) | (NodeLabels::OfState, None) => None,
+            (NodeLabels::OfState, Some(_)) => {
+                Some("TLC labels each node of a DOT state graph with the value of the cfg's ALIAS")
+            }
+            (NodeLabels::OfSearch, _) => Some(
+                "the cfg's ALIAS labels each node of a DOT state graph, and prints, writes or \
+                 reads more of the running search than its state",
+            ),
+        };
+        if let Some(why) = labels {
+            return self.decline(Fallback::new(
+                FallbackKind::Routed(Route::Graph),
+                why.into(),
             ));
         }
         let tlc = self.output.tlc.is_some()
@@ -261,6 +265,9 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let mut storage = options.storage.clone();
         if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
             storage.slots = None;
+        }
+        if storage.graph.is_some() && self.ready.counts_revisits() {
+            storage.graph = Some(GraphDetail::Edges);
         }
         let tier0 = &mut *self.engines.tier0;
         let output = &mut *self.output;
@@ -448,7 +455,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
         report::overflow(&package, which, reason, path, stats_at(claim)?)
     }
 
-    fn verify(self, search: Search<'run, '_>, exit: HostExit) -> Outcome {
+    fn verify(self, search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
+        let graph = exit.take_graph();
         let engine = self.engine();
         let ready = &self.ready;
         let input = search.input;
@@ -512,7 +520,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
             && !matches!(
                 claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
+                SearchExit::Bfs(BfsExit::Finished { .. })
                     | SearchExit::Dfid(DfidExit::Finished { .. })
             );
         let cold = Cold {
@@ -527,12 +535,29 @@ impl<'a, 'run> Attempt<'a, 'run> {
             },
         };
         let warm = Candidate::of(&cold, &claim, self.output);
-        let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
+        let mut bound =
+            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
         if needs_registers {
             return self.decline(Fallback::new(
                 FallbackKind::Unsupported,
                 "verifying this witness requires a TLC register read in Init".into(),
             ));
+        }
+        if let Some(log) = &graph {
+            // the interpreter shows a set as TLC does, where a packed state lists its members
+            let sets = match self.policy.may_interpret() {
+                Some(_) => DumpedSets::AsTlc,
+                None => DumpedSets::Listed,
+            };
+            match ready.record_graph(&search.bound, exec_model, &mut bound, log, sets)? {
+                GraphWritten::Yes => {}
+                GraphWritten::SetNotation => {
+                    return self.decline(Fallback::new(
+                        FallbackKind::Routed(Route::Graph),
+                        "the state graph has a set TLC may print as `1..3`, `SUBSET S` or `Permutations(S)`, whose notation a compiled search does not keep".into(),
+                    ));
+                }
+            }
         }
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;

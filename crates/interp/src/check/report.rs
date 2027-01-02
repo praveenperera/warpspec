@@ -37,6 +37,8 @@ pub struct Stats {
     pub workers: Option<NonZeroU32>,
     /// Measured worker participation, absent when the producer has no measurements
     pub dispatch: Option<warpspec_abi::wire::claim::Dispatch>,
+    /// How long the search took, its check of the temporal PROPERTIES included, by the clock of
+    /// the search that counted these: no startup, compilation or replay of its witness
     pub seconds: f64,
 }
 
@@ -148,6 +150,8 @@ pub struct CheckMessages {
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
     pub temporal: Option<usize>,
+    /// Whether the finished search looked for cycles that violate them
+    pub cycle_search: crate::CycleSearch,
     /// Source ranges for trace captions, absent where a name covers different actions
     pub diagnostic_actions: BTreeMap<String, Option<String>>,
     /// The action of Init a simulated trace's first state shows, where the spec's source is
@@ -155,6 +159,9 @@ pub struct CheckMessages {
     pub initial_action: Option<InitialAction>,
     /// The exception caught while replaying the failing action or successor check
     pub evaluation: Option<Box<EvaluationDiagnostic>>,
+    /// The temporal property TLC reports as violated after the failure that stopped the
+    /// search, a second error its liveness step on the same state met
+    pub also_violated: Option<String>,
     /// The selected liveness solution requires a warning on a stuttering loop
     pub warn_stuttering: bool,
     /// TLC's samples from expanded parents, absent for runners without this measurement

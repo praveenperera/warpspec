@@ -16,12 +16,12 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use warpspec_abi::finalization::CheckKind;
-use warpspec_abi::stop::StopKind;
+use warpspec_abi::stop::{GENERATION_STOP_HINT, StopKind};
 use warpspec_abi::wire::{StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
     EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
-    PostconditionHeld, PostconditionOutcome, SpecLoc, Stats, TableauError,
+    PostconditionHeld, PostconditionOutcome, RowFault, SpecLoc, Stats, TableauError,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
@@ -318,6 +318,21 @@ impl Stream {
         }
     }
 
+    /// The exception that ends TLC's trace at the state `fault` is about
+    fn threw(self, fault: &RowFault) {
+        match fault {
+            RowFault::Format { thrown, .. } => self.unexpected(thrown.class, 1000, thrown),
+            RowFault::View(error) => {
+                let class = match error.class().tlc_exception() {
+                    Some(TlcException::Runtime) | None => "java.lang.RuntimeException",
+                    Some(e @ (TlcException::Eval | TlcException::Fingerprint)) => e.java_class(),
+                };
+                self.unexpected(class, fault_code(error), error);
+            }
+            RowFault::Unreproduced { .. } => {}
+        }
+    }
+
     pub(super) fn unresolved(self, unresolved: &Unresolved) {
         let Unresolved {
             message,
@@ -352,6 +367,7 @@ impl Stream {
             variables,
             in_header: _,
             alone,
+            fault: _,
         } = row;
         match source {
             _ if *alone => self.emit(2216, 4, format_args!(":\n{variables}")),
@@ -502,7 +518,7 @@ impl Stream {
         self.emit(2189, 0, "Computing initial states...");
     }
 
-    fn checking_liveness(self, stats: &Stats) {
+    fn searched_liveness(self, stats: &Stats) {
         // TLC gives just the counts here, not the closing rates
         self.progress(
             stats.depth,
@@ -513,6 +529,8 @@ impl Stream {
                 grouped(stats.queue)
             ),
         );
+    }
+    fn checking_liveness(self, stats: &Stats) {
         self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
     }
     /// Init and each action with where the spec writes it and how many new states it found
@@ -531,12 +549,8 @@ impl Stream {
                 format_args!("<{}>: {}:{}", a.placed(), a.distinct, a.generated),
             );
         }
-        // `CostModelCreator` words the end otherwise after more than five minutes
-        if elapsed > Duration::from_secs(300) {
-            self.emit(2777, 0, "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).");
-        } else {
-            self.emit(2202, 0, "End of statistics.");
-        }
+        let (code, text) = coverage_end(elapsed);
+        self.emit(code, 0, text);
     }
     fn liveness_checked(self) {
         self.emit(
@@ -715,7 +729,6 @@ impl Render for Tlc<'_> {
             | StopCause::NoEngine
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
-            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::Overflow(_)
@@ -798,6 +811,7 @@ impl Tlc<'_> {
                     self.warning(2257, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
                 }
             }
+            Item::PastThrow(_) => {}
             Item::InitDone(count) if dfid => s.dfid_init(*count),
             Item::InitDone(count) => s.init(*count),
             Item::Deepening(level) => s.deepening(level),
@@ -834,6 +848,7 @@ impl Tlc<'_> {
             Message::ComputingInit if self.0.dfid.is_some() => {}
             Message::ComputingInit => s.computing_init(),
             Message::SimulationInit(generated) => s.simulation_init(*generated),
+            Message::SearchedLiveness(stats) => s.searched_liveness(stats),
             Message::CheckingLiveness(stats) => s.checking_liveness(stats),
             Message::LivenessChecked => s.liveness_checked(),
             Message::Failed(failure) if self.0.dfid.is_some() => s.dfid_failure(failure),
@@ -841,7 +856,19 @@ impl Tlc<'_> {
             // TLC lists every failure where it met it
             Message::Found(_) => {}
             Message::Unrecovered(error) => s.unrecovered(*error),
+            Message::Unwritten {
+                number,
+                fault: RowFault::Unreproduced { format, why },
+            } => self.warning(
+                1000,
+                format_args!(
+                    "State {number} prints its variables, as the ALIAS's _format {format} is not \
+                     reproduced: {why}."
+                ),
+            ),
+            Message::Unwritten { fault, .. } => s.threw(fault),
             Message::Unresolved(unresolved) => s.unresolved(unresolved),
+            Message::AlsoViolated(property) => s.failure(&Failure::TemporalProperty(property)),
             Message::Walked(walked) => s.walked(walked),
             Message::Completed => s.emit(
                 2193,
@@ -926,8 +953,8 @@ impl Tlc<'_> {
             2186,
             0,
             format_args!(
-                "Finished in {}ms at ({})",
-                self.0.started.elapsed().as_millis(),
+                "Finished in {} at ({})",
+                run_time(self.0.started.elapsed(), self.stream().framed()),
                 now()
             ),
         );
@@ -981,10 +1008,12 @@ impl Tlc<'_> {
         let StopNotice {
             tag,
             message,
+            hint,
             ref cause,
-            ..
         } = *stop;
         let kind = tag.kind();
+        // TLC generates no model, so this tells the stop from one of TLC's own errors
+        let generation = (kind == StopKind::Generation).then_some(GENERATION_STOP_HINT);
         let live = self.0.live().started();
         if !live {
             self.preamble();
@@ -1013,7 +1042,10 @@ impl Tlc<'_> {
                 format_args!("Parsing or semantic analysis failed.{sep}{message}"),
             );
         } else {
-            self.stream().emit(1000, 1, message);
+            let hints = hint.into_iter().chain(generation);
+            let hints: String = hints.map(|hint| format!("\nhint: {hint}")).collect();
+            self.stream()
+                .emit(1000, 1, format_args!("{message}{hints}"));
         }
         self.finish_stop(tag, message)
     }
@@ -1073,6 +1105,35 @@ impl Tlc<'_> {
     }
 }
 
+/// How TLC ends its coverage statistics, which `CostModelCreator` words otherwise past the
+/// first five minutes, counted in whole milliseconds
+fn coverage_end(elapsed: Duration) -> (u16, &'static str) {
+    if elapsed.as_millis() > 300_000 {
+        (
+            2777,
+            "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).",
+        )
+    } else {
+        (2202, "End of statistics.")
+    }
+}
+
+/// A run's time: in milliseconds under `-tool`, as TLC gives it there, and otherwise as TLC
+/// prints it for people, `07s`, `01min 02s` or `01h 02min 03s`. TLC prints `00s` for a run
+/// shorter than a second and leaves the seconds of one past an hour out
+fn run_time(elapsed: Duration, tool: bool) -> String {
+    let millis = elapsed.as_millis();
+    if tool || millis < 1000 {
+        return format!("{millis}ms");
+    }
+    let s = millis / 1000;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s:02}s"),
+        (0, m, s) => format!("{m:02}min {s:02}s"),
+        (h, m, s) => format!("{h:02}h {m:02}min {s:02}s"),
+    }
+}
+
 fn now() -> String {
     let (y, mo, d, h, mi, s) = civil(SystemTime::now());
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
@@ -1127,6 +1188,49 @@ fn utc(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
 mod tests {
     use super::*;
     use warpspec_interp::ActionCoverage;
+
+    #[test]
+    fn prints_run_times_as_tlc() {
+        for (millis, text) in [
+            (205, "205ms"),
+            (7_400, "07s"),
+            (62_000, "01min 02s"),
+            (3_723_000, "01h 02min 03s"),
+            (90_000_000, "25h 00min 00s"),
+        ] {
+            let elapsed = Duration::from_millis(millis);
+            assert_eq!(run_time(elapsed, false), text);
+            assert_eq!(run_time(elapsed, true), format!("{millis}ms"));
+        }
+    }
+
+    #[test]
+    fn utc_dates_follow_the_calendar() {
+        for (secs, date) in [
+            (0, (1970, 1, 1, 0, 0, 0)),
+            (951_782_400, (2000, 2, 29, 0, 0, 0)),
+            (1_796_310_083, (2026, 12, 3, 15, 1, 23)),
+        ] {
+            assert_eq!(
+                utc(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                date
+            );
+        }
+    }
+
+    /// `CostModelCreator` compares the run's whole milliseconds
+    #[test]
+    fn coverage_ends_with_tlcs_note_after_five_minutes() {
+        let at = |micros| coverage_end(Duration::from_micros(micros));
+        assert_eq!(at(300_000_999), (2202, "End of statistics."));
+        assert_eq!(
+            at(300_001_000),
+            (
+                2777,
+                "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled)."
+            )
+        );
+    }
 
     /// The milliseconds a child of the test below prints its coverage for
     const ELAPSED: &str = "WARPSPEC_TEST_COVERAGE_MILLISECONDS";

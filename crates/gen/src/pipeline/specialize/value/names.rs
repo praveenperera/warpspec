@@ -209,7 +209,7 @@ impl<'a> Spec<'a> {
         if let Bound::Val(v) = b {
             return match d {
                 Demand::Value | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+                Demand::Truth(_) | Demand::Injectivity(_) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
@@ -224,7 +224,7 @@ impl<'a> Spec<'a> {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
+            (Demand::Value | Demand::Truth(_), Some(frame)) => Some(frame),
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)
@@ -331,11 +331,11 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
+            Mode::Next if let Some(mid) = &self.intermediate => mid.primed[v.index()]
                 .as_ref()
                 .expect("complete intermediate")
                 .observe()
-                .clone()),
+                .cloned(),
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -395,7 +395,7 @@ impl<'a> Spec<'a> {
             Some(apart) => &program.fresh[apart],
         };
         match st.primed.get(v.index()) {
-            Some(Some(x)) => Ok(x.observe().clone()),
+            Some(Some(x)) => x.observe().cloned(),
             Some(None) | None if self.changing => self.fail(
                 FaultCause::EvalError,
                 warpspec_sema::messages::subscript_unassigned(name),

@@ -117,7 +117,7 @@ impl<'p> Machine<'p> {
                 return refuse("which would run before the trace files TLC writes first");
             }
             Context::Running if self.stage.get() == Stage::Startup => ProcessGrant::Startup,
-            Context::Alias(_) | Context::Running => {
+            Context::Alias(_) | Context::Label(_) | Context::Running => {
                 return refuse("which cannot run for each state outside ordered evaluation");
             }
         };
@@ -129,6 +129,8 @@ impl<'p> Machine<'p> {
         {
             return refuse("which would run before a write the check holds reaches the disk");
         }
+        // the process must not see an argument no answer may rest on
+        self.prog.check_order().map_err(Fault::unsupported)?;
         Ok((self.host(&op.name(), what)?, grant))
     }
 
@@ -141,10 +143,14 @@ impl<'p> Machine<'p> {
                 Some(WriteGrant::Held(HeldBy::Finalizer))
             }
             Context::Running if self.stage.get() == Stage::Startup => Some(WriteGrant::Startup),
-            Context::Running => None,
+            Context::Label(_) | Context::Running => None,
         };
         match grant {
-            Some(grant) if !self.cancellable() => Ok((self.host(&op.name(), what)?, grant)),
+            Some(grant) if !self.cancellable() => {
+                // nor may a file hold one
+                self.prog.check_order().map_err(Fault::unsupported)?;
+                Ok((self.host(&op.name(), what)?, grant))
+            }
             Some(_) | None => Err(Fault::unsupported(format!(
                 "{} {what}, which cannot run for each state outside ordered evaluation",
                 op.name()

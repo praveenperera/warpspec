@@ -1,3 +1,3269 @@
-# The answers of the previous release that are lost today. `cargo xtask verify kept-answers
-# open-losses` writes this file from the evidence of `check`. It may only shrink: a pull request
-# adds no entry, and an entry whose answer is back must go. A release accepts none
+# The answers of the previous release that are lost today, and the cases its GPU search took that
+# no GPU takes now. `cargo xtask verify kept-answers open-losses` writes this file from the evidence
+# of `check`, and `closes` the owner: the branch whose own build gives the answer back. It may only
+# shrink: a pull request adds no entry, and an entry whose answer is back must go. A release accepts
+# none
+
+[[loss]]
+case = "2PCwithBTM"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `pc` holds handles into the interned-value arena"
+
+[[loss]]
+case = "AcCdot"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: action composition with checks on the outer step"
+
+[[loss]]
+case = "AcCdotMemo"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: action composition with checks on the outer step"
+
+[[loss]]
+case = "AliasAfterWrite"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "AliasCfgValued"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "AliasLevel"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "AliasLevelNext"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "AliasShapesLaterRefused"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "AliasSnapshot"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "AllPruned"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "AnyToString"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: the operator Any"
+
+[[loss]]
+case = "AssumeOnly"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "BagRuntimeRecord"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: IsABag of values of varying shape on this target"
+
+[[loss]]
+case = "BagRuntimeRtFun"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: Bags!IsABag, a Java method without a proven operand plan (a GPU target: a function built a key at a time)"
+
+[[loss]]
+case = "BagSparse"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: Bags!IsABag, a Java method without a proven operand plan (a GPU target: a function built a key at a time)"
+
+[[loss]]
+case = "BagVarRecord"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: IsABag of values of varying shape on this target"
+
+[[loss]]
+case = "BagsOverride"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: the specification states no initial predicate"
+
+[[loss]]
+case = "BlockDagTest"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "CarTalkPuzzle-CarTalkPuzzle-toolbox-Model_1-MC"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "CarTalkPuzzle-CarTalkPuzzle-toolbox-Model_2-MC"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "CcBad"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `cc` holds handles into the interned-value arena"
+
+[[loss]]
+case = "CcOk"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `cc` holds handles into the interned-value arena"
+
+[[loss]]
+case = "CdotAFailEnabled"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: composition outside a successor walk"
+
+[[loss]]
+case = "CdotAFailProp"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an action-level or temporal form as a value"
+
+[[loss]]
+case = "CdotAssigned"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an action-level or temporal form as a value"
+
+[[loss]]
+case = "CdotConstraintLevel"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "CdotNested"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an action-level or temporal form as a value"
+
+[[loss]]
+case = "CdotNestedConstraint"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an action-level or temporal form as a value"
+
+[[loss]]
+case = "CdotPrimeLateEnabled"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: composition outside a successor walk"
+
+[[loss]]
+case = "CdotStateEnabled"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: composition outside a successor walk"
+
+[[loss]]
+case = "Chameneos"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `chameneoses` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ChooseOrderMixed"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {[a |-> 0], (2 :> 0 @@ 3 :> 0)}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "ChooseOrderSets"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: a comparison with a set TLC may compare by parts of several kinds"
+
+[[loss]]
+case = "CoffeeCan3000Beans"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an initial product of 9006001 is too large"
+
+[[loss]]
+case = "CommunityCBOR"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "CompactFull"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 300001 is too large"
+
+[[loss]]
+case = "CompactFullNoInv"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 300001 is too large"
+
+[[loss]]
+case = "Components"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: UndirectedGraphs!ConnectedComponents, a Java method without a proven operand plan"
+
+[[loss]]
+case = "ConcatBig"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: a sequence of 8192 is too large"
+
+[[loss]]
+case = "CopyBagRoom"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `src` holds handles into the interned-value arena"
+
+[[loss]]
+case = "CopySelect"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `bsrc` holds handles into the interned-value arena"
+
+[[loss]]
+case = "CrossTypeEnumErr"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "CrossTypeEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "CrossTypeShortCircuit"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot check equality of <<0, 1>> with <<1, "s">> as TLC does whichever is the receiver'
+
+[[loss]]
+case = "DeepRecursion"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unbounded recursion: operator calls nest past 256 levels"
+
+[[loss]]
+case = "DiningPhilosophers_anim"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "Dyadic"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "DyadicMsgs"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `w` holds handles into the interned-value arena"
+
+[[loss]]
+case = "EWD840_json"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused cpu_only_builtin"
+owner = "nobody"
+reason = "`JsonSerialize` is a CPU-only runtime builtin: it writes a file as states are explored, which the CUDA kernels do not"
+
+[[loss]]
+case = "Eager"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function on values of sort Tuple([Model, Int, Int])"
+
+[[loss]]
+case = "ElevatorLivenessLarge"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PersonState` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ElevatorLivenessMedium"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PersonState` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ElevatorSafetyLarge"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PersonState` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ElevatorSafetyMedium"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PersonState` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ElevatorSafetySmall"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PersonState` holds handles into the interned-value arena"
+
+[[loss]]
+case = "EmptyDomainOrderCycle"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an infinite set as a value"
+
+[[loss]]
+case = "EmptyFactors"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "EnumExceptDomain"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "EnumExceptKinds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "EnumLargeSubset"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "EnumTupleKindError"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `v` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ExceptAbsentReplacement"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ExceptGuardedReplacement"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ExceptMixedKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ExceptNestedFailed"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ExceptNullableNestedKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ExceptOnlyBadReplacement"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `r` holds handles into the interned-value arena"
+
+[[loss]]
+case = "F02"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup kept a lazy function or filter, which lives in one machine"
+
+[[loss]]
+case = "F17"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "F18"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "FairScopeArgs"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: the liveness atom Passed: WF: ENABLED <<A>>_v capture 0:0 is a deferred Argument"
+
+[[loss]]
+case = "FieldImport"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot check equality of [zzz |-> 0, aaa |-> <<0, 0>>] with [zzz |-> 1, aaa |-> <<"s", 0>>] as TLC does whichever is the receiver'
+
+[[loss]]
+case = "FieldOrderReverse"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot check equality of [zzzField |-> 0, aaaField |-> <<0, 0>>] with [zzzField |-> 1, aaaField |-> <<"s", 1>>] as TLC does whichever is the…'
+
+[[loss]]
+case = "FifoRead"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "FingerprintShow"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "FoldDisjointNested"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a conditional whose arms have values of different shapes"
+
+[[loss]]
+case = "FpMode"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "FullInitPruned-slots-2"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused mode"
+owner = "nobody"
+reason = "--slots fixes the CPU search's table; the GPU searches size their own"
+
+[[loss]]
+case = "FunKeyLater"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot check equality of <<"s", 0>> with (1 :> 0 @@ 3 :> 0) as TLC does whichever is the receiver'
+
+[[loss]]
+case = "FunMerge"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `L` holds handles into the interned-value arena"
+
+[[loss]]
+case = "FunMergeOver"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `L` holds handles into the interned-value arena"
+
+[[loss]]
+case = "FunctionDomainsPass"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of [a |-> 0] with <<1, 2>> as TLC does whichever is the receiver"
+
+[[loss]]
+case = "GameOfLife"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "GlobalPromotion"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `z` holds handles into the interned-value arena"
+
+[[loss]]
+case = "GrowingDomains"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `acc` holds handles into the interned-value arena"
+
+[[loss]]
+case = "GuardedCase"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `lease` holds handles into the interned-value arena"
+
+[[loss]]
+case = "GuardedEnumCounter"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "Hanoi_anim"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "InitFilter"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 20000 is too large"
+
+[[loss]]
+case = "InitMap"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: the contexts of a bound of 6400 is too large"
+
+[[loss]]
+case = "InitRange"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 5000 is too large"
+
+[[loss]]
+case = "InstStoreModelKey"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an EXCEPT whose key's kind depends on the function's form"
+
+[[loss]]
+case = "IntervalClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: a test that fails on a member of a set whose order the syntax does not tell: Attempted to check if a value of sort Set(Bottom) is in a set o…"
+
+[[loss]]
+case = "InvInit"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused mode"
+owner = "nobody"
+reason = "an arithmetic fault in a state check needs interpreter evidence"
+
+[[loss]]
+case = "InvKindClashTyped"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of {0} with A_m as TLC does whichever is the receiver"
+
+[[loss]]
+case = "InvMember"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 20000 is too large"
+
+[[loss]]
+case = "InvNotBoolean"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an invariant that evaluates to a non-boolean value"
+
+[[loss]]
+case = "InvRuntimeNotBoolean"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an invariant that evaluates to a non-boolean value"
+
+[[loss]]
+case = "JavaEffects"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "LargeConst"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 10000 is too large"
+
+[[loss]]
+case = "LaterSpan-slots-2"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused mode"
+owner = "nobody"
+reason = "--slots fixes the CPU search's table; the GPU searches size their own"
+
+[[loss]]
+case = "LaterSpan-slots-4"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused mode"
+owner = "nobody"
+reason = "--slots fixes the CPU search's table; the GPU searches size their own"
+
+[[loss]]
+case = "LazyAlias"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'unsupported feature: a function entry that fails, which TLC may never build: The second argument of \div is 0.'
+
+[[loss]]
+case = "LazyApply"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "LazyFilterProductAssign"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "LazyMixedCupFilterAssign"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "LcpSeq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: SequencesExt!LongestCommonPrefix, a Java method without a proven operand plan"
+
+[[loss]]
+case = "ListedSeqOps"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell"
+
+[[loss]]
+case = "ListedSubSeqAlwaysError"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell"
+
+[[loss]]
+case = "ListedSubSeqEdgeCases"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell"
+
+[[loss]]
+case = "ListedSubSeqError"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell"
+
+[[loss]]
+case = "LiveCdotFair"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: composition outside a successor walk"
+
+[[loss]]
+case = "LiveCdotFairOn"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: composition outside a successor walk"
+
+[[loss]]
+case = "LiveCdotFairOnBad"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: composition outside a successor walk"
+
+[[loss]]
+case = "LivePureOrderCdot"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an action-level or temporal form as a value"
+
+[[loss]]
+case = "LogOverwrite"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "LongFunctionSteps"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "layout limit: a state of 541 words, past the 512 a search holds"
+
+[[loss]]
+case = "MCBinarySearch"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: walking a constant definition whose set may repeat members: TLC shares the value and meets each repeat only until some operation builds it i…"
+
+[[loss]]
+case = "MCCheckpointCoordination"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `CurrentLease` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCDisruptor_MPMC"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `ringbuffer` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCFlashWithMutex"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PendReqCmd` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCFlashWithMutexLive"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `PendReqCmd` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCInternalMemory"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `memInt` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCLeastCircularSubstringMedium"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `b` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCLeastCircularSubstringSmall"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `b` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCLiveInternalMemory"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `memInt` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCLiveWriteThroughCache"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `memInt` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCPaxosSmall"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MCPaxosTiny"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MCQuicksort"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `seq` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MCReachabilityTestAllGraphs"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "MCWriteThroughCache"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `memInt` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MC_spanning"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `prnt` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MC_sums_even"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "MCbtree"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `childOf` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapApplyErr"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapApplyInv"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapBagArith"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `net` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapBagUnrelated"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `net` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapBound"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashCmpBool"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashCmpKeys"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashCmpModel"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashCmpValues"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashExceptKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashInInt"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashInKeys"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashInValues"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashSortValues"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapClashTupleKeys"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapCmpErrCmpInt"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapCmpErrInNat"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapCmpErrInRec"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapCmpErrInSeq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapDomRange"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapDomainEqClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapDomainEqHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapEmptyBag"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `bag` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapEnumStore"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapExceptAbsentHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapExceptAbsentPresent"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapExceptErr"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapExceptKeyHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapExceptKeyInner"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapExceptSetKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapLazyHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapLiteralFirstHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapLiteralFirstLate"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapLiteralNestedHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapLiteralNestedLate"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapMixedTrace"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapNestedClashClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapNestedClashHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapOk"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: the contexts of a bound of 6400 is too large"
+
+[[loss]]
+case = "MapOrderHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapPairSingle"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `d` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapPlain"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: the contexts of a bound of 6400 is too large"
+
+[[loss]]
+case = "MapProductKeyInt"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapProductKeyStr"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapQuantAll"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a set map without a returning body"
+
+[[loss]]
+case = "MapQuantErr"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a set map without a returning body"
+
+[[loss]]
+case = "MapQuantOrder"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a set map without a returning body"
+
+[[loss]]
+case = "MapQuantSome"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a set map without a returning body"
+
+[[loss]]
+case = "MapReachMixed"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapReachReached"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSearchHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSearchLiteralLate"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSeqConstraint"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSmallTypeOK"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSortIntervalInt"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSortIntervalModel"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSortShapesMixed"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapSortShapesTuple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStopExceptEmpty"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStopFieldOrder"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStopKeyOrder"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStopUnion"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStopUnionStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStoreMixedBad"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapStoreMixedHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapToSeq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapTupleKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function constructor mixing a tuple bound with others"
+
+[[loss]]
+case = "MapTupleModelConst"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `d` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapTupleModelTuple"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `d` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapTupleSourceInterval"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `d` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapTupleSourceSet"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `d` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapTypedKeysOther"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapTypedKeysSame"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "MapTypedSure"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `d` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapZSeq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapZSeqTrace"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MapZeroBit"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MixedEnumBoolEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MixedKindLeaf"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MixedUniverseSet"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ModeSim"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "ModelKeyTuple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of (m :> 0) with <<1>> as TLC does whichever is the receiver"
+
+[[loss]]
+case = "MultiPaxos_MC"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `msgs` holds handles into the interned-value arena"
+
+[[loss]]
+case = "MultiPaxos_MC_small"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `msgs` holds handles into the interned-value arena"
+
+[[loss]]
+case = "NamedWorkerRange"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "NestedHandles"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `bag` holds handles into the interned-value arena"
+
+[[loss]]
+case = "NoAutoWiden"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "encoding overflow: x needs 7 integer bits, has 5"
+
+[[loss]]
+case = "NoNextAction"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup could not split Next into its actions"
+
+[[loss]]
+case = "NonSetDomainExists"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "NonSetDomainIn"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "Packing65"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function over more than 64 values of one kind"
+
+[[loss]]
+case = "ParamAssume"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "ParamStoreModelKey"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an EXCEPT whose key's kind depends on the function's form"
+
+[[loss]]
+case = "PermsOfRuntime"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `seq` holds handles into the interned-value arena"
+
+[[loss]]
+case = "PossibleSeedShow"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "Post"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostConfig"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostConfigFields"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostContinue"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostFailed"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostFalse"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostFresh"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "PostLiveStats"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostMode"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostNamed"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostNamedHelper"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostNamedRead"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostSimFields"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "PostSnapshot"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "PrintOnceInManyStates"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused cpu_only_builtin"
+owner = "nobody"
+reason = "`PrintT` is a CPU-only runtime builtin: it prints as states are explored, which the Metal kernels do not"
+
+[[loss]]
+case = "PrintValues"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "PropIgnoreArg"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: property Ignore capture 0:0 is a deferred Argument"
+
+[[loss]]
+case = "PropInit"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused mode"
+owner = "nobody"
+reason = "an arithmetic fault in a state check needs interpreter evidence"
+
+[[loss]]
+case = "PrunedFingerprint"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "PrunedFingerprintAction"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "PrunedFingerprintView"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "PrunedSeqMaps"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "ReadReg"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "RecAccumLoop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell"
+
+[[loss]]
+case = "RecordFieldsBothErrorNext"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "RecordKeyExcept"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "RecordPackedSequenceKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "RuntimeFcn"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "RuntimeFcnTrace"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a GPU target: a function built a key at a time"
+
+[[loss]]
+case = "RuntimeRegisterNegative"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "RuntimeTupleModelKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an EXCEPT whose key's kind depends on the function's form"
+
+[[loss]]
+case = "ScopedValue"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop runner:unsupported"
+owner = "nobody"
+reason = "parameterized instance changes the arguments to Q!None in ScopedNone"
+
+[[loss]]
+case = "SeqElemKindError"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SeqLimit"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function over more than 64 values of one kind"
+
+[[loss]]
+case = "SeqMember"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an equality of a Seq(Int) with a Function { dom: Int, range: Int }, which TLC may answer by receiver"
+
+[[loss]]
+case = "SeqRecordEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: an equality of a Seq(Str) with a Record({"a": Int, "b": Int}), which TLC may answer by receiver'
+
+[[loss]]
+case = "SeqRecordLeft"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: an equality of a Seq(Record({"a": Int})) with a Seq(Seq(Int)), which TLC may answer by receiver'
+
+[[loss]]
+case = "SetClashWide"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an equality of a Set(Seq(Int)) with a Set(Tuple([Bool, Int])), which TLC may answer by receiver"
+
+[[loss]]
+case = "SetEqModelsClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SetEqModelsHolds"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SetInternOrder"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {<<"zq", "s">>, <<"yq", 2>>}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetInternOrderReverse"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {<<"zq", "s">>, <<"yq", 2>>}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetMapCard"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `out` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SetOrderPass"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot check equality of {<<0, 0>>, <<2, 0>>} with {<<1, "s">>, <<2, "s">>} as TLC does whichever is the receiver'
+
+[[loss]]
+case = "SetSortSizes"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {0, "s"}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetSortStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {0, "s"}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetSortSymbolic"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {0, "s"}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetSortTupleRecord"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {<<0>>, [a |-> 1]}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "SetSymbolOrder"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {<<"+", "s">>, <<"-", 1>>}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetSymbolOrderStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = """identity-sensitive: cannot build the set {<<"[", "s">>, <<"+", 1>>}: TLC's order cannot compare every pair of its members"""
+
+[[loss]]
+case = "SetToSeqStrings"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: SequencesExt!SetToSeq, a Java method without a proven operand plan"
+
+[[loss]]
+case = "SimWalkStats"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "SimWorkerActual"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "SimpleMath"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "SlushLarge"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `pick` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SlushMedium"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `pick` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SlushSmall"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `pick` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SortSeqRuntime"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a Java method without a proven operand plan"
+
+[[loss]]
+case = "SparseClashMiss"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseDiffKind"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: a set operation on Set(Bool) and Set(Int) whose members TLC may compare by receiver"
+
+[[loss]]
+case = "SparseEmptyEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: an equality of a Set(Int) with a Set(Record({"x": Int})), which TLC may answer by receiver'
+
+[[loss]]
+case = "SparseEqClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an equality of a Set(Int) with a Set(Bool), which TLC may answer by receiver"
+
+[[loss]]
+case = "SparseEqClass"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: an equality of a Set(Int) with a Set(Record({"x": Int})), which TLC may answer by receiver'
+
+[[loss]]
+case = "SparseEqMay"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot \cup {[a |-> 1, v |-> {1}]} with {[a |-> 2, v |-> {TRUE}]} as TLC does whichever is the receiver'
+
+[[loss]]
+case = "SparseEqSize"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of {FALSE, TRUE} with {1} as TLC does whichever is the receiver"
+
+[[loss]]
+case = "SparseEqSizeKind"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an equality of a Set(Bool) with a Set(Int), which TLC may answer by receiver"
+
+[[loss]]
+case = "SparseFnKeyClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseJoinMiss"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of {[a |-> 1, c |-> {2}]} with {[a |-> 2, c |-> {TRUE}]} as TLC does whichever is the receiver"
+
+[[loss]]
+case = "SparseMemClass"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseMemKind"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseNestedCap"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: a subset test of sets whose members TLC may compare by receiver"
+
+[[loss]]
+case = "SparseNestedElems"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseNestedElemsMiss"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseNestedMiss"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseNestedSet"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseOverflowBounded"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "encoding overflow: s needs 18 set members, has 16"
+
+[[loss]]
+case = "SparseRecClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseSetField"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseSetFieldMiss"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseSubsetCap"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: a subset test of sets whose members TLC may compare by receiver"
+
+[[loss]]
+case = "SparseSubsetKind"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: a subset test of sets whose members TLC may compare by receiver"
+
+[[loss]]
+case = "SparseSubsetStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {[a |-> 0, c |-> 1], [a |-> 1, c |-> TRUE]}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "SparseTupClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseVarClash"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SparseVarMiss"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "SpecLevelsEnabled"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup could not split Next into its actions"
+
+[[loss]]
+case = "SpecPartsInitOnly"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup could not split Next into its actions"
+
+[[loss]]
+case = "SpecPartsInitOnlyStarts"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup could not split Next into its actions"
+
+[[loss]]
+case = "StandardReplace"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup action Next at split 0 capture 0:0 is not canonical: TLC holds this value in a form that matters: a FcnRcd built in a form the canonical value does not …"
+
+[[loss]]
+case = "StandardReplaceBags"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: Bags!IsABag, a Java method without a proven operand plan (a GPU target: a function built a key at a time)"
+
+[[loss]]
+case = "StatelessInit"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: the specification states no initial predicate"
+
+[[loss]]
+case = "StatelessSpec"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: the specification states no initial predicate"
+
+[[loss]]
+case = "StatelessSpecTrueProp"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: the specification states no initial predicate"
+
+[[loss]]
+case = "StaticMemo"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: the contexts of a bound of 65536 is too large"
+
+[[loss]]
+case = "Status"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function on values of sort Tuple([Model, Int, Int])"
+
+[[loss]]
+case = "Stones"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "SubMembers"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot test membership of [a |-> 1] with {<<1, 2>>, <<2, 3>>} as TLC does whichever is the receiver"
+
+[[loss]]
+case = "SubsetBaseCheck"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an infinite set as a value"
+
+[[loss]]
+case = "SubsetFilter"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: SUBSET of a set of 21 is too large"
+
+[[loss]]
+case = "SubsetFilterEqual"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: SUBSET of a set of 21 is too large"
+
+[[loss]]
+case = "SubsetFilterForms"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup definition F is not canonical: TLC holds this value in a form that matters: TLC keeps this SetPred unlisted or unbuilt"
+
+[[loss]]
+case = "SubsetFingerprint"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SubsetListedMember"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "SubstScope"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "startup action Next at split 2 capture 0:0 is not canonical: TLC holds this value in a form that matters: a FcnRcd built in a form the canonical value does not …"
+
+[[loss]]
+case = "SymShapeSet"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an infinite set as a value"
+
+[[loss]]
+case = "SymShapes"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an infinite set as a value"
+
+[[loss]]
+case = "SymUnion"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `f` holds handles into the interned-value arena"
+
+[[loss]]
+case = "TLCGetUndefinedLevel"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "Table"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function on values of sort Seq(Int)"
+
+[[loss]]
+case = "TheoremTuple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "TraceLogMatched"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "TraceLogUnmatched"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "TransitiveClosure"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "settled ok"
+owner = "nobody"
+reason = "startup answers the check, so no model is compiled for a GPU"
+
+[[loss]]
+case = "Triple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function on values of sort Seq(Int)"
+
+[[loss]]
+case = "TupleRecordEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of <<0>> with [a |-> 1] as TLC does whichever is the receiver"
+
+[[loss]]
+case = "TupleRecordSizes"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot check equality of <<0, 1>> with [a |-> 1] as TLC does whichever is the receiver"
+
+[[loss]]
+case = "UnionGuardedBesideBitset"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `sent` holds handles into the interned-value arena"
+
+[[loss]]
+case = "UnionLiteralBesideBitset"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `sent` holds handles into the interned-value arena"
+
+[[loss]]
+case = "UnionRecordsBadField"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "UnionRecordsBesideBitset"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `sent` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarCycleModelKey"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: an EXCEPT whose key's kind depends on the function's form"
+
+[[loss]]
+case = "VarFunctionSet"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarMapCoerce"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarMixedField"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarModelJoin"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarModelSelect"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarNullDomain"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarNullFunEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarPackedTuple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarPackedTupleLeftStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarPackedTupleRight"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarPackedTupleStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarRecExceptKey"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarRecordTuple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarRuntimeTuple"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarRuntimeTupleEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarRuntimeTupleEqRight"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarRuntimeTupleRight"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarSelectProduct"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarTransferShape"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VarTupleEq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VariantFieldExcept"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `m` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VariantMsgs"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `box` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VariantMsgsTrace"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `box` holds handles into the interned-value arena"
+
+[[loss]]
+case = "VariantRecordEqStop"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = 'identity-sensitive: cannot check equality of [a |-> 0, b |-> 1] with [a |-> 1, b |-> "s"] as TLC does whichever is the receiver'
+
+[[loss]]
+case = "ViewEvalErrorInit"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "the cfg's VIEW fails on an initial state, which the GPU cannot report"
+
+[[loss]]
+case = "ViewEvalErrorInitInv"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "the cfg's VIEW fails on an initial state, which the GPU cannot report"
+
+[[loss]]
+case = "ViewEvalErrorNat"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an infinite set as a value"
+
+[[loss]]
+case = "ViewInitGrow"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "the cfg's VIEW fails on an initial state, which the GPU cannot report"
+
+[[loss]]
+case = "ViewInitRank"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "the cfg's VIEW fails on an initial state, which the GPU cannot report"
+
+[[loss]]
+case = "ViewPressure"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 80000 is too large"
+
+[[loss]]
+case = "ViewSnapshot"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "stop usage"
+owner = "nobody"
+reason = "--gpu-report cannot tell whether the GPU can check this spec without running the processes or writes its ASSUMEs and constants need, such as IOExec's, and a rep…"
+
+[[loss]]
+case = "WideEnum"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "WideFan"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function over more than 64 values of one kind"
+
+[[loss]]
+case = "WideMax"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "layout limit: a state of 513 words, past the 512 a search holds"
+
+[[loss]]
+case = "WideMaxOk"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "layout limit: a state of 513 words, past the 512 a search holds"
+
+[[loss]]
+case = "WideTrace"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function over more than 64 values of one kind"
+
+[[loss]]
+case = "WideTraceOk"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: a function over more than 64 values of one kind"
+
+[[loss]]
+case = "Width"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "layout limit: a state of 516 words, past the 512 a search holds"
+
+[[loss]]
+case = "WorkerFailures"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused capacity"
+owner = "nobody"
+reason = "resource limit: an interval of 20001 is too large"
+
+[[loss]]
+case = "X17nosub"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "X18eq"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "X18nosub"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "X18small"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `s` holds handles into the interned-value arena"
+
+[[loss]]
+case = "dijkstra-mutex-DijkstraMutex-toolbox-LSpec-model-MC"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `temp` holds handles into the interned-value arena"
+
+[[loss]]
+case = "dijkstra-mutex-DijkstraMutex-toolbox-Safety-4-processors-MC"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `temp` holds handles into the interned-value arena"
+
+[[loss]]
+case = "kvstore"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `op` holds handles into the interned-value arena"
+
+[[loss]]
+case = "sentinel-Post"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "finalizers need registers"
+
+[[loss]]
+case = "tlc-cases-cfg_name_scoped_level-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "unsupported feature: an invariant that evaluates to a non-boolean value"
+
+[[loss]]
+case = "tlc-cases-runtime_set_kind_clash-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: membership of a value of another sort than the set's members"
+
+[[loss]]
+case = "tlc-cases-subseteq_sort_runtime-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {<<TRUE>>, <<2>>}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "tlc-cases-subseteq_sort_tuples-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {<<TRUE>>, <<2>>}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "tlc-cases-subseteq_sort_typed-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {a_1, b_1}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "tlc-cases-typed_model_listed-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: cannot build the set {B_1, 0}: TLC's order cannot compare every pair of its members"
+
+[[loss]]
+case = "tlc-cases-typed_model_order-M"
+modes = ["gpu_cuda", "gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused interned_handle"
+owner = "nobody"
+reason = "variable `x` holds handles into the interned-value arena"
+
+[[loss]]
+case = "view-stored-recursive-K1"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: VIEW may leave a stored action function unbuilt"
+
+[[loss]]
+case = "view-stored-recursive-K5"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: VIEW may leave a stored action function unbuilt"
+
+[[loss]]
+case = "view-stored-recursive-K7"
+modes = ["gpu_metal"]
+given_by = "v0.4.0"
+gives = "refused unsupported_construct"
+owner = "nobody"
+reason = "identity-sensitive: VIEW may leave a stored action function unbuilt"

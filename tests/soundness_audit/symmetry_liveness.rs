@@ -201,6 +201,75 @@ fn an_error_on_a_state_only_the_search_over_every_state_keeps_stops_the_check() 
     }
 }
 
+/// A safety part of a temporal PROPERTY, `~<>P` beside `<>[]Q` here, that names two of the
+/// symmetric values. TLC asks it on the states it keeps for their classes, where `x = {b}` never
+/// comes up and a step from `x = {a}` can be taken for one from `x = {b}`. TLC `-workers 1
+/// -deadlock` passes `MissedPath` and exits 12 on `SpuriousPath` with a path through `x = {a}`,
+/// 6 states generated, 3 distinct, depth 3 both times. Without the SYMMETRY it exits 12 on
+/// `MissedPath`, 9 generated, 7 distinct, with the path below, and passes `SpuriousPath`, 10
+/// generated, 7 distinct. Every engine gives the verdict of the concrete states and TLC's
+/// reduced counts
+#[test]
+fn a_safety_part_under_symmetry_is_checked_on_every_state() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = |name: &str, never: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+CONSTANTS S, a, b
+VARIABLES x, y, n
+vars == <<x, y, n>>
+Init == x = S /\ y = {{}} /\ n = 0
+Next == \/ n = 0 /\ n' = 1 /\ \E v \in S : x' = {{v}} /\ y' = {{}}
+        \/ n = 1 /\ n' = 2 /\ y' = x /\ x' = {{}}
+        \/ n = 2 /\ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+Perms == Permutations(S)
+Prop == (~<>({never})) /\ <>[](n < 9)
+====
+"
+        );
+        let cfg = "CONSTANTS a = a b = b S = {a, b, c}\nSPECIFICATION Spec\nSYMMETRY Perms\n\
+                   PROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        write_spec(dir.path(), name, &module, cfg)
+    };
+    let missed = spec("MissedPath", r"x = {b} /\ <>(y = {b})");
+    let spurious = spec("SpuriousPath", r"x = {b} /\ <>(y = {a})");
+    let path = json!([
+        {"x": ["a", "b", "c"], "y": [], "n": 0},
+        {"x": ["b"], "y": [], "n": 1},
+        {"x": [], "y": ["b"], "n": 2},
+    ]);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let spill = dir.path().join(format!("spill-{backend}"));
+        let storages: &[&[&str]] = if backend == "interp" {
+            &[&[]]
+        } else {
+            &[&[], &["--spill", arg(&spill)], &["--compact", "16"]]
+        };
+        for storage in storages {
+            let at = format!("{backend} {storage:?}");
+            let check = |(tla, cfg): &(std::path::PathBuf, std::path::PathBuf)| {
+                let args = ["check", arg(tla), arg(cfg), "--cpu", "--threads", "1"];
+                let engine = ["--cpu-backend", backend, "--json"];
+                let out = run(&[&args[..], &engine, storage].concat());
+                (out.status.code(), json(&out))
+            };
+            let (code, v) = check(&missed);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["kind"], "safety_temporal", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}: {v}");
+            assert_eq!(counts(&v), (3, 6, 3), "{at}: {v}");
+            let states = v["trace"].as_array().expect("a trace");
+            let shown: Value = states.iter().map(|s| s["vars"].clone()).collect();
+            assert_eq!(shown, path, "{at}: {v}");
+            let (code, v) = check(&spurious);
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (3, 6, 3), "{at}: {v}");
+        }
+    }
+}
+
 /// Asymmetric initial, state and action safety checks run only on the reduced search, never on
 /// non-representative concrete states visited during the full-state temporal pass
 #[test]
@@ -221,98 +290,473 @@ fn asymmetric_safety_checks_do_not_run_on_the_unreduced_graph() {
     }
 }
 
-/// Requesting listed history (`--dump-states`, `--dump-dot`, `--coverage`) on a SYMMETRY
-/// temporal check succeeds on plain `auto` via the interpreter and refuses cleanly as
-/// unsupported on forced JIT or `auto --spill` (never failing with an invalid search claim)
+/// A spec of one orbit a level: `{}`, then the sets of one of `P`, and so on, with `n` their size.
+/// `Bad` is the action of its fairness condition
+fn sets_of(name: &str, bad: &str, spec: &str, prop: &str) -> String {
+    format!(
+        "---- MODULE {name} ----
+EXTENDS TLC, Integers
+CONSTANT P
+VARIABLES x, n
+vars == <<x, n>>
+Init == x = {{}} /\\ n = 0
+Add(p) == p \\notin x /\\ x' = x \\cup {{p}} /\\ n' = n + 1
+Stay == x = P /\\ UNCHANGED vars
+Next == (\\E p \\in P : Add(p)) \\/ Stay
+Bad == {bad}
+Spec == Init /\\ [][Next]_vars /\\ {spec}
+Prop == {prop}
+Inv == n < 2
+Perms == Permutations(P)
+====
+"
+    )
+}
+
+/// What a check of [`sets_of`] gives: its exit, `counts` and the states of its trace
+type Stopped = (i32, (u64, u64, u64), usize);
+
+fn stopped_under_symmetry(name: &str, text: &str, cfg: &str, want: Stopped) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, conf) = write_spec(dir.path(), name, text, cfg);
+    let spill = dir.path().join("spill");
+    let spilling = ["--spill", arg(&spill), "--spill-ram", "1M"];
+    let runs = (BACKENDS.into_iter().chain(["interp"]).map(|b| (b, &[][..])))
+        .chain([("jit", &spilling[..]), ("auto", &spilling[..])]);
+    for (backend, storage) in runs {
+        let mut args = vec![
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        args.extend(storage);
+        let out = run(&args);
+        let v = json(&out);
+        let at = format!("{name} ({backend} {storage:?}): {v}");
+        let trace = v["trace"].as_array().map_or(0, Vec::len);
+        let got = (out.status.code().unwrap_or(-1), counts(&v), trace);
+        assert_eq!(got, want, "{at}");
+    }
+}
+
+/// TLC (2026.11.28, `-workers 1 -fp 0`) makes its liveness step on the states a SYMMETRY keeps,
+/// so an error evaluating a temporal predicate there ends its search as without the SYMMETRY:
+/// exit 255, or 14 for an Assert, with the path to the state expanded
 #[test]
-fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
+fn an_error_in_a_temporal_predicate_on_a_state_the_symmetry_keeps_is_the_answer() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANT P = {p1, p2}\nCHECK_DEADLOCK FALSE\nSYMMETRY Perms\n";
+    let wf = "WF_vars(Bad)";
+    let one = (255, (3, 4, 3), 2);
+    for (name, bad, spec, prop, want) in [
+        (
+            "WfLater",
+            "Next /\\ 1 \\div (1 - n) = 1",
+            wf,
+            "<>(x = P)",
+            one,
+        ),
+        (
+            "WfHead",
+            "Next /\\ (n = 1 => <<1>>[2] = 1)",
+            wf,
+            "<>(x = P)",
+            one,
+        ),
+        (
+            "WfAssert",
+            "Next /\\ Assert(n # 1, \"no\")",
+            wf,
+            "<>(x = P)",
+            (14, one.1, 2),
+        ),
+        (
+            "WfInit",
+            "Next /\\ 1 \\div n = 1",
+            wf,
+            "<>(x = P)",
+            (255, (2, 3, 2), 1),
+        ),
+        (
+            "WfLast",
+            "Next /\\ 1 \\div (2 - n) = 1",
+            wf,
+            "[]<>(n < 3)",
+            (255, (3, 5, 3), 3),
+        ),
+        (
+            "SfLater",
+            "Next /\\ 1 \\div (1 - n) = 1",
+            "SF_vars(Bad)",
+            "x = {} ~> x = P",
+            one,
+        ),
+        (
+            "WfGuard",
+            "1 \\div (1 - n) = 1 /\\ Next",
+            wf,
+            "[]<>(n < 3)",
+            one,
+        ),
+        (
+            "PropLater",
+            "TRUE",
+            "WF_vars(Next)",
+            "[]<>(1 \\div (1 - n) = 1)",
+            one,
+        ),
+    ] {
+        stopped_under_symmetry(name, &sets_of(name, bad, spec, prop), cfg, want);
+    }
+}
+
+/// An invariant false under a SYMMETRY is the answer beside a temporal PROPERTY too, whether
+/// TLC's liveness step on the state it stopped at passes or raises
+#[test]
+fn a_violated_invariant_beside_a_temporal_property_under_symmetry_is_the_answer() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANT P = {p1, p2}\nCHECK_DEADLOCK FALSE\n\
+               SYMMETRY Perms\nINVARIANT Inv\n";
+    for (name, bad) in [
+        ("InvOnly", "Next"),
+        ("InvAfter", "Next /\\ 1 \\div (1 - n) = 1"),
+    ] {
+        let text = sets_of(name, bad, "WF_vars(Bad)", "<>(x = P)");
+        stopped_under_symmetry(name, &text, cfg, (12, (3, 4, 3), 3));
+    }
+}
+
+/// A spec of two orbits' worth of steps a level, `x` either of two values the SYMMETRY merges
+/// and `n` the level. `Act`, `Inv` and the second part of `Next` stop it, beside `Live`
+fn two_values(name: &str, [guard, also, act, inv]: [&str; 4], live: &str) -> String {
+    format!(
+        "---- MODULE {name} ----
+EXTENDS Integers, TLC
+CONSTANTS a, b
+VARIABLES x, n
+vars == <<x, n>>
+Init == x = a /\\ n = 0
+Step == {guard} /\\ x' \\in {{a, b}} /\\ n' = n + 1
+Next == Step \\/ ({also})
+Spec == Init /\\ [][Next]_vars
+Live == {live}
+Act == [][{act}]_vars
+Inv == {inv}
+Perms == Permutations({{a, b}})
+====
+"
+    )
+}
+
+const TWO_VALUES: &str = "CONSTANTS\na = a\nb = b\nSYMMETRY Perms\nSPECIFICATION Spec\nINVARIANT Inv\n\
+                          PROPERTIES Act Live\n";
+
+/// Every way a search stops keeps its exit, counts and trace beside a temporal PROPERTY under
+/// SYMMETRY, as TLC (2026.11.28, `-workers 1 -fp 0`) gives them, whether its liveness step on
+/// the state it stopped at passes or raises an error of its own
+#[test]
+fn every_stop_beside_a_temporal_property_under_symmetry_is_the_answer() {
+    let raises = "n = 2 /\\ 1 \\div (n - 2) = 1 /\\ UNCHANGED vars";
+    let asserts = "n = 2 /\\ Assert(FALSE, \"stop\") /\\ UNCHANGED vars";
+    let last_raises = "n = 3 => 1 \\div (n - 3) = 1";
+    for (stop, spec, at, want) in [
+        (
+            "Inv",
+            ["n < 9", "FALSE", "TRUE", "n < 3"],
+            2,
+            (12, (4, 6, 4), 4),
+        ),
+        (
+            "Act",
+            ["n < 9", "FALSE", "n' # 3", "TRUE"],
+            2,
+            (13, (4, 6, 4), 4),
+        ),
+        (
+            "Dead",
+            ["n < 3", "FALSE", "TRUE", "TRUE"],
+            3,
+            (11, (4, 7, 4), 4),
+        ),
+        (
+            "Next",
+            ["n < 9", raises, "TRUE", "TRUE"],
+            2,
+            (255, (4, 7, 4), 3),
+        ),
+        (
+            "InvErr",
+            ["n < 9", "FALSE", "TRUE", last_raises],
+            2,
+            (76, (4, 6, 4), 4),
+        ),
+        (
+            "Assert",
+            ["n < 9", asserts, "TRUE", "TRUE"],
+            2,
+            (14, (4, 7, 4), 3),
+        ),
+    ] {
+        let next = at + 1;
+        for (step, live) in [
+            ("Quiet", "<>[](n >= 0)".to_owned()),
+            ("Raise", format!("<>[](n = {at} => 1 \\div (n - {at}) = 1)")),
+            ("Later", format!("[](n = 0 => [](n # {next}))")),
+            ("Lead", "n = 0 ~> n = 7".to_owned()),
+            (
+                "LeadRaise",
+                format!("n = 0 ~> (IF n = {next} THEN 1 \\div (n - {next}) = 1 ELSE n = 7)"),
+            ),
+        ] {
+            let name = format!("{stop}{step}");
+            stopped_under_symmetry(&name, &two_values(&name, spec, &live), TWO_VALUES, want);
+        }
+    }
+}
+
+/// TLC's liveness step on the state it stopped at can complete a finite counterexample through
+/// orbits, its second error. The report names it where the states the search kept violate it: in
+/// `Other` and `Merged` TLC prints a trace of kept states that satisfies the PROPERTY it names.
+/// A compiled search has no graph of orbits to tell, so it stops
+#[test]
+fn a_violation_through_orbits_after_a_stop_is_named_only_where_it_is_a_behavior() {
+    let seven = "n = 2 /\\ n' = 7 /\\ UNCHANGED x";
+    let raises = "n = 2 /\\ 1 \\div (n - 2) = 1 /\\ UNCHANGED vars";
+    let inv = ["n < 9", seven, "TRUE", "n # 7"];
+    let (low, high) = ((12, (5, 8, 4), 4), (255, (4, 7, 4), 3));
+    for (name, spec, live, want, also) in [
+        ("TwoInv", inv, "[][](n # 2)", low, Some("Live")),
+        ("TwoImp", inv, "[](n = 0 => [](n # 2))", low, Some("Live")),
+        ("TwoOther", inv, "[][](n = 2 => x = a)", low, None),
+        ("TwoMerged", inv, "[][](n = 2 => x = b)", low, Some("Live")),
+        (
+            "TwoNext",
+            ["n < 9", raises, "TRUE", "TRUE"],
+            "[][](n # 2)",
+            high,
+            Some("Live"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (tla, cfg) = write_spec(dir.path(), name, &two_values(name, spec, live), TWO_VALUES);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = support::check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} ({backend}): {v}");
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                continue;
+            }
+            let trace = v["trace"].as_array().map_or(0, Vec::len);
+            assert_eq!((code.unwrap_or(-1), counts(&v), trace), want, "{at}");
+            assert_eq!(v["also_violated"].as_str(), also, "{at}");
+        }
+    }
+}
+
+/// Init steps to three states of one orbit, and a stop comes as the search steps from the one it
+/// kept. TLC (2026.11.28, `-workers 1 -fp 0`) expands the other two only for a step to them after
+/// that, which none of these models makes, so an error they would raise as well never comes first
+#[test]
+fn states_of_one_orbit_found_by_one_step_leave_the_stop_after_it_the_answer() {
+    for (name, next, inv, deadlock, want) in [
+        (
+            "GrownRaise",
+            "1 \\div (1 - Cardinality(s)) >= 0 /\\ s' = s \\cup {p}",
+            "TRUE",
+            "FALSE",
+            (255, (2, 4, 2), 2),
+        ),
+        (
+            "GrownInv",
+            "s' = s \\cup {p}",
+            "Cardinality(s) < 2",
+            "FALSE",
+            (12, (3, 5, 3), 3),
+        ),
+        (
+            "GrownDead",
+            "Cardinality(s) < 2 /\\ s' = s \\cup {p}",
+            "TRUE",
+            "TRUE",
+            (11, (3, 6, 3), 3),
+        ),
+    ] {
+        let text = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\nCONSTANT P\nVARIABLE s\n\
+             Init == s = {{}}\nNext == \\E p \\in P \\ s : {next}\nInv == {inv}\n\
+             Spec == Init /\\ [][Next]_s /\\ WF_s(Next)\nSym == Permutations(P)\nLive == <>(s = P)\n====\n"
+        );
+        let cfg = format!(
+            "SPECIFICATION Spec\nCONSTANT P = {{p1, p2, p3}}\nSYMMETRY Sym\nPROPERTY Live\n\
+             INVARIANT Inv\nCHECK_DEADLOCK {deadlock}\n"
+        );
+        stopped_under_symmetry(name, &text, &cfg, want);
+    }
+}
+
+/// From `b` the search by orbits steps to `{p2}`, which `{p1}` stands for and was expanded
+/// before the tableau of Prop reached `b`. TLC (2026.11.28, `-workers 1 -fp 0`) expands it again
+/// as `{p2}`, where the fairness condition divides by zero, so it exits 255 before the search
+/// meets the false invariant. Which state of an orbit it expands again, and so which error it
+/// meets, can follow the order of its fingerprints, so no engine names the invariant or guesses
+/// the error. Without the steps through `b` TLC never expands `{p2}` and exits 0
+#[test]
+fn an_error_on_a_merged_state_tlc_expands_again_is_never_passed_over() {
+    let text = "---- MODULE BackAgain ----
+EXTENDS TLC, Integers
+CONSTANTS P, p2
+VARIABLES x, n, b
+vars == <<x, n, b>>
+Init == x = {} /\\ n = 0 /\\ b = FALSE
+Add == x = {} /\\ ~b /\\ \\E p \\in P : x' = {p} /\\ UNCHANGED <<n, b>>
+Mark == x = {} /\\ ~b /\\ b' = TRUE /\\ UNCHANGED <<x, n>>
+AddOther == b /\\ b' = FALSE /\\ x' = {p2} /\\ UNCHANGED n
+Count == x # {} /\\ n < 3 /\\ n' = n + 1 /\\ UNCHANGED <<x, b>>
+Next == Add \\/ Mark \\/ AddOther \\/ Count
+Bad == Next /\\ 1 \\div (IF x = {p2} THEN 0 ELSE 1) = 1
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(Bad)
+Prop == b ~> n = 9
+Inv == n < 3
+Perms == Permutations(P)
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANTS\nP = {p1, p2}\np2 = p2\n\
+               CHECK_DEADLOCK FALSE\nSYMMETRY Perms\nINVARIANT Inv\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, conf) = write_spec(dir.path(), "BackAgain", text, cfg);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert!(v["violation"].is_null(), "{backend}: {v}");
+    }
+}
+
+/// `--dump-states`, `--dump-dot` and `--coverage` leave the full-state lasso and the reduced
+/// counts of a SYMMETRY temporal check alone, and every engine writes the same files
+#[test]
+fn graph_options_keep_the_answer_of_symmetry_liveness() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = repo().join("specs/regress/SymEdges.tla");
     let cfg = repo().join("specs/regress/SymEdges.cfg");
     let (reference, _) = check("SymEdges", "SymEdges", "interp");
     let want = End::Violated("Prop", (2, 5, 2));
 
-    let dump_states = dir.path().join("states.dump");
-    let dump_dot = dir.path().join("graph.dot");
+    let file = dir.path().join("graph");
     let spill_dir = dir.path().join("spill");
-    let flags: [(&str, Vec<&str>); 3] = [
-        ("dump-states", vec!["--dump-states", arg(&dump_states)]),
-        ("dump-dot", vec!["--dump-dot", arg(&dump_dot)]),
-        ("coverage", vec!["--coverage"]),
-    ];
-
-    for (label, extra) in &flags {
-        // plain auto answers through the interpreter with the full-state lasso and reduced counts
-        let mut auto_args = vec![
-            "check",
-            arg(&tla),
-            arg(&cfg),
-            "--cpu",
-            "--threads",
-            "1",
-            "--cpu-backend",
-            "auto",
-            "--json",
-        ];
-        auto_args.extend(extra.iter().copied());
-        let out = run(&auto_args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(13), "auto {label}: {v}");
-        assert_eq!(v["result"], "violation", "auto {label}: {v}");
-        assert_eq!(v["violation"]["property"], "Prop", "auto {label}: {v}");
-        assert_eq!(counts(&v), want.parts().1, "auto {label}: {v}");
-        let lasso: Vec<(Value, Value)> = ["stem", "cycle"]
-            .iter()
-            .flat_map(|k| v["lasso_trace"][k].as_array().cloned().unwrap_or_default())
-            .map(|s| (s["vars"].clone(), s["action"].clone()))
-            .collect();
-        assert_eq!(lasso, reference.lasso, "auto {label}: {v}");
-        assert_eq!(
-            v["lasso_trace"]["back_to"]["action"], reference.back_to,
-            "auto {label}: {v}"
-        );
-
-        // forced JIT and auto --spill refuse cleanly as unsupported
-        for (mode, prefix) in [
-            ("jit", vec!["--cpu-backend", "jit"]),
-            (
-                "auto-spill",
-                vec![
-                    "--cpu-backend",
-                    "auto",
-                    "--spill",
-                    arg(&spill_dir),
-                    "--spill-ram",
-                    "1M",
-                ],
-            ),
+    let spill = ["--spill", arg(&spill_dir), "--spill-ram", "1M"];
+    for flags in [
+        &["--dump-states", arg(&file)][..],
+        &["--dump-dot", arg(&file)],
+        &["--coverage"],
+    ] {
+        let mut first = None;
+        for (engine, ran, extra) in [
+            ("interp", "interp", &[][..]),
+            ("jit", "jit", &[]),
+            ("auto", "jit", &[]),
+            ("auto", "jit", &spill),
         ] {
-            let mut args = vec![
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--threads",
-                "1",
-                "--json",
-            ];
-            args.extend(prefix);
-            args.extend(extra.iter().copied());
+            let at = format!("{engine} {flags:?} {extra:?}");
+            let mut args = vec!["check", arg(&tla), arg(&cfg), "--cpu", "--threads", "1"];
+            args.extend(["--json", "--cpu-backend", engine]);
+            args.extend(flags.iter().chain(extra));
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{mode} {label}: {v}");
-            assert_eq!(v["result"], "stopped", "{mode} {label}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{mode} {label}: {v}");
-            assert!(
-                v["stats"].is_null() && v["lasso_trace"].is_null(),
-                "{mode} {label}: {v}"
+            assert_eq!(out.status.code(), Some(13), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["cpu_backend"], ran, "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}: {v}");
+            assert_eq!(counts(&v), want.parts().1, "{at}: {v}");
+            let lasso: Vec<(Value, Value)> = ["stem", "cycle"]
+                .iter()
+                .flat_map(|k| v["lasso_trace"][k].as_array().cloned().unwrap_or_default())
+                .map(|s| (s["vars"].clone(), s["action"].clone()))
+                .collect();
+            assert_eq!(lasso, reference.lasso, "{at}: {v}");
+            assert_eq!(
+                v["lasso_trace"]["back_to"]["action"], reference.back_to,
+                "{at}: {v}"
             );
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            let written = (std::fs::read(&file).ok(), v["coverage"].clone());
             assert!(
-                !msg.contains("invalid search claim"),
-                "{mode} {label}: unexpected claim failure: {v}"
+                *first.get_or_insert_with(|| written.clone()) == written,
+                "{at}: {v}"
             );
         }
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// A temporal check that passes over every state still writes the dump of the search by orbits,
+/// whose 9 states TLC (2026.12.27, `-workers 1`) dumps, and its `--coverage` counts the successors
+/// TLC's liveness step generates again. Its plain list shows each of the 9 once more, as the
+/// liveness step adds the expanded state to its successors
+#[test]
+fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (dot, states) = (dir.path().join("graph.dot"), dir.path().join("states.dump"));
+    let spill = dir.path().join("spill");
+    let spilling = ["--spill", arg(&spill), "--spill-ram", "1M"];
+    let runs = (BACKENDS.into_iter().map(|b| (b, &[][..])))
+        .chain([("jit", &spilling[..]), ("auto", &spilling[..])]);
+    for (backend, storage) in runs {
+        for (flag, path, state, listed) in [
+            ("--dump-dot", &dot, "[label=\"/\\", 9),
+            ("--dump-states", &states, "State ", 18),
+        ] {
+            let extra = [&[flag, arg(path)], storage].concat();
+            let (r, v) = check_with("SymLive", "SymLiveLive", backend, "1", &extra);
+            assert_eq!(
+                r.end,
+                Some(End::Holds((9, 17, 6)).parts()),
+                "{backend} {extra:?}: {v}"
+            );
+            let dump = std::fs::read_to_string(path).expect("the dump");
+            let dumped = dump.lines().filter(|l| l.contains(state)).count();
+            assert_eq!(dumped, listed, "{backend} {extra:?}: {dump}");
+            std::fs::remove_file(path).expect("to remove the dump");
+        }
+    }
+    for (backend, storage) in (BACKENDS.into_iter().chain(["interp"]).map(|b| (b, &[][..])))
+        .chain([("jit", &spilling[..]), ("auto", &spilling[..])])
+    {
+        let extra = [&["--coverage"], storage].concat();
+        let (r, v) = check_with("SymLive", "SymLiveLive", backend, "1", &extra);
+        let at = format!("{backend} {extra:?}: {v}");
+        assert_eq!(r.end, Some(End::Holds((9, 17, 6)).parts()), "{at}");
+        let rows = v["coverage"].as_array().expect("coverage rows").iter();
+        let rows: Vec<_> = rows
+            .map(|row| {
+                let count = |field: &str| row[field].as_u64().expect("a count");
+                let action = row["action"].as_str().expect("a name");
+                (action, count("distinct"), count("generated"))
+            })
+            .collect();
+        let want = [
+            ("Init", 2, 2),
+            ("Go", 5, 10),
+            ("Done", 2, 6),
+            ("Pass", 1, 7),
+        ];
+        assert_eq!(rows, want, "{at}");
     }
 }
 

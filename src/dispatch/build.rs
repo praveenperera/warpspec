@@ -1,5 +1,9 @@
 //! `warpspec check --build-only`: compiles the model into the cache and searches nothing
 //!
+//! What is built is the code the check would run: the GPU's kernels for a search or for walks,
+//! or the CPU's native code for a search. A GPU the check may leave leaves the build to the CPU
+//! too
+//!
 //! Startup runs as a check's does, since the model is compiled from what it gives, but the
 //! check that follows makes startup's effects itself. So a build makes none of its writes,
 //! runs no process and never shows its prints ([`Withheld`]). A CSV, JSON or CBOR write counts
@@ -8,78 +12,23 @@
 //! startup settles the check or errors after skipping a write, the build refuses rather than
 //! publish a result computed past an unvalidated or skipped write
 
+use super::withheld::{Withheld, Without};
 use super::{
-    CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility,
-    lower_decline, prepare,
+    CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks,
+    eligibility::{self, BuildStep, Work},
+    lower_decline, prepare, simulate,
 };
 use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
-use crate::request::{Backend, Cpu, Mode, Request};
+use crate::request::{Cpu, Mode, Request};
 use crate::runner::rustc;
-use std::path::Path as FilePath;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_interp::{
-    self as interp, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, RunConfig, StartupOutcome,
-    StartupWrite, Stop,
+    self as interp, EffectObserver, LiveEffects, ReadyRun, RunConfig, StartupOutcome, Stop,
 };
-
-/// Startup's effects without its writes and processes, which the check itself makes
-#[derive(Debug)]
-struct Withheld {
-    startup: Arc<CheckEffects>,
-    /// Whether startup counts on a write the build did not make
-    wrote: AtomicBool,
-    /// Whether startup needed an effect or a read the build cannot give it, so what it found
-    /// stands for no check
-    asked: AtomicBool,
-}
-
-impl Withheld {
-    fn withhold(&self, what: &str) -> Result<(), String> {
-        self.asked.store(true, Ordering::Relaxed);
-        Err(format!("--build-only {what}"))
-    }
-}
-
-impl EffectObserver for Withheld {
-    fn write(&self, _: &FilePath, _: &mut dyn FnMut(WorldWritePermit<'_>)) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-
-    fn process(&self, _: ProcessGrant, _: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
-        self.withhold("runs no process")
-    }
-
-    fn print(
-        &self,
-        startup: bool,
-        output: &mut Vec<Vec<String>>,
-        line: Vec<String>,
-    ) -> Result<(), String> {
-        self.startup.print(startup, output, line)
-    }
-
-    fn startup_write(&self, _: &FilePath) -> StartupWrite {
-        self.wrote.store(true, Ordering::Relaxed);
-        StartupWrite::Committed
-    }
-
-    fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
-        if event == EffectEvent::Observe(Observation::World) && self.wrote.load(Ordering::Relaxed) {
-            return self.withhold("made no write for this to read");
-        }
-        self.startup.record(event, startup)
-    }
-
-    fn permit_output(&self, _: &FilePath) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-}
 
 /// What [`interp::startup`] came to for `--build-only`
 enum StartupBuild {
@@ -91,6 +40,10 @@ enum StartupBuild {
 
 /// What a build came to
 enum Outcome {
+    /// The GPU's kernels compiled, which the report already names
+    Kernels,
+    /// The GPU that was asked for builds nothing
+    Refused(Result<report::Completion, Stop>),
     /// The rustc runner could not be built because cargo is unavailable
     NoCargo,
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
@@ -106,83 +59,86 @@ pub(super) fn run(
     store: Option<&Store>,
     mut output: report::Output,
 ) -> ExitCode {
-    let engine = match (&r.mode, r.backend) {
-        (Mode::Walk(_), _) => {
-            return output.stop(Stop::Unsupported(
-                "--build-only builds a search, not --simulate or --generate".into(),
-            ));
-        }
-        (_, Backend::Gpu { cuda }) => {
-            let stop = eligibility::mode_without_cpu(
-                cuda,
-                "--build-only builds for the CPU, not the GPU",
-                &mut output,
-            );
-            return output.stop(stop);
-        }
-        (_, Backend::Cpu(cpu) | Backend::Automatic { cpu, .. }) => match cpu {
-            Cpu::Auto | Cpu::Jit => Engine::Jit,
-            Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Engine::Rustc,
-            Cpu::Rustc => {
-                return output.stop(Stop::Unsupported(
-                    "--build-only --cpu-backend rustc with the cache off, which keeps no runner"
-                        .into(),
-                ));
-            }
-            Cpu::Interp => {
-                return output.stop(Stop::Unsupported(
-                    "--build-only has nothing to build for the interpreter".into(),
-                ));
-            }
-        },
+    let work = match &r.mode {
+        Mode::Walk(_) => Work::Walks,
+        Mode::Bfs | Mode::Continue | Mode::Dfid(_) => Work::Search,
     };
+    // a CPU named outright stops before startup, which a GPU's kernels need
+    if let Some(cpu) = eligibility::cpu_alone(r.backend)
+        && let Err(stop) = engine(cpu, work, store)
+    {
+        return output.stop(stop);
+    }
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the build's effects: {e}"))),
     };
-    let withheld = Arc::new(Withheld {
-        startup: Arc::clone(&effects),
-        wrote: AtomicBool::new(false),
-        asked: AtomicBool::new(false),
-    });
+    let withheld = Withheld::new("--build-only", &effects);
     r.options.dfid = plan.depth;
     r.options.continue_search = matches!(r.mode, Mode::Continue);
+    let walk = match std::mem::replace(&mut r.mode, Mode::Bfs) {
+        Mode::Walk(walk) => match simulate::plan(walk, &r.options, false) {
+            Ok(plan) => Some(plan),
+            Err(stop) => return output.stop(stop),
+        },
+        Mode::Bfs | Mode::Continue | Mode::Dfid(_) => None,
+    };
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+    };
     let config = RunConfig {
         grant: LiveEffects::new(Arc::clone(&withheld) as Arc<dyn EffectObserver>),
         limits: Default::default(),
         options: r.options,
     };
-    let result = interp::startup(&r.spec, &r.cfg, config, |outcome| match outcome {
+    let started = |outcome: StartupOutcome<'_, LiveEffects>| match outcome {
         StartupOutcome::Settled(done) => Ok(StartupBuild::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
-        StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(build(
-            &ready,
-            engine,
-            r.compile,
-            store,
-            &mut output,
-        ))),
-    });
-    if withheld.asked.load(Ordering::Relaxed) {
-        return output.misused(
-            "--build-only cannot build this spec without the processes or writes its ASSUMEs and \
-             constants need, such as IOExec's or a write a later read depends on, and a build \
-             performs none",
-            Some("run `warpspec check` on the spec, which performs them and builds the model"),
-        );
-    }
-    if withheld.wrote.load(Ordering::Relaxed)
-        && matches!(result, Ok(StartupBuild::Settled(_)) | Err(_))
-    {
-        return output.misused(
-            "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
-             write, and a build performs no writes",
-            Some("run `warpspec check` on the spec, which performs its writes and checks the spec"),
-        );
+        StartupOutcome::Ready(ready) => {
+            let step =
+                eligibility::build(&ready, r.backend, work, plan, &model, store, &mut output);
+            Ok(StartupBuild::Ready(match step {
+                BuildStep::Built => Ok(Outcome::Kernels),
+                BuildStep::Ended(stop) => Ok(Outcome::Refused(stop)),
+                BuildStep::Cpu(cpu) => engine(cpu, work, store)
+                    .and_then(|engine| build(&ready, engine, r.compile, store, &mut output)),
+            }))
+        }
+    };
+    let result = match walk {
+        Some(walk) => interp::startup_walk(&r.spec, &r.cfg, config, walk, started),
+        None => interp::startup(&r.spec, &r.cfg, config, started),
+    };
+    match withheld.without() {
+        Without::Needed => {
+            return output.misused(
+                "--build-only cannot build this spec without the processes or writes its ASSUMEs \
+                 and constants need, such as IOExec's or a write a later read depends on, and a \
+                 build performs none",
+                Some("run `warpspec check` on the spec, which performs them and builds the model"),
+            );
+        }
+        Without::Write if matches!(result, Ok(StartupBuild::Settled(_)) | Err(_)) => {
+            return output.misused(
+                "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
+                 write, and a build performs no writes",
+                Some(
+                    "run `warpspec check` on the spec, which performs its writes and checks the \
+                     spec",
+                ),
+            );
+        }
+        Without::Write | Without::Nothing => {}
     }
     match result {
         Ok(StartupBuild::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
+        Ok(StartupBuild::Ready(Ok(Outcome::Kernels))) => output.built(),
+        Ok(StartupBuild::Ready(Ok(Outcome::Refused(stop)))) => {
+            output.show(stop, Vec::new(), &effects)
+        }
         Ok(StartupBuild::Ready(Ok(Outcome::Built(engine, code)))) => {
             output.start(Path::Compiled(engine));
             output.cached(code);
@@ -199,6 +155,28 @@ pub(super) fn run(
         Ok(StartupBuild::Ready(Err(stop))) | Err(stop) => {
             output.show(Err(stop.without_prints()), Vec::new(), &effects)
         }
+    }
+}
+
+/// The engine `cpu` builds `work` for
+fn engine(cpu: Cpu, work: Work, store: Option<&Store>) -> Result<Engine, Stop> {
+    match work {
+        Work::Search => {}
+        Work::Walks => {
+            return Err(Stop::Unsupported(
+                "--build-only builds --simulate and --generate for a GPU, not for the CPU".into(),
+            ));
+        }
+    }
+    match cpu {
+        Cpu::Auto | Cpu::Jit => Ok(Engine::Jit),
+        Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Ok(Engine::Rustc),
+        Cpu::Rustc => Err(Stop::Unsupported(
+            "--build-only --cpu-backend rustc with the cache off, which keeps no runner".into(),
+        )),
+        Cpu::Interp => Err(Stop::Unsupported(
+            "--build-only has nothing to build for the interpreter".into(),
+        )),
     }
 }
 

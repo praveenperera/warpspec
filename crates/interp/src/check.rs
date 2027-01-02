@@ -50,10 +50,13 @@ use report::possible_registers;
 pub(crate) use search::{SearchInput, TraceRequest, run_started};
 pub(crate) use stop::{after_startup, settle_result, stop, stop_without_verdict};
 pub(crate) use symmetry::{
-    Permutations, check_view_symmetry_order, min_orbit, permutations, too_large,
+    Permutations, check_view_symmetry_order, failing_images, min_orbit, permutations, too_large,
 };
 pub(crate) use verdict::CheckRaised;
-pub(crate) use witness::claim::{BoundEvidence, Lookups, MatchedClaim, SeenInput, WireReplay};
+pub(crate) use witness::claim::{
+    BoundEvidence, GraphEvidence, Lookups, MatchedClaim, SeenInput, WireReplay,
+};
+pub use witness::claim::{DumpedSets, GraphWritten};
 pub(crate) use witness::cursor::Cursor;
 pub(crate) use witness::mismatch;
 pub(crate) use witness::words::{StateWords, replay_matches};
@@ -110,9 +113,9 @@ pub(crate) fn conclude<T>(
         .iter()
         .filter_map(|(k, v)| match k {
             crate::eval::Register::Index(id) => {
-                let mut s = String::new();
-                v.write_tla(&mut s);
-                Some((*id, s))
+                // TLC reads no register here, so this may not count as the spec's read of one
+                let text = prog.exec_names.rehearse(|| v.to_string());
+                Some((*id, text))
             }
             crate::eval::Register::Named(_) => None,
         })
@@ -155,7 +158,6 @@ fn run_with<'a, F: FnMut(Progress)>(
     notes: &mut Vec<String>,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
 ) -> Result<(Found, Option<Finalized>), Stop> {
-    let start = Instant::now();
     let finalizers = match prog.finalizes {
         true => Finalizers::of(prog),
         false => None,
@@ -187,7 +189,6 @@ fn run_with<'a, F: FnMut(Progress)>(
         prog,
         started,
         limits,
-        start,
         progress,
         TraceRequest {
             finalizing,

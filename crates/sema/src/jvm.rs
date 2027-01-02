@@ -119,6 +119,12 @@ impl JvmProperties {
         self.given.get(name).map(String::as_str)
     }
 
+    /// Whether the command line sets flag `name` to true, as Java's `Boolean.getBoolean` reads it
+    pub fn sets(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
     /// The properties in name order
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
@@ -221,10 +227,17 @@ impl EnumerableRandom {
     }
 
     /// Index selected by IntervalValue and SetEnumValue via floor(nextDouble() * size)
-    pub fn index(&mut self, size: usize) -> usize {
+    pub fn index(&mut self, size: u64) -> u64 {
         let mantissa = (self.next(26) << 27) + self.next(27);
-        ((mantissa as f64 / (1u64 << 53) as f64) * size as f64) as usize
+        scaled(mantissa, size)
     }
+}
+
+/// `floor(mantissa / 2^53 * size)`, in doubles as Java computes it. A size past 2^53, which only
+/// a 64-bit check has, can round up to the next double, so the index is kept below it
+fn scaled(mantissa: u64, size: u64) -> u64 {
+    let index = ((mantissa as f64 / (1u64 << 53) as f64) * size as f64) as u64;
+    index.min(size.saturating_sub(1))
 }
 
 impl Default for EnumerableRandom {
@@ -236,6 +249,18 @@ impl Default for EnumerableRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draw_stays_inside_a_set_a_double_cannot_count() {
+        const LAST: u64 = (1 << 53) - 1;
+        assert_eq!(scaled(0, 6), 0);
+        assert_eq!(scaled(LAST, 6), 5);
+        assert_eq!(scaled(1 << 52, 1 << 31), 1 << 30);
+        for size in [(1 << 54) + 3, i64::MAX as u64, u64::MAX] {
+            let index = scaled(LAST, size);
+            assert!(index < size && index > size / 2, "{index} of {size}");
+        }
+    }
 
     #[test]
     fn java_profile_and_set_ignore_jvm_owned_properties() {

@@ -95,7 +95,7 @@ impl Machine<'_> {
                 save(&self.lazy.funs),
                 save(&self.lazy.filters),
             );
-            check()
+            self.prog.exec_names.rehearse(check)
         })
     }
 }

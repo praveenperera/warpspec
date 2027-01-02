@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
 pub use warpspec_value::DEFAULT_MAX_SET_SIZE;
 
+pub use warpspec_abi::check_order::CycleSearch;
 pub use warpspec_sema::evaluation::AfterAssigned;
 
 /// How to load and check a spec, beyond the spec and cfg themselves
@@ -20,10 +21,13 @@ pub struct Options {
     /// Leave the PROPERTIES that need the liveness pass unchecked, with a note, rather than
     /// refuse the spec (`--skip-liveness`)
     pub skip_liveness: bool,
+    /// Whether a breadth-first search looks for cycles that violate a temporal property once
+    /// it is done (TLC's `-lncheck off` skips that). A simulation always does, as TLC's does
+    pub cycle_search: CycleSearch,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
-    /// Keep at most this many distinct states, as a fixed fingerprint table of this many
-    /// slots does, stopping with [`crate::check::Stop::TableFull`] past it (`--slots`)
+    /// The distinct states a search may keep (`--slots`). One that passes them stops with
+    /// [`crate::check::Stop::TableFull`] at the end of the level it is in
     pub slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub after_assigned: AfterAssigned,
@@ -49,6 +53,8 @@ pub struct Options {
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub dump: Option<crate::diag::DumpOption>,
+    /// Every file the command writes, which loading refuses where one is a file it reads
+    pub outputs: super::Outputs,
     /// The checks the command line adds once the search ends, in its order: counterexample
     /// files to write (`--dump-trace-json`, `--dump-trace-tla`) and TLC's `-postCondition`s
     pub command_checks: Vec<crate::diag::CommandCheck>,
@@ -110,6 +116,7 @@ impl Default for Options {
             lib_first: Vec::new(),
             libs: Vec::new(),
             skip_liveness: false,
+            cycle_search: CycleSearch::Run,
             no_deadlock: false,
             slots: None,
             after_assigned: AfterAssigned::default(),
@@ -122,6 +129,7 @@ impl Default for Options {
             worker_choice: WorkerChoice::default(),
             coverage: false,
             dump: None,
+            outputs: super::Outputs::default(),
             command_checks: Vec::new(),
             view_trace: None,
             continue_search: false,

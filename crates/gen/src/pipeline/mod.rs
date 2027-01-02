@@ -48,7 +48,7 @@ pub mod survey;
 mod symmetry;
 pub mod types;
 
-pub use survey::{GpuRefusal, Survey};
+pub use survey::{GpuRefusal, RuntimeUse, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, DeclineRule,
@@ -133,7 +133,7 @@ fn written(
     control: Polling<'_>,
 ) -> Result<(CompiledPackage, Weight), ControlledError> {
     // a run would report the error, but the interpreter owns what TLC shows of it
-    if core_ir::init_only_fails(&specialized.program().init, control)? {
+    if core_ir::init_start(&specialized.program().init, control)? == core_ir::InitStart::Error {
         return Err(DeclineReason::InitialEvaluation.into());
     }
     control.check()?;

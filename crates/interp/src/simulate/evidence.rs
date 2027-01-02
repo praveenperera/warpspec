@@ -1,8 +1,6 @@
 //! What a compiled simulation claims, and its verification: the claimed behavior is walked
 //! again, every state and position compared, before its verdict stands
 
-use std::time::Instant;
-
 use super::walk::{start_behaviors, walk};
 use super::{SimOptions, SimStats, WalkPlan, WalkResult, Walked, mean, rate};
 use crate::check::{Pruner, Stop, Verdict, mismatch, replay_matches};
@@ -10,7 +8,7 @@ use crate::error::R;
 use crate::eval::{Machine, Stage};
 use crate::startup::Started;
 use crate::value::Value;
-use warpspec_abi::search_counts::WalkStats;
+use warpspec_abi::search_counts::{WalkRoots, WalkStats};
 use warpspec_abi::wire::claim;
 
 pub(super) fn invalid() -> Stop {
@@ -56,7 +54,8 @@ pub(super) enum Claimed {
 }
 
 pub(super) struct Witness {
-    pub(super) initial_count: u64,
+    pub(super) roots: WalkRoots,
+    /// The first state's place among Init's, kept and pruned alike
     pub(super) ordinal: u64,
     pub(super) initial: Vec<Value>,
     pub(super) steps: Vec<Transition>,
@@ -93,12 +92,15 @@ impl Witness {
 /// Admitted counts and, only on failure, the behavior to replay
 pub(crate) struct Evidence {
     stats: WalkStats,
+    /// How long the compiled walks took, by their own clock
+    seconds: f64,
     witness: Option<Witness>,
 }
 
 impl Evidence {
     pub(crate) fn decode(
         exit: &claim::SimulationExit,
+        seconds: f64,
         mut decode: impl FnMut(&[u64]) -> Result<Vec<Value>, Stop>,
     ) -> Result<Self, Stop> {
         use claim::{ExpansionFault, InitialCheck, Predicate, SuccessorCheck, WalkEnd, WalkInit};
@@ -107,6 +109,7 @@ impl Evidence {
             WalkEnd::Completed => {
                 return Ok(Self {
                     stats,
+                    seconds,
                     witness: None,
                 });
             }
@@ -159,8 +162,9 @@ impl Evidence {
         };
         Ok(Self {
             stats,
+            seconds,
             witness: Some(Witness {
-                initial_count: stats.initial,
+                roots: stats.initial,
                 ordinal: initial.ordinal,
                 initial: state,
                 steps: steps
@@ -181,7 +185,6 @@ impl Evidence {
         m: &Machine<'p>,
         started: Started<'p>,
         plan: &WalkPlan,
-        start: Instant,
     ) -> Result<WalkResult, Stop> {
         let stats = self.stats;
         let sim = &plan.options;
@@ -212,15 +215,7 @@ impl Evidence {
                 depth,
                 ..sim.clone()
             };
-            let found = walk(
-                m,
-                started,
-                &replay,
-                plan.kind,
-                start,
-                &mut Vec::new(),
-                Some(&w),
-            )?;
+            let found = walk(m, started, &replay, plan.kind, &mut Vec::new(), Some(&w))?;
             // the model asks its constraints as it builds a successor, while TLC's simulator
             // asks its invariants and `[][A]_v` conjuncts first, so on that same successor the
             // replay may find one of those failing instead
@@ -275,16 +270,16 @@ impl Evidence {
             WalkResult {
                 verdict: Verdict::Passed,
                 stats: SimStats {
-                    initial: Some((stats.initial, stats.initial)),
+                    initial: Some(stats.initial),
                     ..Default::default()
                 },
                 trace: None,
                 walked: Walked::Nothing,
             }
         };
-        let seconds = start.elapsed().as_secs_f64();
+        let seconds = self.seconds;
         found.stats = SimStats {
-            initial: found.stats.initial.map(|_| (stats.initial, stats.initial)),
+            initial: found.stats.initial.map(|_| stats.initial),
             traces_completed: stats.completed_walks,
             states_generated: stats.generated,
             max_depth_reached: stats.max_depth_reached,

@@ -15,6 +15,7 @@ use std::rc::Rc;
 pub(crate) use warpspec_sema::builtin::Uses;
 use warpspec_sema::builtin::{GetKey, Replay};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Literal, Names, OpDef, OpId};
+use warpspec_sema::plan::CfgOp;
 
 use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
 use crate::load::Program;
@@ -218,11 +219,6 @@ impl Analysis {
         self.ops[id.index()]
     }
 
-    /// Whether some operator reaches anything but a value
-    pub(crate) fn any_op_impure(&self) -> bool {
-        self.ops.iter().any(|u| !u.is_pure())
-    }
-
     /// What evaluating `e` may do
     pub(crate) fn expr(&self, e: &Expr) -> Uses {
         self.in_scope(e, &None)
@@ -400,6 +396,9 @@ pub(crate) enum PlanRefusal {
     /// TLC runs Init, Next and the tableau again to recover a trace the check does not walk
     /// live, and that walk may print, write or see other values
     Recovery,
+    /// After a stop, TLC reports a finite counterexample its liveness step meets as a second
+    /// error, whose trace, ALIAS and POSTCONDITIONs the check does not evaluate
+    SecondReport,
 }
 
 impl std::fmt::Display for PlanRefusal {
@@ -418,6 +417,11 @@ impl std::fmt::Display for PlanRefusal {
             Self::Recovery => {
                 "trace recovery the check does not walk live, where TLC's walk of Init, Next and \
                  the tableau prints, writes or can see other values"
+            }
+            Self::SecondReport => {
+                "a safety-temporal violation the liveness step met after the search stopped, \
+                 which TLC reports as a second error, where recovering its trace or evaluating \
+                 the temporal PROPERTIES, the ALIAS or a POSTCONDITION on it prints or writes"
             }
         })
     }
@@ -455,6 +459,11 @@ impl ExecutionPlan {
             .successor_reads()
             .chain(&plan.fairness)
             .fold(Registers::default(), |r, e| r.join(a.registers(e)));
+        // what the ALIAS that labels a graph's nodes does with a register is seen row by row
+        let unscoped = match prog.node_alias().and_then(CfgOp::op) {
+            Some(alias) => unscoped.join(a.regs[alias.index()].clone()),
+            None => unscoped,
+        };
         let registers = successor_checks()
             .map(|p| (p.expr, &p.env))
             .chain(props.temporal.iter().map(|t| (t.expr, &t.env)))
@@ -531,6 +540,17 @@ impl ExecutionPlan {
     pub(crate) fn property_naming(&self) -> Result<(), PlanRefusal> {
         match self.temporal.observable() || self.may_differ(self.temporal, self.all_phases()) {
             true => Err(PlanRefusal::PropertyNaming),
+            false => Ok(()),
+        }
+    }
+
+    /// TLC's report of a finite counterexample after a stop recovers its trace, names the
+    /// property and evaluates the ALIAS and the POSTCONDITIONs on it. The first error keeps the
+    /// exit, and an error of the report is dropped, so only its effects can change the answer
+    pub(crate) fn second_report(&self) -> Result<(), PlanRefusal> {
+        self.property_naming()?;
+        match self.recovery.with(self.finalizers).observable() {
+            true => Err(PlanRefusal::SecondReport),
             false => Ok(()),
         }
     }

@@ -230,7 +230,7 @@ fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str| dir.path().join(name);
     let cfg = "INIT Init\nNEXT Next\nALIAS A\n";
-    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> x]";
+    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> TLCGet(\"distinct\")]";
     for (prints, kept) in [
         ("", None),
         ("ASSUME PrintT(\"start\")\n", Some("\"start\"\n")),
@@ -241,6 +241,8 @@ fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
         let out = run(&[
             "tlc",
             "-tool",
+            "--cpu-backend",
+            "jit",
             "-userFile",
             file("old.log").to_str().unwrap(),
             "-userFile",
@@ -348,29 +350,36 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["--max-code-mb", "17592186044416"],
         &["-postCondition", "X"],
         &["-view", "-dfid", "3"],
-        &["-lncheck", "off"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 1),
             [(2262, 0), (1102, 1)]
         );
     }
-    assert_eq!(
-        frames(
-            &run(&["tlc", "-tool", "-simulate", "-difftrace", "Missing"]),
-            1
-        ),
-        [(2262, 0), (1000, 1), (2186, 0)]
-    );
     // accepted options reach configuration loading, not an unsupported-mode error
     for args in [
         &["-continue"][..],
         &["-checkpoint", "1", "-metadir", "dir"],
         &["-recover", "dir"],
+        &["-metadir", "dir"],
+        &["-lncheck", "off"],
+        &["-difftrace", "-continue"],
+        &["-dumpTrace", "json", "t.json", "-continue"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
             [(2262, 0), (2187, 0), (5001, 1)],
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["-simulate", "-difftrace"][..],
+        &["-simulate", "-dumpTrace", "json", "t.json"],
+        &["-generate", "-dumpTrace", "tla", "t.tla", "-difftrace"],
+    ] {
+        assert_eq!(
+            frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
+            [(2262, 0), (2188, 0), (5001, 1)],
             "{args:?}"
         );
     }
@@ -1365,10 +1374,7 @@ fn diagnostics_do_not_depend_on_reopening_the_input() {
 fn environment_options_and_refusals_use_the_requested_names() {
     for (key, value, code) in [
         ("WARPSPEC_CACHE_DIR", "  ", 1102),
-        ("WARPSPEC_CODE_CACHE_MAX", "bad", 1102),
-        ("WARPSPEC_LIVE_SPILL_RAM", "bad", 1102),
         ("WARPSPEC_CPU_BACKEND", "invalid", 1102),
-        ("WARPSPEC_CACHE_MAX", "bad", 1102),
     ] {
         let out = command()
             .env(key, value)
@@ -1378,25 +1384,45 @@ fn environment_options_and_refusals_use_the_requested_names() {
         assert_eq!(frames(&out, 1)[1], (code, 1));
         assert!(String::from_utf8(out.stdout).unwrap().contains(key));
     }
-    // the budget is for a temporal graph, so only a check that builds one is refused
-    let budgeted = |spec: &str| {
-        command()
-            .env("WARPSPEC_LIVE_SPILL_RAM", "1M")
-            .args(["tlc", "-tool", spec])
-            .output()
-            .unwrap()
+    // a value replaced by the default leaves the frames alone, with its note on stderr
+    let set = |key: &str, value: &str, spec: &str| {
+        let mut cmd = command();
+        cmd.env(key, value).args(["tlc", "-tool", spec]);
+        cmd.output().unwrap()
     };
-    let safety = frames(&budgeted("tests/specs/tlc/Counter"), 0);
-    assert!(safety.contains(&(2193, 0)), "{safety:?}");
-    let live = budgeted("tests/specs/tlc/LiveCounter");
-    let codes = frames(&live, 1);
+    let noted = |out: &std::process::Output, key: &str| {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(key);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let framed = |out: &std::process::Output, code| {
+        let mut stdout_only = out.clone();
+        stdout_only.stderr.clear();
+        frames(&stdout_only, code)
+    };
+    for (key, value) in [
+        ("WARPSPEC_CODE_CACHE_MAX", "bad"),
+        ("WARPSPEC_CACHE_MAX", "bad"),
+        ("WARPSPEC_LIVE_SPILL_RAM", "bad"),
+    ] {
+        let out = set(key, value, "tests/specs/tlc/Counter");
+        let codes = framed(&out, 0);
+        assert!(codes.contains(&(2193, 0)), "{key}: {codes:?}");
+        assert_eq!(noted(&out, key), (false, true), "{key}: {out:?}");
+    }
+    // the interpreter's graph stays in memory, so the budget of a temporal check has no effect,
+    // and one that is no byte count gives no answer
+    let key = "WARPSPEC_LIVE_SPILL_RAM";
+    let safety = set(key, "1M", "tests/specs/tlc/Counter");
+    assert!(framed(&safety, 0).contains(&(2193, 0)), "{safety:?}");
+    assert_eq!(noted(&safety, key), (false, false), "{safety:?}");
+    let live = set(key, "1M", "tests/specs/tlc/LiveCounter");
+    assert!(framed(&live, 0).contains(&(2193, 0)), "{live:?}");
+    assert_eq!(noted(&live, key), (false, true), "{live:?}");
+    let bad = set(key, "bad", "tests/specs/tlc/LiveCounter");
+    let codes = framed(&bad, 1);
     assert!(codes.contains(&(1000, 1)), "{codes:?}");
     assert!(!codes.iter().any(|&(c, _)| c == 2193 || c == 2199));
-    assert!(
-        String::from_utf8(live.stdout)
-            .unwrap()
-            .contains("WARPSPEC_LIVE_SPILL_RAM")
-    );
+    assert!(noted(&bad, key).0, "{bad:?}");
     let dir = tempfile::tempdir().unwrap();
     let out = command()
         .env("WARPSPEC_CACHE_DIR", dir.path())
@@ -1687,8 +1713,6 @@ fn refusals_keep_tlc_spelling_and_one_error_prefix() {
         &["-coverage", "x"],
         &["-coverage", "1", "-continue"],
         &["-dump", "dot,strict", "ignored"],
-        &["-dumpTrace", "json", "ignored", "-simulate"],
-        &["-difftrace", "-continue"],
     ] {
         let out = run(&[&["tlc"], args, &["Missing"]].concat());
         assert_eq!(out.status.code(), Some(1));
@@ -2668,7 +2692,6 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         ("", r#"1 = <<{1, "a"}>>"#),
         ("", r#"1 = [a |-> {1, "a"}]"#),
         ("", r#"1 = SUBSET {1, "a"}"#),
-        ("", r#"1 = ({1} \cup {"a"})"#),
         ("", r#"1 = (1 :> {1, "a"})"#),
         ("", r#"{1, "a"} \in 2"#),
         ("", r"(UNION {1}) \in 2"),
@@ -2716,6 +2739,9 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         "",
         r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#,
     );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
+    // the pass built both sets, so TLC counts every state whichever of them refuses to print
+    let spec = initial_formatting_case(dir.path(), "", r#"1 = ({1} \cup {"a"})"#);
     placed_failure(&spec, "2147:1", (2, 1, 1));
 }
 
@@ -3074,43 +3100,43 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
         "INIT Init NEXT Next INVARIANT Inv",
     );
     placed_failure(&spec, "2147:1", (2, 1, 1));
-    for (body, generated) in [
-        // it stops there on a tuple SpecProcessor computed at startup, whose source the
-        // interpreter does not track
-        (members(r"x \in S"), 1),
-        // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
-        // EXCEPT fails, where the interpreter does not place the failure
-        (
-            "VARIABLE x\nS == [<<1>> EXCEPT ![\"a\"] = 2]\nInit == x \\in {0, 1}\nNext == x' = x\nInv == S = 1"
-                .to_owned(),
-            2,
+    // SpecProcessor fails to compute the definition, so the pass builds the tuple whose EXCEPT fails
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nS == [<<1>> EXCEPT ![\"a\"] = 2]\nInit == x \\in {0, 1}\nNext == x' = x\nInv == S = 1",
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
+    // it stops there on a tuple SpecProcessor computed at startup, whose source the interpreter
+    // does not track
+    let spec = fixture(
+        dir.path(),
+        &members(r"x \in S"),
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
+             whose source the interpreter does not track"
         ),
-    ] {
-        let spec = fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
-        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains(
-                "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
-                 whose source the interpreter does not track"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("2102:1"), "{text}");
-        assert!(!text.contains("states generated"), "{text}");
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        assert!(report["stats"].is_null(), "{report}");
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
-                .output()
-                .unwrap();
-            let expected = String::from_utf8(oracle.stdout).unwrap();
-            assert_eq!(oracle.status.code(), Some(75), "{expected}");
-            assert_totals(&expected, generated, 1, 1, 1);
-        }
+        "{text}"
+    );
+    assert!(!text.contains("2102:1"), "{text}");
+    assert!(!text.contains("states generated"), "{text}");
+    let report = json_check(&spec, 1);
+    assert_eq!(report["result"], "stopped", "{report}");
+    assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+    assert!(report["stats"].is_null(), "{report}");
+    if jar.is_file() {
+        let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+            .output()
+            .unwrap();
+        let expected = String::from_utf8(oracle.stdout).unwrap();
+        assert_eq!(oracle.status.code(), Some(75), "{expected}");
+        assert_totals(&expected, 1, 1, 1, 1);
     }
     // with no initial state after the failure, TLC's count is the same either way
     let spec = fixture(

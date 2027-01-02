@@ -2,13 +2,13 @@
 //! workers settled together as one step, and each other row through [`ordered_row`]
 
 use std::collections::VecDeque;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use color_eyre::eyre::{Result, ensure, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate};
 use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, VisitEnd, WorkerStop};
 use warpspec_abi::wire::claim::{
-    self, BfsExit, Checkpoint, ContinueExit, DfidExit, Emission, EngineStop, Expansion, ExpansionExit,
+    self, BfsExit, Checkpoint, ContinueExit, DfidExit, EngineStop, Expansion, ExpansionExit,
     ExpansionFault, ExpansionStop, FatalEvent, FiniteTemporalExit, FiniteTemporalStop, FinishedCounts, History,
     LassoExit, LassoStop, Passed, Progress, Request, SearchExit, Stop, StopPath, StoppedStep, SuccessorCheck,
     TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
@@ -16,14 +16,15 @@ use warpspec_abi::wire::claim::{
 
 use super::bitmap;
 use super::evidence::{
-    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
-    later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
+    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, followed_lasso, full, lasso_claim, lasso_from_lineage,
+    later_successors, raised_step, raised_step_on, refused, root_of, stop_path, stopped,
 };
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
+use super::orbits::{self, OrbitSteps};
 use super::pool::Pool;
 use super::route::{Quiet, Route};
-use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
+use super::row::{RowLog, RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
 use super::unreduced;
 use super::visited::{Numbering, Visited};
@@ -31,7 +32,7 @@ use super::{Discoveries, Tally};
 use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
 use crate::generated::{
-    BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
+    BuildOutcome, Fp128, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
 use crate::{Storage, Totals};
@@ -120,59 +121,134 @@ impl Cursor {
 /// Rows built before the ordered walk reaches them. Admission and checks still take their
 /// builds in TLC's order
 struct Ahead<St> {
-    ready: VecDeque<Built<St>>,
+    chunks: VecDeque<Chunk<St>>,
+}
+
+/// Consecutive rows one worker built, their builds side by side
+struct Chunk<St> {
+    builds: Vec<Built<St>>,
+    /// The cursor of each of `builds`
+    cursors: Vec<u64>,
+    /// Where the builds of each row end, and how its walk did
+    rows: Vec<(usize, OrderedWalk)>,
+    /// Rows, builds and cursor words taken
+    taken: (usize, usize, usize),
+    /// Builds whose place in the visited table is on its way to the cache
+    expected: usize,
 }
 
 struct Built<St> {
-    builds: Vec<(u32, u32, BuildOutcome, St, Vec<u64>)>,
-    end: OrderedWalk,
+    slot: u32,
+    copies: u32,
+    outcome: BuildOutcome,
+    cursor: usize,
+    state: St,
+    /// The key of a state the constraints kept
+    key: Option<Fp128>,
 }
 
-impl<St: Copy + Send + Sync> Ahead<St> {
-    /// Only a `Quiet` model's rows may be built before they are reached
-    fn new(_: Quiet) -> Self {
-        Self { ready: VecDeque::new() }
-    }
-
-    /// Builds the next of `remaining`, states of the level being expanded, unless built ones
-    /// are left
-    fn prepare<P: Spec<St = St>>(&mut self, pool: &mut Pool<'_, '_>, seen: &Discoveries<P>, remaining: Range<usize>) -> Result<()> {
-        const EACH: usize = 32;
-        let workers = pool.workers().get();
-        if workers == 1 || remaining.len() < 2 || !self.ready.is_empty() {
-            return Ok(());
-        }
-        let end = remaining.end.min(remaining.start.saturating_add(workers * EACH));
-        let states = seen.states.range(remaining.start..end).collect::<Result<Vec<_>>>()?;
-        self.ready = pool
-            .map(workers, states.len(), &|_, i| {
-                let mut builds = Vec::new();
-                let end = P::ordered_builds(&states[i], &mut |b| {
-                    builds.push((b.slot, b.copies, b.outcome, *b.state, b.cursor.to_vec()));
-                    false
+impl<St: Copy + Send + Sync> Chunk<St> {
+    fn build<P: Spec<St = St>>(states: &[St], table: &Visited) -> Self {
+        let mut chunk = Self { builds: Vec::new(), cursors: Vec::new(), rows: Vec::with_capacity(states.len()), taken: (0, 0, 0), expected: 0 };
+        for state in states {
+            let end = P::ordered_builds(state, &mut |b| {
+                chunk.cursors.extend_from_slice(b.cursor);
+                chunk.builds.push(Built {
+                    slot: b.slot,
+                    copies: b.copies,
+                    outcome: b.outcome,
+                    cursor: b.cursor.len(),
+                    state: *b.state,
+                    key: (b.outcome == BuildOutcome::Kept).then(|| table.key::<P>(b.state)),
                 });
-                Built { builds, end }
-            })
-            .into();
-        Ok(())
+                false
+            });
+            chunk.rows.push((chunk.builds.len(), end));
+        }
+        chunk
     }
 
-    fn walk<P: Spec<St = St>>(&mut self, state: &St, visit: Visitor<'_, St>) -> OrderedWalk {
-        let Some(row) = self.ready.pop_front() else {
-            return P::ordered_builds(state, visit);
-        };
+    /// Fetches the places in `table` of the builds taken next
+    fn expect(&mut self, table: &Visited) {
+        const AHEAD: usize = 32;
+        let to = self.builds.len().min(self.taken.1 + AHEAD);
+        let from = self.expected.max(self.taken.1);
+        if from + AHEAD / 2 <= to || to == self.builds.len() {
+            self.builds.get(from..to).into_iter().flatten().filter_map(|b| b.key).for_each(|key| table.expect(key));
+            self.expected = to;
+        }
+    }
+
+    fn walk(&mut self, visit: Visitor<'_, St>) -> OrderedWalk {
+        let (row, mut build, mut cursor) = self.taken;
+        let Some(&(end, walked)) = self.rows.get(row) else { return OrderedWalk::Missing };
         let mut visited = 0u32;
-        for (slot, copies, outcome, state, cursor) in row.builds {
-            visited = visited.saturating_add(copies);
-            if visit(OrderedBuild { slot, copies, outcome, state: &state, cursor: &cursor }) {
+        while build < end {
+            let b = &self.builds[build];
+            let words = &self.cursors[cursor..cursor + b.cursor];
+            visited = visited.saturating_add(b.copies);
+            if visit(OrderedBuild { slot: b.slot, copies: b.copies, outcome: b.outcome, state: &b.state, cursor: words }) {
                 // a walk that builds as it goes stops here, before any later malformed build
                 return OrderedWalk::Walked(visited);
             }
+            (build, cursor) = (build + 1, cursor + b.cursor);
         }
-        match row.end {
+        self.taken = (row + 1, build, cursor);
+        match walked {
             OrderedWalk::Walked(n) if n != visited || n == u32::MAX => OrderedWalk::Malformed,
             end @ (OrderedWalk::Missing | OrderedWalk::Malformed | OrderedWalk::Walked(_)) => end,
         }
+    }
+}
+
+impl<St: Copy + Send + Sync> Ahead<St> {
+    /// Rows one worker builds at a time, and how many such chunks each worker gets, where the
+    /// builds stay within `CHUNK_BYTES`
+    const ROWS: usize = 32;
+    const CHUNKS: usize = 32;
+    const CHUNK_BYTES: usize = 1 << 17;
+
+    /// Only a `Quiet` model's rows may be built before they are reached
+    fn new(_: Quiet) -> Self {
+        Self { chunks: VecDeque::new() }
+    }
+
+    /// Builds the next of `remaining`, states of the level being expanded, unless built ones
+    /// are left. A state has about `fanout` builds
+    fn prepare<P: Spec<St = St>>(
+        &mut self,
+        pool: &mut Pool<'_, '_>,
+        seen: &Discoveries<P>,
+        table: &Visited,
+        remaining: Range<usize>,
+        fanout: usize,
+    ) -> Result<()> {
+        self.chunks.pop_front_if(|chunk| chunk.taken.0 == chunk.rows.len());
+        if let Some(chunk) = self.chunks.front_mut() {
+            chunk.expect(table);
+            return Ok(());
+        }
+        let workers = pool.workers().get();
+        let row_bytes = fanout.max(1).saturating_mul(std::mem::size_of::<Built<St>>());
+        let each = (Self::CHUNK_BYTES / row_bytes).clamp(1, Self::ROWS);
+        let wanted = workers * (Self::CHUNKS * Self::CHUNK_BYTES / row_bytes.saturating_mul(each)).clamp(1, Self::CHUNKS);
+        let end = remaining.end.min(remaining.start.saturating_add(wanted.saturating_mul(each)));
+        let states = seen.states.range(remaining.start..end).collect::<Result<Vec<_>>>()?;
+        self.chunks = if states.len() <= each {
+            VecDeque::from([Chunk::build::<P>(&states, table)])
+        } else {
+            let parts: Vec<_> = states.chunks(each).collect();
+            pool.map(workers, parts.len(), &|_, i| Chunk::build::<P>(parts[i], table)).into()
+        };
+        if let Some(chunk) = self.chunks.front_mut() {
+            chunk.expect(table);
+        }
+        Ok(())
+    }
+
+    /// Hands on the builds of the next row, which [`Self::prepare`] built
+    fn walk(&mut self, visit: Visitor<'_, St>) -> OrderedWalk {
+        self.chunks.front_mut().map_or(OrderedWalk::Missing, |chunk| chunk.walk(visit))
     }
 }
 
@@ -184,8 +260,9 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) storage: &'a Storage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
-    /// Run a second concrete-state temporal pass after the reduced safety search passes
-    pub(super) full_states: bool,
+    /// Whether this search by orbits makes TLC's liveness step, where a second search over
+    /// every state checks the temporal PROPERTIES once it passes
+    pub(super) orbits: Option<OrbitSteps>,
     pub(super) history: History,
     pub(super) lineage: Lineage,
     pub(super) prefix: InitPrefix,
@@ -201,25 +278,29 @@ impl<P: Spec> Search<'_, P> {
         };
         let closed = prefix.close().ok_or_else(|| eyre!("invalid Init counts"))?;
         let mut cursor = Cursor::begin(prefix, closed);
-        self.table.start_level(self.seen.states.len());
+        if let Err(stop) = self.table.start_level(self.seen.states.len()) {
+            return full(stop);
+        }
         if let Some(saved) = resume {
             let cursor = cursor.as_mut().ok_or_else(|| eyre!("a checkpoint of no states"))?;
             if let Some(exit) = self.recover(&saved, cursor)? {
                 return Ok(exit);
             }
         }
-        let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry };
+        let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry, orbits: self.orbits == Some(OrbitSteps::Made) };
         let (mut spans, mut ahead) = match route {
             Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
-            Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
+            // one worker builds each row as it reaches it
+            Route::Ordered { ahead, .. } => (None, ahead.filter(|_| pool.workers().get() > 1).map(Ahead::new)),
         };
-        let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let keep_all = route.lists_rows() || self.request.seen_states;
+        let keep_states = keep_all || self.orbits.is_some_and(OrbitSteps::revisits::<P>);
         // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
         let can_fast_bitmap = matches!(route, Route::Parallel(_))
             && self.table.bitmap().is_some()
             && checks.plain
             && self.live.is_none()
-            && !self.full_states
+            && self.orbits.is_none()
             && !keep_all
             && self.seen.checkpoint.is_none()
             && dfid.is_none()
@@ -273,14 +354,18 @@ impl<P: Spec> Search<'_, P> {
                         return full(stop);
                     }
                 }
-                self.table.start_level(cursor.end());
+                if let Err(stop) = self.table.start_level(cursor.end()) {
+                    return full(stop);
+                }
             }
             let mut deepened = false;
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
                 let before = iterations.progress();
                 let Some(next) = iterations.next() else { break };
                 deepened = iterations.progress() != before;
-                self.table.start_level(iterations.level_start());
+                if let Err(stop) = self.table.start_level(iterations.level_start()) {
+                    return full(stop);
+                }
                 next
             } else if expanded < self.seen.states.len() {
                 (expanded, Visit::Dequeue)
@@ -291,11 +376,13 @@ impl<P: Spec> Search<'_, P> {
             if dfid.is_none() && index == cursor.end() {
                 boundary = true;
                 cursor.next_level()?;
-                self.table.start_level(cursor.end());
+                if let Err(stop) = self.table.start_level(cursor.end()) {
+                    return full(stop);
+                }
             }
             if boundary {
-                self.seen.states.start_level(!keep_all);
-                if !keep_all {
+                self.seen.states.start_level(!keep_states);
+                if !keep_states {
                     self.seen.states.drop_before(index)?;
                 }
                 self.seen.tally.widest = self.seen.tally.widest.max(cursor.level.width.get());
@@ -380,7 +467,8 @@ impl<P: Spec> Search<'_, P> {
             last_before = Some(row_before);
             last_row = index as u64;
             if let Some(ahead) = &mut ahead {
-                ahead.prepare(pool, self.seen, index..cursor.end())?;
+                let fanout = estimated_fanout(row_before.generated, prefix.emitted, expanded);
+                ahead.prepare(pool, self.seen, self.table, index..cursor.end(), fanout)?;
             }
             let row = ordered_row(
                 &mut self.rows,
@@ -391,27 +479,31 @@ impl<P: Spec> Search<'_, P> {
                 &state,
                 visit,
                 |visitor| match &mut ahead {
-                    Some(ahead) => ahead.walk::<P>(&state, visitor),
+                    Some(ahead) => ahead.walk(visitor),
                     None => P::ordered_builds(&state, visitor),
                 },
             );
-            let emitted = row.log.emitted + row.log.intermediates;
-            self.seen.tally.keep(row.log.kept)?;
+            let emitted = self.rows.log.emitted + self.rows.log.intermediates;
+            self.seen.tally.keep(self.rows.log.kept)?;
             expanded += 1;
-            let row_emissions = if self.rows.listed {
-                self.history.rows.push(Expansion { intermediates: row.log.intermediates, parent: index as u64, visit: row.visit, emissions: row.log.emissions });
-                (0, Vec::new())
-            } else {
-                (row.log.intermediates, row.log.emissions)
-            };
+            if self.rows.listed {
+                let RowLog { intermediates, .. } = self.rows.log;
+                let emissions = self.rows.log.emissions();
+                self.history.rows.push(Expansion { intermediates, parent: index as u64, visit: row.visit, emissions });
+            }
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
+            let orbits = self.orbits;
+            let step = |live: Option<&mut Recorder<P>>| match (live, orbits) {
+                (Some(recorder), _) => liveness_step(recorder, &row.found, index, &state, initial, &row.kept).map(Some),
+                (None, Some(OrbitSteps::Made)) => orbits::step::<P>(&state, initial, &row.kept).map(Some),
+                (None, Some(OrbitSteps::Undecided) | None) => Ok(None),
+            };
             if let Some(stop) = row.stop {
                 if let RowStop::Storage(stop) = stop {
                     return full(stop);
                 }
                 ensure!(stepped.is_none(), "checker error: a row the workers passed failed in order");
-                let step = |recorder: &mut Recorder<P>| liveness_step(recorder, &row.found, index, &state, initial, &row.kept);
                 let progress = |end| {
                     let delta = ExpansionDelta::from_visit(emitted, 0, row.inserted, end).filter(|_| dfid.is_none());
                     delta.and_then(|delta| cursor.after(1, delta)).map(|(_, totals)| totals)
@@ -419,7 +511,7 @@ impl<P: Spec> Search<'_, P> {
                 return match stop {
                     RowStop::Storage(_) => unreachable!("handled above"),
                     RowStop::Fault(failure) => {
-                        self.fail(failure, index, row.log.emitted, &state, row_emissions, row_before, keep_all, step)
+                        self.fail(failure, index, &state, row_before, keep_all, step)
                     }
                     // a new state is not queued before its invariants pass
                     RowStop::Unchecked => Ok(refusal(
@@ -440,12 +532,16 @@ impl<P: Spec> Search<'_, P> {
                     RowStop::Trap(reason) => Ok(SearchExit::Stopped(EngineStop { reason, progress: Progress::Unavailable })),
                 };
             }
-            if let Some(recorder) = &mut self.live {
-                let step = stepped.unwrap_or_else(|| liveness_step(recorder, &row.found, index, &state, initial, &row.kept));
+            if let Some(step) = stepped.or_else(|| step(self.live.as_mut()).transpose()) {
                 match step {
                     Ok(Next::Passed) => {}
                     Ok(Next::Atom(raised)) => {
-                        self.seen.liveness = Some(recorder.stats());
+                        self.seen.liveness = self.live.as_ref().map(Recorder::stats);
+                        // a later solution's error comes after the earlier ones stepped from here
+                        let stepped = usize::from(meta.live.solutions.len() > 1);
+                        if let Some(exit) = self.unsettled_revisit(index + stepped)? {
+                            return Ok(exit);
+                        }
                         if self.rows.listed {
                             let raised = match raised_step::<P>(&self.history, index, &state, &raised) {
                                 Ok(raised) => raised,
@@ -456,7 +552,7 @@ impl<P: Spec> Search<'_, P> {
                                 raised,
                             })));
                         }
-                        let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(&state), row_emissions, row_before)?;
+                        let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(&state), self.rows.log.ending(), row_before)?;
                         let raised = match raised_step_on::<P>(&path.last.emissions, &state, &raised) {
                             Ok(raised) => raised,
                             Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
@@ -465,7 +561,7 @@ impl<P: Spec> Search<'_, P> {
                     }
                     Ok(Next::Safety { check, path }) => {
                         let status = if expanded < self.seen.states.len() { TemporalStatus::Partial } else { TemporalStatus::Complete };
-                        return self.finite(check, &path, status, index, &state, row_emissions, row_before);
+                        return self.finite(check, &path, status, index, &state, row_before);
                     }
                     Err(e) => return refused(e),
                 }
@@ -488,9 +584,16 @@ impl<P: Spec> Search<'_, P> {
             self.seen.liveness = Some(stats);
             if let Some(cycle) = cycle {
                 if self.rows.listed {
-                    let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                    let lasso = lasso_claim(&self.history, meta.live.checks[cycle.check].0, &cycle, &states)
-                        .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+                    let property = meta.live.checks[cycle.check].0;
+                    let leaves = || eyre!("a temporal counterexample leaves the search");
+                    let lasso = if let Some(followed) = &cycle.followed {
+                        let first = cycle.nodes.first().ok_or_else(leaves)?.0;
+                        let initial = root_of(&self.history, first as usize).ok_or_else(leaves)?;
+                        followed_lasso::<P>(property, &cycle, followed, initial)?
+                    } else {
+                        let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+                        lasso_claim(&self.history, property, &cycle, &states).ok_or_else(leaves)?
+                    };
                     return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
                         history: self.history,
                         lasso,
@@ -516,7 +619,7 @@ impl<P: Spec> Search<'_, P> {
                 })));
             }
         }
-        if self.full_states && totals.distinct > 0 {
+        if self.orbits.is_some() && totals.distinct > 0 {
             // pre-build Pass 1's small StopPath so Pass 1's visited table, lineage, and frontier
             // can be released before Pass 2 allocates its own spill budget
             let prebuilt_stop = if !self.rows.listed
@@ -549,18 +652,29 @@ impl<P: Spec> Search<'_, P> {
                 unreduced::Outcome::Passed { stats } => {
                     self.seen.liveness = Some(stats);
                 }
+                unreduced::Outcome::Lasso { stats, .. } | unreduced::Outcome::Prefix { stats, .. } if self.rows.listed => {
+                    self.seen.liveness = Some(stats);
+                    return refused(
+                        crate::HostStop::unsupported("a violated temporal PROPERTY under SYMMETRY with listed history")
+                            .into(),
+                    );
+                }
                 unreduced::Outcome::Lasso { lasso, stats } => {
                     self.seen.liveness = Some(stats);
-                    if self.rows.listed {
-                        return refused(
-                            crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history")
-                                .into(),
-                        );
-                    }
                     let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
                     return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
                         stop,
                         lasso,
+                        status: TemporalStatus::Complete,
+                    })));
+                }
+                unreduced::Outcome::Prefix { property, path, stats } => {
+                    self.seen.liveness = Some(stats);
+                    let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: a finite path without expanded row"))?;
+                    return Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop {
+                        stop,
+                        property,
+                        path,
                         status: TemporalStatus::Complete,
                     })));
                 }
@@ -574,11 +688,7 @@ impl<P: Spec> Search<'_, P> {
                 counts: FinishedCounts::Recorded(self.history),
             })
         } else {
-            SearchExit::Bfs(if self.storage.graph {
-                BfsExit::Recorded(self.history)
-            } else {
-                BfsExit::Finished { totals, roots: prefix.inserted }
-            })
+            SearchExit::Bfs(BfsExit::Finished { totals, roots: prefix.inserted })
         })
     }
 
@@ -613,15 +723,13 @@ impl<P: Spec> Search<'_, P> {
         mut self,
         mut failure: ExpansionFault,
         index: usize,
-        emitted: u64,
         state: &P::St,
-        row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
         keep_all: bool,
-        step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
+        step: impl FnOnce(Option<&mut Recorder<P>>) -> Result<Option<Next<P::St>>>,
     ) -> Result<SearchExit> {
         if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
-            *later = later_successors(&self.seen.states, self.table, state, emitted, keep_all && self.rows.listed)?;
+            *later = later_successors(&self.seen.states, self.table, state, self.rows.log.emitted, keep_all && self.rows.listed)?;
         }
         let depth_first = self.rows.mode == CheckMode::Dfid;
         if depth_first
@@ -631,56 +739,17 @@ impl<P: Spec> Search<'_, P> {
         {
             return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
         }
-        if !self.rows.listed {
-            let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
-            let step = match &mut self.live {
-                None => None,
-                Some(recorder) => {
-                    let next = match step(recorder) {
-                        Ok(next) => next,
-                        Err(e) => return refused(e),
-                    };
-                    self.seen.liveness = Some(recorder.stats());
-                    Some(match next {
-                        Next::Passed => StoppedStep::Passed,
-                        Next::Atom(raised) => match raised_step_on::<P>(&path.last.emissions, state, &raised) {
-                            Ok(raised) => StoppedStep::Raised(raised),
-                            Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
-                        },
-                        Next::Safety { .. } => {
-                            return Ok(refusal(
-                                "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
-                                Progress::Unavailable,
-                            ));
-                        }
-                    })
-                }
-            };
+        let path = match self.rows.listed {
+            true => None,
+            false => Some(stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), self.rows.log.ending(), row_before)?),
+        };
+        let step = match self.stopped_step(path.as_ref(), index, state, step)? {
+            ControlFlow::Continue(step) => step,
+            ControlFlow::Break(exit) => return Ok(exit),
+        };
+        if let Some(path) = path {
             return Ok(SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop { path, failure, step })));
         }
-        let step = match &mut self.live {
-            None => None,
-            Some(recorder) => {
-                let next = match step(recorder) {
-                    Ok(next) => next,
-                    Err(e) => return refused(e),
-                };
-                self.seen.liveness = Some(recorder.stats());
-                Some(match next {
-                    Next::Passed => StoppedStep::Passed,
-                    Next::Atom(raised) => match raised_step::<P>(&self.history, index, state, &raised) {
-                        Ok(raised) => StoppedStep::Raised(raised),
-                        Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
-                    },
-                    Next::Safety { .. } => {
-                        return Ok(refusal(
-                            "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
-                            Progress::Unavailable,
-                        ));
-                    }
-                })
-            }
-        };
         let exit = ExpansionExit { history: self.history, failure, step };
         Ok(match self.rows.mode {
             CheckMode::Dfid => SearchExit::Dfid(DfidExit::ExpansionFailure(exit)),
@@ -692,6 +761,75 @@ impl<P: Spec> Search<'_, P> {
         })
     }
 
+    /// How TLC's liveness step ended on `state`, the last row, whose expansion a failure
+    /// stopped, or the exit that leaves the failure with no claim. `path` leads to the row where
+    /// no history lists it
+    fn stopped_step(
+        &mut self,
+        path: Option<&StopPath>,
+        index: usize,
+        state: &P::St,
+        step: impl FnOnce(Option<&mut Recorder<P>>) -> Result<Option<Next<P::St>>>,
+    ) -> Result<ControlFlow<SearchExit, Option<StoppedStep>>> {
+        let next = match step(self.live.as_mut()) {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ok(ControlFlow::Continue(None)),
+            Err(e) => return refused(e).map(ControlFlow::Break),
+        };
+        self.seen.liveness = self.live.as_ref().map(Recorder::stats);
+        if let Some(exit) = self.unsettled_revisit(index + 1)? {
+            return Ok(ControlFlow::Break(exit));
+        }
+        let step = match next {
+            Next::Passed => StoppedStep::Passed,
+            Next::Atom(raised) => {
+                let raised = match path {
+                    Some(path) => raised_step_on::<P>(&path.last.emissions, state, &raised),
+                    None => raised_step::<P>(&self.history, index, state, &raised),
+                };
+                match raised {
+                    Ok(raised) => StoppedStep::Raised(raised),
+                    Err(stop) => return stopped(self.seen, stop, Progress::Unavailable).map(ControlFlow::Break),
+                }
+            }
+            // TLC goes past the first failure to this one, which then sets the exit
+            Next::Safety { .. } if self.rows.mode == CheckMode::Continue => {
+                return Ok(ControlFlow::Break(refusal(
+                    "a safety-temporal violation of a continued search whose step met a failure first",
+                    Progress::Unavailable,
+                )));
+            }
+            Next::Safety { check, path } => {
+                let (property, path) = self.finite_claim(check, &path)?;
+                StoppedStep::Violated { property, path }
+            }
+        };
+        Ok(ControlFlow::Continue(Some(step)))
+    }
+
+    /// The exit of a search by orbits where TLC's liveness step may have met another error
+    /// before the one it met, as it expanded one of the first `rows` discoveries again
+    fn unsettled_revisit(&self, rows: usize) -> Result<Option<SearchExit>> {
+        if !self.orbits.is_some_and(OrbitSteps::revisits::<P>) {
+            return Ok(None);
+        }
+        let roots = usize::try_from(self.prefix.inserted)?;
+        let before = orbits::before::<P>(&self.seen.states, self.table, roots, rows)?;
+        before.map(|b| refused(crate::HostStop::unsupported(b.why()).into())).transpose()
+    }
+
+    /// The finite counterexample through discoveries `path` to temporal check `check`, as a claim
+    /// states it
+    fn finite_claim(&self, check: usize, path: &[u32]) -> Result<(claim::Check, claim::Path)> {
+        let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
+        if !self.rows.listed {
+            return Ok((property, finite_path_from_lineage::<P>(&self.lineage, self.table, path)?));
+        }
+        let states = path.iter().map(|&id| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+        let path = finite_path(&self.history, path, &states).ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
+        Ok((property, path))
+    }
+
     /// The exit of a search that met a finite counterexample `path` to temporal check `check`
     #[allow(clippy::too_many_arguments)]
     fn finite(
@@ -701,14 +839,11 @@ impl<P: Spec> Search<'_, P> {
         status: TemporalStatus,
         index: usize,
         state: &P::St,
-        row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
     ) -> Result<SearchExit> {
-        let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
+        let (property, path) = self.finite_claim(check, path)?;
         if self.rows.listed {
-            let states = path.iter().map(|&id| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-            let path = finite_path(&self.history, path, &states).ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
             return Ok(SearchExit::Bfs(BfsExit::SafetyTemporal(FiniteTemporalExit {
                 history: self.history,
                 property,
@@ -716,8 +851,7 @@ impl<P: Spec> Search<'_, P> {
                 status,
             })));
         }
-        let stop = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
-        let path = finite_path_from_lineage::<P>(&self.lineage, self.table, path)?;
+        let stop = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), self.rows.log.ending(), row_before)?;
         Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop { stop, property, path, status })))
     }
 
@@ -726,7 +860,7 @@ impl<P: Spec> Search<'_, P> {
     fn save(&mut self, cursor: &Cursor, index: usize) -> Result<Option<SearchExit>> {
         let Discoveries { checkpoint: Some(ck), states, tally, .. } = &mut *self.seen else { return Ok(None) };
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
-        ensure!(!self.storage.graph, "checkpoints require a safety search without full graph capture");
+        ensure!(self.storage.graph.is_none(), "checkpoints require a safety search without full graph capture");
         let current = index..cursor.end();
         let counts = Totals {
             init: self.prefix.inserted,
@@ -760,7 +894,7 @@ impl<P: Spec> Search<'_, P> {
     fn recover(&mut self, saved: &Loaded, cursor: &mut Cursor) -> Result<Option<SearchExit>> {
         let meta = P::meta();
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
-        ensure!(!self.storage.graph, "checkpoint recovery requires a safety search without full graph capture");
+        ensure!(self.storage.graph.is_none(), "checkpoint recovery requires a safety search without full graph capture");
         ensure!(saved.tot.init == self.prefix.inserted, "checkpoint Init differs");
         ensure!(
             saved.tot.depth >= 1
@@ -828,7 +962,9 @@ impl<P: Spec> Search<'_, P> {
             queue: saved.states,
             diameter: saved.tot.depth,
         };
-        self.table.start_level(cursor.end());
+        if let Err(stop) = self.table.start_level(cursor.end()) {
+            return full(stop).map(Some);
+        }
         self.seen.tally = Tally { roots: saved.tot.init, kept: saved.tot.gen_in, widest: saved.tot.widest };
         Ok(None)
     }
@@ -861,22 +997,27 @@ mod tests {
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             let mut ahead = Ahead::new(quiet);
-            ahead.prepare::<Params>(&mut pool, &seen, 0..2).unwrap();
-            assert_eq!(ahead.ready.len(), 2);
-            for _ in 0..2 {
+            let table = Visited::new::<Params>(&storage, Numbering::Numbered).unwrap();
+            // one row a chunk, as where the builds of a row fill it
+            ahead.prepare::<Params>(&mut pool, &seen, &table, 0..2, usize::MAX).unwrap();
+            assert_eq!(ahead.chunks.len(), 2);
+            for row in 0..2 {
+                ahead.prepare::<Params>(&mut pool, &seen, &table, row..2, usize::MAX).unwrap();
                 let mut actual = Vec::new();
-                let walked = ahead.walk::<Params>(&state, &mut |b| {
+                let walked = ahead.walk(&mut |b| {
                     actual.push((b.slot, b.cursor.to_vec(), b.copies));
                     false
                 });
                 assert_eq!((walked, &actual), (end, &expected));
             }
-            ahead.prepare::<Params>(&mut pool, &seen, 0..2).unwrap();
-            for row in &mut ahead.ready {
-                row.end = OrderedWalk::Malformed;
+            assert_eq!(ahead.walk(&mut |_| false), OrderedWalk::Missing);
+            ahead.prepare::<Params>(&mut pool, &seen, &table, 0..2, 1).unwrap();
+            assert_eq!(ahead.chunks.len(), 1);
+            for (_, walked) in &mut ahead.chunks[0].rows {
+                *walked = OrderedWalk::Malformed;
             }
-            assert_eq!(ahead.walk::<Params>(&state, &mut |_| true), OrderedWalk::Walked(1));
-            assert_eq!(ahead.walk::<Params>(&state, &mut |_| false), OrderedWalk::Malformed);
+            assert_eq!(ahead.walk(&mut |_| true), OrderedWalk::Walked(1));
+            assert_eq!(ahead.walk(&mut |_| false), OrderedWalk::Malformed);
         });
     }
 

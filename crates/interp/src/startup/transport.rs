@@ -517,7 +517,7 @@ Reaches == \A n \in {2} : <>(x = n)
     /// Installs `plan` on a worker's machine over the coordinator's program, and projects what
     /// the worker then holds
     fn installed(m: &Machine<'_>, plan: &WorkerPlan) -> R<PlanProjection> {
-        let store = crate::snapshot::FrozenSemanticStore::freeze(m, Holding::All)
+        let store = crate::snapshot::FrozenSemanticStore::freeze(m, Holding::Compiled(None))
             .expect("the store crosses threads");
         let prog = Program::instance(Arc::clone(m.prog.frozen()), &store)?;
         let worker = machine(&prog);

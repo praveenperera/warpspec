@@ -198,6 +198,7 @@ impl<'a> Indexed<'a> {
                     let read_once = warpspec_sema::resolve::read_once(&body, params);
                     let recursive = d.in_recursive;
                     let library = loader.library_def(OpId::from_index(id));
+                    let java = loader.java_def(OpId::from_index(id));
                     Ok(OpDef {
                         name: d.name.clone(),
                         params: params.clone(),
@@ -213,6 +214,7 @@ impl<'a> Indexed<'a> {
                         uses_cfg_replace,
                         recursive,
                         library,
+                        java,
                         rec_fn: false,
                         rec_dom_owner: None,
                     })

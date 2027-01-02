@@ -75,6 +75,7 @@ impl<'c> Overflowed<'c> {
             | ExpansionFault::Next { .. }
             | ExpansionFault::SuccessorUnassigned { .. }
             | ExpansionFault::Constraint { .. }
+            | ExpansionFault::Fingerprint { .. }
             | ExpansionFault::Deadlock => None,
         }
     }
@@ -118,7 +119,6 @@ pub(super) fn invariant_overflow<'c>(
             .transpose(),
         SearchExit::Bfs(
             BfsExit::Finished { .. }
-            | BfsExit::Recorded(_)
             | BfsExit::TemporalNext(_)
             | BfsExit::TemporalNextStop(_)
             | BfsExit::SafetyTemporal(_)
@@ -268,6 +268,6 @@ pub(super) fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         widest_level: widest,
         workers: None,
         dispatch: claim.dispatch(),
-        seconds: 0.0,
+        seconds: claim.seconds(),
     })
 }

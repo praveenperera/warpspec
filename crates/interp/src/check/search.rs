@@ -2,14 +2,16 @@
 
 use std::time::Instant;
 
+use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::UnderSymmetry;
 
+use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
-use crate::finalize::LassoStates;
-use crate::live::{self, Recorder};
+use crate::finalize::{LassoStates, PrefixStates};
+use crate::live::{self, Nodes, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::par;
@@ -21,7 +23,7 @@ use crate::check::Found;
 use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
-use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
+use crate::check::liveness_step::{Unrecorded, Unreduced, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::Trace;
@@ -48,17 +50,17 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) perms: Permutations,
     pub(super) stats: SearchTotals,
     pub(super) limits: Limits,
-    pub(super) start: Instant,
     /// The limit the search passed
     pub(super) limit: Option<String>,
-    /// Whether the search kept as many states as `--slots` allows and met another, and
-    /// stopped on it
+    /// Whether the search stopped at the end of a level that passed the `--slots` bound
     pub(super) full: bool,
     /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
-    /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
+    /// TLC does to the level's end before it stops with `table full`
     pub(super) past_slots: bool,
     /// States kept since the memory the process holds was last read
     pub(super) since_measured: u32,
+    /// The successor the search could take no fingerprint of, where it stops
+    pub(super) unprinted: Option<crate::list::List<crate::value::Value>>,
     /// The state graph the liveness checks search, recorded when the program has any
     pub(super) live: Option<Recorder<'p>>,
     /// Why the search records no graph to run TLC's liveness step on, though it checks
@@ -74,9 +76,22 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     pub(super) finalizing: Option<Finalizing>,
+    /// The path of the safety-temporal violation the search met, for a caller to finalize
+    pub(super) prefix: Option<PrefixStates>,
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
+    /// The counts at the state being checked, until its row settles into `stats`
+    pub(super) row: Option<RowCounts>,
+}
+
+/// What TLC counted when it checks a state a search may go on from, before the whole row that
+/// gave it is counted in [`Stats`](crate::check::Stats)
+#[derive(Clone, Copy)]
+pub(super) struct RowCounts {
+    /// States generated since the last settled row, this one included
+    pub(super) generated: u64,
+    pub(super) queue: u64,
 }
 
 /// How far the original machine may search
@@ -94,19 +109,18 @@ pub(crate) struct TraceRequest {
     pub input: SearchInput<Box<WireReplay>>,
 }
 
-/// The search that follows a startup that left it `started`, timed from `start`, when the
-/// check began, with the trace `finalizing` asks it to keep
+/// The search that follows a startup that left it `started`, with the trace `finalizing` asks it
+/// to keep
 pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     m: &Machine<'a>,
     prog: &'a Program,
     started: Started<'a>,
     limits: Limits,
-    start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
     request
-        .run(m, prog, started, limits, start, progress)?
+        .run(m, prog, started, limits, progress)?
         .ok_or_else(|| Stop::Fault("full search stopped at Init".into()))
 }
 
@@ -117,7 +131,6 @@ impl TraceRequest {
         prog: &'a Program,
         started: Started<'a>,
         limits: Limits,
-        start: Instant,
         progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     ) -> Result<Option<(Found, Option<Ending>)>, Stop> {
         let finalizing = self.finalizing;
@@ -129,7 +142,7 @@ impl TraceRequest {
             ),
             SearchInput::InitialOnly => (None, true),
             SearchInput::Compiled(claim) => {
-                let dispatch = claim.claim.dispatch();
+                let (dispatch, seconds) = (claim.claim.dispatch(), claim.claim.seconds());
                 let run = Run {
                     evidence: Claimed::new(claim),
                     dfid: None,
@@ -139,12 +152,13 @@ impl TraceRequest {
                         s.verify(publish).map(Some)
                     },
                 };
-                let Some((mut found, ending)) =
-                    explored(m, prog, started, limits, start, progress, run)?
+                let Some((mut found, ending)) = explored(m, prog, started, limits, progress, run)?
                 else {
                     return Err(stop(mismatch()));
                 };
+                // replaying the witness is no part of the search that found it
                 found.1.dispatch = dispatch;
+                found.1.seconds = seconds;
                 return Ok(Some((found, ending)));
             }
         };
@@ -169,7 +183,7 @@ impl TraceRequest {
                 .map(|answer| answer.map(Explored::from))
             },
         };
-        explored(m, prog, started, limits, start, progress, run)
+        explored(m, prog, started, limits, progress, run)
     }
 }
 
@@ -201,7 +215,6 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     prog: &'a Program,
     started: Started<'a>,
     limits: Limits,
-    start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     run: Run<
         E,
@@ -222,25 +235,31 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         under_symmetry,
         perms,
     } = started;
+    let searching = Instant::now();
     m.scope_predicate_closures(&props);
-    use warpspec_abi::check_order::TemporalGraph;
-    let (live, unreduced) = match plan {
-        None => (None, None),
+    let live = match plan {
+        None => None,
         Some(p) => {
-            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
-                .map_err(|why| Stop::Unsupported(why.into()))?
-            {
-                TemporalGraph::Direct => (
-                    Some(Recorder::new(p, prog.plan.view.is_some(), &exec)),
-                    None,
-                ),
-                TemporalGraph::FullStates => (None, Some(p)),
-            }
+            let (symmetry, view) = (!perms.is_empty(), prog.plan.view.is_some());
+            TemporalGraph::select(prog.cycle_search, symmetry, view)
+                .map_err(|why| Stop::Unsupported(why.into()))?;
+            let nodes = match (symmetry, view) {
+                (_, true) => Nodes::Views,
+                (true, false) => Nodes::Orbits,
+                (false, false) => Nodes::States,
+            };
+            Some(Recorder::new(p, nodes, &exec))
         }
     };
     let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
+    let follows = live.as_ref().map_or(LiveSteps::None, |g| g.plan.steps());
+    // a graph of orbits may give up, and its effects let it where they are not observable
+    let numbered = live
+        .as_ref()
+        .filter(|g| g.orbits() && !exec.temporal.observable())
+        .map(|g| &g.plan);
     let graph = match evidence.feeds_graph().map_err(stop)? {
-        true => crate::diag::Graph::new(m).map_err(stop)?,
+        true => crate::diag::Graph::new(m, follows, numbered).map_err(stop)?,
         false => None,
     };
     // what TLC computes once at startup is done; what follows it computes for each state
@@ -258,20 +277,22 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         perms,
         stats: SearchTotals::default(),
         limits: limits.clone(),
-        start,
         limit: None,
         full: false,
         past_slots: false,
         since_measured: 0,
+        unprinted: None,
         live,
-        unrecorded: unreduced.map(|p| Unrecorded::Symmetry(Box::new(p))),
+        unrecorded: None,
         exec: exec.clone(),
         checks: Checks::All,
         graph,
         cont,
         finalizing,
+        prefix: None,
         evidence,
         dfid,
+        row: None,
     };
     let workers = if s.parallel() { prog.workers } else { 1 };
     if !E::LIVE {
@@ -298,22 +319,114 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let Some(answer) = r.map_err(stop)? else {
         return Ok(None);
     };
-    let (mut verdict, trace) = match answer {
+    let (mut verdict, mut trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
-            let stats = s.stats.finish(start.elapsed().as_secs_f64());
+            s.regenerate(states.recovered()).map_err(stop)?;
+            let stats = s.stats.finish(searching.elapsed().as_secs_f64());
             return Ok(Some((
                 (verdict, stats, None, under_symmetry, None, None),
                 s.finalizing.map(|_| Ending::Lasso(states)),
             )));
         }
     };
+    name_action(m, prog, &verdict, trace.as_ref());
+    if m.search.queue.get() == crate::eval::Queue::Finished
+        && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry { .. })))
+    {
+        return Err(Stop::Unsupported(
+            "liveness on a graph stopped by TLCSet before the next dequeue".into(),
+        ));
+    }
+    let (cov_report, dump_report) = match s.graph.take() {
+        Some(graph) => graph.finish(prog, s.stats.generated).map_err(stop)?,
+        None => (None, None),
+    };
+    // the temporal properties are checked once the search found every state, and nothing
+    // else, as TLC checks them
+    let finalizing = s.finalizing.take();
+    let mut ending = finalizing
+        .as_ref()
+        .map(|f| match f.done.borrow_mut().take() {
+            Some(done) => Ending::Failure(done.finalized),
+            None => Ending::NoTrace {
+                initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
+            },
+        });
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
+        && !g.orbits()
+    {
+        let rp = ViewReplay::new(&s);
+        if let Some(found) = live::check_finished(m, g, Some(&rp), &s.exec).map_err(stop)? {
+            // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
+            // finalized here, while the search that replays it is still held
+            let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
+            if !found.replays() {
+                s.regenerate(found.states.recovered()).map_err(stop)?;
+            }
+            let finalized = found
+                .print(m, g, &rp, finalizers, s.stop_counts())
+                .map_err(stop)?;
+            let live::Violation {
+                property, lasso, ..
+            } = found;
+            verdict = Verdict::LivenessViolated { property, lasso };
+            ending = finalized.map(Ending::Failure);
+        }
+    }
+    E::finish(&s, &verdict).map_err(stop)?;
+    let unreduced = match s.unrecorded.take() {
+        Some(Unrecorded::Symmetry { plan, .. }) => Some(*plan),
+        Some(Unrecorded::Claimed(_)) => None,
+        None => {
+            let plan = (s.live.take().filter(Recorder::orbits)).map(|g| g.plan);
+            match prog.cycle_search {
+                CycleSearch::Run => plan,
+                // the search passed the safety parts of the temporal PROPERTIES on one state of
+                // each orbit alone
+                CycleSearch::Skip => plan.filter(live::Plan::has_safety_part),
+            }
+        }
+    };
+    let stats = std::mem::take(&mut s.stats);
+    drop(s);
+    if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
+        && let Some(found) = unreduced_liveness(m, &props, init, plan, exec, limits)?
+    {
+        match found {
+            Unreduced::Lasso(property, lasso, states) => {
+                verdict = Verdict::LivenessViolated { property, lasso };
+                ending = ending.map(|_| Ending::Lasso(states));
+            }
+            Unreduced::Prefix(violated, shown, path) => {
+                (verdict, trace) = (violated, shown);
+                name_action(m, prog, &verdict, trace.as_ref());
+                ending = ending.map(|_| Ending::Prefix(path));
+            }
+        }
+    }
+    let stats = stats.finish(searching.elapsed().as_secs_f64());
+    Ok(Some((
+        (
+            verdict,
+            stats,
+            trace,
+            under_symmetry,
+            cov_report,
+            dump_report,
+        ),
+        ending,
+    )))
+}
+
+/// Notes where the actions of the counterexample are defined, for the lines that name them
+fn name_action<'p>(m: &Machine<'p>, prog: &Program, verdict: &Verdict, trace: Option<&Trace>) {
     if prog.plan.alias.is_some()
         && let Some(actions) = m.actions.get()
     {
         m.name_actions(actions);
     } else if (matches!(
-        trace.as_ref().and_then(Trace::failure),
+        trace.and_then(Trace::failure),
         Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
     ) || matches!(
         verdict,
@@ -329,72 +442,6 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             .diagnostic_actions
             .insert(action.name.clone(), Some(action.loc.location()));
     }
-    if m.search.queue.get() == crate::eval::Queue::Finished
-        && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry(_))))
-    {
-        return Err(Stop::Unsupported(
-            "liveness on a graph stopped by TLCSet before the next dequeue".into(),
-        ));
-    }
-    let (cov_report, dump_report) = match s.graph.take() {
-        Some(graph) => graph.finish(prog, &s.stats).map_err(stop)?,
-        None => (None, None),
-    };
-    // the temporal properties are checked once the search found every state, and nothing
-    // else, as TLC checks them
-    let finalizing = s.finalizing.take();
-    let mut ending = finalizing
-        .as_ref()
-        .map(|f| match f.done.borrow_mut().take() {
-            Some(done) => Ending::Failure(done.finalized),
-            None => Ending::NoTrace {
-                initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
-            },
-        });
-    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live) {
-        let rp = ViewReplay::new(&s);
-        if let Some(found) =
-            live::check(m, g, Some(&rp), live::Recovery::Rerun(&s.exec)).map_err(stop)?
-        {
-            // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
-            // finalized here, while the search that replays it is still held
-            let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
-            let finalized = found
-                .print(m, g, &rp, finalizers, s.stop_counts())
-                .map_err(stop)?;
-            let live::Violation {
-                property, lasso, ..
-            } = found;
-            verdict = Verdict::LivenessViolated { property, lasso };
-            ending = finalized.map(Ending::Failure);
-        }
-    }
-    E::finish(&s, &verdict).map_err(stop)?;
-    let unreduced = match s.unrecorded.take() {
-        Some(Unrecorded::Symmetry(plan)) => Some(*plan),
-        Some(Unrecorded::Claimed(_)) | None => None,
-    };
-    let stats = std::mem::take(&mut s.stats);
-    drop(s);
-    if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, states)) =
-            unreduced_liveness(m, &props, init, plan, exec, limits, start)?
-    {
-        verdict = Verdict::LivenessViolated { property, lasso };
-        ending = ending.map(|_| Ending::Lasso(states));
-    }
-    let stats = stats.finish(start.elapsed().as_secs_f64());
-    Ok(Some((
-        (
-            verdict,
-            stats,
-            trace,
-            under_symmetry,
-            cov_report,
-            dump_report,
-        ),
-        ending,
-    )))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -411,7 +458,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn out_of_time(&self) -> bool {
         self.limits
             .max_elapsed
-            .is_some_and(|d| self.start.elapsed() > d)
+            .is_some_and(|d| self.m.began.elapsed() > d)
             || self.limits.cancel.as_ref().is_some_and(Cancel::cancelled)
     }
 

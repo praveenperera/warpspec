@@ -254,6 +254,51 @@ fn java_format_takes_positional_and_sequential_strings() {
 }
 
 #[test]
+fn java_format_handles_alias_specifiers_and_refuses_bad_ones() {
+    let ps = vec!["a".to_string(), "1".to_string()];
+    let ab = vec!["ab".to_string(), "1".to_string()];
+    let x1 = vec!["x".to_string(), "1".to_string()];
+    assert_eq!(java_format("%s := %s\n", &ps).unwrap(), "a := 1\n");
+    assert_eq!(java_format("%-4s|%3s%%", &ps).unwrap(), "a   |  1%");
+    assert_eq!(java_format("%S=%1$s", &ab).unwrap(), "AB=ab");
+    assert_eq!(java_format("%.1s%2$10s", &ab).unwrap(), "a         1");
+    assert_eq!(java_format("%-3.1S|", &ab).unwrap(), "A  |");
+    assert_eq!(
+        java_format("%1$s=%2$s (%<s)%n", &x1).unwrap(),
+        format!("x=1 (1){}", super::java_text::LINE_END)
+    );
+    assert_eq!(java_format("%s %<S", &ab).unwrap(), "ab AB");
+
+    for bad in [
+        "%d",
+        "%s %s %s",
+        "50%",
+        "%0s",
+        "%05s",
+        "%-s",
+        "%+s",
+        "%#s",
+        "%0$s",
+        "%3$s",
+        "%<s",
+        "%5n",
+        "%18446744073709551615s",
+        "%.99999999999s",
+        "%99999999999$s",
+    ] {
+        assert!(
+            matches!(java_format(bad, &ps), Err(Fault::Eval(_))),
+            "{bad}: {:?}",
+            java_format(bad, &ps)
+        );
+    }
+    assert!(matches!(
+        java_format("%1048577s", &ps),
+        Err(Fault::Unsupported(_))
+    ));
+}
+
+#[test]
 fn csv_lines_and_fields_split_as_java_does() {
     assert_eq!(java_lines("a\r\nb\rc\n\nd\n"), vec!["a", "b", "c", "", "d"]);
     assert!(java_lines("").is_empty());
@@ -410,4 +455,110 @@ fn svg_points_follow_java_int_arithmetic() {
         )),
         "NodeOfRingNetwork of 1099511627776, past TLC's integers"
     );
+}
+/// Each template beside the exception Java 21 throws formatting `ab` and `1` with it
+#[test]
+fn a_rejected_format_throws_javas_exception() {
+    let params = ["ab".to_string(), "1".to_string()];
+    for (template, class, message) in [
+        (
+            "%d",
+            "IllegalFormatConversionException",
+            "d != java.lang.String",
+        ),
+        (
+            "%0s",
+            "FormatFlagsConversionMismatchException",
+            "Conversion = s, Flags = 0",
+        ),
+        (
+            "%#s",
+            "FormatFlagsConversionMismatchException",
+            "Conversion = s, Flags = #",
+        ),
+        (
+            "% S",
+            "FormatFlagsConversionMismatchException",
+            "Conversion = s, Flags =  ",
+        ),
+        ("%y", "UnknownFormatConversionException", "Conversion = 'y'"),
+        ("%-s", "MissingFormatWidthException", "%-s"),
+        ("%2$-%", "MissingFormatWidthException", "%-%"),
+        (
+            "%0$s",
+            "IllegalFormatArgumentIndexException",
+            "Illegal format argument index = 0",
+        ),
+        (
+            "%99999999999$s",
+            "IllegalFormatArgumentIndexException",
+            "Format argument index: (not representable as int)",
+        ),
+        (
+            "%99999999999s",
+            "IllegalFormatWidthException",
+            "-2147483648",
+        ),
+        (
+            "%.99999999999s",
+            "IllegalFormatPrecisionException",
+            "-2147483648",
+        ),
+        ("%-n", "IllegalFormatFlagsException", "Flags = '-'"),
+        ("%#%", "IllegalFormatFlagsException", "Flags = '#'"),
+        (
+            "%tY",
+            "IllegalFormatConversionException",
+            "Y != java.lang.String",
+        ),
+        (
+            "%Tx",
+            "UnknownFormatConversionException",
+            "Conversion = 'tx'",
+        ),
+        (
+            "%<s",
+            "MissingFormatArgumentException",
+            "Format specifier '%<s'",
+        ),
+        (
+            "%<Tb",
+            "MissingFormatArgumentException",
+            "Format specifier '%<TB'",
+        ),
+        (
+            "%3$s",
+            "MissingFormatArgumentException",
+            "Format specifier '%3$s'",
+        ),
+        (
+            "%1$<s",
+            "MissingFormatArgumentException",
+            "Format specifier '%<s'",
+        ),
+        ("%  s", "DuplicateFormatFlagsException", "Flags = ' '"),
+        ("%5n", "IllegalFormatWidthException", "5"),
+        ("%.2%", "IllegalFormatPrecisionException", "2"),
+        // a template is read whole before it is formatted
+        (
+            "%3$s%y",
+            "UnknownFormatConversionException",
+            "Conversion = 'y'",
+        ),
+        ("%", "UnknownFormatConversionException", "Conversion = '%'"),
+    ] {
+        let Err(FormatFailure::Thrown(e)) = format_strings(template, &params) else {
+            panic!("{template} gave a text");
+        };
+        assert_eq!(
+            (e.class, e.message.as_str()),
+            (format!("java.util.{class}").as_str(), message),
+            "{template}"
+        );
+    }
+    // a width Java pads to is no exception
+    assert!(matches!(
+        format_strings("%2000000s", &params),
+        Err(FormatFailure::Unwritten(_))
+    ));
 }

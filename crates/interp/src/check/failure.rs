@@ -144,6 +144,9 @@ pub(super) struct Broken {
     /// The successor TLC traces after `from`, `None` where Next left a variable unassigned,
     /// with its action; none for an error evaluating Next itself
     pub(super) successor: Option<(Rc<[Option<Value>]>, Label)>,
+    /// The successor no fingerprint could be taken of, which TLC builds again after `from` and
+    /// fails to print for the same reason
+    pub(super) unprinted: Option<List<Value>>,
     /// TLC checks `from` for a deadlock once the error returns ([`Search::raised_first`])
     pub(super) then_deadlocked: bool,
 }

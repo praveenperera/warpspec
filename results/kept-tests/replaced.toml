@@ -74,7 +74,7 @@ reason = "The same answer, counts and trace after the same device stop. Only how
 test = "warpspec/warpspec::backend::tests::an_unreadable_proc_is_not_taken_as_no_driver"
 change = "deleted"
 code_gone = ["driver_absent"]
-reason = "driver_absent only decided whether to offer an NVRTC download, and both were deleted with the installer in 49008ebef. A missing driver is now found by loading the driver library, which reads no /proc entry, so there is no unreadable-/proc case"
+reason = "driver_absent read /proc to decide whether the machine has an NVIDIA driver. A missing driver is now found by loading the driver library before a check looks for an NVRTC, which reads no /proc entry, so there is no unreadable-/proc case"
 
 [[replaced]]
 test = "warpspec/warpspec::gpu_build::tests::oxide_build_bypasses_rustc_wrappers_and_shares_one_build_dir"
@@ -1064,12 +1064,6 @@ test = "warpspec/backend_contract::check_spec"
 change = { weakened = "9840079a059411c12a2331a45d08b01c745c890ae07d762acaca636dffd7615d" }
 protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
 reason = "It still validates every report. The schema moved out of it, so that the test named here can use it too"
-
-[[replaced]]
-test = "warpspec/check::gpu_orbit_checks"
-change = { weakened = "7c703d07ed4efe9f2f4c3119ede83765975f5ed90cc0ca3d4e8f41376d1a3778" }
-protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
-reason = "It makes the same checks through a helper that the test named here calls as well"
 
 [[replaced]]
 test = "warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_with_rustc"
@@ -3670,6 +3664,24 @@ protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_uncha
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
 
 [[replaced]]
+test = "warpspec-abi/lib::trace_recovery::tests::a_printer_exception_preempts_successor_error_replay"
+change = "deleted"
+protected_by = ["warpspec-abi/lib::trace_recovery::tests::a_printer_exception_leaves_the_successor_error_to_its_replay"]
+reason = "It required no outcome where TLC has one. `ModelChecker.printTraceAndStop` catches what the trace printer throws, so TLC goes on to the replay that gives its exit. The other test requires that outcome for the same failures and displays, and none where a second trace differs from the first"
+
+[[replaced]]
+test = "warpspec-interp/temporal_schedule::a_safety_hit_waits_for_the_rest_of_the_liveness_step"
+change = "deleted"
+protected_by = ["warpspec-interp/temporal_schedule::a_safety_hit_ends_the_liveness_step"]
+reason = "The other test checks the same four models. Two had to stop and must now give TLC's answer: an error in a later solution, which TLC never evaluates, and the violation after a false invariant, which TLC names second. The one that prints must still stop"
+
+[[replaced]]
+test = "warpspec/soundness_audit::pruned_invariant::pruned_invariant_errors_are_classified_as_tlc_raises_them"
+change = { weakened = "2698b2495d9a00ec9c806c80caae84e0be7a05c21b2a58de412357cb13685eba" }
+protected_by = ["warpspec/soundness_audit::pruned_invariant::pruned_invariant_errors_are_classified_as_tlc_raises_them"]
+reason = "PrunedLazy had to stop on every engine. The interpreter and the default check must now give TLC's exit 14, and the compiled engines must still stop. The other models keep their expected exits"
+
+[[replaced]]
 test = "warpspec/widen::a_literal_too_varied_to_list_unions_with_a_conditional_set"
 change = "deleted"
 protected_by = ["warpspec/widen::forced_jit_keeps_widened_passing_counts"]
@@ -3917,3 +3929,303 @@ test = "warpspec/upgrade::legacy_cleanup_removes_unused_companion_when_builtin"
 change = "deleted"
 protected_by = ["warpspec/upgrade::an_upgrade_leaves_an_old_generator_program_alone"]
 reason = "The option that removed the separate generator of an old release is gone, as the changelog says; the test checks that asking for it stops and that the file stays"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_init::pruned_initial_states_keep_their_places_between_kept_ones"
+change = { weakened = "f2c9631ff9826bc695b416d77d21bf877cb306c62fe2e30e9f389d0b2e6972e8" }
+protected_by = ["warpspec-gen/pipeline_init::pruned_initial_states_keep_their_places_between_kept_ones"]
+reason = "It required the pruned states' words of a CPU model only, and now of every target's"
+
+[[replaced]]
+test = "warpspec/check::a_broken_nvrtc_override_is_never_replaced_by_a_download"
+change = { weakened = "0678d4d5da669d8153d78ea99ac606db067f75641c01e0b5a6c9e95b32558887" }
+protected_by = [
+    "warpspec/check::a_broken_nvrtc_override_is_never_replaced_by_a_download",
+    "warpspec/check::nothing_downloads_an_nvrtc_without_consent",
+]
+reason = "The option to install an NVRTC is back. The command names the library that does not load, and downloads nothing in its place"
+
+[[replaced]]
+test = "warpspec/check::a_liveness_check_on_an_old_gpu_offers_no_nvrtc"
+change = { weakened = "04f0ebb44bfcf76a59d6e5494a79a936da07d3aa8e4ded5d3c440e659df56a27" }
+protected_by = ["warpspec/check::a_liveness_check_on_an_old_gpu_offers_no_nvrtc"]
+reason = "It called the kernel compiler. It now requires the same refusal of the command, which offers no download for it"
+
+[[replaced]]
+test = "warpspec/check::direct_ptx_alone_on_an_old_gpu_names_the_arch"
+change = { weakened = "8ed50ce2125e375a4a8a3968ad896b95e47c826d328d3571ed63a02123ff0879" }
+protected_by = [
+    "warpspec/check::direct_ptx_alone_on_an_old_gpu_names_the_arch",
+    "warpspec/check::a_failed_nvrtc_download_is_named_where_direct_ptx_refuses",
+]
+reason = "It set the compiler and arch in a loop over two commands. The same refusal is required of the one command that builds the kernels"
+
+[[replaced]]
+test = "warpspec/check::install_nvrtc_is_refused_with_consent_given"
+change = "deleted"
+protected_by = [
+    "warpspec/check::nothing_downloads_an_nvrtc_without_consent",
+    "warpspec/check::an_nvrtc_download_with_another_hash_leaves_no_file",
+]
+reason = "The option is back. Without consent nothing is fetched, and an archive with another SHA-256 leaves no file"
+
+[[replaced]]
+test = "warpspec/check::metal::a_full_compact_set_on_metal_gives_no_verdict"
+change = "deleted"
+protected_by = [
+    "warpspec/device_result::a_failure_beside_a_full_buffer_settles_where_the_walk_reaches_it",
+    "warpspec/device_result::capacity_stops_carry_their_kind_and_only_diagnostic_counts",
+]
+reason = "A full compact set is a capacity stop, and the violation found beside it is the answer once the ordered walk reaches it, as in v0.4.0"
+
+[[replaced]]
+test = "warpspec/check::no_nvrtc_download_starts_where_direct_ptx_refuses"
+change = "deleted"
+protected_by = [
+    "warpspec/check::nothing_downloads_an_nvrtc_without_consent",
+    "warpspec/check::a_failed_nvrtc_download_is_named_where_direct_ptx_refuses",
+]
+reason = "A model direct PTX refuses starts a download again, with consent only"
+
+[[replaced]]
+test = "warpspec/check::runtime_builtins::gpu_refuses_by_name_and_auto_checks_on_the_cpu"
+change = { weakened = "c4caaa458da8ab0404b700ee4079c4971c14c9d0c6db51a4f837d50cf2c32538" }
+protected_by = ["warpspec/gpu_report::a_blocked_spec_lists_every_blocker_with_its_place"]
+reason = "The refusal names each operator with its place again. The test requires every name where it had required one general reason"
+
+[[replaced]]
+test = "warpspec/check::the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses"
+change = { weakened = "e6b1187dab48dc9b7f9fd98cc689a86924f4a92c844366fbdff13aaa1a111a40" }
+protected_by = ["warpspec/check::the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses"]
+reason = "The option is back, so the test asks the command for its answer again, as in v0.4.0, where it had required the refusal"
+
+[[replaced]]
+test = "warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"
+change = { weakened = "9276c968f41fcd002ea0701a89fb8b1a98652f735842ff87f2c7cf1ab1ea1d95" }
+protected_by = ["warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"]
+reason = "Every flag still gets the same answer from each CPU backend. Those a GPU takes again reach the machine's GPU under --gpu, and the others are refused before it"
+
+[[replaced]]
+test = "warpspec/device_result::kept_only_tracers_decline_pruned_init_for_passes_and_failures"
+change = "deleted"
+protected_by = ["warpspec/device_result::tracers_decline_a_pruned_init_the_model_does_not_record"]
+reason = "The model records the pruned states for every target. The same decline is required of a model without them, where the CPU settles the failure"
+
+[[replaced]]
+test = "warpspec/device_walks::the_gpu_declines_a_fault_among_choices_and_automatic_mode_retries_on_the_cpu"
+change = "deleted"
+protected_by = [
+    "warpspec/device_walks::a_step_the_kernels_cannot_judge_is_declined",
+    "warpspec/warpspec::dispatch::eligibility::tests::the_cpu_settles_a_failure_the_gpu_met_under_either_choice",
+]
+reason = "The CPU settles the fault under --gpu too, as in v0.4.0, where the test had required a stop"
+
+[[replaced]]
+test = "warpspec/device_walks::walks_from_a_pruned_initial_state_are_declined_before_any_kernel"
+change = "deleted"
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::walks_with_no_state_to_start_from_are_declined_before_any_kernel",
+]
+reason = "Walks from a pruned Init are answered. Only an Init with no state to start from, and no failure, is declined"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/check::gpu_orbit_checks"
+change = { weakened = "4d038df467e3227b47c7d610f982c1e2f5abfcfaffa65e015ca7208bdd4f9e2d" }
+protected_by = ["warpspec-gpu/lib::mock::spill::plain_compact_and_spilled_searches_count_the_same_states"]
+reason = "It also required --gpu to refuse --compact and --spill, which it takes again. The device searches are checked as before"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::full_table"
+change = { weakened = "ad5373e5effd2c02ad11aa3d2bb2cec3bf03046c92698eee9b1a05f1c7285499" }
+protected_by = ["warpspec/device_result::capacity_stops_carry_their_kind_and_only_diagnostic_counts"]
+reason = "The same stop and count, read through the one end of a search"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/device_result::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/device_result::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/device_result::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/device_walks::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/device_walks::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/device_walks::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/metal_package::device::Artifacts::admit"
+change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It took no search options. It now refuses the ones a model cannot run with, and admits the rest as before"
+
+[[replaced]]
+test = "warpspec/metal_package::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
+reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
+
+[[replaced]]
+test = "warpspec/metal_package::device::sim::settle_walks"
+change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
+protected_by = [
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"

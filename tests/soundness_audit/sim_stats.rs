@@ -218,3 +218,77 @@ fn a_simulation_count_of_zero_or_less_walks_one_behavior_a_worker() {
         }
     }
 }
+
+/// TLC (2026.12.05) under `-simulate num=2 -depth 3`: each statistic its simulator gives that no
+/// walk decides, which once stopped the check, and its error for one only its checkers have
+#[test]
+fn a_simulation_s_known_statistics_read_as_tlcs() {
+    enum Reads {
+        Value(&'static str),
+        /// How long the run has taken, at most what it takes in all
+        Seconds,
+        Missing,
+    }
+    use Reads::{Missing, Seconds, Value};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for (i, (read, tlc_reads)) in [
+        ("TLCGet(\"stats\").traces", Value("2")),
+        ("TLCGet(\"stats\").duration", Seconds),
+        ("TLCGet(\"stats\").worker", Value("0")),
+        ("TLCGet(\"stats\").distinct", Value("-1")),
+        ("TLCGet(\"stats\").distinctvalues", Value("-1")),
+        ("TLCGet(\"stats\").retries", Value("-1")),
+        ("TLCGet(\"duration\")", Seconds),
+        ("TLCGet(\"diameter\")", Value("0")),
+        ("TLCGet(\"level\")", Value("0")),
+        ("TLCGet(\"stats\").queue", Missing),
+        ("TLCGet(\"stats\").initial", Missing),
+        ("TLCGet(\"stats\").diameter", Missing),
+        ("TLCGet(\"stats\").nope", Missing),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("SimKnown{i}");
+        write_module(
+            d,
+            &name,
+            &format!(
+                "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nPost == PrintT(<<\"read\", {read}>>)"
+            ),
+        );
+        std::fs::write(
+            d.join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        )
+        .unwrap();
+        for b in BACKENDS {
+            let started = std::time::Instant::now();
+            let (code, text) = simulate(d, b, &name, &[]);
+            let took = started.elapsed().as_secs() + 1;
+            let at = format!("{b} {read}: {text}");
+            match tlc_reads {
+                Value(_) | Seconds => {
+                    assert_eq!(code, Some(0), "{at}");
+                    let (_, rest) = text.split_once("<<\"read\", ").expect(&at);
+                    let (read, _) = rest.split_once(">>").expect(&at);
+                    if let Value(value) = tlc_reads {
+                        assert_eq!(read, value, "{at}");
+                    } else {
+                        assert!(read.parse::<u64>().expect(&at) <= took, "{at}");
+                    }
+                    assert!(text.contains("The number of states generated: 7"), "{at}");
+                }
+                Missing => {
+                    assert_eq!(code, Some(10), "{at}");
+                    assert!(
+                        text.contains("Attempted to select nonexistent field")
+                            && !text.contains("<<\"read\""),
+                        "{at}"
+                    );
+                }
+            }
+        }
+    }
+}
