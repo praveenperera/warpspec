@@ -2093,7 +2093,9 @@ def smallest_suite(path: str) -> Target | None:
                key=lambda t: (seconds.get(t.suite or "", float("inf")), target_owner(t)), default=None)
 
 
-def xtask_command(*args: str) -> tuple[str, ...]:
+def xtask_command(*args: str, binary: Path | None = None) -> tuple[str, ...]:
+    if binary is not None:
+        return (str(binary), *args)
     if prof := profile_args():
         return ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--", *args)
     return ("cargo", "xtask", *args)
@@ -2273,15 +2275,31 @@ exit 1
 """
 
 
-def xtask_is_built() -> bool:
-    """Whether cargo finds the built xtask current, without compiling or downloading anything"""
+def xtask_is_built() -> Path | None:
+    """The built xtask binary when cargo finds it current, without compiling or downloading anything"""
     with tempfile.TemporaryDirectory() as folder:
         wrapper = Path(folder) / "no-compiler"
         wrapper.write_text(NO_COMPILER)
         wrapper.chmod(0o755)
-        return subprocess.run(
-            ("cargo", "build", "--locked", "--offline", *profile_args(), "--manifest-path", "xtask/Cargo.toml"),
-            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)), capture_output=True).returncode == 0
+        ran = subprocess.run(
+            ("cargo", "build", "--locked", "--offline", *profile_args(),
+             "--manifest-path", "xtask/Cargo.toml", "--message-format=json"),
+            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)),
+            capture_output=True, text=True,
+        )
+    if ran.returncode != 0:
+        return None
+    for line in ran.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
+            continue
+        target = msg["target"]
+        if target["name"] == "xtask" and "bin" in target["kind"]:
+            exe = Path(msg["executable"])
+            return exe if exe.is_file() else None
+    return None
 
 
 def format_checks() -> Iterator[Check]:
@@ -2290,7 +2308,7 @@ def format_checks() -> Iterator[Check]:
         yield Check("fmt", folder, ("cargo", "fmt", "--manifest-path", f"{folder}/Cargo.toml", "--check"))
 
 
-def repository_checks(base: str) -> Iterator[Check]:
+def repository_checks(base: str, xtask: Path | None = None) -> Iterator[Check]:
     """The checks of the quick gate that xtask makes of a pull request, the longest first"""
     titled = ("--check-env", "PR title", "PR_TITLE") if "PR_TITLE" in os.environ else ()
     for name, *command in (
@@ -2301,7 +2319,7 @@ def repository_checks(base: str) -> Iterator[Check]:
         ("release-inventory", "verify", "release-inventory"),
         ("check-arch", "check-arch"),
     ):
-        yield Check(name, "the repository", xtask_command(*command))
+        yield Check(name, "the repository", xtask_command(*command, binary=xtask))
 
 
 # The longest first, so that two at a time end soonest
@@ -2333,8 +2351,8 @@ def run_static(base: str, paths: set[str]) -> bool:
     """The checks that read the sources alone, each to its end. Without a current xtask, those
     that need it are left to the quick gate of ci.yml"""
     checks = []
-    if xtask_is_built():
-        checks += repository_checks(base)
+    if xtask := xtask_is_built():
+        checks += repository_checks(base, xtask)
     else:
         print("slice: left to quick-gate in ci.yml, because xtask has to be compiled: "
               "the checks of the repository", file=sys.stderr, flush=True)
