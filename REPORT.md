@@ -39,7 +39,7 @@ Mode:       1 "permissionMode":"auto"
 | `cli_surface` | 43 passed; 3 failed on old expectations, corrected and passing alone |
 | `claim_decode_and_view_replay` | 16 passed; 1 failed, showed a real gap, fixed and passing alone |
 | `tier0` | 40 passed; 1 depends on the size of an unoptimized binary, failed on my optimized build and passes on the normal one |
-| `check`, the graph and coverage tests | 9 pass, 2 rustc ones still running |
+| `check`, the graph and coverage tests | 7 pass, 2 on the rustc runner still running |
 
 **Still missing**
 
@@ -127,7 +127,7 @@ not changed them; the project owner decides:
 
 - A set variable that only ever holds `{}`, used as `\E p \in P : p \in s /\ s' = s \ {p}`, stops on a
   forced `jit` with "a value held as Atom(Model) used as Bool". v0.4.0's `jit` and today's `auto`
-  answer it. It is the most common refusal in the random specs (14 of 400).
+  answer it. It is the most common refusal in the random specs (15 of 400).
 - A liveness PROPERTY under a VIEW (random spec R1x77) stops with "merged states could not be shown to
   agree on temporal predicates". v0.4.0 passed it, as TLC does.
 - A successor that leaves a variable unassigned stops a forced `jit` ("missing unassigned successor
