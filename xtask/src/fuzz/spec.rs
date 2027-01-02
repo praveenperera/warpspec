@@ -1262,6 +1262,19 @@ impl Gen {
             .unwrap_or_else(|| Expr::SeqLit(vec![Expr::Int(self.rng.range(-2, 2))]))
     }
 
+    /// Picks the domain size of a function-typed variable, if one exists
+    fn fun_var_domain(&mut self) -> Option<u8> {
+        let domains: Vec<u8> = self
+            .vars
+            .iter()
+            .filter_map(|v| match v.ty() {
+                Ty::Fun(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        (!domains.is_empty()).then(|| *self.rng.pick(&domains))
+    }
+
     fn int_leaf(&mut self) -> Expr {
         for _ in 0..4 {
             let e = match self.rng.below(9) {
@@ -1277,22 +1290,10 @@ impl Gen {
                     );
                     Expr::If(b(tag), b(Expr::Field(b(v), "n")), b(self.lit()))
                 }),
-                7 => {
-                    let fs: Vec<Ty> = self
-                        .vars
-                        .iter()
-                        .map(|v| v.ty())
-                        .filter(|t| matches!(t, Ty::Fun(_)))
-                        .collect();
-                    if fs.is_empty() {
-                        None
-                    } else {
-                        let t = *self.rng.pick(&fs);
-                        let Ty::Fun(n) = t else { unreachable!() };
-                        let k = Expr::Int(self.rng.range(1, n.into()));
-                        self.var(t).map(|f| Expr::Apply(b(f), b(k)))
-                    }
-                }
+                7 => self.fun_var_domain().and_then(|n| {
+                    let k = Expr::Int(self.rng.range(1, n.into()));
+                    self.var(Ty::Fun(n)).map(|f| Expr::Apply(b(f), b(k)))
+                }),
                 _ => self.var(Ty::Seq).map(|s| Expr::Len(b(s))),
             };
             if let Some(e) = e {
@@ -1417,20 +1418,9 @@ impl Gen {
                 };
                 let set = match self.rng.below(3) {
                     0 => self.var(Ty::Seq).map(|s| Expr::Domain(b(s))),
-                    1 => {
-                        let fs: Vec<Ty> = self
-                            .vars
-                            .iter()
-                            .map(|v| v.ty())
-                            .filter(|t| matches!(t, Ty::Fun(_)))
-                            .collect();
-                        if fs.is_empty() {
-                            None
-                        } else {
-                            let t = *self.rng.pick(&fs);
-                            self.var(t).map(|f| Expr::Domain(b(f)))
-                        }
-                    }
+                    1 => self
+                        .fun_var_domain()
+                        .and_then(|n| self.var(Ty::Fun(n)).map(|f| Expr::Domain(b(f)))),
                     _ => None,
                 };
                 let set = set.unwrap_or_else(|| {
@@ -1774,5 +1764,97 @@ mod tests {
             spec.cfg(),
             "SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT Inv1\nCONSTRAINT Bounds\nCHECK_DEADLOCK FALSE\n"
         );
+    }
+
+    #[test]
+    fn children_and_children_mut_match_for_every_variant() {
+        let e1 = || Expr::Int(1);
+        let e2 = || Expr::Int(2);
+        let e3 = || Expr::Int(3);
+        let cases = vec![
+            Expr::Int(0),
+            Expr::Bool(true),
+            Expr::Str("a"),
+            Expr::Var(0, false),
+            Expr::Bound("q".into()),
+            Expr::Arith(Arith::Add, b(e1()), b(e2())),
+            Expr::Neg(b(e1())),
+            Expr::Cmp(Cmp::Eq, b(e1()), b(e2())),
+            Expr::And(vec![e1(), e2()]),
+            Expr::Or(vec![e1(), e2()]),
+            Expr::Not(b(e1())),
+            Expr::Implies(b(e1()), b(e2())),
+            Expr::If(b(e1()), b(e2()), b(e3())),
+            Expr::Let("q".into(), b(e1()), b(e2())),
+            Expr::Quant(Quant::Forall, "q".into(), b(e1()), b(e2())),
+            Expr::Choose("q".into(), b(e1()), b(e2())),
+            Expr::Range(b(e1()), b(e2())),
+            Expr::BoolSet,
+            Expr::SetLit(vec![e1(), e2()]),
+            Expr::In(b(e1()), b(e2())),
+            Expr::Call("D".into(), vec![e1(), e2()]),
+            Expr::Field(b(e1()), "a"),
+            Expr::RecLit(vec![("a", e1()), ("b", e2())]),
+            Expr::ExceptField(b(e1()), "a", b(e2())),
+            Expr::ExceptIndex(b(e1()), b(e2()), b(e3())),
+            Expr::Apply(b(e1()), b(e2())),
+            Expr::FunLit("q".into(), b(e1()), b(e2())),
+            Expr::SeqLit(vec![e1(), e2()]),
+            Expr::Len(b(e1())),
+            Expr::Append(b(e1()), b(e2())),
+            Expr::Tail(b(e1())),
+            Expr::Head(b(e1())),
+            Expr::SubSeq(b(e1()), b(e2()), b(e3())),
+            Expr::SelectSeq(b(e1()), "P".into()),
+            Expr::Concat(b(e1()), b(e2())),
+            Expr::Domain(b(e1())),
+        ];
+        // Exhaustive match so a new Expr variant fails to compile until added above.
+        let mut seen = BTreeSet::new();
+        for mut expr in cases {
+            let tag = match &expr {
+                Expr::Int(_) => "Int",
+                Expr::Bool(_) => "Bool",
+                Expr::Str(_) => "Str",
+                Expr::Var(..) => "Var",
+                Expr::Bound(_) => "Bound",
+                Expr::Arith(..) => "Arith",
+                Expr::Neg(_) => "Neg",
+                Expr::Cmp(..) => "Cmp",
+                Expr::And(_) => "And",
+                Expr::Or(_) => "Or",
+                Expr::Not(_) => "Not",
+                Expr::Implies(..) => "Implies",
+                Expr::If(..) => "If",
+                Expr::Let(..) => "Let",
+                Expr::Quant(..) => "Quant",
+                Expr::Choose(..) => "Choose",
+                Expr::Range(..) => "Range",
+                Expr::BoolSet => "BoolSet",
+                Expr::SetLit(_) => "SetLit",
+                Expr::In(..) => "In",
+                Expr::Call(..) => "Call",
+                Expr::Field(..) => "Field",
+                Expr::RecLit(_) => "RecLit",
+                Expr::ExceptField(..) => "ExceptField",
+                Expr::ExceptIndex(..) => "ExceptIndex",
+                Expr::Apply(..) => "Apply",
+                Expr::FunLit(..) => "FunLit",
+                Expr::SeqLit(_) => "SeqLit",
+                Expr::Len(_) => "Len",
+                Expr::Append(..) => "Append",
+                Expr::Tail(_) => "Tail",
+                Expr::Head(_) => "Head",
+                Expr::SubSeq(..) => "SubSeq",
+                Expr::SelectSeq(..) => "SelectSeq",
+                Expr::Concat(..) => "Concat",
+                Expr::Domain(_) => "Domain",
+            };
+            assert!(seen.insert(tag), "duplicate variant {tag}");
+            let immut: Vec<Expr> = expr.children().into_iter().cloned().collect();
+            let mut_refs: Vec<Expr> = expr.children_mut().into_iter().map(|c| c.clone()).collect();
+            assert_eq!(immut, mut_refs, "children mismatch on {tag}");
+        }
+        assert_eq!(seen.len(), 36);
     }
 }
