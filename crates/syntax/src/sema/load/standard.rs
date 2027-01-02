@@ -11,7 +11,13 @@ thread_local! {
     /// parses each once
     static STANDARD_PARSED: RefCell<HashMap<Rc<str>, Rc<ast::Module>>> =
         RefCell::new(HashMap::new());
+    /// Parsed in-memory library modules (such as CommunityModules), bounded so tests with
+    /// generated libraries cannot grow memory without limit
+    static LIBRARY_PARSED: RefCell<HashMap<Rc<str>, Rc<ast::Module>>> =
+        RefCell::new(HashMap::new());
 }
+
+const MAX_LIBRARY_PARSED: usize = 256;
 
 /// The standard modules of `tla2tools.jar`, which SANY finds when no directory has them
 pub(crate) const STANDARD_MODULES: &[(&str, &str)] = &[
@@ -69,5 +75,19 @@ pub(super) fn parse_standard(
     }
     let module = Rc::new(parser::parse_tree(src)?.module);
     STANDARD_PARSED.with_borrow_mut(|parsed| parsed.insert(name.clone(), module.clone()));
+    Ok(module)
+}
+
+/// Parses an in-memory library module once per thread per distinct source text
+pub(super) fn parse_library(text: &Rc<str>) -> Result<Rc<ast::Module>, parser::ParseError> {
+    if let Some(module) = LIBRARY_PARSED.with_borrow(|parsed| parsed.get(text).cloned()) {
+        return Ok(module);
+    }
+    let module = Rc::new(parser::parse_tree(text)?.module);
+    LIBRARY_PARSED.with_borrow_mut(|parsed| {
+        if parsed.len() < MAX_LIBRARY_PARSED {
+            parsed.insert(text.clone(), module.clone());
+        }
+    });
     Ok(module)
 }
