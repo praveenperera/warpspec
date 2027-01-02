@@ -313,7 +313,9 @@ Whatever keeps a check off its GPU backend is reported the same way, as `gpu::Bl
 
 The compiler refuses a model for the GPU before any kernel is compiled, with a typed `DeclineReason` (`crates/gen/src/pipeline`) that `src/device/eligibility.rs` turns into the blocker, so a CUDA check of a spec the GPU cannot check builds no kernels first. `--gpu-report` runs startup without performing any write or process (`src/dispatch/withheld.rs`, which `--build-only` shares), then asks the same compiler for a `Survey` (`crates/gen/src/pipeline/survey.rs`): every PROPERTY the compiled search does not check, every variable with no packed layout and every runtime operator, or the finished package when there are none. The package is then admitted as `run_package` admits it, so a model the report calls eligible is one a check starts on the GPU.
 
-Under the default backend the check then runs on the CPU, with one `note:` line on stderr that gives the blocker's reason. Under `--gpu` it stops with exit 1 and that reason, and prints the blocker's hint on a separate `hint:` line, which is `run with --cpu` when nothing in the spec or flags would help. A capacity blocker falls back like any other: the CPU keeps its table or compact set in host memory and takes the same `--slots`, `--compact`, `--spill` and `--frontier`. So does a buffer that fills mid-search, such as a compact set without `--spill`. In `--json` the report's `gpu_ineligible` holds the blocker, as the one entry of `blockers`, with the backend and the outcome; it is `null` for a check that ran on its GPU or was asked for the CPU:
+Under the default backend the check then runs on the CPU, with one `note:` line on stderr that gives the blocker's reason. Under `--gpu` it stops with exit 1 and that reason, and prints the blocker's hint on a separate `hint:` line, which is `run with --cpu` when nothing in the spec or flags would help. A capacity blocker falls back like any other: the CPU keeps its table or compact set in host memory and takes the same `--slots`, `--compact`, `--spill` and `--frontier`. So does a buffer that fills mid-search, such as a compact set without `--spill`. In `--json` the report's `gpu_ineligible` holds the blocker, as the one entry of `blockers`, with the backend and the outcome; it is `null` for a check that ran on its GPU or was asked for the CPU.
+
+A GPU run can also meet a failure that it cannot name as TLC would: the ordered walk passes its state limit, its buffers do not fit, or the record of the failing step cannot carry what TLC reports. The CPU then settles the check, under `--gpu` as well. `outcome` is `cpu_settled`, `backend` in `gpu_ineligible` names the GPU that searched, and the report's own `backend` is `cpu`. `settle_with` in `src/device/result.rs` and `settle_walks` in `src/device/sim.rs` return such a run as `DeviceStop::Unsettled`. Its `Sighting` says whether the failure is certain: a CPU search that passes after a certain one contradicts the GPU, and the check stops as a fault. It is only possible for a value past the compiled encoding, a failure beside a full buffer or one met on a random walk.
 
 ```json
 "gpu_ineligible": {
@@ -329,7 +331,7 @@ Under the default backend the check then runs on the CPU, with one `note:` line 
 }
 ```
 
-`outcome` is `cpu_fallback` or `refused`, and `subject.kind` is `variable`, `operator`, `property`, `flag` or `env`. `subject` and `location` are `null` when a blocker has none. The report's `notes` also carry one line per fallback, as before.
+`outcome` is `cpu_fallback`, `cpu_settled` or `refused`, and `subject.kind` is `variable`, `operator`, `property`, `flag` or `env`. `subject` and `location` are `null` when a blocker has none. The report's `notes` also carry one line per fallback, as before.
 
 ## Model libraries
 

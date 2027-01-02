@@ -41,7 +41,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop, Verdict};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -497,7 +497,7 @@ impl Output {
     /// Ends the live reports, so nothing they show comes after the answer begins
     fn end_progress(&mut self) {
         let note = (!self.json && !self.quiet && self.tlc.is_none())
-            .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
+            .then(|| self.decline.as_ref().filter(|d| d.went_to_cpu()))
             .flatten()
             .map(|d| d.note());
         match (self.progress.take(), note) {
@@ -716,6 +716,19 @@ impl Completion {
     }
     pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
         Self::Answer(Answer::Settled(Box::new(report)), Box::default())
+    }
+    /// Whether this is the answer that the model passes
+    pub(crate) fn passed(&self) -> bool {
+        match self {
+            Self::Answer(answer, _) => *answer.verdict() == Verdict::Passed,
+            Self::Paused(_)
+            | Self::RunnerFault(_)
+            | Self::NoCargo
+            | Self::Overflow(_)
+            | Self::Encoding { .. }
+            | Self::RunnerEncoding { .. }
+            | Self::Declined(_) => false,
+        }
     }
     /// The stop of a check whose only engine is the compiler, which declined it for `why`
     pub(crate) fn declined(why: String) -> Self {

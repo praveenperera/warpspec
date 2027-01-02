@@ -23,8 +23,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use device::{
-    DeviceExit, DeviceStop, Disagreement, Evidence, WalkDecline, WalkMismatch, WalkRequest,
-    settle_walks,
+    DeviceExit, DeviceStop, Disagreement, Evidence, Sighting, WalkDecline, WalkMismatch,
+    WalkRequest, settle_walks,
 };
 use harness::json;
 use runner::jit::JitRun;
@@ -835,8 +835,12 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
             });
         }
         let stop = stop.expect("a declined behavior");
-        assert!(matches!(stop, DeviceStop::Walk(w) if w == why), "{stop:?}");
-        assert!(stop.decline_blocker().is_some());
+        let DeviceStop::Unsettled(left) = stop else {
+            panic!("{stop:?}")
+        };
+        // another draw passes the fault by
+        assert_eq!(left.sighting, Sighting::Possible);
+        assert_eq!(left.why.reason, why.to_string());
     }
 }
 
@@ -1115,30 +1119,17 @@ fn the_gpu_walks_past_one_chunk() {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn the_gpu_declines_a_fault_among_choices_and_automatic_mode_retries_on_the_cpu() {
+fn the_cpu_settles_a_fault_among_choices_the_gpu_walks_met() {
     with_case(CHOICE, NEXT, ask(WalkKind::Simulate, 5, 5, 7), |case| {
         let stop = on_gpu(case).expect_err("an unjudged step settled");
         assert!(
-            matches!(stop, DeviceStop::Walk(WalkDecline::ChoiceFault)),
+            matches!(&stop, DeviceStop::Unsettled(left)
+                if left.why.reason == WalkDecline::ChoiceFault.to_string()),
             "{stop:?}"
         );
         None
     });
     let cache = tempfile::tempdir().unwrap();
-    let forced = check(
-        CHOICE,
-        NEXT,
-        &[&WALK[..], &["--gpu"]].concat(),
-        &[],
-        cache.path(),
-    );
-    let r = json(&forced);
-    assert_eq!(
-        (forced.status.code(), &r["result"]),
-        (Some(1), &json!("stopped"))
-    );
-    assert_eq!(r["simulation"], Value::Null, "{r}");
-    let auto = check(CHOICE, NEXT, &WALK, &[], cache.path());
     let cpu = check(
         CHOICE,
         NEXT,
@@ -1146,8 +1137,19 @@ fn the_gpu_declines_a_fault_among_choices_and_automatic_mode_retries_on_the_cpu(
         &[],
         cache.path(),
     );
-    assert_eq!(answer(&auto), answer(&cpu));
-    assert_eq!(json(&auto)["backend"], "cpu");
+    for choice in [&["--gpu"][..], &[]] {
+        let got = check(
+            CHOICE,
+            NEXT,
+            &[&WALK[..], choice].concat(),
+            &[],
+            cache.path(),
+        );
+        assert_eq!(answer(&got), answer(&cpu), "{choice:?}");
+        let r = json(&got);
+        assert_eq!(r["backend"], "cpu", "{r}");
+        assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_settled", "{r}");
+    }
 }
 
 /// Files under `area` of the cache at `root`

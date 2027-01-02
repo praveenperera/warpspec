@@ -25,7 +25,7 @@ use warpspec_lir::gpu::step_rule_blocker;
 use warpspec_lir::meta::InitRow;
 use warpspec_trace::{Build, Candidate, Expand};
 
-use super::result::{Failure, TraceExpandError, expand_stop, fault, invariant};
+use super::result::{Failure, Sighting, TraceExpandError, expand_stop, fault, invariant};
 use super::{DeviceExit, DeviceRequest, DeviceStop, Disagreement, Evidence, Metadata, Mismatch};
 
 /// Why a GPU's walks give no answer where the CPU may still give one
@@ -256,7 +256,8 @@ where
     check_totals(&options, &out)?;
     let (end, untried) = match out.failed {
         None => (WalkEnd::Completed, 0),
-        Some(failed) => failure(request, &options, device, &failed, open)?,
+        Some(failed) => failure(request, &options, device, &failed, open)
+            .map_err(|stop| stop.after_failure(Sighting::Possible))?,
     };
     stats.generated = [out.totals.generated, untried]
         .into_iter()

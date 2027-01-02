@@ -43,6 +43,20 @@ fn json_of(cmd: &mut Command, expected: i32) -> Value {
     v
 }
 
+/// The CPU's report of a check whose GPU search met a failure it cannot settle
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn settled_on_cpu(cmd: &mut Command, expected: i32, blocker: &str) -> Value {
+    let v = json_of(cmd, expected);
+    assert_eq!(v["backend"], "cpu", "{v}");
+    let gpu = &v["gpu_ineligible"];
+    assert_eq!(
+        json!([gpu["backend"], gpu["outcome"], gpu["blockers"][0]["kind"]]),
+        json!(["metal", "cpu_settled", blocker]),
+        "{v}"
+    );
+    v
+}
+
 fn write(dir: &Path, name: &str, tla: &str, cfg: &str) -> PathBuf {
     let spec = dir.join(format!("{name}.tla"));
     fs::write(&spec, tla).unwrap();
@@ -102,7 +116,7 @@ mod metal {
         Admission, BfsExit, Candidate, EngineStop, ExitClaim, InitFault, InitialCheck, SearchExit,
         Stop as ClaimStop,
     };
-    use warpspec_abi::{CapacityKind, InvFailure, SiteRef};
+    use warpspec_abi::{CapacityKind, InvFailure};
     use warpspec_gen::pipeline::CompiledPackage;
     use warpspec_gpu::LevelStop;
     use warpspec_lir::{Dialect, RunnableGpu, meta::InitCutoff};
@@ -894,9 +908,7 @@ Inv == h = 0
 
     /// Successor `ViewEvalError`: `VIEW` succeeds on `Init` and depths 1..3, then raises on
     /// successor `x = 4`. Metal's search stops at the erroring level, its ordered trace walk
-    /// declines cleanly (`SiteRef::Generated`) under forced `--gpu` without a wrong verdict,
-    /// and automatic GPU-enabled checking falls back cleanly to match TLC's exit 75, counts,
-    /// and trace
+    /// cannot name the error, and the CPU settles the check on TLC's exit 75, counts and trace
     #[test]
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn view_successor_eval_error_matches_tlc() {
@@ -912,18 +924,12 @@ Inv == h = 0
         assert_eq!(searched.totals.distinct, 4);
 
         let stop = settle(&art, &[], &growing(64)).unwrap_err();
-        assert!(
-            matches!(
-                stop,
-                device::DeviceStop::Evidence(device::Evidence::OrderedRecord(
-                    warpspec_gpu::trace::OrderedRecordError::Site {
-                        site: SiteRef::Generated,
-                        ..
-                    }
-                ))
-            ),
-            "{stop:?}"
-        );
+        let device::DeviceStop::Unsettled(left) = stop else {
+            panic!("{stop:?}")
+        };
+        // the record has the trap's bit for an error or for a value past the encoding
+        assert_eq!(left.sighting, device::Sighting::Possible);
+        assert_eq!(left.why.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
 
         let dir = tempfile::tempdir().unwrap();
         let spec = write(
@@ -932,20 +938,8 @@ Inv == h = 0
             VIEW_EVAL_ERROR_SUCC,
             VIEW_EVAL_ERROR_SUCC_CFG,
         );
-        // Forced --gpu stops cleanly with no bogus answer
-        let forced = json_of(&mut cli(&spec, dir.path()), 1);
-        assert_eq!(forced["result"], "stopped", "{forced}");
-        assert!(forced["violation"].is_null(), "{forced}");
-        assert!(forced["stats"].is_null(), "{forced}");
-        assert!(forced["trace"].is_null(), "{forced}");
-        assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
-        assert_eq!(
-            forced["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-            "{forced}"
-        );
-
-        // Auto mode (with GPU enabled and tier 0 off so the GPU path is tried first) falls back
-        // cleanly and matches TLC's exit 75, counts, and trace
+        // --gpu and the default backend (tier 0 off, so the GPU goes first) both settle on TLC's
+        // exit 75, counts and trace
         let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         auto.arg("check")
             .arg(&spec)
@@ -954,34 +948,31 @@ Inv == h = 0
             .env("WARPSPEC_TIER0", "off")
             .env_remove("WARPSPEC_NO_GPU")
             .env_remove("WARPSPEC_ARCH")
-            .env_remove("WARPSPEC_CUDA_BACKEND")
-            .env_remove("WARPSPEC_CACHE_MAX");
-        let v = json_of(&mut auto, 75);
-        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-        assert_eq!(
-            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-            "{v}"
-        );
-        assert_eq!(v["result"], "error", "{v}");
-        assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
-        assert_eq!(v["error"]["action"], "Next", "{v}");
-        assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
-        let trace: Vec<Value> = v["trace"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["vars"].clone())
-            .collect();
-        assert_eq!(
-            trace,
-            [
-                json!({"steps": 0, "x": 0}),
-                json!({"steps": 1, "x": 1}),
-                json!({"steps": 2, "x": 2}),
-                json!({"steps": 3, "x": 3}),
-            ],
-            "{v}"
-        );
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CUDA_BACKEND");
+        for cmd in [&mut cli(&spec, dir.path()), &mut auto] {
+            let v = settled_on_cpu(cmd, 75, "unsupported_construct");
+            assert_eq!(v["result"], "error", "{v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+            assert_eq!(v["error"]["action"], "Next", "{v}");
+            assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
+            let trace: Vec<Value> = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["vars"].clone())
+                .collect();
+            assert_eq!(
+                trace,
+                [
+                    json!({"steps": 0, "x": 0}),
+                    json!({"steps": 1, "x": 1}),
+                    json!({"steps": 2, "x": 2}),
+                    json!({"steps": 3, "x": 3}),
+                ],
+                "{v}"
+            );
+        }
     }
 
     /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps

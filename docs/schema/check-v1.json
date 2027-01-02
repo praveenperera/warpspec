@@ -699,7 +699,10 @@
       "required": ["backend", "outcome", "blockers"],
       "properties": {
         "backend": { "enum": ["metal", "cuda"] },
-        "outcome": { "enum": ["cpu_fallback", "refused"] },
+        "outcome": {
+          "enum": ["cpu_fallback", "cpu_settled", "refused"],
+          "description": "cpu_fallback: the GPU could not check the model; cpu_settled: the GPU searched and met a failure, which the CPU settled; refused: --gpu stopped"
+        },
         "blockers": {
           "type": "array",
           "items": {

@@ -271,7 +271,7 @@ fn envelope<'a>(
     }
     kind.carry(output, &mut out);
     if let Some(r) = &output.request {
-        if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {
+        if let Some(decline) = output.decline.as_ref().filter(|d| d.went_to_cpu()) {
             note(&mut out, decline.note());
         }
         if let Some(Started { path, at, by }) = &output.path {
