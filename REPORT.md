@@ -1,5 +1,62 @@
-WORKING
-Mode:       1 "permissionMode":"auto"
+READY: c20785814f07f5ce7d4dcce6e206cabbfb506b69
+Mode:       1 "permissionMode":"auto" 
+
+# Current state
+
+`READY` names the tip that may be merged now. It contains `cloud/jit-comparisons` up to `a7e7521c` (one merge commit, `4a8edf65`, made
+because the review asked for it) and nothing else from other branches.
+
+## What this tip closes
+| Part | Result |
+| --- | --- |
+| Functions built a key at a time, functions of varying domain | pack in registers on the CPU and the GPU. 44 of the brief's 168 configs eligible (0 at the base) |
+| Registers after the search | all 4 configs of the brief and 22 of the 28 new ones found in the repository are eligible |
+| A wrong comparison that came with `cloud/jit-comparisons` | two record sets with different field names answered FALSE before their shared fields were compared. TLC fails on `K0x0`. Fixed in `3007fc7a` (`specialize/value/compare.rs`), named here because that file's rule belongs to that branch |
+
+**Registers, how it is decided.** The LIR verifier refuses a register call in any module that does not declare a runtime (`meta.runtime`),
+so a GPU package without one cannot have set a register, and the finalizers read startup's. `startup_registers` in `src/dispatch.rs`
+supplies them after a CPU and a GPU search. `replays_registers` there decides which witnesses run an `Init` that reads a register, for both.
+
+**Still refused in the new register list**, each to be worked on after the interned values:
+| Config | Why |
+| --- | --- |
+| `FpMode`, `ModeSim` | `TLCGet("config").mode` in `Init` has no compiled form. The CPU `jit` refuses it too |
+| `JavaEffects` | `TLCSet("exit", FALSE)` in `Next` counts as a register write. Same on `jit` |
+| `RuntimeRegisterNegative` | `TLCSet(-1, 0)` must be TLC's error in `Next`. Same on `jit` |
+| `CdotConstraintLevel` | a level read inside an action composition. Same on `jit` |
+| `AliasCfgValued` | the finalizers read the seen states, which the GPU does not return. v0.4.0 stopped there without counts |
+| `ReadReg` | a name inside `tests/tlc.rs`, or not in the repository. Not found as a config |
+
+`CcBad`, `CcOk`, `F17`, `F18`, `X17nosub`, `X18eq`, `X18nosub`, `X18small` of the second list are not in this repository or in
+`tlaplus/Examples` under those names. I need their files to check them. Of the other 17, 2 are eligible at this tip.
+
+## In work, not in this tip
+Values of several kinds in one place (a number or a model value, records beside a model value, and so on) get a register form of their own,
+an index and one payload for each kind. It compiles. A first sweep with it gave 51 eligible configs of the 168 before its bounds are kept.
+Most of the remaining 124 configs wait for it, the 17 interned ones of the new list too.
+
+## Checks on this tip
+| Check | Result |
+| --- | --- |
+| All 43 test binaries of `warpspec-gen` | pass, except `pipeline_init::bitmask_filter_and_subset_folding_preserve_semantics_and_faults`, which fails at the base commit too. `perf_builtins` ran past 550 s beside other jobs and has no result |
+| Root tests `gpu_report`, `pruned_init`, `alias`, and those of `check` about registers, GPU, interned values, POSTCONDITION and finalizers | pass |
+| `cargo fmt --check`, `check-arch`, `check-internal-ids` | pass |
+| Not run | `warpspec-value`, `-interp`, `-intern`, `-lir`, `-ptx` suites on the merge, clippy on the merge, the other root suites, `soundness_audit`, NVRTC and Metal sweeps, CPU timing |
+
+Three test expectations changed with the merge, because TLC's answer is now given or the reason for a stop changed: `SymOtherType`
+(TLC's 3/13/2, was declined), `InternActionBadDom` (TLC's exit 75, was a stop), `ProductSymmetry` (answered on the GPU, was declined).
+`ViewUnlikeInOneBranch`, `SymmetryViewOmitted`, `SymScalars`, `SymEqualFunctions` and `SymEqualTuples` still stop and expect the new reason.
+`GpuReportBlocked.tla` had a value that now packs, so it uses one that does not.
+
+## Failing at the base commit already
+`crates/ptx` `trace_sim::fixture_boundary_mask_high_bits`; `crates/gen` `pipeline_init::bitmask_filter_and_subset_folding_preserve_semantics_and_faults`;
+`crates/lir/tests/lazy_union.rs` `lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness`.
+
+## Other notes
+- No GPU is in this machine. Nothing here ran on one.
+- `/arms.py` in this container is a stray file of mine. Removing it was refused, so it stays.
+
+# Earlier notes
 
 A second session continues from here. Its setup: clone, fetch and push work, Rust 1.100.1, TLC built from tlaplus `faafd1753` (Ant 1.10.15,
 Java 21), CommunityModules checksum matches, WarpSpec v0.4.0 runs, `tlaplus/Examples` at `286420be1`, 60 GB free. The design is in `DESIGN.md` beside this file. The work goes on with it, since nobody is there to review it.
