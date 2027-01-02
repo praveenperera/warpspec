@@ -12,7 +12,7 @@ use super::super::env::{
 use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use super::Demand;
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
-use crate::pipeline::types::{DeclineReason, TrapReason};
+use crate::pipeline::types::DeclineReason;
 
 /// A form whose value is that of the arm or body it enters, under the same demand
 pub(super) enum Entered<'a> {
