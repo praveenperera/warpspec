@@ -127,7 +127,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             self.vars.recursion.recursive_function(e.id()),
             binds
                 .iter()
-                .map(|b| self.class(&b.set, frames, depth).reduces() == Some(true)),
+                .map(|b| self.class(&b.set, frames, depth).computed()),
         )
         .builds(self.vars.target)
     }
@@ -213,7 +213,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         (false, SetClass::Enumerated | SetClass::Lazy(_)) => FuncKind::Lazy,
                         (true, SetClass::Lazy(_))
                         | (false, SetClass::Reduced)
-                        | (_, SetClass::Unknown) => FuncKind::Unknown,
+                        | (_, SetClass::NoSet | SetClass::Unknown) => FuncKind::Unknown,
                     },
                     _ if built => FuncKind::Listed,
                     _ => FuncKind::Lazy,
@@ -445,7 +445,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::FuncSet(d, _) => match self.class(d, frames, next) {
                 SetClass::Enumerated => FuncKind::Listed,
                 SetClass::Interval => FuncKind::Interval,
-                SetClass::Reduced | SetClass::Lazy(_) | SetClass::Unknown => FuncKind::Built,
+                SetClass::Reduced | SetClass::Lazy(_) | SetClass::NoSet | SetClass::Unknown => {
+                    FuncKind::Built
+                }
             },
             ExprKind::RecordSet(_) => FuncKind::Record,
             ExprKind::Product(_) => FuncKind::Tuple,
