@@ -153,6 +153,21 @@ impl Tf {
         }
     }
 
+    /// The formula with its atoms renumbered through `st` and `sp`, its shape kept
+    #[cfg(feature = "frontend")]
+    pub(crate) fn renumbered(&self, st: &impl Fn(usize) -> usize, sp: &impl Fn(usize) -> usize) -> Tf {
+        let all = |xs: &[Tf]| xs.iter().map(|x| x.renumbered(st, sp)).collect();
+        match self {
+            Tf::Bool(b) => Tf::Bool(*b),
+            Tf::State(a, p) => Tf::State(st(*a), *p),
+            Tf::Step(a, p) => Tf::Step(sp(*a), *p),
+            Tf::And(xs) => Tf::And(all(xs)),
+            Tf::Or(xs) => Tf::Or(all(xs)),
+            Tf::Always(x) => Tf::Always(Box::new(x.renumbered(st, sp))),
+            Tf::Eventually(x) => Tf::Eventually(Box::new(x.renumbered(st, sp))),
+        }
+    }
+
     fn visit_atoms(&self, visit: &mut impl FnMut(Atom)) {
         match self {
             Tf::Bool(_) => {}

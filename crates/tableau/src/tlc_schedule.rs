@@ -17,11 +17,19 @@
 //! - a conjunction or disjunction of level at most 1, which TLC evaluates as one predicate
 //!   with its own short-circuit (`LNConj.eval`, `LNDisj.eval`). Each becomes a
 //!   [`Compound`], a derived state atom numbered after the model's own
+//!
+//! The same holds for each body of a `[]<>` or `<>[]` part (`OrderOfSolution.checkState` and
+//! `checkAction`). `LNDisj.toDNF` joins every `[]<>` disjunct of a disjunction into one
+//! `[]<>` of their disjunction, its last disjunct. A body over states alone is a
+//! [`Compound`], one that reads a step a joined step atom numbered after the model's own
 
-mod dnf;
+pub(crate) mod dnf;
+
+use std::collections::BTreeSet;
 
 use crate::gba::{MAX_NODES, R};
 use crate::tf::{Tf, push_uniq};
+use dnf::{Owned, Pem};
 
 /// One fairness constraint of the SPECIFICATION: strong or weak, its `ENABLED <<A>>_v` state
 /// atom and its `<<A>>_v` step atom
@@ -35,9 +43,11 @@ pub struct Fair {
 /// One entry of TLC's `OrderOfSolution.checkAction`, evaluated per `(s0, s1)` step
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionCheck {
-    /// A state predicate evaluated on `s0` (from `<>[]P`, `SF`'s `~ENABLED`, etc.)
+    /// A state predicate or [`Compound`] evaluated on `s0` (from `<>[]P`, `SF`'s `~ENABLED`,
+    /// etc.)
     State(usize),
-    /// An action predicate evaluated on `(s0, s1)` (from `[]<>A`, `<>[]A`, `SF`'s `<<A>>_v`)
+    /// An action predicate or joined one ([`Schedule::joined`]) evaluated on `(s0, s1)` (from
+    /// `[]<>A`, `<>[]A`, `SF`'s `<<A>>_v`)
     Step(usize),
     /// Weak fairness `WF_v(A)` = `~ENABLED <<A>>_v \/ <<A>>_v`: evaluates `enabled` on `s0`
     /// first and short-circuits (skipping `step`) when `enabled` is FALSE
@@ -77,6 +87,9 @@ pub struct Solution {
     pub action: Vec<u32>,
     pub action_checks: Vec<ActionCheck>,
     pub state: Vec<u32>,
+    /// The predicates `checkState` evaluates on `s0` in order, each a state atom or a
+    /// [`Compound`]
+    pub state_checks: Vec<usize>,
     pub init_nodes: usize,
     pub nodes: Vec<Vec<u32>>,
     /// Every particle of TLC's `TBGraph`, in its order, empty when the solution has no tableau
@@ -119,9 +132,94 @@ pub struct Schedule {
     pub solutions: Vec<Solution>,
     pub first_compound: usize,
     pub compounds: Vec<Compound>,
+    pub first_joined: usize,
+    /// Junctions of state and step atoms TLC evaluates as one `checkAction` entry, junction
+    /// `i` being step atom `first_joined + i`
+    pub joined: Vec<Tf>,
+}
+
+/// An atom of the model a check reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    State(usize),
+    Step(usize),
 }
 
 impl Schedule {
+    /// Whether state atom `k` is a [`Compound`]
+    pub fn is_compound(&self, k: usize) -> bool {
+        k >= self.first_compound && k - self.first_compound < self.compounds.len()
+    }
+
+    /// Whether some solution evaluates a junction of atoms as one check
+    pub fn joins(&self) -> bool {
+        !self.joined.is_empty()
+            || self.solutions.iter().any(|s| {
+                s.state_checks.iter().any(|&k| self.is_compound(k))
+                    || (s.action_checks.iter())
+                        .any(|c| matches!(*c, ActionCheck::State(k) if self.is_compound(k)))
+            })
+    }
+
+    /// The junction joined step atom `k` stands for
+    pub fn joined(&self, k: usize) -> Option<&Tf> {
+        self.joined.get(k.checked_sub(self.first_joined)?)
+    }
+
+    /// The value of state atom or compound `k`, reading the model's atoms in TLC's order
+    pub fn check_state<E>(
+        &self,
+        k: usize,
+        mut state: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        self.value(k, &mut state)
+    }
+
+    /// [`ActionCheck::evaluate`] for any entry of this schedule, reading the model's atoms in
+    /// TLC's order
+    pub fn check_action<E>(
+        &self,
+        check: ActionCheck,
+        mut read: impl FnMut(Read) -> Result<bool, E>,
+    ) -> Result<Option<(usize, bool)>, E> {
+        fn body<E>(f: &Tf, read: &mut impl FnMut(Read) -> Result<bool, E>) -> Result<bool, E> {
+            match f {
+                Tf::Bool(b) => Ok(*b),
+                Tf::State(k, p) => Ok(read(Read::State(*k))? == *p),
+                Tf::Step(k, p) => Ok(read(Read::Step(*k))? == *p),
+                Tf::And(xs) | Tf::Or(xs) => {
+                    let and = matches!(f, Tf::And(_));
+                    for x in xs {
+                        if body(x, read)? != and {
+                            return Ok(!and);
+                        }
+                    }
+                    Ok(and)
+                }
+                Tf::Always(_) | Tf::Eventually(_) => {
+                    unreachable!("a temporal operator in an action check")
+                }
+            }
+        }
+        match check {
+            ActionCheck::State(k) => {
+                self.value(k, &mut |k| read(Read::State(k)))?;
+                Ok(None)
+            }
+            ActionCheck::Step(k) => Ok(Some((
+                k,
+                match self.joined(k) {
+                    Some(f) => body(f, &mut read)?,
+                    None => read(Read::Step(k))?,
+                },
+            ))),
+            ActionCheck::Wf { enabled, step } => Ok(Some((
+                step,
+                read(Read::State(enabled))? && read(Read::Step(step))?,
+            ))),
+        }
+    }
+
     /// `TBGraphNode.isConsistent`: tests particle `p`'s predicates in order, including the
     /// short circuits inside compound predicates, and fails a blocked particle once they hold
     pub fn consistent<E>(
@@ -151,8 +249,16 @@ impl Schedule {
         lit: u32,
         state: &mut impl FnMut(usize) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        let atom = (lit >> 1) as usize;
-        let value = if atom < self.first_compound {
+        let value = self.value((lit >> 1) as usize, state)?;
+        Ok(value == (lit & 1 != 0))
+    }
+
+    fn value<E>(
+        &self,
+        atom: usize,
+        state: &mut impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        Ok(if atom < self.first_compound {
             state(atom)?
         } else {
             let c = self.compounds[atom - self.first_compound];
@@ -162,17 +268,16 @@ impl Schedule {
             } else {
                 left
             }
-        };
-        Ok(value == (lit & 1 != 0))
+        })
     }
 }
 
-/// DNF expansion of `f` (`LNConj.toDNF` / `LNDisj.toDNF`), keeping operand order, the first
+/// Plain DNF expansion of `f` for the automata, keeping operand order, the first
 /// conjunct's disjuncts varying slowest, with a cap so pathological formulas fail cleanly
 /// instead of exhausting memory. `tick` is called at each node and each disjunct it builds,
 /// which a caller with a deadline stops the expansion through by returning its error
 pub fn to_dnf(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Vec<Tf>>> {
-    let too_many = || format!("liveness DNF has more than {MAX_NODES} disjuncts");
+    let too_many = dnf::too_many;
     tick()?;
     match f {
         Tf::Bool(false) => Ok(Vec::new()),
@@ -539,12 +644,12 @@ impl Compounds {
     }
 }
 
-/// Builds TLC's `OrderOfSolution[]` schedule (`Liveness.processLiveness`) for the checks
-/// `checks_tf` over `state_atoms` state atoms, grouping DNF disjuncts by their tableau
-/// formula; the SPECIFICATION's `fair` constraints precede each solution's own atoms. `tick` is
-/// called through each DNF expansion and each particle tableau, which a caller with a deadline
-/// stops the build through by returning its error. `step_guards` pairs each weak fairness
-/// action with the ENABLED predicate that precedes it in the same action check
+/// Builds TLC's `OrderOfSolution[]` schedule (`Liveness.processLiveness`) for the disjunction
+/// of the checks `checks_tf` under the SPECIFICATION's `fair` constraints, over `state_atoms`
+/// state atoms, grouping DNF disjuncts by their tableau formula. `tick` is called through each
+/// DNF expansion and each particle tableau, which a caller with a deadline stops the build
+/// through by returning its error. `step_guards` pairs each weak fairness action with the
+/// ENABLED predicate that precedes it in the same action check
 pub fn build_solutions(
     fair: &[Fair],
     checks_tf: &[Tf],
@@ -552,186 +657,216 @@ pub fn build_solutions(
     state_atoms: usize,
     tick: &mut dyn FnMut() -> R<()>,
 ) -> R<Schedule> {
-    #[derive(Default)]
-    struct Pem {
-        ae_action: Vec<u32>,
-        ae_state: Vec<u32>,
-        ea_action: Vec<u32>,
-        /// Whether the disjunct has a `[]<>` or `<>[]` part, which reads no atom when its body
-        /// is a constant, so the lists above cannot tell
-        cyclic: bool,
-        tfs: Vec<Tf>,
-        check: usize,
+    let checks = checks_tf
+        .iter()
+        .enumerate()
+        .map(|(i, f)| Owned::of(f.clone().simplified(), i))
+        .collect();
+    let spec = fair.iter().map(|f| fair_part(*f)).collect();
+    let mut guards = step_guards.to_vec();
+    for f in fair.iter().filter(|f| !f.strong) {
+        if guards.len() <= f.step {
+            guards.resize(f.step + 1, None);
+        }
+        guards[f.step] = Some(f.enabled);
     }
-    let mut tfbin: Vec<Option<Tf>> = Vec::new();
-    let mut pembin: Vec<Vec<Pem>> = Vec::new();
-    for (check, f) in checks_tf.iter().enumerate() {
-        for conj in to_dnf(f, tick)? {
-            let mut pem = Pem {
-                check,
-                ..Pem::default()
-            };
-            for c in conj {
-                match &c {
-                    Tf::Eventually(inner) if c.is_promise_free_pem() => {
-                        let Tf::Always(body) = &**inner else {
-                            unreachable!("<>[] checked above")
-                        };
-                        pem.cyclic = true;
-                        body.ordered_atoms(&mut pem.ea_action);
+    let groups = dnf::groups(&dnf::livespec(spec, checks), tick)?;
+    let mut steps = guards.len();
+    for f in checks_tf {
+        let (mut st, mut sp) = (BTreeSet::new(), BTreeSet::new());
+        f.atoms(&mut st, &mut sp);
+        steps = steps.max(sp.last().map_or(0, |k| k + 1));
+    }
+    steps = fair.iter().fold(steps, |n, f| n.max(f.step + 1));
+    Bins::new(guards, state_atoms, steps).schedule(&groups, tick)
+}
+
+pub(crate) fn fair_part(f: Fair) -> Owned {
+    Owned::of(Tf::fairness(f.strong, f.enabled, f.step), dnf::NO_ORIGIN)
+}
+
+/// The derived atoms of a schedule under construction
+pub(crate) struct Bins {
+    guards: Vec<Option<usize>>,
+    compounds: Compounds,
+    first_joined: usize,
+    joined: Vec<Tf>,
+}
+
+/// The bit a body's value is recorded in
+enum Body {
+    Constant(bool),
+    State(usize, bool),
+    Step(usize, bool),
+    Weak { enabled: usize, step: usize },
+}
+
+impl Bins {
+    pub(crate) fn new(guards: Vec<Option<usize>>, states: usize, steps: usize) -> Self {
+        Bins {
+            guards,
+            compounds: Compounds {
+                first: states,
+                list: Vec::new(),
+            },
+            first_joined: steps,
+            joined: Vec::new(),
+        }
+    }
+
+    fn guard(&self, step: usize) -> Option<usize> {
+        self.guards.get(step).copied().flatten()
+    }
+
+    /// The weak fairness pair `f` is: `~ENABLED \/ <<A>>_v` or its negation
+    fn weak(&self, f: &Tf) -> Option<(usize, usize)> {
+        match f {
+            Tf::Or(xs) | Tf::And(xs) => match xs.as_slice() {
+                [e, s] => self.pair(matches!(f, Tf::And(_)), e, s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn pair(&self, and: bool, e: &Tf, s: &Tf) -> Option<(usize, usize)> {
+        match (e, s) {
+            (Tf::State(e, pe), Tf::Step(s, ps))
+                if *pe == and && *ps != and && self.guard(*s) == Some(*e) =>
+            {
+                Some((*e, *s))
+            }
+            _ => None,
+        }
+    }
+
+    /// Requires every weak fairness step of `f` to follow its guard
+    fn paired(&self, f: &Tf) -> R<()> {
+        let unpaired = || Err("weak fairness action without its ENABLED guard".to_string());
+        match f {
+            Tf::Step(k, _) if self.guard(*k).is_some() => unpaired(),
+            Tf::And(xs) | Tf::Or(xs) => {
+                let and = matches!(f, Tf::And(_));
+                let mut i = 0;
+                while i < xs.len() {
+                    if i + 1 < xs.len() && self.pair(and, &xs[i], &xs[i + 1]).is_some() {
+                        i += 2;
+                    } else {
+                        self.paired(&xs[i])?;
+                        i += 1;
                     }
-                    Tf::Always(inner) if c.is_promise_free_pem() => {
-                        let Tf::Eventually(body) = &**inner else {
-                            unreachable!("[]<> checked above")
-                        };
-                        pem.cyclic = true;
-                        if body.has_step() {
-                            body.ordered_atoms(&mut pem.ae_action);
-                        } else {
-                            body.ordered_state_atoms(&mut pem.ae_state);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn body(&mut self, f: &Tf) -> R<Body> {
+        self.paired(f)?;
+        if let Some((enabled, step)) = self.weak(f) {
+            return Ok(Body::Weak { enabled, step });
+        }
+        let read = match dnf::read_part(f) {
+            Tf::Bool(b) => return Ok(Body::Constant(b)),
+            read => read,
+        };
+        Ok(match read {
+            Tf::State(k, p) => Body::State(k, p),
+            Tf::Step(k, p) => Body::Step(k, p),
+            read if read.has_step() => {
+                push_uniq(&mut self.joined, read.clone());
+                let i = self.joined.iter().position(|j| *j == read).unwrap_or(0);
+                Body::Step(self.first_joined + i, true)
+            }
+            read => {
+                let lit = self.compounds.lit(&PForm::make_binary(&read));
+                Body::State((lit >> 1) as usize, lit & 1 != 0)
+            }
+        })
+    }
+
+    /// The body `f` as the one literal an automaton reads
+    #[cfg(feature = "frontend")]
+    pub(crate) fn literal(&mut self, f: &Tf) -> R<Tf> {
+        let body = self.body(f)?;
+        Ok(match (body, f.clone().simplified()) {
+            (_, Tf::Bool(b)) | (Body::Constant(b), _) => Tf::Bool(b),
+            (Body::State(k, p), _) => Tf::State(k, p),
+            (Body::Step(k, p), _) => Tf::Step(k, p),
+            (Body::Weak { .. }, f) => f,
+        })
+    }
+
+    /// The schedule of `groups`, each disjunct's origins the checks it is of
+    pub(crate) fn schedule(
+        mut self,
+        groups: &[Vec<Pem>],
+        tick: &mut dyn FnMut() -> R<()>,
+    ) -> R<Schedule> {
+        let mut solutions = Vec::with_capacity(groups.len());
+        for pems in groups {
+            let (mut action, mut action_checks) = (Vec::new(), Vec::new());
+            let (mut state, mut state_checks) = (Vec::new(), Vec::new());
+            let mut safety_checks = Vec::new();
+            let (mut seen_action, mut seen_state) = (BTreeSet::new(), BTreeSet::new());
+            for pem in pems {
+                tick()?;
+                for b in pem.actions() {
+                    tick()?;
+                    if !seen_action.insert(b) {
+                        continue;
+                    }
+                    dnf::read_part(b).ordered_atoms(&mut action);
+                    match self.body(b)? {
+                        Body::Constant(_) => {}
+                        Body::State(k, _) => push_uniq(&mut action_checks, ActionCheck::State(k)),
+                        Body::Step(k, _) => push_uniq(&mut action_checks, ActionCheck::Step(k)),
+                        Body::Weak { enabled, step } => {
+                            push_uniq(&mut action_checks, ActionCheck::Wf { enabled, step });
                         }
                     }
-                    _ => pem.tfs.push(c),
                 }
-            }
-            let tf = match pem.tfs.len() {
-                // with no fairness and no part at all the disjunct is TRUE itself, which TLC
-                // classifies as a tableau formula like any other (`classifyExpr`), so its
-                // tableau reaches the empty accepting particle on the first expansion
-                0 if fair.is_empty() && !pem.cyclic => Some(Tf::Bool(true)),
-                0 => None,
-                1 => pem.tfs.pop(),
-                _ => Some(Tf::And(std::mem::take(&mut pem.tfs))),
-            };
-            let mut found = None;
-            for (j, t) in tfbin.iter().enumerate() {
-                tick()?;
-                if *t == tf {
-                    found = Some(j);
-                    break;
-                }
-            }
-            let idx = match found {
-                Some(j) => j,
-                None => {
-                    tfbin.push(tf);
-                    pembin.push(Vec::new());
-                    tfbin.len() - 1
-                }
-            };
-            pembin[idx].push(pem);
-        }
-    }
-    let mut compounds = Compounds {
-        first: state_atoms,
-        list: Vec::new(),
-    };
-    let mut solutions = Vec::with_capacity(tfbin.len());
-    for (tf, pems) in tfbin.into_iter().zip(pembin) {
-        let mut action = Vec::new();
-        let mut action_checks = Vec::new();
-        let mut state = Vec::new();
-        // SPECIFICATION's WF/SF fairness precedes the property conjuncts in TLC's livespec /\ ~prop
-        // each merge scans the atoms so far, so it ticks as the tableau's searches do
-        for f in fair {
-            tick()?;
-            push_uniq(&mut action, (f.enabled as u32) << 1);
-            push_uniq(&mut action, ((f.step as u32) << 1) | 1);
-            if !f.strong {
-                push_uniq(
-                    &mut action_checks,
-                    ActionCheck::Wf {
-                        enabled: f.enabled,
-                        step: f.step,
-                    },
-                );
-            }
-        }
-        // a weak pair remains adjacent under negation. Keep it together when merging
-        // disjuncts so no later pass needs to rewrite the order of a finished solution
-        let add_checks = |action_checks: &mut Vec<ActionCheck>,
-                          atoms: &[u32],
-                          tick: &mut dyn FnMut() -> R<()>|
-         -> R<()> {
-            let mut atoms = atoms.iter().copied().peekable();
-            while let Some(a) = atoms.next() {
-                tick()?;
-                let k = (a >> 1) as usize;
-                let check = if a & 1 != 0 {
-                    if step_guards.get(k).copied().flatten().is_some() {
-                        return Err("weak fairness action without its ENABLED guard".into());
+                for b in &pem.ae_state {
+                    tick()?;
+                    if !seen_state.insert(b) {
+                        continue;
                     }
-                    ActionCheck::Step(k)
-                } else if let Some(&next) = atoms.peek()
-                    && next & 1 != 0
-                    && let step = (next >> 1) as usize
-                    && step_guards.get(step) == Some(&Some(k))
-                {
-                    atoms.next();
-                    ActionCheck::Wf { enabled: k, step }
-                } else {
-                    ActionCheck::State(k)
-                };
-                push_uniq(action_checks, check);
+                    dnf::read_part(b).ordered_state_atoms(&mut state);
+                    if let Body::State(k, _) = self.body(b)? {
+                        push_uniq(&mut state_checks, k);
+                    }
+                }
+                if pem.is_empty() {
+                    safety_checks.extend(&pem.origins);
+                }
             }
-            Ok(())
-        };
-        // In TLC's DNF (`LNConj.toDNF`) + `addToBin(AEAction); addToBin(EAAction)`:
-        // PEM 0 takes every SF's first disjunct (`<>[]~ENABLED`, in EAAction), so order is:
-        // WFs -> pems[0].ae_action -> SFs' ENABLED -> pems[0].ea_action -> pems[1..] -> SFs' steps (rightmost first)
-        if let Some(first) = pems.first() {
-            add_checks(&mut action_checks, &first.ae_action, tick)?;
+            safety_checks.sort_unstable();
+            safety_checks.dedup();
+            let tn = match pems.first().and_then(|p| p.tf.as_ref()) {
+                Some(tf) => node_lits(&dnf::readable(tf), &mut self.compounds, tick)?,
+                None => TableauNodes::default(),
+            };
+            solutions.push(Solution {
+                action,
+                action_checks,
+                state,
+                state_checks,
+                init_nodes: tn.init_nodes,
+                nodes: tn.nodes,
+                particles: tn.particles,
+                init_particles: tn.init_particles,
+                safety_checks,
+            });
         }
-        for f in fair.iter().filter(|f| f.strong) {
-            tick()?;
-            push_uniq(&mut action_checks, ActionCheck::State(f.enabled));
-        }
-        if let Some(first) = pems.first() {
-            add_checks(&mut action_checks, &first.ea_action, tick)?;
-        }
-        for pem in pems.iter().skip(1) {
-            add_checks(&mut action_checks, &pem.ae_action, tick)?;
-            add_checks(&mut action_checks, &pem.ea_action, tick)?;
-        }
-        for f in fair.iter().rev().filter(|f| f.strong) {
-            tick()?;
-            push_uniq(&mut action_checks, ActionCheck::Step(f.step));
-        }
-        // fairness puts a `[]<>` part in every disjunct of `livespec /\ ~prop`
-        let mut safety_checks = Vec::new();
-        for p in pems.iter().filter(|p| fair.is_empty() && !p.cyclic) {
-            push_uniq(&mut safety_checks, p.check);
-        }
-        for pem in pems {
-            for a in pem.ae_action.into_iter().chain(pem.ea_action) {
-                tick()?;
-                push_uniq(&mut action, a);
-            }
-            for s in pem.ae_state {
-                tick()?;
-                push_uniq(&mut state, s);
-            }
-        }
-        let tn = match tf {
-            Some(tf) => node_lits(&tf, &mut compounds, tick)?,
-            None => TableauNodes::default(),
-        };
-        solutions.push(Solution {
-            action,
-            action_checks,
-            state,
-            init_nodes: tn.init_nodes,
-            nodes: tn.nodes,
-            particles: tn.particles,
-            init_particles: tn.init_particles,
-            safety_checks,
-        });
+        Ok(Schedule {
+            solutions,
+            first_compound: self.compounds.first,
+            compounds: self.compounds.list,
+            first_joined: self.first_joined,
+            joined: self.joined,
+        })
     }
-    Ok(Schedule {
-        solutions,
-        first_compound: compounds.first,
-        compounds: compounds.list,
-    })
 }
 
 /// Particle tableau extracted for one [`Solution`]

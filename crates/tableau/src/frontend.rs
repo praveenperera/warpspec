@@ -25,7 +25,8 @@ use warpspec_sema::level::{Level, LevelSemantics, MAX_UNFOLD_DEPTH};
 
 use crate::gba::{R, Tableau, tableau_with};
 use crate::tf::Tf;
-use crate::tlc_schedule::{Fair, Schedule, build_solutions};
+use crate::tlc_schedule::dnf::{self, Owned, Pem};
+use crate::tlc_schedule::{Bins, Fair, Schedule, fair_part};
 
 /// The name errors give the SPECIFICATION's own temporal conjuncts, in place of a PROPERTY's
 pub const SPECIFICATION: &str = "SPECIFICATION";
@@ -961,17 +962,21 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
     }
 }
 
-/// One liveness check: a disjunct of a temporal conjunct's negation, with the SPECIFICATION's
-/// assumptions, over the plan's numbering of atoms
+/// One liveness check: a disjunct of the negation of all temporal conjuncts, with the
+/// SPECIFICATION's assumptions, over the plan's numbering of atoms
 #[derive(Debug)]
 pub struct TemporalCheck {
-    /// The PROPERTY it is of
+    /// The first PROPERTY it is of
     pub property: String,
     pub formula: Tf,
+    /// Its automaton, which reads each junction body of a `[]<>` or `<>[]` part as the one
+    /// derived atom the schedule records
     pub tableau: Tableau,
     /// Whether TLC checks it without a tableau ([`Tf::tableau_free`]), over the graph's own
     /// nodes
     pub tableau_free: bool,
+    /// Whether TLC warns of a stuttering counterexample of the solution it is in
+    pub warns_on_stutter: bool,
     /// State atoms its tableau reads ([`Tf::tableau_atoms`]), ascending
     pub tableau_atoms: Vec<usize>,
     /// Its other state atoms, read when a state is expanded (`OrderOfSolution.checkState`)
@@ -1020,7 +1025,7 @@ pub struct PropertyPlan {
     pub step_order: Vec<usize>,
     /// The SPECIFICATION's fairness, renumbered; none without a check
     pub fair: Vec<Fair>,
-    /// Each check, in the cfg's order of their PROPERTIES and each one's disjuncts in order
+    /// Each check, in the order TLC searches its solutions and their disjuncts
     pub checks: Vec<TemporalCheck>,
     /// The PROPERTIES with a check that needs a tableau, in the cfg's order, which a
     /// SYMMETRY's liveness rules name
@@ -1030,7 +1035,7 @@ pub struct PropertyPlan {
     /// The state atoms the checks or the fairness read, ascending
     pub graph_state: Vec<usize>,
     /// TLC's evaluation schedule, whose compounds are state atoms numbered after
-    /// `state_order`
+    /// `state_order` and whose joined step atoms follow `step_order`
     pub schedule: Schedule,
     /// Source-state ENABLED guard for each weak fairness step
     pub step_guards: Vec<Option<usize>>,
@@ -1039,13 +1044,13 @@ pub struct PropertyPlan {
     pub tautology: bool,
 }
 
-/// Builds the checks of `input`'s temporal conjuncts: each disjunct of a conjunct's negation,
-/// with the SPECIFICATION's assumptions, becomes a check with its tableau, except one that
-/// reads no atom and whose tableau has no node, which no behavior can satisfy, without a
-/// fairness constraint whose atoms TLC would read for it. A conjunct that folds to FALSE is
-/// violated by every behavior the assumptions allow, so it is the only one checked. `tick` is
-/// called through each tableau's expansion and TLC's evaluation schedule ([`build_solutions`]),
-/// which a caller with a deadline stops through its error.
+/// Builds the checks of `input`'s temporal conjuncts: each disjunct of TLC's normal form of
+/// the SPECIFICATION's assumptions and the negation of all the conjuncts becomes a check with
+/// its tableau, except one that reads no atom and whose tableau has no node, which no behavior
+/// can satisfy, without a fairness constraint whose atoms TLC would read for it. A conjunct
+/// that folds to FALSE is violated by every behavior the assumptions allow, so it is the only
+/// one checked. `tick` is called through each tableau's expansion and TLC's evaluation
+/// schedule ([`crate::tlc_schedule`]), which a caller with a deadline stops through its error.
 ///
 /// TLC folds its whole liveness formula before it looks at any part's form
 /// (`Liveness.processLiveness`), so an action it takes nowhere is an error only in a part the
@@ -1054,7 +1059,6 @@ pub fn assemble<X, E>(
     input: &PlanInput<'_, X, E>,
     tick: &mut dyn FnMut() -> R<()>,
 ) -> Result<PropertyPlan, AssembleError> {
-    let mut checks_tf: Vec<(String, Tf)> = Vec::new();
     // the assumptions with the negations fold to FALSE where either of them does
     let tautology = !input.temporal.is_empty()
         && (Tf::and(input.assume.to_vec()) == Tf::Bool(false)
@@ -1070,24 +1074,41 @@ pub fn assemble<X, E>(
         .find(|(_, f)| f.neg() == Tf::Bool(true));
     let temporal = decided.map_or(input.temporal, std::slice::from_ref);
     if !tautology {
-        let assumed = input.assume.iter().any(Tf::has_illegal_step);
-        let refused = assumed.then_some(SPECIFICATION).or_else(|| {
-            temporal
-                .iter()
-                .find(|(_, f)| f.neg().has_illegal_step())
-                .map(|(name, _)| name.as_str())
-        });
+        let mut refused = None;
+        for f in input.assume {
+            if dnf::illegal_step(f, tick)? {
+                refused = Some(SPECIFICATION);
+                break;
+            }
+        }
+        for (name, f) in temporal {
+            if refused.is_none() && dnf::illegal_step(&f.neg(), tick)? {
+                refused = Some(name.as_str());
+            }
+        }
         if let Some(name) = refused {
             return Err(AssembleError::ActionForm(name.to_string()));
         }
     }
-    for (name, f) in temporal {
-        for d in f.neg().disjuncts() {
-            let mut all = input.assume.to_vec();
-            all.push(d);
-            let conj = Tf::and(all);
+    let assumed = || {
+        (input.assume.iter())
+            .map(|f| Owned::of(f.clone(), dnf::NO_ORIGIN))
+            .collect()
+    };
+    let negated = || {
+        (temporal.iter().enumerate())
+            .map(|(i, (_, f))| Owned::of(f.neg(), i))
+            .collect()
+    };
+    let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
+    let mut groups: Vec<Vec<Pem>> = Vec::new();
+    for group in dnf::group(dnf::pems(&dnf::livespec(assumed(), negated()), tick)?, tick)? {
+        let mut kept = Vec::with_capacity(group.len());
+        for pem in group {
             let (mut states, mut steps) = (BTreeSet::new(), BTreeSet::new());
-            conj.atoms(&mut states, &mut steps);
+            for f in pem.tf.iter().chain(pem.bodies()) {
+                f.atoms(&mut states, &mut steps);
+            }
             if steps
                 .iter()
                 .any(|&k| matches!(input.step_atoms[k].kind, AtomKind::Bare(_)))
@@ -1099,23 +1120,19 @@ pub fn assemble<X, E>(
             if input.fair.is_empty()
                 && states.is_empty()
                 && steps.is_empty()
-                && tableau_with(&conj, tick)?.nodes.is_empty()
+                && tableau_with(&pem.formula(Tf::clone), tick)?.nodes.is_empty()
             {
                 continue;
             }
-            checks_tf.push((name.clone(), conj));
+            used_st.extend(states);
+            used_sp.extend(steps);
+            kept.push(pem);
+        }
+        if !kept.is_empty() {
+            groups.push(kept);
         }
     }
-    // the atoms the plan reads: those of the checks, then the fairness where a check exists
-    let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
-    for (_, f) in &checks_tf {
-        f.atoms(&mut used_st, &mut used_sp);
-    }
-    let fair_src: &[Fair] = if checks_tf.is_empty() {
-        &[]
-    } else {
-        input.fair
-    };
+    let fair_src: &[Fair] = if groups.is_empty() { &[] } else { input.fair };
     for f in fair_src {
         used_st.insert(f.enabled);
         used_sp.insert(f.step);
@@ -1139,6 +1156,7 @@ pub fn assemble<X, E>(
     let st_re = renumber(&state_order, input.state_atoms);
     let sp_re = renumber(&step_order, input.step_atoms.len());
     let at = |re: &[Result<usize, bool>], k: usize| re[k].expect("a used atom is numbered");
+    let fold = |f: &Tf| f.renumbered(&|k| at(&st_re, k), &|k| at(&sp_re, k));
     let fair: Vec<Fair> = fair_src
         .iter()
         .map(|f| Fair {
@@ -1147,31 +1165,6 @@ pub fn assemble<X, E>(
             step: at(&sp_re, f.step),
         })
         .collect();
-    let mut checks = Vec::with_capacity(checks_tf.len());
-    let mut tableau_props: Vec<String> = Vec::new();
-    let mut tableau_atoms = BTreeSet::new();
-    let mut formulas = Vec::with_capacity(checks_tf.len());
-    for (name, f) in checks_tf {
-        let f = f.fold(&st_re, &sp_re);
-        let (mut c_st, mut c_sp, mut c_tab) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        f.atoms(&mut c_st, &mut c_sp);
-        f.tableau_atoms(&mut c_tab);
-        tableau_atoms.extend(&c_tab);
-        let tableau_free = f.tableau_free();
-        if !tableau_free && !tableau_props.contains(&name) {
-            tableau_props.push(name.clone());
-        }
-        checks.push(TemporalCheck {
-            tableau: tableau_with(&f, tick)?,
-            source_atoms: c_st.difference(&c_tab).copied().collect(),
-            tableau_atoms: c_tab.into_iter().collect(),
-            step_atoms: c_sp.into_iter().collect(),
-            tableau_free,
-            formula: f.clone(),
-            property: name,
-        });
-        formulas.push(f);
-    }
     // the negation of weak fairness still tests ENABLED before the step
     let mut step_guards = vec![None; step_order.len()];
     for &k in &step_order {
@@ -1181,9 +1174,85 @@ pub fn assemble<X, E>(
             step_guards[step] = Some(enabled);
         }
     }
-    let schedule = build_solutions(&fair, &formulas, &step_guards, state_order.len(), tick)?;
-    // the compounds are read by the tableau nodes alone
+    let mut bins = Bins::new(step_guards.clone(), state_order.len(), step_order.len());
+    let mut checks = Vec::new();
+    let mut with_tableau = BTreeSet::new();
+    let mut tableau_atoms = BTreeSet::new();
+    let mut scheduled = Vec::with_capacity(groups.len());
+    for group in groups {
+        let warns = !fair.is_empty() || dnf::warns_on_stutter(&group);
+        let mut solved = Vec::with_capacity(group.len());
+        for pem in group {
+            let mut pem = pem.map(&fold);
+            let f = pem.formula(Tf::clone);
+            let (mut c_st, mut c_sp, mut c_tab) =
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+            for part in pem.tf.iter().chain(pem.bodies()) {
+                part.atoms(&mut c_st, &mut c_sp);
+            }
+            if let Some(tf) = &pem.tf {
+                tf.atoms(&mut c_tab, &mut BTreeSet::new());
+            }
+            tableau_atoms.extend(&c_tab);
+            let tableau_free = f.tableau_free();
+            if !tableau_free {
+                with_tableau.extend(pem.origins.iter().copied());
+            }
+            let first = pem.origins.iter().min().copied().unwrap_or(0);
+            let mut failed = None;
+            let accepted = pem.formula(|b| {
+                bins.literal(b).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    Tf::Bool(false)
+                })
+            });
+            if let Some(e) = failed {
+                return Err(e.into());
+            }
+            pem.origins = vec![checks.len()];
+            checks.push(TemporalCheck {
+                tableau: tableau_with(&accepted, tick)?,
+                source_atoms: c_st.difference(&c_tab).copied().collect(),
+                tableau_atoms: c_tab.into_iter().collect(),
+                step_atoms: c_sp.into_iter().collect(),
+                tableau_free,
+                warns_on_stutter: warns,
+                formula: f,
+                property: temporal[first].0.clone(),
+            });
+            solved.push(pem);
+        }
+        scheduled.push(solved);
+    }
+    if !fair.is_empty() {
+        let mut spec = Vec::with_capacity(fair.len() + input.assume.len());
+        let mut pending = fair_src.iter().zip(&fair).peekable();
+        for f in input.assume {
+            let (mut states, mut steps) = (BTreeSet::new(), BTreeSet::new());
+            f.atoms(&mut states, &mut steps);
+            while let Some((src, f)) = pending.peek() {
+                let later = states.first().is_some_and(|&k| src.enabled < k)
+                    || steps.first().is_some_and(|&k| src.step < k);
+                if !later {
+                    break;
+                }
+                spec.push(fair_part(**f));
+                pending.next();
+            }
+            spec.push(Owned::of(fold(f), dnf::NO_ORIGIN));
+        }
+        spec.extend(pending.map(|(_, f)| fair_part(*f)));
+        let negated = (temporal.iter())
+            .map(|(_, f)| Owned::of(fold(&f.neg()), dnf::NO_ORIGIN))
+            .collect();
+        scheduled = dnf::groups(&dnf::livespec(spec, negated), tick)?;
+    }
+    let schedule = bins.schedule(&scheduled, tick)?;
     tableau_atoms.extend((0..schedule.compounds.len()).map(|i| schedule.first_compound + i));
+    let mut tableau_props: Vec<String> = Vec::new();
+    for i in with_tableau {
+        crate::tf::push_uniq(&mut tableau_props, temporal[i].0.clone());
+    }
     Ok(PropertyPlan {
         step_guards,
         graph_state: (graph_st.iter().map(|&k| at(&st_re, k)))

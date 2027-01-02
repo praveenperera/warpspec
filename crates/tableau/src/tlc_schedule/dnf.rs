@@ -9,12 +9,54 @@ pub(crate) fn too_many() -> String {
 }
 
 /// What `toDNF` returns. A conjunction of one disjunct keeps its operands' singleton
-/// disjunctions inside it, which an enclosing disjunction does not open
+/// disjunctions inside it, which an enclosing disjunction does not open. Each leaf carries
+/// the origins of the parts it was built from
 #[derive(Clone)]
 enum Dnf {
-    Leaf(Tf),
+    Leaf(Tf, Vec<usize>),
     Conj(Vec<Dnf>),
     Disj(Vec<Dnf>),
+}
+
+/// The origin of a part no check owns
+pub(crate) const NO_ORIGIN: usize = usize::MAX;
+
+/// A formula whose top-level junctions keep their parts' origins
+pub(crate) enum Owned {
+    Leaf(Tf, usize),
+    Conj(Vec<Owned>),
+    Disj(Vec<Owned>),
+}
+
+impl Owned {
+    /// `f` with every leaf of origin `origin`
+    pub fn of(f: Tf, origin: usize) -> Owned {
+        match f {
+            Tf::And(xs) => Owned::Conj(xs.into_iter().map(|x| Owned::of(x, origin)).collect()),
+            Tf::Or(xs) => Owned::Disj(xs.into_iter().map(|x| Owned::of(x, origin)).collect()),
+            f => Owned::Leaf(f, origin),
+        }
+    }
+
+    /// The simplified conjunction or disjunction of `xs`, which are simplified themselves
+    pub fn join(xs: Vec<Owned>, and: bool) -> Owned {
+        let mut out = Vec::with_capacity(xs.len());
+        for x in xs {
+            match x {
+                Owned::Leaf(Tf::Bool(b), _) if b == and => {}
+                Owned::Leaf(Tf::Bool(b), o) => return Owned::Leaf(Tf::Bool(b), o),
+                Owned::Conj(ys) if and => out.extend(ys),
+                Owned::Disj(ys) if !and => out.extend(ys),
+                x => out.push(x),
+            }
+        }
+        match out.len() {
+            0 => Owned::Leaf(Tf::Bool(and), NO_ORIGIN),
+            1 => out.pop().expect("one operand"),
+            _ if and => Owned::Conj(out),
+            _ => Owned::Disj(out),
+        }
+    }
 }
 
 fn ae_body(f: &Tf) -> Option<&Tf> {
@@ -78,19 +120,21 @@ fn flatten(f: Tf) -> Tf {
 }
 
 impl Dnf {
-    fn of(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Dnf> {
+    fn of(f: &Owned, tick: &mut dyn FnMut() -> R<()>) -> R<Dnf> {
         tick()?;
         match f {
-            Tf::Or(xs) => {
-                let (mut res, mut ae) = (Vec::new(), Vec::new());
-                let mut take = |d: Dnf| match &d {
-                    Dnf::Leaf(f) if let Some(body) = ae_body(f) => add_disj(&mut ae, body.clone()),
-                    _ => res.push(d),
-                };
+            Owned::Disj(xs) => {
+                let (mut res, mut ae, mut owners) = (Vec::new(), Vec::new(), Vec::new());
                 for x in xs {
-                    match Dnf::of(x, tick)? {
-                        Dnf::Disj(ds) => ds.into_iter().for_each(&mut take),
-                        d => take(d),
+                    for d in Dnf::of(x, tick)?.choices() {
+                        if let Dnf::Leaf(f, o) = &d
+                            && let Some(body) = ae_body(f)
+                        {
+                            add_disj(&mut ae, body.clone());
+                            owners.extend(o);
+                        } else {
+                            res.push(d);
+                        }
                     }
                     if res.len() > MAX_NODES {
                         return Err(too_many());
@@ -98,38 +142,22 @@ impl Dnf {
                 }
                 if !ae.is_empty() {
                     let body = junction(ae, Tf::Or);
-                    res.push(Dnf::Leaf(Tf::Always(Box::new(Tf::Eventually(Box::new(
-                        body,
-                    ))))));
+                    let all = Tf::Always(Box::new(Tf::Eventually(Box::new(body))));
+                    res.push(Dnf::Leaf(all, owners));
                 }
                 Ok(Dnf::Disj(res))
             }
-            Tf::And(xs) => {
-                let mut nes = Vec::with_capacity(xs.len());
-                let mut total = 1usize;
-                for x in xs {
-                    match Dnf::of(x, tick)? {
-                        Dnf::Conj(cs) => nes.extend(cs),
-                        d => {
-                            if let Dnf::Disj(ds) = &d {
-                                total = total.saturating_mul(ds.len());
-                                if total > MAX_NODES {
-                                    return Err(too_many());
-                                }
-                            }
-                            nes.push(d);
-                        }
-                    }
-                }
+            Owned::Conj(xs) => {
+                let (nes, total) = Dnf::factors(xs, tick)?;
                 if total == 1 {
                     return Ok(Dnf::Conj(nes));
                 }
+                if total > MAX_NODES {
+                    return Err(too_many());
+                }
                 let mut res: Vec<Vec<Dnf>> = vec![Vec::new()];
                 for d in nes {
-                    let choices = match d {
-                        Dnf::Disj(ds) => ds,
-                        d => vec![d],
-                    };
+                    let choices = d.choices();
                     let mut next = Vec::with_capacity(res.len() * choices.len());
                     for prefix in &res {
                         for c in &choices {
@@ -143,16 +171,60 @@ impl Dnf {
                 }
                 Ok(Dnf::Disj(res.into_iter().map(Dnf::Conj).collect()))
             }
-            f => Ok(Dnf::Leaf(f.clone())),
+            Owned::Leaf(f, o) => Ok(Dnf::Leaf(f.clone(), vec![*o])),
         }
     }
 
-    fn into_tf(self) -> Tf {
-        match self {
-            Dnf::Leaf(f) => f,
-            Dnf::Conj(xs) => Tf::And(xs.into_iter().map(Dnf::into_tf).collect()),
-            Dnf::Disj(xs) => Tf::Or(xs.into_iter().map(Dnf::into_tf).collect()),
+    /// The operands of a conjunction's product and how many disjuncts it has
+    fn factors(xs: &[Owned], tick: &mut dyn FnMut() -> R<()>) -> R<(Vec<Dnf>, usize)> {
+        let mut nes = Vec::with_capacity(xs.len());
+        let mut total = 1usize;
+        for x in xs {
+            match Dnf::of(x, tick)? {
+                Dnf::Conj(cs) => nes.extend(cs),
+                d => {
+                    if let Dnf::Disj(ds) = &d {
+                        total = total.saturating_mul(ds.len());
+                    }
+                    nes.push(d);
+                }
+            }
         }
+        Ok((nes, total))
+    }
+
+    fn choices(self) -> Vec<Dnf> {
+        match self {
+            Dnf::Disj(ds) => ds,
+            d => vec![d],
+        }
+    }
+
+    fn into_tf(self, origins: &mut Vec<usize>) -> Tf {
+        match self {
+            Dnf::Leaf(f, o) => {
+                origins.extend(o.into_iter().filter(|&o| o != NO_ORIGIN));
+                f
+            }
+            Dnf::Conj(xs) => Tf::And(xs.into_iter().map(|x| x.into_tf(origins)).collect()),
+            Dnf::Disj(xs) => Tf::Or(xs.into_iter().map(|x| x.into_tf(origins)).collect()),
+        }
+    }
+
+    fn into_pem(self) -> Pem {
+        let mut origins = Vec::new();
+        let mut pem = Pem::of(flatten(self.into_tf(&mut origins)));
+        pem.origins = origins;
+        pem
+    }
+
+    /// A conjunct of a product, where TRUE adds nothing
+    fn into_factor(self) -> Pem {
+        let mut pem = self.into_pem();
+        if pem.tf == Some(Tf::Bool(true)) {
+            pem.tf = None;
+        }
+        pem
     }
 }
 
@@ -165,6 +237,13 @@ pub(crate) struct Pem {
     pub ae_state: Vec<Tf>,
     pub ae_action: Vec<Tf>,
     pub tf: Option<Tf>,
+    pub origins: Vec<usize>,
+}
+
+fn conjoined(tfs: Vec<Tf>) -> Option<Tf> {
+    let mut out = Vec::with_capacity(tfs.len());
+    tfs.into_iter().for_each(|f| add_conj(&mut out, f));
+    (!out.is_empty()).then(|| junction(out, Tf::And))
 }
 
 impl Pem {
@@ -188,9 +267,7 @@ impl Pem {
                 tfs.push(c);
             }
         }
-        if !tfs.is_empty() {
-            pem.tf = Some(junction(tfs, Tf::And));
-        }
+        pem.tf = conjoined(tfs);
         pem
     }
 
@@ -198,52 +275,215 @@ impl Pem {
         self.ea_action.is_empty() && self.ae_state.is_empty() && self.ae_action.is_empty()
     }
 
-    /// The conjuncts again, as one formula
-    pub fn formula(&self) -> Tf {
-        let ae = |b: &Tf| Tf::always(Tf::eventually(b.clone()));
-        let mut parts: Vec<Tf> = self.tf.iter().cloned().collect();
-        parts.extend(self.ae_action.iter().map(ae));
-        parts.extend(self.ae_state.iter().map(ae));
-        parts.extend(
-            self.ea_action
-                .iter()
-                .map(|b| Tf::eventually(Tf::always(b.clone()))),
-        );
+    /// The bodies in the order `processLiveness` adds them to a solution's bins
+    pub fn actions(&self) -> impl Iterator<Item = &Tf> {
+        self.ae_action.iter().chain(&self.ea_action)
+    }
+
+    pub fn bodies(&self) -> impl Iterator<Item = &Tf> {
+        self.actions().chain(&self.ae_state)
+    }
+
+    /// The conjuncts again, as one formula, each body through `body`
+    pub fn formula(&self, mut body: impl FnMut(&Tf) -> Tf) -> Tf {
+        let mut parts: Vec<Tf> = self.tf.iter().cloned().map(Tf::simplified).collect();
+        for b in self.ae_action.iter().chain(&self.ae_state) {
+            parts.push(Tf::always(Tf::eventually(body(b))));
+        }
+        for b in &self.ea_action {
+            parts.push(Tf::eventually(Tf::always(body(b))));
+        }
         Tf::and(parts)
+    }
+
+    pub fn map(&self, f: &impl Fn(&Tf) -> Tf) -> Pem {
+        let all = |xs: &[Tf]| xs.iter().map(f).collect();
+        Pem {
+            ea_action: all(&self.ea_action),
+            ae_state: all(&self.ae_state),
+            ae_action: all(&self.ae_action),
+            tf: self.tf.as_ref().map(f),
+            origins: self.origins.clone(),
+        }
+    }
+
+    fn and(&self, next: &Pem) -> Pem {
+        let cat = |a: &[Tf], b: &[Tf]| [a, b].concat();
+        Pem {
+            ea_action: cat(&self.ea_action, &next.ea_action),
+            ae_state: cat(&self.ae_state, &next.ae_state),
+            ae_action: cat(&self.ae_action, &next.ae_action),
+            tf: conjoined(self.tf.iter().chain(&next.tf).cloned().collect()),
+            origins: [&self.origins[..], &next.origins[..]].concat(),
+        }
     }
 }
 
 /// The disjuncts of `f` in TLC's order, none for FALSE
-pub(crate) fn pems(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Pem>> {
+pub(crate) fn pems(f: &Owned, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Pem>> {
     let terms = match Dnf::of(f, tick)? {
-        Dnf::Leaf(Tf::Bool(false)) => Vec::new(),
+        Dnf::Leaf(Tf::Bool(false), _) => Vec::new(),
         Dnf::Disj(ds) => ds,
         d => vec![d],
     };
-    Ok(terms
-        .into_iter()
-        .map(|d| Pem::of(flatten(d.into_tf())))
-        .collect())
+    Ok(terms.into_iter().map(Dnf::into_pem).collect())
+}
+
+/// The index of the group of `tf` among `bins`, a new one where none has it
+fn bin_of<T: Default>(
+    bins: &mut Vec<(Option<Tf>, T)>,
+    tf: &Option<Tf>,
+    tick: &mut dyn FnMut() -> R<()>,
+) -> R<usize> {
+    for (j, (t, _)) in bins.iter().enumerate() {
+        tick()?;
+        if t == tf {
+            return Ok(j);
+        }
+    }
+    bins.push((tf.clone(), T::default()));
+    Ok(bins.len() - 1)
 }
 
 /// The disjuncts grouped by equal tableau formula, each group where its first disjunct was
 pub(crate) fn group(pems: Vec<Pem>, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Vec<Pem>>> {
-    let mut bins: Vec<Vec<Pem>> = Vec::new();
+    let mut bins: Vec<(Option<Tf>, Vec<Pem>)> = Vec::new();
     for pem in pems {
-        let mut found = None;
-        for (j, bin) in bins.iter().enumerate() {
-            tick()?;
-            if bin[0].tf == pem.tf {
-                found = Some(j);
-                break;
-            }
-        }
-        match found {
-            Some(j) => bins[j].push(pem),
-            None => bins.push(vec![pem]),
-        }
+        let j = bin_of(&mut bins, &pem.tf, tick)?;
+        bins[j].1.push(pem);
     }
-    Ok(bins)
+    Ok(bins.into_iter().map(|(_, b)| b).collect())
+}
+
+/// [`group`] of the disjuncts of `f`, leaving out of a product past [`MAX_NODES`] disjuncts
+/// those that add nothing to their group's bins, its first disjunct kept
+pub(crate) fn groups(f: &Owned, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Vec<Pem>>> {
+    let Owned::Conj(xs) = f else {
+        return group(pems(f, tick)?, tick);
+    };
+    tick()?;
+    let (nes, total) = Dnf::factors(xs, tick)?;
+    if total <= MAX_NODES {
+        let mut res = vec![Pem::default()];
+        for d in nes {
+            let choices: Vec<Pem> = d.choices().into_iter().map(Dnf::into_factor).collect();
+            let mut next = Vec::with_capacity(res.len() * choices.len());
+            for prefix in &res {
+                for c in &choices {
+                    tick()?;
+                    next.push(prefix.and(c));
+                }
+            }
+            res = next;
+        }
+        return group(res, tick);
+    }
+    let factors: Vec<Vec<Pem>> = nes
+        .into_iter()
+        .map(|d| d.choices().into_iter().map(Dnf::into_factor).collect())
+        .collect();
+    let mut walk = Pruned::new(factors, tick)?;
+    walk.from(0, &Pem::default(), tick)?;
+    Ok(walk.bins.into_iter().map(|(_, b)| b.kept).collect())
+}
+
+/// What the factors from one on can add
+#[derive(Default)]
+struct Suffix {
+    tfs: Vec<Option<Tf>>,
+    bodies: Vec<(bool, Tf)>,
+}
+
+#[derive(Default)]
+struct Bin {
+    kept: Vec<Pem>,
+    bodies: std::collections::BTreeSet<(bool, Tf)>,
+}
+
+/// The bodies of `pem`, each with whether it goes to `checkState`
+fn binned(pem: &Pem) -> impl Iterator<Item = (bool, Tf)> + '_ {
+    (pem.actions().map(|b| (false, b.clone()))).chain(pem.ae_state.iter().map(|b| (true, b.clone())))
+}
+
+/// A walk of a conjunction's product in `LNConj.toDNF`'s order that skips the subtrees
+/// adding nothing to any bin
+struct Pruned {
+    factors: Vec<Vec<Pem>>,
+    suffix: Vec<Suffix>,
+    bins: Vec<(Option<Tf>, Bin)>,
+}
+
+impl Pruned {
+    fn new(factors: Vec<Vec<Pem>>, tick: &mut dyn FnMut() -> R<()>) -> R<Self> {
+        let mut suffix = vec![Suffix {
+            tfs: vec![None],
+            bodies: Vec::new(),
+        }];
+        for choices in factors.iter().rev() {
+            let rest = suffix.last().expect("a suffix");
+            let mut own: Vec<Option<Tf>> = Vec::new();
+            let mut bodies = rest.bodies.clone();
+            for c in choices {
+                tick()?;
+                crate::tf::push_uniq(&mut own, c.tf.clone());
+                for b in binned(c) {
+                    crate::tf::push_uniq(&mut bodies, b);
+                }
+            }
+            let mut tfs = Vec::new();
+            for a in &own {
+                for b in &rest.tfs {
+                    tick()?;
+                    let tf = conjoined(a.iter().chain(b).cloned().collect());
+                    crate::tf::push_uniq(&mut tfs, tf);
+                    if tfs.len() > MAX_NODES {
+                        return Err(too_many());
+                    }
+                }
+            }
+            suffix.push(Suffix { tfs, bodies });
+        }
+        suffix.reverse();
+        Ok(Pruned {
+            factors,
+            suffix,
+            bins: Vec::new(),
+        })
+    }
+
+    fn settled(&self, at: usize, prefix: &Pem) -> bool {
+        let rest = &self.suffix[at];
+        rest.tfs.iter().all(|tf| {
+            let tf = conjoined(prefix.tf.iter().chain(tf).cloned().collect());
+            self.bins.iter().any(|(t, bin)| {
+                *t == tf
+                    && binned(prefix).all(|b| bin.bodies.contains(&b))
+                    && rest.bodies.iter().all(|b| bin.bodies.contains(b))
+            })
+        })
+    }
+
+    fn from(&mut self, at: usize, prefix: &Pem, tick: &mut dyn FnMut() -> R<()>) -> R<()> {
+        tick()?;
+        if at == self.factors.len() {
+            let j = bin_of(&mut self.bins, &prefix.tf, tick)?;
+            let bin = &mut self.bins[j].1;
+            let before = bin.bodies.len();
+            bin.bodies.extend(binned(prefix));
+            if bin.kept.is_empty() || bin.bodies.len() > before {
+                bin.kept.push(prefix.clone());
+            }
+            return Ok(());
+        }
+        if self.settled(at, prefix) {
+            return Ok(());
+        }
+        for i in 0..self.factors[at].len() {
+            let next = prefix.and(&self.factors[at][i]);
+            self.from(at + 1, &next, tick)?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether TLC's normal form of `f` puts an action in a tableau (`classifyExpr`'s
@@ -252,7 +492,7 @@ pub(crate) fn illegal_step(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<bool> {
     if !f.has_step() {
         return Ok(false);
     }
-    Ok(pems(f, tick)?
+    Ok(pems(&Owned::of(f.clone(), NO_ORIGIN), tick)?
         .iter()
         .any(|p| p.tf.as_ref().is_some_and(Tf::has_step)))
 }
@@ -300,6 +540,25 @@ fn fixed(g: Tf, b: bool) -> Tf {
     if b { Tf::Or(xs) } else { Tf::And(xs) }
 }
 
+/// The operands of the body `f` that `LNDisj.eval` reads before a constant decides it. Only
+/// the operands `LNDisj.toDNF` joins can be constants
+pub(crate) fn read_part(f: &Tf) -> Tf {
+    let Tf::Or(xs) = f else { return f.clone() };
+    let mut out = Vec::with_capacity(xs.len());
+    for x in xs {
+        match x {
+            Tf::Bool(false) => {}
+            Tf::Bool(true) => break,
+            x => out.push(x.clone()),
+        }
+    }
+    if out.is_empty() {
+        Tf::Bool(true)
+    } else {
+        junction(out, Tf::Or)
+    }
+}
+
 /// `OrderOfSolution.hasEmptyPEMAndBoxFreePromises` negated for the disjuncts of one solution
 pub(crate) fn warns_on_stutter(pems: &[Pem]) -> bool {
     fn has_box(f: &Tf) -> bool {
@@ -319,4 +578,37 @@ pub(crate) fn warns_on_stutter(pems: &[Pem]) -> bool {
         }
     }
     pems.iter().any(|p| !p.is_empty()) || pems.iter().any(|p| p.tf.as_ref().is_some_and(in_promise))
+}
+
+/// `Liveness.parseLiveness`: the SPECIFICATION's conjuncts `spec` and the negation of the
+/// checks, given negated
+pub(crate) fn livespec(mut spec: Vec<Owned>, checks: Vec<Owned>) -> Owned {
+    if checks.is_empty() {
+        return Owned::Leaf(Tf::Bool(false), NO_ORIGIN);
+    }
+    let checks = Owned::join(checks, false);
+    if let Owned::Leaf(Tf::Bool(true), o) = checks {
+        return match Owned::join(spec, true) {
+            Owned::Leaf(Tf::Bool(true), _) => Owned::Leaf(Tf::Bool(true), o),
+            spec => Owned::Conj(vec![spec, Owned::Leaf(Tf::Bool(true), o)]),
+        };
+    }
+    spec.push(checks);
+    Owned::join(spec, true)
+}
+
+/// The tableau formula `f` with the constants `LNDisj.toDNF` left in its state-level
+/// junctions taken out as [`reading`] takes them
+pub(crate) fn readable(f: &Tf) -> Tf {
+    match f {
+        Tf::And(_) | Tf::Or(_) if f.non_temporal() => match reading(f) {
+            (Some(read), _) => read,
+            (None, b) => Tf::Bool(b == Some(true)),
+        },
+        Tf::And(xs) => Tf::And(xs.iter().map(readable).collect()),
+        Tf::Or(xs) => Tf::Or(xs.iter().map(readable).collect()),
+        Tf::Always(x) => Tf::Always(Box::new(readable(x))),
+        Tf::Eventually(x) => Tf::Eventually(Box::new(readable(x))),
+        leaf => leaf.clone(),
+    }
 }
