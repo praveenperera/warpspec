@@ -35,11 +35,6 @@ fn modes(model: &str) -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
-/// The storage of a claim search no flag places
-fn default_storage() -> warpspec_host::ResolvedStorage {
-    warpspec_host::Storage::default().resolve().unwrap()
-}
-
 /// `gen-cpu-bfs --model model` in `mode` with `extra`
 fn run(model: &str, mode: &[String], extra: &[&str]) -> (bool, String, String) {
     let mut args = vec!["gen-cpu-bfs", "--model", model, "--skip-liveness"];
@@ -122,9 +117,10 @@ fn no_deadlock_runs_on_in_every_search() {
 }
 
 #[test]
-fn a_full_table_ends_the_search_before_a_later_deadlock() {
+fn deadlock_outranks_a_full_table_in_the_same_level() {
     // x = 0 has five successors, more than four slots hold. x = 1, after it in the same level,
-    // deadlocks, which the search never gets to, so it has no answer
+    // deadlocks. The search finishes the level it passed the slots in, so it reports that
+    // deadlock, as TLC does, and no full table
     let dir = spill_dir("trace_widedead").to_string_lossy().into_owned();
     let exact = ["--slots", "4"];
     let compact = ["--compact", "16", "--slots", "4"];
@@ -132,20 +128,24 @@ fn a_full_table_ends_the_search_before_a_later_deadlock() {
     for (name, sizes) in [("exact", &exact[..]), ("compact", &compact[..]), ("spill", &spill[..])] {
         for threads in ["1", "4"] {
             let mode = |sizes: &[&str]| [&["--threads", threads], sizes].concat().into_iter().map(String::from).collect::<Vec<_>>();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
+            // with room for them too
+            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
+            for sizes in [sizes, &roomy[..]] {
+                let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
+                assert!(!ok, "{name}");
+                assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
+                let t = trace(&stdout);
+                assert_eq!(t["violation"]["kind"], "deadlock", "{name} on {threads} threads: {t}");
+                assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
+                assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
+            }
+
+            // without the deadlock the full table stops the run, with no answer
+            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &["--no-deadlock"]);
             assert!(!ok, "{name}");
             assert_eq!(error(&stderr).as_deref(), Some("table full"), "{name} on {threads} threads: {stderr}");
             let t = trace(&stdout);
             assert!(t["violation"].is_null() && t["trace"].is_null(), "{name} on {threads} threads: {t}");
-
-            // with room for them the deadlock stops it
-            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(&roomy), &[]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
-            assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
         }
     }
 }
@@ -231,6 +231,17 @@ fn both(model: &str, search: Search) -> ExitClaim {
     claimed(model, search, false)
 }
 
+/// The encoded exit `bytes` without the one part that differs between two runs of a search: how
+/// long it took, which every claim of a search has
+fn untimed(bytes: &[u8]) -> String {
+    const FIELD: &str = r#"\"nanoseconds\":"#;
+    let text = std::str::from_utf8(bytes).unwrap();
+    let (before, after) = text.split_once(FIELD).expect("the time of the search");
+    let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    assert!(rest.len() < after.len() && !rest.contains(FIELD));
+    format!("{before}{FIELD}{rest}")
+}
+
 /// The claim the library and the runner binary both give for `model`, with temporal checks where
 /// `liveness` says it has some
 fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
@@ -245,7 +256,7 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
         seen_states: true,
         search,
     };
-    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &default_storage())
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &Default::default())
         .unwrap();
     let child = warpspec_host()
         .env(
@@ -256,10 +267,12 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
         .unwrap();
     assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
     assert!(child.stderr.is_empty());
-    assert_eq!(child.stdout, bytes);
+    assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-    assert_eq!(envelope.as_object().unwrap().len(), 9);
+    assert_eq!(envelope.as_object().unwrap().len(), 10);
+    // no request here asks for the state graph
+    assert_eq!(envelope["graph"], Value::Null);
     assert_eq!(envelope["walk_fault"], Value::Null);
     assert!(envelope.get("index").is_some());
     assert!(envelope.get("arena").is_some());
@@ -316,10 +329,10 @@ fn a_named_installed_model_only_answers_its_own_requests() {
     let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(
         "trace_initinv",
         &request,
-        &default_storage(),
+        &Default::default(),
     )
     .unwrap();
-    assert_eq!(child.stdout, bytes);
+    assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
@@ -567,7 +580,7 @@ fn search_mode<M: warpspec_host::generated::Registry>(model: &str, words: u64, s
         seen_states: true,
         search,
     };
-    M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &default_storage() }).unwrap().unwrap()
+    M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap()
 }
 
 #[test]
@@ -625,7 +638,7 @@ fn a_string_named_model_binds_to_its_claim_name() {
     // the claim names the model by that string, and the run settles without rewriting it
     let run = ordered_claim("1:0123abcd");
     assert_eq!(run.claim().request().model.as_str(), "1:0123abcd");
-    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { model: run.claim().request().model.as_str(), request: run.claim().request(), storage: &default_storage() }).is_err());
+    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { model: run.claim().request().model.as_str(), request: run.claim().request(), storage: &Default::default() }).is_err());
 }
 
 #[test]
@@ -760,7 +773,7 @@ fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
         seen_states: false,
         search: Search::Bfs,
     };
-    let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() }.resolve().unwrap();
+    let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() };
     let run = Models::with("missing_walk", ClaimSearch { model: "missing_walk", request: &request, storage: &storage }).unwrap().unwrap();
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
     assert!(matches!(&stop.reason, Stop::Internal { message } if message.as_str() == "missing original build evidence"), "{stop:?}");
@@ -789,7 +802,7 @@ fn depth_limits_on_branching_models_match_tlc() {
                 max_set_size: 1_000_000.try_into().unwrap(),
             },
         };
-        let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &default_storage() }).unwrap().unwrap();
+        let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap();
         let claim = exit.claim();
         assert_eq!(claim.unverified_totals(), ClosingTotals::Dfid(DfidCounts { generated, distinct }), "{model}: {:?}", claim.outcome());
         assert!(matches!(claim.outcome(), SearchExit::Dfid(DfidExit::Finished { completion: Completion::BoundReached, .. })));

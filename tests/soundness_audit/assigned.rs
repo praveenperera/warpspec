@@ -7,8 +7,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use crate::evaluation_order::{Decline, assert_declined};
-use crate::gen_error_class::{EVERY_BACKEND, forced};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{SelectCpu, cache_dir, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -35,18 +34,12 @@ fn the_instances_of_a_forall_after_every_assignment_are_booleans() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (spec, _) = write_spec(dir.path(), "CdotForall", FORALL, "");
     let cases = [
-        ("NEXT Plain\n", (1, 2, 1), None),
-        ("NEXT Next\n", (2, 3, 2), None),
-        (
-            "NEXT Step\nPROPERTY Prop\n",
-            (2, 2, 2),
-            Some(Decline::Generation(
-                "an action-level or temporal form as a value",
-            )),
-        ),
+        ("NEXT Plain\n", (1, 2, 1)),
+        ("NEXT Next\n", (2, 3, 2)),
+        ("NEXT Step\nPROPERTY Prop\n", (2, 2, 2)),
     ];
     for b in EVERY_BACKEND {
-        for (next, want, decline) in cases {
+        for (next, want) in cases {
             let cfg = dir.path().join("CdotForall.cfg");
             std::fs::write(&cfg, format!("INIT Init\n{next}CHECK_DEADLOCK FALSE\n"))
                 .expect("write the config");
@@ -60,12 +53,6 @@ fn the_instances_of_a_forall_after_every_assignment_are_booleans() {
                 "--json",
             ]);
             let v = json(&out);
-            if forced(b)
-                && let Some(why) = decline
-            {
-                assert_declined(b, out.status.code(), &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(0), "{next:?} {b}: {v}");
             assert_eq!(counts(&v), want, "{next:?} {b}: {v}");
         }
@@ -199,15 +186,6 @@ fn a_composition_in_a_fairness_condition_takes_the_shortcut() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{cfg:?} {b} {extra:?}: {v}");
-                if forced(b) || !extra.is_empty() {
-                    assert_declined(
-                        &at,
-                        out.status.code(),
-                        &v,
-                        Decline::Generation("composition outside a successor walk"),
-                    );
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(exit), "{at}");
                 if exit == 0 {
                     assert_eq!(counts(&v), (2, 5, 2), "{at}");

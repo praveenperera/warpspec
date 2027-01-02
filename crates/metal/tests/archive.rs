@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use warpspec_lir::admission::Admitted;
 use warpspec_metal::bfs::{self, Options};
 use warpspec_metal::runtime::{ArchiveUse, Gpu, archive_path};
 
@@ -225,10 +226,10 @@ fn a_search_keeps_its_pipelines_in_the_models_cache() {
     let mut model = lowered("ewd998_n3");
     model.set_pipeline_cache(Some(warpspec_metal::CacheDir::root(&dir)));
     let opts = Options::fixed(22, 1 << 20);
-    let cold = bfs::run(&model, &opts).expect("search");
+    let cold = bfs::run(Admitted::check(&model).unwrap(), &opts).expect("search");
     let written = archives(&dir);
     assert_eq!(written.len(), 1, "{written:?}");
-    let warm = bfs::run(&model, &opts).expect("search");
+    let warm = bfs::run(Admitted::check(&model).unwrap(), &opts).expect("search");
     assert_eq!(archives(&dir), written);
     for out in [&cold, &warm] {
         assert_eq!(out.stop, None);

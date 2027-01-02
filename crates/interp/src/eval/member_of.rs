@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
@@ -92,10 +92,15 @@ impl<'p> Machine<'p> {
                 m.output.prints.len() != *p || *m.registers.values.borrow() != *r
             })
         };
-        let members = xs
-            .iter()
-            .map(|e| self.eval(e, &xenv, &xcx))
-            .collect::<R<Vec<_>>>()?;
+        let build = || {
+            (xs.iter())
+                .map(|e| self.eval(e, &xenv, &xcx))
+                .collect::<R<Vec<_>>>()
+        };
+        let members = match keeps {
+            Some(_) => self.for_any_reading(build)?,
+            None => build()?,
+        };
         if let Some(keep) = keeps {
             let built = match keep {
                 Keep::Global(_) => Value::set_unsized(members.clone(), budget, false),
@@ -224,7 +229,7 @@ impl<'p> Machine<'p> {
                 if !value::is_reducible(&a) {
                     return Ok(Held::Minus(source, a, b));
                 }
-                let from = self.receiver(ea, &a, env, cx);
+                let from = self.operand(ea, &a, env, cx);
                 self.builtin_set_minus_vals(a, b, from).map(built)
             }
             (BuiltinId::Intersect, [ea, eb]) => {
@@ -232,11 +237,8 @@ impl<'p> Machine<'p> {
                 if !value::is_reducible(&a) && !value::is_reducible(&b) {
                     return Ok(Held::Cap(source, a, b));
                 }
-                let sources = [
-                    self.receiver(ea, &a, env, cx),
-                    self.receiver(eb, &b, env, cx),
-                ];
-                self.builtin_intersect_vals(a, b, sources).map(built)
+                let built_from = [self.operand(ea, &a, env, cx), self.operand(eb, &b, env, cx)];
+                self.builtin_intersect_vals(a, b, built_from).map(built)
             }
             (BuiltinId::BigUnion, [s]) => self.big_union(s, env, cx).map(built),
             _ => Err(Fault::Internal("a set operation's operand count".into())),
@@ -302,6 +304,14 @@ impl<'p> Machine<'p> {
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => source,
                 _ => source.with_operand(self.source_of(x)),
             },
+            // a value that is no set refuses to be asked itself
+            _ if !set.is_set() => {
+                return self
+                    .member_in_value(x, set)
+                    .inspect_err(|f| self.raised_on(source.itself(), &[x, set], f));
+            }
+            // a sorted set is searched by comparing `x` with its members, `x.compareTo(member)`
+            Value::Set(_) if is_scalar(x) && !self.adopted(x) => source.itself(),
             _ => source.with_operand(self.source_of(x)),
         };
         self.member_in_value(x, set)

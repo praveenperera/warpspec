@@ -91,21 +91,6 @@ impl Omit {
     }
 }
 
-/// What a module's `#[path]` names, relative to `decl_dir`
-fn explicit_path(attrs: &[Attribute], decl_dir: &Path) -> Option<PathBuf> {
-    let path = attrs.iter().find_map(|a| match &a.meta {
-        Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(s),
-                ..
-            }) => Some(decl_dir.join(s.value())),
-            _ => None,
-        },
-        _ => None,
-    })?;
-    Some(path.canonicalize().unwrap_or(path))
-}
-
 /// The file a `mod name;` declared with `attrs` loads, where `decl_dir` is the declaring
 /// file's directory and `child_dir` the directory its submodules live in
 pub(crate) fn mod_file(
@@ -114,8 +99,19 @@ pub(crate) fn mod_file(
     decl_dir: &Path,
     child_dir: &Path,
 ) -> PathBuf {
-    if let Some(path) = explicit_path(attrs, decl_dir) {
-        return path;
+    let explicit = attrs.iter().find_map(|a| match &a.meta {
+        Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) => Some(s.value()),
+            _ => None,
+        },
+        _ => None,
+    });
+    if let Some(path) = explicit {
+        let path = decl_dir.join(path);
+        return path.canonicalize().unwrap_or(path);
     }
     let flat = child_dir.join(format!("{name}.rs"));
     if flat.is_file() {
@@ -196,9 +192,7 @@ impl Walker<'_> {
             match item {
                 Item::Mod(m) => match &m.content {
                     Some((_, inner)) => {
-                        // on an inline module a `#[path]` names the directory
-                        let dir = explicit_path(&m.attrs, decl_dir)
-                            .unwrap_or_else(|| child_dir.join(m.ident.to_string()));
+                        let dir = child_dir.join(m.ident.to_string());
                         self.items(key, inner, &dir, &dir);
                     }
                     None => {

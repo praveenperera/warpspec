@@ -546,30 +546,126 @@ impl Library {
 }
 
 /// Whether two module texts read as the same module to SANY: the same tokens, spelled the
-/// same, each at the same column and each starting a line where the other's does, so the
-/// texts differ only in comments, blank lines, trailing whitespace, line endings or the text
-/// outside the outermost module
+/// same, each starting a line where the other's does and each on the same side of the junction
+/// lists it is read against, so the texts differ only in comments, spacing, blank lines, line
+/// endings or the text outside the outermost module
 ///
-/// Columns are compared because a junction list's bullets are read by column, and line starts
-/// because they are the only other layout SANY could read. A text that does not lex is the
-/// same as another only when the two are the same lines
+/// Columns matter only where the parser reads them, to tell which junction list holds a token,
+/// and line starts because they are the only other layout SANY could read. A text that does not
+/// lex is the same as another only when the two are the same lines, and one that does not parse
+/// only when no token moves to another column
 pub fn same_module_text(a: &str, b: &str) -> bool {
     if a.lines().eq(b.lines()) {
         return true;
     }
     let (la, lb) = (lexer::lex(a), lexer::lex(b));
-    if la.error.is_some() || lb.error.is_some() || la.tokens.len() != lb.tokens.len() {
-        return false;
+    la.error.is_none()
+        && lb.error.is_none()
+        && Placed::new(a, &la.tokens, &[]).reads_as(&Placed::new(b, &lb.tokens, &[]))
+}
+
+/// Tokens of a module's text, each with whether it starts a line there
+struct Placed<'a> {
+    text: &'a str,
+    tokens: Vec<(lexer::Token, bool)>,
+}
+
+impl<'a> Placed<'a> {
+    /// The `tokens` of `text` outside the ranges `without`
+    fn new(text: &'a str, tokens: &[lexer::Token], without: &[Range]) -> Self {
+        let starts_line = |i: usize| i == 0 || tokens[i - 1].end_line < tokens[i].begin_line;
+        let tokens = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !without.iter().any(|r| holds(r, t)))
+            .map(|(i, t)| (*t, starts_line(i)))
+            .collect();
+        Self { text, tokens }
     }
-    let starts_line =
-        |toks: &[lexer::Token], i: usize| i == 0 || toks[i - 1].end_line < toks[i].begin_line;
-    (0..la.tokens.len()).all(|i| {
-        let (x, y) = (&la.tokens[i], &lb.tokens[i]);
-        x.kind == y.kind
-            && x.text(a) == y.text(b)
-            && x.begin_col == y.begin_col
-            && starts_line(&la.tokens, i) == starts_line(&lb.tokens, i)
-    })
+
+    fn reads_as(&self, other: &Self) -> bool {
+        let spelled = |placed: &Self| -> Vec<_> {
+            let spelling =
+                |(t, starts): &(lexer::Token, bool)| (t.kind, t.text(placed.text), *starts);
+            placed.tokens.iter().map(spelling).collect()
+        };
+        spelled(self) == spelled(other)
+            && (self.columns().eq(other.columns())
+                || self
+                    .column_answers()
+                    .is_some_and(|answers| Some(answers) == other.column_answers()))
+    }
+
+    fn columns(&self) -> impl Iterator<Item = u32> {
+        self.tokens.iter().map(|(t, _)| t.begin_col)
+    }
+
+    fn column_answers(&self) -> Option<Vec<bool>> {
+        parser::column_answers(self.text, self.tokens.iter().map(|(t, _)| *t).collect())
+    }
+}
+
+fn holds(range: &Range, token: &lexer::Token) -> bool {
+    let at = (token.begin_line, token.begin_col);
+    (range.begin_line, range.begin_col) <= at && at <= (range.end_line, range.end_col)
+}
+
+/// The operators `module`, parsed from `text`, defines beside everything the module text
+/// `original` holds, or none where the two differ in anything else
+///
+/// Without these definitions, and the RECURSIVE declarations of their names alone, the texts
+/// are the same by the rule of [`same_module_text`]. No token of `original` spells one of the
+/// names, so each token of it reads as it does without them
+pub fn definitions_added(
+    original: &str,
+    text: &str,
+    module: &ast::Module,
+) -> Option<Vec<std::rc::Rc<str>>> {
+    let (old, new) = (lexer::lex(original), lexer::lex(text));
+    if old.error.is_some() || new.error.is_some() {
+        return None;
+    }
+    let spelled: std::collections::HashSet<&str> =
+        old.tokens.iter().map(|t| t.text(original)).collect();
+    let is_own = |name: &str| {
+        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !spelled.contains(name)
+    };
+    let (mut names, mut ranges) = (Vec::new(), Vec::new());
+    for unit in &module.units {
+        match unit {
+            ast::Unit::Def(def) if is_own(&def.name.name) => {
+                match &def.kind {
+                    ast::DefKind::Op { .. } | ast::DefKind::Fcn { .. } => {}
+                    ast::DefKind::Instance { .. } => return None,
+                }
+                names.push(def.name.name.clone());
+                ranges.push(def.range);
+            }
+            ast::Unit::Recursive(decls) if decls.iter().all(|d| is_own(&d.name.name)) => {
+                let (first, last) = (decls.first()?.range, decls.last()?.range);
+                let at = new.tokens.iter().position(|t| holds(&first, t))?;
+                let keyword = new.tokens[at.checked_sub(1)?].range();
+                ranges.push(Range {
+                    begin_line: keyword.begin_line,
+                    begin_col: keyword.begin_col,
+                    ..last
+                });
+            }
+            ast::Unit::Def(_)
+            | ast::Unit::Recursive(_)
+            | ast::Unit::Variables { .. }
+            | ast::Unit::Constants { .. }
+            | ast::Unit::Instance { .. }
+            | ast::Unit::Assume { .. }
+            | ast::Unit::Theorem(_)
+            | ast::Unit::Module(_)
+            | ast::Unit::UseOrHide(_)
+            | ast::Unit::Separator => {}
+        }
+    }
+    Placed::new(original, &old.tokens, &[])
+        .reads_as(&Placed::new(text, &new.tokens, &ranges))
+        .then_some(names)
 }
 
 /// Whether `name` is one of the standard modules built into this crate, the ones

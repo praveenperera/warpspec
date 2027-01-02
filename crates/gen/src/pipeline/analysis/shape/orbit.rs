@@ -1,6 +1,8 @@
 //! The shapes that hold every image of their values under a SYMMETRY, which a layout needs since
 //! the search keys a state by its least image
 
+use std::collections::HashMap;
+
 use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes};
 use crate::pipeline::symmetry::Group;
 use warpspec_value::canon::CanonValue;
@@ -45,17 +47,46 @@ impl Shapes<'_> {
                 });
                 Shape::Records(rows.collect())
             }
-            Shape::Fun { keys, range } => match group.preserves(&keys, self.tree) {
-                Ok(true) => Shape::Fun {
-                    keys,
-                    range: self.closed(range, group),
-                },
+            Shape::Fun { keys, range, own } => match group.preserves(&keys, self.tree) {
+                Ok(true) => {
+                    let range = self.closed(range, group);
+                    let own = own.and_then(|own| self.closed_slots(&keys, &own, group));
+                    self.ranged(keys, range, own)
+                }
                 Ok(false) => return self.renamed(&keys, range, group),
                 Err(_) => return Self::DYNAMIC,
             },
             Shape::Map { keys, range } => return self.renamed(&keys, range, group),
         };
         self.add(shape)
+    }
+
+    /// The value at each of `keys` once `group` may have brought the one at any key it renames to
+    /// it, `own` by position before
+    fn closed_slots(
+        &mut self,
+        keys: &[CanonValue],
+        own: &[ShapeId],
+        group: &Group,
+    ) -> Option<Vec<ShapeId>> {
+        let at: HashMap<&CanonValue, usize> = keys.iter().zip(0..).collect();
+        let mut out = own.to_vec();
+        let mut done = vec![false; keys.len()];
+        for i in 0..keys.len() {
+            if done[i] {
+                continue;
+            }
+            let orbit = (group.close(vec![keys[i].clone()], keys.len(), self.tree)).ok()??;
+            let orbit: Vec<usize> = (orbit.iter())
+                .map(|k| at.get(k).copied())
+                .collect::<Option<_>>()?;
+            let all = self.join_all(orbit.iter().map(|&k| own[k]));
+            let all = self.closed(all, group);
+            for k in orbit {
+                (out[k], done[k]) = (all, true);
+            }
+        }
+        Some(out)
     }
 
     fn renamed(&mut self, keys: &[CanonValue], range: ShapeId, group: &Group) -> ShapeId {

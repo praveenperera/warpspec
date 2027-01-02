@@ -27,6 +27,7 @@ impl Data for Value {
             Self::Fun(kv, _) => View::Fun(kv),
             Self::Seq(xs, _) => View::Seq(xs),
             Self::Lazy(_) | Self::LazyFun(_) => View::Lazy,
+            Self::Misread(m) => m.look().view(),
         }
     }
 }

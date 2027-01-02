@@ -18,7 +18,7 @@ use std::collections::HashSet;
 
 use warpspec_abi::{FaultKind, InitEffect};
 pub use warpspec_lir::meta::InitEmission;
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Tree};
 
 use super::rep::Universes;
 use super::state::Field;
@@ -259,7 +259,7 @@ pub(crate) fn states(
     program: &VerifiedProgram,
     fields: &[Field],
     u: &Universes,
-    judge: Option<&Group>,
+    (judge, tree): (Option<&Group>, &Tree),
     state_words: usize,
     control: Polling<'_>,
 ) -> Result<InitStates, ControlledError> {
@@ -278,6 +278,6 @@ pub(crate) fn states(
             state_words,
         },
     };
-    program.init_events(control, |event| packer.event(event))?;
+    program.init_events(tree, control, |event| packer.event(event))?;
     Ok(packer.out)
 }

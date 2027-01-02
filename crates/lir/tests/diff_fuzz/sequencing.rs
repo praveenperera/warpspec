@@ -32,11 +32,15 @@ fn ordered_operands_and_aggregate_comparisons() {
         "let e: [u64; 0] = []; let f = NONE; ((e == f) as u32) | ((e < f) as u32) << 1 | ((e <= none()) as u32) << 2 ^ a",
         "let g = [NONE; 3]; let h: [[u64; 0]; 3] = [none(), [], NONE]; ((g == h) as u32) | ((g > h) as u32) << 1 ^ a.wrapping_mul(3)",
         "let t: ([u64; 0], u32) = (none(), a); let u: ([u64; 0], u32) = (NONE, a ^ 1); (t < u) as u32 | ((t == t) as u32) << 1 | (t.1 << 2)",
+        "let plane = CUBE[(a % 2) as usize]; let line = CUBE[1][(a / 2 % 2) as usize]; let mut r = GRID[(a % 2) as usize]; r[(a % 3) as usize] = 9; plane[1][0] as u32 ^ (line[1] as u32) << 8 ^ ((r == GRID[1]) as u32) << 16 ^ (r[0] as u16 as u32) << 17",
+        "let mut q = QUAD; q[(a % 4) as usize] = a as u64; let p = PLANE; (q[0] ^ q[3]) as u32 ^ p[1][0] as u32 ^ ((q == QUAD) as u32) << 9 ^ ((QUAD < q) as u32) << 10",
+        "sum(&QUAD) as u32 ^ at(&PLANE, (a % 2) as u64, 1) ^ QUAD[(a % 4) as usize] as u32",
+        "(ON as u32) << 3 ^ read(&SCALE) ^ a",
     ];
     let items = format!(
-        "{items}\nconst GRID:[[i16;3];2]=[[-32768,-1,0],[1,255,i16::MAX]]; const NONE:[u64;0]=[]; fn none()->[u64;0]{{[]}}"
+        "{items}\nconst GRID:[[i16;3];2]=[[-32768,-1,0],[1,255,i16::MAX]]; const NONE:[u64;0]=[]; fn none()->[u64;0]{{[]}}\nconst CUBE:[[[u8;2];2];2]=[[[1,2],[3,4]],[[250,251],[254,255]]]; const PLANE:[[u8;2];2]=[[1,2],[254,255]]; const QUAD:[u64;4]=[1,u64::MAX,0x8000_0000_0000_0000,7]; const ON:bool=true; const SCALE:u32=65535;\nfn sum(x:&[u64;4])->u64{{x[0].wrapping_add(x[1]).wrapping_add(x[2]).wrapping_add(x[3])}} fn at(x:&[[u8;2];2],i:u64,j:u64)->u32{{x[i as usize][j as usize] as u32}} fn read(x:&u32)->u32{{*x}}"
     );
-    let builders: [fn(&mut ModuleBuilder) -> R<()>; 19] = [
+    let builders: [fn(&mut ModuleBuilder) -> R<()>; 23] = [
         build::<0>,
         build::<1>,
         build::<2>,
@@ -56,6 +60,10 @@ fn ordered_operands_and_aggregate_comparisons() {
         build::<16>,
         build::<17>,
         build::<18>,
+        build::<19>,
+        build::<20>,
+        build::<21>,
+        build::<22>,
     ];
     let cases: Vec<_> = bodies
         .into_iter()
@@ -105,7 +113,46 @@ fn helpers(m: &mut ModuleBuilder) -> R<()> {
     m.add_const("GRID", Ty::Array(Box::new(row), 2), C::Array(rows.to_vec()))?;
     m.func("none", empty, false, |f| {
         f.body().ret(V::array(Ty::Int(U64), vec![])?)
+    })?;
+    let bytes = Ty::Array(Box::new(Ty::Int(U8)), 2);
+    let plane = Ty::Array(Box::new(bytes), 2);
+    let plane_of = |rows: [[i128; 2]; 2]| C::Array(rows.map(ints).to_vec());
+    let cube = [[[1, 2], [3, 4]], [[250, 251], [254, 255]]].map(plane_of);
+    m.add_const(
+        "CUBE",
+        Ty::Array(Box::new(plane.clone()), 2),
+        C::Array(cube.to_vec()),
+    )?;
+    m.add_const("PLANE", plane.clone(), plane_of([[1, 2], [254, 255]]))?;
+    let quad = Ty::Array(Box::new(Ty::Int(U64)), 4);
+    m.add_const("QUAD", quad.clone(), ints([1, u64::MAX.into(), 1 << 63, 7]))?;
+    m.add_bool_const("ON", true)?;
+    m.add_const("SCALE", U, C::Int(65535))?;
+    m.func("sum", Ty::Int(U64), false, |f| {
+        let x = f.param("x", quad, Pass::Ref)?;
+        let at = |i| x.get().index(V::u64(i));
+        f.body().ret(
+            at(0)?
+                .wrapping_add(at(1)?)?
+                .wrapping_add(at(2)?)?
+                .wrapping_add(at(3)?)?,
+        )
+    })?;
+    m.func("at", U, false, |f| {
+        let x = f.param("x", plane, Pass::Ref)?;
+        let i = f.param("i", Ty::Int(U64), Pass::Value)?;
+        let j = f.param("j", Ty::Int(U64), Pass::Value)?;
+        f.body()
+            .ret(x.get().index(i.get())?.index(j.get())?.cast(U32)?)
+    })?;
+    m.func("read", U, false, |f| {
+        let x = f.param("x", U, Pass::Ref)?;
+        f.body().ret(x.get())
     })
+}
+
+fn ints<const N: usize>(values: [i128; N]) -> C {
+    C::Array(values.map(C::Int).to_vec())
 }
 
 fn bit(v: V, k: u32) -> R<V> {
@@ -283,6 +330,63 @@ fn build<const K: usize>(m: &mut ModuleBuilder) -> R<()> {
                     .cast(U32)?
                     .bit_or(bit(t.get().eq(t.get())?, 1)?)?
                     .bit_or(t.get().field(1)?.shift_left(V::u32(2))?)?
+            }
+            19 => {
+                let cube = b.const_val("CUBE")?;
+                let grid = b.const_val("GRID")?;
+                let bit_of = |v: V| v.rem_trunc(V::u32(2))?.cast(U64);
+                let plane = b.let_val("plane", cube.clone().index(bit_of(a.get())?)?)?;
+                let half = a.get().div_trunc(V::u32(2))?;
+                let line = b.let_val("line", cube.index(V::u64(1))?.index(bit_of(half)?)?)?;
+                let r = b.let_val("r", grid.clone().index(bit_of(a.get())?)?)?;
+                b.assign(
+                    r.place().index(a.get().rem_trunc(V::u32(3))?.cast(U64)?)?,
+                    V::i16(9),
+                )?;
+                let same = r.get().eq(grid.index(V::u64(1))?)?;
+                let cell = plane.get().index(V::u64(1))?.index(V::u64(0))?;
+                cell.cast(U32)?
+                    .bit_xor(bit(line.get().index(V::u64(1))?, 8)?)?
+                    .bit_xor(bit(same, 16)?)?
+                    .bit_xor(bit(r.get().index(V::u64(0))?.cast(U16)?, 17)?)?
+            }
+            20 => {
+                let quad = b.const_val("QUAD")?;
+                let q = b.let_val("q", quad.clone())?;
+                b.assign(
+                    q.place().index(a.get().rem_trunc(V::u32(4))?.cast(U64)?)?,
+                    a.get().cast(U64)?,
+                )?;
+                let p = b.let_val("p", b.const_val("PLANE")?)?;
+                let ends = q
+                    .get()
+                    .index(V::u64(0))?
+                    .bit_xor(q.get().index(V::u64(3))?)?;
+                let cell = p.get().index(V::u64(1))?.index(V::u64(0))?;
+                ends.cast(U32)?
+                    .bit_xor(cell.cast(U32)?)?
+                    .bit_xor(bit(q.get().eq(quad.clone())?, 9)?)?
+                    .bit_xor(bit(quad.lt(q.get())?, 10)?)?
+            }
+            21 => {
+                let quad = b.const_val("QUAD")?;
+                let sum = b.call("sum", vec![A::value(quad.clone())])?;
+                let cell = b.call(
+                    "at",
+                    vec![
+                        A::value(b.const_val("PLANE")?),
+                        A::value(a.get().rem_trunc(V::u32(2))?.cast(U64)?),
+                        A::value(V::u64(1)),
+                    ],
+                )?;
+                let word = quad.index(a.get().rem_trunc(V::u32(4))?.cast(U64)?)?;
+                sum.cast(U32)?.bit_xor(cell)?.bit_xor(word.cast(U32)?)?
+            }
+            22 => {
+                let scale = b.call("read", vec![A::value(b.const_val("SCALE")?)])?;
+                bit(b.const_val("ON")?, 3)?
+                    .bit_xor(scale)?
+                    .bit_xor(a.get())?
             }
             _ => unreachable!(),
         };

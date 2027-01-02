@@ -4,17 +4,89 @@
 use std::rc::Rc;
 
 use super::super::control::{ControlledError, Polling};
-use super::super::core_ir::{Action, CoreParts, needs_runtime};
+use super::super::core_ir::{Action, CoreParts, InitStart, init_start, needs_runtime};
 use super::super::schema::Layout;
 use super::super::types::{DeclineReason, LowerError};
 use super::outcome::Halt;
 use super::{InitExpansion, MAX_UNROLL, Spec, Specialized, UNROLLS};
 
-/// Expand Init with its own unroll limit before trying smaller search expansions.
+/// What is written out of the code a program may write once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Written {
+    /// The rest of a path once in each branch of a conditional action, and the body of a short
+    /// function once for each key
+    Copied,
+    /// As [`Self::Copied`], with the body of a long function copied for each key too
+    Apart,
+    /// The rest of a path once after the branches, where they join, and the body of a function
+    /// in a loop
+    Once,
+    /// As [`Self::Once`], with a recursion no argument of which shrinks unfolded only as far as
+    /// the values of its first call allow
+    Shallow,
+}
+
+/// Specializes the check with all code copied that may be, and with less only where no limit
+/// gives a program the compiler has room for. A loop over the keys of a function may leave too
+/// little known of an entry for what reads it, so a program with one that is declined is tried
+/// with the entries written out
 pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
-    limits: impl IntoIterator<Item = usize>,
+    limits: impl IntoIterator<Item = usize> + Clone,
+    mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
+    fits: impl Fn(&T) -> bool,
+    under: impl Fn(&T, &T) -> bool,
+) -> Result<T, ControlledError> {
+    let mut less = Less::default();
+    let mut written = Written::Copied;
+    let mut declined = None;
+    loop {
+        let made = under_limits(
+            layout.clone(),
+            control,
+            limits.clone().into_iter(),
+            (written, &mut less),
+            &mut finish,
+            &fits,
+            &under,
+        );
+        let Err(ControlledError::Lower(LowerError::Declined(why))) = &made else {
+            return made;
+        };
+        let outgrown = matches!(why, DeclineReason::Expansion(_));
+        written = match written {
+            Written::Copied if outgrown && less.once => Written::Once,
+            Written::Copied | Written::Once if outgrown && less.shallow => Written::Shallow,
+            Written::Copied if !outgrown && less.apart => {
+                declined = Some(made);
+                Written::Apart
+            }
+            // why the program with its loops is declined says more than its size without them
+            Written::Apart => return declined.unwrap_or(made),
+            Written::Copied | Written::Once | Written::Shallow => return made,
+        };
+    }
+}
+
+/// What a program that is declined may gain by being written in another way
+#[derive(Default)]
+struct Less {
+    /// [`Written::Apart`], which is not smaller but knows more
+    apart: bool,
+    /// [`Written::Once`]
+    once: bool,
+    /// [`Written::Shallow`]
+    shallow: bool,
+}
+
+/// Expand Init with its own unroll limit before trying smaller search expansions. `less`
+/// takes what may help a program `written` is declined for
+fn under_limits<'i, 's, T>(
+    layout: Rc<Layout<'i, 's>>,
+    control: Polling<'_>,
+    limits: impl Iterator<Item = usize>,
+    (written, less): (Written, &mut Less),
     mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
@@ -38,7 +110,7 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
         if used <= unroll {
             continue;
         }
-        let (s, init) = loop {
+        let (mut s, init) = loop {
             match initialize(&layout, &mut expansion, control, init_unroll) {
                 Ok(initialized) => break initialized,
                 Err(
@@ -52,7 +124,19 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
                 Err(e) => return Err(e),
             }
         };
-        let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
+        s.written = written;
+        let parts = searched(&layout, &mut s, init, unroll);
+        less.apart |= s.walks_keys;
+        less.once |= s.copies;
+        less.shallow |= s.deepens;
+        if let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) =
+            &parts
+        {
+            // a limit that unrolls all that was unrolled so far runs out at the same place
+            used = s.unrolled;
+        }
+        let made = parts.and_then(|parts| specialized(layout.clone(), s, parts));
+        let attempt = made.and_then(|made| {
             // Even if lowering overflows, a higher limit would emit the same code.
             used = made.unrolled;
             finish(made)
@@ -102,7 +186,8 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     .map_err(ControlledError::unbounded)
 }
 
-/// Init under `layout`, unless no state gives a variable a value
+/// Init under `layout`. Where no state gives a variable a value, a CPU search still runs an Init
+/// that ends without a state or an error
 fn initialize<'a>(
     layout: &'a Layout<'_, '_>,
     expansion: &mut InitExpansion,
@@ -113,13 +198,19 @@ fn initialize<'a>(
     let Some(no_state) = layout.no_state() else {
         return made;
     };
-    Err(match made {
-        Ok((_, init)) if super::super::core_ir::init_only_fails(&init, control)? => {
-            DeclineReason::InitialEvaluation.into()
+    let (mut s, init) = match made {
+        Ok(made) => made,
+        Err(e @ ControlledError::Halted(_)) => return Err(e),
+        Err(ControlledError::Lower(_)) => return Err(no_state.into()),
+    };
+    match init_start(&init, s.tree, control)? {
+        InitStart::Error => Err(DeclineReason::InitialEvaluation.into()),
+        InitStart::Nothing if !layout.input().request.target().is_gpu() => {
+            s.reaches_states = false;
+            Ok((s, init))
         }
-        Err(e @ ControlledError::Halted(_)) => e,
-        Ok(_) | Err(ControlledError::Lower(_)) => no_state.into(),
-    })
+        InitStart::Nothing | InitStart::State => Err(no_state.into()),
+    }
 }
 
 fn expand_init<'a>(
@@ -174,12 +265,13 @@ fn expand_init<'a>(
     }
 }
 
-fn specialize_search<'i, 's>(
-    layout: Rc<Layout<'i, 's>>,
-    mut s: Spec<'_>,
+/// The parts of the program `s` specializes after the Init it already walked
+fn searched(
+    layout: &Layout<'_, '_>,
+    s: &mut Spec<'_>,
     init: Action,
     unroll: usize,
-) -> Result<Specialized<'i, 's>, ControlledError> {
+) -> Result<CoreParts, ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
     let vars = input.program.vars.len();
@@ -188,30 +280,39 @@ fn specialize_search<'i, 's>(
     s.unrolled = 0;
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
-    let can_expand = input.plan.view.is_none() || plan.view.is_some();
+    let can_expand = s.reaches_states && (input.plan.view.is_none() || plan.view.is_some());
     s.fold_spent = 0;
     let next = s.next(search, can_expand)?;
     s.fold_spent = 0;
     let invariants = s.invariants(search)?;
-    let view = if !can_expand && super::super::core_ir::all_pruned(&init, s.control)? {
+    let view = if !can_expand && super::super::core_ir::all_pruned(&init, s.tree, s.control)? {
         None
     } else {
         s.view()?
     };
     s.fold_spent = 0;
     let live = s.live(search)?;
-    let init_reads = s.init_reads;
-    let budget = s.budget;
-    let unrolled = s.unrolled;
-    let (builder, stored) = s.into_stored(&input.startup.tree);
-    let program = builder.finish(CoreParts {
+    s.parts_shown()?;
+    Ok(CoreParts {
         vars,
         init,
         next,
         invariants,
         view,
         live,
-    });
+    })
+}
+
+fn specialized<'i, 's>(
+    layout: Rc<Layout<'i, 's>>,
+    s: Spec<'_>,
+    parts: CoreParts,
+) -> Result<Specialized<'i, 's>, ControlledError> {
+    let init_reads = s.init_reads;
+    let budget = s.budget;
+    let unrolled = s.unrolled;
+    let (builder, stored) = s.into_stored(&layout.input().startup.tree);
+    let program = builder.finish(parts);
     // an otherwise valid guard may have a continuation that needs ordinary
     // enumeration. Decline it before handing the program to the verifier
     super::super::core_ir::emission::check_guards(&program).map_err(DeclineReason::from)?;

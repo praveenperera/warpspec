@@ -108,6 +108,11 @@ pub(crate) fn replay_matches<'a>(
         let Some(actual) = values.next() else {
             return Ok(false);
         };
+        // no stored form holds a value TLC cannot list. The compiled state keeps another value in
+        // its place, on a successor a constraint prunes before TLC lists its variables
+        if actual.needs_fingerprint_norm() && value::holds_unsized(actual, budget) {
+            continue;
+        }
         // the replayed value is a successor TLC has not fingerprinted, whose constraints still read
         // it as its step built it. The comparison lists only its receiver, the decoded value, and
         // the copy's scope undoes each function order it settles on either side
@@ -122,7 +127,7 @@ pub(crate) fn replay_matches<'a>(
         };
         let same = if actual.needs_fingerprint_norm() {
             expected
-                .with_print_copy(budget, |want, b| value::eq(want, actual, b))
+                .with_isolated_copy(budget, |want, b| value::eq(want, actual, b))
                 .map_err(|f| {
                     Fault::unsupported(format!(
                         "compiled evidence cannot be compared with the started interpreter: {f}"

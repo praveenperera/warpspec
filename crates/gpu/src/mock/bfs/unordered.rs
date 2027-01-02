@@ -2,10 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use super::super::{PLAIN, base_meta};
+use super::super::{PLAIN, admit, base_meta};
 use super::MockBfsModel;
 use crate::abi::{ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL};
 use crate::bfs::{PlainConfig, run_plain};
+use crate::error::SearchError;
 
 #[test]
 fn plain_bfs_exact_and_pipelined_match_counts() {
@@ -40,7 +41,7 @@ fn plain_bfs_exact_and_pipelined_match_counts() {
             log2_grows,
             log_post_level: max_in_flight > 1,
         };
-        let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+        let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
         assert_eq!(out.stop, None);
         // 0..=20 (21 states) + 100..=119 (20 states) = 41 distinct states
         assert_eq!(out.totals.distinct, 41);
@@ -72,7 +73,7 @@ fn plain_bfs_table_full_refill_and_fixed_stop() {
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &fixed, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &fixed, Instant::now()).unwrap();
     let stop = out.stop.expect("fixed table stops on ERR_TABLE_FULL");
     assert_ne!(stop.err & ERR_TABLE_FULL, 0);
 
@@ -81,7 +82,7 @@ fn plain_bfs_table_full_refill_and_fixed_stop() {
         max_slots: 128,
         ..fixed
     };
-    let out = run_plain(&dev, &meta, &refill, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &refill, Instant::now()).unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.distinct, 31);
     assert!(
@@ -89,6 +90,43 @@ fn plain_bfs_table_full_refill_and_fixed_stop() {
         "every growth should be a forced refill: {:?}",
         out.table_grows
     );
+}
+
+/// A search starts only on a device with room for its first buffers, takes half of a growth
+/// that does not fit, and ends with a full table once no growth fits
+#[test]
+fn device_memory_bounds_the_first_buffers_and_each_growth() {
+    // 8 slots and two frontiers of 16 states take 40 words
+    let device = |mem_words| MockBfsModel {
+        succ: |s| if s < 30 { vec![s + 1] } else { vec![s] },
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: true,
+        mem_words,
+        ..MockBfsModel::default()
+    };
+    let meta = base_meta(vec![0], vec![]);
+    let cfg = PlainConfig {
+        slots: 8,
+        max_slots: 128,
+        ..PLAIN
+    };
+    let run = |mem_words| run_plain(&device(mem_words), admit(&meta), &cfg, Instant::now());
+
+    let refused = run(39).expect_err("the first buffers do not fit");
+    assert!(matches!(refused, SearchError::Capacity(_)), "{refused}");
+
+    // the old table and a new one of 32 slots fit side by side
+    let roomy = run(72).unwrap();
+    assert_eq!(roomy.stop, None);
+    assert_eq!(roomy.totals.distinct, 31);
+    assert_eq!(roomy.slots, 32);
+
+    let tight = run(56).unwrap();
+    assert_eq!(tight.slots, 16);
+    assert_eq!(tight.table_grows.len(), 1);
+    let stop = tight.stop.expect("a full table that cannot grow");
+    assert_ne!(stop.err & ERR_TABLE_FULL, 0);
 }
 
 #[test]
@@ -113,7 +151,7 @@ fn plain_bfs_frontier_overflow_restarts_with_larger_frontier() {
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.distinct, 21);
     assert_eq!(out.frontier_restarts.len(), 1);
@@ -122,7 +160,7 @@ fn plain_bfs_frontier_overflow_restarts_with_larger_frontier() {
 
     let mut ordered = meta.clone();
     ordered.symmetry = true;
-    let restarted = run_plain(&dev, &ordered, &cfg, Instant::now()).unwrap();
+    let restarted = run_plain(&dev, admit(&ordered), &cfg, Instant::now()).unwrap();
     assert_eq!(restarted.stop, None);
     assert_eq!(restarted.frontier_restarts.len(), 1);
     assert_eq!(restarted.totals.init, 1);
@@ -133,7 +171,7 @@ fn plain_bfs_frontier_overflow_restarts_with_larger_frontier() {
 
     // With frontier=4, front_at(4, 64)=1, so level 0 proactively grows the frontier in place.
     let proactive = PlainConfig { frontier: 4, ..cfg };
-    let out2 = run_plain(&dev, &meta, &proactive, Instant::now()).unwrap();
+    let out2 = run_plain(&dev, admit(&meta), &proactive, Instant::now()).unwrap();
     assert_eq!(out2.stop, None);
     assert_eq!(out2.totals.distinct, 21);
     assert!(!out2.frontier_grows.is_empty());
@@ -170,7 +208,7 @@ fn plain_bfs_restarts_and_refills_when_table_and_frontier_overflow_beside_deadlo
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &growing, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &growing, Instant::now()).unwrap();
     let stop = out
         .stop
         .expect("stops once level 2 finishes with complete checks");
@@ -188,7 +226,7 @@ fn plain_bfs_restarts_and_refills_when_table_and_frontier_overflow_beside_deadlo
         max_frontier: 12,
         ..growing
     };
-    let out = run_plain(&dev, &meta, &fixed, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &fixed, Instant::now()).unwrap();
     let stop = out.stop.expect("fixed search stops");
     assert_ne!(stop.err & ERR_TABLE_FULL, 0, "{stop:?}");
     assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "{stop:?}");

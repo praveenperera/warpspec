@@ -48,12 +48,13 @@ pub mod survey;
 mod symmetry;
 pub mod types;
 
-pub use survey::{GpuRefusal, Survey};
+pub use survey::{GpuRefusal, RuntimeUse, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, DeclineRule,
     EffectGrant, FaultSite, FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform,
-    SiteCause, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
+    Room, SiteCause, Slots, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr,
+    Width,
 };
 
 use std::rc::Rc;
@@ -73,6 +74,18 @@ pub fn compile(
     options: CompileOptions,
 ) -> Result<CompiledPackage, LowerError> {
     compile_under(input, options, &Unbounded).map_err(ControlledError::unbounded)
+}
+
+/// [`compile`] with the module the package was optimized from, for differential execution
+pub fn compile_with_raw(
+    input: &CompilerInput<'_>,
+    options: CompileOptions,
+) -> Result<(CompiledPackage, lower::Raw), LowerError> {
+    let state = PollState::default();
+    let control = Polling::new(&Unbounded, &state);
+    analysis::analyze_under(input, CompilePlan::from(options), control)
+        .and_then(|facts| finished(facts, control, lower::lower_both))
+        .map_err(ControlledError::unbounded)
 }
 
 /// [`compile`] that asks `control` now and then whether to go on, and ends with
@@ -100,22 +113,24 @@ impl CompilePlan {
     ) -> Result<CompiledPackage, ControlledError> {
         let state = PollState::default();
         let control = Polling::new(control, &state);
-        package(analysis::analyze_under(input, self, control)?, control)
+        let facts = analysis::analyze_under(input, self, control)?;
+        finished(facts, control, lower::lower_under)
     }
 }
 
 /// The passes after the analysis, whose first decline is the check's
-fn package(
+fn finished<T>(
     facts: PipelineFacts<'_, '_>,
     control: Polling<'_>,
-) -> Result<CompiledPackage, ControlledError> {
+    lower: impl Fn(&core_ir::VerifiedCore<'_, '_>, Polling<'_>) -> Result<(T, Weight), ControlledError>,
+) -> Result<T, ControlledError> {
     control.check()?;
     let layout = Rc::new(schema::infer_schema(facts)?);
-    let (package, weight) = specialize::unrolled(
+    let (made, weight) = specialize::unrolled(
         layout,
         control,
         specialize::UNROLLS,
-        |specialized| written(specialized, control),
+        |specialized| written(specialized, control, &lower),
         |(_, weight)| weight.light(),
         |(_, weight), (_, least)| weight.under(*least),
     )?;
@@ -124,23 +139,26 @@ fn package(
             .with_detail("a function too large to compile in the memory a check may take")
             .into());
     }
-    Ok(package)
+    Ok(made)
 }
 
 /// Lower a complete specialization and measure its size
-fn written(
+fn written<T>(
     specialized: Specialized<'_, '_>,
     control: Polling<'_>,
-) -> Result<(CompiledPackage, Weight), ControlledError> {
+    lower: impl Fn(&core_ir::VerifiedCore<'_, '_>, Polling<'_>) -> Result<(T, Weight), ControlledError>,
+) -> Result<(T, Weight), ControlledError> {
+    let tree = &specialized.layout().input().startup.tree;
     // a run would report the error, but the interpreter owns what TLC shows of it
-    if core_ir::init_only_fails(&specialized.program().init, control)? {
+    if core_ir::init_start(&specialized.program().init, tree, control)? == core_ir::InitStart::Error
+    {
         return Err(DeclineReason::InitialEvaluation.into());
     }
     control.check()?;
     let core =
         core_ir::verify_core(specialized).map_err(|e| LowerError::Internal(format!("{e:?}")))?;
     control.check()?;
-    lower::lower_under(&core, control)
+    lower(&core, control)
 }
 
 impl CompiledPackage {

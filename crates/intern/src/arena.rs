@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use warpspec_value::canon::{
-    Build, Decline, MadeStrings, ResourceStop, SortId, Sorts, model_type, ops,
+    Build, Decline, Held, MadeStrings, ResourceStop, SortId, Sorts, model_type, ops,
 };
 
 use crate::error::{Rt, RtError, Unanswered};
@@ -169,7 +169,7 @@ impl Payload for Node {
     fn payload_bytes(&self) -> usize {
         match &self.val {
             ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => 0,
-            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => size_of_val(&**xs),
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) | ArenaVal::Seq(xs) => size_of_val(&**xs),
             ArenaVal::Record(fs) => size_of_val(&**fs),
             ArenaVal::Func(kv) => size_of_val(&**kv),
         }
@@ -271,6 +271,7 @@ pub(crate) mod tag {
     pub(crate) const SEQ: u64 = 6;
     pub(crate) const RECORD: u64 = 7;
     pub(crate) const FUNC: u64 = 8;
+    pub(crate) const UNSORTED: u64 = 9;
 }
 
 fn full(table: &'static str) -> impl Fn(Full) -> ResourceStop {
@@ -628,11 +629,11 @@ impl InternArena {
                 h.add(self.models.get(m.0).hash);
                 h.finish()
             }
-            Key::Set(xs) | Key::Seq(xs) => {
-                let mut h = Hasher::new(if matches!(key, Key::Set(_)) {
-                    tag::SET
-                } else {
-                    tag::SEQ
+            Key::Set(xs) | Key::Unsorted(xs) | Key::Seq(xs) => {
+                let mut h = Hasher::new(match key {
+                    Key::Set(_) => tag::SET,
+                    Key::Unsorted(_) => tag::UNSORTED,
+                    _ => tag::SEQ,
                 });
                 h.add(xs.len() as u64);
                 for &x in xs {
@@ -719,11 +720,7 @@ impl InternArena {
     /// The set of `xs`, sorted in TLC's order and deduplicated; declined when two members are
     /// not proven comparable
     pub fn intern_set(&self, xs: Vec<Handle>) -> Rt<Handle> {
-        // a mixed-sort diagnostic can print the entire set, including later operands
-        for &x in &xs {
-            self.checked(x)?;
-        }
-        ops::set(self, xs)
+        self.holding(Held::ANY).set(xs)
     }
 
     /// The sequence (or tuple) `<<xs[0], xs[1], ...>>`
@@ -757,11 +754,7 @@ impl InternArena {
     /// order. A key given twice with one value counts once; with two it is TLC's error.
     /// Declined when two keys are not proven comparable
     pub fn intern_func(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
-        for &(k, v) in &kv {
-            self.checked(k)?;
-            self.checked(v)?;
-        }
-        ops::function(self, kv)
+        self.holding(Held::ANY).func(kv)
     }
 
     /// Interns an owned value and everything inside it
@@ -803,7 +796,9 @@ impl InternArena {
             ArenaVal::Int(i) => DynVal::Int(*i),
             ArenaVal::Str(s) => DynVal::Str(self.str(*s).into()),
             ArenaVal::Model(m) => DynVal::Model(self.model_name(*m).into()),
-            ArenaVal::Set(xs) => DynVal::Set(xs.iter().map(|&x| self.decode(x)).collect()),
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => {
+                DynVal::Set(xs.iter().map(|&x| self.decode(x)).collect())
+            }
             ArenaVal::Seq(xs) => DynVal::Seq(xs.iter().map(|&x| self.decode(x)).collect()),
             ArenaVal::Record(fs) => DynVal::Record(
                 fs.iter()

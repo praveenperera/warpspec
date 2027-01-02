@@ -17,7 +17,7 @@ mod sequence;
 mod union;
 
 use crate::pipeline::DeclineRule;
-use sequence::is_sequence;
+pub(super) use arithmetic::LISTED_POWER;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative};
@@ -27,9 +27,12 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
-use super::value::{Demand, all_static, comparable};
-use super::varying::ModelTypes;
-use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
+use super::operand::Reads;
+use super::value::{Demand, all_static, comparable, is_always_set};
+use super::varying::{ModelTypes, NO_SET};
+use super::{
+    Halt, Mode, R, Spec, St, is_set, members, sorts, static_bool, static_int, unsupported,
+};
 use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{BagCall, BitCall, FoldMethod, SetClass, unplanned_builtin};
 use crate::pipeline::core_ir::{
@@ -51,6 +54,15 @@ fn unplanned(b: BuiltinId, id: Option<ExprId>) -> Halt {
         id,
         DeclineRule::UnprovenOperation.with_detail(unplanned_builtin(b)),
     ))
+}
+
+/// `e` under its label, where it has one
+fn unlabeled(e: &Expr) -> &Expr {
+    if let ExprKind::Label(x) = &e.kind {
+        x
+    } else {
+        e
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -83,45 +95,223 @@ impl<'a> Spec<'a> {
         if let (B::BagMethod(BagCheck::Difference), [a, b, _]) = (b, args) {
             return self.combine_bags(Combine::Difference, [a, b], env, st, id);
         }
+        if let (B::BagMethod(BagCheck::Subset), [a, b, _]) = (b, args) {
+            return self.combine_bags(Combine::Subset, [a, b], env, st, id);
+        }
         if let Some(call) = BagCall::of(b, args) {
             return self.bag_query(call, env, st, id);
         }
         if let (B::Domain, [operand]) = (b, args) {
-            return self.function_domain(operand, env, st, id);
+            return self.function_domain(operand, env, st, Demand::Value, id);
         }
         if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
-            return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
+            let held = self.held(st, operand, env);
+            return self.value_by(operand, env, st, Demand::Injectivity(e.id(), held));
         }
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
         }
+        if let (B::IsFiniteSet, [set]) = (b, args)
+            && let Some(finite) = self.finite_lazy(set, env, st, e)?
+        {
+            return Ok(finite);
+        }
+        if let (B::Cardinality, [set]) = (b, args)
+            && let Some(one) = self.one_function(set, env, st)?
+        {
+            return Ok(one);
+        }
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
         }
-        // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
-        // order of its own, walks the left set's members one at a time in TLC's order through
+        if let (B::Cardinality, [set]) = (b, args)
+            && let Some(count) = self.unlisted_count(set, env, st, e)?
+        {
+            return Ok(count);
+        }
+        // a subset test against a set TLC may not hold reduced, an interval, or of a set TLC
+        // lists in an order of its own, walks the left set's members one at a time in TLC's order through
         // the single SetForm owner
         if let (B::Subseteq, [left, right]) = (b, args) {
             let right_class = self.form(st, right, env);
             if right_class.reduces() != Some(true)
                 || right_class == SetClass::Interval
                 || !self.form(st, left, env).lists_canonically()
+                || self.may_stay_lazy(right, env, st)?
             {
                 return self.subset_of(left, right, env, st, id);
             }
         }
         let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            vals.push(if b == B::BigUnion {
-                self.union_operand(a, env, st)?
+        for (i, a) in args.iter().enumerate() {
+            let val = if b == B::BigUnion {
+                self.union_operand(a, env, st, Demand::Value)?
+            } else if b == B::Cardinality || self.converts_operand(b, i, args, st) {
+                self.value_by(a, env, st, Demand::Normalized)?
+            } else if b == B::Subseteq && i == 0 {
+                match self.or_declined(|s| s.listed(a, env, st))? {
+                    Some(left) => left,
+                    None => return self.subset_of(a, &args[1], env, st, id),
+                }
             } else {
                 self.value(a, env, st)?
-            });
+            };
+            vals.push(val);
         }
         self.builtin_of(b, args, vals, env, st, id)
     }
 
-    /// `Permutations(set)`, which has a plan only for the empty set
+    /// Whether TLC takes operand `i` of `b` for a sequence, converting a function, and nothing an
+    /// operand after it raises comes first
+    fn converts_operand(&self, b: BuiltinId, i: usize, args: &'a [Expr], st: &St) -> bool {
+        let sequence = match i {
+            0 => matches!(
+                b,
+                BuiltinId::Len
+                    | BuiltinId::Head
+                    | BuiltinId::Tail
+                    | BuiltinId::Append
+                    | BuiltinId::Concat
+                    | BuiltinId::SubSeq
+            ),
+            _ => b == BuiltinId::Concat,
+        };
+        sequence && args[i + 1..].iter().all(|x| self.quiet(x, st))
+    }
+
+    /// `SUBSET set`: TLC constructs a lazy `SubsetValue` without checking whether `set` is a
+    /// set until an operation lists or tests it, so an unlisted non-set traps rather than
+    /// raising TLC's enumeration error. `SubsetValue.isEmpty()` returns `false` without
+    /// inspecting `set`, so `Demand::SameKind` also keeps it unlisted
+    pub(super) fn power_of(
+        &mut self,
+        set: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if d.is_evaluated() {
+            self.value_by(set, env, st, Demand::Evaluated)?;
+            return self.discarded_set(id);
+        }
+        // TLC sorts the set before it lists its subsets
+        let sub_demand = match d.lists() {
+            true => Demand::Sorted,
+            false => Demand::Value,
+        };
+        let v = self.value_by(set, env, st, sub_demand)?;
+        let is_set = self.is_set(&v, id)?;
+        self.kept_at_once(is_set, sub_demand, id)?;
+        match v {
+            CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
+            v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
+                if self.most(&v).is_none_or(|n| n >= 31) {
+                    return unsupported(
+                        DeclineRule::LoweringCapacityLimit,
+                        "a powerset whose size may exceed a signed 32-bit count",
+                    );
+                }
+                let sort = Sort::Set(Box::new(sorts::of(&v)));
+                self.produce(SetSource::Power(v), sort, id)
+            }
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
+            CoreVal::Dynamic(..) => unsupported(DeclineRule::OperandSort, "SUBSET of a non-set"),
+        }
+    }
+
+    /// `Len(s)`: when `s` is a literal tuple, TLC builds a `TupleValue` without listing any
+    /// lazy sets in its elements and returns its arity
+    pub(super) fn len_of(
+        &mut self,
+        operand: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let inner = unlabeled(operand);
+        if let ExprKind::Tuple(xs) = &inner.kind {
+            for x in xs {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.int(xs.len());
+        }
+        if is_always_set(inner) || kept_by(inner).is_some() {
+            let mut listed = Vec::new();
+            self.printed_operands(inner, env, st, &mut listed)?;
+            for v in &listed {
+                self.sort_whole(v)?;
+            }
+            return self.fail(
+                FaultCause::ModuleError,
+                "Attempted to apply Len to a non-sequence".into(),
+                id,
+            );
+        }
+        let v = self.value_by(operand, env, st, Demand::Normalized)?;
+        self.length_of(v, id)
+    }
+
+    /// Adds to `listed` the values TLC lists to print the set `e`. It prints a set it keeps by
+    /// its operands, such as `[S -> T]`, without reading whether they are sets
+    fn printed_operands(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        listed: &mut Vec<CoreVal>,
+    ) -> R<()> {
+        let inner = unlabeled(e);
+        if let Some(operands) = kept_by(inner) {
+            return (operands.into_iter())
+                .try_for_each(|x| self.printed_operands(x, env, st, listed));
+        }
+        let demand = match is_always_set(inner) {
+            true => Demand::Normalized,
+            false => Demand::Value,
+        };
+        listed.push(self.value_by(inner, env, st, demand)?);
+        Ok(())
+    }
+
+    fn length_of(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(_) => self.length(&v, id),
+            CoreVal::Dynamic(..) => self.sequence_len(&v, Reads::TupleOrString, "Len", id),
+        }
+    }
+
+    /// `IsFiniteSet(v)` of a value that is not one of TLC's infinite sets. TLC takes a tuple, a
+    /// record and a function it listed for finite, and fails on a function it keeps lazily
+    fn is_finite(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match (v, sorts::of(v)) {
+            (CoreVal::Static(s), _) if is_set(s) => Ok(self.bool(true)),
+            _ if sorts::kind_of(v) == Some(sorts::Kind::Function) => unsupported(
+                DeclineRule::LazyValue,
+                "IsFiniteSet of a function, which TLC tells by the form it holds",
+            ),
+            (CoreVal::Dynamic(..), Sort::Set(_)) => Ok(self.bool(true)),
+            (CoreVal::Dynamic(..), Sort::Dynamic) => {
+                let is_set = self.is_set(v, id)?;
+                self.trap_unless(
+                    is_set,
+                    TrapReason::Unsupported,
+                    "IsFiniteSet of a value that is no set",
+                    id,
+                )?;
+                Ok(self.bool(true))
+            }
+            (CoreVal::Dynamic(..), Sort::Bottom) => self.no_value("IsFiniteSet", id),
+            _ => self.fail(
+                FaultCause::EvalError,
+                "Attempted to check if a value that is no set is a finite set".into(),
+                id,
+            ),
+        }
+    }
+
+    /// `Permutations(set)`, which has a plan only for the empty set. TLC lists and sorts the set
+    /// before it permutes it
     fn permutations(
         &mut self,
         set: &'a Expr,
@@ -129,7 +319,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let v = self.value(set, env, st)?;
+        let v = self.value_by(set, env, st, Demand::Normalized)?;
         if let CoreVal::Static(c) = &v
             && matches!(c.node(), Node::Set(xs) if xs.is_empty())
         {
@@ -214,30 +404,21 @@ impl<'a> Spec<'a> {
                         .zip(&vals)
                         .all(|(a, v)| s.computed_val(st, a, env, v))
                 })?;
-                self.subseteq(arg(0), arg(1), id)
+                let members = sorts.map(|sort| sorts::elem(&sort));
+                match comparable(&members[0], &members[1], self.types) {
+                    true => self.subseteq(arg(0), arg(1), id),
+                    false => self.holding(args, env, st, |s| s.subseteq(arg(0), arg(1), id)),
+                }
             }
-            B::Subset => match arg(0) {
-                CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
-                v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    if self.most(&v).is_none_or(|n| n >= 31) {
-                        return unsupported(
-                            DeclineRule::LoweringCapacityLimit,
-                            "a powerset whose size may exceed a signed 32-bit count",
-                        );
-                    }
-                    let sort = Sort::Set(Box::new(sorts::of(&v)));
-                    self.produce(SetSource::Power(v), sort, id)
-                }
-                v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
-                CoreVal::Dynamic(..) => {
-                    unsupported(DeclineRule::OperandSort, "SUBSET of a non-set")
-                }
-            },
+            B::Subset => unreachable!("handled by power_of"),
             B::BigUnion => self
-                .big_union(arg(0), &args[0], env, st, id)
+                .big_union(arg(0), &args[0], env, st, Demand::Value, id)
                 .map(|v| v.value),
             B::Domain => self.domain(arg(0), id),
             B::Cardinality => match arg(0) {
+                v @ CoreVal::Static(_) if !self.always_a_set(&v) => {
+                    self.fail_printed(&v, NO_SET.into(), id)
+                }
                 CoreVal::Static(s) => {
                     let n = ops::cardinality(self.tree, &s);
                     let n = self.op(n, id)?;
@@ -250,35 +431,34 @@ impl<'a> Spec<'a> {
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
-                CoreVal::Dynamic(..) => unsupported(
+                v @ CoreVal::Dynamic(
+                    _,
+                    Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Symbol
+                    | Sort::Model
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. },
+                ) => self.fail_printed(&v, NO_SET.into(), id),
+                CoreVal::Dynamic(_, Sort::Bottom) => unsupported(
                     DeclineRule::OperandSort,
-                    "Cardinality of a value whose sort is no set",
+                    "Cardinality of a value with no sort",
                 ),
             },
-            B::IsFiniteSet => match arg(0) {
-                CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
-                CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
-                CoreVal::Static(_) | CoreVal::Dynamic(..) => unsupported(
-                    DeclineRule::LazyValue,
-                    "IsFiniteSet of a value that is no listed set",
-                ),
-            },
-            B::Len => {
-                let v = arg(0);
-                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
-                {
-                    return unsupported(
-                        DeclineRule::OperandSort,
-                        "Len of a value whose sort is no sequence",
-                    );
-                }
-                self.length(&v, id)
-            }
+            B::IsFiniteSet => self.is_finite(&arg(0), id),
+            B::Len => self.length_of(arg(0), id),
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
-            B::AtAt => self.merge(args, [arg(0), arg(1)], id),
+            B::AtAt => self.merge(args, [arg(0), arg(1)], env, st, id),
             B::ColonGt if all_static(&vals).is_none() => {
-                self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id)
+                match self.packed_single(&arg(0), &arg(1), id)? {
+                    Some(f) => Ok(f),
+                    None => self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id),
+                }
             }
             B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
@@ -519,7 +699,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Short-circuit over a domain without constructing a set of results.
-    fn test_members(
+    pub(super) fn test_members(
         &mut self,
         all: bool,
         domain: Domain,
@@ -535,28 +715,77 @@ impl<'a> Spec<'a> {
         Ok(CoreVal::Dynamic(acc, Sort::Bool))
     }
 
-    /// DOMAIN reads an unbuilt constructor's bound without forcing any entry
-    fn function_domain(
+    /// DOMAIN reads an unbuilt constructor's bound without forcing any entry, and rejects
+    /// syntactic sets without listing their operands
+    pub(super) fn function_domain(
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if is_always_set(f) {
+            self.value_by(f, env, st, Demand::Evaluated)?;
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to apply the operator DOMAIN to a non-function".into(),
+                id,
+            );
+        }
         if let Some(c) = self.selected_constructor(f, env, st)?
             && c.binds.len() == 1
         {
+            let class = self.value_class(st, &c.binds[0].set, &c.env);
             // A receiver never needs to build an entry for DOMAIN. If the
             // name already holds a graph, its entries already succeeded.
             if self.target == FunctionTarget::KeepLazy
                 || c.recursive
                 || matches!(f.kind, ExprKind::App(..))
-                || c.binds
-                    .iter()
-                    .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
+                || class.class.reduces() == Some(false)
             {
-                let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
-                return Ok(sets.remove(0));
+                return self.value_by(&c.binds[0].set, &c.env, st, d);
+            }
+            if d.is_evaluated()
+                && class.class.reduces() == Some(true)
+                && !class.always_reduces()
+                && !self.facts.effects.at(c.binds[0].set.id()).any()
+            {
+                // TLC builds the function, whose body may fail, only over a set it holds reduced
+                let set = self.set_val(&c.binds[0].set, &c.env, st)?;
+                let built = self.reducible(&set, id)?;
+                return self.cond(
+                    built,
+                    |s| {
+                        s.value(f, env, st)?;
+                        s.discarded_set(id)
+                    },
+                    |s| s.discarded_set(id),
+                );
+            }
+            if !class.always_reduces() && !self.facts.effects.at(c.binds[0].set.id()).any() {
+                let dom = self.value_by(&c.binds[0].set, &c.env, st, d)?;
+                let is_set = self.is_set(&dom, id)?;
+                if static_bool(&is_set) == Some(false) {
+                    // A non-set domain is never Reducible, so TLC builds a lazy FcnLambdaValue
+                    // without evaluating the body and DOMAIN returns the domain value itself.
+                    // If the caller is immediately listing it, fail here rather than widening an
+                    // enclosing conditional join to Sort::Dynamic.
+                    return match d.needs_set() {
+                        true => self.enumerable(dom, id),
+                        false => Ok(dom),
+                    };
+                }
+                if class.class.reduces() == Some(true) && static_bool(&is_set).is_none() {
+                    return self.cond(
+                        is_set,
+                        |s| {
+                            let value = s.value(f, env, st)?;
+                            s.domain(value, id)
+                        },
+                        |_| Ok(dom),
+                    );
+                }
             }
             if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {
                 let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
@@ -567,8 +796,8 @@ impl<'a> Spec<'a> {
             let cond = self.truth(test, env, st, "an IF condition")?;
             return self.cond(
                 cond,
-                |s| s.function_domain(yes, env, st, id),
-                |s| s.function_domain(no, env, st, id),
+                |s| s.function_domain(yes, env, st, d, id),
+                |s| s.function_domain(no, env, st, d, id),
             );
         }
         let value = self.value(f, env, st)?;
@@ -598,13 +827,15 @@ impl<'a> Spec<'a> {
                 );
             }
         };
+        let refused = || format!("A Bags operator was applied to a value that is not {what}");
         if sort == Sort::Dynamic && matches!(given, CoreVal::Dynamic(..)) {
             // counting the set or listing the keys fails on just the values TLC does not convert
-            let op = match check == BagCheck::Set {
-                true => ArenaOp::Card,
-                false => ArenaOp::ModuleDomain,
-            };
-            self.on_arena(op, [given], id)?;
+            if check == BagCheck::Set {
+                self.cardinality(given, id)?;
+            } else {
+                self.refuse_set(&given, refused(), id)?;
+                self.on_arena(ArenaOp::ModuleDomain, [given], id)?;
+            }
             return self.value(body, env, st);
         }
         if converts {
@@ -616,11 +847,7 @@ impl<'a> Spec<'a> {
                 "a Bags operator on a value whose shape varies across states",
             );
         }
-        self.fail(
-            FaultCause::ModuleError,
-            format!("A Bags operator was applied to a value that is not {what}"),
-            id,
-        )
+        self.fail_printed(&given, refused(), id)
     }
 
     /// An operator computed only on values known at compile time
@@ -640,6 +867,33 @@ impl<'a> Spec<'a> {
         let r = f(self, &cs);
         self.op(r, id).map(CoreVal::Static)
     }
+}
+
+/// The operands by which TLC keeps the set `e`, none for a value it lists. It lists a union of
+/// two sets where it has listed both, and an intersection or a difference where it has listed
+/// either
+fn kept_by(e: &Expr) -> Option<Vec<&Expr>> {
+    use BuiltinId as B;
+    let is_kept = |x: &Expr| kept_by(x).is_some();
+    let e = unlabeled(e);
+    if let ExprKind::FuncSet(from, to) = &e.kind {
+        return Some(vec![from, to]);
+    }
+    if let ExprKind::RecordSet(fields) = &e.kind {
+        return Some(fields.iter().map(|(_, x)| x).collect());
+    }
+    if let ExprKind::Product(xs) = &e.kind {
+        return Some(xs.iter().collect());
+    }
+    let ExprKind::Builtin(b, xs) = &e.kind else {
+        return None;
+    };
+    let kept = match *b == B::Union {
+        true => xs.iter().any(is_kept) && xs.iter().all(|x| is_kept(x) || is_always_set(x)),
+        false if matches!(b, B::Intersect | B::SetMinus) => xs.iter().all(is_kept),
+        false => matches!(b, B::Subset | B::Seq | B::Nat | B::IntSet | B::Strings),
+    };
+    kept.then(|| xs.iter().collect())
 }
 
 /// How many arguments built-in `b` takes, none for one this pass never computes

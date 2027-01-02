@@ -6,17 +6,18 @@ pub mod device;
 pub mod pipeline;
 
 use device::CudaCompiler;
+use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_cuda::{
     CacheDir, CompileError, Kernels, Model, Program, StepRule,
     compile::compile_direct_for_device,
     compile_program,
     driver::{Device, Driver},
     nvrtc::Nvrtc,
-    search::{self, Options, SpillConfig},
-    sim::Simulator,
+    search::{self, CompactOptions, Options, SpillConfig},
     trace::Tracer,
 };
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget};
+use warpspec_lir::admission::{Admitted, Refusal, Simulate};
 use warpspec_lir::{GpuModule, ir::VisitOp, meta::InitCutoff, pruned::Decoder, verify};
 use warpspec_trace::{Failure, InvKind, Val, reconstruct_first_invariant, render};
 
@@ -36,9 +37,6 @@ pub fn options(model: &Model) -> Options {
         batch: 1,
         deadlock: model.meta().check_deadlock,
         fit_frontier: false,
-        compact: None,
-        spill: None,
-        threads: 1,
         levels: false,
         progress: None,
         dense: false,
@@ -82,10 +80,15 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
     let mut ir = package.lir().unwrap().clone().into_module();
     assert_eq!(ir.meta.init_generated, 2);
     assert_eq!(ir.meta.init_at, [0, 1]);
-    assert_eq!(ir.meta.init_pruned, [1]);
+    assert_eq!(ir.meta.checks.pruned_codes().unwrap().init, [1]);
     ir.meta.init.clear();
     ir.meta.init_generated = 1;
     ir.meta.init_at = vec![0];
+    let [UnkeyedInit::Pruned { at, state }] = ir.meta.unkeyed_init.as_mut_slice() else {
+        panic!("the pruned Init state has no words")
+    };
+    assert_eq!((*at, state.as_slice()), (1, &[1][..]));
+    *at = 0;
     let verified = verify(ir).unwrap();
     let decoder = Decoder::new(verified.module()).unwrap();
     let module = GpuModule::try_from(verified).unwrap();
@@ -98,16 +101,11 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
         Program::Simulate(StepRule::Successor),
         None,
     )?;
-    let codes = Simulator::open(&simulation, 0)
-        .unwrap()
-        .init_codes()
-        .unwrap();
-    assert!(codes.is_empty());
-    let initial = model
-        .meta()
-        .first_init_failure(&codes, &[])
-        .unwrap()
-        .unwrap();
+    assert_eq!(
+        Admitted::<Simulate, _>::check(&simulation).unwrap_err(),
+        Refusal::NoInitialState
+    );
+    let initial = model.meta().first_init_failure(&[], &[]).unwrap().unwrap();
     assert_eq!(
         initial.stop.init,
         Some(InitCutoff {
@@ -116,23 +114,26 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
         })
     );
     assert_eq!(initial.stop.err, search::ERR_INVARIANT);
-    let mut opts = options(&model);
+    let opts = options(&model);
     let dir = tempfile::tempdir().unwrap();
-    let plain = search::verdict(&kernels, &opts).unwrap();
-    assert_eq!(plain.stop, Some(initial.stop));
-    opts.compact = Some(1024);
+    let plain = search::verdict(Admitted::check(&kernels).unwrap(), &opts).unwrap();
+    assert_eq!(plain.stop(), Some(initial.stop));
     for spill in [
         None,
         Some(SpillConfig {
             dir: dir.path().into(),
             ram: 1,
+            threads: 1,
         }),
     ] {
-        opts.spill = spill;
-        let out = search::run(&kernels, &opts).unwrap();
-        assert_eq!(out.stop, Some(initial.stop));
+        let tier = CompactOptions {
+            buckets: 1024,
+            spill,
+        };
+        let out = search::compact(Admitted::check(&kernels).unwrap(), &opts, &tier).unwrap();
+        assert_eq!(out.stop(), Some(initial.stop));
     }
-    let mut tracer = Tracer::open(&kernels, 0).unwrap();
+    let mut tracer = Tracer::open(Admitted::check(&kernels).unwrap(), 0).unwrap();
     let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10).unwrap();
     assert_eq!(first.code, initial.stop.inv);
     assert_eq!(first.path, warpspec_trace::pruned_init(0));

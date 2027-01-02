@@ -12,7 +12,7 @@ FuzzTLA, Maven, and the JDK it builds with are dev-time oracles. `cargo xtask fu
 cargo xtask fuzz setup
 
 # the warpspec binaries the adapter runs
-CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p warpspec-reference
+CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
 
 # a pbt corpus that runs TLC, Apalache and warpspec on every entry
 cargo xtask fuzz init --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 --max-entries 6000 --seed 1
@@ -35,7 +35,7 @@ cargo xtask fuzz extract --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 6a93c60e ~/.c
 - `checkers = ["tlc", "apalache", "generic"]`.
 - `apalache = false` in the generic table, because warpspec reads neither the `Apalache` nor the `Variants` module. FuzzTLA then generates no folds or variants for any checker.
 - `label` in `[generator] ignore`, unless `--labels` is passed. Labels with parameters (`l(p) :: e`), which FuzzTLA generates inside quantifiers and actions, were 10 of the 17 refusals in a 20-entry trial run, when warpspec's generator still parsed with `tla-mc`. It now parses them as SANY does, so `--labels` puts them back in the comparison.
-- A warpspec limit per check (`--warpspec-timeout`, default 240 s) below FuzzTLA's own limit for the generic stage, and a memory scope of 8 GB per invocation.
+- A warpspec limit per check (`--warpspec-timeout`, default 240 s) below FuzzTLA's own limit for the generic stage, and a memory scope of 8 GB per invocation, because each check builds a runner with rustc.
 - `--archive <corpus>-warpspec-checked` for the adapter (see below).
 
 ## The adapter
@@ -65,7 +65,9 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | `temporal_evaluation`: a constant part of a PROPERTY failed to evaluate as TLC built its tableau, or a temporal PROPERTY's state predicate failed to evaluate on an initial state, and TLC's second pass over Init raised nothing | 75 | `fail` |
 | `invariant_level`: an INVARIANT with primes or temporal operators, refused before any state | 76 | `fail` |
 | `tautology`: PROPERTY temporal formulas that simplify to a tautology, refused before any state | 77 | `fail` |
-| `init_evaluation`: computing the initial states, the cfg's VIEW on one of them, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
+| `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
+| `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
+| `possible_evaluation`: a `_POSSIBLE` predicate failed to evaluate on an initial state | 75 | `fail` |
 | a spec SANY rejects, or a cfg TLC rejects (`error.kind` `spec` or `config`) | 150 or 151 | `fail` |
 | `encoding_overflow`: a successor or invariant value outside the state encoding, a compiled runner encoding-class trap (`capacity`, `outside_universe`, `interval_room`, `recursion_depth`) during forced compiled BFS/DFID search, or a generation stop on an initial value outside the encoding (`initial value N does not fit …`) | 5 | `crash`: never compared |
 | refused: generation error, full table | 1 | `crash`: never compared |
@@ -75,7 +77,7 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 
 The checker exits 255 for arithmetic overflow in an action and 75 for overflow in Init. Both adapter modes send 75 for an evaluation error with exit 255 unless the diagnostic says “TLC can't handle a number this big.” Stock FuzzTLA recognizes 255 only with that message. The diagnostic keeps the original exit code.
 
-warpspec raises `encoding_overflow` for a successor or invariant value outside its state encoding, and during forced compiled BFS/DFID search for compiled runner encoding-class traps (`capacity`, `outside_universe`, `interval_room`, `recursion_depth`); an action whose evaluation failed is reported as TLC reports it (`next_evaluation`, or `assert` for a false `Assert`), and the adapter retains the checker exit code in its diagnostic. `warpspec check` chooses its layout once, before the search ([Widening the layout](architecture.md#widening-the-layout)). When a value outgrows it or hits a compiled trap, default `auto` selection falls back to the interpreter, so the adapter sees an encoding stop only where the interpreter gives no answer either. Under a forced compiled backend, non-encoding traps report a `runner` stop with `unsupported` (`Unsupported`, `MixedKinds`, `CoupledSymmetry`) or `unsettled` (`SetOrder`, `SetCharge`) disposition rather than `encoding_overflow`, and `--simulate` reports a `runner` stop (`unsupported` or `unsettled`) when a walk stops early. An encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. A report from an older warpspec, which raised `encoding_overflow` for a failed action too, is still filed as unconfirmed rather than as agreement. `fuzz report` sorts it out from the tag line. An initial value outside the encoding is the same stop in the first state: Init produced the value, so the range or shape warpspec inferred is wrong, and filing it as a refusal would hide a wrong encoding (such as a range tightened from an invariant that Init already violates).
+warpspec raises `encoding_overflow` for a successor or invariant value outside its state encoding, and during forced compiled BFS/DFID search for compiled runner encoding-class traps (`capacity`, `outside_universe`, `interval_room`, `recursion_depth`); an action whose evaluation failed is reported as TLC reports it (`next_evaluation`, or `assert` for a false `Assert`), and the adapter retains the checker exit code in its diagnostic. When a value outgrows its layout, `warpspec check` searches again with a wider one ([Widening the layout](architecture.md#widening-the-layout)). Past the widest, or on another compiled trap, default `auto` selection falls back to the interpreter, so the adapter sees an encoding stop only where the interpreter gives no answer either. Under a forced compiled backend, non-encoding traps report a `runner` stop with `unsupported` (`Unsupported`, `MixedKinds`, `CoupledSymmetry`) or `unsettled` (`SetOrder`, `SetCharge`) disposition rather than `encoding_overflow`, and `--simulate` reports a `runner` stop (`unsupported` or `unsettled`) when a walk stops early. An encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. A report from an older warpspec, which raised `encoding_overflow` for a failed action too, is still filed as unconfirmed rather than as agreement. `fuzz report` sorts it out from the tag line. An initial value outside the encoding is the same stop in the first state: Init produced the value, so the range or shape warpspec inferred is wrong, and filing it as a refusal would hide a wrong encoding (such as a range tightened from an invariant that Init already violates).
 
 FuzzTLA treats an exit status outside TLC's table as a crash and leaves that entry out of every comparison, so a refusal can never count as agreement. The adapter's first output line is a tag such as `warpspec-fuzz: refused unsupported: <message>` or `warpspec-fuzz: encoding: <message>`. FuzzTLA saves that line in the entry's `.stacktrace` file, and `fuzz report` reads it back.
 
@@ -153,7 +155,7 @@ The aggregate fails when any of these holds:
 FuzzTLA draws from TLA+ at large, so most of what it generates is either something warpspec refuses or plain integers and sets. It rarely reaches the features warpspec added since, and it never runs warpspec's other search modes. `cargo xtask fuzz diff` covers both. It has its own generator (`xtask/src/fuzz/spec.rs`), and it compares TLC with warpspec in every mode a spec can run in. It needs no FuzzTLA, Maven or Apalache: only `java`, a `tla2tools.jar` and a release warpspec.
 
 ```sh
-CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p warpspec-reference
+CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
 
 # 500 specs, 8 at a time; exits 1 when any check disagrees or a mandatory check
 # compares too few specs
@@ -195,7 +197,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | Template | What it draws |
 |---|---|
 | `override` | Two of every three cases exercise function updates with integer or string keys, including `@@`, `:>`, `EXCEPT`, key removal, swaps and comparisons with tuples and records. Every third case draws from the full family, including mixed keys, evaluation order, bag counts and nested and top-level `Bags` modules. |
-| `module-overrides` | Scoped function values, Java callbacks that fall back to configured TLA+ helpers, and operator arguments to a parameterized instance. Replay checks the global value or definition selected by the config and follows scoped overrides on calls inside it. |
+| `module-overrides` | Scoped function values, Java callbacks that fall back to configured TLA+ helpers, and operator arguments to a parameterized instance. An `ENABLED`, `WF` or `SF` stated in a plain, parameterized or nested instance, over variables one argument substitutes, used as a guard, an invariant, a property, a conjunct of the `SPECIFICATION`, in a fair action or in a `LET`, whose own definitions the `ENABLED` may read. Replay checks the global value or definition selected by the config and follows scoped overrides on calls inside it. |
 | `symmetry` | `SYMMETRY Permutations(Procs)` over two or three model values, with asymmetric invariants and either a nested queue with mixed values or a hand-off action with an optional CONSTRAINT. Half the specs list the model values out of their text order (`zb, ya`), so the orbit member TLC keeps depends on TLC's own order of them; those specs carry the `unordered_names` feature. The `dfid` check is skipped: TLC's `-dfid` takes successors in a random order, so which orbit member it keeps, and an asymmetric invariant's verdict, changes between TLC's own runs |
 | `hostile-text` | variables, operators, parameters and record fields named after Rust, CUDA and MSL keywords or generated helpers (`fn`, `self`, `match`, `kernel`, `sp_build_9_9`), and strings and comments holding quotes, backslashes, comment and raw-string syntax, `\t` and `\n` escapes and non-ASCII text, all of which reach generated code through `crates/lir/src/rust_emit/` and the GPU emitters |
 | `multiplicity` | Primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks, nested and multi-path `EXCEPT`s, self-loops and duplicated primed branches. An operator argument evaluated as a value then guards two action paths, directly and through another operator. A short-circuited alternative must not add successors, print or raise an assertion. Assignment cases cover bare and nested `UNION`, named sets, intervals and operator calls |
@@ -229,14 +231,14 @@ For `community-io` and `statement-cache`, each run starts with a separate copy o
 
 ### The checks
 
-Each check uses pinned TLC (`faafd17`) as its reference. The checks on `rustc` run `warpspec-reference`, the [development-only checker](architecture.md#the-rustc-reference) that compiles the model with rustc, from beside the `warpspec` under test; it must be built from this checkout. Checks that need the same TLC search share its result. Worker and storage checks do not use another WarpSpec run as the reference.
+Each check uses pinned TLC (`faafd17`) as its reference. Checks that need the same TLC search share its result. Worker and storage checks do not use another WarpSpec run as the reference.
 
 Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including cold automatic selection. The compatibility CLI already uses TLC integers. The separate `default-ints` check runs the interpreter without `--tlc-ints`, using checked signed 64-bit arithmetic. If TLC reports an out-of-range literal or arithmetic overflow, this check records `no_reference` instead of comparing the wider result with the 32-bit error. The other checks still compare that error. Random campaigns include both integer modes. Use `--checks interp,default-ints` to compare them on any template.
 
 | Check | Reference | warpspec | Compared |
 |---|---|---|---|
-| `bfs` | TLC, `-workers 1` | `warpspec-reference`, `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the state sequence and the invariant |
-| `threads`, `threads-jit`, `threads-interp` | TLC, `-workers 1` | `--threads 4` with `warpspec-reference`, `--cpu-backend jit` or `interp` | same as `bfs` |
+| `bfs` | TLC, `-workers 1` | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the state sequence and the invariant |
+| `threads`, `threads-jit`, `threads-interp` | TLC, `-workers 1` | `--threads 4` with `--cpu-backend rustc`, `jit` or `interp` | same as `bfs` |
 | `compact` | TLC, `-workers 1` | `--compact 2^14` | same as `bfs` |
 | `spill` | TLC, `-workers 1` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | same as `bfs` |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
@@ -315,9 +317,9 @@ These defaults account for models a backend cannot check. An explicit `--min-cov
 
 | Template | Check | Minimum coverage |
 |---|---|---|
-| `lazy-function` | All checks requiring JIT or the rustc reference | 15% |
-| `module-overrides` | All checks requiring JIT or the rustc reference | 20% |
-| `runtime-class-set`, `mixed-failures` | All checks requiring JIT or the rustc reference | 25% |
+| `lazy-function` | All checks requiring JIT or rustc | 15% |
+| `module-overrides` | All checks requiring JIT or rustc | 20% |
+| `runtime-class-set`, `mixed-failures` | All checks requiring JIT or rustc | 25% |
 | `mixed-failures` | `continue-tlc` | 25% |
 | `subseq` | `dfid` | 35% |
 | `set-quantifier` | `dfid` | 15% |

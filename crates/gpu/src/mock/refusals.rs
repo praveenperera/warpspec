@@ -1,20 +1,17 @@
 //! What no search starts on: a model without all of TLC's checks, evidence that is malformed,
 //! and sizes no engine has.
 
-use std::time::Instant;
+use warpspec_lir::admission::{
+    Admitted, Compact, KernelMode, Live, Mode, Refusal, Search, Simulate, Trace,
+};
+use warpspec_lir::gpu::Kind;
+use warpspec_lir::meta::{
+    CheckCoverage, ChecksRefusal, LiveMeta, Liveness, MissingChecks, ModelMeta, PrunedChecks,
+    ViewMode,
+};
 
-use warpspec_lir::meta::{ChecksRefusal, Pruned};
-use warpspec_store::cset;
-use warpspec_store::spill::Config as SpillConfig;
-
-use super::bfs::MockBfsModel;
-use super::compact::MockDeviceCompact;
-use super::spill::MockSpill;
-use super::{PLAIN, base_meta};
-use crate::bfs::{PlainConfig, run_plain};
-use crate::compact::{DeviceCompactConfig, run_device_compact, run_host_compact};
+use super::base_meta;
 use crate::error::SearchError;
-use crate::spill::{SpillAdapter, run_spill};
 
 #[test]
 fn an_impossible_frontier_is_a_capacity_every_engine_lacks() {
@@ -39,50 +36,6 @@ fn an_impossible_frontier_is_a_capacity_every_engine_lacks() {
 }
 
 #[test]
-fn plain_bfs_view_refuses_lowered_liveness() {
-    let dev = MockBfsModel {
-        succ: |s| vec![s],
-        fp: |s| s + 1,
-        inv: |_| 0,
-        deadlock: false,
-        ..MockBfsModel::default()
-    };
-    let mut meta = base_meta(vec![0], vec![]);
-    meta.view = true;
-    meta.liveness = Some(warpspec_lir::meta::Liveness::Lowered(
-        warpspec_lir::meta::LiveMeta {
-            state_atoms: 0,
-            step_atoms: 0,
-            atom_names: Vec::new(),
-            fair: Vec::new(),
-            init: Vec::new(),
-            action: Vec::new(),
-            checks: Vec::new(),
-            solutions: Vec::new(),
-            tableau_atoms: Vec::new(),
-            safety_sinks: Vec::new(),
-        },
-    ));
-    let cfg = PlainConfig {
-        slots: 16,
-        max_slots: 16,
-        frontier: 16,
-        max_frontier: 16,
-        batch: 1,
-        grow_load: 0.5,
-        fourfold_below: 1 << 26,
-        ..PLAIN
-    };
-    let err = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap_err();
-    match err {
-        SearchError::Checks(refusal) => {
-            assert_eq!(refusal, warpspec_lir::meta::ChecksRefusal::ViewLiveness)
-        }
-        other => panic!("expected ViewLiveness refusal, got {other:?}"),
-    }
-}
-
-#[test]
 fn invalid_pruned_seed_is_never_an_invariant_stop() {
     use warpspec_abi::{INV_EVAL_ERROR, PRUNED_PROPERTY, PRUNED_TRUNCATED};
     use warpspec_lir::meta::{InitError, InitItem, PrunedCodes};
@@ -97,11 +50,8 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
         PRUNED_TRUNCATED | 1,
         PRUNED_PROPERTY | PRUNED_TRUNCATED | 1,
     ] {
-        meta.pruned = Pruned::Checked(PrunedCodes {
-            init: vec![1, code],
-            property: PRUNED_PROPERTY,
-            truncated: PRUNED_TRUNCATED,
-        });
+        meta.checks =
+            CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(vec![1, code])));
         assert_eq!(
             crate::init_pruned_stats(&meta),
             Err(InitError::Code {
@@ -110,8 +60,8 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
             })
         );
         assert!(matches!(
-            crate::checks_pruned(&meta),
-            Err(SearchError::Checks(ChecksRefusal::Init(InitError::Code {
+            Admitted::<Search>::check(&meta),
+            Err(Refusal::Checks(ChecksRefusal::Init(InitError::Code {
                 item: InitItem::Pruned(1),
                 ..
             })))
@@ -119,156 +69,124 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
     }
 }
 
-#[test]
-fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
-    let mut meta = base_meta(vec![1], vec!["Safe"]);
-    assert!(crate::checks_pruned(&meta).is_ok());
-    meta.dropped_checks = true;
-    match crate::checks_pruned(&meta) {
-        Err(SearchError::Checks(ChecksRefusal::DroppedChecks)) => {}
-        other => panic!("expected a refusal to load, got {other:?}"),
-    }
+fn lowered(atom_names: Vec<String>) -> Option<Liveness> {
+    Some(Liveness::Lowered(LiveMeta {
+        state_atoms: 0,
+        step_atoms: 0,
+        atom_names,
+        fair: Vec::new(),
+        init: Vec::new(),
+        action: Vec::new(),
+        checks: Vec::new(),
+        solutions: Vec::new(),
+        tableau_atoms: Vec::new(),
+        safety_sinks: Vec::new(),
+    }))
 }
 
-/// Each search the backends share refuses a probe's model that left out a check, before
-/// its device runs anything
-#[test]
-fn every_shared_search_refuses_a_model_that_left_out_a_check() {
-    let mut meta = base_meta(vec![0], vec![]);
-    meta.dropped_checks = true;
-    let dev = MockBfsModel {
-        succ: |s| vec![s],
-        fp: |s| s + 1,
-        inv: |_| 0,
-        deadlock: false,
-        ..MockBfsModel::default()
-    };
-    let plain = PlainConfig {
-        slots: 16,
-        max_slots: 16,
-        frontier: 8,
-        max_frontier: 8,
-        batch: 4,
-        grow_load: 0.5,
-        fourfold_below: 1 << 26,
-        ..PLAIN
-    };
-    match run_plain(&dev, &meta, &plain, Instant::now()) {
-        Err(SearchError::Checks(ChecksRefusal::DroppedChecks)) => {}
-        other => panic!("run_plain: expected a refusal, got {:?}", other.err()),
+/// What each mode's admission says of `meta`, in `Mode::ALL`'s order
+fn refusals(meta: &ModelMeta) -> [Option<Refusal>; 5] {
+    fn of<M: KernelMode>(meta: &ModelMeta) -> Option<Refusal> {
+        Admitted::<M>::check(meta).err()
     }
-    let mut compact = MockDeviceCompact::new(|s| vec![s], |s| s + 1, |_| 0, 100, 100, 100);
-    let cfg = DeviceCompactConfig {
-        slots: 100,
-        frontier: 100,
-        cands: 100,
-        buckets: cset::MIN_NB,
-        levels: false,
-        progress: None,
-    };
-    match run_device_compact(&mut compact, &meta, &cfg, Instant::now()) {
-        Err(SearchError::Stopped(why)) => assert_eq!(
-            why,
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-        ),
-        other => panic!(
-            "run_device_compact: expected a refusal, got {:?}",
-            other.err()
-        ),
-    }
-    let mut adapter = SpillAdapter::new(MockSpill::new(|_| 0..1, 4));
-    let err = run_host_compact(&mut adapter, &meta, 1, false)
-        .err()
-        .expect("run_host_compact refuses");
     assert_eq!(
-        err.to_string(),
-        "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        Mode::ALL,
+        [
+            Search::MODE,
+            Compact::MODE,
+            Simulate::MODE,
+            Trace::MODE,
+            Live::MODE
+        ]
     );
-    let dir = tempfile::tempdir().unwrap();
-    let spill = SpillConfig {
-        dir: dir.path().to_path_buf(),
-        ram: 0,
-    };
-    let err = run_spill(&mut adapter, &meta, &spill, 1, false)
-        .err()
-        .expect("run_spill refuses");
+    [
+        of::<Search>(meta),
+        of::<Compact>(meta),
+        of::<Simulate>(meta),
+        of::<Trace>(meta),
+        of::<Live>(meta),
+    ]
+}
+
+fn checks(refusal: ChecksRefusal) -> Option<Refusal> {
+    Some(Refusal::Checks(refusal))
+}
+
+#[test]
+fn a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for() {
+    let mut meta = base_meta(vec![0], vec!["Safe"]);
     assert_eq!(
-        err.to_string(),
-        "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
+        refusals(&meta),
+        [None, None, None, None, checks(ChecksRefusal::NoLiveness)]
+    );
+    meta.liveness = lowered(Vec::new());
+    assert_eq!(refusals(&meta), [const { None }; 5]);
+
+    let empty = base_meta(vec![], vec!["Safe"]);
+    assert_eq!(
+        refusals(&empty),
+        [
+            None,
+            None,
+            Some(Refusal::NoInitialState),
+            None,
+            checks(ChecksRefusal::NoLiveness)
+        ]
     );
 }
 
-struct UntouchedTraceDev;
-
-impl crate::trace::TraceDevice for UntouchedTraceDev {
-    type Uploaded = ();
-    type Error = SearchError;
-
-    fn stopped_error(msg: String) -> Self::Error {
-        SearchError::Stopped(msg)
-    }
-
-    fn wide_keys(&self) -> bool {
-        false
-    }
-
-    fn initial_stream(&mut self) -> Result<Option<Vec<warpspec_trace::Candidate>>, Self::Error> {
-        panic!("initial_stream must not run on an incomplete model")
-    }
-
-    fn emit_ordered(
-        &mut self,
-        _: &Self::Uploaded,
-        _: &warpspec_trace::twopass::OrderedOffsets,
-        _: usize,
-        _: usize,
-    ) -> Result<Vec<warpspec_trace::Row>, Self::Error> {
-        panic!("emit_ordered must not run on an incomplete model")
-    }
-
-    fn eval(&mut self, _: &[u64], _: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error> {
-        panic!("eval must not run on an incomplete model")
-    }
-
-    fn count(
-        &mut self,
-        _: &[u64],
-        _: usize,
-    ) -> Result<(Self::Uploaded, crate::trace::TraceCounts), Self::Error> {
-        panic!("count must not run on an incomplete model")
-    }
-
-    fn emit(
-        &mut self,
-        _: &Self::Uploaded,
-        _: &warpspec_trace::twopass::Offsets,
-        _: usize,
-        _: usize,
-    ) -> Result<warpspec_trace::twopass::Emitted, Self::Error> {
-        panic!("emit must not run on an incomplete model")
-    }
-}
-
 #[test]
-fn shared_tracer_refuses_models_with_incomplete_checks() {
-    let mut dropped = base_meta(vec![0], vec![]);
-    dropped.dropped_checks = true;
-    let mut skipped = base_meta(vec![0], vec![]);
-    skipped.pruned = Pruned::Skipped;
-    for (meta, expected) in [
+fn no_mode_launches_kernels_that_lack_a_check() {
+    for (coverage, expected) in [
         (
-            dropped,
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
+            MissingChecks::Configured(PrunedChecks::NotNeeded),
+            ChecksRefusal::DroppedChecks,
         ),
+        (MissingChecks::Pruned, ChecksRefusal::SkippedPruned),
         (
-            skipped,
-            "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
+            MissingChecks::ConfiguredAndPruned,
+            ChecksRefusal::SkippedPruned,
         ),
     ] {
-        match crate::trace::Tracer::new(UntouchedTraceDev, &meta, 4) {
-            Err(SearchError::Stopped(why)) => assert_eq!(why, expected),
-            other => panic!("Tracer::new: expected refusal, got {:?}", other.err()),
-        }
+        let mut meta = base_meta(vec![0], vec!["Safe"]);
+        meta.checks = CheckCoverage::Incomplete(coverage);
+        assert_eq!(
+            refusals(&meta),
+            std::array::from_fn(|_| checks(expected.clone()))
+        );
+    }
+}
+
+#[test]
+fn a_view_refuses_the_modes_it_breaks() {
+    let mut meta = base_meta(vec![0], vec!["Safe"]);
+    meta.view = true;
+    assert_eq!(
+        refusals(&meta),
+        [
+            None,
+            Some(Refusal::View(ViewMode::Compact)),
+            Some(Refusal::View(ViewMode::Simulate)),
+            None,
+            checks(ChecksRefusal::NoLiveness),
+        ]
+    );
+    meta.liveness = lowered(Vec::new());
+    assert_eq!(
+        refusals(&meta),
+        std::array::from_fn(|_| checks(ChecksRefusal::ViewLiveness))
+    );
+}
+
+#[test]
+fn integers_past_a_device_word_refuse_every_mode() {
+    let mut meta = base_meta(vec![0], vec!["Safe"]);
+    meta.int_bits = 256;
+    for refusal in refusals(&meta) {
+        let Some(Refusal::Limit(limit)) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert!(matches!(limit.kind, Kind::WideInteger { .. }), "{limit:?}");
     }
 }
 

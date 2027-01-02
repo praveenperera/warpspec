@@ -12,11 +12,8 @@ fn ptx_traps_where_rust_does() {
     for (tag, p) in programs() {
         let mut mc = Machine::new(&p);
         for c in &trap_cases::calls() {
-            let got = mc.call(&c.func, &[c.a, c.b]);
-            match c.want {
-                Some(v) => assert_eq!(got, Ok(Some(v)), "{tag}: {c:?}"),
-                None => assert!(matches!(got, Err(Stop::Trap)), "{tag}: {c:?}: {got:?}"),
-            }
+            let got = call_case(&mut mc, &c.func, &[c.a, c.b]);
+            assert_eq!(got, Ok(c.want.map(|v| vec![v])), "{tag}: {c:?}");
         }
     }
 }

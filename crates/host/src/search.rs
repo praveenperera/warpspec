@@ -9,7 +9,7 @@
 mod bitmap;
 mod claims;
 mod direct;
-mod evidence;
+pub(crate) mod evidence;
 mod frontier;
 mod init;
 mod lineage;
@@ -19,15 +19,18 @@ mod roots;
 mod route;
 pub(crate) mod row;
 mod span;
+mod orbits;
 mod unreduced;
 mod visited;
 
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
+use warpspec_abi::wire::graph::{GraphDetail, GraphWriter};
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
@@ -36,12 +39,13 @@ pub(crate) use row::EncodingOrigin;
 pub(crate) use span::Sizes;
 pub(crate) use visited::{Numbering, Visited};
 
-use crate::ResolvedStorage;
+use crate::Storage;
 use crate::check_order::walk;
 use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
 use crate::init_order::claim_progress;
 use crate::liveness::claim::Recorder;
 use evidence::refused;
+use orbits::OrbitSteps;
 use pool::Pool;
 use route::Route;
 use row::{Rows, numbered};
@@ -60,7 +64,11 @@ pub(crate) struct Discoveries<P: Spec> {
     pub(crate) encoding: Option<EncodingOrigin>,
     /// Only a search that reached the expansion pool measured worker participation
     pub(crate) dispatch: Option<Dispatch>,
+    /// How long the search took, from its first initial state on
+    pub(crate) elapsed: Duration,
     pub(crate) tally: Tally,
+    /// The steps taken, where the request asks for the state graph
+    pub(crate) graph: Option<GraphWriter>,
     states: Discovered<P>,
 }
 
@@ -123,7 +131,7 @@ impl Properties {
 }
 
 impl<P: Spec> Discoveries<P> {
-    pub(crate) fn new(storage: &ResolvedStorage) -> Result<Self> {
+    pub(crate) fn new(storage: &Storage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
             walk_fault: None,
@@ -132,7 +140,9 @@ impl<P: Spec> Discoveries<P> {
             checkpoint: None,
             encoding: None,
             dispatch: None,
+            elapsed: Duration::ZERO,
             tally: Tally::default(),
+            graph: storage.graph.map(|detail| GraphWriter::new(detail, P::words())),
         })
     }
 
@@ -164,8 +174,29 @@ fn is_walk(request: &Request) -> bool {
 
 /// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
 /// depends on the workers `storage` asks for
-pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &ResolvedStorage) -> Result<SearchExit> {
+pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
     run_sized(seen, request, storage, Properties::Checked, InitEvidence::Strict, None)
+}
+
+/// Times a search alone. A model compiled in this process may compile code only once the search
+/// calls for it, as the JIT does for its trace walks, and that time is not the search's
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchClock {
+    began: Instant,
+    compiled: fn() -> Duration,
+    /// What the model had compiled when the search began
+    before: Duration,
+}
+
+impl SearchClock {
+    pub(crate) fn start<P: Spec>() -> Self {
+        Self { began: Instant::now(), compiled: P::compiled_on_demand, before: P::compiled_on_demand() }
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        let compiling = (self.compiled)().saturating_sub(self.before);
+        self.began.elapsed().saturating_sub(compiling)
+    }
 }
 
 /// [`run`] checking `properties`, with Init evidence as `evidence` asks and the spans of a
@@ -173,7 +204,7 @@ pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage
 pub(crate) fn run_sized<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &Request,
-    storage: &ResolvedStorage,
+    storage: &Storage,
     properties: Properties,
     evidence: InitEvidence,
     sizes: Option<Sizes>,
@@ -181,15 +212,16 @@ pub(crate) fn run_sized<P: Spec>(
     seen.encoding = None;
     seen.walk_fault = None;
     let route = Route::of::<P>(request, storage);
-    let numbers_graph = request.liveness
-        && P::meta().temporal_graph() == Ok(warpspec_abi::check_order::TemporalGraph::Direct);
+    let steps = request.liveness && (!P::meta().symmetry || OrbitSteps::of::<P>() == OrbitSteps::Made);
     let numbering =
-        if numbers_graph || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if steps || storage.graph == Some(GraphDetail::Edges) || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
     };
-    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes)?;
+    let clock = SearchClock::start::<P>();
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, clock)?;
+    seen.elapsed = clock.elapsed();
     seen.index = Some(table.summary());
     Ok(exit)
 }
@@ -199,11 +231,12 @@ fn begin<P: Spec>(
     seen: &mut Discoveries<P>,
     table: &mut Visited,
     request: &Request,
-    storage: &ResolvedStorage,
+    storage: &Storage,
     checked: &'static LiveMeta,
     evidence: InitEvidence,
     route: Option<Route>,
     sizes: Option<Sizes>,
+    clock: SearchClock,
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
@@ -214,7 +247,7 @@ fn begin<P: Spec>(
             storage.table == crate::StorageTable::Wide,
         )?;
     }
-    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
+    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume(clock));
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
         return Ok(why.into_stop(Progress::BeforeInit));
@@ -227,25 +260,18 @@ fn begin<P: Spec>(
     {
         return Ok(refusal(why, Progress::BeforeInit));
     }
-    let (mut live, full_states) = if request.liveness {
-        use warpspec_abi::check_order::TemporalGraph;
-        match meta.temporal_graph() {
-            Err(why) => return refused(crate::HostStop::unsupported(why.to_string()).into()),
-            Ok(TemporalGraph::Direct) => match Recorder::<P>::new(storage.live_spill()) {
-                Ok(recorder) => (Some(recorder), false),
+    let (mut live, orbits) = if request.liveness {
+        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
+        match TemporalGraph::select(CycleSearch::Run, meta.symmetry, meta.view) {
+            Err(why) => return refused(crate::HostStop::unsupported(why).into()),
+            Ok(TemporalGraph::Direct) => match storage.live_spill().and_then(|s| Recorder::<P>::new(&s)) {
+                Ok(recorder) => (Some(recorder), None),
                 Err(e) => return refused(e),
             },
-            Ok(TemporalGraph::FullStates) => {
-                if route.is_some_and(Route::lists_rows) {
-                    return refused(
-                        crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history").into(),
-                    );
-                }
-                (None, true)
-            }
+            Ok(TemporalGraph::FullStates) => (None, Some(OrbitSteps::of::<P>())),
         }
     } else {
-        (None, false)
+        (None, None)
     };
     let batch = mode.init_batch() == InitBatch::Whole;
     if batch && meta.init_error.is_some() {
@@ -263,16 +289,17 @@ fn begin<P: Spec>(
         mode,
         deadlock: request.deadlock,
         properties: checked,
-        liveness: live.is_some(),
+        liveness: live.is_some() || orbits == Some(OrbitSteps::Made),
         max_set_size,
         listed: route.is_some_and(Route::lists_rows),
         events: Vec::new(),
         bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
+        log: row::RowLog::default(),
     };
     let mut roots = roots::Occurrences::default();
     let mut lineage = lineage::Lineage::new(storage.lineage_spill().as_ref())?;
     let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut roots };
-    if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut())? {
+    if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut(), orbits)? {
         return Ok(exit);
     }
     if meta.runtime.is_some() {
@@ -291,8 +318,11 @@ fn begin<P: Spec>(
         && meta.runtime.is_none()
         && checked.action.is_empty()
         && meta.init_error.is_none()
-        && meta.init_generated == P::init().len() as u64
+        && meta.init_generated == (P::init().len() + P::unkeyed_init().len()) as u64
     {
+        if P::init().is_empty() {
+            return Ok(refusal("random walks from an entirely pruned Init", Progress::Unavailable));
+        }
         return walk::search::<P>(w, mode, request.deadlock, &mut seen.walk_fault);
     }
     let progress = claim_progress::<P>(mode, roots.len(), seen.states.len());
@@ -313,6 +343,11 @@ fn begin<P: Spec>(
         }
         _ => {}
     }
+    if let Some(graph) = &mut seen.graph {
+        for root in seen.states.range(0..seen.states.len()) {
+            graph.root(&root?.as_ref()[..P::words()]);
+        }
+    }
     // only a claim that lists its rows lists the roots before them
     let history = History { roots: if route.lists_rows() { roots.into_candidates::<P>()? } else { vec![] }, rows: vec![] };
     let workers = match route {
@@ -321,7 +356,7 @@ fn begin<P: Spec>(
     };
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
-        let search = ordered::Search { seen, table, request, storage, rows, live, full_states, history, lineage, prefix };
+        let search = ordered::Search { seen, table, request, storage, rows, live, orbits, history, lineage, prefix };
         let result = search.run(&mut pool, route, resume, sizes);
         seen.dispatch = Some(pool.dispatch);
         result
@@ -329,7 +364,7 @@ fn begin<P: Spec>(
 }
 
 /// Why this search cannot check the model's PROPERTIES
-fn unchecked_properties(request: &Request, storage: &ResolvedStorage) -> Option<&'static str> {
+fn unchecked_properties(request: &Request, storage: &Storage) -> Option<&'static str> {
     match request.search {
         Search::Continue => Some("PROPERTIES under --continue"),
         Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),

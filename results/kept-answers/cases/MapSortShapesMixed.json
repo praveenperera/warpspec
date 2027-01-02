@@ -6,7 +6,7 @@
   },
   "tlc_revision": "faafd1753",
   "inputs": {
-    "MapSortShapes.tla": "39dff17a961804a15c4f20a6adbddfb87ce7f633a07bba9bc36e55249416951f",
+    "MapSortShapes.tla": "a6b029b4c0b1416e3e11ef9b694a07b0b7a68a9b9f632376afe9de022d6ff0af",
     "MapSortShapesMixed.cfg": "ea9bc9a520aaabeae3f9c97592849bf442e3249c8910603fd102a9531e07f97f"
   },
   "tlc": {
@@ -55,24 +55,16 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 255,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
+      "walks": [
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           }
-        },
-        "trace": [
-          {
-            "f": "((\"a\" :> 0) :> 0)"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
       "answered": {

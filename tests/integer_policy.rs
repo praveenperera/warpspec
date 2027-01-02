@@ -119,7 +119,7 @@ fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
     for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
         for compat in [false, true] {
-            let mut cmd = Command::new(harness::program(backend));
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
             cmd.current_dir(dir.path()).args([
                 "check",
                 "Policy.tla",
@@ -345,15 +345,7 @@ fn runtime_integer_limits_in_next_and_invariant() {
                 if compat {
                     assert_eq!(v["exit_code"], tlc, "{v}");
                     assert_eq!(v["result"], "error", "{v}");
-                    assert_eq!(
-                        v["error"]["kind"],
-                        if invariant {
-                            "evaluation"
-                        } else {
-                            "int_overflow"
-                        },
-                        "{v}"
-                    );
+                    assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
                     assert_eq!(
                         harness::continued_counts(v),
                         if invariant { (2, 2, 1) } else { (2, 3, 1) },

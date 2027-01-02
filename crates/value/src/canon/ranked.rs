@@ -55,6 +55,12 @@ impl<T> RankedFields<T> {
         self.fields.iter().map(|(n, v)| (n, v))
     }
 
+    /// The same names, in the same order, with `f` of each field
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> RankedFields<U> {
+        let fields = self.fields.into_iter().map(|(n, v)| (n, f(v))).collect();
+        RankedFields { fields }
+    }
+
     /// The walk TLC makes testing the fields `candidate` against these, as `SetOfRcdsValue`
     /// does for membership and equality; an error where the two sides' names belong to
     /// different tables, which no one order ranks

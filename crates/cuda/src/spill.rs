@@ -5,17 +5,20 @@ use std::time::Instant;
 
 use eyre::{Result, bail};
 use serde_json::json;
-use warpspec_gpu::abi::{ERR_SET_FULL, ERR_TABLE_FULL, inv_code};
-use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
+use warpspec_abi::kernel::cuda::{SET_WORDS, ST_WORDS};
+use warpspec_gpu::Seeds;
+use warpspec_gpu::abi::{ERR_ENCODING, ERR_SET_FULL, ERR_TABLE_FULL};
+use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, run_spill};
+use warpspec_lir::admission::{Admitted, Compact};
 use warpspec_store::spill::{Config, Faults, Misses, decode};
 
 use crate::cset;
 use crate::driver::Buffer;
 use crate::search::{
-    Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable, Totals,
-    drv_err, finish,
+    Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable,
+    drv_err, read_set_stats, read_stats,
 };
-use crate::{Model, ModelMeta, Stop};
+use crate::{ModelMeta, Stop};
 
 /// Extra staging buffers for deterministic SYMMETRY expansion in CUDA `--spill`.
 struct SpillSymBufs {
@@ -123,15 +126,15 @@ impl SpillDevice for CudaSpill<'_> {
                 &self.stats,
             )?;
         }
-        let st = self.stats.download_prefix(5)?;
+        let st = read_stats(&self.stats)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];
         let mut span = SpanExpand {
             n_cand,
-            gen_all: st[0],
-            gen_in: st[1],
-            added: st[2],
-            err: st[3],
-            inv: inv_code(st[4]),
+            gen_all: st.gen_all,
+            gen_in: st.gen_in,
+            added: st.added,
+            err: st.err,
+            inv: st.inv,
             misses_collected: false,
         };
         // Plain spans are filtered separately, after deciding whether to split.
@@ -144,7 +147,7 @@ impl SpillDevice for CudaSpill<'_> {
             span.added = 0;
         }
         span.misses_collected = n_cand <= self.cands
-            && st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0;
+            && st.err & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0;
         if !span.misses_collected || n_cand == 0 {
             return Ok(span);
         }
@@ -152,7 +155,13 @@ impl SpillDevice for CudaSpill<'_> {
         if let Some(seen) = &sym.seed_seen {
             // `ws_seed` wrote candidates in exact Init order; preserve that order instead
             // of scrambling via parallel `ws_filter`.
-            self.gpu.fingerprints(&self.cand, n_cand, &self.fps)?;
+            self.fstats.zero()?;
+            self.gpu
+                .fingerprints(&self.cand, n_cand, &self.fps, &self.fstats)?;
+            span.err |= read_set_stats(&self.fstats)?.err;
+            if span.err & ERR_ENCODING != 0 {
+                return Ok(span);
+            }
             let cand_words = self.cand.download_prefix(k * w)?;
             let cand_fps = self.fps.download_prefix(k)?;
             for (i, &fp) in cand_fps.iter().enumerate() {
@@ -209,8 +218,10 @@ impl SpillDevice for CudaSpill<'_> {
             &self.fstats,
         )?;
         let n_miss = self.miss_len.download_prefix(1)?[0];
-        self.check(self.fstats.download_prefix(4)?[3])?;
-        self.gpu.fingerprints(&self.miss, n_miss, &self.fps)?;
+        self.check(read_set_stats(&self.fstats)?.err)?;
+        self.gpu
+            .fingerprints(&self.miss, n_miss, &self.fps, &self.fstats)?;
+        self.check(read_set_stats(&self.fstats)?.err)?;
         let (at, k) = (out.words.len(), n_miss as usize);
         out.words.resize(at + k * w, 0);
         self.miss.download(&mut out.words[at..])?;
@@ -226,10 +237,10 @@ impl SpillDevice for CudaSpill<'_> {
         self.stats.zero()?;
         self.gpu
             .check(&self.cur, (words.len() / w) as u64, &self.stats)?;
-        let st = self.stats.download_prefix(5)?;
+        let st = read_stats(&self.stats)?;
         Ok(Faults {
-            err: st[3],
-            inv: inv_code(st[4]),
+            err: st.err,
+            inv: st.inv,
         })
     }
 
@@ -243,9 +254,9 @@ impl SpillDevice for CudaSpill<'_> {
         self.fstats.zero()?;
         self.gpu
             .vinsert(&self.cur, n, &self.set, self.g.nb, &self.fstats)?;
-        let f = self.fstats.download_prefix(4)?;
-        self.check(f[3] & !ERR_SET_FULL)?;
-        Ok(f[0])
+        let f = read_set_stats(&self.fstats)?;
+        self.check(f.err & !ERR_SET_FULL)?;
+        Ok(f.lost)
     }
 
     fn flush_hot_buckets(
@@ -289,7 +300,7 @@ impl SpillDevice for CudaSpill<'_> {
 
 /// The compact search with the spill tier `cfg` behind its compact set of `nb` buckets.
 pub(crate) fn run(
-    model: &Model,
+    admitted: Admitted<'_, Compact>,
     gpu: Gpu,
     opts: &Options,
     frontier: u64,
@@ -298,10 +309,11 @@ pub(crate) fn run(
     device: String,
 ) -> R<Searched> {
     let (nb, cfg) = tier;
-    let (w, m) = (model.meta().words, model.meta());
+    let m = admitted.meta();
+    let w = m.words;
     let slots = opts.slots;
     let cands = frontier;
-    let threads = opts.threads.max(1);
+    let threads = cfg.threads.max(1);
     let sym = if m.symmetry {
         Some(SpillSymBufs {
             cand_key: gpu.alloc(cands, 1)?,
@@ -323,8 +335,8 @@ pub(crate) fn run(
         fps: gpu.alloc(cands, 1)?,
         cand_len: gpu.alloc(1, 1)?,
         miss_len: gpu.alloc(1, 1)?,
-        stats: gpu.alloc(5, 1)?,
-        fstats: gpu.alloc(4, 1)?,
+        stats: gpu.alloc(1, ST_WORDS)?,
+        fstats: gpu.alloc(1, SET_WORDS)?,
         slots,
         frontier,
         cands,
@@ -353,73 +365,19 @@ pub(crate) fn run(
     };
     let mut adapter = SpillAdapter::new(dev);
     let start = Instant::now();
-    match run_spill(&mut adapter, m, &config, threads, opts.levels) {
-        Ok(SpillOutcome::Done { totals, spill }) => {
-            let extra = json!({
-                "level_slots": slots,
-                "candidates": cands,
-                "compact": compact,
-                "spill": spill,
-            });
-            Ok(finish(
-                totals,
-                None,
-                device,
-                setup_s,
-                start,
-                Vec::new(),
-                extra,
-            ))
-        }
-        Ok(SpillOutcome::Stopped(stop)) => {
-            let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
-            Ok(finish(
-                Totals::default(),
-                Some(stop),
-                device,
-                setup_s,
-                start,
-                Vec::new(),
-                extra,
-            ))
-        }
-        Ok(SpillOutcome::SpanLimit(limit)) => {
-            let err = match limit {
-                warpspec_gpu::Limit::Span(warpspec_gpu::Full::LevelTable) => ERR_TABLE_FULL,
-                warpspec_gpu::Limit::Span(warpspec_gpu::Full::Candidates) => {
-                    warpspec_gpu::abi::ERR_FRONTIER_FULL
-                }
-                warpspec_gpu::Limit::SetFull { .. } => warpspec_gpu::abi::ERR_SET_FULL,
-            };
-            let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
-            Ok(finish(
-                Totals::default(),
-                Some(Stop::new(err, 0)),
-                device,
-                setup_s,
-                start,
-                Vec::new(),
-                extra,
-            ))
-        }
-        Err(e) => {
-            if let Some(limit) = e.downcast_ref::<warpspec_gpu::Limit>() {
-                let raw = limit.to_string();
-                return Err(SearchError::CapacityLimit {
-                    kind: limit.capacity_kind(),
-                    message: raw
-                        .strip_prefix("checker error: ")
-                        .unwrap_or(&raw)
-                        .to_string(),
-                });
-            }
-            if let Some(limit) = e.downcast_ref::<warpspec_gpu::CapacityLimit>() {
-                return Err(SearchError::CapacityLimit {
-                    kind: limit.kind,
-                    message: limit.message.clone(),
-                });
-            }
-            Err(SearchError::Stopped(format!("{e:#}")))
-        }
+    let (ended, tier) = run_spill(&mut adapter, admitted, &config, threads, opts.levels)
+        .map_err(SearchError::of_report)?
+        .ended()?;
+    let mut extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
+    if let Some(tier) = tier {
+        extra["spill"] = tier;
     }
+    Ok(Searched {
+        ended,
+        seeds: Seeds::Distinct,
+        device,
+        setup_s,
+        seconds: start.elapsed().as_secs_f64(),
+        extra,
+    })
 }

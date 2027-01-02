@@ -1,7 +1,8 @@
 //! Live progress while a long search runs
 //!
 //! The searches publish what they have counted into one meter for the process: the drivers
-//! running in this process through `warpspec_host::progress`'s hook ([`from_drivers`]), and the
+//! running in this process through `warpspec_host::progress`'s hook ([`from_drivers`]), the
+//! rustc runner as `warpspec-progress {...}` lines on its stderr ([`runner_line`]), and the
 //! interpreter through [`Interpreter`], which also reports within a wide level. A search that
 //! ended pauses the meter, so no report shows its counts as if it still ran while its trace
 //! is built or its finalizers run. While a [`Reporter`] lives, a background thread reads the
@@ -21,13 +22,10 @@ use std::time::{Duration, Instant};
 
 use warpspec_host::progress::{Event, Snapshot};
 
-/// The variable that overrides how often progress is shown, in seconds
-pub(crate) const INTERVAL_ENV: &str = "WARPSPEC_PROGRESS_INTERVAL";
-
 /// What runs the search a report is about
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Search {
-    /// `interpreter` or `Cranelift JIT`
+    /// `interpreter`, `Cranelift JIT` or `rustc runner`
     pub engine: &'static str,
     /// Why it runs in place of the engine the check would have used
     pub reason: Option<String>,
@@ -181,8 +179,9 @@ pub(crate) fn pause() {
     }
 }
 
-/// Takes a count from the host's drivers
-pub(crate) fn from_drivers(e: Event) {
+/// Takes a count from drivers running in this process, as [`runner_line`] takes one a runner
+/// child writes
+fn from_drivers(e: Event) {
     match e {
         Event::Paused => pause(),
         Event::Count(s) => meter().record(s),
@@ -206,6 +205,17 @@ impl Drop for Drivers {
         warpspec_host::progress::set_hook(None);
         pause();
     }
+}
+
+/// Takes a line of a runner's stderr: a progress line is recorded and consumed (true), and
+/// any other is left for the runner's log (false)
+pub(crate) fn runner_line(line: &str) -> bool {
+    match Event::parse(line) {
+        Some(Some(event)) => from_drivers(event),
+        Some(None) => {}
+        None => return false,
+    }
+    true
 }
 
 /// The interpreter's search, whose counts a SIGTERM reports as it stops
@@ -342,18 +352,12 @@ pub(crate) struct Cadence {
 }
 
 impl Cadence {
-    /// `default`, or both delays set to `WARPSPEC_PROGRESS_INTERVAL` seconds when it holds a
-    /// positive number
-    pub fn from_env(default: Self) -> Self {
-        Self::with_override(default, std::env::var(INTERVAL_ENV).ok().as_deref())
-    }
-
-    fn with_override(default: Self, var: Option<&str>) -> Self {
-        let seconds = var.and_then(|v| v.trim().parse::<f64>().ok());
-        match seconds.and_then(|s| Duration::try_from_secs_f64(s).ok()) {
-            Some(d) if !d.is_zero() => Self { first: d, every: d },
-            _ => default,
-        }
+    /// This cadence, or both delays set to the interval its user asked for
+    pub fn or_every(self, interval: Option<Duration>) -> Self {
+        interval.map_or(self, |every| Self {
+            first: every,
+            every,
+        })
     }
 
     /// A new search or its first counts may arrive before the next scheduled report
@@ -518,13 +522,13 @@ pub(crate) struct Human {
 }
 
 impl Human {
-    /// The renderer and its cadence for this process's stderr
+    /// The renderer and its default cadence for this process's stderr
     pub(crate) fn for_stderr() -> (Box<dyn Render>, Cadence) {
         let tty = std::io::stderr().is_terminal();
-        let cadence = Cadence::from_env(Cadence {
+        let cadence = Cadence {
             first: Duration::from_secs(2),
             every: Duration::from_secs(if tty { 1 } else { 10 }),
-        });
+        };
         (Box::new(Self { tty, drawn: false }), cadence)
     }
 
@@ -638,6 +642,7 @@ fn clock(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::settings::{Setting, Settings, tests::env};
 
     fn bfs(depth: u64, generated: u64) -> Snapshot {
         Snapshot::Bfs {
@@ -693,15 +698,36 @@ mod tests {
             every: Duration::from_secs(10),
         };
         assert_eq!(default.wait(None), Duration::from_millis(100));
-        let short = Cadence::with_override(default, Some("0.005"));
+        assert_eq!(default.or_every(None), default);
+        let short = default.or_every(Some(Duration::from_millis(5)));
         assert_eq!(short.wait(None), Duration::from_millis(5));
         assert_eq!(short.wait(Some(default.every)), Duration::from_millis(5));
         let sooner = Duration::from_millis(2);
         assert_eq!(short.wait(Some(sooner)), sooner);
         assert!(!short.wait(Some(Duration::ZERO)).is_zero());
+    }
+
+    #[test]
+    fn the_interval_variable_overrides_both_delays() {
+        let default = Cadence {
+            first: Duration::from_secs(3),
+            every: Duration::from_secs(60),
+        };
+        let asked = |given: Option<&str>| {
+            let set = given.map(|value| (Setting::ProgressInterval, value));
+            default.or_every(Settings::read(&env(set.as_slice())).progress_interval)
+        };
         for ignored in [None, Some("nope"), Some("0"), Some("-1"), Some("1e300")] {
-            assert_eq!(Cadence::with_override(default, ignored), default);
+            assert_eq!(asked(ignored), default, "{ignored:?}");
         }
+        let half = Duration::from_millis(500);
+        assert_eq!(
+            asked(Some("0.5")),
+            Cadence {
+                first: half,
+                every: half
+            }
+        );
     }
 
     #[test]

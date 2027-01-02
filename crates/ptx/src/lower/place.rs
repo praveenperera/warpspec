@@ -346,7 +346,7 @@ impl<'m> Tr<'_, 'm> {
                 let v = v.w()?;
                 // Past 64 bits, or negative, is out of range of any array.
                 let high = self.b.setp(Cmp::Ne, It::U64, v.hi, 0u64);
-                self.b.push(Inst::TrapIf { p: high });
+                self.b.branch(high, true, self.trap);
                 v.lo
             }
             (64, _) => v.s()?,
@@ -355,7 +355,7 @@ impl<'m> Tr<'_, 'm> {
                 .cvt(It::of(true, signed), It::of(false, signed), v.s()?),
         };
         let oob = self.b.setp(Cmp::Ge, It::U64, v, n);
-        self.b.push(Inst::TrapIf { p: oob });
+        self.b.branch(oob, true, self.trap);
         Ok(v)
     }
 
@@ -376,7 +376,7 @@ impl<'m> Tr<'_, 'm> {
                 // Rust panics here whenever this runs, which may be never, so the code traps
                 // and what follows the trap, built on element 0, is dead
                 None if n > 0 => {
-                    self.b.push(Inst::Trap);
+                    self.b.goto(self.trap);
                     0
                 }
                 None => return Err(format!("index {c} into an empty array")),

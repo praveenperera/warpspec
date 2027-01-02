@@ -3,6 +3,7 @@
 //! are those `warpspec check --simulate` gives on the CPU, whatever the chunk size
 #![cfg(target_os = "macos")]
 
+use warpspec_lir::admission::{Admitted, Refusal, Simulate};
 use warpspec_metal::sim::{CHUNK, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, Simulator};
 use warpspec_metal::trace::Tracer;
 use warpspec_metal::{Model, StepRule};
@@ -39,7 +40,8 @@ fn walks_the_cpu_s_behaviors() {
         (by_action(&model), 265, 7976),
         (StepRule::Successor, 230, 6909),
     ] {
-        let sim = Simulator::new(&model, rule).expect("the simulation kernels compile");
+        let sim = Simulator::new(Admitted::check(&model).unwrap(), rule)
+            .expect("the simulation kernels compile");
         let o = opts(&model, 2000, 30, 7);
         let out = sim.run(&o).expect("the walks run");
         let failed = out.failed.expect("the jugs reach 4 gallons");
@@ -72,7 +74,8 @@ fn walks_the_cpu_s_behaviors() {
             (failed.steps, failed.err, failed.code)
         );
         assert_eq!(path.len() as u64, failed.steps + 1);
-        let mut tracer = Tracer::new(&model).expect("the trace kernels compile");
+        let mut tracer =
+            Tracer::new(Admitted::check(&model).unwrap()).expect("the trace kernels compile");
         let path = warpspec_trace::label(&mut tracer, path, Target::Invariant(failed.code))
             .expect("every step is an action");
         assert_eq!(path.states.len() as u64, failed.steps + 2);
@@ -83,7 +86,8 @@ fn walks_the_cpu_s_behaviors() {
 fn a_run_without_a_failure_walks_every_behavior() {
     let model = lowered("trace_diehard");
     for rule in [by_action(&model), StepRule::Successor] {
-        let sim = Simulator::new(&model, rule).expect("the simulation kernels compile");
+        let sim = Simulator::new(Admitted::check(&model).unwrap(), rule)
+            .expect("the simulation kernels compile");
         let o = opts(&model, 200, 30, 7);
         let out = sim.run(&o).expect("the walks run");
         assert_eq!(out.failed, None);
@@ -95,16 +99,37 @@ fn a_run_without_a_failure_walks_every_behavior() {
     }
 }
 
+/// No behavior of EWD998 fails, and many end before the depth limit
+#[test]
+fn a_safe_model_walks_every_behavior() {
+    let model = lowered("ewd998_n3");
+    for (rule, states, steps) in [
+        (by_action(&model), 12_888, 9_688),
+        (StepRule::Successor, 25_945, 23_548),
+    ] {
+        let sim = Simulator::new(&model, rule).expect("the simulation kernels compile");
+        let o = opts(&model, 500, 100, 1);
+        let out = sim.run(&o).expect("the walks run");
+        assert_eq!(out.failed, None);
+        assert_eq!(out.totals.completed, 500);
+        assert_eq!(out.totals.generated + model.meta().init_generated, states);
+        assert_eq!((out.totals.steps, out.totals.max_depth), (steps, 100));
+        let small = sim.run(&Options { chunk: 33, ..o }).expect("the walks run");
+        assert_eq!(small.totals, out.totals);
+    }
+}
+
 #[test]
 fn deadlocks_and_overflows_stop_the_walk() {
     let model = lowered("trace_widedead");
-    let sim = Simulator::new(&model, by_action(&model)).expect("the simulation kernels compile");
+    let sim = Simulator::new(Admitted::check(&model).unwrap(), by_action(&model))
+        .expect("the simulation kernels compile");
     let o = opts(&model, 50, 100, 1);
     let out = sim.run(&o).expect("the walks run");
     let failed = out.failed.expect("a deadlock");
     assert_eq!((failed.err, failed.code), (ERR_DEADLOCK, 0));
     let (states, _) = sim.replay(&o, failed.id, failed.steps + 1).unwrap();
-    let mut tracer = Tracer::new(&model).unwrap();
+    let mut tracer = Tracer::new(Admitted::check(&model).unwrap()).unwrap();
     let path = warpspec_trace::label(&mut tracer, states, Target::Deadlock).unwrap();
     assert_eq!(path.states.len() as u64, failed.steps + 1);
     // without the deadlock check every behavior ends at the deadlocked state
@@ -117,7 +142,7 @@ fn deadlocks_and_overflows_stop_the_walk() {
     assert_eq!((off.failed, off.totals.completed), (None, 50));
 
     let model = lowered("trace_overflow");
-    let sim = Simulator::new(&model, by_action(&model)).unwrap();
+    let sim = Simulator::new(Admitted::check(&model).unwrap(), by_action(&model)).unwrap();
     let o = opts(&model, 50, 100, 3);
     let out = sim.run(&o).unwrap();
     let failed = out.failed.expect("an overflow");
@@ -125,7 +150,7 @@ fn deadlocks_and_overflows_stop_the_walk() {
     // the walk ends at the state whose successor overflowed, x = 2, and Div is the action
     // that overflows there, as the CPU runner's trace names it
     let (states, _) = sim.replay(&o, failed.id, failed.steps + 1).unwrap();
-    let mut tracer = Tracer::new(&model).unwrap();
+    let mut tracer = Tracer::new(Admitted::check(&model).unwrap()).unwrap();
     let path = warpspec_trace::label(&mut tracer, states, Target::Overflow).unwrap();
     assert_eq!(path.states.last(), Some(&vec![2]));
     assert_eq!(path.end, End::Overflow(1, Some(0)));
@@ -136,7 +161,7 @@ fn deadlocks_and_overflows_stop_the_walk() {
 #[test]
 fn init_codes_name_a_failing_initial_state() {
     let model = lowered("trace_initinv");
-    let sim = Simulator::new(&model, by_action(&model)).unwrap();
+    let sim = Simulator::new(Admitted::check(&model).unwrap(), by_action(&model)).unwrap();
     let codes = sim.init_codes().unwrap();
     assert_eq!(codes.len(), model.init_states());
     assert!(codes.iter().any(|&c| c != 0), "{codes:?}");
@@ -162,7 +187,7 @@ fn a_buffer_past_metal_s_limit_is_an_alloc_error() {
 #[test]
 fn a_replay_spans_dispatches_as_the_run_walks() {
     let model = lowered("trace_diehard");
-    let sim = Simulator::new(&model, by_action(&model)).unwrap();
+    let sim = Simulator::new(Admitted::check(&model).unwrap(), by_action(&model)).unwrap();
     let o = opts(&model, 20, 100, 7);
     let out = sim.run(&o).unwrap();
     let walked = out.failed.map_or(o.traces, |f| f.id);
@@ -184,7 +209,7 @@ fn a_replay_spans_dispatches_as_the_run_walks() {
     };
     // the total the run counts over the same behaviors
     assert_eq!(generated + failing, out.totals.generated);
-    let mut tracer = Tracer::new(&model).unwrap();
+    let mut tracer = Tracer::new(Admitted::check(&model).unwrap()).unwrap();
     // a walk that ran to its depth ends at its last state, as a deadlocked one does
     let (long, _) = sim.replay(&o, 0, o.depth).unwrap();
     let path = warpspec_trace::label(&mut tracer, long.clone(), Target::Deadlock)
@@ -209,15 +234,8 @@ fn no_initial_state_walks_nothing() {
         .expect("Metal lower")
         .into_runnable();
     let model = Model::from_runnable(&runnable).expect("sealed Metal model");
-    let sim = Simulator::new(&model, by_action(&model)).unwrap();
-    let o = opts(&model, 10, 5, 1);
-    let Err(run) = sim.run(&o) else {
-        panic!("a walk from no initial state")
-    };
-    let Err(replay) = sim.replay(&o, 0, 5) else {
-        panic!("a replay from no initial state")
-    };
-    for e in [run, replay] {
-        assert!(format!("{e}").contains("no initial state"), "{e:#}");
-    }
+    assert_eq!(
+        Admitted::<Simulate, _>::check(&model).unwrap_err(),
+        Refusal::NoInitialState
+    );
 }

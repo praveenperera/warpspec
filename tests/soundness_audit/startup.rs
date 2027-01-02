@@ -499,32 +499,21 @@ fn cfg_names_keep_their_written_bodies_past_scoped_overrides() {
     check_non_boolean_invariant(tla, cfg, &[("Helper", helper)], "K");
 }
 
-// the packed invariant bit cannot represent the non-boolean replay error
+// TLC evaluates the definition on the initial state and finds no Boolean
 fn check_non_boolean_invariant(tla: &str, cfg: &str, others: &[(&str, &str)], name: &str) {
     for b in EVERY_BACKEND {
         for (at, (code, v)) in check_modes(tla, cfg, others, b) {
-            if forced(b) {
-                audit::assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Stop::Generation(
-                        "unsupported feature: an invariant that evaluates to a non-boolean value",
-                    ),
-                );
-            } else {
-                audit::assert_answer(
-                    &at,
-                    code,
-                    &v,
-                    &audit::Answer::invariant_error(
-                        75,
-                        name,
-                        (1, 1, 1),
-                        &[serde_json::json!({"x":"0"})],
-                    ),
-                );
-            }
+            audit::assert_answer(
+                &at,
+                code,
+                &v,
+                &audit::Answer::invariant_error(
+                    75,
+                    name,
+                    (1, 1, 1),
+                    &[serde_json::json!({"x":"0"})],
+                ),
+            );
         }
     }
 }
@@ -1298,7 +1287,6 @@ Next == UNCHANGED x
 #[test]
 fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
     let cfg = "INIT Init\nNEXT Next\n";
-    let decline = "unsupported feature: an ENABLED outside a predicate over a stored state";
     for (action, message) in [
         (
             "IF UNCHANGED x THEN x' = x ELSE FALSE",
@@ -1312,7 +1300,8 @@ fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ ENABLED ({action})\nNext == UNCHANGED x\n====\n"
         );
-        check_init_modes(&tla, cfg, InitResult::Error(message), decline, decline);
+        let simulated = "Init fails before the first state";
+        check_init_modes(&tla, cfg, InitResult::Error(message), None, simulated);
     }
 }
 
@@ -1359,15 +1348,18 @@ fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
     check_init_modes(tla, cfg, want, decline, INTERPRETED_WALK);
 }
 
+/// Checks `want` on every engine and search. A compiled engine stops with `decline`, or with
+/// `simulation_decline` under `--simulate`, where it is given, and otherwise answers too
 fn check_init_modes(
     tla: &str,
     cfg: &str,
     want: InitResult,
-    decline: &'static str,
-    simulation_decline: &'static str,
+    decline: impl Into<Option<&'static str>>,
+    simulation_decline: impl Into<Option<&'static str>>,
 ) {
     use InitResult::{Empty, Error, Pass, ViolatesAt, WorkerError, WorkerRegister};
 
+    let (decline, simulation_decline) = (decline.into(), simulation_decline.into());
     let dir = tempfile::tempdir().unwrap();
     let simulation = [
         "--simulate",
@@ -1395,12 +1387,14 @@ fn check_init_modes(
                 }
                 continue;
             }
-            if forced(b) {
-                let why = if args == simulation {
-                    simulation_decline
-                } else {
-                    decline
-                };
+            let why = if args == simulation {
+                simulation_decline
+            } else {
+                decline
+            };
+            if let Some(why) = why
+                && forced(b)
+            {
                 audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 assert_eq!(v["error"]["message"], why, "{at}: {v}");
                 continue;

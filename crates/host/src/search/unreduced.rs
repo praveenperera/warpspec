@@ -8,23 +8,27 @@
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::wire::LivenessStats;
-use warpspec_abi::wire::claim::Lasso;
+use warpspec_abi::wire::claim::{Check, Lasso, Path};
 
-use super::evidence::lasso_from_lineage;
+use super::evidence::{finite_path_from_lineage, lasso_from_lineage};
 use super::frontier::Discovered;
 use super::lineage::Lineage;
-use super::row::check_ordered_walk;
+use super::row::{check_ordered_walk, named_check};
 use super::visited::{Admitted, IndexStop, Numbering, Visited};
-use crate::ResolvedStorage;
-use crate::check_order::Item;
+use crate::Storage;
+use crate::check_order::{AtomRaised, Item};
 use crate::generated::{BuildOutcome, Spec};
 use crate::init_order::{ClaimRoot, claim_roots};
 use crate::liveness::claim::{Generated, Next, Recorder};
 
 /// Outcome of the unreduced concrete-state liveness pass
-pub(super) enum Outcome {
+pub(super) enum Outcome<St> {
     Passed { stats: LivenessStats },
     Lasso { lasso: Lasso, stats: LivenessStats },
+    /// A finite path that violates the safety part of `property`
+    Prefix { property: Check, path: Path, stats: LivenessStats },
+    /// A temporal atom raised
+    Raised(AtomRaised<St>),
     Full(IndexStop),
 }
 
@@ -50,13 +54,13 @@ impl Drop for MuteGuard {
 
 fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
     crate::HostStop::unsupported(format!(
-        "under the SYMMETRY, the search over every state for the temporal PROPERTIES met an error on a state the search by orbits did not stand for, which TLC never reaches: {what}"
+        "under the SYMMETRY, the search over every state for the temporal PROPERTIES met an error on a state the search by orbits did not stand for: {what}"
     ))
     .into()
 }
 
 /// Checks temporal PROPERTIES over the full concrete state graph
-pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
+pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome<P::St>> {
     let meta = P::meta();
     if meta.runtime.is_some_and(|rt| rt.one_worker) {
         return Err(crate::HostStop::unsupported(
@@ -65,7 +69,8 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
         .into());
     }
     let _mute = MuteGuard::enter::<P>();
-    let mut recorder = Recorder::<P>::new_full_states(storage.live_spill())?;
+    let spill = storage.live_spill()?;
+    let mut recorder = Recorder::<P>::new_full_states(&spill)?;
     let mut table = Visited::new_concrete(storage, Numbering::Numbered)?;
     let mut states = Discovered::<P>::new(storage.state_spill().as_ref())?;
     let mut lineage = Lineage::new(storage.lineage_spill().as_ref())?;
@@ -84,8 +89,8 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
             Ok(Admitted::New) => {
                 states.push(&state)?;
                 lineage.push_root(ordinal, u32::try_from(init_index)?)?;
-                if recorder.admit(&state, true)?.is_some() {
-                    return Err(unreduced_stop("evaluating a temporal property on an initial state"));
+                if let Some(raised) = recorder.admit(&state, true)? {
+                    return Ok(Outcome::Raised(raised));
                 }
             }
             Ok(Admitted::Repeat(_)) => {}
@@ -98,14 +103,18 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
     let mut expanded = 0usize;
     let mut level_end = states.len();
     let mut level = 1u64;
-    table.start_level(level_end);
+    if let Err(stop) = table.start_level(level_end) {
+        return Ok(Outcome::Full(stop));
+    }
 
     let mut kept: Vec<(u32, P::St)> = Vec::new();
     while expanded < states.len() {
         if expanded == level_end {
             level += 1;
             level_end = states.len();
-            table.start_level(level_end);
+            if let Err(stop) = table.start_level(level_end) {
+                return Ok(Outcome::Full(stop));
+            }
             states.start_level(true);
             states.drop_before(expanded)?;
         }
@@ -122,6 +131,7 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
         let mut build_failed: Option<&'static str> = None;
         let mut storage_stop: Option<IndexStop> = None;
         let mut host_err: Option<color_eyre::eyre::Report> = None;
+        let mut atom_raised: Option<AtomRaised<P::St>> = None;
 
         let walked = P::ordered_builds(&state, &mut |b| {
             if b.copies == 0 {
@@ -156,8 +166,8 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
                                 }
                                 match recorder.admit(&t, false) {
                                     Ok(None) => {}
-                                    Ok(Some(_)) => {
-                                        host_err = Some(unreduced_stop("evaluating a temporal property"));
+                                    Ok(Some(raised)) => {
+                                        atom_raised = Some(raised);
                                         return true;
                                     }
                                     Err(e) => {
@@ -203,6 +213,9 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
         if let Some(e) = host_err {
             return Err(e);
         }
+        if let Some(raised) = atom_raised {
+            return Ok(Outcome::Raised(raised));
+        }
         if let Some(why) = build_failed {
             return Err(unreduced_stop(why));
         }
@@ -213,8 +226,12 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
         let initial = (index as u64) < init_count;
         match recorder.expanded(index as u32, &state, initial, &kept)? {
             Next::Passed => {}
-            Next::Atom(_) => return Err(unreduced_stop("evaluating a temporal property")),
-            Next::Safety { .. } => return Err(unreduced_stop("a safety-temporal violation")),
+            Next::Atom(raised) => return Ok(Outcome::Raised(raised)),
+            Next::Safety { check, path } => {
+                let property = named_check(check, meta.live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
+                let path = finite_path_from_lineage::<P>(&lineage, &table, &path)?;
+                return Ok(Outcome::Prefix { property, path, stats: recorder.stats() });
+            }
         }
         expanded += 1;
     }
@@ -225,7 +242,7 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
     match cycle {
         None => Ok(Outcome::Passed { stats }),
         Some(cycle) => {
-            let lasso = lasso_from_lineage::<P>(&lineage, &table, meta.live.checks[cycle.check].0, &cycle)?;
+            let lasso = lasso_from_lineage::<P>(&lineage, &table, meta.live.checks[cycle.check].0, cycle)?;
             Ok(Outcome::Lasso { lasso, stats })
         }
     }
@@ -234,7 +251,6 @@ pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Storage;
     use crate::generated::{
         GenSink, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
         SpecMeta,
@@ -411,7 +427,7 @@ mod tests {
 
     #[test]
     fn unreduced_check_rejects_truncated_and_saturated_walks() {
-        let storage = Storage::default().resolve().unwrap();
+        let storage = Storage::default();
         let err_trunc = match check::<BadWalkSpec<0>>(&storage) {
             Err(e) => e,
             Ok(_) => panic!("expected truncated walk error"),
@@ -585,18 +601,19 @@ mod tests {
     #[test]
     fn unreduced_check_terminates_on_zero_fingerprint_preimages() {
         for storage in [
-            Storage::default().resolve().unwrap(),
+            Storage::default(),
             Storage {
                 table: crate::storage::Table::Wide,
                 ..Default::default()
-            }.resolve().unwrap(),
+            },
         ] {
             match check::<ZeroPreimageSpec>(&storage).expect("unreduced check") {
                 Outcome::Passed { stats } => {
                     assert_eq!(stats.states, 2);
                     assert_eq!(stats.edges, 2);
                 }
-                Outcome::Lasso { .. } => panic!("unexpected lasso"),
+                Outcome::Lasso { .. } | Outcome::Prefix { .. } => panic!("unexpected violation"),
+                Outcome::Raised(_) => panic!("unexpected atom error"),
                 Outcome::Full(stop) => panic!("unexpected capacity stop: {stop:?}"),
             }
         }

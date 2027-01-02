@@ -1,19 +1,10 @@
 use super::*;
-use warpspec_cranelift::Arena;
+use warpspec_host::trace;
 use warpspec_intern::{Handle, Unanswered, gm};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::ir::Intern;
 use warpspec_lir::verify;
 use warpspec_trace::layout::{Lay, Map, Pos, Ty, Var};
-
-unsafe extern "C" fn count(user: *mut c_void) {
-    // the test passes a live, exclusively borrowed callback count
-    unsafe { *user.cast::<usize>() += 1 };
-}
-
-unsafe extern "C" fn item<T>(user: *mut c_void, _: T) {
-    // every visitor callback shares the same count
-    unsafe { count(user) };
-}
 
 #[test]
 fn invalid_handles_reject_the_whole_jit_trace_value() {
@@ -56,38 +47,26 @@ fn invalid_handles_reject_the_whole_jit_trace_value() {
     let module = verify(module).unwrap();
     let meta = ModelMeta::new("handles", &module, None);
     let model = JitModel::compile(&module, &meta, layout, None).unwrap();
-    let ctx = std::ptr::from_ref(&model).cast_mut().cast();
-    let visitor = ValueVisitor {
-        int: item,
-        boolean: item,
-        string: item,
-        model_value: item,
-        open: item,
-        field: item,
-        close: count,
-    };
     let decode = |state: [u64; 2], i| {
-        let mut calls = 0usize;
-        // the model, state and visitor live through the synchronous decode
-        let status = unsafe {
-            decode_var(
-                ctx,
-                state.as_ptr(),
-                i,
-                &visitor,
-                std::ptr::from_mut(&mut calls).cast(),
-            )
-        };
-        (status, calls)
+        let mut out = ValueWriter::default();
+        model.decode_var(&state, i, &mut out)?;
+        out.finish()
     };
-    let a = model.arena().unwrap();
+    let a = model.run_arena().unwrap();
     let good = u64::from(a.get().intern_bool(true).unwrap().raw());
     let pair = good | (good << 32);
-    assert_eq!(decode([pair, pair], 1), (0, 9));
+    let t = trace::Val::Bool(true);
+    assert_eq!(
+        decode([pair, pair], 1).unwrap(),
+        trace::Val::Rec(vec![
+            ("a", trace::Val::Seq(vec![t.clone(), t.clone()])),
+            ("b", t)
+        ])
+    );
     for raw in [gm::FAILED, gm::FAILED - 1] {
         let bad = u64::from(raw) | (good << 32);
-        assert_eq!(decode([pair, bad], 1), (1, 0));
-        assert_eq!(decode([bad, pair], 0), (1, 0));
+        assert!(decode([pair, bad], 1).is_err());
+        assert!(decode([bad, pair], 0).is_err());
     }
     assert_eq!(
         a.unanswered(),
@@ -99,9 +78,9 @@ fn invalid_handles_reject_the_whole_jit_trace_value() {
 fn invalid_handles_leave_jit_pruned_operations_unchanged() {
     for raw in [gm::FAILED, gm::FAILED - 1] {
         let a = Arena::new(&Intern::default());
-        let mut out = vec![VisitOp::Open(KIND_SEQ)];
+        let mut out = vec![VisitOp::Open(warpspec_abi::KIND_SEQ)];
         assert!(JitArena(&a).visit(raw, &mut out).is_err());
-        assert_eq!(out, [VisitOp::Open(KIND_SEQ)]);
+        assert_eq!(out, [VisitOp::Open(warpspec_abi::KIND_SEQ)]);
         assert_eq!(
             a.unanswered(),
             Some(&Unanswered::InvalidHandle(Handle::from_raw(raw)))
@@ -195,7 +174,7 @@ fn run_spec_with_storage(
             let pruned_after = run.model.pruned.get().is_some();
             let arena_unanswered = run
                 .model
-                .arena()
+                .run_arena()
                 .and_then(|a| a.unanswered())
                 .map(ToString::to_string);
             if !matches!(
@@ -601,6 +580,31 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
     .unwrap();
 }
 
+/// The time moves from the search to the build, so it may not exceed what passed
+#[test]
+fn compile_time_counts_once_for_workers_that_wait_or_nest() {
+    let took = Duration::from_millis(50);
+    let on_demand = OnDemand::default();
+    let compiled = OnceLock::new();
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                on_demand.time(|| {
+                    compiled.get_or_init(|| on_demand.time(|| std::thread::sleep(took)));
+                });
+            });
+        }
+    });
+    let passed = began.elapsed();
+    let first = on_demand.total();
+    assert!(took <= first && first <= passed, "{first:?} of {passed:?}");
+
+    on_demand.time(|| std::thread::sleep(took));
+    let both = on_demand.total();
+    assert!(first + took <= both && both <= began.elapsed(), "{both:?}");
+}
+
 #[test]
 fn lazy_traced_compile_error_never_panics_or_passes_silently() {
     use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
@@ -608,7 +612,7 @@ fn lazy_traced_compile_error_never_panics_or_passes_silently() {
 
     // build a verified module with entry points but no slot functions, so
     // `TracedModel::compile_with` returns `Err` when triggered lazily
-    let mut builder = ModuleBuilder::new();
+    let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     builder.set_init(1, vec![0], 1);
     let word = IrTy::Int(Int::U64);
     let count_ty = IrTy::Int(Int::U32);
@@ -660,90 +664,29 @@ fn lazy_traced_compile_error_never_panics_or_passes_silently() {
     let model = JitModel::compile(&module, &meta, layout, None).unwrap();
     assert!(model.traced.get().is_none());
 
-    let ctx = std::ptr::from_ref(&model).cast_mut().cast();
     let st = [0u64];
-
-    unsafe extern "C" fn record_ordered(
-        user: *mut c_void,
-        slot: u32,
-        copies: u32,
-        outcome: u32,
-        _code: u32,
-        _site: u64,
-        _cursor: *const u64,
-        _cursor_len: usize,
-        _state: *const u64,
-    ) -> u32 {
-        // SAFETY: test passes a live mutable tuple
-        unsafe { *user.cast::<(u32, u32, u32)>() = (slot, copies, outcome) };
-        1
-    }
-    let mut seen_ordered = (0u32, 1u32, 0u32);
-    // SAFETY: ctx, st, and seen_ordered are valid for the synchronous call
-    let ordered_ret = unsafe {
-        traced_ordered(
-            ctx,
-            st.as_ptr(),
-            record_ordered,
-            std::ptr::from_mut(&mut seen_ordered).cast(),
-        )
-    };
-    assert_eq!(ordered_ret, u32::MAX);
-    assert_eq!(seen_ordered, (u32::MAX, 0, u32::MAX));
+    let walked = model.ordered_builds(&st, &mut |_| panic!("no build without the trace walks"));
+    assert_eq!(walked, OrderedWalk::Malformed);
     assert!(model.traced.get().is_some_and(Result::is_err));
 
-    unsafe extern "C" fn fail_traced(_: *mut c_void, _: u32, _: *const u64) {
-        panic!("traced_successors must not emit states on lazy compile failure");
+    fn cause<T>(answer: color_eyre::Result<T>) -> String {
+        match answer {
+            Ok(_) => panic!("an answer without the trace walks"),
+            Err(e) => format!("{e:#}"),
+        }
     }
-    // SAFETY: ctx and st are valid
-    assert_eq!(
-        unsafe { traced_successors(ctx, st.as_ptr(), fail_traced, std::ptr::null_mut()) },
-        1
-    );
-
-    unsafe extern "C" fn fail_pruned(_: *mut c_void, _: u32, _: u32, _: *const u64, _: usize) {
-        panic!("traced_pruned must not emit states on lazy compile failure");
+    let why = format!("compile the trace walks: {}", model.traced_error().unwrap());
+    let kept = model.traced_successors(&st, &mut |_, _| panic!("no successor without the walks"));
+    assert_eq!(cause(kept), why);
+    let pruned = model.traced_pruned(&st, &mut |_, _, _| panic!("no pruned one either"));
+    assert_eq!(cause(pruned), why);
+    for truncated in [false, true] {
+        assert_eq!(cause(model.first_failure(&st, truncated)), why);
     }
-    // SAFETY: ctx and st are valid
-    assert_eq!(
-        unsafe { traced_pruned(ctx, st.as_ptr(), fail_pruned, std::ptr::null_mut()) },
-        1
-    );
-
-    // SAFETY: ctx and st are valid
-    assert_eq!(unsafe { overflow_slot(ctx, st.as_ptr()) }, u32::MAX);
-    assert_eq!(unsafe { overflow_fault(ctx, st.as_ptr()) }, 0);
-    assert_eq!(unsafe { overflow_site(ctx, st.as_ptr()) }, 0);
-
-    let mut slot_out = 0u32;
-    // SAFETY: ctx, st, and slot_out are valid
-    assert_eq!(unsafe { overflow_next(ctx, st.as_ptr(), &mut slot_out) }, 1);
-    assert_eq!(slot_out, u32::MAX);
-
-    let visitor = ValueVisitor {
-        int: item,
-        boolean: item,
-        string: item,
-        model_value: item,
-        open: item,
-        field: item,
-        close: count,
-    };
-    let mut calls = 0usize;
-    // SAFETY: ctx, st, visitor, and calls are valid
-    assert_eq!(
-        unsafe {
-            decode_overflow_var(
-                ctx,
-                st.as_ptr(),
-                0,
-                &visitor,
-                std::ptr::from_mut(&mut calls).cast(),
-            )
-        },
-        1
-    );
-    assert_eq!(calls, 0);
+    assert_eq!(cause(model.first_next_failure(&st)), why);
+    let mut out = ValueWriter::default();
+    assert_eq!(cause(model.decode_failed_var(&st, 0, &mut out)), why);
+    assert!(out.finish().is_err(), "a value was written");
 }
 
 #[test]

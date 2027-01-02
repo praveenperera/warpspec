@@ -31,6 +31,9 @@ pub(super) enum Raising {
     /// In a walk of a set TLC may list in another order, where which member fails first, or
     /// whether TLC reaches one that does, is not known: the run stops without an answer
     Unordered,
+    /// In a test TLC makes only of a function it has not built, where the syntax does not tell
+    /// whether it has: the run stops without an answer
+    Unsettled,
     /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
     /// source to wrap with, so an error in an entry keeps its class
     Fingerprint,
@@ -52,6 +55,7 @@ impl Raising {
             | Self::Sourced
             | Self::Entry
             | Self::Unordered
+            | Self::Unsettled
             | Self::Fingerprint
             | Self::FingerprintDemoted => self,
         }
@@ -64,7 +68,7 @@ impl Raising {
             Self::Own | Self::Liveness | Self::Demoted => Self::Demoted,
             Self::Sourced => Self::Sourced,
             Self::Fingerprint | Self::FingerprintDemoted => Self::FingerprintDemoted,
-            Self::Entry | Self::Unordered => self,
+            Self::Entry | Self::Unordered | Self::Unsettled => self,
         }
     }
 
@@ -72,25 +76,33 @@ impl Raising {
     pub(super) fn entry(self) -> Self {
         match self {
             Self::Own | Self::Liveness | Self::Demoted | Self::Sourced | Self::Entry => Self::Entry,
-            Self::Unordered | Self::Fingerprint | Self::FingerprintDemoted => self,
+            Self::Unordered | Self::Unsettled | Self::Fingerprint | Self::FingerprintDemoted => {
+                self
+            }
         }
     }
 
     /// Whether a value already evaluated on a dominating path under `self` satisfies a later
-    /// use under `needed`. Only an evaluation that already raised real faults can satisfy a
-    /// different mode, and only where the later use would stop without an answer
+    /// use under `needed`. An evaluation that came to its end raised nothing, so it does not
+    /// matter how TLC reports an error at either point, as long as `self` reports a real one:
+    /// a use that reports a real error has to follow one that would have
     pub(super) fn satisfies(self, needed: Self) -> bool {
         self == needed
             || match self {
-                Self::Own
-                | Self::Liveness
-                | Self::Demoted
-                | Self::Sourced
-                | Self::Fingerprint
-                | Self::FingerprintDemoted => {
-                    matches!(needed, Self::Entry | Self::Unordered)
+                Self::Own | Self::Demoted | Self::Sourced => match needed {
+                    Self::Own
+                    | Self::Demoted
+                    | Self::Sourced
+                    | Self::Entry
+                    | Self::Unordered
+                    | Self::Unsettled => true,
+                    // these read the state another way
+                    Self::Liveness | Self::Fingerprint | Self::FingerprintDemoted => false,
+                },
+                Self::Liveness | Self::Fingerprint | Self::FingerprintDemoted => {
+                    matches!(needed, Self::Entry | Self::Unordered | Self::Unsettled)
                 }
-                Self::Entry | Self::Unordered => false,
+                Self::Entry | Self::Unordered | Self::Unsettled => false,
             }
     }
 }
@@ -165,6 +177,18 @@ impl<'a> Spec<'a> {
         self.admitted(admission)
     }
 
+    /// Whether the code written since the site `first` raises no error, and stops at most
+    pub(super) fn only_stops(&self, first: usize) -> bool {
+        let mut sites = self.b.sites()[first..].iter();
+        sites.all(|site| matches!(site.cause, SiteCause::Trap { .. }))
+    }
+
+    /// Whether it stops at most at an integer past its range
+    pub(super) fn only_overflows(&self, first: usize) -> bool {
+        let mut sites = self.b.sites()[first..].iter();
+        self.only_stops(first) && sites.all(|site| self.overflows.contains(&site.id))
+    }
+
     /// Runs `f` with its errors reported as `raising` says
     pub(super) fn raising<T>(&mut self, raising: Raising, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.raising, raising);
@@ -197,7 +221,7 @@ impl<'a> Spec<'a> {
             other => other,
         };
         match self.raising {
-            Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
+            Raising::Entry | Raising::Unsettled => self.trap(TrapReason::Unsupported, label, expr),
             Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
             Raising::Demoted | Raising::Sourced | Raising::FingerprintDemoted => {
                 let cause = match cause {
@@ -281,6 +305,9 @@ impl Spec<'_> {
                      tell: {label}"
                 ),
             }),
+            Raising::Unsettled => Halt::from(DeclineRule::LazyValue.with_detail(format!(
+                "a test of a key that fails only where TLC has not built the function: {label}"
+            ))),
             Raising::Own
             | Raising::Liveness
             | Raising::Demoted

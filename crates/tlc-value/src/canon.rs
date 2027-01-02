@@ -55,7 +55,8 @@ impl Value {
             Node::Int(i) => Ok(Value::Int(i64::from(i))),
             Node::Str(s) => Ok(Value::Str(interner.atom(s.as_str()))),
             Node::Model(m) => Ok(Value::Model(interner.atom(m.as_str()))),
-            Node::Set(xs) => {
+            // sorting an unsorted set raises the error TLC does
+            Node::Set(xs) | Node::Unsorted(xs) => {
                 let members = b.try_collect(xs.iter().map(|x| Self::from_canon(x, interner, b)))?;
                 Value::set_unsized(members, b, true)
             }
@@ -116,6 +117,7 @@ impl Admit<'_, '_> {
             }
         }
         match v {
+            Value::Misread(m) => self.value(m.look()),
             Value::Bool(x) => Ok(self.tree.bool(*x)),
             Value::Int(i) => match i32::try_from(*i) {
                 Ok(i) => Ok(self.tree.int(i)),
@@ -127,12 +129,12 @@ impl Admit<'_, '_> {
                 let members = self.listed(xs.iter().map(|x| self.value(x)))?;
                 built(self.tree.set(members))
             }
-            // An interval function on 1..n has the tuple's key checks, order and display.
-            // Only the empty tuple also converts to a record. Listed keys do not have
-            // the interval's comparison rules, even when they happen to be 1 through n.
-            Value::Seq(xs, dom)
-                if *dom == Dom::Tuple || (*dom == Dom::Interval && !xs.is_empty()) =>
-            {
+            // An interval function on 1..n has the tuple's key checks, order and display. Only
+            // the empty tuple also converts to a record, and the canonical value does not say
+            // which of the two it was: its reader treats every empty function as either one.
+            // Listed keys do not have the interval's comparison rules, even when they happen to
+            // be 1 through n.
+            Value::Seq(xs, Dom::Tuple | Dom::Interval) => {
                 let elems = self.listed(xs.iter().map(|x| self.value(x)))?;
                 built(self.tree.seq(elems))
             }

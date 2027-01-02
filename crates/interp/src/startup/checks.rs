@@ -8,7 +8,7 @@
 use std::marker::PhantomData;
 use std::ops::Index;
 
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::{Expr, ExprKind, OpDef};
 use warpspec_sema::liveness::{self, Property, PropertyScope};
 use warpspec_sema::plan::{ConfigError, ConfigFault, ConfigSource};
 use warpspec_tableau::frontend::TableauError;
@@ -372,28 +372,39 @@ fn action_level_error(name: &str) -> Stop {
     ))
 }
 
+/// How many arguments the source writes in the call `e` of `args`, where the others are what a
+/// parameterized INSTANCE around it takes
+fn written_arity(e: &Expr, args: &[Expr]) -> usize {
+    let hidden = e.reference().map_or(0, |r| r.synthetic_args as usize);
+    args.len().saturating_sub(hidden)
+}
+
+/// The name TLC reports the operand `p` of a box by: its own where the source writes it with no
+/// arguments, or none where the box takes the name of the part it stands in
 fn always_expr_name<'p>(
     prog: &'p crate::load::Program,
-    fallback: &str,
     p: &'p Expr,
     env: &Env<'p>,
-) -> String {
-    if let Some(n) = prog.prop_call_names.get(&p.id()) {
-        return n.clone();
+) -> Option<String> {
+    let applied = matches!(&p.kind, ExprKind::CallLocal(_, args) if written_arity(p, args) > 0);
+    if !applied && let Some(n) = prog.prop_call_names.get(&p.id()) {
+        return Some(n.clone());
     }
     match &p.kind {
         ExprKind::Lit(_) | ExprKind::Const(_)
             if let Some(Value::Bool(b)) = prog.literal_value(p) =>
         {
-            if b { "TRUE" } else { "FALSE" }.to_string()
+            Some(if b { "TRUE" } else { "FALSE" }.to_string())
         }
-        ExprKind::Var(i) => prog.hir.vars[i.index()].clone(),
-        ExprKind::Call(id, args) if args.is_empty() => prog.hir.ops[*id].name.clone(),
+        ExprKind::Var(i) => Some(prog.hir.vars[i.index()].clone()),
+        ExprKind::Call(id, args) if written_arity(p, args) == 0 => {
+            Some(prog.hir.ops[*id].name.clone())
+        }
         ExprKind::Local(s) => match lookup(env, *s).0 {
-            Binding::Let(d, ..) => d.name.clone(),
-            _ => fallback.to_string(),
+            Binding::Let(d, ..) => Some(d.name.clone()),
+            _ => None,
         },
-        _ => fallback.to_string(),
+        _ => None,
     }
 }
 
@@ -473,16 +484,33 @@ fn held_property(name: &str, v: &Value) -> Result<(), StartupFail> {
         other => {
             let mut shown = String::new();
             other.write_tla(&mut shown);
-            ConfigError::new(
-                ConfigFault::NotBoolean,
-                format!("The operator {name}, which equals {shown},\ncannot be used as a property"),
-            )
+            return Err(not_boolean(name, &format!("equals {shown}")).into());
         }
     };
     Err(Stop::Config(error).into())
 }
 
+fn not_boolean(name: &str, which: &str) -> Stop {
+    Stop::Config(ConfigError::new(
+        ConfigFault::NotBoolean,
+        format!("The operator {name}, which {which},\ncannot be used as a property"),
+    ))
+}
+
 impl<'p> Split<'_, '_, 'p> {
+    /// Whether TLC unfolds the definition of `op` applied to `args` arguments. It finds a method
+    /// rather than a definition for an operator it computes in Java, and checks its application
+    /// as written. One without arguments is no property at all
+    fn enters(&self, op: &OpDef, args: usize) -> Result<bool, StartupFail> {
+        if op.recursive || op.params.len() != args {
+            return Ok(false);
+        }
+        if op.java && args == 0 {
+            return Err(not_boolean(&op.name, "TLC computes in Java").into());
+        }
+        Ok(!op.java)
+    }
+
     /// Splits `e`, which TLC names `name`, into the checks it makes of it, unfolding the
     /// definitions TLC does
     fn part(
@@ -551,15 +579,9 @@ impl<'p> Split<'_, '_, 'p> {
                     return Ok(());
                 }
             }
-            ExprKind::Call(id, args) if scope.unfolds(args.len()) => {
+            ExprKind::Call(id, args) if scope.unfolds(written_arity(e, args)) => {
                 let op = &prog.hir.ops[*id];
-                if !op.recursive && op.params.len() == args.len() {
-                    if op.library {
-                        return Err(Stop::Unsupported(format!(
-                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
-                        op.name
-                    )).into());
-                    }
+                if self.enters(op, args.len())? {
                     if args.is_empty() {
                         // pure startup values can still be pending when the cfg first reads them
                         match m.folded(*id) {
@@ -617,13 +639,7 @@ impl<'p> Split<'_, '_, 'p> {
                         match c.clone() {
                             Closure::Global(id) => {
                                 let op = &prog.hir.ops[id];
-                                if op.params.is_empty() && !op.recursive {
-                                    if op.library {
-                                        return Err(Stop::Unsupported(format!(
-                                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
-                                        op.name
-                                    )).into());
-                                    }
+                                if self.enters(op, 0)? {
                                     return self.part(
                                         by,
                                         &op.body,
@@ -645,7 +661,7 @@ impl<'p> Split<'_, '_, 'p> {
                     Binding::Let(..) => {}
                 }
             }
-            ExprKind::CallLocal(s, args) if scope.unfolds(args.len()) => {
+            ExprKind::CallLocal(s, args) if scope.unfolds(written_arity(e, args)) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Let(ld, ..) if !ld.recursive && ld.params.len() == args.len() => {
@@ -670,13 +686,7 @@ impl<'p> Split<'_, '_, 'p> {
                         match c.clone() {
                             Closure::Global(id) => {
                                 let op = &prog.hir.ops[id];
-                                if !op.recursive && op.params.len() == args.len() {
-                                    if op.library {
-                                        return Err(Stop::Unsupported(format!(
-                                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
-                                        op.name
-                                    )).into());
-                                    }
+                                if self.enters(op, args.len())? {
                                     let call_env = if op.params.is_empty() {
                                         None
                                     } else {
@@ -758,8 +768,9 @@ impl<'p> Split<'_, '_, 'p> {
             liveness::scoped_property(e, |x| crate::level::bound(prog.hir.ops.defs(), x, env));
         let invariant;
         let by = if let Property::Invariant(p) = target {
-            invariant = always_expr_name(prog, name, p, env);
-            scope.symbol(&invariant)
+            invariant = always_expr_name(prog, p, env);
+            // an operand's own name is written inside the instance; the part's is not
+            invariant.as_deref().map_or(name, |n| scope.symbol(n))
         } else {
             name
         };

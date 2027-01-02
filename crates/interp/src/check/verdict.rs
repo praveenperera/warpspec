@@ -298,9 +298,21 @@ pub enum InitStep {
     /// `errState.toString()`, throwing an uncaught `RuntimeException` with exit 255 and no
     /// closing totals
     Unprintable,
-    /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, with TLC's
-    /// totals there
-    State(InitTotals),
+    /// Checking an initial state the predicate gave, with TLC's totals there
+    State(StateCheck, InitTotals),
+}
+
+/// What TLC evaluates on an initial state to decide whether to keep it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateCheck {
+    /// A CONSTRAINT the cfg names
+    Constraint,
+    /// A `_POSSIBLE` predicate
+    Possible,
+    /// The cfg's VIEW
+    View,
+    /// The state's own fingerprint, where the cfg names no VIEW
+    Fingerprint,
 }
 
 /// Where TLC reports a failure during initial state generation
@@ -468,18 +480,18 @@ impl CheckRaised {
         })
     }
 
-    /// The class of TLC's exception, which gives the exit where TLC's replay raises it; none
-    /// for a value that is no Boolean, which TLC finds past the evaluation
-    pub(crate) fn kind(self) -> Option<RaisedKind> {
+    /// The class of TLC's exception, which gives the exit where TLC's replay raises it
+    pub(crate) fn kind(self) -> RaisedKind {
         match self {
             CheckRaised::Method
             | CheckRaised::Tlc
             | CheckRaised::Sourced
             | CheckRaised::Undefined
-            | CheckRaised::Runtime => Some(RaisedKind::Core),
-            CheckRaised::Module | CheckRaised::Overflow => Some(RaisedKind::Module),
-            CheckRaised::Assert => Some(RaisedKind::Assert),
-            CheckRaised::NotBoolean => None,
+            // `Tool.isValid` raises it with `Assert.fail`, as the evaluator raises its errors
+            | CheckRaised::NotBoolean
+            | CheckRaised::Runtime => RaisedKind::Core,
+            CheckRaised::Module | CheckRaised::Overflow => RaisedKind::Module,
+            CheckRaised::Assert => RaisedKind::Assert,
         }
     }
 
@@ -488,15 +500,14 @@ impl CheckRaised {
     pub(crate) fn claimed(self) -> Option<RaisedKind> {
         match self {
             CheckRaised::Undefined => Some(RaisedKind::Undefined),
-            // TLC's test for a Boolean raises a core error of its own
-            CheckRaised::NotBoolean => Some(RaisedKind::Core),
-            CheckRaised::Method
+            CheckRaised::NotBoolean
+            | CheckRaised::Method
             | CheckRaised::Tlc
             | CheckRaised::Sourced
             | CheckRaised::Runtime
             | CheckRaised::Module
             | CheckRaised::Overflow
-            | CheckRaised::Assert => self.kind(),
+            | CheckRaised::Assert => Some(self.kind()),
         }
     }
 
@@ -533,15 +544,15 @@ impl CheckRaised {
 
     /// Whether TLC's totals for this error may count the initial states past it
     pub(super) fn counts_past(self) -> bool {
-        match self {
-            CheckRaised::Tlc | CheckRaised::Sourced | CheckRaised::Undefined => true,
+        !matches!(
+            self,
             CheckRaised::Method
-            | CheckRaised::Module
-            | CheckRaised::Overflow
-            | CheckRaised::Assert
-            | CheckRaised::NotBoolean
-            | CheckRaised::Runtime => false,
-        }
+                | CheckRaised::Module
+                | CheckRaised::Overflow
+                | CheckRaised::Assert
+                | CheckRaised::NotBoolean
+                | CheckRaised::Runtime
+        )
     }
 }
 

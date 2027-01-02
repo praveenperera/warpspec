@@ -49,6 +49,7 @@ fn op(params: &[u32], body: Expr) -> OpDef {
         uses_cfg_replace: false,
         recursive: false,
         library: false,
+        java: false,
         rec_fn: false,
         rec_dom_owner: None,
     }
@@ -66,6 +67,7 @@ fn let_in(defs: Vec<(&[u32], bool, Expr)>, body: Expr) -> Expr {
             uses_cfg_replace: false,
             recursive,
             instance: InstanceRole::Plain,
+            evaluated_as: None,
         })
         .collect();
     e(ExprKind::Let(Box::new(LetGroup { defs }), Box::new(body)))

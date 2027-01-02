@@ -34,13 +34,16 @@ mod action;
 mod apply;
 mod bags;
 mod builtin;
+mod deep;
 mod entries;
 mod env;
 mod expansion;
-mod folds;
+pub(crate) mod folds;
 mod guard;
+mod join;
 mod kinds;
 mod lexical;
+mod operand;
 mod outcome;
 mod product;
 mod roots;
@@ -49,7 +52,9 @@ mod sites;
 pub(crate) mod sorts;
 mod steps;
 mod stored;
+mod tail;
 mod undo;
+mod unlisted;
 mod value;
 mod varying;
 
@@ -66,13 +71,15 @@ use varying::ModelTypes;
 use warpspec_abi::FaultStage;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
-use warpspec_sema::hir::{Expr, ExprId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, FreshVar, OpId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
+use warpspec_value::canon::{AdmissionError, CanonValue, Held, Node, Read, Reader, Tree};
 
 use super::admission::order_sensitive;
 use super::analysis;
-use super::analysis::{Capture, FrozenVars, ProgramFacts, ShapeId, Shapes};
+use super::analysis::{
+    Capture, CaptureSlot, FrozenVars, PassedOperator, ProgramFacts, ShapeId, Shapes,
+};
 use super::control::{ControlledError, Polling};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreProgram, EffectPhase, End, SiteCause, Stmt, TempId,
@@ -90,7 +97,8 @@ pub(crate) use stored::{Registers, Stored};
 /// static arguments do not bound is no loop this pass can lower
 const MAX_UNFOLD: u32 = 256;
 
-/// How many members a set known at compile time may have for the specializer to list
+/// How many members of a set known at compile time get code of their own. A larger set is walked
+/// by a loop
 const MAX_UNROLL: usize = 4096;
 
 /// The most members of a narrowed mask an action tests one by one. A loop walks every word of the
@@ -162,6 +170,9 @@ pub(crate) enum Mode {
     Init,
     /// Next: an unprimed variable is the current state's, a primed one the successor's
     Next,
+    /// The first action of a composition an ENABLED searches or a predicate tests. TLC builds
+    /// its states with the walk Next takes, and keeps them only to start the second action
+    Collect,
     /// A search for an ENABLED or fairness witness, with its own primed slots
     Witness,
     /// Inside a prime in a witness, ordinary variables name witness slots
@@ -188,7 +199,13 @@ pub(crate) enum Mode {
 
 impl Mode {
     fn action(self) -> bool {
-        matches!(self, Self::Next | Self::Witness)
+        matches!(self, Self::Next | Self::Collect | Self::Witness)
+    }
+
+    /// Whether each assigned value keeps the form TLC holds it in. Next's own assignments are
+    /// facts of the variable
+    fn keeps_forms(self) -> bool {
+        matches!(self, Self::Collect | Self::Witness)
     }
 }
 
@@ -197,7 +214,59 @@ impl Mode {
 #[derive(Clone)]
 pub(crate) struct St<'a> {
     mode: Mode,
+    before: Before<'a>,
+    /// The walk enters an action that TLC reached by no conjunct, so it is walked even where
+    /// every variable is assigned
+    entered: bool,
     primed: Vec<Option<Assignment<'a>>>,
+}
+
+/// The state a step starts from, which its unprimed variables name
+#[derive(Clone)]
+enum Before<'a> {
+    /// The one the mode names
+    Stored,
+    /// What one path of a composition's first action assigned. TLC keeps the state as the path
+    /// left it, neither complete nor normalized
+    Walked {
+        /// Tells the values names have here from those they have elsewhere
+        id: env::FrameId,
+        state: Rc<[Option<Assignment<'a>>]>,
+    },
+}
+
+impl Before<'_> {
+    fn id(&self) -> Option<env::FrameId> {
+        match self {
+            Self::Stored => None,
+            Self::Walked { id, .. } => Some(*id),
+        }
+    }
+
+    /// The same state for a search of its own, which enumerates no union assigned before it
+    fn detached<'b>(&self) -> Before<'b> {
+        match self {
+            Self::Stored => Before::Stored,
+            Self::Walked { id, state } => Before::Walked {
+                id: *id,
+                state: state.iter().map(detached).collect(),
+            },
+        }
+    }
+}
+
+fn detached<'b>(slot: &Option<Assignment<'_>>) -> Option<Assignment<'b>> {
+    slot.as_ref().map(|x| {
+        x.fix_order();
+        Assignment {
+            value: x.value.clone(),
+            facts: match &x.facts {
+                Binding::Stored => Binding::Stored,
+                Binding::Witness(w) => Binding::witness(w.form),
+                Binding::Unlisted(u) => Binding::Unlisted(u.clone()),
+            },
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -210,9 +279,15 @@ struct Assignment<'a> {
 enum Binding<'a> {
     Stored,
     Witness(Rc<WitnessValue<'a>>),
+    /// The value holds a set TLC cannot list, so the assignment's own stands for nothing
+    Unlisted(unlisted::Unlisted),
 }
 
 impl<'a> Binding<'a> {
+    fn witness(form: analysis::ValueForm) -> Self {
+        Self::Witness(Rc::new(WitnessValue { form, union: None }))
+    }
+
     fn bind(&self, value: CoreVal) -> Assignment<'a> {
         Assignment {
             value,
@@ -222,11 +297,42 @@ impl<'a> Binding<'a> {
 }
 
 impl<'a> St<'a> {
+    /// `primed` built from the state `mode` names
+    fn new(mode: Mode, primed: Vec<Option<Assignment<'a>>>) -> Self {
+        Self {
+            mode,
+            before: Before::Stored,
+            entered: false,
+            primed,
+        }
+    }
+
+    /// The same states for a search of its own, which enumerates no union assigned before it
+    fn detached<'b>(&self) -> St<'b> {
+        St {
+            mode: self.mode,
+            before: self.before.detached(),
+            entered: self.entered,
+            primed: self.primed.iter().map(detached).collect(),
+        }
+    }
+
+    /// Whether an instance's variable read here names the slot of its own that an ENABLED's
+    /// witness gives it, rather than its substitution
+    fn holds_apart(&self, var: &FreshVar) -> bool {
+        let slots = match (self.mode, &self.before) {
+            (Mode::Primed | Mode::WitnessPrime, _) => self.primed.len(),
+            (_, Before::Walked { state, .. }) => state.len(),
+            (_, Before::Stored) => 0,
+        };
+        (var.slot as usize) < slots
+    }
+
     /// Where `e'` is evaluated from here
     fn successor(&self) -> R<Self> {
         let mode = match self.mode {
             Mode::Next | Mode::Step => Mode::Primed,
-            Mode::Witness => Mode::WitnessPrime,
+            Mode::Collect | Mode::Witness => Mode::WitnessPrime,
             Mode::Edge => Mode::Post,
             Mode::Primed | Mode::WitnessPrime | Mode::Post => {
                 return unsupported(
@@ -249,8 +355,27 @@ impl<'a> St<'a> {
         };
         Ok(St {
             mode,
+            before: self.before.clone(),
+            entered: self.entered,
             primed: self.primed.clone(),
         })
+    }
+}
+
+impl Binding<'_> {
+    /// Whether a value TLC holds in this way is held in the other way too
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Binding::Stored, Binding::Stored) => true,
+            (Binding::Witness(x), Binding::Witness(y)) => {
+                x.form == y.form && x.union.is_none() && y.union.is_none()
+            }
+            // nothing reads a value TLC cannot list
+            (Binding::Unlisted(_), _)
+            | (_, Binding::Unlisted(_))
+            | (Binding::Stored, Binding::Witness(_))
+            | (Binding::Witness(_), Binding::Stored) => false,
+        }
     }
 }
 
@@ -259,11 +384,32 @@ struct WitnessValue<'a> {
     union: Option<WitnessUnion<'a>>,
 }
 
+impl analysis::AssignedSorts for St<'_> {
+    fn assigned_sort(&self, v: VarId) -> Option<Sort> {
+        Some(sorts::of(&self.primed.get(v.index())?.as_ref()?.value))
+    }
+}
+
+impl analysis::AssignedSorts for Before<'_> {
+    fn assigned_sort(&self, v: VarId) -> Option<Sort> {
+        match self {
+            Self::Stored => None,
+            Self::Walked { state, .. } => Some(sorts::of(&state.get(v.index())?.as_ref()?.value)),
+        }
+    }
+}
+
 impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
-        match &self.primed.get(v.index())?.as_ref()?.facts {
-            Binding::Witness(w) => Some(w.form),
-            Binding::Stored => None,
+        self.primed.get(v.index())?.as_ref()?.form()
+    }
+}
+
+impl analysis::WitnessForms for Before<'_> {
+    fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
+        match self {
+            Self::Stored => None,
+            Self::Walked { state, .. } => state.get(v.index())?.as_ref()?.form(),
         }
     }
 }
@@ -281,13 +427,35 @@ enum UnionOrder {
 }
 
 impl Assignment<'_> {
-    fn observe(&self) -> &CoreVal {
+    /// The form of this value alone, none where the facts of the variable tell of it
+    fn form(&self) -> Option<analysis::ValueForm> {
+        match &self.facts {
+            Binding::Witness(w) => Some(w.form),
+            Binding::Stored | Binding::Unlisted(_) => None,
+        }
+    }
+
+    /// Whether the value is one TLC cannot list
+    fn unlisted(&self) -> bool {
+        matches!(self.facts, Binding::Unlisted(_))
+    }
+
+    /// Notes that the value is read, where a union's order was still open
+    fn fix_order(&self) {
         if let Binding::Witness(w) = &self.facts
             && let Some(union) = &w.union
         {
             union.order.set(UnionOrder::Observed);
         }
-        &self.value
+    }
+
+    /// The value, where it can be read
+    fn observe(&self) -> R<&CoreVal> {
+        if self.unlisted() {
+            return unsupported(DeclineRule::LazyValue, "a read of a set TLC cannot list");
+        }
+        self.fix_order();
+        Ok(&self.value)
     }
 }
 
@@ -323,10 +491,10 @@ pub(crate) struct Spec<'a> {
     /// The only members each temporary may have, in TLC's order, where a filter with an answer
     /// known for every member left [`MAX_NARROWED`] or fewer of a mask's
     narrowed: HashMap<TempId, Rc<[CanonValue]>>,
+    /// The temporaries that hold a value of a fingerprinted state, whose sets TLC has sorted
+    fingerprinted: HashSet<TempId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
-    /// Unprimed source while specializing a right operand.
-    intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -338,8 +506,16 @@ pub(crate) struct Spec<'a> {
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
+    /// The values of the definitions that read no variable, by what else decides them
+    constants: HashMap<OpId, Vec<value::Constant>>,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
+    /// What recursive definitions that read no variable gave
+    calls: deep::Calls,
+    /// The stages of the recursion on known arguments around the current point
+    stages: Option<deep::Stages<'a>>,
+    /// The innermost recursion being unfolded that a loop may run instead
+    unfolded: Option<tail::Unfolded>,
     entries: entries::LazyListings,
     /// The effects the target grants, from the input's request
     effects: EffectGrant,
@@ -352,11 +528,28 @@ pub(crate) struct Spec<'a> {
     phase: EffectPhase,
     /// The guards whose branches the walk has to go on from one by one
     branching: HashSet<ExprId>,
+    /// What is written out of the code a program may write once
+    written: expansion::Written,
+    /// Whether a conditional copied the rest of a path, or a function its body, that
+    /// [`expansion::Written::Once`] might write once
+    copies: bool,
+    /// Whether the body of a function runs in a loop, which keeps less of each entry than a copy
+    /// for each key does
+    walks_keys: bool,
+    /// Whether a recursion was unfolded past the calls the values of its first one allow
+    deepens: bool,
+    /// The traps for a result wider than an integer register. Each depends on nothing but the
+    /// result, so it stops the run at the same value however the code around it is written
+    overflows: Vec<super::core_ir::FaultSiteId>,
+    /// The conditionals whose branches do not join
+    unjoined: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
     /// names a variable A left unassigned with an error of its own
     changing: bool,
     /// Whether the walk is inside an operator a module's Java called ([`Self::callback`])
     in_method: bool,
+    /// Whether the search may generate a state. Without one, nothing evaluates Next or a check
+    reaches_states: bool,
     /// How many conditions known only at run time guard the current point
     guards: u32,
     order: OperandOrder,
@@ -369,9 +562,19 @@ pub(crate) struct Spec<'a> {
     depth: u32,
     types: ModelTypes,
     /// Every model value a run may name, none where some constant has no canonical form
-    models: Option<CanonValue>,
+    models: Option<Rc<[CanonValue]>>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// Whether TLC may not have listed the set a member is being tested against
+    doubted: bool,
+    /// Which classes TLC may hold the functions of the values compared now in
+    functions: Held,
+    /// Whether a set TLC may hold by its parts or its members was tested as either
+    /// ([`Self::either_form`])
+    tested_untold: bool,
+    /// Whether a set TLC keeps by its parts had no members here, so that no sort shows the kinds
+    /// those parts fail on
+    parts_lost: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -422,16 +625,20 @@ impl<'a> Spec<'a> {
             shapes: Shapes::new(&input.startup.tree),
             vars: Vec::new(),
             held: HashMap::new(),
+            fingerprinted: HashSet::new(),
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
-            intermediate: None,
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
             kept_domains: kept_domains(input),
+            constants: HashMap::new(),
             levels: Vec::new(),
+            calls: deep::Calls::new(),
+            stages: None,
+            unfolded: None,
             entries: entries::LazyListings::default(),
             guards: 0,
             order: OperandOrder::OnDemand,
@@ -442,12 +649,26 @@ impl<'a> Spec<'a> {
             raising: Raising::Own,
             phase: EffectPhase::Init,
             branching: HashSet::new(),
+            written: expansion::Written::Copied,
+            copies: false,
+            walks_keys: false,
+            deepens: false,
+            overflows: Vec::new(),
+            unjoined: HashSet::new(),
             changing: false,
             in_method: false,
+            reaches_states: true,
             loops: 0,
             depth: 0,
             unlisted: false,
-            types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
+            doubted: false,
+            functions: Held::ANY,
+            tested_untold: false,
+            parts_lost: false,
+            types: ModelTypes::of(
+                models.as_deref(),
+                input.names.iter().chain(input.made_models),
+            ),
             models,
             regs: None,
             int_registers: BTreeSet::new(),
@@ -477,21 +698,22 @@ impl<'a> Spec<'a> {
             .map_err(|e| DeclineReason::from(e).into())
     }
 
-    /// Whether an unprimed variable of `mode` is read from a state TLC fingerprinted whole. A
+    /// Whether an unprimed variable of `st` is read from a state TLC fingerprinted whole. A
     /// VIEW fingerprints only its own value, a random walk fingerprints nothing, and an
     /// invariant also runs on the successors a constraint prunes before their fingerprint
-    fn reads_fingerprinted(&self, mode: Mode) -> bool {
+    fn reads_fingerprinted(&self, st: &St<'_>) -> bool {
         let plan = &self.input.plan;
-        if plan.view.is_some()
+        if matches!(st.before, Before::Walked { .. })
+            || plan.view.is_some()
             || self.input.config.admission == warpspec_sema::startup::StateAdmission::RandomWalk
         {
             return false;
         }
-        match mode {
+        match st.mode {
             Mode::Next | Mode::Step | Mode::Edge => true,
-            Mode::Witness if self.phase == EffectPhase::Successor => true,
-            Mode::Witness if self.phase != EffectPhase::State => false,
-            Mode::State | Mode::Witness | Mode::Atom => {
+            Mode::Collect | Mode::Witness if self.phase == EffectPhase::Successor => true,
+            Mode::Collect | Mode::Witness if self.phase != EffectPhase::State => false,
+            Mode::State | Mode::Collect | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
                 self.raising == Raising::Liveness
                     || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
@@ -507,12 +729,73 @@ impl<'a> Spec<'a> {
 
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
-            .fingerprinted(self.reads_fingerprinted(st.mode));
+        let scope = analysis::FormScope::new(
+            &self.facts.forms,
+            &self.facts.recursion,
+            self.facts.held_functions.kept(),
+            self.target,
+        )
+        .fingerprinted(
+            self.reads_fingerprinted(st),
+            self.input.plan.symmetry.is_some(),
+        )
+        .sorted(self.plain_sorts(st), self.primed_sorts(st));
+        let scope = match st.before {
+            Before::Stored => scope,
+            Before::Walked { .. } => scope.walked(&st.before),
+        };
         match st.mode {
             Mode::WitnessPrime => scope.primed(st),
-            Mode::Witness => scope.witness(st),
+            Mode::Collect | Mode::Witness => scope.witness(st),
             _ => scope,
+        }
+    }
+
+    /// The sorts of what [`Self::read_var`] reads
+    fn plain_sorts<'s>(&'s self, st: &'s St<'_>) -> analysis::SlotSorts<'s> {
+        match st.mode {
+            Mode::Next
+            | Mode::Collect
+            | Mode::Witness
+            | Mode::State
+            | Mode::View
+            | Mode::Step
+            | Mode::Atom
+            | Mode::Edge
+                if matches!(st.before, Before::Walked { .. }) =>
+            {
+                analysis::SlotSorts::Assigned(&st.before)
+            }
+            Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
+                analysis::SlotSorts::Assigned(st)
+            }
+            Mode::Next
+            | Mode::Collect
+            | Mode::Post
+            | Mode::Witness
+            | Mode::State
+            | Mode::View
+            | Mode::Step
+            | Mode::Atom
+            | Mode::Edge => analysis::SlotSorts::Stored(&self.layout.schema),
+        }
+    }
+
+    /// The sorts of what [`Self::read_primed`] reads
+    fn primed_sorts<'s>(&'s self, st: &'s St<'_>) -> analysis::SlotSorts<'s> {
+        match st.mode {
+            Mode::Next | Mode::Collect | Mode::Witness | Mode::Step => {
+                analysis::SlotSorts::Assigned(st)
+            }
+            Mode::Edge => analysis::SlotSorts::Stored(&self.layout.schema),
+            Mode::Candidate
+            | Mode::Primed
+            | Mode::WitnessPrime
+            | Mode::Post
+            | Mode::Init
+            | Mode::State
+            | Mode::View
+            | Mode::Atom => analysis::SlotSorts::Unknown,
         }
     }
 
@@ -532,7 +815,7 @@ impl<'a> Spec<'a> {
             .filter(|v| self.facts.frozen.holds(*v))
             .collect();
         if !frozen.is_empty() {
-            let values = super::core_ir::agreed(init, &frozen, self.control)?;
+            let values = super::core_ir::agreed(init, &frozen, self.tree, self.control)?;
             self.fixed = frozen
                 .into_iter()
                 .zip(values)
@@ -656,22 +939,71 @@ impl<'a> Spec<'a> {
     }
 
     /// The frames startup froze, whose values need no evaluation
-    fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+    fn environment(&mut self, frames: &[Capture<'a>]) -> R<Env<'a>> {
         self.captured(frames, env::Evaluation::MayShare)
     }
 
-    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> Env<'a> {
-        frames.iter().fold(None, |env, frame| match frame {
-            Capture::Values(values) => self.push_env_from(
-                &env,
-                values
-                    .iter()
-                    .map(|&v| env::Bound::value(CoreVal::Static(v.clone())))
-                    .collect(),
-                env::Source::Startup,
-            ),
-            Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
-        })
+    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> R<Env<'a>> {
+        let mut env = None;
+        for frame in frames {
+            env = match frame {
+                Capture::Slots(slots) => {
+                    let mut bound = Vec::with_capacity(slots.len());
+                    let mut all_values = true;
+                    for slot in slots {
+                        match slot {
+                            CaptureSlot::Value(v) => {
+                                bound.push(env::Bound::value(CoreVal::Static((*v).clone())));
+                            }
+                            CaptureSlot::Argument(expr, inner) => {
+                                all_values = false;
+                                if self.facts.effects.at(expr.id()).any() {
+                                    return Err(Halt::Decline(
+                                        super::admission::Decline::check(
+                                            DeclineReason::UnsupportedEffect {
+                                                op: None,
+                                                why: "a captured argument with effects, which TLC evaluates at each use".into(),
+                                            },
+                                        ),
+                                    ));
+                                }
+                                let inner_env = self.captured(inner, origin)?;
+                                bound.push(env::Bound::Lazy(env::LazyArgument::new(
+                                    expr, &inner_env, self.loops,
+                                )));
+                            }
+                            CaptureSlot::Operator(op, inner) => {
+                                all_values = false;
+                                let inner_env = self.captured(inner, origin)?;
+                                let op = match op {
+                                    PassedOperator::Written(e) => value::operator(e, &inner_env),
+                                    PassedOperator::Definition(d) => {
+                                        Some(env::Callable::Let(d, inner_env))
+                                    }
+                                };
+                                let Some(op) = op else {
+                                    return unsupported(
+                                        DeclineRule::DeferredCapture,
+                                        "a captured operator nothing defines",
+                                    );
+                                };
+                                bound.push(env::Bound::Op(op));
+                            }
+                        }
+                    }
+                    let source = if all_values {
+                        env::Source::Startup
+                    } else {
+                        env::Source::Unknown
+                    };
+                    self.push_env_from(&env, bound, source)
+                }
+                Capture::Definitions { group, walked } => {
+                    origin.bind_as(*walked, &mut self.frames, group, &env)
+                }
+            };
+        }
+        Ok(env)
     }
 
     fn bool(&self, b: bool) -> CoreVal {
@@ -714,6 +1046,11 @@ pub(crate) fn members(v: &CanonValue) -> Option<Vec<CanonValue>> {
         Node::Set(xs) => Some(xs.to_vec()),
         _ => None,
     }
+}
+
+/// Whether `v` is a set, also one TLC fails to sort
+pub(crate) fn is_set(v: &CanonValue) -> bool {
+    matches!(v.node(), Node::Set(_) | Node::Unsorted(_))
 }
 
 /// The parts of a static tuple, or none for a value that is no tuple

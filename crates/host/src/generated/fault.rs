@@ -68,11 +68,7 @@ pub enum Stage {
 impl Stage {
     /// The stage a model's `FAULT_*` code names
     pub fn of_code(code: u32) -> Self {
-        match warpspec_abi::FaultStage::of_code(code) {
-            warpspec_abi::FaultStage::Next => Self::Next,
-            warpspec_abi::FaultStage::Constraint => Self::Constraint,
-            warpspec_abi::FaultStage::ActionConstraint => Self::ActionConstraint,
-        }
+        warpspec_abi::FaultStage::of_code(code).into()
     }
 
     /// The stage flag bits for a model's `FAULT_*` code
@@ -105,6 +101,16 @@ impl Stage {
             warpspec_abi::FaultStage::Next => Some(Self::Next),
             warpspec_abi::FaultStage::Constraint => Some(Self::Constraint),
             warpspec_abi::FaultStage::ActionConstraint => Some(Self::ActionConstraint),
+        }
+    }
+}
+
+impl From<warpspec_abi::FaultStage> for Stage {
+    fn from(stage: warpspec_abi::FaultStage) -> Self {
+        match stage {
+            warpspec_abi::FaultStage::Next => Self::Next,
+            warpspec_abi::FaultStage::Constraint => Self::Constraint,
+            warpspec_abi::FaultStage::ActionConstraint => Self::ActionConstraint,
         }
     }
 }

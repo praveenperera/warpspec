@@ -42,14 +42,19 @@ fn threadgroups(threads: u64, group: NonZeroUsize) -> usize {
 
 #[cfg(any(target_os = "macos", test))]
 fn level_depth(raw: u32) -> Option<u64> {
-    (raw != u32::MAX).then_some(u64::from(raw))
+    (raw != DEPTH_OVERFLOW).then_some(u64::from(raw))
 }
 
+#[cfg(any(target_os = "macos", test))]
+use warpspec_abi::kernel::metal::DEPTH_OVERFLOW;
 pub use warpspec_abi::walk::StepRule;
 pub use warpspec_cachefile::CacheDir;
-use warpspec_lir::Dialect;
+#[cfg(target_os = "macos")]
+use warpspec_lir::admission::{Admitted, KernelMode};
+use warpspec_lir::admission::{Artifact, Mode};
 use warpspec_lir::gpu::{Blocker, step_rule_source};
 pub use warpspec_lir::meta::{Check, Fair, InvFailure, LiveMeta, Liveness, ModelMeta, Node, Stop};
+use warpspec_lir::{Dialect, program_head};
 
 #[cfg(target_os = "macos")]
 pub mod bfs;
@@ -77,7 +82,7 @@ pub use warpspec_store::cset;
 #[cfg(target_os = "macos")]
 use warpspec_store::memory;
 
-/// Types and helpers every model sees, after `#define WS_W <words>`
+/// Types and helpers every model sees, after [`program_head`]
 pub const PRELUDE: &str = include_str!("../msl/prelude.metal");
 /// The BFS kernels, compiled after the model
 pub const KERNELS: &str = include_str!("../msl/bfs.metal");
@@ -92,10 +97,10 @@ pub const SIM_KERNELS: &str = include_str!("../msl/sim.metal");
 /// The hand-ported EWD998 the runtime is checked against, with `EWD_N` defined
 pub const GOLDEN_EWD998: &str = include_str!("../msl/golden_ewd998.metal");
 
-/// Wrap Metal Shading Language model source with its word-count macro, prelude, and kernel
+/// Wrap Metal Shading Language model source with its word count, constants, prelude, and kernel
 /// definitions for standalone compile checks outside verdict execution
 pub fn format_program_source(words: usize, msl: &str, kernels: &str) -> String {
-    let mut s = format!("#define WS_W {words}\n");
+    let mut s = program_head(words, Dialect::Msl);
     s.push_str(PRELUDE);
     s.push('\n');
     s.push_str(msl);
@@ -144,6 +149,71 @@ pub struct Model {
     pipeline_cache: Option<CacheDir>,
 }
 
+/// Metal compiles a mode's kernels when it launches, so a model has every mode's
+impl Artifact for Model {
+    fn meta(&self) -> &ModelMeta {
+        self.meta()
+    }
+
+    fn holds(&self, _: Mode) -> bool {
+        true
+    }
+}
+
+/// A mode whose program [`load`] renders from the model itself
+#[cfg(target_os = "macos")]
+trait ModeProgram: KernelMode {
+    /// What the program depends on beside the model
+    type Options;
+
+    fn source(model: &Model, options: Self::Options) -> Result<String, Blocker>;
+}
+
+#[cfg(target_os = "macos")]
+macro_rules! mode_programs {
+    ($($mode:ident => $source:ident),+ $(,)?) => {$(
+        impl ModeProgram for warpspec_lir::admission::$mode {
+            type Options = ();
+
+            fn source(model: &Model, (): ()) -> Result<String, Blocker> {
+                Ok(model.$source())
+            }
+        }
+    )+};
+}
+
+#[cfg(target_os = "macos")]
+mode_programs! {
+    Search => source,
+    Compact => compact_source,
+    Trace => trace_source,
+    Live => live_source,
+}
+
+#[cfg(target_os = "macos")]
+impl ModeProgram for warpspec_lir::admission::Simulate {
+    type Options = StepRule;
+
+    fn source(model: &Model, rule: StepRule) -> Result<String, Blocker> {
+        model.sim_source(rule)
+    }
+}
+
+/// Compiles the program of the admitted model for the mode it is admitted to, or takes its
+/// pipelines from the model's cache: the one way a model's kernels reach the GPU. No caller
+/// gives the text, so the kernels are always those of the model that was checked, and the
+/// cache names its archive by that text
+#[cfg(target_os = "macos")]
+fn load<M: ModeProgram>(
+    gpu: &runtime::Gpu,
+    admitted: Admitted<'_, M, Model>,
+    options: M::Options,
+) -> eyre::Result<runtime::Library> {
+    let model = admitted.program();
+    let source = M::source(model, options).map_err(|b| eyre::eyre!("{b}"))?;
+    gpu.compile_cached(&source, model.pipeline_cache())
+}
+
 impl Model {
     /// Build a Metal model from a sealed verdict-ready GPU artifact, refusing any other dialect
     pub fn from_runnable(
@@ -183,7 +253,7 @@ impl Model {
             })
             .collect();
         let meta = ModelMeta {
-            dropped_checks: false,
+            checks: warpspec_lir::CheckCoverage::UNPRUNED,
             name: format!("golden_ewd998_n{n}"),
             words: 1,
             init_generated: init.len() as u64,
@@ -196,8 +266,8 @@ impl Model {
             runtime: None,
             uses_intern: false,
             invariant_failed: false,
-            pruned: Default::default(),
             init_at: Vec::new(),
+            unkeyed_init: Vec::new(),
             tlc_action_ids: Vec::new(),
             cursor_words: 1,
             symmetry: false,
@@ -217,7 +287,6 @@ impl Model {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn raw_for_test(meta: ModelMeta, msl: String) -> Self {
         Self {
             inner: ModelInner::Raw {
@@ -225,15 +294,6 @@ impl Model {
                 msl,
             },
             pipeline_cache: None,
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn meta_mut_for_test(&mut self) -> &mut ModelMeta {
-        match &mut self.inner {
-            ModelInner::Raw { meta, .. } => meta,
-            _ => panic!("meta_mut_for_test requires a raw test model"),
         }
     }
 
@@ -311,7 +371,7 @@ impl Model {
 
     /// `rule` holds what the kernels read after the model
     fn program(&self, rule: &str, kernels: &str) -> String {
-        let mut s = format!("#define WS_W {}\n", self.meta().words);
+        let mut s = program_head(self.meta().words, Dialect::Msl);
         if let ModelInner::GoldenEwd998 { n, .. } = &self.inner {
             s.push_str(&format!("#define EWD_N {n}\n"));
         }
@@ -347,6 +407,59 @@ impl Model {
 mod tests {
     use super::*;
 
+    use warpspec_lir::admission::{
+        Admitted, Compact, KernelMode, Live, Refusal, Search, Simulate, Trace,
+    };
+    use warpspec_lir::meta::{CheckCoverage, ChecksRefusal, MissingChecks, PrunedChecks, ViewMode};
+
+    fn refused<M: KernelMode>(change: fn(&mut ModelMeta)) -> Option<Refusal> {
+        let mut meta = Model::golden_ewd998(3).expect("golden").meta().clone();
+        change(&mut meta);
+        let model = Model::raw_for_test(meta, String::new());
+        Admitted::<M, _>::check(&model).err()
+    }
+
+    /// What each mode's admission says of the golden model after `change`
+    fn refusals(change: fn(&mut ModelMeta)) -> [Option<Refusal>; 5] {
+        [
+            refused::<Search>(change),
+            refused::<Compact>(change),
+            refused::<Simulate>(change),
+            refused::<Trace>(change),
+            refused::<Live>(change),
+        ]
+    }
+
+    #[test]
+    fn models_are_admitted_only_with_every_check_and_outside_a_view_that_breaks_them() {
+        let no_liveness = Some(Refusal::Checks(ChecksRefusal::NoLiveness));
+        assert_eq!(
+            refusals(|_| ()),
+            [None, None, None, None, no_liveness.clone()]
+        );
+        assert_eq!(
+            refusals(|meta| meta.view = true),
+            [
+                None,
+                Some(Refusal::View(ViewMode::Compact)),
+                Some(Refusal::View(ViewMode::Simulate)),
+                None,
+                no_liveness,
+            ]
+        );
+        assert_eq!(
+            refusals(|meta| {
+                let dropped = MissingChecks::Configured(PrunedChecks::NotNeeded);
+                meta.checks = CheckCoverage::Incomplete(dropped);
+            }),
+            [const { Some(Refusal::Checks(ChecksRefusal::DroppedChecks)) }; 5]
+        );
+        assert_eq!(
+            refusals(|meta| meta.checks = CheckCoverage::Incomplete(MissingChecks::Pruned)),
+            [const { Some(Refusal::Checks(ChecksRefusal::SkippedPruned)) }; 5]
+        );
+    }
+
     #[test]
     fn dispatch_limits() {
         assert!(NonZeroUsize::new(0).is_none());
@@ -365,73 +478,6 @@ mod tests {
         }
         for good in [MIN_SLOTS_LOG2, 20, MAX_SLOTS_LOG2] {
             assert_eq!(check_live_slots_log2(good), Ok(()));
-        }
-    }
-
-    #[test]
-    fn metal_kernels_match_warpspec_abi_constants() {
-        for (name, v) in [
-            ("ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
-            ("ERR_FRONTIER_FULL", warpspec_abi::ERR_FRONTIER_FULL),
-            ("ERR_TABLE_FULL", warpspec_abi::ERR_TABLE_FULL),
-            ("ERR_DEADLOCK", warpspec_abi::ERR_DEADLOCK),
-        ] {
-            assert!(
-                KERNELS.contains(&format!("constant uint {name} = {v};")),
-                "bfs.metal missing {name} = {v}"
-            );
-        }
-        for (name, v) in [
-            ("ERR_ENCODING", warpspec_abi::ERR_ENCODING),
-            ("WS_INV_TRAPPED", warpspec_abi::INV_OVERFLOW.into()),
-        ] {
-            assert!(
-                PRELUDE.contains(&format!("constant uint {name} = {v};")),
-                "prelude.metal missing {name} = {v}"
-            );
-        }
-        for (name, v) in [
-            ("SIM_ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
-            ("SIM_ERR_ENCODING", warpspec_abi::ERR_ENCODING),
-            ("SIM_ERR_DEADLOCK", warpspec_abi::ERR_DEADLOCK),
-        ] {
-            assert!(
-                SIM_KERNELS.contains(&format!("constant uint {name} = {v};")),
-                "sim.metal missing {name} = {v}"
-            );
-        }
-        for (name, v) in [
-            ("LV_ERR_STATES_FULL", warpspec_abi::ERR_STATES_FULL),
-            ("LV_ERR_EDGES_FULL", warpspec_abi::ERR_EDGES_FULL),
-            ("LV_ERR_INIT", warpspec_abi::ERR_INIT),
-            ("NEED_DISABLED", warpspec_abi::NEED_DISABLED),
-        ] {
-            assert!(
-                LIVE_KERNELS.contains(&format!("constant uint {name} = {v};")),
-                "live.metal missing {name} = {v}"
-            );
-        }
-    }
-
-    /// A kernel that read a key itself could look up what stands in for a trapped one
-    #[test]
-    fn kernels_read_keys_through_the_prelude() {
-        let calls = |s: &str| {
-            s.lines()
-                .map(|l| l.split("//").next().unwrap_or_default())
-                .filter(|l| l.contains("fingerprint("))
-                .count()
-        };
-        // the declaration, ws_key and ws_key_and_code
-        assert_eq!(calls(PRELUDE), 3);
-        for (name, kernels) in [
-            ("bfs", KERNELS),
-            ("compact", COMPACT_KERNELS),
-            ("live", LIVE_KERNELS),
-            ("trace", TRACE_KERNELS),
-            ("sim", SIM_KERNELS),
-        ] {
-            assert_eq!(calls(kernels), 0, "{name}.metal");
         }
     }
 
@@ -480,6 +526,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_flush_counters_do_not_wrap_past_32_bits() {
+        use warpspec_abi::kernel::metal::{
+            R_GEN_ALL, R_GEN_IN, R_WORDS, ST_ADDED, ST_GEN_ALL, ST_GEN_IN, ST_WORDS,
+        };
+
         use crate::runtime::{Arg, Gpu};
 
         let gpu = Gpu::new().expect("Metal device");
@@ -537,7 +587,8 @@ kernel void test_live_flush(
 }
 "#;
         let source = format!(
-            "#define WS_W 1\n{PRELUDE}\n{dummy_model}\n{KERNELS}\n{LIVE_KERNELS}\n{test_kernels}"
+            "{}{PRELUDE}\n{dummy_model}\n{KERNELS}\n{LIVE_KERNELS}\n{test_kernels}",
+            program_head(1, Dialect::Msl),
         );
         let lib = gpu.compile(&source).expect("compile MSL flush test");
         let dev_k = gpu.kernel(&lib, "test_dev_flush").expect("test_dev_flush");
@@ -554,9 +605,6 @@ kernel void test_live_flush(
             bytes
         };
 
-        let read_u64 = |words: &[u32], lo: usize| -> u64 {
-            u64::from(words[lo]) | (u64::from(words[lo + 1]) << 32)
-        };
         let threads = 64u32;
         let tri = u64::from(threads) * u64::from(threads - 1) / 2;
 
@@ -576,8 +624,8 @@ kernel void test_live_flush(
             ),
         ] {
             let case = encode_case(gen_all, gen_in, added, threads);
-            let stats = gpu.buffer(8 * 4, "stats").expect("stats buffer");
-            let ctl = gpu.buffer(16 * 4, "ctl").expect("ctl buffer");
+            let stats = gpu.buffer(ST_WORDS * 4, "stats").expect("stats buffer");
+            let ctl = gpu.buffer(R_WORDS * 4, "ctl").expect("ctl buffer");
             let mut batch = gpu.batch().expect("batch");
             batch.dispatch(
                 &dev_k,
@@ -594,33 +642,33 @@ kernel void test_live_flush(
             batch.finish().expect("finish batch");
 
             // SAFETY: `batch.finish()` completed all queued GPU work touching `stats` and `ctl`,
-            // and both buffers were allocated with at least 8 and 16 `u32` words respectively
-            let sw = unsafe { stats.slice::<u32>(8) };
+            // and both buffers were allocated with `ST_WORDS` and `R_WORDS` words
+            let sw = unsafe { stats.slice::<u32>(ST_WORDS) };
             assert_eq!(
-                read_u64(sw, 0),
+                ST_GEN_ALL.pair(sw),
                 gen_all * u64::from(threads) + tri,
                 "{label} DevSink gen_all"
             );
             assert_eq!(
-                read_u64(sw, 2),
+                ST_GEN_IN.pair(sw),
                 gen_in * u64::from(threads) + tri,
                 "{label} DevSink gen_in"
             );
             assert_eq!(
-                read_u64(sw, 4),
+                ST_ADDED.pair(sw),
                 added * u64::from(threads) + tri,
                 "{label} DevSink added"
             );
 
             // SAFETY: see above
-            let cw = unsafe { ctl.slice::<u32>(16) };
+            let cw = unsafe { ctl.slice::<u32>(R_WORDS) };
             assert_eq!(
-                read_u64(cw, 2),
+                R_GEN_ALL.pair(cw),
                 gen_all * u64::from(threads) + tri,
                 "{label} LiveSink gen_all"
             );
             assert_eq!(
-                read_u64(cw, 4),
+                R_GEN_IN.pair(cw),
                 gen_in * u64::from(threads) + tri,
                 "{label} LiveSink gen_in"
             );

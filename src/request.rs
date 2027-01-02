@@ -1,24 +1,17 @@
 //! Resolve CLI and environment choices before loading a specification
 pub(crate) mod dumps;
-mod limits;
-use crate::dispatch::tier0::RacePolicy;
-use crate::{engine, pcal, upgrade};
-use clap::{
-    ArgGroup, Args, Parser, Subcommand, ValueEnum,
-    builder::{EnumValueParser, PossibleValue, TypedValueParser},
-};
+pub(crate) mod limits;
+pub(crate) mod settings;
+use crate::dispatch::{eligibility::Platform, tier0::RacePolicy};
+use crate::{nvrtc, pcal, upgrade};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 pub(crate) use limits::tlc_options;
-use std::{
-    env,
-    ffi::{OsStr, OsString},
-    num::NonZeroU32,
-    path::PathBuf,
-    process::ExitCode,
-};
+use settings::{LiveSpillRam, Note, Setting, Settings};
+use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;
-use warpspec_interp::{Options, WorkerChoice};
+use warpspec_interp::{Options, Outputs, WalkKind, WorkerChoice};
 
 #[derive(Parser)]
 #[command(version)]
@@ -35,7 +28,7 @@ pub(crate) enum Cmd {
     Gen(Box<crate::commands::generate::Gen>),
     /// Inspect or remove cached files
     Cache(crate::commands::cache::Cache),
-    /// Check the CPU JIT and cached code
+    /// Check the embedded runtime, toolchain and cached code
     Doctor(crate::commands::doctor::Doctor),
     Upgrade(upgrade::UpgradeArgs),
     /// Check a TLA+ model
@@ -56,71 +49,34 @@ pub(crate) struct Passed {
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub(crate) enum Cpu {
     Auto,
-    #[value(name = engine::NAME, aliases = engine::ALIASES)]
+    #[value(alias = "cranelift")]
     Jit,
+    Rustc,
     Interp,
-}
-
-/// The names of the CPU engine 0.5.0 removed, which would otherwise read as a typing mistake
-const REMOVED_CPU: [&str; 2] = ["rustc", "rust"];
-
-impl Cpu {
-    /// The engine `name` names, or why it names none, as `option` gave it
-    pub(crate) fn parse(option: &str, name: &str) -> Result<Self, UnknownCpu> {
-        let unknown = if REMOVED_CPU.iter().any(|old| name.eq_ignore_ascii_case(old)) {
-            UnknownCpu::Removed(format!(
-                "{option} was removed in 0.5.0; use jit, interp or auto"
-            ))
-        } else {
-            UnknownCpu::Never
-        };
-        Self::from_str(name, true).map_err(|_| unknown)
-    }
-}
-
-/// Why a name is no CPU engine
-pub(crate) enum UnknownCpu {
-    /// It was one until 0.5.0, which this message says
-    Removed(String),
-    Never,
-}
-
-/// Reads `--cpu-backend` as clap reads any value enum, except that a removed engine is named
-/// with what replaces it
-#[derive(Clone)]
-pub(crate) struct CpuParser;
-
-impl TypedValueParser for CpuParser {
-    type Value = Cpu;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Cpu, clap::Error> {
-        if let Some(name) = value.to_str()
-            && let Err(UnknownCpu::Removed(why)) =
-                Cpu::parse(&format!("--cpu-backend {name}"), name)
-        {
-            return Err(cmd.clone().error(clap::error::ErrorKind::InvalidValue, why));
-        }
-        EnumValueParser::<Cpu>::new().parse_ref(cmd, arg, value)
-    }
-
-    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
-        Some(Box::new(
-            Cpu::value_variants()
-                .iter()
-                .filter_map(|cpu| cpu.to_possible_value()),
-        ))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CudaBackend {
     Ptx,
     Nvrtc,
+}
+
+/// Whether the environment names NVRTC as what compiles CUDA kernels
+pub(crate) fn asks_nvrtc() -> bool {
+    matches!(
+        settings::read_cuda_backend(&|key| env::var_os(key)),
+        Ok(Some(CudaBackend::Nvrtc))
+    )
+}
+
+/// Which NVIDIA GPU a check may run on, and what compiles its kernels
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cuda {
+    /// The compiler `WARPSPEC_CUDA_BACKEND` names
+    pub compiler: Option<CudaBackend>,
+    /// The device `--gpu-device` names, numbered as the driver numbers them
+    pub device: Option<u16>,
+    pub install: nvrtc::Policy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -167,11 +123,34 @@ pub(crate) fn show_usage_error(err: &UsageError) -> ExitCode {
     ExitCode::from(StopKind::Usage.exit_code())
 }
 
+/// Options earlier releases had, with what their users need to know
+const RETIRED: &[(&str, &str)] = &[(
+    "--unsafe-symmetry-liveness",
+    "temporal checks under SYMMETRY now use the full state graph, so this option can be dropped",
+)];
+
+/// Replace clap's guess at a retired option with what became of it
+fn explain_retired(mut err: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue};
+    let given = match err.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(given)) => given.clone(),
+        _ => return err,
+    };
+    if let Some((_, advice)) = RETIRED.iter().find(|(flag, _)| *flag == given) {
+        err.remove(ContextKind::SuggestedArg);
+        err.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![(*advice).into()]),
+        );
+    }
+    err
+}
+
 pub(crate) fn parse() -> Result<Cmd, ExitCode> {
     let args = pcal::rewrite_java_options(env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
     let json = has_json_flag(&args);
-    match Cli::try_parse_from(passed_whole(args.clone())) {
+    match Cli::try_parse_from(passed_whole(args.clone())).map_err(explain_retired) {
         Ok(cli) => Ok(cli.cmd),
         Err(e) => {
             let _ = e.print();
@@ -236,49 +215,10 @@ pub(crate) fn cpu_backend(
     };
     match value.to_ascii_lowercase().as_str() {
         "interpreter" | "tier0" => Ok(Cpu::Interp),
-        name => Cpu::parse(&format!("{KEY}={value}"), name).map_err(|unknown| match unknown {
-            UnknownCpu::Removed(why) => why,
-            UnknownCpu::Never => {
-                format!("{KEY}={value:?}: expected auto, {} or interp", engine::NAME)
-            }
-        }),
+        "rust" => Ok(Cpu::Rustc),
+        v => Cpu::from_str(v, true)
+            .map_err(|_| format!("{KEY}={value:?}: expected auto, jit, rustc or interp")),
     }
-}
-
-fn cuda_backend(env: &impl Fn(&str) -> Option<OsString>) -> Result<Option<CudaBackend>, String> {
-    const KEY: &str = "WARPSPEC_CUDA_BACKEND";
-    let Some(value) = read_utf8_trimmed(env, KEY)? else {
-        return Ok(None);
-    };
-    match value.as_str() {
-        "ptx" => Ok(Some(CudaBackend::Ptx)),
-        "nvrtc" => Ok(Some(CudaBackend::Nvrtc)),
-        _ => Err(format!("{KEY}={value:?} is neither nvrtc nor ptx")),
-    }
-}
-
-pub(crate) fn env_cache_limit(
-    env: &impl Fn(&str) -> Option<OsString>,
-    key: &str,
-) -> Result<Option<CacheLimit>, String> {
-    let Some(value) = read_utf8_trimmed(env, key)? else {
-        return Ok(None);
-    };
-    parse_limit(&value)
-        .map(Some)
-        .map_err(|e| format!("{key}: {e}"))
-}
-
-pub(crate) fn live_spill_ram(
-    env: &impl Fn(&str) -> Option<OsString>,
-) -> Result<Option<u64>, String> {
-    let key = "WARPSPEC_LIVE_SPILL_RAM";
-    let Some(value) = read_utf8_trimmed(env, key)? else {
-        return Ok(None);
-    };
-    parse_bytes(&value)
-        .map(Some)
-        .map_err(|e| format!("{key}: {e}"))
 }
 
 #[derive(Args)]
@@ -321,11 +261,17 @@ pub(crate) struct Check {
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
     /// CPU execution backend [default: $WARPSPEC_CPU_BACKEND or auto]
-    #[arg(long, value_name = "BACKEND", value_parser = CpuParser, conflicts_with = "gpu")]
+    #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<Cpu>,
     /// Require GPU execution on Metal or CUDA
     #[arg(long)]
     gpu: bool,
+    /// CUDA device index [default: 0]
+    #[arg(long, value_name = "N", value_parser = parse_gpu_device, conflicts_with = "cpu")]
+    gpu_device: Option<u16>,
+    /// Download NVIDIA's NVRTC into the cache without asking when an NVIDIA check needs it
+    #[arg(long, conflicts_with = "cpu")]
+    install_nvrtc: bool,
     /// CPU worker threads, or `auto` for one per core [default: auto]
     #[arg(long, value_name = "N|auto", value_parser = parse_threads)]
     threads: Option<NonZeroU32>,
@@ -408,8 +354,7 @@ pub(crate) struct Check {
     /// Managed cache size cap, e.g. 128M, 2G, 0, or unlimited [default: $WARPSPEC_CACHE_MAX or 128M]
     #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = parse_limit)]
     cache_max: Option<CacheLimit>,
-    /// Build in a scratch directory and neither read nor write a cache entry; a search that
-    /// outgrows memory still spills under the cache directory
+    /// Build in a scratch directory without reading or writing the cache
     #[arg(long)]
     no_cache: bool,
     #[command(flatten)]
@@ -443,6 +388,11 @@ fn parse_count(s: &str) -> Result<u64, String> {
     };
     n.filter(|v| *v > 0)
         .ok_or_else(|| "expected a positive count or 2^N".into())
+}
+
+fn parse_gpu_device(s: &str) -> Result<u16, String> {
+    s.parse()
+        .map_err(|_| format!("expected a CUDA device number such as 0 or 1, not {s:?}"))
 }
 
 fn parse_buckets(s: &str) -> Result<BucketCount, String> {
@@ -507,6 +457,7 @@ pub(crate) enum CacheLimit {
 }
 pub(crate) fn parse_bytes(s: &str) -> Result<u64, String> {
     let t = s.trim();
+    let t = t.strip_prefix('+').unwrap_or(t);
     let digits = t
         .find(|c: char| !c.is_ascii_digit() && c != '_')
         .unwrap_or(t.len());
@@ -574,9 +525,9 @@ impl CpuChoice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
-    Automatic { cpu: Cpu, cuda: Option<CudaBackend> },
+    Automatic { cpu: Cpu, cuda: Cuda },
     Cpu(Cpu),
-    Gpu { cuda: Option<CudaBackend> },
+    Gpu { cuda: Cuda },
 }
 
 impl Backend {
@@ -631,9 +582,7 @@ pub(crate) enum Table {
 pub(crate) struct Storage {
     pub table: Table,
     pub spill: Option<Spill>,
-    pub live_spill_ram: Option<u64>,
-    /// `--cache-dir`, which takes a search's files under `--no-cache` too
-    pub cache_dir: Option<PathBuf>,
+    pub live_spill_ram: LiveSpillRam,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -697,7 +646,8 @@ pub(crate) struct Cache {
 pub(crate) enum CachePolicy {
     #[default]
     Default,
-    Bypass,
+    /// Nothing is kept, and `dir` still holds the NVRTC installs
+    Bypass { dir: Option<PathBuf> },
     Directory {
         dir: PathBuf,
         dir_origin: CacheOrigin,
@@ -715,17 +665,19 @@ impl Cache {
         max: Option<CacheLimit>,
         bypass: bool,
         env: &impl Fn(&str) -> Option<OsString>,
+        notes: &mut Vec<Note>,
     ) -> Result<Self, String> {
         let dir = cache_directory(dir, env)?;
         let limit = match max {
             Some(limit) => Some((limit, CacheOrigin::Flag)),
-            None => {
-                env_cache_limit(env, "WARPSPEC_CACHE_MAX")?.map(|limit| (limit, CacheOrigin::Env))
-            }
+            None => settings::cache_limit(Setting::CacheMax, env, notes)
+                .map(|limit| (limit, CacheOrigin::Env)),
         };
-        let code_limit = env_cache_limit(env, "WARPSPEC_CODE_CACHE_MAX")?;
+        let code_limit = settings::cache_limit(Setting::CodeCacheMax, env, notes);
         let policy = if bypass {
-            CachePolicy::Bypass
+            CachePolicy::Bypass {
+                dir: dir.map(|(dir, _)| dir),
+            }
         } else if let Some((dir, dir_origin)) = dir {
             CachePolicy::Directory {
                 dir,
@@ -739,6 +691,15 @@ impl Cache {
             }
         };
         Ok(Self { policy, code_limit })
+    }
+
+    /// The directory the command line or the environment names
+    pub(crate) fn directory(&self) -> Option<&PathBuf> {
+        match &self.policy {
+            CachePolicy::Bypass { dir } => dir.as_ref(),
+            CachePolicy::Directory { dir, .. } => Some(dir),
+            CachePolicy::Default | CachePolicy::Limit { .. } => None,
+        }
     }
 }
 
@@ -765,6 +726,7 @@ pub(crate) struct Request {
     pub compile: CompileOptions,
     pub features: Features,
     pub dumps: dumps::Dumps,
+    pub settings: Settings,
 }
 
 impl Request {
@@ -795,18 +757,29 @@ impl Check {
             json,
             dfid: self.dfid.is_some(),
         };
+        let mut settings = Settings::read(&env);
+        let gpu = Cuda {
+            compiler: None,
+            device: self.gpu_device,
+            install: nvrtc::Policy::of(
+                self.install_nvrtc || settings::installs_nvrtc(&env, &mut settings.notes),
+                !self.json && !self.quiet,
+            ),
+        };
         let backend = if self.gpu {
+            let compiler = settings::read_cuda_backend(&env).map_err(|e| err(e.to_string()))?;
             Backend::Gpu {
-                cuda: cuda_backend(&env).map_err(err)?,
+                cuda: Cuda { compiler, ..gpu },
             }
         } else {
             let cpu = cpu_backend(self.cpu_backend, &env).map_err(err)?;
             if self.cpu {
                 Backend::Cpu(cpu)
             } else {
+                let compiler = settings::cuda_backend(&env, &mut settings.notes);
                 Backend::Automatic {
                     cpu,
-                    cuda: cuda_backend(&env).map_err(err)?,
+                    cuda: Cuda { compiler, ..gpu },
                 }
             }
         };
@@ -847,9 +820,15 @@ impl Check {
             (Some(n), None) => Table::Fixed(n),
             (None, None) => Table::Growing,
         };
-        let live_spill_ram = live_spill_ram(&env).map_err(err)?;
-        let cache = Cache::parse(self.cache_dir.clone(), self.cache_max, self.no_cache, &env)
-            .map_err(err)?;
+        let live_spill_ram = LiveSpillRam::read(&env, &mut settings.notes);
+        let cache = Cache::parse(
+            self.cache_dir,
+            self.cache_max,
+            self.no_cache,
+            &env,
+            &mut settings.notes,
+        )
+        .map_err(err)?;
         let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(err)?;
         if self.no_trace {
             dumps.drop_traces();
@@ -861,8 +840,9 @@ impl Check {
                 ram: self.spill_ram,
             }),
             live_spill_ram,
-            cache_dir: self.cache_dir.clone(),
         };
+        let outputs = Outputs::new(dumps.outputs(dumps::Command::Check))
+            .map_err(|clash| err(clash.to_string()))?;
         let g = self.generator;
         let integers = warpspec_interp::IntegerPolicy::from_tlc_flag(g.limits.tlc_ints);
         let compile = g.limits.into();
@@ -875,7 +855,8 @@ impl Check {
                 features: &self.features,
                 dumps: &dumps,
             },
-            &env,
+            settings::read_race_policy(&env).map_err(|e| err(e.to_string()))?,
+            settings.tier0,
         )
         .map_err(err)?;
         Ok(Request {
@@ -899,23 +880,25 @@ impl Check {
                 workers: threads.get(),
                 worker_choice,
                 seed: self.seed,
-                simulate_mode: self.simulate || self.generate,
+                walk: match (self.simulate, self.generate) {
+                    (_, true) => Some(WalkKind::Generate),
+                    (true, false) => Some(WalkKind::Simulate),
+                    (false, false) => None,
+                },
+                outputs,
                 max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
                 ..Options::default()
             },
             compile,
             features: self.features,
             dumps,
+            settings,
         })
     }
 }
 
 #[derive(Args, Default)]
 pub(crate) struct Features {
-    /// Download NVIDIA NVRTC into the cache without prompting if needed
-    // hidden because preflight refuses it
-    #[arg(long, hide = true, conflicts_with = "cpu")]
-    pub install_nvrtc: bool,
     /// Key the visited set on 128-bit fingerprints instead of 64-bit ones
     #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap", "random_walk"])]
     pub fp128: bool,
@@ -923,13 +906,9 @@ pub(crate) struct Features {
     /// used bits, which otherwise searches with a bitmap of one bit per possible state
     #[arg(long, conflicts_with = "compact")]
     pub no_dense_bitmap: bool,
-    /// Fixed frontier capacity in states, e.g. 2^24
-    #[arg(long, value_name = "N", value_parser = parse_count)]
+    /// Fixed GPU frontier capacity in states, e.g. 2^24
+    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "cpu")]
     pub frontier: Option<u64>,
-    /// CUDA device index [default: 0]
-    // hidden because preflight refuses it
-    #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u16), conflicts_with = "cpu")]
-    pub gpu_device: Option<u16>,
     /// Host memory limit for automatic spilling
     #[arg(
         long,
@@ -953,21 +932,50 @@ pub(crate) struct Features {
     /// Generate and compile the model into the cache without running it
     #[arg(long, conflicts_with = "no_cache")]
     pub build_only: bool,
-    /// Report whether this build's GPU backend can check the spec, and why not, without checking it
+    /// Report whether a GPU can check the spec, and why not, without checking it [default: the
+    /// GPU a check here uses]
     #[arg(
         long,
+        value_name = "GPU",
+        require_equals = true,
         conflicts_with_all = [
             "cpu", "cpu_backend", "gpu", "install_nvrtc", "build_only", "dfid", "generate",
             "replay", "checkpoint", "recover", "dump_dot", "dump_states", "coverage",
             "dump_trace_json", "dump_trace_tla", "diff_trace", "no_trace", "trace_limit",
         ]
     )]
-    pub gpu_report: bool,
+    pub gpu_report: Option<Option<Platform>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::Consent;
+
+    #[test]
+    fn sizes_and_limits_parse() {
+        for (text, bytes) in [
+            ("0", 0),
+            ("1500", 1500),
+            ("2K", 2048),
+            ("1_024K", 1 << 20),
+            ("3MiB", 3 << 20),
+            ("128M", 128 << 20),
+            ("1g", 1 << 30),
+            ("2GiB", 2 << 30),
+        ] {
+            assert_eq!(parse_bytes(text), Ok(bytes), "{text}");
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Bytes(bytes)), "{text}");
+        }
+        for text in ["unlimited", "UNLIMITED"] {
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Unlimited));
+            assert!(parse_bytes(text).is_err());
+        }
+        for text in ["", "-1", "5Q", "lots", "99999999999T"] {
+            assert!(parse_bytes(text).is_err(), "{text}");
+            assert!(parse_limit(text).is_err(), "{text}");
+        }
+    }
 
     fn try_request(args: &[&str], vars: &[(&str, OsString)]) -> Result<Request, UsageError> {
         let cli = Cli::try_parse_from(
@@ -984,6 +992,26 @@ mod tests {
 
     fn request(args: &[&str]) -> Request {
         try_request(args, &[]).unwrap()
+    }
+
+    #[test]
+    fn cache_limits_are_byte_counts_or_unlimited() {
+        for (text, bytes) in [
+            ("0", 0),
+            ("128M", 128 << 20),
+            ("2GiB", 2 << 30),
+            ("1_024K", 1 << 20),
+        ] {
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Bytes(bytes)), "{text}");
+        }
+        for text in ["unlimited", "UNLIMITED"] {
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Unlimited), "{text}");
+        }
+        for text in ["", "-1", "5Q", "lots", "99999999999T"] {
+            let error =
+                format!("{text:?} is not a byte count (such as 128M, 2G, 0) or `unlimited`");
+            assert_eq!(parse_limit(text), Err(error));
+        }
     }
 
     #[test]
@@ -1158,6 +1186,83 @@ mod tests {
         );
     }
 
+    /// `--no-cache` keeps no entry, and NVRTC is still found and installed in `--cache-dir`
+    #[test]
+    fn nvrtc_stays_in_the_named_directory_without_a_cache() {
+        let r = request(&["--no-cache", "--cache-dir", "named"]);
+        assert!(
+            crate::cache::test_support::store_for_check(&r)
+                .unwrap()
+                .is_none()
+        );
+        let installs = crate::cache::nvrtc_installs(&r.effects.cache).unwrap();
+        let named = crate::cache::Installs::under("named".into());
+        assert_eq!(installs.path("copy"), named.path("copy"));
+    }
+
+    /// `--install-nvrtc` is for checks that may run on a GPU, and only a command line that talks
+    /// to a person ever asks for the download
+    #[test]
+    fn install_nvrtc_is_for_gpu_checks() {
+        let err = Cli::try_parse_from(["warpspec", "check", "S.tla", "--install-nvrtc", "--cpu"])
+            .err()
+            .expect("a usage error");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let install = |args: &[&str], env: Option<&str>| {
+            let vars = env.map(|v| ("WARPSPEC_INSTALL_NVRTC", OsString::from(v)));
+            match try_request(args, vars.as_slice()).unwrap().backend {
+                Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda.install,
+                Backend::Cpu(_) => panic!("{args:?} picked the CPU"),
+            }
+        };
+        for (args, env, consent, announce) in [
+            (&["--install-nvrtc"][..], None, Consent::Granted, true),
+            (&["--gpu", "--install-nvrtc"], None, Consent::Granted, true),
+            (
+                &["--install-nvrtc", "--json"],
+                None,
+                Consent::Granted,
+                false,
+            ),
+            (&[], None, Consent::Ask, true),
+            (&["--gpu"], None, Consent::Ask, true),
+            (&["--json"], None, Consent::Refused, false),
+            (&["--quiet"], None, Consent::Refused, false),
+            (&["--json"], Some("1"), Consent::Granted, false),
+            (&[], Some(" Yes "), Consent::Granted, true),
+            (&["--json"], Some("0"), Consent::Refused, false),
+            (&[], Some("0"), Consent::Ask, true),
+        ] {
+            let policy = nvrtc::Policy { consent, announce };
+            assert_eq!(install(args, env), policy, "{args:?} {env:?}");
+        }
+    }
+
+    /// `--gpu-device` takes a CUDA device number and goes with `--gpu` but not with `--cpu`
+    #[test]
+    fn gpu_device_parses_a_device_number() {
+        let device = |args: &[&str]| match try_request(args, &[]).unwrap().backend {
+            Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda.device,
+            Backend::Cpu(_) => panic!("{args:?} picked the CPU"),
+        };
+        assert_eq!(device(&[]), None);
+        assert_eq!(device(&["--gpu-device", "1"]), Some(1));
+        assert_eq!(device(&["--gpu", "--gpu-device", "7"]), Some(7));
+        let refused = |args: &[&str]| {
+            Cli::try_parse_from([&["warpspec", "check", "S.tla"], args].concat())
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        for bad in ["-1", "one", "1.5", "70000", ""] {
+            // the `=` form reaches the parser even for `-1`, which clap would read as a flag
+            let why = refused(&[&format!("--gpu-device={bad}")]);
+            assert!(why.contains("CUDA device number"), "{bad}: {why}");
+        }
+        let why = refused(&["--cpu", "--gpu-device", "1"]);
+        assert!(why.contains("cannot be used with"), "{why}");
+    }
+
     #[test]
     fn environment_whitespace_is_unset_and_valid_values_are_typed() {
         let blank = try_request(
@@ -1176,16 +1281,19 @@ mod tests {
             blank.backend,
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: None
+                cuda: Cuda {
+                    install: nvrtc::Policy::of(false, true),
+                    ..Cuda::default()
+                },
             }
         );
         assert_eq!(blank.effects.cache, Cache::default());
-        assert_eq!(blank.storage.live_spill_ram, None);
+        assert_eq!(blank.storage.live_spill_ram, LiveSpillRam::Unset);
 
         let set = try_request(
             &[],
             &[
-                ("WARPSPEC_CPU_BACKEND", OsString::from(" cranelift ")),
+                ("WARPSPEC_CPU_BACKEND", OsString::from(" rust ")),
                 ("WARPSPEC_CACHE_MAX", OsString::from(" 2G ")),
                 ("WARPSPEC_CODE_CACHE_MAX", OsString::from(" 0 ")),
                 ("WARPSPEC_LIVE_SPILL_RAM", OsString::from(" 512M ")),
@@ -1196,8 +1304,12 @@ mod tests {
         assert_eq!(
             set.backend,
             Backend::Automatic {
-                cpu: Cpu::Jit,
-                cuda: Some(CudaBackend::Ptx),
+                cpu: Cpu::Rustc,
+                cuda: Cuda {
+                    compiler: Some(CudaBackend::Ptx),
+                    install: nvrtc::Policy::of(false, true),
+                    ..Cuda::default()
+                },
             }
         );
         assert_eq!(
@@ -1210,28 +1322,59 @@ mod tests {
                 code_limit: Some(CacheLimit::Bytes(0)),
             }
         );
-        assert_eq!(set.storage.live_spill_ram, Some(512 << 20));
+        assert_eq!(set.storage.live_spill_ram, LiveSpillRam::Bytes(512 << 20));
     }
 
-    #[cfg(unix)]
+    /// Only the choice of an engine stops a check it cannot read. Every other setting leaves the
+    /// check to run as if it were unset, and a note names it with its value
     #[test]
-    fn non_utf8_environment_values_fail_as_usage_errors() {
-        use std::os::unix::ffi::OsStringExt;
-        let bad = OsString::from_vec(vec![0xff]);
-        for key in [
-            "WARPSPEC_CPU_BACKEND",
-            "WARPSPEC_CACHE_MAX",
-            "WARPSPEC_CODE_CACHE_MAX",
-            "WARPSPEC_LIVE_SPILL_RAM",
-            "WARPSPEC_CUDA_BACKEND",
-        ] {
-            let Err(err) = try_request(&[], &[(key, bad.clone())]) else {
-                panic!("expected non-UTF-8 error for {key}");
-            };
-            assert!(
-                err.message.contains(key) && err.message.contains("UTF-8"),
-                "{key}: {err:?}"
-            );
+    fn invalid_environment_values_are_notes_unless_they_choose_the_engine() {
+        let mut values = vec![("5Q", OsString::from("5Q"))];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            values.push(("UTF-8", OsString::from_vec(vec![0xff])));
+        }
+        for (shown, value) in values {
+            for setting in [
+                Setting::CacheMax,
+                Setting::CodeCacheMax,
+                Setting::LiveSpillRam,
+                Setting::CudaBackend,
+                Setting::InstallNvrtc,
+                Setting::CompileMaxMs,
+            ] {
+                let key = setting.name();
+                let request = try_request(&[], &[(key, value.clone())]).unwrap();
+                let [note] = &request.settings.notes[..] else {
+                    panic!("{key}: {:?}", request.settings.notes);
+                };
+                let note = note.to_string();
+                assert!(note.contains(key) && note.contains(shown), "{note}");
+                assert_eq!(request.effects.cache, Cache::default(), "{key}");
+                assert_eq!(request.settings.compile_ceiling, None, "{key}");
+                assert_eq!(
+                    request.backend,
+                    Backend::Automatic {
+                        cpu: Cpu::Auto,
+                        cuda: Cuda {
+                            install: nvrtc::Policy::of(false, true),
+                            ..Cuda::default()
+                        },
+                    },
+                    "{key}"
+                );
+            }
+            for (args, key) in [
+                (&[][..], "WARPSPEC_CPU_BACKEND"),
+                (&["--gpu"], "WARPSPEC_CUDA_BACKEND"),
+            ] {
+                let Err(err) = try_request(args, &[(key, value.clone())]) else {
+                    panic!("{key} chooses the engine");
+                };
+                let message = &err.message;
+                assert!(message.contains(key) && message.contains(shown), "{err:?}");
+            }
         }
     }
 

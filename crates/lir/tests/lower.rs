@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module};
+use warpspec_abi::TrapReason;
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::gpu::Kind;
-use warpspec_lir::meta::{ChecksRefusal, Pruned};
-use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
+use warpspec_lir::meta::{CheckCoverage, ChecksRefusal};
+use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit, program_head};
 
 /// `m` as the GPU emitters take it
 fn on_gpu<P: Purpose>(m: &Verified<P>) -> Result<GpuModule<P>, String> {
@@ -101,11 +102,11 @@ fn pruned_state_checks_lower_for_the_gpu() {
         ("trace_pruned_init", &[1][..]),
         ("lm_c6", &[][..]),
     ] {
-        assert!(module(name).meta.pruned_checks);
+        assert!(module(name).meta.checks.pruned_codes().is_some());
         for d in [Dialect::Msl, Dialect::Cuda] {
             let low = gpu(name, d).expect(name);
-            let Pruned::Checked(codes) = &low.meta().pruned else {
-                panic!("{name} {d:?}: {:?}", low.meta().pruned)
+            let Some(codes) = low.meta().checks.pruned_codes() else {
+                panic!("{name} {d:?}: {:?}", low.meta().checks)
             };
             assert_eq!(codes.init, init, "{name} {d:?}");
             assert_eq!((codes.property, low.meta().cursor_words), (1 << 28, 1));
@@ -116,9 +117,9 @@ fn pruned_state_checks_lower_for_the_gpu() {
         }
     }
     // without a constraint nothing is pruned, and the model lowers as before
-    assert!(!module("trace_diehard").meta.pruned_checks);
+    assert_eq!(module("trace_diehard").meta.checks, CheckCoverage::UNPRUNED);
     let low = gpu("trace_diehard", Dialect::Cuda).expect("lowers");
-    assert_eq!(low.meta().pruned, Pruned::None);
+    assert_eq!(low.meta().checks, CheckCoverage::UNPRUNED);
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both
@@ -171,8 +172,9 @@ fn host_run(name: &str, words: u64, msl: &str, main_src: &str) -> String {
         .collect();
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let tu = format!(
-        "#include <cstdio>\n#include \"{shim}\"\n#define WS_W {words}\n{prelude}\n{msl}\n{main_src}",
+        "#include <cstdio>\n#include \"{shim}\"\n{defs}{prelude}\n{msl}\n{main_src}",
         shim = host.join("msl_shim.h").display(),
+        defs = program_head(words as usize, Dialect::Msl),
     );
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("host-msl-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -235,7 +237,7 @@ fn every_model_round_trips_through_the_wire_format() {
             let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
             // a reader takes a verdict module, so a probe that left out its pruned checks
             // never reads back
-            let dropped = m.meta.pruned_checks && !m.meta.pruned_lowered;
+            let dropped = m.meta.checks.verdict().is_err();
             match warpspec_lir::wire::from_str(&text, &src) {
                 Err(_) if dropped => refused += 1,
                 Ok(_) if dropped => {
@@ -315,66 +317,66 @@ fn assert_inv_error_at_two(report: warpspec_interp::Report) {
     assert_eq!(rows[1]["vars"]["v"], 2);
 }
 
-/// Neither target can assume TLC normalized the lazy domain before the EXCEPT
+/// What TLC has built of `F` and `G` by then is known, so the CPU module fails Inv where TLC does
 #[test]
-fn normalized_fn_declines_before_either_target() {
-    use warpspec_interp::{
-        CompileDecline, Limits, OpaqueHolder, Options, Verdict, WholeReader, check,
-    };
-
-    assert_eq!(
-        fixtures::startup_decline("normalized_fn"),
-        CompileDecline::OpaqueValue(OpaqueHolder::Definition {
-            name: "G".into(),
-            reader: Some(WholeReader::Definition("Inv".into())),
-        })
-    );
-
-    // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,
-    // depth 2, v = 0 -> 1).
-    let spec = root().join("crates/ptx/fixtures/NormalizedFn.tla");
-    let report = check(
-        &spec,
-        &spec.with_extension("cfg"),
-        &Options::default(),
-        Limits::default(),
-    )
-    .unwrap();
-    let Verdict::InvariantError { invariant, .. } = &report.verdict else {
-        panic!("{:?}", report.verdict);
-    };
-    let stats = &report.stats;
-    assert_eq!(invariant, "Inv");
-    assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
-}
-
-/// Only the fixed domain can report the invariant error through the GPU ABI
-#[test]
-fn varying_domain_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+fn normalized_fn_declines_gpu_and_fails_inv_on_the_successor() {
     use warpspec_lir::interp::{Interp, Value};
     use warpspec_lir::ir::Int;
 
-    let decline = gpu_module("varying_domain").expect_err("function with a varying domain");
+    let decline = gpu_module("normalized_fn").expect_err("function with a varying domain");
     assert_eq!(
         decline,
         warpspec_gen::pipeline::DeclineRule::GpuTargetRefusal
             .with_detail("a GPU target: a function built a key at a time")
     );
-    assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
+    let report = fixtures::interpreted("normalized_fn");
+    let warpspec_interp::Verdict::InvariantError { invariant, .. } = &report.verdict else {
+        panic!("{:?}", report.verdict);
+    };
+    assert_eq!(invariant, "Inv");
+    let stats = &report.stats;
+    assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
 
-    let m = gpu_module("packed_invariant_fault").unwrap();
-    let gpu = on_gpu(&m).unwrap();
-    assert!(gpu.func("invariants_hold").is_some());
-    for dialect in [Dialect::Cuda, Dialect::Msl] {
-        emit(&gpu, dialect).unwrap();
-    }
-
+    let m = module("normalized_fn");
     assert_eq!(m.meta.init, [0]);
-    assert_eq!(m.meta.invariant_names, ["Inv"]);
     let it = Interp::new(&m).unwrap();
-    for (v, expected) in [(0, 0), (2, warpspec_abi::INV_EVAL_ERROR | 1)] {
+    for (v, expected) in [(0, 0), (1, warpspec_abi::INV_EVAL_ERROR | 1)] {
         let mut args = [Value::Array(vec![Value::int(Int::U64, v)])];
         let actual = it.call("invariants_hold", &mut args, None).unwrap();
         assert_eq!(actual.bits(), Some(u128::from(expected)), "v = {v}");
+    }
+}
+
+/// A GPU reports the invariant error at a key outside a fixed domain, and hands off an invariant
+/// on values of two kinds
+#[test]
+fn an_absent_key_fails_its_invariant_in_both_dialects() {
+    use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::Int;
+
+    assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
+
+    // the values 0 and TRUE of one function have no packed form, so its invariant hands off
+    let inv = warpspec_abi::INV_EVAL_ERROR | 1;
+    let handoff = warpspec_abi::INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits() | 1;
+    for (name, [holds, fails]) in [
+        ("packed_invariant_fault", [(0, 0), (2, inv)]),
+        ("varying_domain", [(0, handoff), (1, handoff)]),
+    ] {
+        let m = gpu_module(name).unwrap();
+        let gpu = on_gpu(&m).unwrap();
+        assert!(gpu.func("invariants_hold").is_some());
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            emit(&gpu, dialect).unwrap();
+        }
+
+        assert_eq!(m.meta.init, [0]);
+        assert_eq!(m.meta.invariant_names, ["Inv"]);
+        let it = Interp::new(&m).unwrap();
+        for (v, expected) in [holds, fails] {
+            let mut args = [Value::Array(vec![Value::int(Int::U64, v)])];
+            let actual = it.call("invariants_hold", &mut args, None).unwrap();
+            assert_eq!(actual.bits(), Some(u128::from(expected)), "{name}: v = {v}");
+        }
     }
 }

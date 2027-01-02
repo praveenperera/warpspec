@@ -132,16 +132,13 @@ impl BuildOutcome {
 }
 
 impl TraceSlots {
-    /// Parse the lowered interface before a trace adapter emits or executes a walk
-    pub const fn from_model(
-        checks: bool,
-        lowered: bool,
-        callback: bool,
-    ) -> Result<Self, &'static str> {
-        match (checks && lowered, callback) {
+    /// Parse the lowered interface before a trace adapter emits or executes a walk: whether the
+    /// module has its checks on pruned states, and the callback that makes them
+    pub const fn from_model(checked: bool, callback: bool) -> Result<Self, &'static str> {
+        match (checked, callback) {
+            (true, true) => Ok(Self::WithPruned),
             (true, false) => Err("trace recovery needs the missing pruned successor callback"),
-            (_, true) if lowered => Ok(Self::WithPruned),
-            _ => Ok(Self::Kept),
+            (false, true | false) => Ok(Self::Kept),
         }
     }
 
@@ -874,6 +871,23 @@ impl RecoveryPlan {
         self.requirements.takes(phase)
     }
 
+    /// The evidence of a pass over the states TLC's printer recovers, which ended early because
+    /// the printer threw on a state it had recovered: nothing it recovers failed
+    pub const fn printed_pass(&self) -> PassEvidence {
+        const fn clean(taken: bool) -> StepEvidence {
+            if taken {
+                StepEvidence::Clean
+            } else {
+                StepEvidence::NotRequired
+            }
+        }
+        PassEvidence {
+            prefix: clean(self.evidence_required(RecoveryPhase::PrefixRecovery)),
+            last_state: clean(self.evidence_required(RecoveryPhase::LastStateRecovery)),
+            final_step: clean(self.evidence_required(RecoveryPhase::FinalActionRebuild)),
+        }
+    }
+
     /// The failure after exhausting every action without finding the held successor
     ///
     /// TLCTrace passes a missing successor of an initial state to the printer, which
@@ -959,20 +973,26 @@ impl RecoveryPlan {
     }
 
     /// Whether warpspec models what TLC prints and does when its recovery fails this way: not
-    /// for a liveness behavior, whose recovery `LiveWorker` reports its own way, not for a
-    /// failure in a two-pass recovery. A printer exception during a successor check
-    /// error interrupts Worker before doNextFailed. The replay's exit and counts
-    /// cannot stand in for the printer exception's own exit and counts
+    /// for a liveness behavior, whose recovery `LiveWorker` reports its own way.
+    /// `ModelChecker.printTraceAndStop` catches what the printer throws, so the run goes on as
+    /// after a whole trace, to the replay that gives its exit and counts. Of the recoveries
+    /// taken twice, only that of an error raised again repeats the same trace to the same end
     pub const fn models_failure(&self, kind: RecoveryFailureKind) -> bool {
-        !matches!(self.requirements.shape, TraceShape::Behavior)
-            && !matches!(self.requirements.passes, RecoveryPasses::Twice(_))
-            && !matches!(
-                (self.context.failure, kind.tlc_effect()),
-                (
-                    TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(_)),
-                    TlcRecoveryEffect::EndsTrace
-                )
-            )
+        match (self.requirements.shape, self.requirements.passes) {
+            (TraceShape::Behavior, _) => false,
+            (
+                TraceShape::InitialCheck | TraceShape::Expanded(_) | TraceShape::Successor(_),
+                passes,
+            ) => match passes {
+                RecoveryPasses::Once => true,
+                RecoveryPasses::Twice(SecondTrace::RaisedAgain) => {
+                    matches!(kind.tlc_effect(), TlcRecoveryEffect::EndsTrace)
+                }
+                RecoveryPasses::Twice(SecondTrace::UnassignedAgain | SecondTrace::Deadlock) => {
+                    false
+                }
+            },
+        }
     }
 }
 
@@ -1227,6 +1247,8 @@ pub enum StepEvidence {
     FailsLikeTlc(RecoveryFailureKind),
     /// The engine could not tell what TLC meets in the phase
     Undetermined(Uncertainty),
+    /// TLC never comes to the phase, as it stopped printing at a state it cannot fingerprint
+    NotReached,
 }
 
 /// What an engine found TLC meets in one pass of its recovery
@@ -1534,7 +1556,8 @@ const fn read_pass(
                 StepEvidence::NotGathered
                 | StepEvidence::Clean
                 | StepEvidence::FailsLikeTlc(_)
-                | StepEvidence::Undetermined(_) => return Err(Why::PlanDisagreement(phase)),
+                | StepEvidence::Undetermined(_)
+                | StepEvidence::NotReached => return Err(Why::PlanDisagreement(phase)),
             }
         }
         match evidence {
@@ -1550,12 +1573,17 @@ const fn read_pass(
             }
             // evidence for a phase TLC takes rests on a path the engine has, whatever part of
             // it the display was cut to
-            StepEvidence::Clean | StepEvidence::FailsLikeTlc(_) | StepEvidence::Undetermined(_)
+            StepEvidence::Clean
+            | StepEvidence::FailsLikeTlc(_)
+            | StepEvidence::Undetermined(_)
+            | StepEvidence::NotReached
                 if !path.at_hand() =>
             {
                 return Err(Why::PlanDisagreement(phase));
             }
             StepEvidence::Clean => {}
+            // the row that ended the printing ends the pass under every plan
+            StepEvidence::NotReached => return Ok(found),
             StepEvidence::Undetermined(u) => {
                 return Err(if plan.admits_uncertainty(phase, u) {
                     Why::Uncertain(phase, u)
@@ -1600,10 +1628,7 @@ const fn read_pass(
 /// and `--trace-limit`, and a phase TLC takes needs evidence whatever is shown. An engine
 /// whose display rebuild stopped at `--trace-limit` may hold less of TLC's states, which can
 /// leave the outcome unresolved, never settle it
-pub const fn decide_recovery(
-    plan: &RecoveryPlan,
-    observation: RecoveryObservation,
-) -> DecidedRecovery {
+pub fn decide_recovery(plan: &RecoveryPlan, observation: RecoveryObservation) -> DecidedRecovery {
     DecidedRecovery {
         plan: *plan,
         path: observation.path,
@@ -1612,7 +1637,7 @@ pub const fn decide_recovery(
 }
 
 /// The outcome of [`decide_recovery`] alone, for a caller that prints nothing from it
-pub const fn decide_recovery_outcome(
+pub fn decide_recovery_outcome(
     plan: &RecoveryPlan,
     observation: RecoveryObservation,
 ) -> TraceRecoveryOutcome {
@@ -1629,11 +1654,17 @@ pub const fn decide_recovery_outcome(
         Ok(found) => found,
         Err(why) => return Unresolved(why),
     };
-    // `models_failure` refuses any failure in a two-pass recovery, so a second pass read
-    // here follows a clean first one and needs no state from it
     let twice = matches!(plan.passes(), RecoveryPasses::Twice(_));
-    if let Err(why) = read_pass(plan, observation.second, twice, observation.path) {
-        return Unresolved(why);
+    let second = match read_pass(plan, observation.second, twice, observation.path) {
+        Ok(found) => found,
+        Err(why) => return Unresolved(why),
+    };
+    // both passes take the same steps, so a failure in one alone rests on a draw or a register
+    if twice
+        && first.ended != second.ended
+        && let Some(failure) = first.ended.or(second.ended)
+    {
+        return Unresolved(Why::UnmodeledFailure(failure));
     }
     if matches!(plan.requirements.shape, TraceShape::Behavior)
         && !matches!(observation.effects, EffectEvidence::NoEffects)
@@ -1732,7 +1763,7 @@ mod tests {
         FinalActionRebuild as Final, LastStateRecovery as Last, PrefixRecovery as Prefix,
     };
     use StepEvidence::{Clean, FailsLikeTlc, NotGathered, NotRequired, Undetermined};
-    use TraceRecoveryOutcome::{Succeeded, Unresolved};
+    use TraceRecoveryOutcome::{FailedLikeTlc, Succeeded, Unresolved};
     use UnresolvedRecoveryReason as Why;
     const EVAL_FAULT: K = K::EvalFault(crate::RaisedKind::Core);
 
@@ -1906,14 +1937,11 @@ mod tests {
     #[test]
     fn a_lowered_check_needs_its_callback() {
         assert_eq!(
-            TraceSlots::from_model(true, true, true),
+            TraceSlots::from_model(true, true),
             Ok(TraceSlots::WithPruned)
         );
-        assert!(TraceSlots::from_model(true, true, false).is_err());
-        assert_eq!(
-            TraceSlots::from_model(false, false, false),
-            Ok(TraceSlots::Kept)
-        );
+        assert!(TraceSlots::from_model(true, false).is_err());
+        assert_eq!(TraceSlots::from_model(false, false), Ok(TraceSlots::Kept));
     }
 
     #[test]
@@ -2790,7 +2818,7 @@ mod tests {
     }
 
     #[test]
-    fn a_printer_exception_preempts_successor_error_replay() {
+    fn a_printer_exception_leaves_the_successor_error_to_its_replay() {
         for display in TraceDisplayPolicy::ALL {
             let plan = plan_for(
                 CheckMode::Bfs,
@@ -2798,17 +2826,34 @@ mod tests {
                 TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(Initial)),
                 display,
             );
+            let twice = plan_for(
+                CheckMode::Continue,
+                NONE,
+                TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(Initial)),
+                display,
+            );
             for kind in [K::TooManyNextStates, EVAL_FAULT, K::NullSuccessor] {
-                let evidence = seen(
-                    PathEvidence::SearchStates,
-                    pass(NotRequired, NotRequired, FailsLikeTlc(kind)),
-                );
+                let fails = pass(NotRequired, NotRequired, FailsLikeTlc(kind));
+                let once = seen(PathEvidence::SearchStates, fails);
+                let failure = RecoveryFailure { phase: Final, kind };
+                let settled = FailedLikeTlc(failure);
+                assert_eq!(decide_recovery_outcome(&plan, once), settled);
                 assert_eq!(
-                    decide_recovery_outcome(&plan, evidence),
-                    Unresolved(Why::UnmodeledFailure(RecoveryFailure {
-                        phase: Final,
-                        kind
-                    }))
+                    decide_recovery(&plan, once).stack_replay(KeepCallStack::Kept),
+                    StackReplay::Actions(ReplayOrigin::Check)
+                );
+                let both = RecoveryObservation {
+                    second: fails,
+                    ..once
+                };
+                assert_eq!(decide_recovery_outcome(&twice, both), settled);
+                let changed = RecoveryObservation {
+                    second: pass(NotRequired, NotRequired, Clean),
+                    ..once
+                };
+                assert_eq!(
+                    decide_recovery_outcome(&twice, changed),
+                    Unresolved(Why::UnmodeledFailure(failure))
                 );
             }
         }

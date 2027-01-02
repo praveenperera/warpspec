@@ -1,6 +1,5 @@
-//! Run a model built in this process through the host's model ABI: the host's own claim
-//! search (`warpspec_host::model_abi::claim_alone`) over a table whose callbacks call code
-//! compiled here, settled through the child runner's decoder ([`super::in_process`])
+//! Run a model compiled in this process under the host's own claim search
+//! (`warpspec_host::compiled::claim_alone`), settled through the child runner's decoder ([`super::in_process`])
 //!
 //! This module walks no state and builds no trace: the host's drivers search, and the
 //! supervisor alone turns the [`HostExit`] into a report. It owns what admits a model to a
@@ -12,12 +11,12 @@
 use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use color_eyre::eyre::{Report, eyre};
 use warpspec_abi::wire::claim::{Request, SearchRefusal};
 use warpspec_host::HostExit;
-use warpspec_host::generated::ModelCode;
-use warpspec_host::model_abi::{self, Extras, ModelVTable, Width, WidthRefusal};
+use warpspec_host::compiled::{self, CompiledCode, ModelFacts, Width, WidthRefusal};
 
 /// Why a model was refused before any of its code ran
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +58,7 @@ impl From<SearchRefusal> for Refusal {
 pub enum NativeError {
     /// Refused before any of the model's code ran
     Refused(Refusal),
-    /// The host stopped, or the model broke the ABI's contract
+    /// The host stopped, or the model broke its contract
     Host(Report),
 }
 
@@ -124,99 +123,77 @@ impl Checks<'_> {
 /// A model of [`Checks`] admitted to one claim request: the host's drivers take its width,
 /// and the request names it and asks for exactly what it checks, in a search a runner answers
 #[derive(Clone, Copy, Debug)]
-pub struct Admission {
-    width: Width,
-}
+pub struct Admission(());
 
 impl Admission {
     /// Admits a model checking `checks` to `request`, or refuses it with the first mismatch:
     /// the state width the host's drivers take, then what [`Checks::admit`] checks
     pub fn check(checks: Checks<'_>, request: &Request) -> Result<Self, Refusal> {
-        let width = Width::of(checks.words).map_err(Refusal::Width)?;
+        Width::of(checks.words).map_err(Refusal::Width)?;
         checks.admit(request)?;
-        Ok(Self { width })
-    }
-
-    /// The width the host's drivers run the model at
-    pub fn width(self) -> Width {
-        self.width
+        Ok(Self(()))
     }
 }
 
-/// A model ABI table built in this process, admitted to one claim request ([`Admission`])
-pub struct Admitted<'t> {
-    vt: &'t ModelVTable,
-    width: Width,
-    code: ModelCode,
-    extras: Extras,
+/// A model compiled in this process, admitted to one claim request ([`Admission`])
+pub struct Admitted {
+    facts: Arc<ModelFacts>,
+    code: Arc<dyn CompiledCode>,
     request: Request,
 }
 
-impl<'t> Admitted<'t> {
-    /// Admits the table `vt` of a model checking `checks` to the run `request` asks for, or
-    /// refuses it, before any callback of the table runs
-    ///
-    /// # Safety
-    /// `vt` and everything it points at, and `extras`' callbacks, must follow the host's model
-    /// ABI (`warpspec_host::model_abi::install_with`) for as long as `'t` lasts, over
-    /// `checks.words`-word states, with `code` naming the model's code
-    pub unsafe fn new(
-        vt: &'t ModelVTable,
-        checks: Checks<'_>,
-        code: ModelCode,
-        extras: Extras,
+impl Admitted {
+    /// Admits the model of `facts` and `code` to the run `request` asks for, or refuses it, before
+    /// any of its code runs. `liveness` is whether its package checks temporal properties
+    pub fn new(
+        facts: Arc<ModelFacts>,
+        code: Arc<dyn CompiledCode>,
+        liveness: bool,
         request: &Request,
     ) -> Result<Self, Refusal> {
-        let width = Admission::check(checks, request)?.width();
+        let checks = Checks {
+            name: &facts.name,
+            words: facts.words,
+            deadlock: facts.check_deadlock,
+            liveness,
+        };
+        Admission::check(checks, request)?;
         Ok(Self {
-            vt,
-            width,
+            facts,
             code,
-            extras,
             request: request.clone(),
         })
     }
 
-    /// The width the host's drivers run the model at
-    pub fn width(&self) -> Width {
-        self.width
-    }
-
-    /// The request the table was admitted to
-    pub fn request(&self) -> &Request {
-        &self.request
-    }
-
     /// Runs the host's claim search over the model, alone in this process, and settles its
     /// exit through the child runner's decoder; a panic in host code stops the run with no
-    /// exit and leaves no model installed (the table's `extern "C"` callbacks cannot unwind
-    /// across FFI)
+    /// exit and leaves no model installed
     pub fn search(&self) -> Result<HostExit, NativeError> {
         self.search_with(&warpspec_host::Storage::default())
     }
 
     /// Search with this run's explicit storage policy
     pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, NativeError> {
-        super::in_process(&self.request, |request| {
+        // only the claim needs the child's strict decoder. The steps of a state graph are as
+        // many as the search took, and their reader checks them
+        let mut graph = None;
+        let settled = super::in_process(&self.request, |request| {
             let storage = storage.clone().resolve()?;
-            let exit = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: `new`'s contract keeps the table valid for `'t`, which this borrow
-                // is within, and the session calls none of it after it returns
-                unsafe {
-                    model_abi::claim_alone(
-                        self.vt,
-                        self.width,
-                        self.code,
-                        self.extras.clone(),
-                        &request,
-                        &storage,
-                    )
-                }
+            let mut exit = catch_unwind(AssertUnwindSafe(|| {
+                compiled::claim_alone(
+                    Arc::clone(&self.facts),
+                    Arc::clone(&self.code),
+                    &request,
+                    &storage,
+                )
             }))
             .map_err(|p| eyre!("the model stopped the host: {}", panic_text(p.as_ref())))??;
+            graph = exit.take_graph();
             exit.encode()
-        })
-        .map_err(NativeError::Host)
+        });
+        settled
+            .map(|exit| exit.with_graph(graph))
+            .map_err(NativeError::Host)
     }
 }
 

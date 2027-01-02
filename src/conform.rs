@@ -1,10 +1,9 @@
 //! Match one captured log against the model from one recorded startup
 
 use crate::{
-    cache::Store,
-    engine,
+    cache::{RunnerDir, Store},
     request::{self, Cpu},
-    runner::Conformance,
+    runner::{Conformance, conform_child, jit::JitRun, rustc},
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -17,11 +16,12 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::conform::{
     Match, MatchOptions,
-    observe::{FalsePredicate, RawLog},
+    observe::{FailedCheck, RawLog},
 };
 use warpspec_interp::{
     self as interp, ConformStop, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
 };
+use warpspec_lir::ir::InitStop;
 
 #[derive(Args)]
 pub(crate) struct Conform {
@@ -42,7 +42,7 @@ struct Input {
     #[command(flatten)]
     options: MatchOptions,
     /// CPU execution backend
-    #[arg(long, value_parser = request::CpuParser)]
+    #[arg(long, value_enum)]
     cpu_backend: Option<Cpu>,
     /// Directory for compiled models
     #[arg(long)]
@@ -151,7 +151,7 @@ struct Violation {
     line: Option<u64>,
     /// The failing state was reached in a hidden step before `line`
     hidden: bool,
-    kind: FalsePredicate,
+    kind: FailedCheck,
     name: String,
     trace: Vec<Step>,
 }
@@ -242,6 +242,10 @@ impl From<crate::dispatch::Run> for Failure {
         match error {
             crate::dispatch::Run::Declined(why) => Self::declined(why),
             crate::dispatch::Run::Failed(why) => Self::from(Stop::Fault(why)),
+            crate::dispatch::Run::NoCargo => Self {
+                kind: StopKind::Build,
+                message: format!("{}; {}", rustc::NoCargo, rustc::NoCargo::HINT),
+            },
         }
     }
 }
@@ -264,6 +268,7 @@ impl From<Stop> for Failure {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
             Stop::Fault(_) => StopKind::Runner,
+            Stop::Output(_) => StopKind::Usage,
             Stop::Spec(_) => StopKind::Spec,
             Stop::NumberTooBig { site, .. } => match site {
                 warpspec_interp::NumeralSite::Cfg => StopKind::Config,
@@ -277,7 +282,10 @@ impl From<Stop> for Failure {
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
             Stop::Tautology => StopKind::Tautology,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
-            Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
+            Stop::Unsupported(_)
+            | Stop::NoBehavior
+            | Stop::UncountedPossible(_)
+            | Stop::MaybeEval(_) => StopKind::Generation,
         };
         Self {
             kind,
@@ -444,9 +452,15 @@ fn print_human(run: &Run) {
         }
         Verdict::Violation { violation: v } => {
             let what = match v.kind {
-                FalsePredicate::Invariant => format!("Invariant {} is violated", v.name),
-                FalsePredicate::Action | FalsePredicate::Initial => {
+                FailedCheck::Invariant => format!("Invariant {} is violated", v.name),
+                FailedCheck::Action | FailedCheck::Initial => {
                     format!("Property {} is violated", v.name)
+                }
+                FailedCheck::InvariantError => {
+                    format!("Invariant evaluation error in {}", v.name)
+                }
+                FailedCheck::PropertyError => {
+                    format!("Property evaluation error in {}", v.name)
                 }
             };
             let at = match (v.line, v.hidden) {
@@ -562,21 +576,27 @@ pub(crate) fn usage(message: &str) {
 
 impl Execution {
     fn check(&mut self, args: &Input, generator: request::GeneratorFlags) -> Result<Run> {
-        // a refused engine stops the command before it reads anything
-        let env = |key: &str| std::env::var_os(key);
-        let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
         let text = std::fs::read_to_string(&args.log)
             .map_err(|e| Failure::usage(format!("read log {}: {e}", args.log.display())))?;
         let log = RawLog::parse(&text).map_err(Failure::usage)?;
-        let cache =
-            request::Cache::parse(args.cache_dir.clone(), args.cache_max, args.no_cache, &env)
-                .map_err(Failure::usage)?;
+        let env = |key: &str| std::env::var_os(key);
+        let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
+        let mut ignored = Vec::new();
+        let cache = request::Cache::parse(
+            args.cache_dir.clone(),
+            args.cache_max,
+            args.no_cache,
+            &env,
+            &mut ignored,
+        )
+        .map_err(Failure::usage)?;
+        self.notes.extend(ignored.iter().map(ToString::to_string));
         let (options, compile) = generator.conform();
         // held for the whole run, so an upgrade waits for it and one that finished first stops
         // it before it reads or writes the cache or runs compiled code
         let pinned = crate::install::Pinned::acquire().map_err(Failure::runner)?;
         let store = Store::for_model(&args.spec, &args.cfg, &options, &cache, &pinned)
-            .map_err(Failure::usage)?;
+            .map_err(|e| Failure::usage(e.to_string()))?;
         let skip_liveness = options.skip_liveness;
         let config = RunConfig::recorded(options, Default::default());
         interp::startup(&args.spec, &args.cfg, config, |outcome| {
@@ -659,8 +679,12 @@ impl Execution {
         let model = package
             .lir()
             .ok_or_else(|| Failure::runner("missing CPU verdict model"))?;
-        if model.meta.init_stop.is_some() {
-            return Err(Failure::declined("incomplete initial states"));
+        // an error in Init itself leaves the initial states before it, which can be enough
+        match model.meta.init_stop {
+            None | Some(InitStop::Eval(_) | InitStop::Generation { .. }) => {}
+            Some(InitStop::View | InitStop::Constraint(_)) => {
+                return Err(Failure::declined("incomplete initial states"));
+            }
         }
         let bound = ready
             .bind_input(&input)
@@ -671,13 +695,38 @@ impl Execution {
         self.generate_s = start.elapsed().as_secs_f64();
         let build = Instant::now();
         let keyed = store.and_then(|s| s.keyed(ready.source_deps(), &input, plan, &package));
-        let prepared = engine::Prepared::conforming(&package, &request, keyed.as_ref())
-            .map_err(Failure::from)?;
-        self.backend = Some(engine::NAME);
-        self.build_s = build.elapsed().as_secs_f64();
-        prepared
-            .conform(job, text)
-            .map_err(Failure::runner)?
-            .finish()
+        if cpu == Cpu::Rustc {
+            let source = rustc::prepare(&package, &request)
+                .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
+            self.backend = Some("rustc");
+            let built = |e: color_eyre::Report| match e.is::<rustc::NoCargo>() {
+                true => Failure::from(crate::dispatch::Run::NoCargo),
+                false => Failure::runner(format!("{e:#}")),
+            };
+            let finish = |runner: &rustc::Runner| {
+                conform_child(runner, job, text)
+                    .map_err(Failure::runner)
+                    .and_then(Conformance::finish)
+            };
+            if let Some(keyed) = keyed.as_ref().filter(|k| k.keeps_runners()) {
+                let held = keyed.runner(&source).map_err(built)?;
+                self.build_s = build.elapsed().as_secs_f64();
+                return finish(&held.runner);
+            }
+            let scratch = RunnerDir::build_scratch(store, &source).map_err(built)?;
+            self.build_s = build.elapsed().as_secs_f64();
+            finish(&scratch.runner)
+        } else {
+            let jit = JitRun::with_image(&package, &request, || {
+                keyed.as_ref()?.image().map(|(artifact, _)| artifact)
+            })
+            .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
+            self.backend = Some("jit");
+            self.build_s = build.elapsed().as_secs_f64();
+            let value = jit.conform(job).map_err(Failure::runner)?;
+            serde_json::from_value::<Conformance<Run>>(value)
+                .map_err(Failure::runner)?
+                .finish()
+        }
     }
 }

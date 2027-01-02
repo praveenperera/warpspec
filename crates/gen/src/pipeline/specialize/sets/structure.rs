@@ -5,9 +5,10 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
 
+use super::super::sorts::Kind;
 use super::super::value::{comparable, mixed};
 use super::super::{
-    Halt, MAX_UNROLL, R, Spec, St, model_member, sorts, static_int, too_large, unsupported,
+    Halt, MAX_UNROLL, R, Spec, St, members, sorts, static_int, too_large, unsupported,
 };
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
@@ -32,17 +33,147 @@ impl<'a> Spec<'a> {
         parts: &[SetVal<'a>],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        // TLC normalizes the candidate before checking its range in key order
         let keys = self.product_keys(parts, id)?;
+        self.keyed_by(x, keys, id)
+    }
+
+    /// A powerset or set of functions as the domain of a function set. TLC lists it to compare
+    /// it with the domain of `x`
+    pub(super) fn listed_domain(
+        &mut self,
+        x: &CoreVal,
+        set: &SetVal<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let keys = self.lazy_keys(set, id)?;
+        self.keyed_by(x, keys, id)
+    }
+
+    /// The set `keys` where comparing it with the domain of `x` raises nothing, or the run's
+    /// arena compares them as TLC does
+    fn keyed_by(&mut self, x: &CoreVal, keys: Vec<CanonValue>, id: Option<ExprId>) -> R<CoreVal> {
+        // TLC normalizes the candidate before checking its range in key order
         let dom = self.op(self.tree.set(keys), id)?;
         let key = sorts::elem(&sorts::of_value(&dom));
-        if !comparable(&sorts::domain(&sorts::of(x)), &key, self.types) {
+        if !self.has_arena() && !comparable(&sorts::domain(&sorts::of(x)), &key, self.types) {
             return mixed(
                 id,
-                "a function domain product with uncertain key comparisons".into(),
+                "a function domain with uncertain key comparisons".into(),
             );
         }
         Ok(CoreVal::Static(dom))
+    }
+
+    /// The members of a lazy `set` of known parts, bounded before any is made
+    fn lazy_keys(&mut self, set: &SetVal<'a>, id: Option<ExprId>) -> R<Vec<CanonValue>> {
+        match set {
+            SetVal::Subset(base) => {
+                let base = self.key_factor(base, id)?;
+                let size = u32::try_from(self.set_members(&base, id)?.len()).ok();
+                self.fitting(size.and_then(|n| 2usize.checked_pow(n)), 1, id)?;
+                let all = self.static_power(&base, id)?;
+                Ok(self.set_members(&all, id)?.to_vec())
+            }
+            SetVal::FuncSet(dom, range) => {
+                let dom = self.key_factor(dom, id)?;
+                let range = self.key_factor(range, id)?;
+                let keys = self.set_members(&dom, id)?.to_vec();
+                let range = self.set_members(&range, id)?;
+                let size = u32::try_from(keys.len()).ok();
+                self.fitting(
+                    size.and_then(|n| range.len().checked_pow(n)),
+                    keys.len(),
+                    id,
+                )?;
+                let choices = vec![range; keys.len()];
+                let rows = ops::product_rows(choices, MAX_UNROLL, "a function domain");
+                let rows = self.op(rows, id)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let graph = keys.iter().cloned().zip(row).collect();
+                    out.push(self.op(self.tree.function(graph), id)?);
+                }
+                Ok(out)
+            }
+            SetVal::Product(parts) => self.product_keys(parts, id),
+            SetVal::Value(_)
+            | SetVal::Untold { .. }
+            | SetVal::Unsettled(_)
+            | SetVal::Doubtful(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Interval(..)
+            | SetVal::Sequences(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Either { .. }
+            | SetVal::Filter { .. }
+            | SetVal::Sourced(_) => unsupported(
+                DeclineRule::LazyValue,
+                "a function set over a domain TLC keeps lazily",
+            ),
+        }
+    }
+
+    /// Charges the `count` members of `parts` parts each that a listing makes, if they fit
+    fn fitting(&mut self, count: Option<usize>, parts: usize, id: Option<ExprId>) -> R<()> {
+        match count {
+            Some(n) if n <= MAX_UNROLL => {
+                self.lists(Some(n as u64), id)?;
+                self.charge(n.saturating_mul(parts.max(1)))
+            }
+            _ => too_large("a function domain", count, id),
+        }
+    }
+
+    /// A part of a lazy domain as the set it is, whose members any two compare
+    fn key_factor(&mut self, part: &SetVal<'a>, id: Option<ExprId>) -> R<CanonValue> {
+        let set = match part {
+            SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
+            SetVal::Value(v) => v.clone(),
+            SetVal::Doubtful(inner) => return self.key_factor(inner, id),
+            SetVal::Unsettled(inner) => return self.unsettled(|s| s.key_factor(inner, id)),
+            SetVal::Subset(_) | SetVal::FuncSet(..) | SetVal::Product(_) => {
+                let keys = self.lazy_keys(part, id)?;
+                return self.op(self.tree.set(keys), id);
+            }
+            SetVal::Untold { .. }
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Sequences(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Either { .. }
+            | SetVal::RecordSet(_)
+            | SetVal::Filter { .. }
+            | SetVal::Sourced(_) => {
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "a function set over a domain TLC keeps lazily",
+                );
+            }
+        };
+        let CoreVal::Static(set) = set else {
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a lazy function domain over a set known only at run time",
+            );
+        };
+        let elem = sorts::elem(&sorts::of_value(&set));
+        if members(&set).is_none() || !comparable(&elem, &elem, self.types) {
+            return mixed(
+                id,
+                "a lazy function domain without comparable members".into(),
+            );
+        }
+        Ok(set)
     }
 
     /// Bound the rows and columns before materializing any interval
@@ -54,6 +185,13 @@ impl<'a> Spec<'a> {
         let mut factors = Vec::with_capacity(parts.len());
         let mut count = 1usize;
         for part in parts {
+            let no_one_value = |part: &SetVal<'a>| matches!(part, SetVal::Listed(_));
+            if no_one_value(part) || matches!(part, SetVal::Doubtful(set) if no_one_value(set)) {
+                return mixed(
+                    id,
+                    "a function domain product with a factor no one value holds".into(),
+                );
+            }
             let (factor, size) = if let SetVal::Interval(lo, hi) = part
                 && let (Some(lo), Some(hi)) = (static_int(lo), static_int(hi))
             {
@@ -122,9 +260,10 @@ impl<'a> Spec<'a> {
         Ok(keys)
     }
 
-    /// Whether the value `x` held whole is in the record set `product`. TLC walks the fields in
-    /// order until the names part, so a record of other names fails no test of a field both
-    /// have, whose errors stop the run
+    /// Whether the value `x` held whole is in the record set `product`. TLC tests no field of a
+    /// record with more or fewer, and walks those of another in order until the names part. A
+    /// name both lack may part them sooner than is known here, so the error of a field before
+    /// the first one missing stops the run
     pub(super) fn whole_record(
         &mut self,
         x: &CoreVal,
@@ -143,8 +282,11 @@ impl<'a> Spec<'a> {
         let have = self.on_arena_or_trap(ArenaOp::Domain, [x.clone()], id)?;
         if x_kind.converts_empty_to_record() != Some(true) {
             let empty = self.op(self.tree.set(Vec::new()), id)?;
-            let is_empty =
-                self.on_arena_or_trap(ArenaOp::Eq, [have.clone(), CoreVal::Static(empty)], id)?;
+            let is_empty = self.on_arena_or_trap(
+                ArenaOp::Eq { reflexive: true },
+                [have.clone(), CoreVal::Static(empty)],
+                id,
+            )?;
             let not_empty = self.not(is_empty);
             self.trap_unless(
                 not_empty,
@@ -154,7 +296,7 @@ impl<'a> Spec<'a> {
             )?;
         }
         let names = [have.clone(), CoreVal::Static(names)];
-        let here = self.on_arena_or_trap(ArenaOp::Eq, names, id)?;
+        let here = self.on_arena_or_trap(ArenaOp::Eq { reflexive: true }, names, id)?;
         self.cond(
             here,
             |s| {
@@ -168,14 +310,20 @@ impl<'a> Spec<'a> {
                 Ok(acc)
             },
             |s| {
+                let count = s.on_arena_or_trap(ArenaOp::SetSize, [have.clone()], id)?;
+                let want = s.int(fields.len())?;
+                let alike = s.eq(count, want, id)?;
                 s.raising(s.raising.entry(), |s| {
+                    let mut acc = alike;
                     for (key, (_, want)) in keys.iter().zip(&fields) {
                         let key = CoreVal::Static(key.clone());
                         let pair = [key.clone(), have.clone()];
-                        let held = s.on_arena(ArenaOp::In, pair, id)?;
-                        s.short(true, held, |s| {
-                            let v = s.apply(x.clone(), key, id)?;
-                            s.member(v, want, FuncKind::Unknown, st, id)
+                        acc = s.short(true, acc, |s| {
+                            let held = s.on_arena(ArenaOp::In, pair, id)?;
+                            s.short(true, held, |s| {
+                                let v = s.apply(x.clone(), key, id)?;
+                                s.member(v, want, FuncKind::Unknown, st, id)
+                            })
                         })?;
                     }
                     Ok(s.bool(false))
@@ -273,6 +421,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Fun(_) => return Ok(RecordNames::Unknown),
             },
@@ -307,24 +456,20 @@ impl<'a> Spec<'a> {
     /// Whether `x` is a value TLC tests against a set of functions: a function, or a model
     /// value an untyped model compares as no member; TLC's error for any other value
     pub(super) fn function_like(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<bool> {
-        match sorts::of(x) {
-            Sort::Seq(_)
-            | Sort::Tuple(_)
-            | Sort::Variants(_)
-            | Sort::Record(_)
-            | Sort::Function { .. } => Ok(true),
-            Sort::Model => match model_member(x, self.types.typed()) {
-                Some(false) => Ok(false),
-                Some(true) | None => self.model_fault(x, id),
-            },
-            Sort::Symbol | Sort::Dynamic => unsupported(
+        match (sorts::kind_of(x), sorts::of(x)) {
+            (Some(Kind::Function), _) => Ok(true),
+            (Some(Kind::Bool | Kind::Int | Kind::Str | Kind::Set), _) | (None, Sort::Bottom) => {
+                self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a value that is no function is in a set of functions"
+                        .into(),
+                    id,
+                )
+            }
+            (None, Sort::Model) => self.no_member(x, id).map(|_| false),
+            (None, _) => unsupported(
                 DeclineRule::VaryingShape,
                 "a set-of-functions membership of a value of varying shape",
-            ),
-            Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_) => self.fail(
-                FaultCause::EvalError,
-                "Attempted to check if a value that is no function is in a set of functions".into(),
-                id,
             ),
         }
     }

@@ -2,13 +2,21 @@
 //! cu/bfs.cuh and warpspec-ptx declare them, refuses a buffer too small for the launch and
 //! sizes the grid
 
-use warpspec_gpu::SearchError;
+use warpspec_abi::kernel::cuda::{
+    CTL_WORDS, FLAG_CSET, FLAG_DEADLOCK, FLAG_DEFER_INV, FLAG_DENSE, REHASH_MOVED, REHASH_SEEN,
+    SET_LOST, SET_WORDS, ST_ADDED, ST_ERR, ST_GEN_ALL, ST_GEN_IN, ST_INV, ST_WORDS,
+};
+use warpspec_gpu::abi::inv_code;
+use warpspec_gpu::bfs::BfsStats;
+use warpspec_gpu::compact::SetStats;
 use warpspec_gpu::launch::{BLOCK, buffer_words, grid};
-use warpspec_ptx::abi::{CTL_WORDS, FLAG_CSET, FLAG_DEADLOCK, FLAG_DEFER_INV, FLAG_DENSE};
+use warpspec_gpu::{SearchError, init_pruned_stats};
+use warpspec_lir::admission::{Admitted, KernelMode};
 
+use crate::ModelMeta;
 use crate::compile::Kernels;
 use crate::cset;
-use crate::driver::{Arg, Buffer, Device, Function};
+use crate::driver::{Arg, Buffer, Device, DriverError, Function};
 use crate::search::{Options, R, drv_err, load_functions};
 
 /// Blocks a multiprocessor gets in a grid-stride launch whose size the host does not know
@@ -57,6 +65,45 @@ fn fits(kernel: &str, bufs: &[(&Buffer, u64, usize)]) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// The counters a level kernel, `ws_check` or a commit adds to
+pub(crate) fn read_stats(stats: &Buffer) -> Result<BfsStats, DriverError> {
+    let st = &stats.download_prefix(ST_WORDS)?[..];
+    Ok(BfsStats {
+        gen_all: st[ST_GEN_ALL],
+        gen_in: st[ST_GEN_IN],
+        added: st[ST_ADDED],
+        err: st[ST_ERR],
+        inv: inv_code(st[ST_INV]),
+    })
+}
+
+/// The counters `ws_filter` and `ws_vinsert` add to
+pub(crate) fn read_set_stats(stats: &Buffer) -> Result<SetStats, DriverError> {
+    let st = &stats.download_prefix(SET_WORDS)?[..];
+    Ok(SetStats {
+        lost: st[SET_LOST],
+        added: st[ST_ADDED],
+        err: st[ST_ERR],
+    })
+}
+
+/// What `ws_rehash` counted
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rehashed {
+    pub(super) moved: u64,
+    /// Fingerprints the grown table already held
+    pub(super) seen: u64,
+    pub(super) err: u64,
+}
+
+/// Writes the seed level's error bits and invariant key for what Init's pruned states fail
+pub(super) fn seed_stats(stats: &mut Buffer, meta: &ModelMeta) -> R<()> {
+    const { assert!(ST_INV.at() == ST_ERR.after(1).at()) };
+    stats
+        .upload_at(ST_ERR.at(), &init_pruned_stats(meta)?)
+        .map_err(drv_err)
 }
 
 /// Plain levels check invariants immediately. Compact and spill filter first.
@@ -110,9 +157,13 @@ impl Gpu {
         self.fns.ordered.is_some()
     }
 
-    pub(super) fn open(kernels: &Kernels, opts: &Options) -> R<Self> {
-        let (dev, f) = load_functions(kernels, opts.device)?;
-        let ordered = kernels.model().meta().needs_ordered_representatives();
+    pub(super) fn open<M: KernelMode>(
+        admitted: Admitted<'_, M, Kernels>,
+        opts: &Options,
+    ) -> R<Self> {
+        let meta = admitted.meta();
+        let (dev, f) = load_functions(admitted, opts.device)?;
+        let ordered = meta.needs_ordered_representatives();
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
@@ -136,7 +187,7 @@ impl Gpu {
         Ok(Self {
             dev,
             fns,
-            w: kernels.model().meta().words,
+            w: meta.words,
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
         })
@@ -196,11 +247,11 @@ impl Gpu {
                 (next, next_cap, w),
                 (next_len, 1, 1),
                 (table, slots, 1),
-                (stats, 5, 1),
+                (stats, 1, ST_WORDS),
             ],
         )?;
         let blocks = if let Some(c) = ctl {
-            fits(f.name(), &[(c, CTL_WORDS as u64, 1)])?;
+            fits(f.name(), &[(c, 1, CTL_WORDS)])?;
             grid(n).min(self.wide)
         } else {
             grid(n)
@@ -238,7 +289,7 @@ impl Gpu {
     ) -> R<()> {
         fits(
             "ws_step",
-            &[(next_len, 1, 1), (stats, 5, 1), (ctl, CTL_WORDS as u64, 1)],
+            &[(next_len, 1, 1), (stats, 1, ST_WORDS), (ctl, 1, CTL_WORDS)],
         )?;
         // SAFETY: arguments match ws_step and passed `fits`
         unsafe {
@@ -262,7 +313,7 @@ impl Gpu {
         if n == 0 {
             return Ok(());
         }
-        fits("ws_check", &[(states, n, self.w), (stats, 5, 1)])?;
+        fits("ws_check", &[(states, n, self.w), (stats, 1, ST_WORDS)])?;
         // SAFETY: arguments match ws_check and passed `fits`
         unsafe {
             self.dev.launch(
@@ -281,11 +332,12 @@ impl Gpu {
         old_cap: u64,
         table: &Buffer,
         cap: u64,
-        stats: &Buffer,
-    ) -> R<()> {
+        stats: &mut Buffer,
+    ) -> R<Rehashed> {
+        stats.zero().map_err(drv_err)?;
         fits(
             "ws_rehash",
-            &[(old, old_cap, 1), (table, cap, 1), (stats, 4, 1)],
+            &[(old, old_cap, 1), (table, cap, 1), (stats, 1, SET_WORDS)],
         )?;
         // SAFETY: arguments match ws_rehash and passed `fits`
         unsafe {
@@ -302,7 +354,13 @@ impl Gpu {
                 ],
             )
         }
-        .map_err(drv_err)
+        .map_err(drv_err)?;
+        let st = &stats.download_prefix(SET_WORDS).map_err(drv_err)?[..];
+        Ok(Rehashed {
+            moved: st[REHASH_MOVED],
+            seen: st[REHASH_SEEN],
+            err: st[ST_ERR],
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -325,7 +383,7 @@ impl Gpu {
                 (next, next_cap, w),
                 (next_len, 1, 1),
                 (set, nb, cset::WORDS),
-                (fstats, 4, 1),
+                (fstats, 1, SET_WORDS),
             ],
         )?;
         // SAFETY: arguments match ws_filter and passed `fits`
@@ -359,7 +417,11 @@ impl Gpu {
     ) -> R<()> {
         fits(
             "ws_vinsert",
-            &[(cur, n, self.w), (set, nb, cset::WORDS), (fstats, 4, 1)],
+            &[
+                (cur, n, self.w),
+                (set, nb, cset::WORDS),
+                (fstats, 1, SET_WORDS),
+            ],
         )?;
         // SAFETY: arguments match ws_vinsert and passed `fits`
         unsafe {
@@ -379,15 +441,31 @@ impl Gpu {
         .map_err(drv_err)
     }
 
-    pub(crate) fn fingerprints(&self, states: &Buffer, n: u64, out: &Buffer) -> R<()> {
-        fits("ws_fingerprints", &[(states, n, self.w), (out, n, 1)])?;
+    /// Writes each state's fingerprint to `out`, and sets [`warpspec_gpu::abi::ERR_ENCODING`] in `stats` for one
+    /// whose key trapped
+    pub(crate) fn fingerprints(
+        &self,
+        states: &Buffer,
+        n: u64,
+        out: &Buffer,
+        stats: &Buffer,
+    ) -> R<()> {
+        fits(
+            "ws_fingerprints",
+            &[(states, n, self.w), (out, n, 1), (stats, 1, SET_WORDS)],
+        )?;
         // SAFETY: arguments match ws_fingerprints and passed `fits`
         unsafe {
             self.dev.launch(
                 &self.fns.fingerprints,
                 grid(n),
                 BLOCK,
-                &[Arg::Buf(states), Arg::U64(n), Arg::Buf(out)],
+                &[
+                    Arg::Buf(states),
+                    Arg::U64(n),
+                    Arg::Buf(out),
+                    Arg::Buf(stats),
+                ],
             )
         }
         .map_err(drv_err)
@@ -424,7 +502,7 @@ impl Gpu {
                 (cand_fp, cand_cap, 1),
                 (cand_key, cand_cap, 1),
                 (cand_len, 1, 1),
-                (stats, 5, 1),
+                (stats, 1, ST_WORDS),
             ],
         )?;
         let (buf, cap_or_nb, words, flags) = match visited {
@@ -487,7 +565,7 @@ impl Gpu {
             &[
                 (winners, n_win.div_ceil(2), 1),
                 (next, next_cap, w),
-                (stats, 5, 1),
+                (stats, 1, ST_WORDS),
             ],
         )?;
         let (tab_arg, cap, flags) = match commit {

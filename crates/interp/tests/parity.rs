@@ -3517,11 +3517,17 @@ Init ==
 Next == UNCHANGED <<x, y>>
 ====
 "#;
-    let r = check_temp("SymTupleSource", sourced_tla, cfg, &o1, Limits::default());
+    let r = check_temp("SymTupleSource", sourced_tla, cfg, &o1, Limits::default()).expect("source");
     assert!(
-        matches!(&r, Err(Stop::Unsupported(why)) if why.contains("source")),
-        "{r:?}"
+        matches!(
+            &r.verdict,
+            Verdict::InitError { message, at: warpspec_interp::InitStep::State(warpspec_interp::StateCheck::Fingerprint, warpspec_interp::InitTotals::Replayed(2)) }
+                if message.contains("compare")
+        ),
+        "{:?}",
+        r.verdict
     );
+    assert_eq!(r.stats.distinct, 0);
 
     let par_tla = r#"---- MODULE SymFunEqLenPar ----
 EXTENDS Integers, TLC
@@ -5164,6 +5170,18 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         );
     }
 
+    // an assignment walks `F \ {}` member by member, and its first is a witness
+    let r = check_temp(
+        "FailedFilterPrefix",
+        prefix_tla,
+        "INIT Init\nNEXT Next\nINVARIANT InvWalkDiff\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+
     // `[0..2147483647 -> {}]` has a domain larger than a 32-bit size only under TLC's integers
     let r = check_temp(
         "FailedFilterPrefix",
@@ -5180,7 +5198,6 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvEnabledRec",
         "InvEnabledFun",
         "InvCapRed",
-        "InvWalkDiff",
     ] {
         let err = check_temp(
             "FailedFilterPrefix",
@@ -5806,8 +5823,32 @@ fn view_aliases_preserve_temporal_atoms_and_close_at_a_concrete_entry() {
         r"WF_vars((n # 2 /\ Next) \/ (n = 2 /\ x' = x /\ n' = 0))",
     );
     assert!(matches!(run(&changed_action), Err(Stop::Unsupported(_))));
+    // n grows forever and nothing reads it: every trip repeats the first, as TLC answers
     let drifting = model.replace("(n + 1) % 4", "n + 1");
-    assert!(matches!(run(&drifting), Err(Stop::Unsupported(_))));
+    let report = run(&drifting).unwrap();
+    assert_eq!(
+        (
+            report.stats.generated,
+            report.stats.distinct,
+            report.stats.depth
+        ),
+        (3, 2, 2)
+    );
+    let Verdict::LivenessViolated { lasso, .. } = report.verdict else {
+        panic!("x alternates forever");
+    };
+    assert_eq!(
+        (lasso.stem, lasso.cycle, lasso.back_action()),
+        (0, 2, Some("Next"))
+    );
+    for n in 0..2 {
+        assert_eq!(lasso.json["cycle"][n]["vars"]["n"], n);
+        assert_eq!(lasso.json["cycle"][n]["vars"]["x"], n);
+    }
+    assert_eq!(lasso.json["back_to"]["state"], 1);
+    // TLC reports the same cycle where the growing n does reach the goal
+    let reached = drifting.replace("P == <>[](x = 0)", "P == <>(n >= 5)");
+    assert!(matches!(run(&reached), Err(Stop::Unsupported(_))));
     let transient = include_str!("../../../specs/regress/ViewPrunedInit.tla")
         .replace("ViewPrunedInit", "M")
         .replace("View ==", "V ==")

@@ -1,10 +1,8 @@
 //! TLC distinguishes the way equal sets were constructed at each occurrence
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
 
-use harness::{AUTO_COLD, stdout, warpspec};
+use harness::{AUTO_COLD, below_heading, repo, stdout, warpspec};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -32,11 +30,11 @@ fn check(dir: &Path, backend: &str, extra: &[&str]) -> Output {
 }
 
 fn oracle(dir: &Path, flags: &[&str], code: i32) -> Option<String> {
-    let jar = live_tlc::jar()?;
+    std::env::var_os("WARPSPEC_LIVE_TLC")?;
     let out = Command::new("java")
         .current_dir(dir)
         .arg("-cp")
-        .arg(jar)
+        .arg(repo().join("tools/tla2tools.jar"))
         .args([
             "tlc2.TLC",
             "-workers",
@@ -436,7 +434,7 @@ fn interval_and_enumeration_matrix() {
                 let human = check(dir, "interp", &[]);
                 assert_eq!(human.status.code(), Some(12), "{body}");
                 assert_eq!(
-                    stdout(&human),
+                    below_heading(&stdout(&human), "M.tla with M.cfg"),
                     format!(
                         "{want}\n2 states generated, 2 distinct states found, 0 states left on queue.\n"
                     ),

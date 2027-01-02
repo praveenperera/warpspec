@@ -1,25 +1,30 @@
-//! The directories CUDA kernels are compiled into, held while a build uses one
+//! The directories GPU kernels are compiled into, held while a build uses one
 
 use super::{Store, lease::SharedLayout};
-use crate::device::{CudaCompiler, cuda::KernelCache};
+use crate::device::{Backend, CudaCompiler, toolchain::KernelCache};
 use std::path::Path;
 use warpspec_cachefile::CacheDir;
 
-pub(super) fn kernel_dir(root: &Path, compiler: CudaCompiler) -> CacheDir {
-    let area = match compiler {
-        CudaCompiler::DirectPtx => "v1/ptx",
-        CudaCompiler::Nvrtc => "v1/cuda",
-    };
-    CacheDir::under(root, area)
+/// The directory under the cache root that holds the kernels of `backend`
+pub(super) const fn kernel_place(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Metal => "v1/metal",
+        Backend::Cuda(CudaCompiler::DirectPtx) => "v1/ptx",
+        Backend::Cuda(CudaCompiler::Nvrtc) => "v1/cuda",
+    }
 }
 
-struct CudaSession<'a> {
+pub(super) fn kernel_dir(root: &Path, backend: Backend) -> CacheDir {
+    CacheDir::under(root, kernel_place(backend))
+}
+
+pub(crate) struct KernelSession<'a> {
     store: &'a Store,
     dir: CacheDir,
     layout: SharedLayout,
 }
 
-impl KernelCache for CudaSession<'_> {
+impl KernelCache for KernelSession<'_> {
     fn directory(&self) -> &CacheDir {
         &self.dir
     }
@@ -31,13 +36,13 @@ impl KernelCache for CudaSession<'_> {
 
 impl Store {
     /// Bypass the cache if disabled or if the layout cannot be locked
-    pub(crate) fn cuda_session(&self, compiler: CudaCompiler) -> Option<impl KernelCache + '_> {
+    pub(crate) fn kernel_session(&self, backend: Backend) -> Option<KernelSession<'_>> {
         if !self.limits.enabled() {
             return None;
         }
-        Some(CudaSession {
+        Some(KernelSession {
             store: self,
-            dir: kernel_dir(&self.root, compiler),
+            dir: kernel_dir(&self.root, backend),
             layout: SharedLayout::hold(&self.root).ok()?,
         })
     }

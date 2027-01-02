@@ -1,5 +1,5 @@
 //! Canonical values: immutable TLA+ values in their one normalized form, checked as they are
-//! built, compared only where the comparison is proven to be TLC's
+//! built, and compared as TLC compares them
 //!
 //! A canonical value is a mathematical value with none of the history TLC's Java heap keeps
 //! beside it: sets are sorted in TLC's order without duplicates, a function on `1..n` (or on
@@ -11,13 +11,14 @@
 //!
 //! - A value proves its representation valid. Every compound value is built from a checked
 //!   collection ([`CheckedSet`], [`CheckedSeq`], [`CheckedFields`], [`CheckedGraph`]), whose
-//!   members or keys are strictly ordered, unique, and of one sort across the whole
-//!   collection ([`sort`]). A store's constructors for compound values take a token only this
-//!   module can make, so no other path builds one.
-//! - A comparison proves its operands comparable. TLC's order and equality are defined here
-//!   only on a [`ComparablePair`], whose sorts join, where they are total and agree with TLC's
-//!   `compareTo` and `equals` whichever operand is the receiver. Any other pair is declined
-//!   ([`Decline`]), never reported as TLC's error. Whether two values are one value
+//!   members or keys are strictly ordered and unique. A set TLC fails to sort is a value too
+//!   ([`Node::Unsorted`]), as TLC raises nothing for a set it never sorts. A store's
+//!   constructors for compound values take a token only this module can make, so no other path
+//!   builds one.
+//! - One function compares. [`compare`] walks two values, the first the receiver, as TLC's
+//!   `equals` and `compareTo` do and returns a [`Compared`]: an order, TLC's error, or
+//!   [`Compared::Unfixed`] where the answer depends on the class TLC holds a value in, the only
+//!   answer a caller may decline ([`Decline`]). Whether two values are one value
 //!   ([`Read::identical`]) is a separate question, for storage.
 //!
 //! [`Store`] is what holds canonical values: the hash-consed arena of `warpspec-intern`, whose
@@ -35,6 +36,7 @@ pub mod ops;
 mod order;
 mod ranked;
 pub mod sort;
+mod told;
 mod tree;
 
 use std::cmp::Ordering;
@@ -42,15 +44,17 @@ use std::cmp::Ordering;
 pub use checked::{
     CheckError, CheckedFields, CheckedGraph, CheckedSeq, CheckedSet, Function, Sealed,
 };
-pub use fault::{AdmissionError, Decline, OpError, OpErrorClass, OpFault};
+pub use fault::{AdmissionError, Decline, LazyState, OpError, OpErrorClass, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
 pub use name::{MadeStrings, Name, NameTable, TableId};
-pub use order::{ComparablePair, Fcn, Key, cmp, eq};
+pub use order::{Compared, Fcn, Key, cmp, compare, eq};
 pub use ranked::{Lockstep, Pair, RankError, RankedFields, WalkEnd};
 pub use sort::{FcnClass, FcnSort, Sort, SortId, Sorts};
+pub use told::Told;
 pub use tree::{CanonValue, Reader, Tree};
 
 pub use crate::error::ResourceStop;
+pub use crate::operation::Held;
 
 /// Reads canonical values: their parts, names and printing, without their sorts
 pub trait Read {
@@ -140,6 +144,12 @@ pub trait Store: Read {
 
     /// Whether `s` is a string or field name of this store, which ranks it
     fn owns_str(&self, s: &Self::Str) -> bool;
+
+    /// Which classes TLC may hold the functions of an operation's operands in, as far as the
+    /// store knows. [`Told`] is a store that was told more
+    fn held(&self) -> Held {
+        Held::ANY
+    }
 }
 
 /// A [`Store`] that can hold new values, which TLC's operators build
@@ -167,6 +177,14 @@ pub trait Build: Store {
         &self,
         members: &[Self::Child],
         sort: SortId,
+        _: Sealed,
+    ) -> Result<Self::Child, ResourceStop>;
+
+    /// Stores the set a [`CheckedSet`] found TLC cannot sort: `members` as written, of
+    /// [`SortId::UNSORTED_SET`]. It is never the value [`Build::store_set`] stores
+    fn store_unsorted(
+        &self,
+        members: &[Self::Child],
         _: Sealed,
     ) -> Result<Self::Child, ResourceStop>;
 
@@ -205,6 +223,11 @@ pub enum Node<'s, S: Read + ?Sized + 's> {
     Model(&'s S::Model),
     /// Members sorted in TLC's order, without duplicates
     Set(&'s [S::Child]),
+    /// A set enumeration TLC fails to sort, such as `{1, "a"}`, with its members as written.
+    /// TLC holds it so until something sorts it. So every operation that lists, counts,
+    /// compares, prints or stores it fails, and only a test of membership, or an operation that
+    /// passes it on, answers
+    Unsorted(&'s [S::Child]),
     /// A sequence or tuple: the function on `1..n`, the empty one included
     Seq(&'s [S::Child]),
     /// A function on a nonempty set of strings, sorted by field name in TLC's order
@@ -229,7 +252,7 @@ impl<S: Read + ?Sized> Node<'_, S> {
             Node::Int(_) => "an integer",
             Node::Str(_) => "a string",
             Node::Model(_) => "a model value",
-            Node::Set(_) => "a set",
+            Node::Set(_) | Node::Unsorted(_) => "a set",
             Node::Seq(_) => "a sequence",
             Node::Rec(_) => "a record",
             Node::Fun(_) => "a function",

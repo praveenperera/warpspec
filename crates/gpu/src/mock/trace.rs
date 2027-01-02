@@ -1,11 +1,13 @@
 //! Two-pass counterexample reconstruction.
 
 use eyre::Result;
+use warpspec_lir::admission::{Admitted, Refusal, Trace};
+use warpspec_lir::meta::ChecksRefusal;
 use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{Emitted, Offsets};
 use warpspec_trace::{Expand, States, Target};
 
-use super::{InvFn, base_meta};
+use super::{InvFn, admit, base_meta};
 use crate::error::SearchError;
 use crate::trace::{TraceCounts, TraceDevice, Tracer};
 
@@ -130,7 +132,7 @@ fn two_pass_tracer_reconstructs_shortest_counterexample() {
             },
             inv: |s| if s == 3 { 1 } else { 0 },
         };
-        let mut tracer = Tracer::new(dev, &meta, max_run).unwrap();
+        let mut tracer = Tracer::new(dev, admit(&meta), max_run).unwrap();
         let path = warpspec_trace::reconstruct(&mut tracer, Target::Invariant(1), 1000).unwrap();
         assert_eq!(path.states, vec![vec![0], vec![1], vec![3]]);
         assert_eq!(path.slots, vec![1, 3]);
@@ -183,7 +185,7 @@ fn ordered_init_distinguishes_pruning_from_a_bad_generated_count() {
     };
     for init in [vec![], vec![7, 7]] {
         let mut meta = base_meta(init, vec!["Safe"]);
-        let mut tracer = Tracer::new(device(), &meta, 1).unwrap();
+        let mut tracer = Tracer::new(device(), admit(&meta), 1).unwrap();
         let stream = tracer.ordered_init().unwrap().unwrap();
         assert_eq!(stream.len(), meta.init.len());
         for candidate in stream {
@@ -197,7 +199,7 @@ fn ordered_init_distinguishes_pruning_from_a_bad_generated_count() {
             );
         }
         meta.init_generated += 1;
-        let mut tracer = Tracer::new(device(), &meta, 1).unwrap();
+        let mut tracer = Tracer::new(device(), admit(&meta), 1).unwrap();
         assert!(matches!(
             tracer.ordered_init(),
             Err(SearchError::OrderedRecord(OrderedRecordError::PrunedInit))
@@ -213,7 +215,7 @@ fn ordered_init_distinguishes_pruning_from_a_bad_generated_count() {
         })
     ));
     assert!(matches!(
-        Tracer::new(device(), &bad, 1),
-        Err(SearchError::Stopped(_))
+        Admitted::<Trace>::check(&bad),
+        Err(Refusal::Checks(ChecksRefusal::Init(_)))
     ));
 }

@@ -2,8 +2,8 @@
 use super::policy::{FallbackDecision, Policy};
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CPU_REQUEST, CheckEffects, CpuOnly, ExecModel, Fallback, FallbackKind, MayInterpret, Path,
-    Prepared, Route, Run, Source, TraceWalks, TrapStage, cpu_plan, eligibility, report,
+    CPU_REQUEST, CheckEffects, CpuOnly, Engine, ExecModel, Fallback, FallbackKind, MayInterpret,
+    Path, Route, Run, Source, TraceWalks, TrapStage, eligibility, report,
 };
 use crate::cache::{WarmJit, WarmLookup};
 use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
@@ -31,6 +31,12 @@ pub(super) fn check(
         tlc.simulation_seed = Some(plan.options.startup_seed as i64);
     }
     let mut prints = Vec::new();
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+        cache: &r.effects.cache,
+    };
     let config = RunConfig {
         grant: effects.grant(),
         limits: Default::default(),
@@ -59,7 +65,7 @@ pub(super) fn check(
                 ready,
                 r.backend,
                 cpu_option,
-                r.compile,
+                &model,
                 cache,
                 &mut output,
                 |ready, cpu, output| execute(ready, cpu, r.compile, cache, effects, output),
@@ -125,6 +131,7 @@ fn execute(
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);
     };
+    let engine = policy.engine();
     let retry =
         |ready: ReadyRun<'_, LiveEffects>, fallback: Fallback, output: &mut report::Output| {
             output.record_fallback(fallback.kind);
@@ -167,13 +174,10 @@ fn execute(
             return retry(ready, Fallback::startup(&e), output);
         }
     };
-    let compilation = cpu_plan(opts);
-    let cache_key = crate::engine::input_key(cache, &ready, &input, opts);
-    let image_key = cache_key.as_ref().map(|key| key.key().clone());
-    let source = match cache_key
-        .as_ref()
-        .map_or(WarmLookup::Miss, |key| key.warm_jit(&input, opts))
-    {
+    let compilation = engine.compilation(opts);
+    let cache_key = engine.input_key(cache, &ready, &input, opts);
+    let image_key = engine.image(cache_key.as_ref());
+    let source = match engine.warm(cache_key.as_ref(), &input, opts) {
         // multi-action walks run `TraceWalk::Ordered`; upgrade a BFS-only cache entry once so
         // subsequent warm simulations load precompiled trace walks directly
         WarmLookup::Hit(warm)
@@ -193,7 +197,7 @@ fn execute(
                 Err(e) => {
                     let reason = super::lower_decline(e)?;
                     let kind = FallbackKind::from(&reason);
-                    output.record_fallback(kind);
+                    output.record_decline(&reason);
                     if let Some(stop) = policy.limited(&reason) {
                         return stop;
                     }
@@ -204,10 +208,7 @@ fn execute(
             Source::Generated(Box::new(package))
         }
     };
-    let Walkable {
-        init_generated,
-        supported,
-    } = Walkable::of(&source)?;
+    let Walkable { init, supported } = Walkable::of(&source)?;
     if !supported {
         return decline(
             ready,
@@ -230,7 +231,7 @@ fn execute(
             } = *warm;
             let ran =
                 super::prepare_cached_jit(&model, artifact, code, &request, &snap, compilation)
-                    .and_then(|prepared| prepared.run(&storage, cache, None, output));
+                    .and_then(|prepared| super::run(prepared, &storage, cache, None, output));
             (ExecModel::Cached(Box::new(model)), ran)
         }
         Source::Generated(package) => {
@@ -241,12 +242,23 @@ fn execute(
                 }
                 Some(_) | None => TraceWalks::OnDemand,
             };
-            let warm = keyed.as_ref().and_then(|keyed| match traces {
-                TraceWalks::InImage => keyed.cached_with_traced(),
-                TraceWalks::OnDemand => keyed.cached(),
-            });
-            let ran = Prepared::of(&package, &request, warm, keyed.as_ref(), traces, output)
-                .and_then(|prepared| prepared.run(&storage, cache, keyed.as_ref(), output));
+            let warm = match engine {
+                Engine::Jit => keyed.as_ref().and_then(|keyed| match traces {
+                    TraceWalks::InImage => keyed.cached_with_traced(),
+                    TraceWalks::OnDemand => keyed.cached(),
+                }),
+                Engine::Rustc => None,
+            };
+            let ran = super::prepare(
+                engine,
+                &package,
+                &request,
+                warm,
+                keyed.as_ref(),
+                traces,
+                output,
+            )
+            .and_then(|prepared| super::run(prepared, &storage, cache, keyed.as_ref(), output));
             drop(keyed);
             (ExecModel::Compiled(package), ran)
         }
@@ -255,6 +267,7 @@ fn execute(
         Ok(ran) => ran.exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+        Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
     };
     if let Some(fault) = exit.walk_fault() {
         let names = match &exec_model {
@@ -267,7 +280,7 @@ fn execute(
             ExecModel::Cached(c) => &c.meta.invariant_names,
         };
         let which = &fault.which;
-        if fault.generated <= init_generated
+        if fault.generated <= init.generated
             || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
         {
             return Err(Stop::Fault(
@@ -280,7 +293,7 @@ fn execute(
         } if invariant == which.name.as_str())
             || !finished.simulation.as_ref().is_some_and(|simulation| {
                 let replay = &simulation.stats;
-                replay.initial == Some((init_generated, init_generated))
+                replay.initial == Some((init.generated, init.distinct))
                     && replay.states_generated == fault.generated
                     && replay.failing_trace == Some(fault.behavior)
             })
@@ -298,7 +311,7 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(&stop.reason, exec_model.places(), output)?;
+        let reason = super::claim_decline(engine, &stop.reason, &storage, output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
@@ -314,19 +327,19 @@ fn execute(
         && let WalkEnd::Init(WalkInit::Check {
             failure:
                 InitialCheck::Invariant {
-                    which,
                     predicate: Predicate::EncodingOverflow { reason },
                     ..
                 },
             ..
         }) = &exit.end
     {
-        let stage = Some(TrapStage::Invariant);
-        let trap = reason.map(|trap| exec_model.places().trap(trap, stage));
-        let why = report::invariant_overflow(which.name.as_str(), trap.as_ref());
+        let why = "initial invariant outside the compiled encoding".into();
         return retry(
             ready,
-            Fallback::new(FallbackKind::encoding(*reason, stage), why),
+            Fallback::new(
+                FallbackKind::encoding(*reason, Some(TrapStage::Invariant)),
+                why,
+            ),
             output,
         );
     }
@@ -342,7 +355,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, init, claim)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -355,31 +368,34 @@ fn execute(
 
 /// What a model lets compiled walks do, read the same way from either origin
 struct Walkable {
-    init_generated: u64,
+    init: interp::InitCount,
     /// Whether the walks need no more than safety checks and Init's complete vector
     supported: bool,
 }
 
 impl Walkable {
     fn of(source: &Source) -> Result<Self, Stop> {
-        Ok(match source {
+        let (meta, safety) = match source {
             Source::Generated(package) => {
                 let lir = package
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
-                Self {
-                    init_generated: lir.meta.init_generated,
-                    supported: !package.checks_liveness()
-                        && matches!(lir.live, warpspec_lir::ir::Liveness::Off)
-                        && lir.meta.walkable_init(),
-                }
+                let safety = !package.checks_liveness()
+                    && matches!(lir.live, warpspec_lir::ir::Liveness::Off);
+                (&lir.meta, safety)
             }
-            Source::Cached(warm) => Self {
-                init_generated: warm.model.meta.init_generated,
-                supported: !warm.model.checks_liveness
-                    && warm.model.meta.liveness.is_none()
-                    && warm.artifact.model.meta().walkable_init(),
+            Source::Cached(warm) => {
+                let safety = !warm.model.checks_liveness && warm.model.meta.liveness.is_none();
+                (warm.artifact.model.meta(), safety)
+            }
+        };
+        let (generated, distinct) = meta.init_counts();
+        Ok(Self {
+            init: interp::InitCount {
+                generated,
+                distinct,
             },
+            supported: safety && meta.walkable_init(),
         })
     }
 }

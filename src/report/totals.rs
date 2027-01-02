@@ -40,8 +40,8 @@ impl Search {
     }
 }
 
-/// The totals of a search that ended as it reports them
-fn finished(s: &Stats) -> Value {
+/// The totals of a search that ended, or paused at a checkpoint, as it reports them
+pub(super) fn finished(s: &Stats) -> Value {
     let init = s.init.unwrap_or(warpspec_interp::InitCount {
         generated: s.generated,
         distinct: s.distinct,
@@ -73,7 +73,7 @@ pub(super) fn write(out: &mut Value, output: &Output, verdict: &Verdict, s: &Sta
     }
     let totals = at_stop(s);
     match output.path.as_ref().map(|p| &p.path) {
-        Some(Path::Compiled | Path::Device(..)) => {
+        Some(Path::Compiled(_) | Path::Device(..)) => {
             // the runner's record of the same stop, beside its index and liveness counts
             out["runner"]["stopped_bfs"] = totals.clone();
             out["compiled_bfs"] = totals;

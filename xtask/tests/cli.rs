@@ -209,6 +209,47 @@ fn commit_checks_include_file_rules() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn gen_models_fails_on_a_model_whose_sources_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo();
+    for shared in ["crates", "model"] {
+        std::os::unix::fs::symlink(root.join(shared), tmp.path().join(shared)).unwrap();
+    }
+    let first = &GEN_MODELS[0];
+    let source = tmp.path().join("specs").join(first.dir);
+    fs::create_dir_all(&source).unwrap();
+    for file in fs::read_dir(root.join("specs").join(first.dir)).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            fs::copy(file.path(), source.join(file.file_name())).unwrap();
+        }
+    }
+    fs::write(
+        source.join(first.spec),
+        "---- MODULE Broken ----\nInit ==\n====\n",
+    )
+    .unwrap();
+
+    let out = tmp.path().join("out");
+    let output = xtask(&[
+        "--root",
+        tmp.path().to_str().unwrap(),
+        "gen",
+        "models",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout));
+    let err = text(&output.stderr);
+    assert!(
+        err.contains(&format!("{}: cannot resolve fixture sources", first.name)),
+        "{err}"
+    );
+    assert!(!out.exists(), "a refused run copied models");
+}
+
 #[test]
 fn gen_models_exports_only_the_verified_kernel_snapshots() {
     let tmp = tempfile::tempdir().unwrap();
@@ -224,6 +265,10 @@ fn gen_models_exports_only_the_verified_kernel_snapshots() {
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), GEN_MODELS.len());
+    assert_eq!(
+        text(&output.stdout),
+        format!("{} built-in model snapshots verified\n", GEN_MODELS.len())
+    );
     for model in GEN_MODELS {
         let name = format!("{}.rs", model.name);
         assert_eq!(
@@ -231,4 +276,79 @@ fn gen_models_exports_only_the_verified_kernel_snapshots() {
             fs::read(root.join("model/gen").join(name)).unwrap()
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn gen_models_check_reports_files_that_differ_from_model_gen() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo();
+    symlink(root.join("specs"), tmp.path().join("specs")).unwrap();
+    symlink(root.join("crates"), tmp.path().join("crates")).unwrap();
+
+    let model_dir = tmp.path().join("model");
+    let gen_dir = model_dir.join("gen");
+    fs::create_dir_all(&gen_dir).unwrap();
+    fs::copy(
+        root.join("model/builtins.sha256"),
+        model_dir.join("builtins.sha256"),
+    )
+    .unwrap();
+    for model in GEN_MODELS {
+        let name = format!("{}.rs", model.name);
+        fs::copy(root.join("model/gen").join(&name), gen_dir.join(&name)).unwrap();
+    }
+
+    let first = GEN_MODELS[0].name;
+    let first_path = gen_dir.join(format!("{first}.rs"));
+    let original = fs::read(&first_path).unwrap();
+    let mut drifted = original.clone();
+    drifted.extend_from_slice(b"\n// drifted\n");
+    fs::write(&first_path, &drifted).unwrap();
+
+    let out = xtask(&[
+        "--root",
+        tmp.path().to_str().unwrap(),
+        "gen",
+        "models",
+        "--check",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!("changed kernel fixture or inputs: {first}")),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("changed kernel fixture or inputs:").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("built-in fixtures do not match model/builtins.sha256"),
+        "{err}"
+    );
+
+    fs::write(&first_path, &original).unwrap();
+    fs::write(gen_dir.join("extra.rs"), b"// stray\n").unwrap();
+    let extra_out = xtask(&[
+        "--root",
+        tmp.path().to_str().unwrap(),
+        "gen",
+        "models",
+        "--check",
+    ]);
+    assert_eq!(
+        extra_out.status.code(),
+        Some(1),
+        "{}",
+        text(&extra_out.stderr)
+    );
+    let extra_err = text(&extra_out.stderr);
+    assert!(
+        extra_err.contains("unexpected entry in model/gen: extra.rs"),
+        "{extra_err}"
+    );
 }

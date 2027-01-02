@@ -9,15 +9,15 @@ use warpspec_gpu::abi::{
     ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, STOP_DONE,
 };
 use warpspec_gpu::bfs::{
-    BfsControl, BfsDevice, BfsStats, PlainConfig, PlainEnd, SymCommitResult, SymExpandResult,
-    run_plain,
+    BfsControl, BfsDevice, BfsStats, PlainConfig, SymCommitResult, SymExpandResult, run_plain,
 };
 use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
 use warpspec_gpu::dense::plain_key;
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
-use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchError, Totals};
-use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
+use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchEnd, SearchError, Totals};
+use warpspec_lir::admission::Admitted;
+use warpspec_lir::meta::{CheckCoverage, ModelMeta, PrunedChecks, PrunedCodes, Stop};
 use warpspec_store::cset;
 use warpspec_store::dense::{AtomicBitmap, Insert};
 use warpspec_store::spill::{Config, Faults, Misses};
@@ -39,12 +39,9 @@ fn model() -> ModelMeta {
         runtime: None,
         uses_intern: false,
         invariant_failed: false,
-        pruned: Pruned::Checked(PrunedCodes {
-            init: vec![],
-            property: warpspec_abi::PRUNED_PROPERTY,
-            truncated: warpspec_abi::PRUNED_TRUNCATED,
-        }),
+        checks: CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(vec![]))),
         init_at: vec![],
+        unkeyed_init: vec![],
         tlc_action_ids: vec![0, 1, 2],
         cursor_words: 1,
         symmetry: false,
@@ -53,7 +50,6 @@ fn model() -> ModelMeta {
         inv_one_code: true,
         dense_key_bits: 3,
         int_bits: 64,
-        dropped_checks: false,
     }
 }
 
@@ -317,7 +313,7 @@ fn lowered_liveness_can_size_the_graph() {
     )
     .unwrap();
     let mut m = model();
-    m.pruned = Pruned::None;
+    m.checks = CheckCoverage::UNPRUNED;
     m.liveness = live.meta().liveness.clone();
     assert!(m.live());
     let cfg = PlainConfig {
@@ -325,7 +321,13 @@ fn lowered_liveness_can_size_the_graph() {
         max_slots: 8,
         ..plain_config(1, 1)
     };
-    let out = run_plain(&Plain { fail_at: None }, &m, &cfg, Instant::now()).unwrap();
+    let out = run_plain(
+        &Plain { fail_at: None },
+        Admitted::check(&m).unwrap(),
+        &cfg,
+        Instant::now(),
+    )
+    .unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals, TOTALS);
 }
@@ -338,7 +340,13 @@ fn frontier_loss_with_a_deadlock_restarts_from_init() {
         max_frontier: 4,
         ..plain_config(1, 1)
     };
-    let out = run_plain(&Plain { fail_at: None }, &m, &cfg, Instant::now()).unwrap();
+    let out = run_plain(
+        &Plain { fail_at: None },
+        Admitted::check(&m).unwrap(),
+        &cfg,
+        Instant::now(),
+    )
+    .unwrap();
     assert_eq!(out.frontier_restarts.len(), 1);
     assert_eq!(out.frontier, 4);
     assert_eq!(out.stop, None);
@@ -351,16 +359,22 @@ fn dense_batches_preserve_duplicates_and_never_settle_an_incomplete_level() {
         let cfg = plain_config(batch, max_in_flight);
         let mut m = model();
         let run = |m: &ModelMeta, fail_at| {
-            run_plain(&Plain { fail_at }, m, &cfg, Instant::now()).unwrap()
+            run_plain(
+                &Plain { fail_at },
+                Admitted::check(m).unwrap(),
+                &cfg,
+                Instant::now(),
+            )
+            .unwrap()
         };
         let out = run(&m, None);
         assert_eq!(out.totals, TOTALS);
         assert!(matches!(
-            out.end(&m),
-            Ok(PlainEnd::Finished { seeded: 2, .. })
+            out.ended().read(&m),
+            Ok(SearchEnd::Finished { seeded: 2, .. })
         ));
         assert!(
-            matches!(run(&m,Some(3)).end(&m),Ok(PlainEnd::Failed {stop, ..}) if stop == Stop::invariant(1))
+            matches!(run(&m,Some(3)).ended().read(&m),Ok(SearchEnd::Failed {stop, ..}) if stop == Stop::invariant(1))
         );
         // the first span fits exactly, the second cannot enter the table
         m.symmetry = true;
@@ -374,10 +388,11 @@ fn dense_batches_preserve_duplicates_and_never_settle_an_incomplete_level() {
             let out = run(&m, fail_at);
             assert_eq!(out.stop.unwrap().err & ERR_TABLE_FULL, ERR_TABLE_FULL);
             assert_eq!(
-                out.end(&m).unwrap(),
-                PlainEnd::Capacity {
+                out.ended().read(&m).unwrap(),
+                SearchEnd::Capacity {
                     kind: CapacityKind::TableFull,
-                    partial: out.totals
+                    failed: fail_at.is_some(),
+                    partial: Some(out.totals),
                 }
             );
         }
@@ -518,22 +533,30 @@ fn compact_and_spill_replay_only_complete_levels_across_chunks() {
                 dir: dir.path().to_owned(),
                 ram: 0,
             };
-            let spilled = match run_spill(&mut adapter(), &m, &cfg, 1, false).unwrap() {
-                SpillOutcome::Done { totals, .. } => Ok(totals),
-                SpillOutcome::SpanLimit(limit) => Err(LevelStop::Capacity(limit.capacity_kind())),
-                SpillOutcome::Stopped(stop) => Err(LevelStop::try_from(stop).unwrap()),
-            };
-            let compact = match run_host_compact(&mut adapter(), &m, 1, false) {
-                Ok(HostCompactOutcome::Done { totals, .. }) => Ok(totals),
-                Ok(HostCompactOutcome::Stopped { stop }) => Err(LevelStop::try_from(stop).unwrap()),
-                Err(e) => {
-                    assert_eq!(
-                        e.downcast_ref::<Limit>(),
-                        Some(&Limit::Span(Full::LevelTable))
-                    );
-                    Err(LevelStop::Capacity(CapacityKind::TableFull))
-                }
-            };
+            let spilled =
+                match run_spill(&mut adapter(), Admitted::check(&m).unwrap(), &cfg, 1, false)
+                    .unwrap()
+                {
+                    SpillOutcome::Done { totals, .. } => Ok(totals),
+                    SpillOutcome::SpanLimit(limit) => {
+                        Err(LevelStop::Capacity(limit.capacity_kind()))
+                    }
+                    SpillOutcome::Stopped(stop) => Err(LevelStop::try_from(stop).unwrap()),
+                };
+            let compact =
+                match run_host_compact(&mut adapter(), Admitted::check(&m).unwrap(), 1, false) {
+                    Ok(HostCompactOutcome::Done { totals, .. }) => Ok(totals),
+                    Ok(HostCompactOutcome::Stopped { stop }) => {
+                        Err(LevelStop::try_from(stop).unwrap())
+                    }
+                    Err(e) => {
+                        assert_eq!(
+                            e.downcast_ref::<Limit>(),
+                            Some(&Limit::Span(Full::LevelTable))
+                        );
+                        Err(LevelStop::Capacity(CapacityKind::TableFull))
+                    }
+                };
             let expected = if slots == 1 || candidate_limit == 1 {
                 Err(LevelStop::Capacity(CapacityKind::TableFull))
             } else if fail_at.is_some() {
@@ -708,7 +731,11 @@ fn first_event_is_in_parent_and_build_order_even_with_discarded_states() {
         let mut m = model();
         m.init = roots.into();
         let run = |chunk| {
-            reconstruct_ordered(&mut Tracer::new(Replay::Complete, &m, chunk).unwrap(), 32).unwrap()
+            reconstruct_ordered(
+                &mut Tracer::new(Replay::Complete, Admitted::check(&m).unwrap(), chunk).unwrap(),
+                32,
+            )
+            .unwrap()
         };
         let path = run(1);
         assert_eq!(path, run(32));
@@ -762,7 +789,7 @@ fn complete(dead: bool) -> RowEnd {
 
 #[test]
 fn count_and_emit_agree_for_duplicate_and_pruned_rows() {
-    let mut tracer = Tracer::new(Replay::Complete, &model(), 8).unwrap();
+    let mut tracer = Tracer::new(Replay::Complete, Admitted::check(&model()).unwrap(), 8).unwrap();
     let parents = [5, 4, 6, 1];
     let mut batch = tracer
         .expand(&parents)
@@ -811,7 +838,7 @@ fn a_short_emit_or_a_saturated_count_stops_both_passes() {
         Replay::SaturatedKept,
         Replay::SaturatedPruned,
     ] {
-        let mut tracer = Tracer::new(dev, &model(), 2).unwrap();
+        let mut tracer = Tracer::new(dev, Admitted::check(&model()).unwrap(), 2).unwrap();
         assert!(tracer.ordered_expand(&[3, 4]).is_err());
         assert!(tracer.expand(&[3, 4]).is_err());
     }

@@ -3,13 +3,13 @@
 
 use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, Literal};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, Literal, Name};
 
 use super::super::entries::Evaluated;
 use super::super::env::Env;
 use super::super::{Failing, Fails, Halt, R, Spec, St, sorts, static_bool, unsupported};
 use super::Demand;
-use crate::pipeline::analysis::ShapeId;
+use crate::pipeline::analysis::{ShapeId, same_call};
 use crate::pipeline::core_ir::{Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, End, Sort, Stmt};
 
 /// How an arm of a conditional ended: the statements it wrote and the value it yields, or the
@@ -50,12 +50,25 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<Evaluated> {
+        self.if_by(c, [a, b], env, st, &|s, arm| s.evaluated(arm, env, st, d))
+    }
+
+    /// `IF c THEN a ELSE b`, where `f` gives the value of the arm it takes
+    pub(in crate::pipeline::specialize) fn if_by(
+        &mut self,
+        c: &'a Expr,
+        [a, b]: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+        f: &dyn Fn(&mut Self, &'a Expr) -> R<Evaluated>,
+    ) -> R<Evaluated> {
         let c = self.truth(c, env, st, "an IF condition")?;
-        self.conditional_value(
-            c,
-            |s| s.evaluated(a, env, st, d),
-            |s| s.evaluated(b, env, st, d),
-        )
+        // one value, whatever `c` is: a definition that names another in both arms, as those it
+        // names do in theirs, would take code for every path
+        if same_call(a, b, env) {
+            return f(self, a);
+        }
+        self.conditional_value(c, |s| f(s, a), |s| f(s, b))
     }
 
     pub(super) fn implies(
@@ -90,39 +103,6 @@ impl<'a> Spec<'a> {
 
     // Booleans and conditionals
 
-    /// `v` as a Boolean invariant: declines known non-booleans and converts dynamic values with
-    /// an encoding trap so replay never sees an unclaimed `NotBoolean`
-    pub(super) fn invariant_boolean(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        match &v {
-            CoreVal::Static(_) if static_bool(&v).is_some() => Ok(v),
-            CoreVal::Dynamic(_, Sort::Bool) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
-                Ok(self.convert(v, &Sort::Bool, id))
-            }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
-                DeclineRule::VaryingShape,
-                "an invariant whose shape varies across states",
-            ),
-            CoreVal::Static(_)
-            | CoreVal::Dynamic(
-                _,
-                Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. },
-            ) => unsupported(
-                DeclineRule::OperandSort,
-                "an invariant that evaluates to a non-boolean value",
-            ),
-        }
-    }
-
     /// `v` as a Boolean, TLC's error for a value of another kind
     pub(in crate::pipeline::specialize) fn boolean(
         &mut self,
@@ -150,7 +130,8 @@ impl<'a> Spec<'a> {
                 let label = format!("A non-boolean expression was used as {what}");
                 Ok(self.of_kind(v, Sort::Bool, (FaultCause::EvalError, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
+            CoreVal::Dynamic(_, Sort::Bottom) => self.no_value(what, id),
+            CoreVal::Dynamic(_, Sort::Dynamic) => unsupported(
                 DeclineRule::VaryingShape,
                 format!("{what} whose shape varies across states"),
             ),
@@ -393,6 +374,15 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// The error of the CASE `e` none of whose guards holds
+    pub(in crate::pipeline::specialize) fn no_case<T>(&mut self, e: &Expr) -> R<T> {
+        self.fail(
+            FaultCause::EvalError,
+            "Attempted to evaluate a CASE with no conditions true".into(),
+            Some(e.id()),
+        )
+    }
+
     pub(super) fn case(
         &mut self,
         arms: &'a [(Expr, Expr)],
@@ -402,23 +392,50 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         d: Demand,
     ) -> R<Evaluated> {
+        self.case_by(arms, other, env, st, e, &|s, arm| {
+            s.evaluated(arm, env, st, d)
+        })
+    }
+
+    /// The `CASE` `e`, where `f` gives the value of the arm it takes
+    pub(in crate::pipeline::specialize) fn case_by(
+        &mut self,
+        arms: &'a [(Expr, Expr)],
+        other: Option<&'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+        e: &'a Expr,
+        f: &dyn Fn(&mut Self, &'a Expr) -> R<Evaluated>,
+    ) -> R<Evaluated> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
-                Some(o) => self.evaluated(o, env, st, d),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to evaluate a CASE with no conditions true".into(),
-                    Some(e.id()),
-                ),
+                Some(o) => f(self, o),
+                None => self.no_case(e),
             };
         };
         let c = self.truth(p, env, st, "a CASE guard")?;
-        self.conditional_value(
-            c,
-            |s| s.evaluated(x, env, st, d),
-            |s| s.case(rest, other, env, st, e, d),
-        )
+        self.conditional_value(c, |s| f(s, x), |s| s.case_by(rest, other, env, st, e, f))
     }
+}
+
+/// The items of the tuple or record written out that `e` selects one of, and its index
+pub(super) fn selected_item(e: &Expr) -> Option<(Vec<&Expr>, usize)> {
+    if let ExprKind::App(container, args) = &e.kind {
+        return selection(container, args);
+    }
+    if let ExprKind::Field(record, name) = &e.kind {
+        return field_selection(record, *name);
+    }
+    None
+}
+
+/// The elements of the literal record `record`, and the index of the field `name` in them
+pub(super) fn field_selection(record: &Expr, name: Name) -> Option<(Vec<&Expr>, usize)> {
+    let ExprKind::Record(fields) = &record.kind else {
+        return None;
+    };
+    let at = fields.iter().position(|(field, _)| *field == name)?;
+    Some((fields.iter().map(|(_, value)| value).collect(), at))
 }
 
 /// The elements and selected index of a literal tuple or record projection

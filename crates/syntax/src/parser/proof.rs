@@ -504,28 +504,13 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn begins_proof_ignores_non_step_tokens_with_star_or_plus() {
         let src = "---- MODULE M ----\n++ ** \"+\" \"*\" <*>1 <+>1 <1>a\n====";
         let lexed = crate::lexer::lex(src);
         assert!(lexed.error.is_none(), "{:?}", lexed.error);
-        let parser = Parser {
-            src,
-            cut: false,
-            reached_cut: Cell::new(false),
-            deferred: None,
-            instantiated: Vec::new(),
-            toks: lexed.tokens,
-            pos: 0,
-            junctions: Vec::new(),
-            indent_frames: Vec::new(),
-            stack: crate::parser::OpStack::default(),
-            last_op: None,
-            proof_depth: -1,
-            proof_levels: Vec::new(),
-        };
+        let parser = Parser::new(src, lexed.tokens, false);
         let results: Vec<(&str, bool)> = parser.toks[3..10]
             .iter()
             .map(|&t| (parser.text(t), parser.begins_proof(t)))

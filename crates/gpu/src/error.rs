@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub use warpspec_abi::CapacityKind;
-use warpspec_lir::meta::{ChecksRefusal, InitError};
+use warpspec_lir::meta::InitError;
 
 use crate::trace::OrderedRecordError;
 
@@ -48,12 +48,37 @@ pub enum SearchError {
     Stopped(String),
     /// The model's initial-state evidence is malformed or incomplete.
     Init(InitError),
-    /// The model's metadata cannot support a verdict search.
-    Checks(ChecksRefusal),
     /// The device's own words contradict each other, so they settle nothing.
     Inconsistent(Inconsistency),
     /// Decoding the device's ordered trace records failed with a typed reason.
     OrderedRecord(OrderedRecordError),
+}
+
+impl SearchError {
+    /// The typed reason a report carries, or its text
+    pub fn of_report(e: eyre::Report) -> Self {
+        let e = match e.downcast::<Self>() {
+            Ok(typed) => return typed,
+            Err(e) => e,
+        };
+        let e = match e.downcast::<Limit>() {
+            Ok(limit) => return limit.into(),
+            Err(e) => e,
+        };
+        let e = match e.downcast::<CapacityLimit>() {
+            Ok(CapacityLimit { kind, message }) => return Self::CapacityLimit { kind, message },
+            Err(e) => e,
+        };
+        let e = match e.downcast::<InitError>() {
+            Ok(init) => return Self::Init(init),
+            Err(e) => e,
+        };
+        let e = match e.downcast::<OrderedRecordError>() {
+            Ok(record) => return Self::OrderedRecord(record),
+            Err(e) => e,
+        };
+        Self::Stopped(format!("{e:#}"))
+    }
 }
 
 impl fmt::Display for SearchError {
@@ -65,7 +90,6 @@ impl fmt::Display for SearchError {
             | Self::CapacityLimit { message: m, .. }
             | Self::Stopped(m) => f.write_str(m),
             Self::Init(e) => write!(f, "{e}"),
-            Self::Checks(r) => write!(f, "{r}"),
             Self::Inconsistent(i) => write!(f, "checker error: {i}"),
             Self::OrderedRecord(e) => write!(f, "{e}"),
         }
@@ -195,6 +219,19 @@ impl fmt::Display for Limit {
 }
 
 impl std::error::Error for Limit {}
+
+impl From<Limit> for SearchError {
+    fn from(limit: Limit) -> Self {
+        let message = limit.to_string();
+        Self::CapacityLimit {
+            kind: limit.capacity_kind(),
+            message: match message.strip_prefix("checker error: ") {
+                Some(bare) => bare.to_owned(),
+                None => message,
+            },
+        }
+    }
+}
 
 impl From<OrderedRecordError> for SearchError {
     fn from(error: OrderedRecordError) -> Self {

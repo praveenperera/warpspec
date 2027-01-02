@@ -8,9 +8,9 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use warpspec_abi::FaultCause;
 
 use super::{Purpose, Verified, VerifyError};
+use crate::coverage::MissingChecks;
 use crate::ir::{self, Live, Meta, Module};
 use crate::meta::{LiveEntry, LiveMeta, Liveness};
 use crate::traced::SlotShape;
@@ -48,12 +48,8 @@ impl InvariantId {
 /// What the metadata says that no module of this crate can mean
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetaFault {
-    /// Lowered checks on pruned states for a model that makes none
-    PrunedLoweredWithoutChecks,
     /// A fault site whose ID is not its position in the table
     FaultSiteOutOfPlace,
-    /// An encoding limit that does not say what may not fit, or another check that does
-    FaultSiteMisfit,
     /// More words per state than this machine can index
     StateTooWide,
     /// Initial rows that end inside a state, or that belong to states of no words
@@ -79,13 +75,9 @@ pub enum MetaFault {
 impl fmt::Display for MetaFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PrunedLoweredWithoutChecks => {
-                f.write_str("meta.pruned_lowered without meta.pruned_checks")
-            }
             Self::FaultSiteOutOfPlace => {
                 f.write_str("fault site index disagrees with its table position")
             }
-            Self::FaultSiteMisfit => f.write_str("a fault site's value disagrees with its fault"),
             Self::StateTooWide => f.write_str("meta.words exceeds usize"),
             Self::PartialInitialState { held, words } => write!(
                 f,
@@ -124,14 +116,14 @@ pub(super) struct Facts {
 impl Facts {
     /// Refuses what no purpose allows in `meta`, before anything reads the functions
     pub(super) fn admit<P: Purpose>(meta: &Meta) -> Result<(), VerifyError> {
-        if P::VERDICT && meta.pruned_checks && !meta.pruned_lowered {
-            return Err(VerifyError::DroppedPrunedChecks);
-        }
-        if P::VERDICT && meta.dropped_checks {
-            return Err(VerifyError::DroppedChecks);
-        }
-        if meta.pruned_lowered && !meta.pruned_checks {
-            return Err(MetaFault::PrunedLoweredWithoutChecks.into());
+        if P::VERDICT {
+            match meta.checks.verdict() {
+                Ok(_) => {}
+                Err(MissingChecks::Pruned | MissingChecks::ConfiguredAndPruned) => {
+                    return Err(VerifyError::DroppedPrunedChecks);
+                }
+                Err(MissingChecks::Configured(_)) => return Err(VerifyError::DroppedChecks),
+            }
         }
         if meta
             .sites
@@ -140,13 +132,6 @@ impl Facts {
             .any(|(i, site)| site.id as usize != i)
         {
             return Err(MetaFault::FaultSiteOutOfPlace.into());
-        }
-        if meta
-            .sites
-            .iter()
-            .any(|site| (site.fault.cause() == FaultCause::EncodingLimit) != site.misfit.is_some())
-        {
-            return Err(MetaFault::FaultSiteMisfit.into());
         }
         if meta.words > 0 && !(meta.init.len() as u64).is_multiple_of(meta.words) {
             return Err(partial(meta));

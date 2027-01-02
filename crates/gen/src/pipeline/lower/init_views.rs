@@ -4,10 +4,11 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Pass};
+use warpspec_lir::{CheckCoverage, MissingChecks};
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
-use super::super::core_ir::{CoreProgram, invariant_needs_runtime};
+use super::super::core_ir::{CoreProgram, End, invariant_needs_runtime};
 use super::super::types::{DeclineReason, DeclineRule, LayoutPlan};
 use super::entry::invariants_fn;
 use super::rep::Universes;
@@ -15,6 +16,10 @@ use super::state::Field;
 use super::stop::{LR, LowerError, Stop, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role, ViewKey, ViewShape};
 use super::{U32, arena, check_arena_sink, init, intern_spec, live, symmetry, words_ty};
+
+/// These modules answer one question at compile time and are never a runner's, so no verdict may
+/// come from them
+const SCRATCH: CheckCoverage = CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned);
 
 /// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
 /// schema gives it, or none without a VIEW
@@ -48,6 +53,8 @@ pub(in crate::pipeline) fn view_key<'m>(
     let alternatives = if schema.uses_intern {
         match view_values {
             Some(values) if !values.is_empty() && !input.request.target().is_gpu() => Some(values),
+            // no state has a key to hold
+            _ if matches!(body.end, End::Raise(_)) => None,
             _ => return Err(DeclineReason::InternedHandle { variable: None }.into()),
         }
     } else {
@@ -72,7 +79,7 @@ pub(in crate::pipeline) fn initial_views(
     init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), ControlledError> {
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
     l.declare(&mut out)?;
     if let (Some(group), Some(mode)) = (l.symmetry, l.symmetry_mode) {
         symmetry::canon(&mut out, l, group, mode, words)?;
@@ -190,7 +197,7 @@ pub(in crate::pipeline) fn initial_pruned(
         }
         .into());
     }
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
     l.declare(&mut out)?;
     invariants_fn(&mut out, l, program, words)?;
     let properties = program.live.iter().flat_map(|l| l.init_properties());
@@ -250,14 +257,15 @@ pub(in crate::pipeline) fn initial_evidence(
     use warpspec_lir::ir::InitStop;
 
     let gpu = input.request.target().is_gpu();
-    if meta.view || !gpu {
-        for p in &init.pruned {
-            let state = p
-                .words
-                .clone()
-                .ok_or_else(|| DeclineRule::PrunedInitOutsideLayout.into_reason())?;
-            meta.unkeyed_init
-                .push(UnkeyedInit::Pruned { at: p.at, state });
+    for p in &init.pruned {
+        match &p.words {
+            Some(state) => meta.unkeyed_init.push(UnkeyedInit::Pruned {
+                at: p.at,
+                state: state.clone(),
+            }),
+            // a GPU search reads a pruned state only to name a failure, which it then declines
+            None if gpu && !meta.view => {}
+            None => return Err(DeclineRule::PrunedInitOutsideLayout.into_reason().into()),
         }
     }
     meta.init_stop =

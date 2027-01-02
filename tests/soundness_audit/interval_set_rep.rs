@@ -24,19 +24,57 @@ const COMPILED: &[&str] = &[
     "CutInvLive_Inv",
     "CutInvLive_Pruned",
     "CutOrd_NextRuntimeGuardConj_NoCon",
+    "MixedBool_AC",
+    "MixedBool_Con",
+    "MixedBool_CutAC",
+    "MixedBool_CutCon",
+    "MixedBool_CutGuard",
     "MixedBool_CutInv",
+    "MixedBool_CutLive",
     "MixedBool_Guard",
     "MixedBool_InitCon",
+    "MixedBool_Inv",
+    "MixedBool_Live",
     "MixedCondition_Assert",
+    "MixedCondition_AssertGrow",
+    "MixedCondition_CaseInv",
+    "MixedCondition_CaseNext",
+    "MixedCondition_CaseReach",
     "MixedCondition_Choose",
+    "MixedCondition_ChooseGrow",
     "MixedCondition_DomainCase",
+    "MixedCondition_DomainCaseGrow",
     "MixedCondition_DomainIf",
     "MixedCondition_DomainIfDiv",
+    "MixedCondition_DomainIfGrow",
+    "MixedCondition_ExceptCase",
+    "MixedCondition_ExceptCaseGrow",
+    "MixedCondition_ExceptCaseNever",
+    "MixedCondition_ExceptIf",
+    "MixedCondition_ExceptIfGrow",
+    "MixedCondition_ExceptIfNever",
     "MixedCondition_Filter",
+    "MixedCondition_FoldCase",
+    "MixedCondition_FoldCaseGrow",
+    "MixedCondition_FoldIf",
+    "MixedCondition_FoldIfGrow",
     "MixedCondition_FoldImplies",
     "MixedCondition_FoldImpliesGrow",
+    "MixedCondition_IfNext",
+    "MixedCondition_IfReach",
+    "MixedCondition_IffInv",
+    "MixedCondition_IffNever",
+    "MixedCondition_PickCase",
+    "MixedCondition_PickCaseGrow",
+    "MixedCondition_PickIf",
+    "MixedCondition_PickIfGrow",
+    "MixedCondition_PickNever",
     "MixedCondition_Quant",
+    "MixedCondition_QuantGrow",
     "MixedCondition_UnreachedArm",
+    "MixedSet_HeldCase",
+    "MixedSet_HeldIf",
+    "MixedSet_HeldIfGrow",
 ];
 
 /// Whether forced backend `backend` stopped `case` without an answer. Such a stop is either a
@@ -83,15 +121,15 @@ fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
     assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }
 
-/// Checks that TLC exits with `code` on the spec at `tla`
+/// TLC's exit on the spec at `tla`, where `WARPSPEC_LIVE_TLC` asks for the pinned jar
 fn tlc_exits(tla: &std::path::Path, code: i32) {
-    let Some(jar) = crate::support::live_tlc::jar() else {
+    if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
         return;
-    };
+    }
     let out = std::process::Command::new("java")
         .current_dir(tla.parent().expect("a directory"))
         .arg("-cp")
-        .arg(jar)
+        .arg(crate::harness::repo().join("tools/tla2tools.jar"))
         .args(["tlc2.TLC", "-workers", "1", "-cleanup", "-noGenerateSpecTE"])
         .arg(tla.file_stem().expect("a module name"))
         .output()
@@ -705,7 +743,7 @@ const MIXED_OK: MixedVerdict = MixedVerdict::Ok {
 
 crate::support::case_tests! {
     mixed_boolean_value_is_tlc_error_only_where_reached, check_mixed_value;
-    // (tag, Init's length of s, cfg, TLC's verdict, whether the interpreter refuses it)
+    // (tag, Init's length of s, cfg, TLC's verdict)
     inv => (
         "Inv",
         13,
@@ -715,7 +753,6 @@ crate::support::case_tests! {
             kind: "evaluation",
             trace: 2,
         },
-        false,
     ),
     pruned => (
         "Pruned",
@@ -726,7 +763,6 @@ crate::support::case_tests! {
             kind: "evaluation",
             trace: 2,
         },
-        true,
     ),
     con => (
         "Con",
@@ -737,7 +773,6 @@ crate::support::case_tests! {
             kind: "next_evaluation",
             trace: 2,
         },
-        false,
     ),
     init_con => (
         "InitCon",
@@ -748,7 +783,6 @@ crate::support::case_tests! {
             kind: "init_evaluation",
             trace: 1,
         },
-        false,
     ),
     ac => (
         "AC",
@@ -759,7 +793,6 @@ crate::support::case_tests! {
             kind: "next_evaluation",
             trace: 3,
         },
-        false,
     ),
     guard => (
         "Guard",
@@ -770,7 +803,6 @@ crate::support::case_tests! {
             kind: "next_evaluation",
             trace: 2,
         },
-        false,
     ),
     live => (
         "Live",
@@ -781,43 +813,36 @@ crate::support::case_tests! {
             kind: "liveness_evaluation",
             trace: 1,
         },
-        false,
     ),
     // `Cut` holds on every state, so the `ELSE 1` arm is never reached
-    cut_inv => ("CutInv", 15, "NEXT Stay\nINVARIANT TypeOK Mixed", MIXED_OK, false),
+    cut_inv => ("CutInv", 15, "NEXT Stay\nINVARIANT TypeOK Mixed", MIXED_OK),
     cut_con => (
         "CutCon",
         15,
         "NEXT Stay\nINVARIANT TypeOK\nCONSTRAINT Mixed",
         MIXED_OK,
-        false,
     ),
     cut_ac => (
         "CutAC",
         15,
         "NEXT Stay\nINVARIANT TypeOK\nACTION_CONSTRAINT Mixed",
         MIXED_OK,
-        false,
     ),
     cut_guard => (
         "CutGuard",
         15,
         "NEXT MixedStay\nINVARIANT TypeOK",
         MIXED_OK,
-        false,
     ),
     cut_live => (
         "CutLive",
         15,
         "NEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveProp",
         MIXED_OK,
-        false,
     ),
 }
 
-fn check_mixed_value(
-    (tag, len, cfg, tlc, interp_refuses): (&str, usize, &str, MixedVerdict, bool),
-) {
+fn check_mixed_value((tag, len, cfg, tlc): (&str, usize, &str, MixedVerdict)) {
     use MixedVerdict::{Error, Ok};
     let dir = tempfile::tempdir().unwrap();
     let name = format!("MixedBool_{tag}");
@@ -840,11 +865,6 @@ fn check_mixed_value(
                 continue;
             }
             let at = format!("{name} on {backend} (widen {widen}): {v}");
-            if interp_refuses {
-                // the interpreter has no support for it, and stops rather than guess
-                refused(&at, code, &v);
-                continue;
-            }
             match tlc {
                 Ok {
                     generated,

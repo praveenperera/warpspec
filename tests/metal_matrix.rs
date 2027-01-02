@@ -43,6 +43,20 @@ fn json_of(cmd: &mut Command, expected: i32) -> Value {
     v
 }
 
+/// The CPU's report of a check whose GPU search met a failure it cannot settle
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn settled_on_cpu(cmd: &mut Command, expected: i32, blocker: &str) -> Value {
+    let v = json_of(cmd, expected);
+    assert_eq!(v["backend"], "cpu", "{v}");
+    let gpu = &v["gpu_ineligible"];
+    assert_eq!(
+        json!([gpu["backend"], gpu["outcome"], gpu["blockers"][0]["kind"]]),
+        json!(["metal", "cpu_settled", blocker]),
+        "{v}"
+    );
+    v
+}
+
 fn write(dir: &Path, name: &str, tla: &str, cfg: &str) -> PathBuf {
     let spec = dir.join(format!("{name}.tla"));
     fs::write(&spec, tla).unwrap();
@@ -96,20 +110,25 @@ mod metal {
         self, OrbitCheck, compact_options, device, gpu, growing, options, package, settle,
     };
     use super::*;
+    use warpspec_abi::check_order::Fate;
     use warpspec_abi::search_counts::WorkerStop;
     use warpspec_abi::wire::claim::{
-        BfsExit, EngineStop, ExitClaim, SearchExit, Stop as ClaimStop,
+        Admission, BfsExit, Candidate, EngineStop, ExitClaim, InitFault, InitialCheck, SearchExit,
+        Stop as ClaimStop,
     };
-    use warpspec_abi::{CapacityKind, InvFailure, SiteRef};
+    use warpspec_abi::{CapacityKind, InvFailure};
     use warpspec_gen::pipeline::CompiledPackage;
     use warpspec_gpu::LevelStop;
-    use warpspec_lir::{Dialect, RunnableGpu, meta::InitCutoff};
+    use warpspec_lir::admission::{Admitted, Compact, Refusal, Simulate};
+    use warpspec_lir::{
+        Dialect, RunnableGpu,
+        meta::{InitCutoff, ViewMode},
+    };
     use warpspec_metal::{
         CacheDir, Model,
         bfs::{self, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL},
         compact,
         runtime::ArchiveUse,
-        sim::Simulator,
         trace::Tracer,
     };
     use warpspec_trace::{Failure, InvKind, Val, pruned_init, reconstruct_first_invariant, render};
@@ -277,7 +296,7 @@ View == Weight[x]
 
     /// The first invariant failure the ordered trace walk finds, as its kept states
     fn first_failure(model: &Model) -> (u32, Vec<Vec<u64>>) {
-        let mut tracer = Tracer::new(model).unwrap();
+        let mut tracer = Tracer::new(Admitted::check(model).unwrap()).unwrap();
         let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10_000).unwrap();
         (first.code, first.path.states)
     }
@@ -426,7 +445,7 @@ View == Weight[x]
         let model = fixture::model(&art);
         let mut opts = growing(64);
         opts.dense = true;
-        let dense = bfs::search(&model, &opts).unwrap();
+        let dense = bfs::search(Admitted::check(&model).unwrap(), &opts).unwrap();
         assert!(dense.dense.is_some());
         assert_eq!(dense.plain.stop, None);
         assert_eq!(totals(&dense.plain.totals), (4, 3, 3));
@@ -434,7 +453,11 @@ View == Weight[x]
         assert_eq!(exit.claim().outcome(), &finished(4, 3, 3));
         let dir = tempfile::tempdir().unwrap();
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.geo.nb, 1024);
             assert_eq!(out.spill.is_some(), spill.is_some());
             assert_eq!(out.stop, None);
@@ -453,7 +476,7 @@ View == Weight[x]
         let model = fixture::model(&art);
         let opts = options(1 << 16, 1 << 16);
         let start = Instant::now();
-        let out = bfs::search(&model, &opts).unwrap();
+        let out = bfs::search(Admitted::check(&model).unwrap(), &opts).unwrap();
         assert!(start.elapsed() < Duration::from_secs(15));
         let stop = out
             .plain
@@ -476,7 +499,9 @@ View == Weight[x]
     fn frontiers_grow_to_tlc_counts() {
         let art = runnable("Grid", &grid(255), GRID_CFG, Some(32));
         let model = fixture::model(&art);
-        let grown = bfs::search(&model, &growing(1)).unwrap().plain;
+        let grown = bfs::search(Admitted::check(&model).unwrap(), &growing(1))
+            .unwrap()
+            .plain;
         assert_eq!(grown.stop, None);
         assert_eq!(totals(&grown.totals), GRID_COUNTS);
         // each level is at most one state wider than the last, so growing at a quarter full
@@ -495,28 +520,35 @@ View == Weight[x]
     }
 
     /// A level that overflowed its frontier and broke an invariant starts over with a larger
-    /// frontier before the violation settles, so the ordered walk finds TLC's; with no room to
-    /// grow, the provisional violation is never claimed
+    /// frontier before the violation settles; with no room to grow, the ordered walk settles the
+    /// violation beside the full frontier the same way
     #[test]
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn an_overflowed_level_restarts_before_its_violation_settles() {
         let art = runnable("Fan", FAN, FAN_CFG, None);
         let model = fixture::model(&art);
-        let searched = bfs::search(&model, &growing(64)).unwrap().plain;
+        let searched = bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .unwrap()
+            .plain;
         assert!(!searched.frontier_restarts.is_empty(), "{searched:?}");
         assert_eq!(searched.stop.map(|s| s.err), Some(ERR_INVARIANT));
-        let exit = settle(&art, &[], &growing(64)).unwrap();
-        assert!(
-            matches!(
-                exit.claim().outcome(),
-                SearchExit::Bfs(BfsExit::ExpansionFailure(_))
-            ),
-            "{:?}",
-            exit.claim()
+        let fixed = bfs::search(&model, &options(64, 64)).unwrap().plain;
+        assert_eq!(
+            fixed.stop.map(|s| LevelStop::try_from(s).unwrap()),
+            Some(LevelStop::Capacity(CapacityKind::FrontierFull))
         );
+        for sizes in [growing(64), options(64, 64)] {
+            let exit = settle(&art, &[], &sizes).unwrap();
+            assert!(
+                matches!(
+                    exit.claim().outcome(),
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+                ),
+                "{:?}",
+                exit.claim()
+            );
+        }
         assert_eq!(first_failure(&model), (1, vec![vec![0], vec![50]]));
-        let fixed = settle(&art, &[], &options(64, 64)).unwrap();
-        assert_eq!(capacity(fixed.claim()), CapacityKind::FrontierFull);
 
         let dir = tempfile::tempdir().unwrap();
         let v = report(
@@ -542,16 +574,11 @@ View == Weight[x]
         let (pkg, art, x) = fixture::all_pruned();
         assert_eq!(x, 1);
         let model = fixture::model(&art);
-        let codes = Simulator::new(&model, warpspec_metal::StepRule::Successor)
-            .unwrap()
-            .init_codes()
-            .unwrap();
-        assert!(codes.is_empty());
-        let initial = model
-            .meta()
-            .first_init_failure(&codes, &[])
-            .unwrap()
-            .unwrap();
+        assert_eq!(
+            Admitted::<Simulate, _>::check(&model).unwrap_err(),
+            Refusal::NoInitialState
+        );
+        let initial = model.meta().first_init_failure(&[], &[]).unwrap().unwrap();
         assert_eq!(
             initial.stop.init,
             Some(InitCutoff {
@@ -560,14 +587,18 @@ View == Weight[x]
             })
         );
         assert_eq!(initial.stop.err, ERR_INVARIANT);
-        let plain = bfs::search(&model, &growing(64)).unwrap();
+        let plain = bfs::search(Admitted::check(&model).unwrap(), &growing(64)).unwrap();
         assert_eq!(plain.plain.stop, Some(initial.stop));
         let dir = tempfile::tempdir().unwrap();
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.stop, Some(initial.stop));
         }
-        let mut tracer = Tracer::new(&model).unwrap();
+        let mut tracer = Tracer::new(Admitted::check(&model).unwrap()).unwrap();
         let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10).unwrap();
         assert_eq!(first.code, initial.stop.inv);
         assert_eq!(first.path, pruned_init(0));
@@ -588,18 +619,27 @@ View == Weight[x]
             rendered["trace"],
             json!([{"action":"Initial predicate","pruned":true,"state":1,"tla":{"x":"1"},"vars":{"x":1}}])
         );
-        // the metadata keeps only a pruned Init state's failure, not its words, and Metal (as
-        // CUDA) streams no Init for the ordered walk, so the device stops without a claim
-        // rather than settle a failure it cannot order
-        let stop = settle(&art, &["Keep"], &growing(64)).unwrap_err();
+        let claim = settle(&art, &["Keep"], &growing(64)).unwrap().into_claim();
+        let SearchExit::Bfs(BfsExit::InitFailure(exit)) = claim.outcome() else {
+            panic!("{:?}", claim.outcome())
+        };
         assert!(
             matches!(
-                stop,
-                device::DeviceStop::Evidence(device::Evidence::OrderedRecord(
-                    warpspec_gpu::trace::OrderedRecordError::PrunedInit
-                ))
+                &exit.failure,
+                InitFault::Check(InitialCheck::Invariant {
+                    which,
+                    fate: Fate::Pruned,
+                    ..
+                }) if which.name.as_str() == "Inv"
             ),
-            "{stop:?}"
+            "{exit:?}"
+        );
+        assert_eq!(
+            exit.checked,
+            [Candidate {
+                state: vec![1],
+                admission: Admission::Pruned,
+            }]
         );
     }
 
@@ -653,11 +693,16 @@ Safe == d < 12
         let art = runnable("Steps", STEPS, STEPS_CFG, None);
         assert!(art.meta().view);
         let model = fixture::model(&art);
-        let out = bfs::search(&model, &growing(64)).unwrap().plain;
+        let out = bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .unwrap()
+            .plain;
         assert_eq!(out.stop, None);
         assert_eq!(totals(&out.totals), (25, 16, 7));
         assert_eq!(out.device, gpu().name());
-        assert!(compact::run(&model, &compact_options(1024, None)).is_err());
+        assert_eq!(
+            Admitted::<Compact, _>::check(&model).unwrap_err(),
+            Refusal::View(ViewMode::Compact)
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let spec = write(dir.path(), "Steps", STEPS, STEPS_CFG);
@@ -878,9 +923,7 @@ Inv == h = 0
 
     /// Successor `ViewEvalError`: `VIEW` succeeds on `Init` and depths 1..3, then raises on
     /// successor `x = 4`. Metal's search stops at the erroring level, its ordered trace walk
-    /// declines cleanly (`SiteRef::Generated`) under forced `--gpu` without a wrong verdict,
-    /// and automatic GPU-enabled checking falls back cleanly to match TLC's exit 75, counts,
-    /// and trace
+    /// cannot name the error, and the CPU settles the check on TLC's exit 75, counts and trace
     #[test]
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn view_successor_eval_error_matches_tlc() {
@@ -891,23 +934,19 @@ Inv == h = 0
             None,
         );
         let model = fixture::model(&art);
-        let searched = bfs::search(&model, &growing(64)).unwrap().plain;
+        let searched = bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .unwrap()
+            .plain;
         assert_eq!(searched.stop.map(|s| s.err), Some(ERR_ENCODING));
         assert_eq!(searched.totals.distinct, 4);
 
         let stop = settle(&art, &[], &growing(64)).unwrap_err();
-        assert!(
-            matches!(
-                stop,
-                device::DeviceStop::Evidence(device::Evidence::OrderedRecord(
-                    warpspec_gpu::trace::OrderedRecordError::Site {
-                        site: SiteRef::Generated,
-                        ..
-                    }
-                ))
-            ),
-            "{stop:?}"
-        );
+        let device::DeviceStop::Unsettled(left) = stop else {
+            panic!("{stop:?}")
+        };
+        // the record has the trap's bit for an error or for a value past the encoding
+        assert_eq!(left.sighting, device::Sighting::Possible);
+        assert_eq!(left.why.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
 
         let dir = tempfile::tempdir().unwrap();
         let spec = write(
@@ -916,20 +955,8 @@ Inv == h = 0
             VIEW_EVAL_ERROR_SUCC,
             VIEW_EVAL_ERROR_SUCC_CFG,
         );
-        // Forced --gpu stops cleanly with no bogus answer
-        let forced = json_of(&mut cli(&spec, dir.path()), 1);
-        assert_eq!(forced["result"], "stopped", "{forced}");
-        assert!(forced["violation"].is_null(), "{forced}");
-        assert!(forced["stats"].is_null(), "{forced}");
-        assert!(forced["trace"].is_null(), "{forced}");
-        assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
-        assert_eq!(
-            forced["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-            "{forced}"
-        );
-
-        // Auto mode (with GPU enabled and tier 0 off so the GPU path is tried first) falls back
-        // cleanly and matches TLC's exit 75, counts, and trace
+        // --gpu and the default backend (tier 0 off, so the GPU goes first) both settle on TLC's
+        // exit 75, counts and trace
         let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         auto.arg("check")
             .arg(&spec)
@@ -938,34 +965,31 @@ Inv == h = 0
             .env("WARPSPEC_TIER0", "off")
             .env_remove("WARPSPEC_NO_GPU")
             .env_remove("WARPSPEC_ARCH")
-            .env_remove("WARPSPEC_CUDA_BACKEND")
-            .env_remove("WARPSPEC_CACHE_MAX");
-        let v = json_of(&mut auto, 75);
-        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-        assert_eq!(
-            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-            "{v}"
-        );
-        assert_eq!(v["result"], "error", "{v}");
-        assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
-        assert_eq!(v["error"]["action"], "Next", "{v}");
-        assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
-        let trace: Vec<Value> = v["trace"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["vars"].clone())
-            .collect();
-        assert_eq!(
-            trace,
-            [
-                json!({"steps": 0, "x": 0}),
-                json!({"steps": 1, "x": 1}),
-                json!({"steps": 2, "x": 2}),
-                json!({"steps": 3, "x": 3}),
-            ],
-            "{v}"
-        );
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CUDA_BACKEND");
+        for cmd in [&mut cli(&spec, dir.path()), &mut auto] {
+            let v = settled_on_cpu(cmd, 75, "unsupported_construct");
+            assert_eq!(v["result"], "error", "{v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+            assert_eq!(v["error"]["action"], "Next", "{v}");
+            assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
+            let trace: Vec<Value> = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["vars"].clone())
+                .collect();
+            assert_eq!(
+                trace,
+                [
+                    json!({"steps": 0, "x": 0}),
+                    json!({"steps": 1, "x": 1}),
+                    json!({"steps": 2, "x": 2}),
+                    json!({"steps": 3, "x": 3}),
+                ],
+                "{v}"
+            );
+        }
     }
 
     /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps
@@ -979,7 +1003,11 @@ Inv == h = 0
         let exit = settle(&lead, &[], &growing(64)).unwrap();
         assert_eq!(exit.claim().outcome(), &finished(9, 6, 5));
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.stop, None, "{spill:?}");
             assert_eq!(totals(&out.totals), (9, 6, 5), "{spill:?}");
         }
@@ -1002,7 +1030,11 @@ Inv == h = 0
             [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2)]
         );
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.stop.map(|s| (s.err, s.inv)), Some((ERR_INVARIANT, 1)));
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);

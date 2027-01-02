@@ -2,21 +2,44 @@
 
 use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, PathEl};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, Literal, Name, PathEl};
+use warpspec_value::canon::{CanonValue, Held, Node, OpError, ops};
 
+use super::super::apply::{Constructor, TupleUse};
 use super::super::env::{Bound, Env, Source};
+use super::super::sets::SetVal;
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
-use super::Made;
+use super::access::never_function;
 use super::build::ranked;
-use super::compare::{COMPARED_KEYS, comparable, mixed};
-use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
+use super::compare::{COMPARED_KEYS, comparable, disjoint_value_class, mixed};
+use super::{Demand, Made};
+use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys, KeptAs, SetClass};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
+
+/// What the first key of an EXCEPT is tested against
+enum KeyTest<'a> {
+    /// The bounds of a function TLC still holds unbuilt
+    Unbuilt(Constructor<'a>),
+    /// The keys of the graph of a function startup kept and an earlier operation built
+    Built,
+    /// The bounds or the keys, as an operation that read the whole function came first or not
+    Either(Constructor<'a>),
+    /// What the form of the function gives
+    Value,
+}
+
+/// The part of a tuple or record an EXCEPT copies
+enum Part<'a> {
+    Field(&'a Name),
+    At(usize),
+}
 
 enum UpdateBase {
     InDomain(CoreVal),
-    Graph(CoreVal),
+    /// Built or not
+    Open(CoreVal),
+    Listed(CoreVal),
 }
 
 impl<'a> Spec<'a> {
@@ -61,52 +84,75 @@ impl<'a> Spec<'a> {
     }
 
     /// `[f EXCEPT ...]`: each update in order, on the function the ones before it left
-    pub(super) fn except(
+    pub(in crate::pipeline::specialize) fn except(
         &mut self,
         f: &'a Expr,
         ups: &'a [(Vec<PathEl>, Expr)],
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (d, e): (Demand, &'a Expr),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
-        let domain = if kind.is_built()
-            || kind == FuncKind::LazyListed
-            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-                || self.form_scope(st).takes_whole_key(self.input, f, env))
-                && self.constructor(f, env).is_none())
-        {
-            None
-        } else {
-            let Some(c) = self.constructor(f, env) else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a possibly unconverted lazy function",
-                );
-            };
-            let [b] = c.binds else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a multi-bound lazy function",
-                );
-            };
-            if self.facts.effects.at(b.set.id()).any() {
+        let receiver = if kind.is_built() || kind == FuncKind::LazyListed {
+            KeyTest::Value
+        } else if let Some(c) = self.updated_constructor(f, env, st) {
+            if c.binds
+                .iter()
+                .any(|b| self.facts.effects.at(b.set.id()).any())
+            {
                 self.require_effects()?;
                 return unsupported(
                     DeclineRule::EffectPlacement,
                     "repeating an effectful lazy domain for EXCEPT",
                 );
             }
-            if b.tuple || !c.fresh_at(f, env) {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT without a fresh, repeatable lazy function domain",
-                );
+            match self.kept_as(&c, id) {
+                KeptAs::Built => KeyTest::Built,
+                KeptAs::Either if !c.fresh_at(f, env) => KeyTest::Either(c),
+                KeptAs::Unbuilt | KeptAs::Either => KeyTest::Unbuilt(c),
             }
-            Some(self.set_val(&b.set, &c.env, st)?)
+        } else {
+            KeyTest::Value
         };
-        let mut fv = self.value(f, env, st)?;
+        let quiet_path = |s: &Self, path: &'a [PathEl]| {
+            path.iter().all(|at| match at {
+                PathEl::Idx(xs) => xs.iter().all(|x| s.quiet(x, st)),
+                PathEl::Field(_) => true,
+            })
+        };
+        // a conversion after the updates must not hide what their own operands raise
+        let asked = match (ups.iter()).all(|(path, x)| self.quiet(x, st) && quiet_path(self, path))
+        {
+            true => d,
+            false => Demand::Value,
+        };
+        let fv = self.or_declined(|s| s.value_by(f, env, st, asked))?;
+        let mut fv = match fv {
+            Some(fv) => fv,
+            None => {
+                // TLC tests the first key against the domain before it builds anything
+                let held;
+                let unbuilt = match &receiver {
+                    KeyTest::Unbuilt(c) => Some(c),
+                    KeyTest::Value if !kind.is_built() => {
+                        held = self.constructor(f, env);
+                        held.as_ref()
+                    }
+                    KeyTest::Value | KeyTest::Built | KeyTest::Either(_) => None,
+                };
+                if let [(path, _), ..] = ups
+                    && quiet_path(self, path)
+                    && let Some(PathEl::Idx(key)) = path.first()
+                    && let Some(c) = unbuilt
+                    && !(c.binds.iter()).any(|b| self.facts.effects.at(b.set.id()).any())
+                {
+                    let key = self.key(key, env, st, id)?.value;
+                    self.in_bounds(c, &key, st, id)?;
+                }
+                self.value_by(f, env, st, asked)?
+            }
+        };
         let mut prior_keys = Vec::new();
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
@@ -117,33 +163,170 @@ impl<'a> Spec<'a> {
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?.value,
                 });
             }
-            if let Some(domain) = &domain
-                && let Some(key) = keys.first()
-            {
-                if ups.len() > 1 {
-                    let sort = sorts::of(key);
-                    if prior_keys
-                        .iter()
-                        .any(|other| !comparable(&sort, other, self.types))
-                    {
-                        return unsupported(
-                            DeclineRule::IncomparableOperands,
-                            "lazy EXCEPT clauses with incomparable keys",
-                        );
+            let Some(key) = keys.first() else {
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "an EXCEPT with an empty path",
+                );
+            };
+            let inside = match &receiver {
+                KeyTest::Unbuilt(c) => {
+                    if ups.len() > 1 {
+                        let sort = sorts::of(key);
+                        if prior_keys
+                            .iter()
+                            .any(|other| !comparable(&sort, other, self.types))
+                        {
+                            return unsupported(
+                                DeclineRule::IncomparableOperands,
+                                "lazy EXCEPT clauses with incomparable keys",
+                            );
+                        }
+                        prior_keys.push(sort);
                     }
-                    prior_keys.push(sort);
+                    Some(self.in_bounds(c, key, st, id)?)
                 }
-                let inside = self.member(key.clone(), domain, FuncKind::Unknown, st, id)?;
-                fv = self.cond(
+                // the two forms take the same keys wherever neither test fails
+                KeyTest::Either(c) => {
+                    let graph = match c.binds {
+                        [b] => match self.form(st, &b.set, &c.env) {
+                            SetClass::Interval => GraphKeys::Interval,
+                            SetClass::Enumerated | SetClass::Lazy(_) => GraphKeys::Listed,
+                            SetClass::Reduced | SetClass::Unknown => GraphKeys::Mixed,
+                        },
+                        _ => GraphKeys::Listed,
+                    };
+                    self.unsettled(|s| s.has_key(&fv, graph, key, id))?;
+                    Some(self.unsettled(|s| s.in_bounds(c, key, st, id))?)
+                }
+                KeyTest::Built | KeyTest::Value => None,
+            };
+            fv = match (inside, &receiver) {
+                (Some(inside), _) => self.cond(
                     inside,
                     |s| s.except_at(UpdateBase::InDomain(fv.clone()), update, &keys, env, st, id),
                     |_| Ok(fv.clone()),
-                )?;
-            } else {
-                fv = self.except_at(UpdateBase::Graph(fv), update, &keys, env, st, id)?;
-            }
+                )?,
+                (None, receiver) => {
+                    let base = match receiver {
+                        KeyTest::Built => UpdateBase::Listed(fv),
+                        _ => UpdateBase::Open(fv),
+                    };
+                    let update_at = |s: &mut Self| s.except_at(base, update, &keys, env, st, id);
+                    match self.holds_update(update, env, st) {
+                        Some(held) => self.holding_all(held, update_at)?,
+                        None => update_at(self)?,
+                    }
+                }
+            };
         }
         Ok(fv)
+    }
+
+    /// The constructor of the function an EXCEPT copies, also where it is a part of a tuple or
+    /// record the syntax tells
+    fn updated_constructor(
+        &mut self,
+        f: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Option<Constructor<'a>> {
+        if let Some(c) = self.constructor(f, env) {
+            return Some(c);
+        }
+        let (whole, part) = if let ExprKind::Label(x) = &f.kind {
+            return self.updated_constructor(x, env, st);
+        } else if let ExprKind::Field(whole, name) = &f.kind {
+            (whole, Part::Field(name))
+        } else if let ExprKind::App(whole, args) = &f.kind
+            && let [x] = args.as_slice()
+            && let ExprKind::Lit(Literal::Int(i)) = &x.kind
+        {
+            (whole, Part::At(usize::try_from(*i).ok()?.checked_sub(1)?))
+        } else {
+            return None;
+        };
+        let (whole, inner) = self.unwrap_set_tracked(st, whole, env)?;
+        let value = match (&whole.kind, part) {
+            (ExprKind::Record(fields), Part::Field(name)) => {
+                fields.iter().find(|(n, _)| n == name).map(|(_, x)| x)
+            }
+            (ExprKind::Tuple(xs), Part::At(i)) => xs.get(i),
+            _ => None,
+        }?;
+        self.constructor(value, &inner).map(Constructor::shared)
+    }
+
+    /// Whether TLC finds `key` within the bounds of the unbuilt function of `c`, which is what
+    /// keeps a clause of an EXCEPT
+    fn in_bounds(
+        &mut self,
+        c: &Constructor<'a>,
+        key: &CoreVal,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let domains = self.bound_domains(c, self.target, st)?;
+        if let [b] = c.binds {
+            let domain = domains.into_iter().flatten().next();
+            let domain = domain.expect("one bound has one domain");
+            return self.in_bound(b, key.clone(), &domain, st, id);
+        }
+        self.check_tuple_width(key, c.binds.len(), TupleUse::Clause, id)?;
+        let mut inside = self.bool(true);
+        let mut last = None;
+        for (i, (b, domain)) in c.binds.iter().zip(domains).enumerate() {
+            last = domain.or(last);
+            let domain = last.as_ref().expect("the first bound has a domain");
+            inside = self.short(true, inside, |s| {
+                let at = s.int(i + 1)?;
+                let part = s.apply(key.clone(), at, id)?;
+                s.in_bound(b, part, domain, st, id)
+            })?;
+        }
+        Ok(inside)
+    }
+
+    /// Whether the bound `b` over `domain` takes `x`. TLC drops a clause at a tuple of more or
+    /// fewer parts than a tuple of names has
+    fn in_bound(
+        &mut self,
+        b: &Bind,
+        x: CoreVal,
+        domain: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let inside = self.member(x.clone(), domain, FuncKind::Unknown, st, id)?;
+        if !b.tuple {
+            return Ok(inside);
+        }
+        self.short(true, inside, |s| {
+            s.check_tuple_width(&x, b.n as usize, TupleUse::Clause, id)?;
+            Ok(s.bool(true))
+        })
+    }
+
+    /// How TLC may hold the function `update` selects from and the keys along its path, none
+    /// where each key is a name or a number
+    fn holds_update(&self, update: ExceptUpdate<'a>, env: &Env<'a>, st: &St) -> Option<Vec<Held>> {
+        let atom = |args: &[Expr]| matches!(args, [x] if matches!(x.kind, ExprKind::Lit(_)));
+        let keys: Vec<&'a [Expr]> = (update.path.iter())
+            .filter_map(|el| match el {
+                PathEl::Idx(args) => (!atom(args)).then_some(args.as_slice()),
+                PathEl::Field(_) => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let values = [update.base].into_iter();
+        let values = values.chain(update.earlier.iter().map(|(_, x)| x));
+        let function = values
+            .map(|x| self.held(st, x, env))
+            .fold(Held::NONE, Held::join);
+        let keys = keys.into_iter().map(|args| self.held_key(st, args, env));
+        Some([function].into_iter().chain(keys).collect())
     }
 
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
@@ -166,7 +349,13 @@ impl<'a> Spec<'a> {
         };
         let (f, graph) = match base {
             UpdateBase::InDomain(f) => (f, None),
-            UpdateBase::Graph(f) => {
+            UpdateBase::Listed(f) => (f, Some(GraphKeys::Listed)),
+            // TLC selects the old value, and so fails, before it evaluates the new one
+            UpdateBase::Open(f) if never_function(&sorts::of(&f)) => {
+                let label = "An EXCEPT was applied to a value that is no function".to_owned();
+                return self.fail(FaultCause::EvalError, label, id);
+            }
+            UpdateBase::Open(f) => {
                 let depth = clause.path.len() - keys.len();
                 let kind = self.func_kind_at(st, clause, env, depth);
                 let Some(kind) = kind
@@ -212,10 +401,7 @@ impl<'a> Spec<'a> {
         // a tuple, record or interval function has no such key, so this one lists its domain
         let graph = match (graph, sorts::of(&f)) {
             (Some(GraphKeys::Mixed), Sort::Function { dom, .. })
-                if matches!(
-                    *dom,
-                    Sort::Set(_) | Sort::Model | Sort::Bool | Sort::Tuple(_)
-                ) && self.empty_function(&f) != Some(true) =>
+                if only_listed(&dom) && self.empty_function(&f) != Some(true) =>
             {
                 Some(GraphKeys::Listed)
             }
@@ -249,7 +435,7 @@ impl<'a> Spec<'a> {
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(UpdateBase::Graph(at), clause, rest, env, st, id)?
+                s.except_at(UpdateBase::Open(at), clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };
@@ -264,6 +450,28 @@ impl<'a> Spec<'a> {
                 FaultCause::EvalError,
                 "EXCEPT on a function with integer domain requires an integer key".into(),
                 id,
+            );
+        }
+        if never_a_key(&sorts::of(k), &sorts::of(&f)) {
+            let dom = self.domain(f.clone(), id)?;
+            let empty = self.is_empty_set(&dom, id)?;
+            let refused = |s: &mut Self| {
+                let label = "Attempted to update a function at a key of another kind";
+                s.fail(FaultCause::EvalError, label.into(), id)
+            };
+            return self.cond(
+                empty,
+                |s| match f_kind {
+                    // no form of an empty function fails on an integer
+                    _ if sorts::of(k) == Sort::Int => Ok(f.clone()),
+                    GraphKeys::Listed => Ok(f.clone()),
+                    GraphKeys::Tuple | GraphKeys::Interval => refused(s),
+                    GraphKeys::Mixed | GraphKeys::Record => mixed(
+                        id,
+                        "an EXCEPT whose key's kind depends on the empty function's form".into(),
+                    ),
+                },
+                refused,
             );
         }
         // no form of an empty function has an integer key, and none fails on one: a record has
@@ -281,7 +489,7 @@ impl<'a> Spec<'a> {
                 Sort::Function { dom, .. } => {
                     self.keyed_alike(k, &dom) && self.empty_function(&f) != Some(true)
                 }
-                Sort::Dynamic => sorts::of(k) == Sort::Int && self.has_arena(),
+                Sort::Dynamic => disjoint_value_class(&sorts::of(k)).is_some() && self.has_arena(),
                 Sort::Bottom
                 | Sort::Bool
                 | Sort::Int
@@ -314,7 +522,7 @@ impl<'a> Spec<'a> {
                 }
                 GraphKeys::Mixed | GraphKeys::Tuple | GraphKeys::Interval | GraphKeys::Record => {}
             }
-            let old = ops::except_value::<_, OpError>(self.tree, g, key);
+            let old = ops::except_value::<_, OpError>(&self.told(), g, key);
             return match self.op(old, id)? {
                 Some(at) => update(self, CoreVal::Static(at)),
                 None => Ok(f),
@@ -344,7 +552,7 @@ impl<'a> Spec<'a> {
     /// `[f EXCEPT ![k] = v]` for a key in the domain, every part evaluated
     fn except_one(&mut self, f: CoreVal, k: CoreVal, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(key), CoreVal::Static(nv)) = (&f, &k, &v) {
-            let r = ops::except::<_, OpError>(self.tree, g, key, nv);
+            let r = ops::except::<_, OpError>(&self.told(), g, key, nv);
             return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
@@ -492,5 +700,41 @@ pub(super) fn replaced(old: &Sort, new: &Sort) -> Sort {
     match sorts::join(old, new) {
         joined if sorts::has_dynamic(&joined) => new.clone(),
         joined => joined,
+    }
+}
+
+/// Whether TLC fails on `key` in every form it may hold a function of sort `f` with a key in: a
+/// tuple, a record and a function on an interval each refuse a key of another kind, and a listed
+/// function fails to compare it with the first key
+fn never_a_key(key: &Sort, f: &Sort) -> bool {
+    let keys = match f {
+        Sort::Seq(_) | Sort::Tuple(_) => &Sort::Int,
+        Sort::Record(_) | Sort::Variants(_) => &Sort::Str,
+        Sort::Function { dom, .. } => dom,
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Dynamic => return false,
+    };
+    matches!((disjoint_value_class(key), disjoint_value_class(keys)), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether only a function TLC lists has keys of sort `dom`: those of a tuple and of a function on
+/// an interval are integers, and those of a record are strings
+fn only_listed(dom: &Sort) -> bool {
+    match dom {
+        Sort::Bool
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => true,
+        Sort::Bottom | Sort::Int | Sort::Str | Sort::Symbol | Sort::Dynamic => false,
     }
 }

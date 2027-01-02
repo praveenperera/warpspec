@@ -7,11 +7,13 @@ mod device;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, eyre};
+use warpspec_abi::kernel::metal::{R_STATES, R_WORDS};
 use warpspec_gpu::abi::P_WORDS;
 use warpspec_gpu::distinct_init;
 use warpspec_gpu::error::LiveError;
 use warpspec_gpu::live::{RunParams, Sweep, graph_sizes, run as run_shared};
+use warpspec_lir::admission::{self, Admitted};
 
 use crate::Model;
 use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals};
@@ -20,16 +22,6 @@ use device::{FLAGS, MetalLive, ProdArgs, RecArgs, bytes, kernel_name};
 
 pub use warpspec_gpu::abi::{ERR_EDGES_FULL, ERR_STATES_FULL};
 pub use warpspec_gpu::live::{ProductWalk, Verdict};
-
-/// The recording's control words (msl/live.metal `R_*`)
-const R_STATES: usize = 0;
-const R_EDGES: usize = 1;
-const R_GEN_ALL: usize = 2;
-const R_GEN_IN: usize = 4;
-const R_ERR: usize = 6;
-const R_INV: usize = 7;
-const R_ACT_MIN: usize = 8;
-const R_WORDS: usize = 16;
 
 /// The recording's sizes, from a safety search of the same model
 #[derive(Clone, Copy, Debug)]
@@ -142,16 +134,13 @@ fn check_budget(
     Ok(())
 }
 
-/// Records the state graph of `model` and checks its liveness properties
-pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    warpspec_gpu::checks_pruned(model.meta()).map_err(|e| eyre!("{e}"))?;
+/// Records the state graph of the admitted model and checks its liveness properties
+pub fn run(admitted: Admitted<'_, admission::Live, Model>, opts: &Options) -> Result<Outcome> {
     crate::check_live_slots_log2(opts.slots_log2).map_err(|e| eyre!(e))?;
-    let Some(live) = model.live_meta() else {
-        bail!("the model has no lowered liveness pass");
-    };
-    let w = model.meta().words as u64;
+    let (meta, live) = (admitted.meta(), admitted.tables());
+    let w = meta.words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let (init, kept_id) = distinct_init(model.meta());
+    let (init, kept_id) = distinct_init(meta);
     let n_init = init.len() as u64;
     let sz = match graph_sizes(live, n_init, opts.states, opts.edges, "Metal") {
         Ok(s) => s,
@@ -189,7 +178,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     )?;
 
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.live_source(), model.pipeline_cache())?;
+    let lib = crate::load(&gpu, admitted, ())?;
     let sweeps = Sweep::ALL
         .iter()
         .map(|&s| gpu.kernel(&lib, kernel_name(s)))
@@ -248,7 +237,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             cap_states: sz.cap_states as u32,
             cap_edges: sz.cap_edges as u32,
             n_action: act.len() as u32,
-            deadlock: u32::from(model.meta().check_deadlock),
+            deadlock: u32::from(meta.check_deadlock),
         },
         prod: prod.try_into().map_err(|_| eyre!("seven product arrays"))?,
         pctl: gpu.buffer(P_WORDS * 4, "liveness product control")?,
@@ -281,14 +270,13 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 
     let out = match run_shared(
         &mut adapter,
-        model.meta(),
-        live,
+        admitted.model(),
         RunParams {
             cap_states: sz.cap_states,
             cap_edges: sz.cap_edges,
             n_init: n_init as u32,
             kept_id,
-            deadlock: model.meta().check_deadlock,
+            deadlock: meta.check_deadlock,
             setup_s,
         },
     ) {

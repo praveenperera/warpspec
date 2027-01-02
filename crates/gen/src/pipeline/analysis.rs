@@ -18,6 +18,7 @@
 mod callgraph;
 mod effects;
 mod forms;
+mod held;
 mod infer;
 #[cfg(feature = "fixtures")]
 mod misguess;
@@ -28,8 +29,7 @@ mod shape;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use warpspec_abi::check_order::{Reductions, TemporalGraph};
-use warpspec_sema::evaluation::Entry;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
@@ -40,23 +40,27 @@ pub(super) use self::callgraph::{kept, private_union};
 pub(crate) use self::effects::EffectFacts;
 pub use self::effects::EffectSummary;
 pub(crate) use self::forms::{
-    Assignment, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm,
-    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionForm, ValueForm, VarForms,
-    WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
-    lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
+    AssignedSorts, Assignment, Basis, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given,
+    GraphKeys, IfSets, LazyForm, LazyParts, LazySet, MAX_REPEATS, Origin, SetClass, SetForm,
+    ShapeFrames, SlotSorts, UnionOrder, ValueClass, ValueForm, VarForms, WitnessForms, computed,
+    enumerates_distinct, func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind,
+    over_interval, same_call, scan_target, unwrap_set, value_class,
 };
+pub(crate) use self::held::{HeldFunctions, KeptAs, KeptFunctions};
 pub use self::infer::BoundProof;
-pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
+pub(crate) use self::recursion::{
+    LoopShape, RecursionPlan, RecursionPlans, Shrink, TailCalls, kept_domain,
+};
 use self::search::PreparedPlan;
-pub(super) use self::search::{Capture, Scoped, SearchPlan};
-use self::shape::{Guessed, GuessedShape};
+pub(super) use self::search::{Capture, CaptureSlot, PassedOperator, Scoped, SearchPlan};
+use self::shape::{Guessed, GuessedShape, Seen};
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{
     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
     Row, Shape, Span, joined,
 };
 use crate::pipeline::control::{ControlledError, Polling};
-use crate::pipeline::survey::GpuRefusal;
+use crate::pipeline::survey::{GpuRefusal, RuntimeUse};
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
     BitOp, Bounds, CompileOptions, CompilePlan, CompileTarget, DeclineReason, DeclineRule,
@@ -390,14 +394,14 @@ pub(crate) fn application<'p>(
                 Ok(Application::Walk)
             }
         }
-        // TLC walks `<<A>>_v` as A followed by the test that v changed, in Next as in ENABLED
-        ExprKind::AngleAct(..) => match entry {
+        // TLC walks `<<A>>_v` as A followed by the test that v changed, and `A \cdot B` as B
+        // from each state A reaches, in Next as in ENABLED
+        ExprKind::AngleAct(..) | ExprKind::Compose(..) => match entry {
             Entry::PartialNext | Entry::EnumerateNext => Ok(Application::Walk),
             Entry::Value | Entry::BoundInit | Entry::BoundNext => Ok(Application::Value),
             Entry::Init => Err(DeclineRule::UnsupportedActionEntry.into_reason()),
         },
-        ExprKind::Compose(..) if entry == Entry::PartialNext => Ok(Application::Walk),
-        ExprKind::Compose(..) | ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
+        ExprKind::Temporal(..) => {
             if entry.evaluates_value() {
                 Ok(Application::Value)
             } else {
@@ -409,6 +413,7 @@ pub(crate) fn application<'p>(
         | ExprKind::EvalError(_)
         | ExprKind::Unsupported(_)
         | ExprKind::Var(_)
+        | ExprKind::Fresh(_)
         | ExprKind::Primed(_)
         | ExprKind::Prime(_)
         | ExprKind::Lambda(_)
@@ -446,10 +451,13 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
     pub(super) recursion: RecursionPlans,
+    pub(super) held_functions: HeldFunctions,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
     symmetry: Option<Group>,
+    /// The check reaches an action composition
+    composes: bool,
 }
 
 impl<'i, 's> ProgramFacts<'i, 's> {
@@ -490,10 +498,14 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
-        let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
+        let steps = prepared.steps();
+        let composes = composes(input, &graph);
+        let mut disordered = false;
+        each_reached(input, &graph, &mut |_, e| {
+            disordered = disordered || forms::disorders(input, e);
+        });
         let search = prepared.admit()?;
-        if composition {
+        if composes {
             // A pure operand can be replayed to visit its paths in order. Include
             // effects in actual arguments and captured definitions in this proof.
             if effects.reached().any() {
@@ -502,18 +514,18 @@ impl<'i, 's> ProgramFacts<'i, 's> {
                     why: "effects during action composition".into(),
                 });
             }
-            let checked =
-                !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
-            if stepped && checked {
-                return Err(DeclineRule::ActionCompositionWithOuterChecks.into_reason());
-            }
         }
         let recursion = RecursionPlans::of(input);
-        let (forms, frozen) = forms::variables(input, &recursion, &search);
+        let kept = KeptFunctions::of(input);
+        let (forms, frozen) = forms::variables(input, &recursion, &kept, &search, disordered);
+        let constants = FormScope::new(&forms, &recursion, &kept, FunctionTarget::Reduce);
+        let points = kept.points(input, &steps, &graph, constants);
+        let held_functions = HeldFunctions::new(kept, points);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
             recursion,
+            held_functions,
             forms,
             frozen,
             constrained_sequences,
@@ -521,6 +533,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             compilation,
             search,
             symmetry,
+            composes,
         })
     }
 }
@@ -568,13 +581,12 @@ pub(super) struct LayoutHints<'i> {
     vars: Vec<GuessedShape>,
     /// How each of `vars` was arrived at
     proofs: Vec<BoundProof>,
-    /// Pre-widen shapes observed in the initial exact rounds, preserving concrete integer bounds
-    /// when a growing side is later left open
-    exact_vars: Vec<GuessedShape>,
+    /// What each of `vars` held before it was widened
+    seen: Vec<Seen>,
     /// What the VIEW gives on those states, where the cfg names one
     view: Option<GuessedShape>,
-    /// What the VIEW gives on the states of [`Self::exact_vars`]
-    exact_view: Option<GuessedShape>,
+    /// What the VIEW gives on those values
+    seen_view: Seen,
 }
 
 /// What one variable or the VIEW is laid out for
@@ -599,8 +611,8 @@ impl LayoutHints<'_> {
     pub(super) fn project(mut self, maps: Maps, symbols: bool) -> Projection {
         self.shapes.symbols = symbols;
         let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
-        let mut one = |v: GuessedShape, exact: Option<GuessedShape>, maps: Maps, proof| {
-            let (sort, bounds) = self.shapes.project_with(v, exact, maps);
+        let mut one = |v: GuessedShape, seen: Seen, maps: Maps, proof| {
+            let (sort, bounds) = self.shapes.project_with(v, seen, maps);
             (sort != Sort::Bottom).then_some(Hint {
                 sort,
                 bounds,
@@ -608,7 +620,14 @@ impl LayoutHints<'_> {
             })
         };
         let vars = (self.vars.iter().zip(&self.proofs).enumerate())
-            .map(|(i, (v, proof))| one(*v, self.exact_vars.get(i).copied(), maps, *proof))
+            .map(|(i, (v, proof))| {
+                one(
+                    *v,
+                    self.seen.get(i).copied().unwrap_or(Seen::NOTHING),
+                    maps,
+                    *proof,
+                )
+            })
             .collect();
         // the VIEW is read off the variables' shapes, so it is known no better than the worst
         let worst = (self.proofs.iter().copied())
@@ -619,7 +638,7 @@ impl LayoutHints<'_> {
             })
             .unwrap_or(BoundProof::Settled);
         // a map in a VIEW is one the layout refuses by name
-        let view = (self.view).map(|v| one(v, self.exact_view, Maps::Stored, worst));
+        let view = (self.view).map(|v| one(v, self.seen_view, Maps::Stored, worst));
         Projection {
             vars,
             view,
@@ -688,7 +707,13 @@ fn with_hints<'i, 's>(
     control: Polling<'_>,
 ) -> Result<PipelineFacts<'i, 's>, ControlledError> {
     let input = program.input;
-    let hints = infer::infer(input, &program.search, program.symmetry(), control)?;
+    let hints = infer::infer(
+        input,
+        &program.search,
+        program.symmetry(),
+        program.composes,
+        control,
+    )?;
     Ok(PipelineFacts { program, hints })
 }
 
@@ -701,7 +726,10 @@ pub(super) fn survey<'i, 's>(
     control: Polling<'_>,
 ) -> Result<(PipelineFacts<'i, 's>, Vec<GpuRefusal>), ControlledError> {
     let program = ProgramFacts::read(input, options.into())?;
-    let mut refusals = runtime_operators(&program);
+    let mut refusals: Vec<GpuRefusal> = runtime_operators(&program)
+        .into_iter()
+        .map(GpuRefusal::Runtime)
+        .collect();
     if let Err(reason) = effects(&program)
         && refusals.is_empty()
     {
@@ -710,9 +738,16 @@ pub(super) fn survey<'i, 's>(
     Ok((with_hints(program, control)?, refusals))
 }
 
+/// What [`RuntimeUse::all`] gives
+pub(super) fn runtime_uses(input: &CompilerInput<'_>, options: CompileOptions) -> Vec<RuntimeUse> {
+    ProgramFacts::read(input, options.into())
+        .map(|program| runtime_operators(&program))
+        .unwrap_or_default()
+}
+
 /// Each TLC runtime operator the search may perform an effect with, once with every
 /// definition that calls it
-fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<GpuRefusal> {
+fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<RuntimeUse> {
     let mut found: Vec<(JavaOverride, Vec<OpId>)> = Vec::new();
     let mut visit = |within: OpId, e: &Expr| {
         let ExprKind::Builtin(b, _) = &e.kind else {
@@ -733,7 +768,7 @@ fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<GpuRefusal> {
     }
     found
         .into_iter()
-        .map(|(operator, within)| GpuRefusal::Runtime { operator, within })
+        .map(|(operator, within)| RuntimeUse { operator, within })
         .collect()
 }
 
@@ -807,9 +842,22 @@ fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(),
     Ok(())
 }
 
+/// Whether the search can evaluate again the set a kept function is over. TLC tests a member of an
+/// intersection or difference by its operands, whether it has listed the set or not
+fn startup_bound(input: &CompilerInput<'_>, e: &Expr) -> bool {
+    use BuiltinId as B;
+    match &e.kind {
+        ExprKind::Label(x) => startup_bound(input, x),
+        ExprKind::Builtin(B::Union | B::Intersect | B::SetMinus, sets) => {
+            sets.iter().all(|s| startup_bound(input, s))
+        }
+        _ => startup_constructor(input, e),
+    }
+}
+
 /// Constructors whose source still describes the value startup kept. Leave membership,
-/// enumeration and whole-value demands to their respective specializers. In particular,
-/// never turn a filter with a deferred predicate into an eagerly computed set.
+/// enumeration and whole-value demands to their respective specializers. A filter among them is
+/// one TLC may have listed since, so `SetForm` names no form for it that a later use could end.
 fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
     use BuiltinId as B;
     match &e.kind {
@@ -818,6 +866,10 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
         ExprKind::Call(id, args) if args.is_empty() => {
             return input.program.ops[*id].body.is_bare_literal()
                 || matches!(input.startup.memos.get(id.index()), Some(Some(_)));
+        }
+        // TLC evaluates the bounds once and an entry at each use, as the search does
+        ExprKind::FuncCons(binds, _) => {
+            return binds.iter().all(|b| startup_bound(input, &b.set));
         }
         ExprKind::Label(_)
         | ExprKind::RecordSet(_)
@@ -835,9 +887,13 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
             | B::Minus
             | B::Plus
             | B::Neg
-            | B::Boolean,
+            | B::Boolean
+            | B::Nat
+            | B::IntSet
+            | B::Strings,
             _,
         ) => {}
+        ExprKind::SetFilter(b, _) => return startup_constructor(input, &b.set),
         _ => return false,
     }
     let mut safe = true;
@@ -846,6 +902,7 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
 }
 
 /// A startup slot needs either a canonical value or a pure constructor the search can compile.
+/// The specializer admits the registers, each where the search reads it.
 fn admission(
     input: &CompilerInput<'_>,
     graph: &CallGraph,
@@ -853,13 +910,10 @@ fn admission(
 ) -> Result<(), DeclineReason> {
     let startup = &input.startup;
     let mut consts = std::collections::BTreeSet::new();
-    let mut reads_registers = false;
-    each_reached(input, graph, &mut |_, e| match &e.kind {
-        ExprKind::Const(c) => {
+    each_reached(input, graph, &mut |_, e| {
+        if let ExprKind::Const(c) = &e.kind {
             consts.insert(*c);
         }
-        ExprKind::Builtin(BuiltinId::TlcGet, _) => reads_registers = true,
-        _ => {}
     });
     for c in consts {
         if let Some(Err(err)) = startup.cfg.get(c.index()) {
@@ -874,8 +928,10 @@ fn admission(
             continue;
         }
         if let Some(Some(Err(err))) = startup.memos.get(id.index()) {
-            let replay = matches!(err, AdmissionError::Decline(Decline::Identity(_)))
-                && op.startup.keeps_value()
+            let replay = matches!(
+                err,
+                AdmissionError::Decline(Decline::Identity(_) | Decline::Lazy(_))
+            ) && op.startup.keeps_value()
                 && !op.startup_reads_state
                 && !op.recursive
                 && !effects.op(id).any()
@@ -895,14 +951,6 @@ fn admission(
                 err: err.clone(),
             });
         }
-    }
-    if reads_registers
-        && let Some((key, Err(err))) = startup.registers.iter().find(|(_, v)| v.is_err())
-    {
-        return Err(DeclineReason::StartupAdmission {
-            slot: format!("register {key:?}"),
-            err: err.clone(),
-        });
     }
     Ok(())
 }
@@ -924,14 +972,12 @@ fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
     })
 }
 
-/// The temporal checks startup prepared, none where no graph answers them under the cfg's VIEW
-/// and the permutations in effect
+/// The temporal checks startup prepared, none where the compiled search leaves them out: under
+/// both a VIEW and a SYMMETRY the liveness pass, which walks single states under a SYMMETRY,
+/// would have to tell apart states the VIEW merges
 pub(super) fn temporal_plan<'i, 's>(input: &'i CompilerInput<'s>) -> Option<&'i TemporalPlan<'s>> {
-    let graph = TemporalGraph::select(Reductions {
-        view: input.plan.view.is_some(),
-        permutes: !input.symmetry.is_empty(),
-    });
-    input.temporal.as_ref().filter(|_| graph.is_ok())
+    let merged = input.plan.view.is_some() && input.plan.symmetry.is_some();
+    input.temporal.as_ref().filter(|_| !merged)
 }
 
 /// Whether the compiled search evaluates any PROPERTY, which its liveness tables then state

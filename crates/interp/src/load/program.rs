@@ -8,6 +8,7 @@ use std::sync::Arc;
 use warpspec_sema::hir::{ConstId, Expr, ExprId, ExprKind, Literal, Name, OpId};
 use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
 use warpspec_sema::projection::ViewProjection;
+use warpspec_tlc_value::order::SharedNames;
 
 use super::options::AfterAssigned;
 use super::possible::{PossibleChecks, ProgramCheck};
@@ -128,6 +129,8 @@ pub struct Program {
     pub(crate) source_deps: Arc<SourceDeps>,
     pub(super) frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
+    /// The field names of every result record IOUtils gives, which its class holds in one array
+    pub(crate) exec_names: SharedNames,
     /// The atom of each string the program states, by [`Name`], in this program's interner
     pub(super) atoms: Vec<Atom>,
     /// What the machine keeps of each operator between evaluations, by its id's index
@@ -164,10 +167,19 @@ impl Program {
             source_deps: Arc::default(),
             frozen,
             interner,
+            exec_names: SharedNames::default(),
             atoms,
             caches,
             consts,
         })
+    }
+
+    /// Refuses once an evaluation read what TLC's Java decides by accident: the order of names
+    /// whose relative order is not known, or a value under a name the Java sorted away from it
+    #[inline]
+    pub(crate) fn check_order(&self) -> Result<(), String> {
+        self.interner.check_order()?;
+        self.exec_names.check().map_err(String::from)
     }
 
     /// What this program shares with every machine of the run
@@ -321,8 +333,8 @@ pub struct FrozenProgram {
     /// made any
     pub(crate) interned_at_load: usize,
     pub(crate) check_deadlock: bool,
-    /// The fixed fingerprint table the compiled checker would fill (`--slots`)
-    pub(crate) slots: Option<SlotBound>,
+    /// The distinct states past which the search starts no further level (`--slots`)
+    pub(crate) slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub(crate) after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
@@ -341,8 +353,8 @@ pub struct FrozenProgram {
     pub(crate) sites: Option<sites::Sites>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub(crate) continue_search: Option<warpspec_abi::check_order::ContinueExitPolicy>,
-    /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
-    pub(crate) simulate_mode: bool,
+    /// How the check walks random behaviors, none where it searches
+    pub(crate) walk: Option<crate::WalkKind>,
     /// The bound is set before ASSUMEs because DFID exposes different TLCGet counters
     pub(crate) dfid: Option<std::num::NonZeroU32>,
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
@@ -356,26 +368,6 @@ pub struct FrozenProgram {
     pub(crate) tool_messages: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
-}
-
-/// The `--slots` bound on the distinct states a fixed fingerprint table holds, and what the
-/// compiled checker does once it is full
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SlotBound {
-    pub(crate) max: u64,
-    pub(crate) on_full: OnFull,
-}
-
-/// What a search does with a distinct state past a full fixed table
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OnFull {
-    /// Stops at once: a model with runtime operators, whose later prints and register writes
-    /// would run out of TLC's order, or with a SYMMETRY or VIEW, where a state with no slot may
-    /// stand for one dropped earlier, which TLC never checks
-    Stop,
-    /// Checks the rest of the level in TLC's order, the states with no slot included, so a
-    /// failure there is TLC's first, and stops with `table full` at the level's end
-    EndOfLevel,
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the

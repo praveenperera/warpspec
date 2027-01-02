@@ -26,8 +26,8 @@ pub struct Options {
     pub cycle_search: CycleSearch,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
-    /// Keep at most this many distinct states, as a fixed fingerprint table of this many
-    /// slots does, stopping with [`crate::check::Stop::TableFull`] past it (`--slots`)
+    /// The distinct states a search may keep (`--slots`). One that passes them stops with
+    /// [`crate::check::Stop::TableFull`] at the end of the level it is in
     pub slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub after_assigned: AfterAssigned,
@@ -53,6 +53,8 @@ pub struct Options {
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub dump: Option<crate::diag::DumpOption>,
+    /// Every file the command writes, which loading refuses where one is a file it reads
+    pub outputs: super::Outputs,
     /// The checks the command line adds once the search ends, in its order: counterexample
     /// files to write (`--dump-trace-json`, `--dump-trace-tla`) and TLC's `-postCondition`s
     pub command_checks: Vec<crate::diag::CommandCheck>,
@@ -62,8 +64,8 @@ pub struct Options {
     pub continue_search: bool,
     /// How to group continued failures and choose the exit code
     pub continue_policy: warpspec_abi::check_order::ContinueExitPolicy,
-    /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
-    pub simulate_mode: bool,
+    /// How the check walks random behaviors, none where it searches
+    pub walk: Option<crate::WalkKind>,
     /// Maximum behavior length in states for iterative deepening
     pub dfid: Option<std::num::NonZeroU32>,
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
@@ -127,11 +129,12 @@ impl Default for Options {
             worker_choice: WorkerChoice::default(),
             coverage: false,
             dump: None,
+            outputs: super::Outputs::default(),
             command_checks: Vec::new(),
             view_trace: None,
             continue_search: false,
             continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
-            simulate_mode: false,
+            walk: None,
             dfid: None,
             jvm: warpspec_sema::JvmProperties::default(),
             generate_spec_te: true,

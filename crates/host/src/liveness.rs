@@ -56,18 +56,46 @@ use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
 impl LiveSpill {
-    /// The pass of a standalone driver without `--spill`: spilling under `dir` (the warpspec
-    /// cache's spill directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM`
-    /// bytes, else the budget of a graph that shares memory with no search. `warpspec check`
-    /// settles its graph's in [`crate::Storage::resolve`]
-    pub fn standalone(dir: Option<std::path::PathBuf>) -> Result<Self> {
-        let ram = match std::env::var("WARPSPEC_LIVE_SPILL_RAM") {
-            Ok(v) => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => crate::storage::graph_alone(crate::memory::MemorySnapshot::capture()),
-            Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
-        };
-        Ok(Self { dir: dir.unwrap_or_else(|| crate::storage::spill_dir(None)), ram })
+    /// The pass of a runner started on its own without `--spill`, within the budget its
+    /// environment gives
+    pub fn auto(dir: Option<std::path::PathBuf>) -> Result<Self> {
+        Ok(Self::within(dir, environment_ram()?))
     }
+
+    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
+    /// directory when None) once the graph passes `ram` bytes, else three quarters of the
+    /// memory available when the run began, so a graph too large for this machine goes to disk
+    /// rather than to the OOM killer, which may take other processes with it; no budget where
+    /// the system does not report its available memory
+    pub(crate) fn within(dir: Option<std::path::PathBuf>, ram: Option<u64>) -> Self {
+        let ram = ram.unwrap_or_else(|| crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3));
+        Self { dir: dir.unwrap_or_else(default_spill_root), ram }
+    }
+}
+
+/// The variable that gives the liveness pass's memory budget
+pub(crate) const SPILL_RAM_ENV: &str = "WARPSPEC_LIVE_SPILL_RAM";
+
+/// The budget [`SPILL_RAM_ENV`] gives, none where it is unset or blank
+pub(crate) fn environment_ram() -> Result<Option<u64>> {
+    match std::env::var(SPILL_RAM_ENV) {
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) => crate::spill::parse_bytes(&v).map(Some).map_err(|e| eyre!("{SPILL_RAM_ENV}: {e}")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => bail!("{SPILL_RAM_ENV}: {e}"),
+    }
+}
+
+/// `spill` under the directory `warpspec check` caches in by default: `$WARPSPEC_CACHE_DIR`,
+/// `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on
+/// Windows), as a runner started on its own has no `--cache-dir` to go by. The system temp
+/// directory only when none of these is set, as it may be memory
+pub fn default_spill_root() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = if cfg!(windows) { var("LOCALAPPDATA").map(|d| d.join("warpspec")) } else { var("HOME").map(|d| d.join(".cache").join("warpspec")) };
+    let root = var("WARPSPEC_CACHE_DIR").or_else(|| var("XDG_CACHE_HOME").map(|d| d.join("warpspec"))).or(home).unwrap_or_else(std::env::temp_dir);
+    root.join("spill")
 }
 
 /// What one expansion worker produced: per expanded state its successors, each with its
@@ -623,6 +651,47 @@ impl SafetyTracker {
     }
 }
 
+/// Each check a finite behavior can violate beside the `live.solutions` index TLC steps its
+/// tableau in, so an atom error and a violation come in TLC's order (`LiveCheck.addNextState`)
+pub(crate) fn safety_solutions(live: &crate::generated::LiveMeta) -> Vec<(usize, usize)> {
+    let sol_atoms: Vec<Vec<u32>> = live
+        .solutions
+        .iter()
+        .map(|&(_, _, _, nodes)| {
+            let mut a: Vec<u32> = nodes.iter().flat_map(|n| n.iter().map(|&l| l >> 1)).collect();
+            a.sort_unstable();
+            a.dedup();
+            a
+        })
+        .collect();
+    let mut next_sol = 0usize;
+    let mut found = Vec::new();
+    for (k, _) in live.safety_sinks.iter().enumerate().filter(|&(_, &sink)| sink != u32::MAX) {
+        let (_, nodes, _) = live.checks[k];
+        let mut chk_atoms: Vec<u32> = nodes.iter().flat_map(|(_, ls, _)| ls.iter().map(|&l| l >> 2)).collect();
+        chk_atoms.sort_unstable();
+        chk_atoms.dedup();
+        let is_pure = |si: usize| {
+            let (act, st, ..) = live.solutions[si];
+            act.is_empty() && st.is_empty()
+        };
+        let subset = |si: usize| {
+            !sol_atoms[si].is_empty() && sol_atoms[si].iter().all(|a| chk_atoms.contains(a))
+        };
+        let sol_idx = (next_sol..live.solutions.len())
+            .find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms)
+            .or_else(|| (next_sol..live.solutions.len()).find(|&si| is_pure(si) && subset(si)))
+            .or_else(|| (next_sol..live.solutions.len()).find(|&si| subset(si)))
+            .or_else(|| (0..next_sol).find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms))
+            .or_else(|| (0..next_sol).find(|&si| is_pure(si) && subset(si)))
+            .or_else(|| (0..next_sol).find(|&si| subset(si)))
+            .unwrap_or_else(|| live.solutions.len().saturating_sub(1));
+        next_sol = (sol_idx + 1).min(live.solutions.len());
+        found.push((k, sol_idx));
+    }
+    found
+}
+
 /// Active safety-temporal trackers for a BFS run (empty when the spec has fairness or no
 /// check has an accepting sink). Reads state-atom bits directly from `g.sb` (no unbounded RAM
 /// mirror cache) and shares one generation-order adjacency table across trackers.
@@ -646,46 +715,13 @@ impl SafetyCheckers {
         if !live.has_safety_temporal() {
             return Ok(Self::empty());
         }
-        let mut trackers = Vec::new();
-        // Match each safety-temporal check to its `live.solutions` index in order so
-        // `walk_next_state_solutions` checks atoms and advances trackers per solution,
-        // matching TLC's `LiveCheck.addNextState` loop.
-        let sol_atoms: Vec<Vec<u32>> = live
-            .solutions
-            .iter()
-            .map(|&(_, _, _, nodes)| {
-                let mut a: Vec<u32> = nodes.iter().flat_map(|n| n.iter().map(|&l| l >> 1)).collect();
-                a.sort_unstable();
-                a.dedup();
-                a
+        let trackers = safety_solutions(live)
+            .into_iter()
+            .map(|(check, solution)| {
+                let (property, nodes, _) = live.checks[check];
+                SafetyTracker::new(check, property, solution, nodes, live.safety_sinks[check] as usize)
             })
             .collect();
-        let mut next_sol = 0usize;
-        for (k, &sink) in live.safety_sinks.iter().enumerate() {
-            if sink != u32::MAX {
-                let (property, nodes, _) = live.checks[k];
-                let mut chk_atoms: Vec<u32> = nodes.iter().flat_map(|(_, ls, _)| ls.iter().map(|&l| l >> 2)).collect();
-                chk_atoms.sort_unstable();
-                chk_atoms.dedup();
-                let is_pure = |si: usize| {
-                    let (act, st, ..) = live.solutions[si];
-                    act.is_empty() && st.is_empty()
-                };
-                let subset = |si: usize| {
-                    !sol_atoms[si].is_empty() && sol_atoms[si].iter().all(|a| chk_atoms.contains(a))
-                };
-                let sol_idx = (next_sol..live.solutions.len())
-                    .find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms)
-                    .or_else(|| (next_sol..live.solutions.len()).find(|&si| is_pure(si) && subset(si)))
-                    .or_else(|| (next_sol..live.solutions.len()).find(|&si| subset(si)))
-                    .or_else(|| (0..next_sol).find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms))
-                    .or_else(|| (0..next_sol).find(|&si| is_pure(si) && subset(si)))
-                    .or_else(|| (0..next_sol).find(|&si| subset(si)))
-                    .unwrap_or_else(|| live.solutions.len().saturating_sub(1));
-                next_sol = (sol_idx + 1).min(live.solutions.len());
-                trackers.push(SafetyTracker::new(k, property, sol_idx, nodes, sink as usize));
-            }
-        }
         let mut this = Self { trackers, gen_adj: Vec::new() };
         for &id in &g.init {
             for tr in &mut this.trackers {
@@ -1069,28 +1105,44 @@ fn alias_agrees<P: Spec>(rep: &P::St, s: &P::St) -> bool {
     agrees
 }
 
+/// The concrete states of a walk of views, and the label of each step, up to where the cycle
+/// returned to a state or through its last whole turn
+type Followed<P, L> = std::result::Result<
+    warpspec_tableau::product::ViewWitness<<P as Spec>::St, L>,
+    warpspec_tableau::product::OpenWalk<<P as Spec>::St, L, color_eyre::Report>,
+>;
+
 fn view_error(why: &str) -> color_eyre::Report {
     crate::HostStop::unsupported(format!("liveness under VIEW: {why}")).into()
 }
 
-/// Validate the concrete path before committing its verdict or counting its steps
-fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Result<Lasso<P::St>> {
-    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle);
+/// Follow a walk of views through concrete states as TLC's replay does, until the cycle returns to
+/// a state. Each step is the one `step` makes from a state into the view of the next, checked to
+/// keep the predicates the product read
+fn follow_views<P: Spec, L>(
+    g: &Graph,
+    mut stem: Vec<u32>,
+    mut cycle: Vec<u32>,
+    step: impl Fn(&P::St, &P::St) -> Result<Option<(L, P::St)>>,
+) -> Followed<P, L> {
+    let back = cycle[0];
+    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle, back);
     let graph = g.view(P::meta());
     let initial = g.state::<P>(stem.first().copied().unwrap_or(cycle[0]));
     let refuse = |why: &str| color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under VIEW: replay {why}")));
-    let witness = warpspec_tableau::product::replay_view(
+    warpspec_tableau::product::replay_view(
         &stem, &cycle, initial, |s, t| s.as_ref() == t.as_ref(),
-        |s, to| trace::lasso_step::<P>(s, &g.state::<P>(to)).ok_or_else(|| refuse("has no concrete successor in the next view")),
+        |s, to| step(s, &g.state::<P>(to))?.ok_or_else(|| refuse("has no concrete successor in the next view")),
         |from, to, s, t| {
             if !alias_agrees::<P>(&g.state::<P>(from), s) {
                 return Err(refuse("changes a temporal predicate"));
             }
-            let n = P::meta().live.step_atoms;
+            let live = &P::meta().live;
+            let n = live.step_atoms;
             let mut bits = vec![0; n.div_ceil(64).max(1)];
             let mut arrival = vec![0; P::meta().live.state_atoms.div_ceil(64).max(1)];
             let was = crate::rt::mute(crate::rt::Mute::All);
-            let err = P::live_step(s, t, from != to, &mut bits);
+            let err = P::live_step(s, t, false, &mut bits);
             let failed = graph.dbw > 0 && P::live_tableau(t, &mut arrival) != 0;
             crate::rt::mute(was);
             if err != 0 || failed {
@@ -1100,17 +1152,15 @@ fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> R
                 if graph.tableau.iter().any(|&k| graph.reached_bit(e, k) != (arrival[k as usize / 64] >> (k % 64) & 1 != 0)) {
                     return Err(refuse("changes a tableau predicate"));
                 }
-                if (0..n).any(|k| graph.step_bit(e, k as u32) != (bits[k / 64] >> (k % 64) & 1 != 0)) {
+                // the search settled each step's `[][A]_v` conjuncts, which no cycle turns on
+                if (0..n).any(|k| live.temporal_reads_step(k as u32) && graph.step_bit(e, k as u32) != (bits[k / 64] >> (k % 64) & 1 != 0)) {
                     return Err(refuse("changes a temporal action or fairness predicate"));
                 }
             }
             Ok(())
         },
         || refuse("did not close a concrete cycle in 64 trips"),
-    )?;
-    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
-    let cycle = states.split_off(witness.first);
-    Lasso::new(states, cycle)
+    )
 }
 
 impl Graph {
@@ -1469,10 +1519,10 @@ fn search<P: Spec>(
     tot: &mut Totals,
     mem: &Mem,
 ) -> Result<Value> {
-    use warpspec_abi::check_order::TemporalGraph;
+    use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
     let m = P::meta();
-    if m.live.checks.is_empty() || m.temporal_graph()
-        .map_err(|why| crate::HostStop::unsupported(why.to_string()))? == TemporalGraph::Direct {
+    if m.live.checks.is_empty() || TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view)
+        .map_err(crate::HostStop::unsupported)? == TemporalGraph::Direct {
         return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
     }
     // a cycle of orbits can satisfy fairness without a corresponding behavior, so the
@@ -2137,7 +2187,10 @@ fn explore<P: Spec>(
                         c.0
                     )).into());
                 }
-                replay_view::<P>(&g, stem, cycle)?
+                let witness = follow_views::<P, _>(&g, stem, cycle, |s, t| Ok(trace::lasso_step::<P>(s, t))).map_err(|walk| walk.why)?;
+                let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
+                let cycle = states.split_off(witness.first);
+                Lasso::new(states, cycle)?
             } else {
                 Lasso::new(at(stem), at(cycle))?
             };

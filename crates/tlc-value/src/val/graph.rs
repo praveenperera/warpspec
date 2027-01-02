@@ -40,7 +40,7 @@ impl Value {
             };
             return Err(Fault::eval(format!(
                 "Attempted to compare {detail}\n{}.",
-                crate::formats::ppr(&key.to_tla_string(b)?)
+                crate::formats::ppr(&key.argument_text(b)?)
             )));
         }
         Ok(())
@@ -61,17 +61,19 @@ impl Value {
             Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
                 budget.items_from(xs.len(), (1..=xs.len() as i64).map(Value::Int))?,
             )),
-            Value::Rec(fs, _) => Ok(Value::set_sorted(
-                budget.items_from(fs.len(), fs.iter().map(|(a, _)| Value::Str(a.clone())))?,
-            )),
-            Value::Fun(kv, Dom::Interval) => match (kv.first(), kv.last()) {
+            // the names alone, which are right whatever values they stand beside
+            Value::Rec(fs, _) => Ok(Value::set_sorted(budget.items_from(
+                fs.stored().len(),
+                fs.stored().iter().map(|(a, _)| Value::Str(a.clone())),
+            )?)),
+            Value::Fun(kv, Dom::Interval) => match (kv.stored().first(), kv.stored().last()) {
                 (Some((Value::Int(a), _)), Some((Value::Int(b), _))) => {
                     Ok(Value::Lazy(LazySet::new(Lazy::Interval(*a, *b))))
                 }
                 _ => unreachable!("a function on an interval has integer keys"),
             },
             Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
-                budget.items_from(kv.len(), kv.iter().map(|(k, _)| k.clone()))?,
+                budget.items_from(kv.len(), kv.stored().iter().map(|(k, _)| k.clone()))?,
             )),
             Value::LazyFun(id) => budget.lazy_eval()?.fun_domain(*id),
             v => Err(Fault::eval(format!(
@@ -116,14 +118,26 @@ impl Value {
         }
     }
 
-    /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
+    /// [`Self::apply`] where TLC puts a new value in place of `f[k]` without reading it
+    pub fn apply_unread(&self, k: &Value, budget: Budget<'_>) -> R<Option<Value>> {
+        match self {
+            Value::Rec(fs, _) => {
+                let slot = self.select_slot(k, budget)?;
+                Ok(slot.map(|i| fs.stored()[i].1.clone()))
+            }
+            _ => self.apply(k, budget),
+        }
+    }
+
+    /// `f[k]`, a [`Value::Misread`] where TLC reads another field's value, or None when `k` is
+    /// not in the domain; an error where TLC cannot compare `k`
     /// with the domain's members
     pub fn apply(&self, k: &Value, budget: Budget<'_>) -> R<Option<Value>> {
         Ok(match self {
             Value::LazyFun(id) => return budget.lazy_eval()?.fun_select(*id, k),
-            Value::Seq(xs, _) => self.select_slot(k, budget)?.map(|i| xs[i].clone()),
-            Value::Rec(fs, _) => self.select_slot(k, budget)?.map(|i| fs[i].1.clone()),
-            Value::Fun(kv, _) => kv.lookup_slot(k, budget)?.map(|i| kv[i].1.clone()),
+            Value::Seq(xs, _) => self.select_slot(k, budget)?.map(|i| xs.stored()[i].clone()),
+            Value::Rec(fs, _) => self.select_slot(k, budget)?.map(|i| fs.field(i)),
+            Value::Fun(kv, _) => kv.lookup_slot(k, budget)?.map(|i| kv.stored()[i].1.clone()),
             _ => return self.select_slot(k, budget).map(|_| None),
         })
     }

@@ -10,17 +10,18 @@
 pub(crate) mod split;
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::check::NonBooleanInit;
 use crate::constraints::Asked;
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{Held, ValueSource};
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    ActionApplication, AssignmentWalk, Binding, Callback, Closure, Control, Ctx, Defer, Elements,
-    Env, LetFrom, Machine, MemberSources, Members, St, let_frame, lookup, push,
+    ActionApplication, AssignmentWalk, Binding, Callback, Closure, Control, Ctx, Defer, Drawn,
+    Elements, Env, LetFrom, Machine, Members, St, let_frame, lookup, push,
 };
 use crate::list::List;
 use crate::load::InitNode;
@@ -75,6 +76,21 @@ impl Deref for Act {
     }
 }
 
+impl Called {
+    /// The call a state graph labels its edges with, `Send(r1,r2)`, its arguments with no
+    /// space between them as TLC writes them there
+    pub fn graph_label(&self) -> String {
+        match &self.args {
+            None => self.name.to_string(),
+            Some(LabelArgs::Values(xs)) => {
+                let args: Vec<String> = xs.iter().map(ToString::to_string).collect();
+                format!("{}({})", self.name, args.join(","))
+            }
+            Some(LabelArgs::WithOperator(s)) => format!("{}({s})", self.name),
+        }
+    }
+}
+
 impl Label {
     pub fn new(called: Called) -> Self {
         Self(Rc::new(called))
@@ -112,19 +128,6 @@ impl Act {
     /// Which of TLC's actions this is, among those Next splits into
     pub fn split(&self) -> u64 {
         self.split
-    }
-
-    /// The call a state graph labels its edges with, `Send(r1,r2)`, its arguments with no
-    /// space between them as TLC writes them there
-    pub fn graph_label(&self) -> String {
-        match &self.args {
-            None => self.name.to_string(),
-            Some(LabelArgs::Values(xs)) => {
-                let args: Vec<String> = xs.iter().map(ToString::to_string).collect();
-                format!("{}({})", self.name, args.join(","))
-            }
-            Some(LabelArgs::WithOperator(s)) => format!("{}({s})", self.name),
-        }
     }
 
     /// The label a successor from this action is traced under
@@ -434,6 +437,20 @@ pub(crate) fn enumerate_named<'p>(
     enumerate_counting(m, s, next, sink, &Cell::new(0))
 }
 
+/// [`enumerate_named`] from TLC's action `first` on. An error comes with the index of the
+/// action it was raised in
+pub(crate) fn enumerate_from(
+    m: &Machine<'_>,
+    s: &[Value],
+    next: &mut Vec<Option<Value>>,
+    sink: &mut Sink<'_>,
+    first: usize,
+) -> Result<u64, (usize, NextFault)> {
+    let at = Cell::new(first);
+    enumerate_actions(m, s, next, sink, Actions::From(&at), &Cell::new(0))
+        .map_err(|e| (at.get(), e))
+}
+
 /// [`enumerate_named`], with the intermediate states counted so far in `composed`: all of a
 /// composition's before its first successor, so the sink reads how many TLC has generated where
 /// the search stops
@@ -444,7 +461,7 @@ pub(crate) fn enumerate_counting(
     sink: &mut Sink<'_>,
     composed: &Cell<u64>,
 ) -> Result<u64, NextFault> {
-    enumerate_actions(m, s, next, sink, None, composed)
+    enumerate_actions(m, s, next, sink, Actions::All, composed)
 }
 
 /// Collect one StateVec before ModelChecker.doNext starts checking it
@@ -461,7 +478,7 @@ pub(crate) fn diagnostic_action(
         s,
         next,
         &mut Sink::Recovery(&boundary, emit),
-        Some(index),
+        Actions::One(index),
         &Cell::new(0),
     )
 }
@@ -476,7 +493,15 @@ pub(crate) fn action_states(
     index: usize,
     sink: &mut Sink<'_>,
 ) -> Result<u64, NextFault> {
-    enumerate_actions(m, s, next, sink, Some(index), &Cell::new(0))
+    enumerate_actions(m, s, next, sink, Actions::One(index), &Cell::new(0))
+}
+
+/// Which of the actions Next splits into an enumeration runs
+enum Actions<'a> {
+    All,
+    One(usize),
+    /// From this one on, left at the one that runs
+    From(&'a Cell<usize>),
 }
 
 fn enumerate_actions(
@@ -484,12 +509,13 @@ fn enumerate_actions(
     s: &[Value],
     next: &mut Vec<Option<Value>>,
     sink: &mut Sink<'_>,
-    index: Option<usize>,
+    actions: Actions<'_>,
     composed: &Cell<u64>,
 ) -> Result<u64, NextFault> {
     composed.set(0);
     // only the search's own enumeration asks the CONSTRAINT as it builds a successor
-    let batched = matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || index.is_some();
+    let batched =
+        matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || matches!(actions, Actions::One(_));
     let mut e = Enum {
         m,
         s: St::Full(s),
@@ -514,10 +540,18 @@ fn enumerate_actions(
             split::SplitFailure::Refused(f) => f,
             split::SplitFailure::Startup(m) => Fault::unsupported(m),
         })
-        .and_then(|actions| {
+        .and_then(|all| {
             s.iter().try_for_each(|v| m.clear_sources(v))?;
-            let selected = index.map_or(actions, |i| &actions[i..=i]);
-            for action in selected {
+            let selected = match actions {
+                Actions::All => 0..all.len(),
+                Actions::One(i) => i..i + 1,
+                Actions::From(at) => at.get()..all.len(),
+            };
+            for i in selected {
+                if let Actions::From(at) = actions {
+                    at.set(i);
+                }
+                let action = &all[i];
                 if !e.go(action.pred, &action.env, None, &action.act)? {
                     break;
                 }
@@ -604,6 +638,51 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
             extra_generated: 0,
             in_compose: false,
         }),
+    }
+}
+
+/// Whether Init may reject a candidate whose variables all have a value, or cannot be told not
+/// to without walking it: it takes a conjunct after the last variable got its value
+pub(crate) fn init_may_reject(prog: &crate::load::Program, init: &Expr) -> bool {
+    let mut bound = BTreeSet::new();
+    binds(prog, init, &mut bound, 64).is_none()
+}
+
+/// Adds the variables `e` gives a value to `bound`, or None where it may be taken with all of
+/// them bound already or is of a form that is not followed
+fn binds(
+    prog: &crate::load::Program,
+    e: &Expr,
+    bound: &mut BTreeSet<u32>,
+    depth: u32,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    if bound.len() >= prog.hir.vars.len() {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::And(xs) => xs.iter().try_for_each(|x| binds(prog, x, bound, depth)),
+        ExprKind::Or(xs) => {
+            let (first, rest) = xs.split_first()?;
+            let before = bound.clone();
+            binds(prog, first, bound, depth)?;
+            rest.iter().try_for_each(|x| {
+                let mut other = before.clone();
+                binds(prog, x, &mut other, depth)?;
+                (other == *bound).then_some(())
+            })
+        }
+        ExprKind::Quant(false, _, body) | ExprKind::Label(body) => binds(prog, body, bound, depth),
+        ExprKind::Call(id, _) => binds(prog, &prog.hir.ops[*id].body, bound, depth),
+        ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) => match &lhs.kind {
+            ExprKind::Var(v) => {
+                bound.insert(v.slot());
+                Some(())
+            }
+            _ => None,
+        },
+        ExprKind::Neq(..) | ExprKind::NotIn(..) | ExprKind::Not(..) => Some(()),
+        _ => None,
     }
 }
 
@@ -720,19 +799,19 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         &mut self,
         i: u32,
         walk: AssignmentWalk<'p>,
-        sources: &MemberSources,
+        drawn: &Drawn,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
         let ms = match walk {
             AssignmentWalk::Members(ms) => ms,
             AssignmentWalk::OnDemand(elements) => {
-                return self.assign_on_demand(i, elements, sources, k, act);
+                return self.assign_on_demand(i, elements, drawn, k, act);
             }
         };
         // only Init's first choice is split, which every thread reaches the same way
         match self.fork.take() {
-            None => self.assign_from(i, (&ms, sources), 0, k, act),
+            None => self.assign_from(i, (&ms, drawn), 0, k, act),
             Some(Fork::Fan(fan)) => self.fan_out(fan, i, &ms, k, act),
             Some(Fork::Take(_)) => Err(Fault::Internal(
                 "a worker evaluated the set of Init's first choice".into(),
@@ -746,7 +825,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         &mut self,
         i: u32,
         mut elements: Elements<'p>,
-        sources: &MemberSources,
+        drawn: &Drawn,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
@@ -756,8 +835,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             ));
         }
         while let Some(x) = self.m.next_element(&mut elements)? {
-            let source = self.m.member_source(sources, &x);
-            if !self.assign(i, x, source, k, act)? {
+            let held = self.m.held_member(drawn, &x);
+            if !self.assign(i, x, held, k, act)? {
                 return Ok(false);
             }
         }
@@ -776,7 +855,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         };
         self.skipping = false;
         while let Some(x) = feed.next()? {
-            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
+            if !self.assign(i, x, Held::from(ValueSource::Unknown), k, act)? {
                 break;
             }
         }
@@ -790,7 +869,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     fn assign_from(
         &mut self,
         i: u32,
-        (ms, sources): (&Members, &MemberSources),
+        (ms, drawn): (&Members, &Drawn),
         from: u128,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
@@ -798,8 +877,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         // each member is made as it is assigned, so a limit stops the walk
         for j in from..ms.len() {
             let x = self.m.next_member(ms, j)?;
-            let source = self.m.member_source(sources, &x);
-            if !self.assign(i, x, source, k, act)? {
+            let held = self.m.held_member(drawn, &x);
+            if !self.assign(i, x, held, k, act)? {
                 return Ok(false);
             }
         }
@@ -822,7 +901,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let mut j = 0;
         while j < n && !fan.wants(n, j) {
             let x = self.m.next_member(ms, j)?;
-            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
+            if !self.assign(i, x, Held::from(ValueSource::Unknown), k, act)? {
                 return Ok(false);
             }
             j += 1;
@@ -835,13 +914,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 .map_while(|at| ms.get(at, self.m.budget()).ok())
                 .collect();
             if members.is_empty() {
-                return self.assign_from(
-                    i,
-                    (ms, &MemberSources::All(ValueSource::Unknown)),
-                    j,
-                    k,
-                    act,
-                );
+                return self.assign_from(i, (ms, &Drawn::UNKNOWN), j, k, act);
             }
             let window = fan.window(members)?;
             // a window that finished no member and hands none back would never end
@@ -852,13 +925,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     j += 1;
                 }
-                return self.assign_from(
-                    i,
-                    (ms, &MemberSources::All(ValueSource::Unknown)),
-                    j,
-                    k,
-                    act,
-                );
+                return self.assign_from(i, (ms, &Drawn::UNKNOWN), j, k, act);
             }
             for states in window.done {
                 if !self.emit_fanned(fan, states, act)? {
@@ -1013,10 +1080,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return Err(Fault::eval(message));
         }
         if value.as_bool()? {
-            self.proceed(k, act)
-        } else {
-            Ok(true)
+            return self.proceed(k, act);
         }
+        if self.walk == Walk::Init
+            && self.walk.entry(self.next, Option::is_some) == Entry::BoundInit
+        {
+            self.m.output.regenerated.reject();
+        }
+        Ok(true)
     }
 
     /// Decides the instance `x` of a `\A` where that takes a guard alone, so a quantifier over
@@ -1144,16 +1215,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         self.m.in_callback(self.callback, || emit(t, act, known))
     }
 
-    /// Assigns `x'` to `v` for the rest of the conjuncts, a value from `source`
+    /// Assigns `x'` to `v` for the rest of the conjuncts, a value of which `held` tells
     fn assign(
         &mut self,
         i: u32,
         v: Value,
-        source: ValueSource,
+        held: Held,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let held = self.m.hold_source(i as usize, source);
+        let held = self.m.hold_source(i as usize, held);
         self.next[i as usize] = Some(v);
         let asked = self.ask();
         let r = self.proceed(k, act);
@@ -1361,12 +1432,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::Eq(lhs, rhs) => {
                 if let Some(i) = self.target(lhs, env)? {
-                    let (v, source) = {
+                    let (v, held) = {
                         let cx = self.cx();
                         let v = self.m.eval(rhs, env, &cx)?;
-                        (v, self.m.built_by(rhs, env, &cx))
+                        let source = self.m.built_by(rhs, env, &cx);
+                        let made = self.m.made(rhs, env, &cx);
+                        (v, Held { source, made })
                     };
-                    return self.assign(i, v, source, k, act);
+                    return self.assign(i, v, held, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1375,14 +1448,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     if self.take_members(i, k, act)? {
                         return Ok(false);
                     }
-                    let (s, source, sources) = {
+                    let (s, source, drawn) = {
                         let cx = self.cx();
                         let s = self.m.eval(set, env, &cx)?;
                         let source = self.m.receiver(set, &s, env, &cx);
-                        (s, source, self.m.member_sources(set, env, &cx))
+                        (s, source, self.m.drawn_from(set, env, &cx))
                     };
                     let members = self.m.assignment_walk(set, &s, source)?;
-                    return self.assign_each(i, members, &sources, k, act);
+                    return self.assign_each(i, members, &drawn, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1405,8 +1478,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     None => {
                         let members = self.m.assignment_walk(e, &subsets, source)?;
                         // `SubsetValue` makes each subset as it lists it
-                        let sources = MemberSources::All(ValueSource::Unsourced);
-                        self.assign_each(i, members, &sources, k, act)
+                        let drawn = self.m.drawn_subsets(set, env, &self.cx());
+                        self.assign_each(i, members, &drawn, k, act)
                     }
                     Some(x) => {
                         let inside = self.m.member_in(&x, &subsets, source)?;
@@ -1603,6 +1676,15 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                 }
             }
+            // Tool.getNextStates looks the variable up, so one the first action of a composition
+            // left unassigned stays so. Tool.enabled evaluates it instead
+            &Part::Variable(i)
+                if !self.sink.witness()
+                    && self.next[i.index()].is_none()
+                    && matches!(self.s, St::Partial(s) if s[i.index()].is_none()) =>
+            {
+                self.unchanged(more, k, act)
+            }
             &Part::Variable(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
@@ -1612,7 +1694,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 match &self.next[i.index()] {
                     None => {
                         // the state the step leaves holds the value, with no source
-                        let held = self.m.hold_source(i.index(), ValueSource::Unsourced);
+                        let held = Held::from(ValueSource::Unsourced);
+                        let held = self.m.hold_source(i.index(), held);
                         self.next[i.index()] = Some(now);
                         let asked = self.ask();
                         let r = self.unchanged(more, k, act);

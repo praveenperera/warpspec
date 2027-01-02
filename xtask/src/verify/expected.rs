@@ -39,11 +39,16 @@ pub enum TlcBug {
     SimulationInitialProperty,
     /// A `SYMMETRY` set member that is not a permutation merges states and hides violations
     NonPermutationSymmetry,
+    /// TLC follows an instance's substitution out of an `ENABLED` over an action composition and
+    /// assigns two variables as one
+    InstanceComposition,
+    /// TLC identifies the variables of an `ENABLED`'s witness by their names alone
+    EnabledVariableNames,
 }
 
 impl TlcBug {
     /// Every documented class
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::SymmetryLiveness,
         Self::LazyExcept,
         Self::UnicodeFingerprint,
@@ -51,6 +56,8 @@ impl TlcBug {
         Self::ViewLiveness,
         Self::SimulationInitialProperty,
         Self::NonPermutationSymmetry,
+        Self::InstanceComposition,
+        Self::EnabledVariableNames,
     ];
 
     /// The class's name in a baseline row
@@ -86,8 +93,9 @@ pub enum BugSource {
 pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
     use BugSource::{IntegrationTest, RegressManifest, TlcSuiteBaseline};
     use TlcBug::{
-        LazyExcept, NonPermutationSymmetry, SimulationInitialProperty, SymmetryLiveness,
-        TemporalDnfLimit, UnicodeFingerprint, ViewLiveness,
+        EnabledVariableNames, InstanceComposition, LazyExcept, NonPermutationSymmetry,
+        SimulationInitialProperty, SymmetryLiveness, TemporalDnfLimit, UnicodeFingerprint,
+        ViewLiveness,
     };
     &[
         ("ViewAtomsBranch", IntegrationTest, ViewLiveness),
@@ -97,7 +105,9 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             IntegrationTest,
             ViewLiveness,
         ),
-        ("MCDistributedReplicatedLog", IntegrationTest, ViewLiveness),
+        ("CappedLogs", IntegrationTest, ViewLiveness),
+        ("CappedCount", IntegrationTest, ViewLiveness),
+        ("CrossedPath", IntegrationTest, ViewLiveness),
         (
             "specs/regress/SymEdges.cfg",
             RegressManifest,
@@ -114,6 +124,10 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             SymmetryLiveness,
         ),
         ("symmetry/NQ/MC", TlcSuiteBaseline, SymmetryLiveness),
+        ("BackNever", IntegrationTest, SymmetryLiveness),
+        ("BackUnmet", IntegrationTest, SymmetryLiveness),
+        ("MissedPath", IntegrationTest, SymmetryLiveness),
+        ("SpuriousPath", IntegrationTest, SymmetryLiveness),
         ("NotPerm", IntegrationTest, NonPermutationSymmetry),
         ("Github1515Enabled", TlcSuiteBaseline, LazyExcept),
         ("Github1515Initial", TlcSuiteBaseline, LazyExcept),
@@ -185,6 +199,16 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             "PropertiesInitial",
             IntegrationTest,
             SimulationInitialProperty,
+        ),
+        (
+            "a_composition_an_instance_states_keeps_its_variables_apart",
+            IntegrationTest,
+            InstanceComposition,
+        ),
+        (
+            "a_variable_passed_in_is_not_the_instance_variable_of_its_name",
+            IntegrationTest,
+            EnabledVariableNames,
         ),
     ]
 };

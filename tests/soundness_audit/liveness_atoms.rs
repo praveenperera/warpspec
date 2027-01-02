@@ -71,9 +71,6 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{property} {b} {extra:?}: {v}");
-                if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
@@ -430,6 +427,10 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{cfg} {b} {extra:?}: {v}");
+                // the interpreter answers the passing and violated cfgs of a cold check itself
+                if b == AUTO_COLD && !matches!(want, Enabled::Error(..)) {
+                    assert_eq!(v["tier0"]["outcome"], "checked", "{at}");
+                }
                 match want {
                     Enabled::Ok(d, g, depth) => {
                         assert_eq!(out.status.code(), Some(0), "{at}");
@@ -544,10 +545,6 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                let composed = name == "CdotMaskedError";
-                if left_to_interpreter(&at, (b, extra), composed, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
@@ -1689,8 +1686,9 @@ P == [][IF n = 0 THEN Q ELSE ~Q]_n
             ]);
             let v = json(&out);
             let at = format!("{} {b}: {v}", c.name);
-            let composed = c.name.contains("Cdot");
-            if left_to_interpreter(&at, (b, &[]), composed, out.status.code(), &v) {
+            // no compiler takes an action passed to the definition that states a property
+            let passed = c.name == "StepCdotLetGuard";
+            if left_to_interpreter(&at, (b, &[]), passed, out.status.code(), &v) {
                 continue;
             }
             assert_eq!(out.status.code(), Some(c.exit), "{at}");

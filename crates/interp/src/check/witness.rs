@@ -5,13 +5,16 @@ pub(super) mod claim;
 pub(super) mod claimed;
 pub(super) mod cursor;
 pub(super) mod path;
+mod steps;
 pub(super) mod words;
 
 use std::fmt;
 use std::ops::Deref;
 
 use warpspec_abi::RaisedKind;
+use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::Admission;
+use warpspec_abi::wire::graph::GraphTotals;
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -23,6 +26,7 @@ use crate::value::Value;
 
 use crate::check::failure::Failure;
 use crate::check::initial::InitAtomError;
+use crate::check::liveness_step::SecondError;
 use crate::check::search::Search;
 use crate::check::verdict::{CheckRaised, Verdict};
 pub(super) use claimed::{ReplayDepth, SearchTotals};
@@ -58,6 +62,10 @@ pub(crate) enum WitnessMismatch {
         actual: u64,
     },
     SeenStateMissing,
+    GraphTotalsMismatch {
+        logged: GraphTotals,
+        totals: ClosingTotals,
+    },
     EmptyExpansionHistory,
     UnsupportedSearchExit,
     ClosingTotalsUnavailable,
@@ -261,6 +269,10 @@ pub(crate) enum WitnessMismatch {
     InvalidCycleClose {
         close_to: u64,
     },
+    CycleWithoutViewTurns,
+    CycleTurnLeavesView {
+        step: usize,
+    },
     CycleDistinctOverflow {
         nodes: usize,
         distinct: u64,
@@ -383,6 +395,10 @@ impl fmt::Display for WitnessMismatch {
             Self::SeenStateMissing => {
                 write!(f, "reached state missing from supplied seen set")
             }
+            Self::GraphTotalsMismatch { logged, totals } => write!(
+                f,
+                "the state graph's log adds up to {logged:?}, the search to {totals:?}"
+            ),
             Self::EmptyExpansionHistory => write!(f, "expansion history has no rows"),
             Self::UnsupportedSearchExit => write!(f, "unsupported search exit variant"),
             Self::ClosingTotalsUnavailable => write!(f, "closing totals unavailable"),
@@ -682,6 +698,15 @@ impl fmt::Display for WitnessMismatch {
             Self::InvalidCycleClose { close_to } => {
                 write!(f, "cycle close index {close_to} out of index range")
             }
+            Self::CycleWithoutViewTurns => {
+                write!(
+                    f,
+                    "a cycle claim must give its turns under a VIEW, and only there"
+                )
+            }
+            Self::CycleTurnLeavesView { step } => {
+                write!(f, "a turn of the cycle ends in another view at step {step}")
+            }
             Self::CycleDistinctOverflow { nodes, distinct } => write!(
                 f,
                 "cycle distinct states {nodes} exceed claimed distinct count {distinct}"
@@ -911,6 +936,9 @@ pub(super) trait Evidence: Sized {
         error: &Fault,
     ) -> R<()>;
 
+    /// Notes the `error` that listing a value of the next successor for its fingerprint raised
+    fn failed_fingerprint(&mut self, error: &Fault) -> R<()>;
+
     /// Check a constraint error on the initial candidate before admission
     fn failed_constraint(
         &mut self,
@@ -936,12 +964,7 @@ pub(super) trait Evidence: Sized {
 
     /// How the claimed search's liveness step on `from` ended after a failure stopped its
     /// expansion
-    fn stopped_step<'p>(
-        &self,
-        m: &Machine<'p>,
-        plan: &Plan<'p>,
-        from: &List<Value>,
-    ) -> R<Expansion>;
+    fn stopped_step<'p>(s: &Search<'_, 'p, Self>, plan: &Plan<'p>, from: u32) -> R<SecondError>;
 
     /// Checks the temporal predicate that raised on an initial state, where Init's first pass
     /// stops before the state's own checks
@@ -1026,6 +1049,11 @@ impl Evidence for Live {
         Ok(())
     }
 
+    #[inline]
+    fn failed_fingerprint(&mut self, _: &Fault) -> R<()> {
+        Ok(())
+    }
+
     fn failed_constraint(
         &mut self,
         _: &Machine<'_>,
@@ -1056,7 +1084,7 @@ impl Evidence for Live {
         Ok(None)
     }
 
-    fn stopped_step<'p>(&self, _: &Machine<'p>, _: &Plan<'p>, _: &List<Value>) -> R<Expansion> {
+    fn stopped_step<'p>(_: &Search<'_, 'p, Self>, _: &Plan<'p>, _: u32) -> R<SecondError> {
         // only a claimed search leaves its liveness step to the evidence
         Err(WitnessMismatch::LiveStoppedStep.into_fault())
     }

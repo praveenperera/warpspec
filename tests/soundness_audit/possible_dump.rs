@@ -170,3 +170,51 @@ fn possible_prints_land_between_startup_and_the_alias() {
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{b}: {v}");
     }
 }
+
+/// TLC (2026.11.28, 1 worker, `-fp 0`) evaluates the predicate again as it expands the state a
+/// liveness check raised on a second time, which only adds to the predicate's count. It exits
+/// 14 on the Assert and 255 on the division, at the third state and after the trace to the
+/// second. Where the spec writes a register itself, warpspec cannot tell the count from it
+#[test]
+fn a_liveness_error_beside_a_possible_is_tlcs() {
+    let text = "---- MODULE PossibleRaise ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\n\
+                Next == x < 3 /\\ x' = x + 1\nSeen == x = 2\nStep == x = 1 /\\ x' = 2\n\
+                Asserts == <>(Assert(x # 2, \"bad\"))\nDivides == <>(1 \\div (x - 2) = 7)\n\
+                Writes == TLCSet(1, x)\n====\n";
+    let (asserts, divides) = (
+        Some((14, "liveness_assert")),
+        Some((255, "liveness_evaluation")),
+    );
+    for (names, want) in [
+        ("_POSSIBLE Seen\nPROPERTY Asserts", asserts),
+        ("_POSSIBLE Step\nPROPERTY Asserts", asserts),
+        ("_POSSIBLE Seen\n_POSSIBLE Step\nPROPERTY Divides", divides),
+        ("_POSSIBLE Seen\nCONSTRAINT Writes\nPROPERTY Asserts", None),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            "PossibleRaise",
+            text,
+            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{names}\n"),
+        );
+        for b in BACKENDS.iter().copied().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, b, &[]);
+            let Some((exit, kind)) = want else {
+                assert!(declined(code, &v, &json!([])), "{names} {b}: {v}");
+                continue;
+            };
+            if b != AUTO_COLD && b != "interp" && declined(code, &v, &json!([])) {
+                continue;
+            }
+            assert_eq!(code, Some(exit), "{names} {b}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{names} {b}: {v}");
+            let totals = ["generated", "distinct", "depth"].map(|n| v["stopped_bfs"][n].as_u64());
+            assert_eq!(totals, [Some(3); 3], "{names} {b}: {v}");
+            let trace = v["trace"].as_array().expect("the trace").iter();
+            let xs: Vec<_> = trace.map(|s| s["vars"]["x"].clone()).collect();
+            assert_eq!(xs, [0, 1], "{names} {b}: {v}");
+            assert_eq!(v["prints"], json!([]), "{names} {b}: {v}");
+        }
+    }
+}

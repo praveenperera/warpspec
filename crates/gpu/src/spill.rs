@@ -10,7 +10,8 @@ use std::fmt;
 
 use eyre::{Result, bail};
 use serde_json::Value;
-use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
+use warpspec_lir::admission::{Admitted, Compact};
+use warpspec_lir::meta::Stop;
 use warpspec_store::cset;
 use warpspec_store::spill::{
     self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, Shape,
@@ -18,7 +19,7 @@ use warpspec_store::spill::{
 
 use crate::abi::{ERR_TABLE_FULL, SPEC_ERRS, capacity, span_full};
 use crate::error::{Full, Limit};
-use crate::{CapacityKind, Totals, init_pruned_stop, level_stop};
+use crate::{CapacityKind, Ended, SearchError, Totals, init_pruned_stop, level_stop};
 
 /// Result of expanding one span of states through the GPU level table.
 #[derive(Clone, Copy, Debug, Default)]
@@ -446,6 +447,24 @@ pub enum SpillOutcome {
     SpanLimit(Limit),
 }
 
+impl SpillOutcome {
+    /// How the search ended, with the tier's report of one that drained. The tier counts no
+    /// part of a level it stopped in
+    pub fn ended(self) -> Result<(Ended, Option<Value>), SearchError> {
+        match self {
+            Self::Done { totals, spill } => Ok((Ended::Drained(totals), Some(spill))),
+            Self::Stopped(stop) => Ok((
+                Ended::Stopped {
+                    stop,
+                    partial: None,
+                },
+                None,
+            )),
+            Self::SpanLimit(limit) => Err(limit.into()),
+        }
+    }
+}
+
 /// Typed verdict error returned by `Shape::check` so `run_spill` classifies the error that
 /// actually ended `tier::search` rather than mistaking a later I/O or GPU failure for an
 /// earlier intermediate check.
@@ -466,14 +485,12 @@ impl std::error::Error for SpillStop {}
 /// Runs the spilling compact search (`--spill`) on `adapter` via `warpspec_store::spill::search`.
 pub fn run_spill<D: SpillDevice>(
     adapter: &mut SpillAdapter<D>,
-    meta: &ModelMeta,
+    admitted: Admitted<'_, Compact>,
     cfg: &Config,
     threads: usize,
     levels: bool,
 ) -> Result<SpillOutcome> {
-    crate::search_checks(meta).map_err(|e| eyre::eyre!("{e}"))?;
-    meta.refuse_under_view(ViewMode::Compact)
-        .map_err(|why| eyre::eyre!(why))?;
+    let meta = admitted.meta();
     adapter.claim_run(meta.symmetry, true)?;
     let threads = threads.max(1);
     let check = |err: u64, inv: u32| -> Result<()> {

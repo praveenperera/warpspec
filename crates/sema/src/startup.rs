@@ -4,12 +4,13 @@
 //! interner, evaluation cache, or TLC object-model type
 
 use std::collections::HashMap;
+use std::fmt;
 use std::ops::Deref;
 
 use warpspec_abi::wire::claim::{ArtifactId, StartupId};
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
-use crate::hir::{ConstId, Expr, ExprId, LetGroup};
+use crate::hir::{ConstId, Expr, ExprId, LetGroup, OpId};
 use crate::plan::{CheckPlan, ResolvedProgram};
 use crate::symmetry::SymmetryGroup;
 
@@ -310,6 +311,30 @@ impl<'s> CompilerInput<'s> {
     }
 }
 
+/// A definition as a message names it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    /// Its name, with the instances it is reached through
+    pub name: String,
+    /// `FILE:LINE:COLUMN`, none where the spec's own files do not write it
+    pub place: Option<String>,
+}
+
+impl fmt::Display for Definition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.place {
+            Some(place) => write!(f, "{} ({place})", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// Names a spec's definitions
+pub trait Definitions: Sync {
+    /// The definition whose body is `body`, global or in a LET
+    fn definition(&self, body: ExprId) -> Option<Definition>;
+}
+
 /// What a compiler reads of a run's startup. A view alone is not a compiler input
 pub struct CompilerView<'s> {
     /// JVM properties in effect for this check.
@@ -334,8 +359,12 @@ pub struct CompilerView<'s> {
     pub checks: ActiveChecks<'s>,
     /// Next's actions as startup split them, in TLC's order
     pub actions: Vec<StartupAction<'s>>,
+    /// Resolved expressions indexed by id, for resolving captured lazy arguments
+    pub exprs: HashMap<ExprId, &'s Expr>,
     /// LET groups indexed by the first definition's body id, for resolving captured definitions
     pub let_groups: HashMap<ExprId, &'s LetGroup>,
+    /// What a message calls each definition
+    pub definitions: &'s dyn Definitions,
     /// The evaluated symmetry group, decomposed into independent direct-product factors
     pub symmetry: SymmetryGroup<CanonValue>,
     /// The properties checked under symmetry, when both symmetry and liveness are active
@@ -462,11 +491,27 @@ pub struct CheckSource {
 /// evaluates it where the check reads it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeferredBinding {
-    /// An operator argument not yet evaluated
+    /// An operator argument not yet evaluated, past the [`CAPTURED_ARGUMENTS`] of its scope
     Argument,
-    /// An operator passed as an argument
+    /// An operator passed as an argument, past the [`CAPTURED_ARGUMENTS`] of its scope, or one
+    /// nothing defines
     Operator,
     /// A LET definition, identified by its body expression id
+    Definition(ExprId),
+}
+
+/// How many lazy arguments and operators a captured scope names. Each carries a scope of its own, and the
+/// arguments of an unfolded recursion share theirs, which a captured scope repeats at each use
+pub const CAPTURED_ARGUMENTS: usize = 64;
+
+/// An operator startup passed as an argument
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedOperator {
+    /// A module definition, whose scope is empty
+    Global(OpId),
+    /// The LAMBDA with this body, in the scope it was written in
+    Lambda(ExprId),
+    /// The LET definition with this body, whose scope's innermost frame is its LET's
     Definition(ExprId),
 }
 
@@ -475,6 +520,10 @@ pub enum DeferredBinding {
 pub enum CapturedBinding {
     /// A value startup computed, or why it has no canonical form
     Value(Result<CanonValue, AdmissionError>),
+    /// A lazy argument expression with the scope its free locals read
+    Argument(ExprId, Box<CapturedScope>),
+    /// An operator argument with the scope its free locals read
+    Operator(CapturedOperator, Box<CapturedScope>),
     /// A binding that is no value
     Deferred(DeferredBinding),
 }

@@ -10,8 +10,8 @@ use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::effects::Deferral;
-use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push};
-use crate::eval::members::{Members, Walked};
+use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push, push_members};
+use crate::eval::members::{Members, Unions, Walked};
 use crate::eval::op_cache::Fold;
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
@@ -116,10 +116,11 @@ impl<'p> FilterSite<'_, 'p> {
         // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
         // a lazy SetPredValue
         let reducible = value::is_reducible(&set);
-        // TLC keeps these predicates unevaluated until a later operation needs
-        // their members. In particular, a discarded successor does not run them.
+        // TLC keeps a filter of any non-reducible value (including a non-set) as a lazy
+        // SetPredValue; in particular, a discarded successor or an unlisted tuple never lists it.
         if !reducible
-            && (matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
+            && (!set.is_set()
+                || matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
                 || expr_has_effects(self.body))
         {
             return self.keep_lazy(m, set);
@@ -139,7 +140,7 @@ impl<'p> FilterSite<'_, 'p> {
         };
         let members = match union {
             Some(s) if m.fresh_unions(&self.bind.set, 32) => {
-                match Members::of_union_in(&set, s, budget, true, Some(m)) {
+                match Members::of_union_in(&set, s, budget, Unions::Fresh, Some(m)) {
                     Err(WalkFault::UnionOrder(f)) => return Err(f),
                     Err(WalkFault::Other(Fault::Unsupported(_))) if !gave_up() => {
                         return self.keep_lazy(m, set);
@@ -147,13 +148,11 @@ impl<'p> FilterSite<'_, 'p> {
                     r => r.map_err(WalkFault::into_fault)?,
                 }
             }
-            _ => match Members::walk_in(&set, budget, false, Some(m)) {
+            _ => match Members::walk_in(&set, budget, Unions::Kept, Some(m)) {
                 Err(WalkFault::UnionOrder(f)) if union.is_some() => return Err(f),
                 r => match r.map_err(WalkFault::into_fault) {
                     Err(f)
-                        if !reducible
-                            && set.is_set()
-                            && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
+                        if !reducible && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
                     {
                         // building the filter raises nothing in TLC, whatever class of error
                         // listing its base would raise
@@ -164,7 +163,7 @@ impl<'p> FilterSite<'_, 'p> {
                             "a filter TLC keeps lazy over a set it lists only where it must: {f}"
                         )));
                     }
-                    Err(Fault::Unsupported(_)) if !reducible && !gave_up() && set.is_set() => {
+                    Err(Fault::Unsupported(_)) if !reducible && !gave_up() => {
                         return self.keep_lazy(m, set);
                     }
                     r => r?,
@@ -259,6 +258,7 @@ impl<'p> FilterSite<'_, 'p> {
         out: &mut Vec<Value>,
     ) -> R<()> {
         let budget = m.budget();
+        let made = m.bound_made(self.bind, self.env, self.cx);
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
@@ -269,7 +269,7 @@ impl<'p> FilterSite<'_, 'p> {
             } else {
                 m.converted_slots(self.bind, &x)?
             };
-            let env2 = push(self.env, slots);
+            let env2 = push_members(self.env, slots, &made);
             if m.bool(self.body, &env2, self.cx)? {
                 budget.push(out, x)?;
                 if reducible {
@@ -438,7 +438,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Whether every UNION reached through binary unions is built for this walk
-    pub(super) fn fresh_unions(&self, expr: &Expr, depth: usize) -> bool {
+    pub(crate) fn fresh_unions(&self, expr: &Expr, depth: usize) -> bool {
         let Some(next) = depth.checked_sub(1) else {
             return false;
         };
@@ -524,6 +524,25 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// `v`, the value of `set` that an operation built here only tests members of: TLC has not
+    /// listed a filter it builds at this use, nor one that filter is over
+    pub(crate) fn tested_here(&self, set: &'p Expr, v: Value, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let Value::Lazy(l) = &v else { return Ok(v) };
+        let Lazy::Unreduced(_, _, Origin::Filter(held, _)) = &**l else {
+            return Ok(v);
+        };
+        if let ExprKind::Call(id, _) = set.kind
+            && self.kept(id)?
+        {
+            return Ok(v);
+        }
+        let Some(site) = self.fresh_filter(set, env, cx) else {
+            return Ok(v);
+        };
+        let base = self.tested_here(&site.bind.set, held.clone(), site.env, site.cx)?;
+        Ok(l.unlisted_filter(base).map_or(v, Value::Lazy))
+    }
+
     /// Walks a lazy filter's set as TLC's enumerator does and keeps each entry whose
     /// predicate holds, repeats included, preserving [`WalkFault::UnionOrder`] across nested
     /// filters; `into_vector` grows the `ValueVec` of `SetPredValue.toSetEnum`, which
@@ -567,7 +586,7 @@ impl<'p> Machine<'p> {
     }
 
     /// The set the lazy filter `id` filters
-    pub(super) fn filter_set(&self, id: value::LazyFilterId) -> Value {
+    pub(crate) fn filter_set(&self, id: value::LazyFilterId) -> Value {
         self.lazy.filters.borrow()[id.0 as usize].set.clone()
     }
 
@@ -576,7 +595,7 @@ impl<'p> Machine<'p> {
         let entry = self.lazy_filter(id);
         let budget = self.budget();
         entry.enumerable()?;
-        let members = Members::walk_in(&entry.set, budget, false, Some(self))?;
+        let members = Members::walk_in(&entry.set, budget, Unions::Kept, Some(self))?;
         let mut out = Vec::new();
         for i in 0..members.len() {
             budget.tick()?;

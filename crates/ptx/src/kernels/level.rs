@@ -2,6 +2,13 @@
 //! that inserts, checks and appends each successor, and `ws_check` and `ws_fingerprints` for a
 //! host that keeps the visited set itself
 
+use warpspec_abi::kernel::cuda::{
+    FLAG_DEADLOCK, FLAG_DEFER_INV, FLAG_DENSE, ST_ADDED, ST_ERR, ST_GEN_ALL, ST_GEN_IN,
+};
+use warpspec_abi::kernel::{
+    CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, STOP_DONE, STOP_PAUSE,
+};
+
 use crate::isa::{Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op2, PLogic, Reg, Space, Src};
 use crate::kernels::frame::Param::{Global, Raw};
 use crate::kernels::frame::{
@@ -9,11 +16,11 @@ use crate::kernels::frame::{
     store_state, stride_loop, tid, update,
 };
 use crate::kernels::key::Key;
-use crate::kernels::model::{invariant_code, state_val};
+use crate::kernels::model::invariant_code;
 use crate::kernels::table::{dense_insert, insert, publish_full};
 use crate::kernels::tally::{Failures, Tally};
-use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels, abi};
-use crate::lower::{DataSet, PrunedCodes, R, Sink, Val, translate};
+use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels};
+use crate::lower::{DataSet, PrunedCodes, R, Sink};
 
 /// The sink of a seed or expand kernel, bfs.cuh's DevSink: what the emit function takes
 /// before the state (table, slots, next frontier, its length and capacity, the launch's error
@@ -49,17 +56,17 @@ impl BfsSink {
         let done = b.label();
         b.branch(stopped, true, done);
 
-        let (full, added) = (b.label(), b.label());
+        let (full, added, missing) = (b.label(), b.label(), b.label());
         if let [word] = state[..] {
             // a one-word state under FLAG_DENSE sets its own bit, as bfs.cuh's ws_dense_insert
             let hashed = b.label();
-            let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DENSE);
+            let d = b.op2(Op2::And, It::U64, flags, FLAG_DENSE);
             let dense = b.setp(Cmp::Ne, It::U64, d, 0);
             b.branch(dense, false, hashed);
             dense_insert(b, table, cap, word, done, added, full);
             b.place(hashed);
         }
-        let key = Key::of(b, &state);
+        let key = Key::of(b, &state, missing);
 
         // insert, as bfs.cuh's ws_insert; a duplicate jumps straight to `done`
         insert(b, table, cap, key, Some(err_word), done, added, full);
@@ -72,7 +79,7 @@ impl BfsSink {
         b.place(added);
         update(b, Op2::Add, It::U64, self.tally.added, 1);
         let checked = b.label();
-        let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEFER_INV);
+        let d = b.op2(Op2::And, It::U64, flags, FLAG_DEFER_INV);
         let defer = b.setp(Cmp::Ne, It::U64, d, 0);
         b.branch(defer, true, checked);
         let c = invariant_code(b, &state);
@@ -96,6 +103,9 @@ impl BfsSink {
         b.goto(done);
         b.place(over);
         self.tally.fail.add(b, ERR_FRONTIER_FULL);
+        b.goto(done);
+        b.place(missing);
+        self.tally.fail.add(b, ERR_ENCODING);
         b.place(done);
     }
 
@@ -164,9 +174,9 @@ impl Sink for BfsSink {
 }
 
 impl Kernels<'_, '_> {
-    /// The seed and expand kernels' parameters. `p_ctl` is the control words ([`abi`]),
-    /// or 0 for a level of `p_n` states; `p_flags` holds [`abi::FLAG_DEADLOCK`] and
-    /// [`abi::FLAG_DEFER_INV`]
+    /// The seed and expand kernels' parameters. `p_ctl` is the control words (`CTL_*`),
+    /// or 0 for a level of `p_n` states; `p_flags` holds [`FLAG_DEADLOCK`] and
+    /// [`FLAG_DEFER_INV`]
     pub(super) const LEVEL: [Param<'static>; 10] = [
         Global("p_cur"),
         Raw("p_n"),
@@ -196,7 +206,7 @@ impl Kernels<'_, '_> {
             ctl,
             flags,
         ] = Self::LEVEL.map(|p| p.load(b));
-        let err_word = b.op2(Op2::Add, It::U64, stats, 24);
+        let err_word = b.op2(Op2::Add, It::U64, stats, ST_ERR.offset());
         let sink = BfsSink::new(
             b,
             vec![table, cap, next, next_len, next_cap, err_word, flags],
@@ -208,8 +218,8 @@ impl Kernels<'_, '_> {
         b.branch(none, true, given);
         let g = b.reg(Class::B64);
         b.push(Inst::CvtaGlobal { d: g, a: ctl });
-        let stopped = b.ld(Space::Global, Mt::U64, g, 8 * abi::CTL_STOPPED as i64);
-        let len = b.ld(Space::Global, Mt::U64, g, 8 * abi::CTL_N as i64);
+        let stopped = b.ld(Space::Global, Mt::U64, g, 8 * CTL_STOPPED as i64);
+        let len = b.ld(Space::Global, Mt::U64, g, 8 * CTL_N as i64);
         let halted = b.setp(Cmp::Ne, It::U64, stopped, 0);
         let v = b.selp(It::U64, 0, len, halted);
         mov(b, count, v);
@@ -249,11 +259,11 @@ impl Kernels<'_, '_> {
 
     /// `ws_expand`: expands every state of `cur` (one BFS level) into `next`, grid-stride,
     /// the model's `successors` inlined; a state with none is a deadlock under
-    /// [`abi::FLAG_DEADLOCK`]
+    /// [`FLAG_DEADLOCK`]
     pub(super) fn expand(&self, data: &mut DataSet) -> R<Function> {
         let mut b = Body::default();
         let (cur, n, sink, stats, flags, err_word) = self.level_prologue(&mut b);
-        let dl = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEADLOCK);
+        let dl = b.op2(Op2::And, It::U64, flags, FLAG_DEADLOCK);
         let check = b.setp(Cmp::Ne, It::U64, dl, 0);
         let skip = b.label();
         skip_idle_warp(&mut b, n, skip);
@@ -261,18 +271,7 @@ impl Kernels<'_, '_> {
         sink.adopt_full(&mut b, err_word);
         let a = entry_addr(&mut b, cur, i, self.w);
         let s = load_state(&mut b, a, self.w);
-        let f = self.cx.func("successors")?;
-        let count = translate(
-            self.cx,
-            data,
-            &mut b,
-            f,
-            vec![state_val(&s)],
-            Some(&sink as &dyn Sink),
-        )?;
-        let Val::S(count) = count else {
-            return Err("successors returns no count".into());
-        };
+        let count = self.successors(data, &mut b, &s, &sink)?;
         sink.tally.fail.deadlock(&mut b, count, check);
         next_index(&mut b, i, top);
         b.place(done);
@@ -296,11 +295,11 @@ impl Kernels<'_, '_> {
         let (done, stop) = (b.label(), b.label());
         let other = b.setp(Cmp::Ne, It::U64, t, 0);
         b.branch(other, true, done);
-        let stopped = b.ld(Space::Global, Mt::U64, ctl, off(abi::CTL_STOPPED));
+        let stopped = b.ld(Space::Global, Mt::U64, ctl, off(CTL_STOPPED));
         let halted = b.setp(Cmp::Ne, It::U64, stopped, 0);
         b.branch(halted, true, done);
         let n = b.ld(Space::Global, Mt::U64, next_len, 0);
-        let err = b.ld(Space::Global, Mt::U64, stats, 24);
+        let err = b.ld(Space::Global, Mt::U64, stats, ST_ERR.offset() as i64);
         let failed = b.setp(Cmp::Ne, It::U64, err, 0);
         b.branch(failed, true, stop);
         let empty = b.setp(Cmp::Eq, It::U64, n, 0);
@@ -314,32 +313,27 @@ impl Kernels<'_, '_> {
                 v,
             })
         };
-        st(&mut b, ctl, off(abi::CTL_N), Src::Reg(n));
-        let depth = b.ld(Space::Global, Mt::U64, ctl, off(abi::CTL_DEPTH));
+        st(&mut b, ctl, off(CTL_N), Src::Reg(n));
+        let depth = b.ld(Space::Global, Mt::U64, ctl, off(CTL_DEPTH));
         let depth = b.op2(Op2::Add, It::U64, depth, 1);
-        st(&mut b, ctl, off(abi::CTL_DEPTH), Src::Reg(depth));
-        let widest = b.ld(Space::Global, Mt::U64, ctl, off(abi::CTL_WIDEST));
+        st(&mut b, ctl, off(CTL_DEPTH), Src::Reg(depth));
+        let widest = b.ld(Space::Global, Mt::U64, ctl, off(CTL_WIDEST));
         let widest = b.op2(Op2::Max, It::U64, widest, n);
-        st(&mut b, ctl, off(abi::CTL_WIDEST), Src::Reg(widest));
-        for k in 0..2 {
-            let v = b.ld(Space::Global, Mt::U64, stats, off(k));
-            st(&mut b, ctl, off(abi::CTL_SNAP + k), Src::Reg(v));
+        st(&mut b, ctl, off(CTL_WIDEST), Src::Reg(widest));
+        for (k, counter) in [ST_GEN_ALL, ST_GEN_IN].into_iter().enumerate() {
+            let v = b.ld(Space::Global, Mt::U64, stats, counter.offset() as i64);
+            st(&mut b, ctl, off(CTL_SNAP + k), Src::Reg(v));
         }
         st(&mut b, next_len, 0, Src::Imm(0));
-        let added = b.ld(Space::Global, Mt::U64, stats, 16);
+        let added = b.ld(Space::Global, Mt::U64, stats, ST_ADDED.offset() as i64);
         let full = b.setp(Cmp::Ge, It::U64, added, grow_at);
         let wide = b.setp(Cmp::Ge, It::U64, n, front_at);
         let pause = b.plogic(PLogic::Or, full, wide);
         b.branch(pause, false, done);
-        st(
-            &mut b,
-            ctl,
-            off(abi::CTL_STOPPED),
-            Src::Imm(abi::STOP_PAUSE),
-        );
+        st(&mut b, ctl, off(CTL_STOPPED), Src::Imm(STOP_PAUSE));
         b.goto(done);
         b.place(stop);
-        st(&mut b, ctl, off(abi::CTL_STOPPED), Src::Imm(abi::STOP_DONE));
+        st(&mut b, ctl, off(CTL_STOPPED), Src::Imm(STOP_DONE));
         b.place(done);
         b.push(Inst::Ret);
         entry("ws_step", &names, b)
@@ -347,7 +341,7 @@ impl Kernels<'_, '_> {
 
     /// `ws_check(states, n, stats)`: checks the invariants of `n` new states, grid-stride,
     /// into stats' error bits and first failed invariant: the compact and spill searches'
-    /// check under [`abi::FLAG_DEFER_INV`], once the visited set has dropped the states it
+    /// check under [`FLAG_DEFER_INV`], once the visited set has dropped the states it
     /// holds
     pub(super) fn check(&self) -> Function {
         let mut b = Body::default();
@@ -372,20 +366,32 @@ impl Kernels<'_, '_> {
         entry("ws_check", &names, b)
     }
 
-    /// `ws_fingerprints`: each state's fingerprint, for a host that keeps the visited set
-    /// itself (--spill)
+    /// `ws_fingerprints(states, n, out, stats)`: each state's fingerprint, for a host that keeps
+    /// the visited set itself (--spill). A state whose key trapped sets [`ERR_ENCODING`] in
+    /// stats' error bits and writes none
     pub(super) fn fingerprints(&self) -> Function {
         let mut b = Body::default();
         kernel_params!(b, names;
-            Global(states), Raw(n), Global(out),
+            Global(states), Raw(n), Global(out), Global(stats),
         );
         let t = tid(&mut b);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
         let past = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(past, true, done);
         let a = entry_addr(&mut b, states, t, self.w);
         let s = load_state(&mut b, a, self.w);
-        Key::of(&mut b, &s).store(&mut b, out, t);
+        Key::of(&mut b, &s, missing).store(&mut b, out, t);
+        b.goto(done);
+        b.place(missing);
+        let seen = b.reg(Class::B64);
+        b.push(Inst::Atom {
+            op: Atom::Or,
+            d: seen,
+            a: stats,
+            off: ST_ERR.offset() as i64,
+            b: Src::Imm(ERR_ENCODING),
+            c: None,
+        });
         b.place(done);
         b.push(Inst::Ret);
         entry("ws_fingerprints", &names, b)

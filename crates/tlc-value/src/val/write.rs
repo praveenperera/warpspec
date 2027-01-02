@@ -72,13 +72,12 @@ impl Value {
         };
         match self {
             Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
-            Value::Int(i) => {
-                let _ = write!(out, "{i}");
-            }
+            Value::Int(i) => out.push_str(itoa::Buffer::new().format(*i)),
             Value::Str(s) => {
                 let _ = write_str_lit(out, s.as_str());
             }
             Value::Model(m) => out.push_str(m.as_str()),
+            Value::Misread(m) => m.look().write_as(out, mode)?,
             Value::Set(xs) => list(out, "{", xs, "}")?,
             Value::Seq(xs, _) => list(out, "<<", xs, ">>")?,
             Value::Rec(fs, form)
@@ -212,6 +211,7 @@ impl Value {
             Value::Bool(b) => json!(b),
             Value::Int(i) => json!(i),
             Value::Str(s) | Value::Model(s) => json!(s.as_str()),
+            Value::Misread(m) => m.look().to_json(),
             Value::Set(xs) | Value::Seq(xs, _) => {
                 Json::Array(xs.iter().map(Value::to_json).collect())
             }

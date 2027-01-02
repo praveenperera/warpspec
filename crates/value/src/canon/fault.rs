@@ -74,8 +74,12 @@ pub enum OpFault {
     },
     /// A record with a field twice, or a function graph with one key mapped to two values
     DuplicateKey { key: String },
-    /// Two values of kinds TLC never compares, whichever is the receiver
-    /// ([`super::Sorts::clash`])
+    /// An operation that sorts a set two of whose members TLC never compares
+    Unsorted {
+        /// The set, as TLC would print it
+        value: String,
+    },
+    /// Two values TLC fails to compare, such as `1` and `"a"` ([`super::Compared::Fails`])
     KindClash {
         /// What compared them
         op: &'static str,
@@ -95,6 +99,7 @@ impl OpFault {
             OpFault::ChooseEmpty
             | OpFault::NotInDomain { .. }
             | OpFault::DuplicateKey { .. }
+            | OpFault::Unsorted { .. }
             | OpFault::KindClash { .. } => OpErrorClass::Core,
             OpFault::TypeMismatch { class, .. } => *class,
         }
@@ -139,8 +144,12 @@ impl fmt::Display for OpFault {
                 write!(f, "{op} expects {expected}, but got {got}")
             }
             OpFault::DuplicateKey { key } => write!(f, "{key} is given twice"),
+            OpFault::Unsorted { value } => write!(
+                f,
+                "attempted to sort the set {value}, whose members do not all compare"
+            ),
             OpFault::KindClash { op, a, b } => {
-                write!(f, "attempted to {op} {a} with {b}, a value of another kind")
+                write!(f, "attempted to {op} {a} with {b}, which do not compare")
             }
         }
     }
@@ -148,13 +157,24 @@ impl fmt::Display for OpFault {
 
 impl std::error::Error for OpFault {}
 
+/// What is known of a lazy function or filter that lives in the machine that made it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LazyState {
+    /// TLC still holds every function in the value unbuilt
+    Unbuilt,
+    /// The value is one function and TLC has built it
+    Built,
+    /// A filter, or functions that are not all held alike
+    Unsettled,
+}
+
 /// Why this core gives no canonical value or comparison where TLC may still give an answer:
 /// never TLC's error, so no caller may catch it as one. The reference evaluator, which keeps
 /// what TLC's heap keeps, must answer instead
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decline {
-    /// Two values whose sorts do not join: TLC's comparison of them may fail, or answer
-    /// differently by which one is the receiver (see [`super::sort`])
+    /// Two values TLC's comparison of which depends on the classes it holds them in
+    /// ([`super::Compared::Unfixed`])
     Incomparable {
         /// What compared them
         op: &'static str,
@@ -162,8 +182,8 @@ pub enum Decline {
         a: String,
         b: String,
     },
-    /// Members of a set, or keys of a function, that are not all comparable, so whether TLC's
-    /// sort of them fails depends on which pairs it happens to compare
+    /// Members of a set, or keys of a function, that are not all comparable, where whether
+    /// TLC's sort of them fails depends on the order it meets them in
     Mixed {
         /// What was being built
         what: &'static str,
@@ -174,6 +194,8 @@ pub enum Decline {
     /// as a lazy set, an order TLC has yet to normalize, or a Java class the canonical form
     /// does not stand for
     Identity(String),
+    /// A lazy function or filter, which has no value apart from its machine
+    Lazy(LazyState),
     /// A layout a canonical store never holds: members out of order or repeated, a function
     /// in the form of a sequence or record, or a part of another store
     Layout(String),
@@ -197,6 +219,15 @@ impl fmt::Display for Decline {
             Decline::Identity(why) => {
                 write!(f, "TLC holds this value in a form that matters: {why}")
             }
+            Decline::Lazy(state) => write!(
+                f,
+                "a lazy function or filter lives in one machine, {}",
+                match state {
+                    LazyState::Unbuilt => "and TLC holds it unbuilt",
+                    LazyState::Built => "where TLC has built it",
+                    LazyState::Unsettled => "which does not tell what TLC has built of it",
+                }
+            ),
             Decline::Layout(why) => write!(f, "not a canonical layout: {why}"),
             Decline::NameOrder(why) => write!(f, "TLC's order of names is not known here: {why}"),
             Decline::Refused(r) => f.write_str(r.message()),

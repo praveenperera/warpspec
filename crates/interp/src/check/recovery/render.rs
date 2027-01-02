@@ -34,7 +34,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         last: Option<&PartialStep>,
         head: Head<'_>,
     ) -> R<Trace> {
-        let (displayed, last) = match self.finalizing.as_ref().and_then(|f| f.interrupted.get()) {
+        let (displayed, last) = match self.interrupted.get() {
             None => (path, last),
             // A failed recovery leaves only the prefix TLC's printer reached.
             Some(prefix)

@@ -10,34 +10,50 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    Build, CheckError, ComparablePair, Decline, Name, NameTable, Node, OpError, Read, ResourceStop,
-    Sealed, SortId, Sorts, Store, TableId, ops, write_tlc,
+    Build, CheckError, Decline, Name, NameTable, Node, OpError, Read, ResourceStop, Sealed, SortId,
+    Sorts, Store, TableId, cmp, eq, ops, order::listed, write_tlc,
 };
 
-/// An immutable canonical value that owns its parts: the form the compiler sees a constant in
+/// An immutable canonical value that owns its parts: the form the compiler sees a constant in,
+/// and a stored state's values. Clones share the parts of a collection
 ///
 /// `==` and hashing are of the values themselves, since each has one form: whether two values
-/// are one value, not TLC's `=`, which only a [`Tree`] answers, for a pair it proves
-/// comparable. `Display` prints the value as TLC does
+/// are one value, not TLC's `=`, which a [`Tree`] answers. `Display` prints the value as TLC does
 #[derive(Clone)]
-pub struct CanonValue(Rc<Inner>);
-
-struct Inner {
+pub struct CanonValue {
     store: TableId,
     sort: SortId,
     repr: Repr,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Repr {
     Bool(bool),
     Int(i32),
     Str(Name),
     Model(Name),
-    Set(Box<[CanonValue]>),
-    Seq(Box<[CanonValue]>),
-    Rec(Box<[(Name, CanonValue)]>),
-    Fun(Box<[(CanonValue, CanonValue)]>),
+    Set(Rc<[CanonValue]>),
+    Unsorted(Rc<[CanonValue]>),
+    Seq(Rc<[CanonValue]>),
+    Rec(Rc<[(Name, CanonValue)]>),
+    Fun(Rc<[(CanonValue, CanonValue)]>),
+}
+
+impl Repr {
+    /// Whether the two are one scalar, or share the parts of one collection
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Set(a), Self::Set(b))
+            | (Self::Unsorted(a), Self::Unsorted(b))
+            | (Self::Seq(a), Self::Seq(b)) => Rc::ptr_eq(a, b),
+            (Self::Rec(a), Self::Rec(b)) => Rc::ptr_eq(a, b),
+            (Self::Fun(a), Self::Fun(b)) => Rc::ptr_eq(a, b),
+            (Self::Set(_) | Self::Unsorted(_) | Self::Seq(_) | Self::Rec(_) | Self::Fun(_), _) => {
+                false
+            }
+            (Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_), _) => self == other,
+        }
+    }
 }
 
 impl CanonValue {
@@ -48,19 +64,18 @@ impl CanonValue {
 
     /// The sort of the value, in its store's [`Sorts`]
     pub fn sort(&self) -> SortId {
-        self.0.sort
+        self.sort
     }
 
     /// The store the value belongs to
     pub fn store(&self) -> TableId {
-        self.0.store
+        self.store
     }
 }
 
 impl PartialEq for CanonValue {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-            || (self.0.store == other.0.store && self.0.repr == other.0.repr)
+        self.store == other.store && (self.repr.same(&other.repr) || self.repr == other.repr)
     }
 }
 
@@ -68,8 +83,8 @@ impl Eq for CanonValue {}
 
 impl Hash for CanonValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.store.hash(state);
-        self.0.repr.hash(state);
+        self.store.hash(state);
+        self.repr.hash(state);
     }
 }
 
@@ -99,12 +114,13 @@ macro_rules! impl_canon_read {
             type Model = Name;
 
             fn node<'s>(&'s self, v: &'s CanonValue) -> Node<'s, Self> {
-                match &v.0.repr {
+                match &v.repr {
                     Repr::Bool(b) => Node::Bool(*b),
                     Repr::Int(i) => Node::Int(*i),
                     Repr::Str(s) => Node::Str(s),
                     Repr::Model(m) => Node::Model(m),
                     Repr::Set(xs) => Node::Set(xs),
+                    Repr::Unsorted(xs) => Node::Unsorted(xs),
                     Repr::Seq(xs) => Node::Seq(xs),
                     Repr::Rec(fs) => Node::Rec(fs),
                     Repr::Fun(kv) => Node::Fun(kv),
@@ -120,7 +136,7 @@ macro_rules! impl_canon_read {
             }
 
             fn same<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
-                Rc::ptr_eq(&a.0, &b.0)
+                a.store == b.store && a.repr.same(&b.repr)
             }
 
             fn identical<'s>(&'s self, a: &'s CanonValue, b: &'s CanonValue) -> bool {
@@ -183,11 +199,11 @@ impl Tree {
     }
 
     fn value(&self, sort: SortId, repr: Repr) -> CanonValue {
-        CanonValue(Rc::new(Inner {
+        CanonValue {
             store: self.names.id(),
             sort,
             repr,
-        }))
+        }
     }
 
     /// `TRUE` or `FALSE`
@@ -245,16 +261,26 @@ impl Tree {
         ops::function(self, graph)
     }
 
-    /// TLC's order on `a` and `b`: TLC's error where their kinds clash, declined where they
-    /// are otherwise not proven comparable
+    /// TLC's order on `a` and `b`, or its error, as [`super::compare`] says
     pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, CheckError> {
-        Ok(ComparablePair::new(self, "compare", a, b)?.cmp())
+        cmp(self, a, b)
     }
 
-    /// TLC's equality on `a` and `b`: TLC's error where their kinds clash, declined where
-    /// they are otherwise not proven comparable
+    /// Whether TLC orders every two of `xs`, so that it can sort any set of them
+    pub fn orders_all<'v>(&self, xs: impl IntoIterator<Item = &'v CanonValue>) -> bool {
+        self.sorts
+            .join_all(xs.into_iter().map(CanonValue::sort))
+            .is_some()
+    }
+
+    /// `xs` once each, in an order that agrees with TLC's on every two it orders
+    pub fn listed(&self, xs: &[CanonValue]) -> Vec<CanonValue> {
+        listed(self, xs)
+    }
+
+    /// TLC's equality on `a` and `b`, or its error, as [`super::compare`] says
     pub fn eq(&self, a: &CanonValue, b: &CanonValue) -> Result<bool, CheckError> {
-        Ok(ComparablePair::new(self, "check equality of", a, b)?.eq())
+        eq(self, a, b)
     }
 }
 
@@ -266,11 +292,11 @@ impl Store for Tree {
     }
 
     fn sort<'s>(&'s self, v: &'s CanonValue) -> SortId {
-        v.0.sort
+        v.sort
     }
 
     fn owns<'s>(&'s self, v: &'s CanonValue) -> bool {
-        v.0.store == self.names.id()
+        v.store == self.names.id()
     }
 
     fn owns_str(&self, s: &Name) -> bool {
@@ -306,6 +332,14 @@ impl Build for Tree {
         _: Sealed,
     ) -> Result<CanonValue, ResourceStop> {
         Ok(self.value(sort, Repr::Set(members.into())))
+    }
+
+    fn store_unsorted(
+        &self,
+        members: &[CanonValue],
+        _: Sealed,
+    ) -> Result<CanonValue, ResourceStop> {
+        Ok(self.value(SortId::UNSORTED_SET, Repr::Unsorted(members.into())))
     }
 
     fn store_seq(

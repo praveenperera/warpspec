@@ -10,7 +10,7 @@ use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
     BehaviorRequest, BehaviorSelection, CfgOp, ConfigError, ConfigFault, ConfigField,
     ConfigReference, ConfigSteps, GeneratedModule, RootTarget, Selection, StartupError,
-    StartupStep,
+    StartupStep, Uncounted,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AppliedParameters, Resolver};
@@ -54,6 +54,7 @@ fn startup_error(stop: Stop) -> StartupError {
         Stop::ConstantCheck { message } => StartupError::ConstantCheck(message),
         Stop::Spec(SpecError::Generated(m)) => StartupError::GeneratedModule(m),
         Stop::Unsupported(m) => StartupError::Unsupported(m),
+        Stop::UncountedPossible(by) => StartupError::UncountedPossible(by),
         other => unreachable!("non-loading error {other:?}"),
     }
 }
@@ -243,7 +244,7 @@ impl<'a> Resolved<'a> {
 
     fn resolve(&self, a: &Ast) -> L<Expr> {
         let mut e = Resolver::new(&self.globals())
-            .top(a)
+            .top(a, self.loader.branched_in(a, &self.fresh_scopes))
             .map_err(refused_reference)?;
         refuse_effectful_let_inst_subs(&mut e, &self.effectful);
         Ok(e)
@@ -724,7 +725,9 @@ impl<'a> Resolved<'a> {
                     continue;
                 };
                 let id = selection.op();
-                let kept = match levels[id.index()] > max {
+                // TLC reads no level here; an ENABLED hides the action a LET around it defines
+                let exceeds = levels[id.index()] > max && loader.original_level(&n.name, id) > max;
+                let kept = match exceeds {
                     true => Err(unsupported(format!(
                         "the {} {n} exceeds {max} level",
                         field.keyword()
@@ -825,15 +828,20 @@ impl<'a> Resolved<'a> {
         fields
             .possible
             .push(StartupStep::InstallPossible(installation));
-        if !matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
-            || opts.continue_search
-            || opts.simulate_mode
-            || (opts.dfid.is_some() && !loader.var_names.is_empty())
-        {
-            fields.fail(
-                last,
-                StartupError::Unsupported("the cfg's _POSSIBLE".into()),
-            );
+        let uncounted = match mode {
+            LoadMode::Conform => Some(Uncounted::Conform),
+            LoadMode::Bfs | LoadMode::Finalized | LoadMode::Simulate { .. } => match opts.walk {
+                Some(walk) => Some(walk.uncounted()),
+                None if matches!(mode, LoadMode::Simulate { .. }) => Some(Uncounted::Simulate),
+                None if opts.continue_search => Some(Uncounted::Continue),
+                None if opts.dfid.is_some() && !loader.var_names.is_empty() => {
+                    Some(Uncounted::Dfid)
+                }
+                None => None,
+            },
+        };
+        if let Some(by) = uncounted {
+            fields.fail(last, StartupError::UncountedPossible(by));
         }
         checks.flatten()
     }

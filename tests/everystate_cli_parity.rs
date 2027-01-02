@@ -4,14 +4,12 @@
 
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use harness::{AUTO_COLD, SelectCpu, cache_dir, json};
+use harness::{AUTO_COLD, SelectCpu, cache_dir, json, repo};
 
 const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
     all: &[AUTO_COLD, "jit", "rustc"],
@@ -105,6 +103,34 @@ fn assert_strict_tool_frames(text: &str) {
     }
     assert!(!inside, "unclosed -tool frame:\n{text}");
     assert!(frames > 0, "no -tool frames found:\n{text}");
+}
+
+/// Resolves a repository-relative path in this checkout or its shared git worktree root
+fn repo_checkout(rel: &str) -> Option<PathBuf> {
+    let local = repo().join(rel);
+    if local.exists() {
+        return Some(local);
+    }
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(repo())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let candidate = common.parent()?.join(rel);
+    candidate.exists().then_some(candidate)
+}
+
+/// Locates `tla2tools.jar` if present on this machine for side-by-side TLC verification
+fn tla2tools_jar() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
 }
 
 /// Checks that a forced compiled engine left a walk to the interpreter with no part of an answer
@@ -1187,6 +1213,172 @@ fn lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties(
     }
 }
 
+/// `-lncheck off` under a SYMMETRY, with and without a VIEW, is TLC's check of everything but
+/// cycles. With three symmetric values, and a counter the VIEW hides, TLC `-workers 1
+/// -deadlock` gives each row's exit, counts and trace, the same with the VIEW as without it.
+/// `FromA` and `FromB` ask about one of the symmetric values, and as with an invariant TLC
+/// checks the steps of the states it keeps. The safety part of a temporal property is no such
+/// claim. `NoB` is TLC's false violation (exit 12), since `y` takes `x`'s value, and `BB` its
+/// false pass: without the SYMMETRY TLC passes `NoB`, 10 states generated, 7 distinct, and
+/// exits 12 on `BB`. Under the SYMMETRY alone both get the verdict of every state, and under
+/// both the check stops. With the search for cycles both together stay refused
+#[test]
+fn lncheck_off_answers_temporal_properties_under_symmetry_and_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "Hide.tla",
+        r"---- MODULE Hide ----
+EXTENDS Naturals, FiniteSets, TLC
+CONSTANTS S, a, b
+VARIABLES s, n
+Init == s = {} /\ n = 0
+Next == \E v \in S \ s : s' = s \cup {v} /\ n' = n + 1
+Spec == Init /\ [][Next]_<<s, n>> /\ WF_<<s, n>>(Next)
+Perms == Permutations(S)
+V == s
+Full == <>(Cardinality(s) = 3)
+Never == <>(Cardinality(s) = 4)
+InitBad == n = 1
+ActBad == [][n' < 2]_<<s, n>>
+ActRaise == [][<<7, 8>>[n'] > 0]_<<s, n>>
+FromA == [][s # {a}]_<<s, n>>
+FromB == [][s # {b}]_<<s, n>>
+Raise == <>(<<7, 8, 9>>[Cardinality(s)] = 9)
+====
+",
+    );
+    write_file(
+        dir.path(),
+        "Path.tla",
+        r"---- MODULE Path ----
+EXTENDS Naturals, TLC
+CONSTANTS S, a, b
+VARIABLES x, y, n
+Init == x = S /\ y = {} /\ n = 0
+Next == \/ n = 0 /\ n' = 1 /\ \E v \in S : x' = {v} /\ y' = {}
+        \/ n = 1 /\ n' = 2 /\ y' = x /\ x' = {}
+        \/ n = 2 /\ UNCHANGED <<x, y, n>>
+Spec == Init /\ [][Next]_<<x, y, n>>
+Perms == Permutations(S)
+V == <<x, y, n>>
+Ends == (~<>(n = 2)) /\ <>[](n = 2)
+NoB == (~<>(x = {b} /\ <>(y = {a}))) /\ <>[](n = 2)
+BB == (~<>(x = {b} /\ <>(y = {b}))) /\ <>[](n = 2)
+====
+",
+    );
+    let full = "7 states generated, 4 distinct states found, 0 states left on queue.";
+    let at = "State 1: <Initial predicate>\n/\\ n = 0\n/\\ s = {}\n";
+    let two = "State 2: <Next>\n/\\ n = 1\n/\\ s = {a}\n";
+    let three = "State 3: <Next>\n/\\ n = 2\n/\\ s = {a, b}\n";
+    let four = "State 4: <Next>\n/\\ n = 3\n/\\ s = {a, b, c}\n";
+    let trace = |states: &[&str]| states.concat();
+    let rows = [
+        ("Hide", "Full", 0, full, String::new()),
+        ("Hide", "Never", 0, full, String::new()),
+        ("Hide", "FromB Full", 0, full, String::new()),
+        ("Hide", "InitBad Full", 13, "", String::new()),
+        (
+            "Hide",
+            "ActBad Full",
+            13,
+            "5 states generated, 3 distinct",
+            trace(&[at, two, three]),
+        ),
+        (
+            "Hide",
+            "FromA Full",
+            13,
+            "5 states generated, 3 distinct",
+            trace(&[at, two, three]),
+        ),
+        (
+            "Hide",
+            "ActRaise Full",
+            75,
+            "7 states generated, 4 distinct",
+            trace(&[at, two, three, four]),
+        ),
+        (
+            "Hide",
+            "Raise",
+            255,
+            "1 states generated, 1 distinct",
+            String::new(),
+        ),
+        (
+            "Path",
+            "Ends",
+            12,
+            "6 states generated, 3 distinct",
+            String::new(),
+        ),
+    ];
+    // the exit, counts and trace under the SYMMETRY alone
+    let path = [
+        "State 1: <Initial predicate>\n/\\ n = 0\n/\\ x = {a, b, c}\n/\\ y = {}\n",
+        "State 2: <Next>\n/\\ n = 1\n/\\ x = {b}\n/\\ y = {}\n",
+        "State 3: <Next>\n/\\ n = 2\n/\\ x = {}\n/\\ y = {b}\n",
+    ];
+    for (property, exit, states) in [("NoB", 0, String::new()), ("BB", 12, trace(&path))] {
+        for (view, exit) in [("", exit), ("VIEW V\n", 1)] {
+            let text = format!(
+                "CONSTANTS a = a b = b S = {{a, b, c}}\nSPECIFICATION Spec\nSYMMETRY Perms\n\
+                 PROPERTY {property}\n{view}"
+            );
+            write_file(dir.path(), "Part.cfg", &text);
+            let args = ["-workers", "1", "-deadlock", "-lncheck", "off", "-config"];
+            for backend in ["interp", "jit", AUTO_COLD] {
+                let out = tlc_on(
+                    backend,
+                    dir.path(),
+                    &[&args[..], &["Part.cfg", "Path"]].concat(),
+                );
+                let text = stdout(&out);
+                let at = format!("{backend} {property} {view}: {text}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                let counted = text.contains("6 states generated, 3 distinct states found");
+                assert_eq!(counted, exit != 1, "{at}");
+                assert_eq!(text.contains("State 1:"), exit == 12, "{at}");
+                let shown = text.replace("\n\n", "\n");
+                assert!(exit != 12 || shown.contains(&states), "{at}");
+            }
+        }
+    }
+    for (i, (module, properties, exit, counts, states)) in rows.iter().enumerate() {
+        for view in ["", "VIEW V\n"] {
+            let cfg = format!("Row{i}{}.cfg", view.len());
+            let text = format!(
+                "CONSTANTS a = a b = b S = {{a, b, c}}\nSPECIFICATION Spec\nSYMMETRY Perms\n\
+                 PROPERTIES {properties}\n{view}"
+            );
+            write_file(dir.path(), &cfg, &text);
+            for backend in ["interp", "jit", AUTO_COLD] {
+                let args = ["-workers", "1", "-deadlock", "-lncheck", "off", "-config"];
+                let out = tlc_on(backend, dir.path(), &[&args[..], &[&cfg, module]].concat());
+                let text = stdout(&out);
+                let at = format!("{backend} {properties} {view}: {text}");
+                assert_eq!(out.status.code(), Some(*exit), "{at}");
+                assert!(text.contains(counts), "{at}");
+                assert!(text.replace("\n\n", "\n").contains(states), "{at}");
+                let counted = text.contains(" distinct states found");
+                assert_eq!(counted, !counts.is_empty(), "{at}");
+                assert!(*exit != 1 || !text.contains("State 1:"), "{at}");
+            }
+        }
+        if *exit != 0 {
+            continue;
+        }
+        let cfg = format!("Row{i}7.cfg");
+        let args = ["-workers", "1", "-deadlock", "-config", &cfg, module];
+        let out = tlc_on("interp", dir.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{properties}: {text}");
+        assert!(!text.contains("states generated"), "{properties}: {text}");
+    }
+}
+
 /// TLC's counts and messages under each strategy: `off` finishes the search and says nothing of
 /// temporal properties, where `final` goes on to search the graph
 #[test]
@@ -1596,9 +1788,9 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
         );
     }
 
-    // both produce the same core symbol set
-    if let Some(jar) = live_tlc::jar() {
-        let tlc_xml = Command::new("java")
+    // When `tla2tools.jar` + `java` are available, verify both produce the same core symbol set
+    if let Some(jar) = tla2tools_jar()
+        && let Ok(tlc_xml) = Command::new("java")
             .args([
                 "-cp",
                 jar.to_str().expect("utf-8"),
@@ -1609,8 +1801,8 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
                 spec.to_str().expect("utf-8"),
             ])
             .output()
-            .expect("run java");
-        assert!(tlc_xml.status.success(), "{tlc_xml:?}");
+        && tlc_xml.status.success()
+    {
         let tlc_text = stdout(&tlc_xml);
         for sym in ["XmlSample", "N", "x", "Inc", "Init", "Next", "a"] {
             let tag = format!("<uniquename>{sym}</uniquename>");

@@ -22,6 +22,9 @@ mod evaluation_order;
 #[path = "soundness_audit/value_order.rs"]
 mod value_order;
 
+#[path = "soundness_audit/unlike_values.rs"]
+mod unlike_values;
+
 #[path = "soundness_audit/made_strings.rs"]
 mod made_strings;
 
@@ -124,6 +127,9 @@ mod tlc_eval;
 mod liveness_after_stop;
 #[path = "soundness_audit/liveness_atoms.rs"]
 mod liveness_atoms;
+
+#[path = "soundness_audit/init_error_totals.rs"]
+mod init_error_totals;
 
 #[path = "soundness_audit/init_effects.rs"]
 mod init_effects;
@@ -236,6 +242,12 @@ mod init_order;
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
 
+#[path = "soundness_audit/unlistable_successor.rs"]
+mod unlistable_successor;
+
+#[path = "soundness_audit/trace_end.rs"]
+mod trace_end;
+
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;
 
@@ -292,6 +304,8 @@ mod pruned_invariant;
 
 #[path = "soundness_audit/composition.rs"]
 mod composition;
+#[path = "soundness_audit/composition_places.rs"]
+mod composition_places;
 
 #[path = "soundness_audit/property_names.rs"]
 mod property_names;
@@ -367,6 +381,8 @@ mod tier0_race;
 
 #[path = "soundness_audit/instance_enabled.rs"]
 mod instance_enabled;
+#[path = "soundness_audit/parameterized_enabled.rs"]
+mod parameterized_enabled;
 
 #[path = "soundness_audit/trace_validation.rs"]
 mod trace_validation;
@@ -455,3 +471,9 @@ mod lazy_state_text;
 
 #[path = "soundness_audit/warm_cache.rs"]
 mod warm_cache;
+
+#[path = "soundness_audit/runtime_kinds.rs"]
+mod runtime_kinds;
+
+#[path = "soundness_audit/known_sets.rs"]
+mod known_sets;

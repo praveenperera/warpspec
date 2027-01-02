@@ -55,7 +55,7 @@ fn assert_witness_declined(at: &str, code: Option<i32>, v: &Value, prints: &[&st
 fn assert_witness_error_in_init(at: &str, code: Option<i32>, v: &Value, message: &str) {
     assert_eq!(code, Some(75), "{at}: {v}");
     assert_eq!(v["result"], "error", "{at}: {v}");
-    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "possible_evaluation", "{at}: {v}");
     assert_eq!(v["error"]["message"], message, "{at}: {v}");
     assert_eq!(v["stopped_bfs"]["generated"], 1, "{at}: {v}");
     assert_eq!(v["stopped_bfs"]["distinct"], 0, "{at}: {v}");
@@ -404,7 +404,7 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(
-                "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"
+                "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"
             ),
             "{b}: {v}"
         );
@@ -1108,7 +1108,7 @@ Post == PrintT(<<\"POST-RAN\", TLCGet(\"distinct\")>>)
         assert_eq!(code, Some(75), "{b} PostInitView: {v}");
         assert_eq!(v["result"], "error", "{b} PostInitView: {v}");
         assert_eq!(
-            v["error"]["kind"], "init_evaluation",
+            v["error"]["kind"], "view_evaluation",
             "{b} PostInitView: {v}"
         );
         let totals = crate::harness::closing(&v);

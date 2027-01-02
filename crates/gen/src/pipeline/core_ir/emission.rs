@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use warpspec_abi::wire::claim;
 use warpspec_sema::startup::ExpansionPolicy;
+use warpspec_value::canon::Node;
 
 use super::{
     Action, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Domain, Generated, Judge,
-    LoopPlan, Node, Slot, Sort, Stmt, TempId, needs_runtime,
+    LoopPlan, Slot, Sort, Stmt, TempId, needs_runtime,
 };
 use crate::pipeline::SuccessorSink;
 

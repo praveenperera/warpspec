@@ -457,17 +457,30 @@ impl Layout {
         state: &[u64],
         handle: Option<&dyn Fn(u32) -> Option<Val>>,
     ) -> Result<Vec<(&str, Val)>, String> {
+        let mut vars = Vec::with_capacity(self.vars.len());
+        self.try_read_with(state, handle, |name, value| {
+            vars.push((name, value));
+            Ok(())
+        })?;
+        Ok(vars)
+    }
+
+    /// Decode all variables as [`Self::try_decode_with`] does, handing each on as it is read
+    pub fn try_read_with<'a>(
+        &'a self,
+        state: &[u64],
+        handle: Option<&dyn Fn(u32) -> Option<Val>>,
+        mut each: impl FnMut(&'a str, Val) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.check_state(state)
             .map_err(|e| format!("invalid packed state: {e:?}"))?;
-        self.vars
-            .iter()
-            .map(|v| {
-                let value = self
-                    .lay(state, &v.lay, handle)
-                    .map_err(|e| format!("invalid packed value for {}: {e:?}", v.name))?;
-                Ok((v.name.as_str(), value))
-            })
-            .collect()
+        for v in &self.vars {
+            match self.lay(state, &v.lay, handle) {
+                Ok(value) => each(&v.name, value)?,
+                Err(e) => return Err(format!("invalid packed value for {}: {e:?}", v.name)),
+            }
+        }
+        Ok(())
     }
 
     /// Decode a trusted state for trace rendering

@@ -56,6 +56,8 @@ pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(Effec
 /// States one case may reach, which keeps the LIR interpreter's walk short
 const STATE_LIMIT: usize = 4096;
 
+const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
+
 /// The kind of a decline with what identifies it, apart from its wording
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decline {
@@ -69,7 +71,6 @@ pub enum Decline {
     Set,
     Startup,
     InitialEvaluation,
-    StateArithmetic,
     Integer,
     Interned,
     DeviceLiveness,
@@ -82,13 +83,12 @@ impl From<&DeclineReason> for Decline {
             DeclineReason::Expansion(_) | DeclineReason::Budget { .. } => Self::Budget,
             DeclineReason::InitialEvaluation => Self::InitialEvaluation,
             DeclineReason::IntegerWidth => Self::Integer,
-            DeclineReason::StateArithmetic => Self::StateArithmetic,
             DeclineReason::IdentitySensitive { .. } => Self::Identity,
             DeclineReason::StartupAdmission { .. } => Self::Startup,
             DeclineReason::UnsupportedEffect { .. } => Self::Effect,
             DeclineReason::UnboundedRecursion { .. } => Self::Recursion,
             DeclineReason::InternedHandle { .. } => Self::Interned,
-            DeclineReason::LayoutLimit { .. } => Self::Layout,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => Self::Layout,
             DeclineReason::ResourceLimit { .. } => Self::Resource,
             DeclineReason::UnboundedSet { .. } => Self::Set,
             DeclineReason::UnsupportedFeature { .. } => Self::Feature,
@@ -252,7 +252,7 @@ impl Case {
 
     /// Compiles the startup alone, for a check that never ends on the interpreter
     pub fn compile_only(&self) -> Result<Compiled, Decline> {
-        compile(&self.name, &self.snapshot(), self.compile)
+        compile(&self.name, &self.snapshot(), self.compile, CPU)
     }
 
     /// What startup freezes, with nothing searched
@@ -278,7 +278,7 @@ impl Case {
     ) -> Result<CompiledPackage, ControlledError> {
         let snapshot = self.snapshot();
         pipeline::compile_under(
-            &compiler_input(&self.name, &snapshot),
+            &compiler_input(&self.name, &snapshot, CPU),
             self.compile,
             control,
         )
@@ -287,7 +287,7 @@ impl Case {
     /// How the check compiled from hints `seed` made wrong compares with `reference`
     pub fn misguessed(&self, reference: &Reference, seed: u64) -> Outcome {
         let snapshot = self.snapshot();
-        let input = compiler_input(&self.name, &snapshot);
+        let input = compiler_input(&self.name, &snapshot, CPU);
         let facts = analyze(&input, self.compile).expect("an analysis");
         let package = match finish(facts.misguess(seed)) {
             Ok(package) => package,
@@ -307,6 +307,50 @@ impl Case {
     /// Runs the check on the reference interpreter and compiles its startup, returning the raw
     /// interpreter verdict alongside [`Ran`]
     pub fn run_with_verdict(&self) -> (Ran, Option<Verdict>) {
+        self.run_for(CPU)
+    }
+
+    /// The GPU's own package gives TLC's answer `end` and `counts` on the LIR interpreter and on
+    /// Cranelift, with the trace of the reference interpreter where that answers, and both
+    /// dialects take it
+    #[track_caller]
+    pub fn answers_on_gpus(&self, end: End, counts: Counts) -> Compiled {
+        let ran = self.run_for(GPU).0;
+        let compiled = match ran.compiled {
+            Some(Ok(compiled)) => compiled,
+            other => panic!("{}: not compiled: {:?}", self.name, other.map(|r| r.err())),
+        };
+        assert!(compiled.lir().intern.is_none(), "{}", self.name);
+        if ran.reference.end != End::Refused {
+            ran.reference.expect(&self.name, &end, Some(counts));
+            if let Some(found) = compiled.behavior(&end) {
+                assert_eq!(found, ran.reference.trace, "{}", self.name);
+            }
+        }
+        // the search generates all of Init, where TLC counts up to the state that fails
+        let searched = match (&end, counts) {
+            (End::InvariantError(_), (distinct, _, 1)) => {
+                (distinct, compiled.lir().meta.init_generated, 1)
+            }
+            _ => counts,
+        };
+        let reached = (counts.0 as usize).max(STATE_LIMIT);
+        compiled.engines_agree_until(reached, &|s| s.fails_as(&end));
+        compiled.answers(&Reference {
+            end,
+            counts: Some(searched),
+            prints: Vec::new(),
+            trace: Vec::new(),
+        });
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            if let Err(b) = compiled.package.runnable_gpu(dialect) {
+                panic!("{} {dialect:?}: {b}", self.name);
+            }
+        }
+        compiled
+    }
+
+    fn run_for(&self, request: CompileRequest) -> (Ran, Option<Verdict>) {
         let started = startup(
             &self.spec,
             &self.cfg,
@@ -319,6 +363,7 @@ impl Case {
                         let settled = Reference {
                             end: End::from(&report.verdict),
                             counts: None,
+                            trace: Vec::new(),
                             prints: report.prints.into_values(),
                         };
                         return Ok((settled, Some(verdict), None));
@@ -338,7 +383,7 @@ impl Case {
         let ran = Ran {
             name: self.name.clone(),
             reference,
-            compiled: snapshot.map(|s| compile(&self.name, &s, self.compile)),
+            compiled: snapshot.map(|s| compile(&self.name, &s, self.compile, request)),
         };
         (ran, verdict)
     }
@@ -474,6 +519,8 @@ pub struct Reference {
     pub end: End,
     pub counts: Option<Counts>,
     pub prints: Vec<Vec<String>>,
+    /// The counterexample's states as TLC prints them
+    pub trace: Vec<PrintedState>,
 }
 
 impl From<Result<Report, Stop>> for Reference {
@@ -482,6 +529,7 @@ impl From<Result<Report, Stop>> for Reference {
             Ok(r) => Self {
                 end: End::from(&r.verdict),
                 counts: totals(&r),
+                trace: printed_states(r.trace.as_ref()),
                 prints: r.prints.into_values(),
             },
             Err(Stop::Startup { stop, .. }) => Self::from(Err(*stop)),
@@ -489,17 +537,40 @@ impl From<Result<Report, Stop>> for Reference {
                 end: End::Refused,
                 counts: None,
                 prints: Vec::new(),
+                trace: Vec::new(),
             },
             Err(stop) => panic!("a stop no case expects: {stop:?}"),
         }
     }
 }
 
+/// Each variable of a state with its value as TLC prints it
+pub type PrintedState = BTreeMap<String, String>;
+
+/// The states of the counterexample as TLC prints them
+fn printed_states(trace: Option<&warpspec_interp::Trace>) -> Vec<PrintedState> {
+    let Some(trace) = trace else {
+        return Vec::new();
+    };
+    let states = trace.json["trace"].as_array().expect("a trace's states");
+    let text = |s: &serde_json::Value| {
+        let vars = s["tla"].as_object().expect("a printed state").iter();
+        vars.map(|(name, v)| {
+            (
+                name.clone(),
+                v.as_str().expect("a printed value").to_string(),
+            )
+        })
+        .collect()
+    };
+    states.iter().map(text).collect()
+}
+
 /// The counts TLC reports, which a replay of an initial state's error adds to
 fn totals(r: &Report) -> Option<Counts> {
     let at = match &r.verdict {
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {
@@ -575,9 +646,13 @@ impl Ran {
     }
 }
 
-fn compiler_input<'s>(name: &str, snapshot: &'s StartupSnapshot) -> CompilerInput<'s> {
+fn compiler_input<'s>(
+    name: &str,
+    snapshot: &'s StartupSnapshot,
+    request: CompileRequest,
+) -> CompilerInput<'s> {
     snapshot
-        .compiler_input(CPU)
+        .compiler_input(request)
         .unwrap_or_else(|e| panic!("{name}: no compiler input: {e}"))
 }
 
@@ -585,8 +660,9 @@ fn compile(
     name: &str,
     snapshot: &Arc<StartupSnapshot>,
     options: CompileOptions,
+    request: CompileRequest,
 ) -> Result<Compiled, Decline> {
-    let input = compiler_input(name, snapshot);
+    let input = compiler_input(name, snapshot, request);
     let declined = |e: LowerError| match e {
         LowerError::Declined(d) => {
             eprintln!("{name}: {d}");
@@ -594,12 +670,8 @@ fn compile(
         }
         LowerError::Internal(why) => panic!("{name}: a compiler defect: {why}"),
     };
-    let package = pipeline::compile(&input, options).map_err(declined)?;
-    // the same passes without the optimizer, whose output must be the package's
-    let solved = analyze(&input, options).expect("a second analysis");
-    let core = verify_core(specialize(infer_schema(solved).expect("a layout")).expect("Core"))
-        .expect("verified Core");
-    let (CompiledArtifact::Verdict(raw), layout) = lower_raw(&core).expect("raw LIR") else {
+    let (package, (raw, layout)) = pipeline::compile_with_raw(&input, options).map_err(declined)?;
+    let CompiledArtifact::Verdict(raw) = raw else {
         panic!("{name}: a verdict request gives a verdict module");
     };
     assert_eq!(&layout, package.layout(), "{name}");
@@ -655,14 +727,20 @@ impl Compiled {
     /// [`Self::engines_agree`] for a model of up to `limit` states
     #[track_caller]
     pub fn engines_agree_over(&self, limit: usize) {
+        self.engines_agree_until(limit, &|_| false);
+    }
+
+    /// [`Self::engines_agree_over`] up to the first state that is `last`
+    #[track_caller]
+    fn engines_agree_until(&self, limit: usize, last: &dyn Fn(&Step) -> bool) {
         let name = &self.name;
-        let raw = walk_within(&self.raw, Engine::Interp, limit);
+        let raw = walk_until(&self.raw, Engine::Interp, limit, last);
         for (m, engine) in [
             (&self.raw, Engine::Cranelift),
             (self.lir(), Engine::Interp),
             (self.lir(), Engine::Cranelift),
         ] {
-            let other = walk_within(m, engine, limit);
+            let other = walk_until(m, engine, limit, last);
             assert_eq!(raw.steps.len(), other.steps.len(), "{name} {engine:?}");
             for (a, b) in raw.steps.iter().zip(&other.steps) {
                 assert_eq!(a, b, "{name} {engine:?}");
@@ -678,6 +756,7 @@ impl Compiled {
             end,
             counts: Some(counts),
             prints: Vec::new(),
+            trace: Vec::new(),
         });
     }
 
@@ -927,6 +1006,45 @@ impl Compiled {
             .collect()
     }
 
+    /// The behavior the LIR interpreter's search ends with at the first state that fails as
+    /// `end` tells, each state as TLC prints it. None for a check that fails at no state here
+    fn behavior(&self, end: &End) -> Option<Vec<PrintedState>> {
+        if !matches!(
+            end,
+            End::Violated(_) | End::InvariantError(_) | End::Deadlock | End::NextError
+        ) {
+            return None;
+        }
+        let fails = |s: &Step| s.fails_as(end);
+        let steps = walk_until(self.lir(), Engine::Interp, STATE_LIMIT, &fails).steps;
+        let mut at = steps.len().checked_sub(1).filter(|i| fails(&steps[*i]))?;
+        let mut behavior = vec![at];
+        // a state is met first from the first state that leads to it
+        while let Some(from) = steps[..at]
+            .iter()
+            .position(|s| s.kept.contains(&steps[at].state))
+            .filter(|_| {
+                !self
+                    .lir()
+                    .meta
+                    .init
+                    .chunks(steps[at].state.len())
+                    .any(|i| i == steps[at].state)
+            })
+        {
+            at = from;
+            behavior.push(at);
+        }
+        let printed = |i: &usize| {
+            let vars = self.package.layout().try_decode(&steps[*i].state);
+            let vars = vars.expect("a decodable state");
+            (vars.iter())
+                .map(|(name, v)| (name.to_string(), v.to_tla()))
+                .collect()
+        };
+        Some(behavior.iter().rev().map(printed).collect())
+    }
+
     /// Each initial state Init lists, repeats and all, with the pair of fingerprints that keys it
     pub fn keyed_initial_states(&self) -> Vec<(Vec<u64>, (u64, u64))> {
         let m = self.lir();
@@ -1012,6 +1130,25 @@ struct Step {
     pruned: Vec<u32>,
 }
 
+impl Step {
+    /// Whether a search that ends as `end` ends at this state
+    fn fails_as(&self, end: &End) -> bool {
+        match end {
+            End::Violated(_) | End::InvariantError(_) => self.invariants != 0,
+            End::Deadlock => self.returned == 0,
+            End::NextError => self.overflow != 0,
+            End::Pass
+            | End::PropertyViolated(_)
+            | End::LivenessViolated(_)
+            | End::InitError
+            | End::AssumeFailed
+            | End::LivenessError
+            | End::InitTemporalError
+            | End::Refused => false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Walk {
     steps: Vec<Step>,
@@ -1025,6 +1162,16 @@ fn walk(m: &VerifiedModule, engine: Engine) -> Walk {
 }
 
 fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
+    walk_until(m, engine, limit, &|_| false)
+}
+
+/// [`walk_within`], ending at the first state that is `last`
+fn walk_until(
+    m: &VerifiedModule,
+    engine: Engine,
+    limit: usize,
+    last: &dyn Fn(&Step) -> bool,
+) -> Walk {
     let (steps, prints) = with_runtime(m, |hosts| match engine {
         Engine::Interp => {
             let it = Interp::new(m)
@@ -1036,7 +1183,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
                     .bits()
                     .expect("a scalar")
             };
-            expand(m, limit, |s| {
+            expand_until(m, limit, last, |s| {
                 let mut sink = Collect::new(hosts);
                 let fingerprint = (
                     call("fingerprint", s, &mut sink) as u64,
@@ -1059,7 +1206,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
         Engine::Cranelift => {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles the module");
             let traced = TracedModel::compile_with(m, hosts).expect("the trace walks compile");
-            expand(m, limit, |s| {
+            expand_until(m, limit, last, |s| {
                 let mut buf = StateBuf::new(jit.words());
                 let fingerprint = (
                     jit.fingerprint(s),
@@ -1105,7 +1252,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
 fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
     let kept = || m.meta.init.chunks_exact(m.meta.words as usize);
     if !m.meta.view_init_error()
-        || !m.meta.init_pruned.is_empty()
+        || (m.meta.checks.pruned_codes()).is_some_and(|codes| !codes.init.is_empty())
         || kept().any(|s| jit.invariants_hold(s) != 0)
     {
         return None;
@@ -1121,7 +1268,16 @@ fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
     Some((keys.len() as u64, m.meta.init_generated, 1))
 }
 
-fn expand(m: &VerifiedModule, limit: usize, mut step: impl FnMut(&[u64]) -> Step) -> Vec<Step> {
+fn expand(m: &VerifiedModule, limit: usize, step: impl FnMut(&[u64]) -> Step) -> Vec<Step> {
+    expand_until(m, limit, &|_| false, step)
+}
+
+fn expand_until(
+    m: &VerifiedModule,
+    limit: usize,
+    last: &dyn Fn(&Step) -> bool,
+    mut step: impl FnMut(&[u64]) -> Step,
+) -> Vec<Step> {
     let mut queue: VecDeque<Vec<u64>> = m
         .meta
         .init
@@ -1141,7 +1297,11 @@ fn expand(m: &VerifiedModule, limit: usize, mut step: impl FnMut(&[u64]) -> Step
         }
         assert!(seen.len() <= limit, "a case of too many states");
         queue.extend(out.kept.iter().cloned());
+        let done = last(&out);
         steps.push(out);
+        if done {
+            break;
+        }
     }
     steps
 }
@@ -1467,7 +1627,7 @@ fn misguessed_from_snapshot(
     verdict: Option<&Verdict>,
     seed: u64,
 ) -> MisguessRun {
-    let input = compiler_input(name, snapshot);
+    let input = compiler_input(name, snapshot, CPU);
     let facts = analyze(&input, options).expect("an analysis");
     let package = match finish(facts.misguess(seed)) {
         Ok(package) => package,

@@ -15,14 +15,26 @@ use super::{analysis, schema};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GpuRefusal {
     /// The search calls a TLC runtime operator, whose effect no GPU kernel performs
-    Runtime {
-        /// The operator, such as `PrintT`
-        operator: JavaOverride,
-        /// The definitions that apply it
-        within: Vec<OpId>,
-    },
+    Runtime(RuntimeUse),
     /// What the compiler declined
     Declined(DeclineReason),
+}
+
+/// A TLC runtime operator whose effect the search may perform
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeUse {
+    /// The operator, such as `PrintT`
+    pub operator: JavaOverride,
+    /// The definitions that apply it
+    pub within: Vec<OpId>,
+}
+
+impl RuntimeUse {
+    /// Every use in the search of `input`, which a check names once its compilation has declined
+    /// the effect. Empty where the input declines for another reason first
+    pub fn all(input: &CompilerInput<'_>, options: CompileOptions) -> Vec<Self> {
+        analysis::runtime_uses(input, options)
+    }
 }
 
 impl From<DeclineReason> for GpuRefusal {

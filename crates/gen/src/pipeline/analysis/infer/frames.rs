@@ -8,9 +8,9 @@ use warpspec_sema::hir::{
 };
 
 use super::super::callgraph::kept;
-use super::super::search::Capture;
+use super::super::search::{Capture, CaptureSlot, PassedOperator};
 use super::super::shape::{ShapeId, Shapes};
-use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
+use super::{Cx, EXACT_CALLS, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, STEP_DEPTH};
 
 /// The lexical site that opened a frame of local names, so distinct binders can never alias
 /// in [`Infer::env_ids`] even when their parent environment and slot keys match
@@ -18,6 +18,7 @@ use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
 pub(in crate::pipeline::analysis) enum BinderSite {
     Root,
     Capture(usize, usize),
+    CaptureArg(ExprId, usize),
     Quant(ExprId, u32),
     Let(ExprId),
     Call(OpId),
@@ -56,7 +57,8 @@ impl std::hash::Hash for Scoped<'_> {
 #[derive(Clone)]
 pub(super) enum Slot<'a> {
     Shape(ShapeId),
-    /// An argument that reads a next state, read again at each use
+    /// An argument that reads a next state or one a composition walks through, read again at
+    /// each use
     Lazy(Scoped<'a>),
     Let(&'a LetDef),
     Op(Callee<'a>),
@@ -116,21 +118,70 @@ impl<'a> Infer<'a, '_> {
         self.push(env, site, g.defs.iter().map(Slot::Let).collect())
     }
 
+    /// The definition a LET that is evaluated binds in the slot of `d`, which the frame `at`
+    /// binds as a LET that is enumerated does; inference does not tell the two apart and
+    /// admits what either gives ([`LetDef::evaluated_as`])
+    pub(super) fn evaluated(&self, d: &LetDef, at: EnvId) -> Option<&'a LetDef> {
+        let of = d.evaluated_as?;
+        match self.frames.get(at.0 as usize)?.slots.get(of as usize)? {
+            Slot::Let(original) => Some(original),
+            Slot::Shape(_) | Slot::Lazy(_) | Slot::Op(_) => None,
+        }
+    }
+
     pub(super) fn captured(&mut self, action_idx: usize, frames: &[Capture<'a>]) -> EnvId {
+        self.captured_with(frames, &|frame_idx| {
+            BinderSite::Capture(action_idx, frame_idx)
+        })
+    }
+
+    fn captured_with(
+        &mut self,
+        frames: &[Capture<'a>],
+        site_for: &dyn Fn(usize) -> BinderSite,
+    ) -> EnvId {
         frames
             .iter()
             .enumerate()
             .fold(ROOT, |env, (frame_idx, frame)| {
-                let site = BinderSite::Capture(action_idx, frame_idx);
+                let site = site_for(frame_idx);
                 match frame {
-                    Capture::Values(vs) => {
-                        let slots = vs
+                    Capture::Slots(slots) => {
+                        let slots = slots
                             .iter()
-                            .map(|v| Slot::Shape(self.s.value((*v).clone())))
+                            .map(|slot| match slot {
+                                CaptureSlot::Value(v) => Slot::Shape(self.s.value((*v).clone())),
+                                CaptureSlot::Argument(expr, inner) => {
+                                    let inner_env = self.captured_with(inner, &|idx| {
+                                        BinderSite::CaptureArg(expr.id(), idx)
+                                    });
+                                    Slot::Lazy(Scoped {
+                                        expr,
+                                        env: inner_env,
+                                    })
+                                }
+                                CaptureSlot::Operator(op, inner) => {
+                                    let at = match op {
+                                        PassedOperator::Written(e) => e.id(),
+                                        PassedOperator::Definition(d) => d.body.id(),
+                                    };
+                                    let inner_env = self.captured_with(inner, &|idx| {
+                                        BinderSite::CaptureArg(at, idx)
+                                    });
+                                    match op {
+                                        PassedOperator::Written(e) => self
+                                            .callee(e, inner_env)
+                                            .map_or(Slot::Shape(Shapes::DYNAMIC), Slot::Op),
+                                        PassedOperator::Definition(d) => {
+                                            Slot::Op(Callee::Let(d, inner_env))
+                                        }
+                                    }
+                                }
+                            })
                             .collect();
                         self.push(env, site, slots)
                     }
-                    Capture::Definitions(g) => self.let_frame(g, env, site),
+                    Capture::Definitions { group: g, .. } => self.let_frame(g, env, site),
                 }
             })
     }
@@ -207,20 +258,19 @@ impl<'a> Infer<'a, '_> {
         }
         // a name for a variable, which the definition may prime
         let named = |s: &mut Self, a| s.target(a, Cx { init: true, ..cx }, 0).is_some();
+        let around = self.outer_arguments(body.id());
         let mut slots = Vec::with_capacity(args.len());
-        for (arity, a) in arities.into_iter().zip(args) {
+        for (at, (arity, a)) in arities.into_iter().zip(args).enumerate() {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
-            } else if named(self, a) || reads_next(a, cx.init) {
+            } else if named(self, a) || self.reads_next(a, cx) || self.reads_walked(a, cx) {
                 Slot::Lazy(Scoped {
                     expr: a,
                     env: cx.env,
                 })
             } else {
                 let mut shape = self.eval(a, cx);
-                if self.depth > EXACT_DEPTH {
-                    shape = self.s.open(shape);
-                }
+                shape = self.deep_argument(around.as_deref(), at, shape);
                 Slot::Shape(shape)
             });
         }
@@ -229,6 +279,50 @@ impl<'a> Infer<'a, '_> {
             false => self.push(outer, site, slots),
         };
         Some((body, Cx { env, ..cx }))
+    }
+
+    /// Whether the definition may read the argument `a` from another state than the one it is
+    /// called in, as the second action of a composition does
+    fn reads_walked(&mut self, a: &'a Expr, cx: Cx) -> bool {
+        if !self.composes {
+            return false;
+        }
+        let none = self.state(vec![Shapes::BOTTOM; self.input.program.vars.len()]);
+        self.eval(a, cx) != self.eval(a, Cx { now: none, ..cx })
+    }
+
+    /// The arguments of the innermost call of `body` being read
+    fn outer_arguments(&self, body: ExprId) -> Option<Rc<[Slot<'a>]>> {
+        let (_, env) = self.calls.iter().rev().find(|(id, _)| *id == body)?;
+        Some(self.frames.get(env.0 as usize)?.slots.clone())
+    }
+
+    /// What is taken for the argument `at` of a call, that holds `shape`. One nested deep holds
+    /// no known value. In a recursion it also holds that of the call outside, whose arguments
+    /// are `outer`, and is widened so that one which counts up or down is soon the same at every
+    /// level
+    fn deep_argument(&mut self, outer: Option<&[Slot<'a>]>, at: usize, shape: ShapeId) -> ShapeId {
+        let many = outer.is_some() && self.within > EXACT_CALLS;
+        if self.depth <= EXACT_DEPTH && !many {
+            return shape;
+        }
+        let shape = self.s.open(shape);
+        let Some(Slot::Shape(before)) = outer.and_then(|slots| slots.get(at)) else {
+            return shape;
+        };
+        let steps = match self.depth < STEP_DEPTH && !many {
+            true => self.steps.clone(),
+            false => Vec::new(),
+        };
+        self.s.widen(*before, shape, &steps)
+    }
+
+    /// As [`Self::deep_argument`], for the `key` a function whose body is `body` is applied to
+    pub(super) fn deep_key(&mut self, body: ExprId, key: ShapeId) -> ShapeId {
+        match self.outer_arguments(body).as_deref() {
+            Some(outer @ [_]) => self.deep_argument(Some(outer), 0, key),
+            Some(_) | None => key,
+        }
     }
 
     pub(super) fn enter_shapes(&mut self, c: Callee<'a>, args: Vec<ShapeId>) -> Scoped<'a> {
@@ -256,12 +350,19 @@ impl<'a> Infer<'a, '_> {
         if self.depth >= MAX_DEPTH {
             return Shapes::DYNAMIC;
         }
+        if self.depth == 0 {
+            self.within = 0;
+        }
+        let inside = self.calls.iter().any(|(id, _)| *id == e.id());
+        self.within = self.within.saturating_add(u32::from(inside));
         self.depth += 1;
         let mut assumed = Shapes::BOTTOM;
         let start = self.log.len();
         for _ in 0..8 {
             self.active.insert(key, (assumed, false));
+            self.calls.push((e.id(), cx.env));
             let got = self.eval(e, cx);
+            self.calls.pop();
             let used = self.active.remove(&key).is_some_and(|(_, used)| used);
             let grown = self.s.join(assumed, got);
             if !used || grown == assumed {
@@ -357,7 +458,7 @@ mod tests {
     use warpspec_sema::startup::CompilerInput;
 
     use super::*;
-    use crate::pipeline::analysis::infer::rounds::steps;
+    use crate::pipeline::analysis::infer::{reads::touched, rounds::steps};
     use crate::pipeline::analysis::shape::Span;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
     use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
@@ -388,6 +489,7 @@ mod tests {
     fn new_infer<'a, 'c>(input: &'a CompilerInput<'a>, control: Polling<'c>) -> Infer<'a, 'c> {
         Infer {
             input,
+            touched: touched(input),
             s: Shapes::new(&input.startup.tree),
             control,
             halted: None,
@@ -398,12 +500,18 @@ mod tests {
             }],
             env_ids: HashMap::new(),
             memo: HashMap::new(),
+            closed: HashMap::new(),
             acted: HashMap::new(),
             log: Vec::new(),
             active: HashMap::new(),
+            calls: Vec::new(),
+            within: 0,
             univ: Vec::new(),
             depth: 0,
             steps: steps(input),
+            composes: false,
+            rests: Vec::new(),
+            rest_ids: HashMap::new(),
         }
     }
 

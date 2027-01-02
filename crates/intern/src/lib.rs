@@ -22,7 +22,7 @@
 //! The arena stores the canonical values of `warpspec-value`, which owns TLC's order,
 //! equality, printing and operators for both its owned trees and this arena. The operators
 //! (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]). [`gm`] is the runtime that
-//! models `warpspec-gen` generates call for state variables holding interned values, and
+//! models `warpspec gen` writes call for state variables holding interned values, and
 //! [`compiled::CompiledArena`] the arena every compiled backend's arena calls reach
 //!
 //! A compiled model's constants come from a [`SeedImage`], which every run of the model can
@@ -52,5 +52,5 @@ pub use seed::{CheckpointError, Leases, Model, RunOccupancy, SeedImage, SeedMism
 pub use snapshot::{Name, RestoreError, Snapshot, SnapshotError};
 pub use symmetry::{Perm, Permuter};
 pub use value::{ArenaVal, DynVal, Handle, ModelId, StrId};
-pub use warpspec_value::canon::{Decline, OpFault, ResourceStop};
+pub use warpspec_value::canon::{Decline, Held, OpFault, ResourceStop};
 pub use warpspec_value::{MAX_SUBSET_BASE, is_name, str_lit, write_str_lit};

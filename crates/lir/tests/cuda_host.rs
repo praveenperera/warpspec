@@ -1,5 +1,5 @@
 //! The CUDA dialect's host oracle: the CUDA C++ NVRTC compiles (cuda/src/lib.rs `source()`:
-//! `#define WS_W`, cuda/cu/prelude.cuh and the model), with `#define WS_HOST` first and the
+//! `program_head`, cuda/cu/prelude.cuh and the model), with `#define WS_HOST` first and the
 //! host BFS of tests/host/bfs.h in place of cuda/cu/bfs.cuh, built with the host's C++
 //! compiler and searched on the CPU. It must reach TLC's counts and match the MSL host
 //! result on every GPU-eligible model small enough for the catalog sweep.
@@ -18,8 +18,8 @@ use warpspec_abi::walk::StepRule;
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_interp::{NextCause, Verdict};
 use warpspec_lir::gpu::{EntryPoint, PrunedCoverage, step_rule_source};
-use warpspec_lir::meta::Pruned;
-use warpspec_lir::{Dialect, ModelMeta};
+use warpspec_lir::{CheckCoverage, MissingChecks};
+use warpspec_lir::{Dialect, ModelMeta, program_head};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -39,8 +39,8 @@ fn driver(meta: &ModelMeta) -> String {
     }
     // Init's pruned states' failed checks, one 0 after them as C++ has no empty array
     let pruned: Vec<u32> = meta
-        .pruned
-        .codes()
+        .checks
+        .pruned_codes()
         .map_or_else(Vec::new, |c| c.init.clone());
     let pruned_words: Vec<String> = pruned.iter().chain([&0]).map(|c| format!("{c}u")).collect();
     format!(
@@ -60,8 +60,8 @@ fn driver(meta: &ModelMeta) -> String {
 /// The CUDA translation unit: NVRTC's source for the model, built for the host
 fn cuda_tu(code: &str, meta: &ModelMeta) -> String {
     format!(
-        "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n{driver}",
-        words = meta.words,
+        "#define WS_HOST\n{defs}#include \"{prelude}\"\n{code}\n{driver}",
+        defs = program_head(meta.words, Dialect::Cuda),
         prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
         driver = driver(meta),
     )
@@ -93,14 +93,15 @@ fn sim_tu(
     let words = meta.words as u64;
     let init: Vec<String> = meta.init.iter().map(|w| format!("{w}ull")).collect();
     let pruned = meta
-        .pruned
-        .codes()
+        .checks
+        .pruned_codes()
         .map_or_else(Vec::new, |c| c.init.clone());
     let pruned_words: Vec<String> = pruned.iter().chain(&[0]).map(|c| format!("{c}u")).collect();
     let (head, driver) = match d {
         Dialect::Cuda => (
             format!(
-                "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n{rule}#include \"{sim}\"\n",
+                "#define WS_HOST\n{defs}#include \"{prelude}\"\n{code}\n{rule}#include \"{sim}\"\n",
+                defs = program_head(meta.words, Dialect::Cuda),
                 prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
                 code = low.code(),
                 sim = root().join("crates/cuda/cu/sim.cuh").display(),
@@ -152,9 +153,9 @@ fn msl_head(code: &str, meta: &ModelMeta) -> String {
         .map(|l| format!("{l}\n"))
         .collect();
     format!(
-        "#include <cstdio>\n#include \"{shim}\"\n#define WS_W {words}\n{prelude}\n{code}\n",
+        "#include <cstdio>\n#include \"{shim}\"\n{defs}{prelude}\n{code}\n",
         shim = host_dir().join("msl_shim.h").display(),
-        words = meta.words,
+        defs = program_head(meta.words, Dialect::Msl),
     )
 }
 
@@ -262,23 +263,22 @@ fn cardinality_fault_stops_before_the_first_successor() {
 
 #[test]
 fn swapped_record_values_search_to_tlc_counts() {
-    let decline = gpu_module("swap_keys").unwrap_err();
-    assert!(
-        matches!(decline, DeclineReason::InternedHandle { .. }),
-        "{decline}"
-    );
     let report = interpreted("swap_keys");
     assert_eq!(report.verdict, Verdict::Passed);
     let stats = report.stats;
     assert_eq!((stats.distinct, stats.generated, stats.depth), (7, 33, 5));
 
-    let module = gpu_module("host_swap_record").unwrap();
-    for d in [Dialect::Cuda, Dialect::Msl] {
-        assert_eq!(
-            host_search("host_swap_record", &module, d).unwrap(),
-            line(2, 3, 2, "none", 0),
-            "{d:?}"
-        );
+    for (name, (distinct, generated, depth)) in
+        [("swap_keys", (7, 33, 5)), ("host_swap_record", (2, 3, 2))]
+    {
+        let module = gpu_module(name).unwrap();
+        for d in [Dialect::Cuda, Dialect::Msl] {
+            assert_eq!(
+                host_search(name, &module, d).unwrap(),
+                line(distinct, generated, depth, "none", 0),
+                "{name} {d:?}"
+            );
+        }
     }
 }
 
@@ -290,6 +290,8 @@ fn cuda_searches_to_tlc_counts_on_the_host() {
         ("ewd998big_n2", (16354, 83308, 35)),
         ("lm_c6", (724274, 2729079, 61)),
         ("ewd998_n3", (1520618, 11238019, 59)),
+        ("lm_n4c3", (955798, 7302151, 33)),
+        ("pc_r2", (1321761, 16959159, 28)),
     ] {
         let got = cuda_search(name).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got, line(d, g, depth, "none", 0), "{name}");
@@ -328,7 +330,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
     for dialect in [Dialect::Cuda, Dialect::Msl] {
         let search = |name: &str| {
             let low = gpu(name, dialect).unwrap_or_else(|b| panic!("{b}"));
-            assert!(low.meta().pruned.codes().is_some(), "{name}");
+            assert!(low.meta().checks.pruned_codes().is_some(), "{name}");
             let (tu, flags): (String, &[&str]) = match dialect {
                 Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
                 Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
@@ -349,7 +351,10 @@ fn pruned_states_fail_their_checks_on_the_host() {
         );
         // the same models with those checks left out pass
         let low = gpu_probe("trace_pruned", dialect).expect("lowers");
-        assert_eq!(low.meta().pruned, Pruned::Skipped);
+        assert_eq!(
+            low.meta().checks,
+            CheckCoverage::Incomplete(MissingChecks::Pruned)
+        );
         assert_eq!(low.capabilities().pruned, PrunedCoverage::Skipped);
     }
 }
@@ -386,6 +391,22 @@ fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
         assert_eq!(
             ["completed", "steps", "max_depth", "generated"].map(|k| v[k].as_u64()),
             [200, 6000, 30, 6000].map(Some),
+            "{v}"
+        );
+    }
+
+    // no behavior of EWD998 fails, and many end before the depth limit
+    for (generate, states, steps) in [(false, 12_888, 9_688), (true, 25_945, 23_548)] {
+        let (v, meta) = walk("ewd998_n3", generate, 500, 100, 1);
+        assert_eq!(v["failing"], serde_json::Value::Null, "{v}");
+        assert_eq!(
+            ["completed", "steps", "max_depth"].map(|k| v[k].as_u64()),
+            [500, steps, 100].map(Some),
+            "{v}"
+        );
+        assert_eq!(
+            v["generated"].as_u64().unwrap() + meta.init_generated,
+            states,
             "{v}"
         );
     }
@@ -562,6 +583,23 @@ fn cuda_and_msl_host_builds_agree() {
             ),
             "{name}: {reason}"
         );
+        // a probe leaves the checks on pruned states out, and searches alike in both languages
+        let probe = |d| {
+            let low = gpu_probe(name, d).unwrap_or_else(|e| panic!("{name} {d:?}: {e}"));
+            assert_eq!(
+                low.meta().checks,
+                CheckCoverage::Incomplete(MissingChecks::Pruned),
+                "{name}"
+            );
+            let (tu, flags): (String, &[&str]) = match d {
+                Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
+                Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
+            };
+            build_run(&format!("{name}.{d:?}.probe"), &tu, flags).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let cuda = probe(Dialect::Cuda);
+        assert!(cuda.starts_with("{\"distinct\":"), "{name}: {cuda}");
+        assert_eq!(cuda, probe(Dialect::Msl), "{name}");
     }
     let compared = compared.into_inner();
     assert!(compared >= 20);
@@ -618,8 +656,8 @@ int main() {
             .join(", ");
         let head = match d {
             Dialect::Cuda => format!(
-                "#define WS_HOST\n#define WS_W {}\n#include \"{}\"\n{}\n",
-                meta.words,
+                "#define WS_HOST\n{}#include \"{}\"\n{}\n",
+                program_head(meta.words, Dialect::Cuda),
                 root().join("crates/cuda/cu/prelude.cuh").display(),
                 run.code()
             ),

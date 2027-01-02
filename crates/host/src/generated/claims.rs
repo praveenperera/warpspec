@@ -46,6 +46,12 @@ pub(crate) fn claim_internal(
     })
 }
 
+/// Admits how the search of `P` ended, whose builds have no action where the model names none
+pub(crate) fn admit<P: Spec>(request: warpspec_abi::wire::claim::Request, exit: warpspec_abi::wire::claim::SearchExit) -> Result<warpspec_abi::wire::claim::ExitClaim> {
+    use warpspec_abi::wire::claim::ExitClaim;
+    Ok(if P::meta().names_builds() { ExitClaim::new(request, exit)? } else { ExitClaim::unnamed(request, exit)? })
+}
+
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a> {
     /// The installed model the search runs, by name: the request's own model for a runner
@@ -55,7 +61,7 @@ pub struct ClaimSearch<'a> {
     /// The model and search to run
     pub request: &'a warpspec_abi::wire::claim::Request,
     /// Limits and key representation for this run
-    pub storage: &'a crate::ResolvedStorage,
+    pub storage: &'a crate::Storage,
 }
 impl WithModel for ClaimSearch<'_> {
     type Out = Result<crate::HostExit>;
@@ -63,7 +69,7 @@ impl WithModel for ClaimSearch<'_> {
     fn run<P: Spec>(self) -> Self::Out {
         use crate::search::{Discoveries, RouteRefusal};
         use crate::{HostExit, Registers, SeenStates};
-        use warpspec_abi::wire::claim::{BfsExit, ExitClaim, Progress, SearchExit, Stop};
+        use warpspec_abi::wire::claim::{BfsExit, Progress, SearchExit, Stop};
         let request = self.request;
         let meta = P::meta();
         if request.words.get() != P::words() as u64 || self.model != meta.name {
@@ -104,7 +110,7 @@ impl WithModel for ClaimSearch<'_> {
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
-        let mut claim = ExitClaim::new(request.clone(), outcome)?;
+        let mut claim = admit::<P>(request.clone(), outcome)?.with_elapsed(seen.elapsed);
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
@@ -113,7 +119,7 @@ impl WithModel for ClaimSearch<'_> {
                 .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
         // the search records the index it ended with wherever it opened a checkpoint
-        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
+        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index, seen.elapsed));
         if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, checkpoint));
@@ -127,6 +133,11 @@ impl WithModel for ClaimSearch<'_> {
         };
         let index = seen.index;
         let liveness = seen.liveness.take();
+        // the interpreter repeats Init to confirm a failure there, and records it itself
+        let graph = match claim.outcome() {
+            SearchExit::Bfs(BfsExit::InitFailure(_)) => None,
+            _ => seen.graph.take().map(warpspec_abi::wire::graph::GraphWriter::finish),
+        };
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else if request.seen_states {
@@ -137,6 +148,7 @@ impl WithModel for ClaimSearch<'_> {
         Ok(HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)
-            .with_liveness(liveness))
+            .with_liveness(liveness)
+            .with_graph(graph))
     }
 }

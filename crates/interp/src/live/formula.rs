@@ -14,10 +14,11 @@ use warpspec_sema::level::LevelSemantics;
 use warpspec_sema::liveness::{self, Setup};
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{
-    self, AssembleError, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError,
-    TemporalCheck, Translator,
+    self, AngleOperands, AssembleError, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape,
+    TableauError, TemporalCheck, Translator,
 };
 
+use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Env, LetFrom, Machine, let_frame, lookup, push,
@@ -25,7 +26,7 @@ use crate::eval::{
 use crate::level::{Level, Outer};
 use crate::startup::{DomainPhase, ScopedTemporal, constant_error};
 use crate::value::Value;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, FairOperands, OpId, Temporal};
 
 pub(crate) use warpspec_tableau::tlc_schedule::{Fair, Schedule};
 
@@ -104,6 +105,19 @@ impl<'p> Plan<'p> {
             .flat_map(|r| r.atoms.state.iter().chain(&r.atoms.step));
         let read = self.state.iter().chain(&self.step);
         read.chain(replayed).map(|atom| &atom.env)
+    }
+
+    /// What TLC's liveness step does for these checks
+    pub(crate) fn steps(&self) -> LiveSteps {
+        match self
+            .schedule
+            .solutions
+            .iter()
+            .any(|s| !s.particles.is_empty())
+        {
+            true => LiveSteps::Revisit,
+            false => LiveSteps::Stutter,
+        }
     }
 
     /// Whether the PROPERTIES simplified to TRUE, so no behavior can violate them and a
@@ -222,11 +236,11 @@ fn is_concrete_key(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(is_concrete_key),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| is_concrete_key(x)),
+        Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| is_concrete_key(x)),
         Value::Fun(ps, _) => ps
             .iter()
             .all(|(k, x)| is_concrete_key(k) && is_concrete_key(x)),
-        Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Lazy(_) | Value::LazyFun(_) | Value::Misread(_) => false,
     }
 }
 
@@ -271,11 +285,15 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             ExprKind::Temporal(Temporal::LeadsTo, xs) if xs.len() == 2 => {
                 Shape::LeadsTo(&xs[0], &xs[1])
             }
-            ExprKind::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) if xs.len() == 2 => {
+            ExprKind::Temporal(Temporal::Wf | Temporal::Sf, _) if let Some(f) = e.fair() => {
+                let read = |o: FairOperands<'p>| AngleOperands {
+                    sub: o.sub,
+                    act: o.act,
+                };
                 Shape::Fair {
-                    strong: *kind == Temporal::Sf,
-                    sub: &xs[0],
-                    act: &xs[1],
+                    strong: f.strong,
+                    enabled: read(f.enabled),
+                    step: read(f.step),
                 }
             }
             ExprKind::Enabled(x) => Shape::Enabled(x),

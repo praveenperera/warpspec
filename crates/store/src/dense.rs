@@ -16,14 +16,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use warpspec_abi::walk::{GAMMA, MIX_1, MIX_2};
+
 /// Most used bits a dense key may have: 2^28 keys, a 32 MiB bitmap
 pub const MAX_BITS: u32 = 28;
 
 /// The seed the generated fingerprint of a one-word state mixes in: `fmix(FP_SEED ^ word)`
-pub const FP_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-
-const MIX_1: u64 = 0xbf58_476d_1ce4_e5b9;
-const MIX_2: u64 = 0x94d0_49bb_1331_11eb;
+pub const FP_SEED: u64 = GAMMA;
 
 /// The multiplicative inverse of the odd `c` modulo 2^64, by Newton's iteration: each step
 /// doubles the bits that are right, from the 3 an odd number's own inverse starts with

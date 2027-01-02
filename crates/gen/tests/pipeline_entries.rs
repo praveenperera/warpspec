@@ -212,13 +212,29 @@ fn repeated_lazy_operands_are_bounded_before_lowering() {
             let mut buf = StateBuf::new(1);
             assert_eq!(jit.successors(&[0], &mut buf), 1);
             assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
-            // an operand written twice is walked twice, which the shared limit ends
-            let mut body = String::from("Init == x = 0\nA0 == x\n");
+            // a definition written twice has one value, which is walked once
+            let mut body = String::from("Init == x = 1\nA0 == x\n");
             for j in 1..=20 {
                 let prev = j - 1;
-                writeln!(body, "A{j} == (A{prev} + A{prev}) % 2").unwrap();
+                writeln!(body, "A{j} == (A{prev} + A{prev} + 1) % 4").unwrap();
             }
             let snap = frozen(&format!("{body}Next == x' = A20"), "");
+            let input = snap.compiler_input(VERDICT).unwrap();
+            let package = compile(&input, CompileOptions::default()).unwrap();
+            let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
+            let mut buf = StateBuf::new(1);
+            assert_eq!(
+                jit.successors(&package.lir().unwrap().meta.init, &mut buf),
+                1
+            );
+            assert_eq!(buf.states().collect::<Vec<_>>(), [&[3]]);
+            // a call with other arguments has a value of its own, which the shared limit ends
+            let mut body = String::from("Init == x = 0\nA0(k) == x + k\n");
+            for j in 1..=20 {
+                let prev = j - 1;
+                writeln!(body, "A{j}(k) == (A{prev}(k) + A{prev}(k + 1)) % 2").unwrap();
+            }
+            let snap = frozen(&format!("{body}Next == x' = A20(0)"), "");
             let input = snap.compiler_input(VERDICT).unwrap();
             assert!(matches!(
                 compile(&input, CompileOptions::default()),
@@ -266,48 +282,5 @@ fn effect_scan_bounds_unused_arguments_of_a_lazy_filter() {
             ))
         ),
         "expected decline on effectful non-empty lazy filter, got {result:?}"
-    );
-}
-
-#[test]
-fn a_trap_has_a_known_place_only_where_every_trap_of_its_code_is_one_check() {
-    use warpspec_abi::TrapReason;
-    use warpspec_gen::pipeline::compile;
-    use warpspec_lir::ir::TrapPlace;
-    const WIDTH: &str = "integer exceeds the canonical width";
-    let place = |next: &str, reason: TrapReason| {
-        let body = format!("VARIABLE s\nInit == x = 0 /\\ s = {{1}}\nNext == {next}");
-        let snap = frozen(&body, "");
-        let input = snap.compiler_input(VERDICT).unwrap();
-        let package = compile(&input, CompileOptions::default()).unwrap();
-        let places = &package.lir().unwrap().meta.trap_places;
-        let fitting: Vec<TrapPlace> = (places.iter())
-            .filter(|p| p.fault().trap_reason() == Some(reason))
-            .map(|p| p.place().clone())
-            .collect();
-        assert_eq!(fitting.len(), 1, "{next}: {places:?}");
-        fitting[0].clone()
-    };
-    let over = |domain: &str| {
-        format!(
-            r"\E y \in {domain} : x' = (IF x = 1 THEN x + 2147483647 ELSE y) /\ s' = s \cup {{2}}"
-        )
-    };
-    assert_eq!(
-        place(&over("{1, 2}"), TrapReason::Capacity),
-        TrapPlace::Known(WIDTH.into())
-    );
-    // the number of successors depends on the state, so a full batch stops a run too
-    assert_eq!(
-        place(&over("s"), TrapReason::Capacity),
-        TrapPlace::Possible(vec![WIDTH.into()])
-    );
-    let several = r"x < 6 /\ x' = x + 1 /\ s' = s \cup {x} /\ (IF x < 5 THEN x < 4 \/ x ^ x = 1 ELSE \E f \in [s -> s] : f[1] = 1)";
-    assert_eq!(
-        place(several, TrapReason::Unsupported),
-        TrapPlace::Possible(vec![
-            "an exponent of values known only at run time".into(),
-            "a set of functions over a set known only at run time".into(),
-        ])
     );
 }

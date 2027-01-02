@@ -10,20 +10,28 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use warpspec_abi::TrapReason;
 use warpspec_gen::pipeline::DeclineReason;
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
 use warpspec_lir::{GpuModule, ProbeModule, Purpose, VerdictReady, Verified, verify};
 
 use crate::Target;
 use crate::isa::{Body, Class, Function, Inst, It, Kind, Module as Ptx, Reg, Src};
+use crate::kernels::model::{FINGERPRINT_FN, INVARIANTS_FN};
 use crate::kernels::{
-    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, abi,
+    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL,
 };
 use crate::lower::layout::reg_bits;
 use crate::lower::{DataSet, ModuleCx, Val, translate};
 use crate::test_support::{Machine, Stop};
 use crate::wide;
+use warpspec_abi::INV_OVERFLOW;
+use warpspec_abi::kernel::cuda::{CTL_WORDS, FLAG_DEADLOCK, FLAG_DEFER_INV, FLAG_DENSE};
+use warpspec_abi::kernel::{
+    CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, STOP_DONE, STOP_PAUSE,
+};
 
 // shared with warpspec-lir's differential tests, which use only part of each
 #[allow(dead_code)]
@@ -76,6 +84,18 @@ fn ptx<P: Purpose>(m: &Verified<P>) -> Ptx {
     crate::kernels::module(&gpu(m), Target::new(89).expect("sm_89")).expect("the kernels")
 }
 
+/// The codes of a pruned successor its slot cut short and of a failed property, 0 where `meta`
+/// has no checks on pruned states
+fn pruned_flags(meta: &warpspec_lir::ir::Meta) -> (u32, u32) {
+    (meta.checks.pruned_codes()).map_or((0, 0), |codes| (codes.truncated, codes.property))
+}
+
+fn lowered_pruned_checks() -> CheckCoverage {
+    CheckCoverage::Complete(warpspec_lir::PrunedChecks::Lowered(
+        warpspec_lir::PrunedCodes::canonical(Vec::new()),
+    ))
+}
+
 fn state(s: &[u64]) -> Value {
     Value::Array(
         s.iter()
@@ -99,6 +119,7 @@ fn scalar(v: &Value) -> u64 {
 
 mod trace_sim;
 mod trap_parity;
+mod trapped_state;
 
 /// One sink event recorded by [`Rec`] in emission order, paired with `Rec::generated`
 #[derive(Clone, Copy)]
@@ -155,12 +176,25 @@ fn interp_call(it: &Interp, f: &str, s: &[u64], sink: Option<&mut Rec>) -> Optio
     }
 }
 
-fn sim<T>(r: Result<T, Stop>) -> Option<T> {
-    match r {
-        Ok(v) => Some(v),
-        Err(Stop::Trap) => None,
-        Err(e) => panic!("the simulator stopped: {e:?}"),
-    }
+/// The model's `successors` of `s` as the kernels take them: the count, and what the sink got. A
+/// panic keeps what came before it, overflows the encoding and counts as one successor
+fn interp_successors(it: &Interp, s: &[u64]) -> (u64, Rec) {
+    let mut rec = Rec::default();
+    let n = interp_call(it, "successors", s, Some(&mut rec)).map(|n| scalar(&n));
+    rec.overflow |= n.is_none();
+    (n.unwrap_or(1), rec)
+}
+
+/// The invariant code of `s` as the kernels take it, [`INV_OVERFLOW`] for a panic
+fn interp_code(it: &Interp, s: &[u64]) -> u64 {
+    interp_call(it, "invariants_hold", s, None).map_or(INV_OVERFLOW.into(), |v| scalar(&v))
+}
+
+/// Calls the [`case_function`] `name`: its result's registers, `None` where it trapped
+fn call_case(mc: &mut Machine, name: &str, args: &[u64]) -> Result<Option<Vec<u64>>, Stop> {
+    let mut rets = mc.call_n(name, args)?;
+    let trapped = rets.pop().expect("a trap flag");
+    Ok((trapped == 0).then_some(rets))
 }
 
 /// A small deterministic generator, so a failure reproduces
@@ -213,9 +247,10 @@ fn sample(m: &Module, it: &Interp, n: usize) -> Vec<Vec<u64>> {
 /// the counters a level kernel flushes and the states it emitted
 #[derive(Debug, PartialEq, Eq)]
 struct Outcome {
-    fingerprint: Option<u64>,
-    invariants: Option<u64>,
-    successors: Option<([u64; 5], Vec<Vec<u64>>)>,
+    /// 0 for a state whose key trapped
+    fingerprint: u64,
+    invariants: u64,
+    successors: ([u64; 5], Vec<Vec<u64>>),
 }
 
 /// Synthetic fingerprints and invariant codes for the `k`th emit of a state on a 4-slot table
@@ -237,8 +272,8 @@ fn made_up_inv(added_idx: u64) -> u64 {
 }
 
 fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
-    let mut rec = Rec::default();
-    let successors = interp_call(it, "successors", s, Some(&mut rec)).map(|n| {
+    let (n, rec) = interp_successors(it, s);
+    let successors = {
         let mut st = [rec.generated, rec.emitted.len() as u64, 0, 0, 0];
         let mut inv = 0;
         let mut table = HashSet::new();
@@ -273,17 +308,17 @@ fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
         if rec.overflow {
             st[3] |= ERR_ENCODING;
         }
-        if scalar(&n) == 0 && m.meta.check_deadlock {
+        if n == 0 && m.meta.check_deadlock {
             st[3] |= ERR_DEADLOCK;
         }
         if inv != 0 {
             st[4] = 0xffff_ffff - inv;
         }
         (st, emitted)
-    });
+    };
     Outcome {
-        fingerprint: interp_call(it, "fingerprint", s, None).map(|v| scalar(&v)),
-        invariants: interp_call(it, "invariants_hold", s, None).map(|v| scalar(&v)),
+        fingerprint: interp_call(it, "fingerprint", s, None).map_or(0, |v| scalar(&v)),
+        invariants: interp_code(it, s),
         successors,
     }
 }
@@ -292,10 +327,10 @@ fn ptx_outcome(p: &Ptx, w: u64, flags: u64, s: &[u64]) -> Outcome {
     let emitted = RefCell::new(Vec::new());
     let checked = std::cell::Cell::new(0u64);
     let mut mc = Machine::new(p);
-    let fingerprint = sim(mc.call("ws_fingerprint", s)).map(|v| v.expect("a value"));
-    let invariants = sim(mc.call("ws_invariants", s)).map(|v| v.expect("a value"));
+    let mut value = |f| mc.call(f, s).expect("the call runs").expect("a value");
+    let (fingerprint, invariants) = (value(FINGERPRINT_FN), value(INVARIANTS_FN));
     mc.hook(
-        crate::kernels::FINGERPRINT_FN,
+        FINGERPRINT_FN,
         Box::new(|_, args| {
             let mut e = emitted.borrow_mut();
             let k = e.len() as u64;
@@ -304,7 +339,7 @@ fn ptx_outcome(p: &Ptx, w: u64, flags: u64, s: &[u64]) -> Outcome {
         }),
     );
     mc.hook(
-        crate::kernels::INVARIANTS_FN,
+        INVARIANTS_FN,
         Box::new(|_, _| {
             let n = checked.get();
             checked.set(n + 1);
@@ -319,7 +354,7 @@ fn ptx_outcome(p: &Ptx, w: u64, flags: u64, s: &[u64]) -> Outcome {
         mc.mem.buffer(OUTCOME_TABLE_CAP),
         mc.mem.buffer(5),
     );
-    let ran = sim(mc.launch(
+    mc.launch(
         "ws_expand",
         &[
             cur,
@@ -334,15 +369,13 @@ fn ptx_outcome(p: &Ptx, w: u64, flags: u64, s: &[u64]) -> Outcome {
             flags,
         ],
         1,
-    ));
-    let successors = ran.map(|()| {
-        let st: [u64; 5] = mc.mem.words(stats, 5).try_into().expect("5 words");
-        (st, emitted.take())
-    });
+    )
+    .expect("the expand runs");
+    let st: [u64; 5] = mc.mem.words(stats, 5).try_into().expect("5 words");
     Outcome {
         fingerprint,
         invariants,
-        successors,
+        successors: (st, emitted.take()),
     }
 }
 
@@ -359,7 +392,7 @@ fn entry_points_match_the_interpreter() {
                 ptx_outcome(
                     &p,
                     m.meta.words,
-                    u64::from(m.meta.check_deadlock) * abi::FLAG_DEADLOCK,
+                    u64::from(m.meta.check_deadlock) * FLAG_DEADLOCK,
                     &s,
                 ),
             );
@@ -380,9 +413,9 @@ fn entry_points_match_the_interpreter() {
 type Level = ([u64; 5], Vec<u64>);
 
 /// A search as the kernels run it, on the interpreter: the level table and its counters as
-/// the expand kernel keeps them, level by level, until a level reports an error, a panic stops
-/// it (`None`), the frontier empties or `limit` states are found
-fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Option<Level>> {
+/// the expand kernel keeps them, level by level, until a level reports an error, a panic among
+/// them, the frontier empties or `limit` states are found
+fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Level> {
     let w = m.meta.words as usize;
     let mut table = HashSet::new();
     let mut st = [0u64; 5];
@@ -393,46 +426,35 @@ fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Opt
     let mut seeding = true;
     loop {
         let mut next = Vec::new();
-        let mut panicked = false;
-        let mut emit = |t: Vec<u64>, st: &mut [u64; 5], next: &mut Vec<u64>| -> bool {
+        let mut emit = |t: Vec<u64>, st: &mut [u64; 5], next: &mut Vec<u64>| {
             st[1] += 1;
             let Some(fp) = interp_call(it, "fingerprint", &t, None) else {
-                return false;
+                st[3] |= ERR_ENCODING;
+                return;
             };
             if !table.insert(scalar(&fp)) {
-                return true;
+                return;
             }
             st[2] += 1;
-            let Some(c) = interp_call(it, "invariants_hold", &t, None) else {
-                return false;
-            };
-            let c = scalar(&c);
+            let c = interp_code(it, &t);
             if c != 0 {
                 st[3] |= ERR_INVARIANT;
                 inv.set(if inv.get() == 0 { c } else { inv.get().min(c) });
             }
             next.extend(t);
-            true
         };
-        'states: for s in &cur {
+        for s in &cur {
             if seeding {
-                if !emit(s.clone(), &mut st, &mut next) {
-                    panicked = true;
-                    break;
-                }
+                emit(s.clone(), &mut st, &mut next);
                 continue;
             }
-            let mut rec = Rec::default();
-            let Some(n) = interp_call(it, "successors", s, Some(&mut rec)) else {
-                panicked = true;
-                break;
-            };
+            let (n, rec) = interp_successors(it, s);
             st[0] += rec.generated;
             if rec.overflow {
                 st[3] |= ERR_ENCODING;
             }
             // a pruned successor's failure, as host/src/generated.rs PrunedFail folds it
-            let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
+            let (trunc, prop) = pruned_flags(&m.meta);
             for c in rec.pruned {
                 if trunc != 0 && c == trunc {
                     st[3] |= ERR_ENCODING;
@@ -442,25 +464,18 @@ fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Opt
                     inv.set(if inv.get() == 0 { c } else { inv.get().min(c) });
                 }
             }
-            if scalar(&n) == 0 && deadlock {
+            if n == 0 && deadlock {
                 st[3] |= ERR_DEADLOCK;
             }
             for t in rec.emitted {
-                if !emit(t, &mut st, &mut next) {
-                    panicked = true;
-                    break 'states;
-                }
+                emit(t, &mut st, &mut next);
             }
-        }
-        if panicked {
-            levels.push(None);
-            return levels;
         }
         seeding = false;
         if inv.get() != 0 {
             st[4] = 0xffff_ffff - inv.get();
         }
-        levels.push(Some((st, next.clone())));
+        levels.push((st, next.clone()));
         if st[3] != 0 || next.is_empty() || table.len() as u64 >= limit {
             return levels;
         }
@@ -470,7 +485,7 @@ fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Opt
 
 /// The same search through the PTX kernels on the simulator, each level on at most
 /// `threads` threads, which then loop over the level grid-stride
-fn ptx_search(m: &Module, p: &Ptx, limit: u64, flags: u64, threads: u64) -> Vec<Option<Level>> {
+fn ptx_search(m: &Module, p: &Ptx, limit: u64, flags: u64, threads: u64) -> Vec<Level> {
     ptx_search_in(m, p, limit, flags, threads, 8 * limit).0
 }
 
@@ -483,7 +498,7 @@ fn ptx_search_in(
     flags: u64,
     threads: u64,
     slots: u64,
-) -> (Vec<Option<Level>>, Vec<u64>) {
+) -> (Vec<Level>, Vec<u64>) {
     let w = m.meta.words;
     let frontier = 4 * limit;
     let mut mc = Machine::new(p);
@@ -497,23 +512,20 @@ fn ptx_search_in(
     let mut levels = Vec::new();
     loop {
         mc.mem.zero(next_len, 1);
-        let ran = mc.launch(
+        mc.launch(
             kernel,
             &[
                 cur, n, next, next_len, frontier, table, slots, stats, 0, flags,
             ],
             n.min(threads).max(1),
-        );
-        if sim(ran).is_none() {
-            levels.push(None);
-            return (levels, mc.mem.words(table, slots));
-        }
+        )
+        .expect("the level runs");
         kernel = "ws_expand";
         let st: [u64; 5] = mc.mem.words(stats, 5).try_into().expect("5 words");
         n = mc.mem.words(next_len, 1)[0];
         assert!(n <= frontier, "frontier overflow");
         let states = mc.mem.words(next, n * w);
-        levels.push(Some((st, states.clone())));
+        levels.push((st, states.clone()));
         let distinct = st[2];
         if st[3] != 0 || n == 0 || distinct >= limit {
             return (levels, mc.mem.words(table, slots));
@@ -538,11 +550,11 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
     let init = &m.meta.init;
     let n_init = init.len() as u64 / w;
     mc.mem.write_words(cur, init);
-    let defer = abi::FLAG_DEFER_INV;
+    let defer = FLAG_DEFER_INV;
     let level = [
         cur, n_init, cand, cand_len, frontier, table, slots, stats, 0, defer,
     ];
-    sim(mc.launch("ws_seed", &level, n_init)).expect("the seed runs");
+    mc.launch("ws_seed", &level, n_init).expect("the seed runs");
     let mut levels = Vec::new();
     loop {
         let st = mc.mem.words(stats, 5);
@@ -550,17 +562,19 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
         let n_cand = mc.mem.words(cand_len, 1)[0];
         mc.mem.zero(next_len, 1);
         let filter = [cand, n_cand, next, next_len, frontier, set, nb, fstats];
-        sim(mc.launch("ws_filter", &filter, n_cand)).expect("the filter runs");
+        mc.launch("ws_filter", &filter, n_cand)
+            .expect("the filter runs");
         let n_next = mc.mem.words(next_len, 1)[0];
         let f = mc.mem.words(fstats, 4);
         assert_eq!(f[3], 0, "the filter's error bits");
-        sim(mc.launch("ws_check", &[next, n_next, stats], n_next)).expect("the check runs");
+        mc.launch("ws_check", &[next, n_next, stats], n_next)
+            .expect("the check runs");
         let st = mc.mem.words(stats, 5);
         assert_eq!(
             st[3], 0,
             "an invariant failed in a level the exact search passed"
         );
-        sim(mc.launch("ws_vinsert", &[next, n_next, set, nb, fstats], n_next))
+        mc.launch("ws_vinsert", &[next, n_next, set, nb, fstats], n_next)
             .expect("the insert runs");
         let f = mc.mem.words(fstats, 4);
         assert_eq!((f[0], f[3]), (0, 0), "the compact set lost a state");
@@ -575,7 +589,8 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
         let level = [
             cur, n_next, cand, cand_len, frontier, table, slots, stats, 0, defer,
         ];
-        sim(mc.launch("ws_expand", &level, n_next)).expect("the expand runs");
+        mc.launch("ws_expand", &level, n_next)
+            .expect("the expand runs");
     }
 }
 
@@ -589,7 +604,7 @@ fn searches_match_the_interpreter() {
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
         let want = interp_search(&m, &it, LIMIT, dl);
-        let got = ptx_search(&m, &p, LIMIT, u64::from(dl) * abi::FLAG_DEADLOCK, u64::MAX);
+        let got = ptx_search(&m, &p, LIMIT, u64::from(dl) * FLAG_DEADLOCK, u64::MAX);
         if want != got {
             let at = want.iter().zip(&got).position(|(a, b)| a != b);
             failed.push(format!(
@@ -603,14 +618,12 @@ fn searches_match_the_interpreter() {
         }
         compared += 1;
 
-        // a search with no error and no panic runs the compact set the same way
-        let clean = want
-            .iter()
-            .all(|l| matches!(l, Some((st, _)) if st[3] == 0));
+        // a search with no error runs the compact set the same way
+        let clean = want.iter().all(|(st, _)| st[3] == 0);
         if clean && want.len() > 1 {
             let (levels, distinct) = ptx_compact_search(&m, &p, LIMIT, 256);
-            let exact: Vec<Vec<u64>> = want.iter().map(|l| l.clone().expect("a level").1).collect();
-            let found = want.last().expect("a level").as_ref().expect("a level").0[2];
+            let exact: Vec<Vec<u64>> = want.iter().map(|l| l.1.clone()).collect();
+            let found = want.last().expect("a level").0[2];
             if levels != exact || distinct != found {
                 failed.push(format!(
                     "{name}: compact search found {distinct} in {} levels, exact {found} in {}",
@@ -672,11 +685,7 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
         let dl = m.meta.check_deadlock;
         let want = interp_search(&m, &it, LIMIT, dl);
         let mut keys: Vec<u64> = m.meta.init.clone();
-        keys.extend(
-            want.iter()
-                .flatten()
-                .flat_map(|(_, states)| states.iter().copied()),
-        );
+        keys.extend(want.iter().flat_map(|(_, states)| states.iter().copied()));
         // the simulator zeroes the bitmap word by word, so keep to widths it zeroes quickly
         let max_key = keys.iter().copied().max().unwrap_or(0);
         let bits = match dense_bitmap_bits(m.meta.dense_key_bits, max_key) {
@@ -687,16 +696,13 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
                 continue;
             }
         };
-        let distinct = want
-            .last()
-            .and_then(Option::as_ref)
-            .map_or(0, |(st, _)| st[2]);
+        let distinct = want.last().map_or(0, |(st, _)| st[2]);
         let unique: HashSet<u64> = keys.iter().copied().collect();
         if distinct == 0 || unique.len() as u64 != distinct {
             continue;
         }
         let p = ptx(&m);
-        let flags = (u64::from(dl) * abi::FLAG_DEADLOCK) | abi::FLAG_DENSE;
+        let flags = (u64::from(dl) * FLAG_DEADLOCK) | FLAG_DENSE;
         let words = (1u64 << bits).div_ceil(64);
         let (got, bitmap) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, words);
         if want != got {
@@ -722,12 +728,11 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
         compared += 1;
         let reaches_past_64 = want
             .iter()
-            .flatten()
             .any(|(_, states)| states.iter().any(|&k| k >= 64));
         let init_below_64 = m.meta.init.iter().all(|&k| k < 64);
         if reaches_past_64 && init_below_64 {
             let (short, _) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, 1);
-            let last = short.last().and_then(Option::as_ref).map(|(st, _)| st[3]);
+            let last = short.last().map(|(st, _)| st[3]);
             if last.is_none_or(|e| e & ERR_TABLE_FULL == 0) {
                 failed.push(format!("{name}: a one-word bitmap ended with {last:?}"));
             } else {
@@ -744,11 +749,10 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
 type Totals = ([u64; 5], u64, u64);
 
 /// What the level-by-level search found, when it ran to its end clean before `limit`
-fn finished_clean(levels: &[Option<Level>], w: u64, limit: u64) -> Option<Totals> {
+fn finished_clean(levels: &[Level], w: u64, limit: u64) -> Option<Totals> {
     let mut depth = 0;
     let mut widest = 0;
-    for l in levels {
-        let (st, next) = l.as_ref()?;
+    for (st, next) in levels {
         if st[3] != 0 {
             return None;
         }
@@ -758,7 +762,7 @@ fn finished_clean(levels: &[Option<Level>], w: u64, limit: u64) -> Option<Totals
             widest = widest.max(n);
         }
     }
-    let (st, next) = levels.last()?.as_ref()?;
+    let (st, next) = levels.last()?;
     (next.is_empty() && st[2] < limit).then_some((*st, depth, widest))
 }
 
@@ -780,7 +784,7 @@ fn ptx_batched_search(
     let mut mc = Machine::new(p);
     let front = [mc.mem.buffer(frontier * w), mc.mem.buffer(frontier * w)];
     let (next_len, stats) = (mc.mem.buffer(1), mc.mem.buffer(5));
-    let ctl = mc.mem.buffer(abi::CTL_WORDS as u64);
+    let ctl = mc.mem.buffer(CTL_WORDS as u64);
     let mut slots = start_slots;
     let mut table = mc.mem.buffer(slots);
     let init = &m.meta.init;
@@ -800,37 +804,37 @@ fn ptx_batched_search(
                 ("ws_expand", 0, ctl, 3)
             };
             let args = [cur, n, next, next_len, frontier, table, slots, stats, c, 0];
-            sim(mc.launch(kernel, &args, threads)).expect("the level runs");
+            mc.launch(kernel, &args, threads).expect("the level runs");
             let step = [next_len, stats, ctl, grow_at(slots), u64::MAX];
-            sim(mc.launch("ws_step", &step, 1)).expect("the step runs");
+            mc.launch("ws_step", &step, 1).expect("the step runs");
             level += 1;
         }
-        let c = mc.mem.words(ctl, abi::CTL_WORDS as u64);
-        if c[abi::CTL_STOPPED] == 0 {
+        let c = mc.mem.words(ctl, CTL_WORDS as u64);
+        if c[CTL_STOPPED] == 0 {
             continue;
         }
         let st = mc.mem.words(stats, 5);
-        let paused = c[abi::CTL_STOPPED] == abi::STOP_PAUSE;
+        let paused = c[CTL_STOPPED] == STOP_PAUSE;
         let refill = st[3] == ERR_TABLE_FULL;
         if !(paused || refill) {
             assert_eq!(st[3], 0, "a clean search stopped on an error");
             let st: [u64; 5] = st.try_into().expect("5 words");
-            return ((st, c[abi::CTL_DEPTH], c[abi::CTL_WIDEST]), grows);
+            return ((st, c[CTL_DEPTH], c[CTL_WIDEST]), grows);
         }
         let grown = mc.mem.buffer(2 * slots);
         let moved = mc.mem.buffer(4);
         let args = [table, slots, grown, 2 * slots, moved];
-        sim(mc.launch("ws_rehash", &args, 5)).expect("the rehash runs");
+        mc.launch("ws_rehash", &args, 5).expect("the rehash runs");
         assert_eq!(mc.mem.words(moved, 4), [st[2], 0, 0, 0], "the rehash");
         (table, slots) = (grown, 2 * slots);
         grows += 1;
         if refill {
-            let snap = &c[abi::CTL_SNAP..abi::CTL_SNAP + 2];
+            let snap = &c[CTL_SNAP..CTL_SNAP + 2];
             mc.mem.write_words(stats, snap);
             mc.mem.write_words(stats + 24, &[0]);
         }
-        mc.mem.write_words(ctl + 8 * abi::CTL_STOPPED as u64, &[0]);
-        level = c[abi::CTL_DEPTH];
+        mc.mem.write_words(ctl + 8 * CTL_STOPPED as u64, &[0]);
+        level = c[CTL_DEPTH];
     }
 }
 
@@ -871,21 +875,19 @@ fn deadlock_is_a_runtime_flag_and_levels_loop_grid_stride() {
         let p = ptx(&m);
         for deadlock in [false, true] {
             let want = interp_search(&m, &it, LIMIT, deadlock);
-            let flags = if deadlock { abi::FLAG_DEADLOCK } else { 0 };
+            let flags = if deadlock { FLAG_DEADLOCK } else { 0 };
             // three threads take a level's states in another order than one at a time, and
             // under SYMMETRY the order picks which member of an orbit a level keeps
-            let sorted = |ls: Vec<Option<Level>>| {
+            let sorted = |ls: Vec<Level>| {
                 let w = m.meta.words as usize;
                 ls.into_iter()
-                    .map(|l| {
-                        l.map(|(st, next)| {
-                            if m.meta.needs_ordered_representatives() {
-                                return (st, vec![next.len() as u64]);
-                            }
-                            let mut states: Vec<&[u64]> = next.chunks(w).collect();
-                            states.sort_unstable();
-                            (st, states.concat())
-                        })
+                    .map(|(st, next)| {
+                        if m.meta.needs_ordered_representatives() {
+                            return (st, vec![next.len() as u64]);
+                        }
+                        let mut states: Vec<&[u64]> = next.chunks(w).collect();
+                        states.sort_unstable();
+                        (st, states.concat())
                     })
                     .collect::<Vec<_>>()
             };
@@ -899,17 +901,15 @@ fn deadlock_is_a_runtime_flag_and_levels_loop_grid_stride() {
                 "{name}: deadlock {deadlock}: {} vs {} levels, first difference at {at:?}: {:?} vs {:?}",
                 got.len(),
                 exp.len(),
-                at.map(|i| got[i].as_ref().map(|l| l.0)),
-                at.map(|i| exp[i].as_ref().map(|l| l.0)),
+                at.map(|i| got[i].0),
+                at.map(|i| exp[i].0),
             );
-            let last = want.last().and_then(|l| l.as_ref()).map(|(st, _)| st[3]);
+            let last = want.last().map(|(st, _)| st[3]);
             if deadlock && last.is_some_and(|e| e & ERR_DEADLOCK != 0) {
                 dead += 1;
                 let off = interp_search(&m, &it, LIMIT, false);
                 assert!(
-                    off.iter()
-                        .flatten()
-                        .all(|(st, _)| st[3] & ERR_DEADLOCK == 0),
+                    off.iter().all(|(st, _)| st[3] & ERR_DEADLOCK == 0),
                     "{name}: a deadlock without the flag"
                 );
             }
@@ -952,10 +952,10 @@ fn idle_warps_skip_the_stats_atomics() {
     let mut mc = Machine::new(&p);
     let (cur, next) = (mc.mem.buffer(frontier * w), mc.mem.buffer(frontier * w));
     let (next_len, stats, table) = (mc.mem.buffer(1), mc.mem.buffer(5), mc.mem.buffer(1 << 10));
-    let ctl = mc.mem.buffer(abi::CTL_WORDS as u64);
+    let ctl = mc.mem.buffer(CTL_WORDS as u64);
     mc.mem.write_words(cur, &m.meta.init[..w as usize]);
-    let mut c = vec![0; abi::CTL_WORDS];
-    (c[abi::CTL_STOPPED], c[abi::CTL_N]) = (abi::STOP_DONE, 1);
+    let mut c = vec![0; CTL_WORDS];
+    (c[CTL_STOPPED], c[CTL_N]) = (STOP_DONE, 1);
     mc.mem.write_words(ctl, &c);
     let args = |kernel_ctl| {
         [
@@ -972,9 +972,10 @@ fn idle_warps_skip_the_stats_atomics() {
         ]
     };
     for k in ["ws_seed", "ws_expand"] {
-        sim(mc.launch(k, &args(ctl), 64)).expect("the level runs");
+        mc.launch(k, &args(ctl), 64).expect("the level runs");
     }
-    sim(mc.launch("ws_rehash", &[table, 0, table, 1 << 10, stats], 64)).expect("the rehash runs");
+    mc.launch("ws_rehash", &[table, 0, table, 1 << 10, stats], 64)
+        .expect("the rehash runs");
     assert_eq!(
         mc.atomics, 0,
         "a stopped search's levels and an empty rehash flush nothing"
@@ -984,7 +985,7 @@ fn idle_warps_skip_the_stats_atomics() {
     // one state on 64 threads: thread 0 inserts it, appends it and flushes its four counters
     let mut seed = args(0);
     seed[1] = 1;
-    sim(mc.launch("ws_seed", &seed, 64)).expect("the seed runs");
+    mc.launch("ws_seed", &seed, 64).expect("the seed runs");
     let st = mc.mem.words(stats, 5);
     assert_eq!(st[2], 1, "the seed adds its state");
     assert!(
@@ -1007,14 +1008,16 @@ fn fingerprints_kernel_matches_the_model() {
     let n = states.len() as u64;
     let p = ptx(&m);
     let mut mc = Machine::new(&p);
-    let (buf, out) = (mc.mem.buffer(n * w), mc.mem.buffer(n));
+    let (buf, out, stats) = (mc.mem.buffer(n * w), mc.mem.buffer(n), mc.mem.buffer(5));
     mc.mem.write_words(buf, &flat);
-    sim(mc.launch("ws_fingerprints", &[buf, n, out], n)).expect("runs");
+    mc.launch("ws_fingerprints", &[buf, n, out, stats], n)
+        .expect("runs");
     let want: Vec<u64> = states
         .iter()
         .map(|s| scalar(&interp_call(&it, "fingerprint", s, None).expect("a fingerprint")))
         .collect();
     assert_eq!(mc.mem.words(out, n), want, "{name}");
+    assert_eq!(mc.mem.words(stats, 5), [0; 5], "{name}");
 }
 
 #[test]
@@ -1066,7 +1069,7 @@ fn wide_integer_model() -> warpspec_lir::VerifiedModule {
         ir::{Int, Pass, Ty},
     };
     let mut raw = warpspec_gen::fixtures::width(2).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let u = Ty::Int(Int::U64);
     let state_ty = Ty::Array(Box::new(u.clone()), 2);
     b.func("fingerprint", u, false, |f| {
@@ -1094,7 +1097,8 @@ fn wide_integer_model() -> warpspec_lir::VerifiedModule {
 }
 
 /// A device function computing fuzz case `c`'s function of its arguments, a bool result as
-/// 0 or 1; a 128-bit argument or result is two registers, the low half first
+/// 0 or 1, then whether it trapped; a 128-bit argument or result is two registers, the low half
+/// first
 fn case_function(cx: &ModuleCx, data: &mut DataSet, c: &case::Case) -> Result<Function, String> {
     let f = cx.func(&c.name)?;
     let mut b = Body::default();
@@ -1118,24 +1122,20 @@ fn case_function(cx: &ModuleCx, data: &mut DataSet, c: &case::Case) -> Result<Fu
             args.push(Val::S(r));
         }
     }
-    let rets: Vec<Reg> = match c.ret {
-        case::Ret::Int(i) if i.bits() == 128 => vec![b.reg(Class::B64), b.reg(Class::B64)],
-        case::Ret::Int(i) => vec![b.reg(class(i))],
-        case::Ret::Bool => vec![b.reg(Class::B32)],
-    };
-    let vals = match (c.ret, translate(cx, data, &mut b, f, args, None)?) {
-        (case::Ret::Bool, Val::S(v)) => vec![b.selp(It::U32, 1u64, 0u64, v)],
+    let trapped = b.label();
+    let vals = match (c.ret, translate(cx, data, &mut b, f, args, None, trapped)?) {
+        (case::Ret::Bool, Val::S(v)) => vec![b.selp(It::U64, 1u64, 0u64, v)],
+        (case::Ret::Int(_), Val::S(v)) if v.class == Class::B32 => {
+            vec![b.cvt(It::U64, It::U32, v)]
+        }
         (case::Ret::Int(_), Val::S(v)) => vec![v],
         (case::Ret::Int(_), Val::W(w)) => vec![w.lo, w.hi],
         (_, v) => return Err(format!("a result {v:?}")),
     };
-    if vals.len() != rets.len() {
-        return Err(format!(
-            "{} result registers for {}",
-            vals.len(),
-            rets.len()
-        ));
-    }
+    let mut vals: Vec<(Reg, u64)> = vals.into_iter().map(|v| (v, 0)).collect();
+    vals.push((b.imm(Class::B64, 0), 1));
+    let vals = b.on_trap(trapped, &vals, |_| {});
+    let rets: Vec<Reg> = vals.iter().map(|_| b.reg(Class::B64)).collect();
     for (&d, v) in rets.iter().zip(vals) {
         b.push(Inst::Mov { d, a: Src::Reg(v) });
     }
@@ -1362,9 +1362,8 @@ fn run_cases(cases: &[case::Case]) -> (usize, usize, usize) {
                 .flat_map(|(&v, &i)| int_regs(i, v))
                 .collect();
             mc.fuel = 1 << 26;
-            let got = match mc.call_n(&c.name, &regs) {
-                Ok(v) => Some(v),
-                Err(Stop::Trap) => None,
+            let got = match call_case(&mut mc, &c.name, &regs) {
+                Ok(v) => v,
                 Err(Stop::OutOfFuel) => continue,
                 Err(e) => panic!("{}: {e:?}\n{}", c.name, c.src),
             };
@@ -1452,7 +1451,7 @@ fn traps() -> warpspec_lir::VerifiedModule {
         build::{ModuleBuilder, StagedVal as V},
         ir::{Int, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let ty = Ty::Int(Int::U64);
     for name in [
         "dead_oob",
@@ -1504,15 +1503,13 @@ fn literal_indices_out_of_range_trap_where_reached() {
     let mut mc = Machine::new(&p);
     for x in [0, 4, u64::MAX] {
         for name in ["dead_oob", "dead_oob_inner", "tabled_oob"] {
-            let r = mc.call(name, &[x]);
-            assert!(matches!(r, Err(Stop::Trap)), "{name}({x}): {r:?}");
+            assert_eq!(call_case(&mut mc, name, &[x]), Ok(None), "{name}({x})");
         }
-        assert_eq!(mc.call("dead_in_bounds", &[x]), Ok(Some(7)), "{x}");
-        let r = mc.call("guarded_oob", &[x]);
-        match x {
-            0 => assert_eq!(r, Ok(Some(0)), "guarded_oob(0)"),
-            _ => assert!(matches!(r, Err(Stop::Trap)), "guarded_oob({x}): {r:?}"),
-        }
+        let r = call_case(&mut mc, "dead_in_bounds", &[x]);
+        assert_eq!(r, Ok(Some(vec![7])), "{x}");
+        let r = call_case(&mut mc, "guarded_oob", &[x]);
+        let want = (x == 0).then(|| vec![0]);
+        assert_eq!(r, Ok(want), "guarded_oob({x})");
     }
 }
 
@@ -1562,7 +1559,7 @@ fn every_liveness_module_emits() {
         let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
             continue;
         };
-        if m.meta.pruned_checks {
+        if m.meta.checks.needs_pruned_checks() {
             continue;
         }
         if m.meta.symmetry {
@@ -1596,7 +1593,7 @@ fn every_liveness_module_emits() {
 /// Whether the liveness pass takes `m`, whose properties its kernels then check
 fn has_liveness_module(m: &ProbeModule) -> bool {
     matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_))
-        && !(m.meta.pruned_checks || m.meta.symmetry || m.meta.view)
+        && !(m.meta.checks.needs_pruned_checks() || m.meta.symmetry || m.meta.view)
 }
 
 /// The inlined emit path checks a new state's invariants unless `FLAG_DEFER_INV` leaves them
@@ -1606,7 +1603,6 @@ fn has_liveness_module(m: &ProbeModule) -> bool {
 /// more emits, its successors still counted
 #[test]
 fn deferred_invariants_and_a_full_table_stop_the_probes() {
-    use crate::kernels::{FINGERPRINT_FN, INVARIANTS_FN};
     use std::cell::Cell;
 
     // a model whose first initial state has two successors or more
@@ -1628,7 +1624,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
                 mc.mem.buffer(5),
             );
             let args = [cur, 1, next, next_len, 64, table, 1024, stats, 0, 0];
-            sim(mc.launch("ws_expand", &args, 1))?;
+            mc.launch("ws_expand", &args, 1).expect("the expand runs");
             let st = mc.mem.words(stats, 5);
             let wide = st[1] >= 2 && st[3] == 0 && mc.mem.words(next_len, 1)[0] >= 2;
             drop(mc);
@@ -1642,9 +1638,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     let failed = Cell::new(0u64);
     let publish_during_fp = Cell::new(false);
     let mut mc = Machine::new(&p);
-    let fp = sim(mc.call(FINGERPRINT_FN, &s))
-        .flatten()
-        .expect("a fingerprint");
+    let fp = mc.call(FINGERPRINT_FN, &s).unwrap().expect("a fingerprint");
     const CAP: u64 = 1024;
     let (cur, table, next, next_len, stats) = (
         mc.mem.buffer(w),
@@ -1688,7 +1682,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     let seed_one = |mc: &mut Machine, err_bits: u64, flags: u64| {
         mc.mem.write_words(stats, &[0, 0, 0, err_bits, 0]);
         let args = [cur, 1, next, next_len, 4, table, CAP, stats, 0, flags];
-        sim(mc.launch("ws_seed", &args, 1)).expect("the seed runs");
+        mc.launch("ws_seed", &args, 1).expect("the seed runs");
         mc.mem.words(stats, 5)
     };
     mc.mem.zero(table, CAP);
@@ -1701,7 +1695,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     assert_eq!(failed.get(), 1);
     mc.mem.zero(table, CAP);
     mc.mem.zero(next_len, 1);
-    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, 0, FLAG_DEFER_INV);
     assert_eq!(st, [0, 1, 1, 0, 0], "{name}: deferred");
     assert_eq!(
         failed.get(),
@@ -1712,11 +1706,11 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     // 300 probes find the hole, unless the error bits say the table filled
     let hole_idx = (start + 300) % CAP;
     fill(&mut mc, Some(hole_idx));
-    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, 0, FLAG_DEFER_INV);
     assert_eq!(st, [0, 1, 1, 0, 0], "{name}: the hole");
     fill(&mut mc, Some(hole_idx));
     publish_during_fp.set(true);
-    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, 0, FLAG_DEFER_INV);
     publish_during_fp.set(false);
     assert_eq!(st, [0, 1, 0, ERR_TABLE_FULL, 0], "{name}: the poll");
     assert_eq!(
@@ -1725,7 +1719,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
         "{name}: poll stopped before the hole"
     );
     fill(&mut mc, None);
-    let st = seed_one(&mut mc, ERR_INVARIANT, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, ERR_INVARIANT, FLAG_DEFER_INV);
     assert_eq!(
         st,
         [0, 1, 0, ERR_INVARIANT | ERR_TABLE_FULL, 0],
@@ -1747,7 +1741,8 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     let states = mc.mem.buffer(3 * w);
     mc.mem.write_words(states, &s.repeat(3));
     let stats = mc.mem.buffer(5);
-    sim(mc.launch("ws_check", &[states, 3, stats], 1)).expect("the check runs");
+    mc.launch("ws_check", &[states, 3, stats], 1)
+        .expect("the check runs");
     assert_eq!(k.get(), 3, "{name}: every state checked");
     assert_eq!(
         mc.mem.words(stats, 5),
@@ -1776,7 +1771,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
         mc.mem.buffer(5),
     );
     let args = [cur, 2, next, next_len, 64, table, 1, stats, 0, 0];
-    sim(mc.launch("ws_expand", &args, 2)).expect("the expand runs");
+    mc.launch("ws_expand", &args, 2).expect("the expand runs");
     let st = mc.mem.words(stats, 5);
     assert_eq!(fps.get(), 2, "{name}: probes after the table filled");
     assert_eq!(mc.mem.words(next_len, 1)[0], 1, "{name}: the next level");
@@ -1802,20 +1797,10 @@ fn membership_guards_declines_on_gpu_target() {
     );
 }
 
-/// A snapshot cannot carry the lazy function's original domain.
+/// The function over `0..v` needs CPU interned handles, whatever TLC built of the constant ones
 #[test]
 fn normalized_fn_declines_on_gpu_target() {
     let err = packed::recorded("normalized_fn").expect_err("GPU declines normalized_fn");
-    assert!(matches!(
-        err,
-        packed::Refusal::Snapshot(warpspec_interp::CompileDecline::OpaqueValue(_))
-    ));
-}
-
-/// A runtime-varying domain needs CPU interned handles even without EXCEPT
-#[test]
-fn varying_domain_declines_on_gpu_target() {
-    let err = packed::recorded("varying_domain").expect_err("GPU declines varying_domain");
     assert!(
         matches!(
             err,
@@ -1823,6 +1808,19 @@ fn varying_domain_declines_on_gpu_target() {
         ),
         "expected GPU UnsupportedFeature decline, got {err}"
     );
+}
+
+/// A function built over a domain known only at run time whose values are of two kinds has no
+/// packed form, so its invariant hands the first state off without an answer
+#[test]
+fn a_function_of_two_kinds_of_value_hands_off_in_ptx() {
+    let m = model("varying_domain");
+    let levels = interp_search(&m, &interp(&m), 16, false);
+    assert_eq!(ptx_search(&m, &ptx(&m), 16, 0, u64::MAX), levels);
+    let (stats, _) = levels.last().unwrap();
+    assert_eq!((stats[2], stats[3]), (1, ERR_INVARIANT));
+    let handoff = warpspec_abi::INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits() | 1;
+    assert_eq!(0xffff_ffff - stats[4], u64::from(handoff));
 }
 
 /// GPU probes compile independently of GPU verdicts, so models with liveness and pruned states
@@ -1867,11 +1865,11 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     mc.mem.write_words(cur, init);
 
     // Seed level 0 via ordered ws_seed
-    sim(mc.launch(
+    mc.launch(
         "ws_seed",
         &[cur, n_init, next, next_len, cap, table, slots, stats, 0, 0],
         1,
-    ))
+    )
     .expect("ws_seed runs");
     let n1 = mc.mem.words(next_len, 1)[0];
     assert!(n1 >= 1);
@@ -1884,13 +1882,13 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     let cand_key = mc.mem.buffer(cap);
     let cand_len = mc.mem.buffer(1);
     let exp_stats = mc.mem.buffer(5);
-    sim(mc.launch(
+    mc.launch(
         "ws_expand_sym",
         &[
             next, 0, n1, cand, cand_fp, cand_key, cand_len, cap, table, slots, exp_stats, 0,
         ],
         n1,
-    ))
+    )
     .expect("ws_expand_sym runs");
     let n_cand = mc.mem.words(cand_len, 1)[0];
     let est = mc.mem.words(exp_stats, 5);
@@ -1925,13 +1923,13 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     mc.mem.write_words(win_buf, &packed);
     let out_front = mc.mem.buffer(cap * w);
     let cm_stats = mc.mem.buffer(5);
-    sim(mc.launch(
+    mc.launch(
         "ws_sym_commit",
         &[
             cand, cand_fp, win_buf, n_win, out_front, 0, cap, table, slots, cm_stats, 0,
         ],
         n_win,
-    ))
+    )
     .expect("ws_sym_commit runs");
     let cst = mc.mem.words(cm_stats, 5);
     assert_eq!(cst[2], n_win, "all distinct winners inserted: {cst:?}");
@@ -1946,13 +1944,13 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
 
     // Re-running ws_sym_commit on the same winners is idempotent (adds 0 new keys)
     let cm_stats2 = mc.mem.buffer(5);
-    sim(mc.launch(
+    mc.launch(
         "ws_sym_commit",
         &[
             cand, cand_fp, win_buf, n_win, out_front, 0, cap, table, slots, cm_stats2, 0,
         ],
         n_win,
-    ))
+    )
     .expect("idempotent ws_sym_commit runs");
     let cst2 = mc.mem.words(cm_stats2, 5);
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
@@ -1994,18 +1992,21 @@ fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
     let mut mc = Machine::new(&ptx_mod);
     let min_bits = i64::MIN as u64;
     let neg1_bits = (-1i64) as u64;
-    assert_eq!(mc.call_n("div_const_neg_one", &[min_bits]), Ok(vec![0]));
     assert_eq!(
-        mc.call_n("div_const_neg_one", &[(-7i64) as u64]),
-        Ok(vec![7])
+        call_case(&mut mc, "div_const_neg_one", &[min_bits]),
+        Ok(Some(vec![0]))
     );
     assert_eq!(
-        mc.call_n("div_var_guarded", &[min_bits, neg1_bits]),
-        Ok(vec![0])
+        call_case(&mut mc, "div_const_neg_one", &[(-7i64) as u64]),
+        Ok(Some(vec![7]))
     );
     assert_eq!(
-        mc.call_n("rem_var_guarded", &[min_bits, neg1_bits]),
-        Ok(vec![0])
+        call_case(&mut mc, "div_var_guarded", &[min_bits, neg1_bits]),
+        Ok(Some(vec![0]))
+    );
+    assert_eq!(
+        call_case(&mut mc, "rem_var_guarded", &[min_bits, neg1_bits]),
+        Ok(Some(vec![0]))
     );
 }
 
@@ -2087,7 +2088,7 @@ fn nested_range_step_matches_the_interpreter() {
     let p = crate::live::module(&m, Target::new(89).unwrap()).unwrap();
     let mut mc = Machine::new(&p);
     let bits = mc.mem.buffer(1);
-    let ctl = mc.mem.buffer(crate::live::R_WORDS as u64);
+    let ctl = mc.mem.buffer(warpspec_abi::kernel::cuda::R_WORDS as u64);
     for (s, t) in [(0, 1), (1, 0)] {
         let mut args = [state(&[s]), state(&[t]), Value::Bool(true), state(&[0])];
         assert_eq!(
@@ -2096,7 +2097,7 @@ fn nested_range_step_matches_the_interpreter() {
         );
         assert_eq!(args[3], state(&[1]));
         mc.mem.zero(bits, 1);
-        mc.mem.zero(ctl, crate::live::R_WORDS as u64);
+        mc.mem.zero(ctl, warpspec_abi::kernel::cuda::R_WORDS as u64);
         assert_eq!(mc.call("lv_step", &[bits, ctl, 0, 1, s, t]), Ok(None));
         assert_eq!(mc.mem.words(bits, 1), [1]);
     }
@@ -2144,7 +2145,7 @@ fn recursive_calls_must_fit_the_device_abi() {
             V::fill(V::u8(0), 65537),
         ),
     ] {
-        let mut m = ModuleBuilder::new();
+        let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         m.func("down", u.clone(), false, |f| {
             let a = f.param("a", ty, pass)?;
             let n = f.param("n", u.clone(), Pass::Value)?;
@@ -2174,6 +2175,7 @@ fn recursive_calls_must_fit_the_device_abi() {
             cx.func("probe").unwrap(),
             vec![arg],
             None,
+            0,
         )
         .unwrap_err();
         assert_eq!(
@@ -2184,7 +2186,7 @@ fn recursive_calls_must_fit_the_device_abi() {
 }
 
 /// Generate the searches under GPU target and run both kernel paths against TLC; `swap_keys`
-/// stores functions on multiple domains, so GPU declines it via `InternedHandle`
+/// stores functions on several domains, merged with `@@` at keys known only at run time
 #[test]
 fn set_quantifiers_match_tlc_on_interp_and_ptx() {
     use warpspec_lir::{Dialect, lower_module};
@@ -2193,6 +2195,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         ("QuantSparse", 1, 65),
         ("QuantShapes", 1, 2),
         ("QuantMaps", 1, 2),
+        ("swap_keys", 7, 33),
     ] {
         let m = model(name);
         for dialect in [Dialect::Msl, Dialect::Cuda] {
@@ -2206,7 +2209,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         assert_eq!(interp_search(&optimized, &opt, 16, false), levels, "{name}");
         let got = ptx_search(&m, &ptx(&m), 16, 0, u64::MAX);
         assert_eq!(got, levels, "{name}");
-        let (stats, rest) = got.last().unwrap().as_ref().unwrap();
+        let (stats, rest) = got.last().unwrap();
         assert_eq!(
             (stats[0] + 1, stats[2], stats[3]),
             (generated, distinct, 0),
@@ -2214,14 +2217,6 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
         );
         assert!(rest.is_empty());
     }
-    let err = packed::recorded("swap_keys").expect_err("GPU declines multi-domain swap_keys");
-    assert!(
-        matches!(
-            err,
-            packed::Refusal::Compiler(DeclineReason::InternedHandle { .. })
-        ),
-        "expected InternedHandle GPU decline for swap_keys, got {err}"
-    );
 }
 
 /// A `view = true, symmetry = false` module emits ordered `ws_seed`, `ws_expand_sym`, and
@@ -2256,11 +2251,11 @@ fn view_only_emits_ordered_seed_and_sym_kernels() {
 
     // Launch ws_seed with 8 threads: ordered_seed runs only on thread 0, keeping state 0 (h=0)
     // and skipping states 1..7 (which would fail Inv == h = 0).
-    sim(mc.launch(
+    mc.launch(
         "ws_seed",
         &[cur, n_init, next, next_len, cap, table, slots, stats, 0, 0],
         8,
-    ))
+    )
     .expect("ws_seed runs");
     assert_eq!(mc.mem.words(next_len, 1), vec![1]);
     assert_eq!(mc.mem.words(next, w), init[..w as usize]);
@@ -2274,13 +2269,13 @@ fn view_only_emits_ordered_seed_and_sym_kernels() {
     let cand_key = mc.mem.buffer(cap);
     let cand_len = mc.mem.buffer(1);
     let exp_stats = mc.mem.buffer(5);
-    sim(mc.launch(
+    mc.launch(
         "ws_expand_sym",
         &[
             next, 0, 1, cand, cand_fp, cand_key, cand_len, cap, table, slots, exp_stats, 0,
         ],
         1,
-    ))
+    )
     .expect("ws_expand_sym runs");
     assert_eq!(mc.mem.words(cand_len, 1), vec![1]);
     assert_eq!(mc.mem.words(cand_key, 1), vec![0]);
@@ -2288,7 +2283,7 @@ fn view_only_emits_ordered_seed_and_sym_kernels() {
     let win_buf = mc.mem.buffer(1);
     mc.mem.write_words(win_buf, &[0]);
     let commit_stats = mc.mem.buffer(5);
-    sim(mc.launch(
+    mc.launch(
         "ws_sym_commit",
         &[
             cand,
@@ -2304,7 +2299,7 @@ fn view_only_emits_ordered_seed_and_sym_kernels() {
             0,
         ],
         1,
-    ))
+    )
     .expect("ws_sym_commit runs");
     let cst = mc.mem.words(commit_stats, 5);
     assert_eq!(cst[2], 1, "winner inserted: {cst:?}");

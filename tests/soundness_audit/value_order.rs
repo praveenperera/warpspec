@@ -1,7 +1,8 @@
 //! TLC orders sets by size and members, and functions by their current domain order
 
 use crate::evaluation_order::{
-    Answer, Decline, assert_answer, assert_declined, assert_verdict_declined,
+    Answer, Decline, assert_answer, assert_declined_from, assert_verdict_declined,
+    initial_failure_answered,
 };
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
@@ -33,7 +34,7 @@ fn verify(body: &str, config: &str, want: Tlc<'_>, compiled: Tlc<'_>) {
 }
 
 /// Asserts `run` gives `want` on the interpreter and the default backend, while a forced
-/// compiled backend declines for `why`
+/// compiled backend declines for `why`, as [`assert_declined_from`] says
 fn answer_or_declined(
     at: &str,
     run: Run,
@@ -45,7 +46,7 @@ fn answer_or_declined(
     match run {
         Run::Interp | Run::AutoCold | Run::AutoWarm => assert_answer(at, code, v, want),
         Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
-            assert_declined(at, code, v, why);
+            assert_declined_from(at, code, v, why, want);
         }
     }
 }
@@ -60,7 +61,7 @@ fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
     }
 }
 
-/// A forced compiler must stop without an answer at the expected boundary
+/// Where a forced compiler must stop. It stops without an answer, unless an initial state fails
 #[derive(Clone, Copy)]
 enum DeclinedAt {
     Generation,
@@ -73,6 +74,10 @@ fn fallback(tla: &str, cfg: &str, want: Answer, stage: DeclinedAt) {
         match run {
             Run::Interp | Run::AutoCold | Run::AutoWarm => assert_answer(&at, code, &v, &want),
             Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                let by_runner = matches!(stage, DeclinedAt::Runner);
+                if initial_failure_answered(&at, code, &v, by_runner, &want) {
+                    continue;
+                }
                 let (kind, reason) = match stage {
                     DeclinedAt::Generation => ("generation", "unsupported"),
                     DeclinedAt::Runner => ("runner", "unsettled"),
@@ -533,18 +538,25 @@ Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)"
     );
 }
 
+/// A precision only cuts the text, so one of any size is answered, where a width pads to it.
+/// TLC 2026.11.28 passes the precision
 #[test]
-fn excessive_format_precision_is_a_refusal() {
-    verify(
-        r#"IOUtils
+fn excessive_format_precision_cuts_and_excessive_width_is_a_refusal() {
+    let pass = Tlc::Passed((1, 2, 1));
+    for (format, want) in [("%.2000000s", pass), ("%2000000s", Tlc::Refused)] {
+        verify(
+            &format!(
+                r#"IOUtils
 VARIABLE x
 Init == x = 0
 Next == x' = x
-ASSUME IOExecTemplate(<<"/bin/true", "%.2000000s">>, <<"x">>).exitValue = 0"#,
-        "",
-        Tlc::Refused,
-        Tlc::Refused,
-    );
+ASSUME IOExecTemplate(<<"/bin/true", "{format}">>, <<"x">>).exitValue = 0"#
+            ),
+            "",
+            want,
+            want,
+        );
+    }
 }
 
 #[test]
@@ -570,10 +582,6 @@ Inv == x = <<>>
 ===="#;
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
     for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
-        if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
-            assert_report(&format!("{run:?}"), code, v, &Tlc::Unsupported);
-            continue;
-        }
         let trace = [json!({"x":{"0":1,"1":2}})];
         let report = assert_report(&format!("{run:?}"), code, v, &Tlc::Violated("Inv", &trace));
         assert_eq!(
@@ -856,9 +864,44 @@ Inv == {inv}
     }
 }
 
+/// TLC compares the keys of two functions as it compares any values, so a key that holds a set it
+/// cannot sort ends the comparison, even of a function with itself. Checked with TLC 2026.11.28
+#[test]
+fn a_function_with_a_key_tlc_cannot_sort_does_not_equal_itself() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let both = [json!({"x": "0"}), json!({"x": "1"})];
+    for (inv, fails) in [
+        (
+            r"[i \in {{x, TRUE}} |-> 1] = [i \in {{x, TRUE}} |-> 1]",
+            true,
+        ),
+        (
+            r"[i \in {{x, TRUE}} |-> 1] \in {[i \in {{x, TRUE}} |-> 1]}",
+            true,
+        ),
+        ("(<<{x, TRUE}>> :> 1) = (<<{x, TRUE}>> :> 1)", true),
+        ("LET b == SetToBag({{x, TRUE}}) IN b = b", true),
+        ("LET b == SetToBag({{x, 2}}) IN b = b", false),
+        // the sizes differ, so no key is compared
+        (r"[i \in {{x, TRUE}} |-> 1] # <<>>", false),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC, Bags\nVARIABLE x\nInit == x = 0\n\
+             Next == x = 0 /\\ x' = 1\nInv == x = 0 \\/ ({inv})\n====\n"
+        );
+        let want = match fails {
+            true => Answer::invariant_error(76, "Inv", (2, 2, 2), &both),
+            false => Answer::passed((2, 2, 2)),
+        };
+        for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
+            assert_answer(&format!("{run:?} {inv}"), code, &v, &want);
+        }
+    }
+}
+
 /// Arena operations TLC answers but the compiled models cannot: TLC holds `1 :> 1` as the
 /// tuple `<<1>>` it equals and orders it against `0 :> 1` by converting either receiver, and
-/// finds `(0 :> 1 @@ 1 :> 2)` unequal to `<<1, 2>>` the same way, while the value core keeps
+/// finds `{(0 :> 1 @@ 1 :> 2)}` unequal to `{<<1, 2>>}` the same way, while the value core keeps
 /// tuples and other functions in sorts it does not prove comparable; and TLC compares a
 /// `SUBSET` of 21 members without listing it, which compiled runs bound before listing. The
 /// compiled code must give no verdict rather than TLC's evaluation error, and the default
@@ -888,7 +931,7 @@ Inv == {inv}
         ),
         // an equality the value core declines
         (
-            spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>"),
+            spec(1, "(n :> 1 @@ (n + 1) :> 2)", "s # {<<1, 2>>}"),
             (2, 2, 2),
             "runner",
         ),
@@ -904,6 +947,11 @@ Inv == {inv}
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    // the two functions alone differ by their first keys, which every backend can tell
+    let told = spec(1, "(n :> 1 @@ (n + 1) :> 2)", r"\A f \in s : f # <<1, 2>>");
+    for (run, code, v) in check_every_run(&told, cfg, &[], &[]) {
+        assert_report(&format!("{run:?} {told}"), code, v, &Tlc::Passed((2, 2, 2)));
+    }
     for (tla, counts, stop_kind) in &cases {
         for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
             let at = format!("{run:?} {tla}");
@@ -1007,22 +1055,16 @@ T == <<x, 2>>";
             Decline::Receiver("check equality of"),
         );
     }
-    for (inv, tlc, compiled) in [
-        (r"(T :> 1) \in [{<<0, 2>>} -> {1}]", pass, pass),
-        (r"(R :> 1) \in [{[a |-> 1]} -> {1}]", pass, pass),
-        (r"(T :> 1) \in [{R} -> {1}]", Tlc::Evaluation, Tlc::Refused),
+    for (inv, tlc) in [
+        (r"(T :> 1) \in [{<<0, 2>>} -> {1}]", pass),
+        (r"(R :> 1) \in [{[a |-> 1]} -> {1}]", pass),
+        (r"(T :> 1) \in [{R} -> {1}]", Tlc::Evaluation),
         (
             r"(R :> 1) \in [{T} -> {1}]",
             Tlc::Violated("Inv", &violated),
-            Tlc::Refused,
         ),
     ] {
-        verify(
-            &format!("{defs}\nInv == {inv}"),
-            "INVARIANT Inv",
-            tlc,
-            compiled,
-        );
+        verify(&format!("{defs}\nInv == {inv}"), "INVARIANT Inv", tlc, tlc);
     }
 }
 

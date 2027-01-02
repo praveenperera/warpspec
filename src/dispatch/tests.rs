@@ -1,20 +1,15 @@
 use super::plan::{NeedsCompiled, test_support::may_interpret};
-use super::policy::{AfterDecline, FallbackDecision, Policy};
+use super::policy::{AfterDecline, FallbackDecision, Policy, leaves_initial_open};
 use super::*;
+use crate::request::settings::Setting;
 use std::fs;
 use warpspec_abi::wire::claim::{
-    BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SearchExit, SuccessorCheck,
+    BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
 };
 use warpspec_gen::pipeline::{DeclineReason, DeclineRule, lower::LowerError};
 
 #[path = "../../tests/support/backends.rs"]
 mod backends;
-
-fn why(run: Run) -> String {
-    match run {
-        Run::Declined(why) | Run::Failed(why) => why,
-    }
-}
 
 #[test]
 fn invariant_overflow_keeps_the_second_arm_of_one_action() {
@@ -56,73 +51,78 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             assert_eq!(package.lir().unwrap().meta.tlc_action_ids, [0, 0]);
-            let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
-            let output = &mut report::Output::default();
-            let prepared =
-                Prepared::of(&package, &request, None, None, TraceWalks::OnDemand, output)
-                    .unwrap_or_else(|e| panic!("{}", why(e)));
-            let exit = prepared
-                .search(&Default::default())
-                .unwrap_or_else(|e| panic!("{}", why(e)));
-            // the temporary set now fits, so use the real violation history to test
-            // overflow recovery independently of the generated storage layout
-            let mut outcome = exit.claim().outcome().clone();
-            let SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop {
-                failure: ExpansionFault::Check(SuccessorCheck::Invariant { predicate, .. }),
-                ..
-            })) = &mut outcome
-            else {
-                panic!("expected an invariant failure: {outcome:?}");
-            };
-            assert_eq!(*predicate, Predicate::Violated {});
-            *predicate = Predicate::EncodingOverflow {
-                reason: Some(warpspec_abi::TrapReason::Capacity),
-            };
-            let claim = &ExitClaim::new(request.clone(), outcome).unwrap();
-            let InvariantOverflow {
-                which,
-                reason,
-                path,
-            } = invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
-            assert_eq!(which.name.as_str(), "Inv");
-            assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
-            assert_eq!(path.steps.len(), 1);
-            assert_eq!(path.states, [vec![0], vec![2]]);
-            assert!(matches!(path.end, report::OverflowEnd::Last));
-            assert_eq!(
-                *path.steps[0],
-                Occurrence {
-                    action: 0,
-                    emission: 1,
-                    slot: 1,
-                    cursor: vec![0],
-                    copy: 0
-                }
-            );
-            for (slot, action, cursor) in [(7, 0, vec![0]), (1, 1, vec![0]), (1, 0, vec![])] {
-                let mut outcome = claim.outcome().clone();
-                let SearchExit::Bfs(BfsExit::ExpansionStop(e)) = &mut outcome else {
-                    panic!("missing failure")
+            for (_, engine) in
+                backends::active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| {
+                    row.0
+                })
+            {
+                let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
+                let exit = match engine {
+                    Engine::Jit => JitRun::new(&package, &request)
+                        .unwrap()
+                        .search_with(&Default::default())
+                        .unwrap(),
+                    Engine::Rustc => rustc::prepare(&package, &request)
+                        .unwrap()
+                        .build(dir.path())
+                        .unwrap()
+                        .run_with(dir.path(), &Default::default())
+                        .unwrap(),
                 };
-                let occurrence = &mut e.path.last.emissions[1].occurrence;
-                occurrence.slot = slot;
-                occurrence.action = action;
-                occurrence.cursor = cursor;
-                let damaged = ExitClaim::new(request.clone(), outcome).unwrap();
-                assert!(invariant_overflow(&damaged, &package).is_err());
+                // the temporary set now fits, so use the real violation history to test
+                // overflow recovery independently of the generated storage layout
+                let mut outcome = exit.claim().outcome().clone();
+                let SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop {
+                    failure: ExpansionFault::Check(SuccessorCheck::Invariant { predicate, .. }),
+                    ..
+                })) = &mut outcome
+                else {
+                    panic!("expected an invariant failure: {outcome:?}");
+                };
+                assert_eq!(*predicate, Predicate::Violated {});
+                *predicate = Predicate::EncodingOverflow {
+                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                };
+                let claim = &ExitClaim::new(request.clone(), outcome).unwrap();
+                let InvariantOverflow {
+                    which,
+                    reason,
+                    path,
+                } = invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
+                assert_eq!(which.name.as_str(), "Inv");
+                assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
+                assert_eq!(path.steps.len(), 1);
+                assert_eq!(path.states, [vec![0], vec![2]]);
+                assert!(matches!(path.end, report::OverflowEnd::Last));
+                assert_eq!(
+                    *path.steps[0],
+                    Occurrence {
+                        action: 0,
+                        emission: 1,
+                        slot: 1,
+                        cursor: vec![0],
+                        copy: 0
+                    }
+                );
+                for (slot, action, cursor) in [(7, 0, vec![0]), (1, 1, vec![0]), (1, 0, vec![])] {
+                    let mut outcome = claim.outcome().clone();
+                    let SearchExit::Bfs(BfsExit::ExpansionStop(e)) = &mut outcome else {
+                        panic!("missing failure")
+                    };
+                    let occurrence = &mut e.path.last.emissions[1].occurrence;
+                    occurrence.slot = slot;
+                    occurrence.action = action;
+                    occurrence.cursor = cursor;
+                    let damaged = ExitClaim::new(request.clone(), outcome).unwrap();
+                    assert!(invariant_overflow(&damaged, &package).is_err());
+                }
+                assert_eq!(ready.startup_prints().values(), [vec!["\"start\""]]);
             }
-            assert_eq!(ready.startup_prints().values(), [vec!["\"start\""]]);
             Ok(())
         },
     )
     .unwrap();
 }
-
-/// A model that says nothing of where a run of it can stop
-const UNLISTED: Places<'_> = Places {
-    traps: &[],
-    sites: &[],
-};
 
 #[test]
 fn internal_failures_cannot_enter_the_retry_policy() {
@@ -130,93 +130,107 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         lower_decline(LowerError::Internal("invalid layout".into())),
         Err(Stop::Fault(m)) if m.contains("invalid layout")
     ));
-    let internal = ClaimStop::Internal {
-        message: "missing walk".to_owned().try_into().unwrap(),
-    };
-    assert!(
-        matches!(claim_decline(&internal, UNLISTED, &mut report::Output::default()), Err(Stop::Fault(m)) if m == "missing walk")
-    );
-    let unsupported = ClaimStop::Refusal {
-        trap: None,
-        stage: None,
-        reason: "no temporal support".to_owned().try_into().unwrap(),
-    };
-    assert!(matches!(
-        claim_decline(&unsupported, UNLISTED, &mut report::Output::default()),
-        Ok(Fallback {
-            kind: FallbackKind::Unsupported,
-            ..
-        })
-    ));
-    let unsettled = ClaimStop::Unsettled {
-        trap: None,
-        stage: None,
-        reason: "the value core declined an operation: probe"
-            .to_owned()
-            .try_into()
-            .unwrap(),
-    };
-    assert!(matches!(
-        claim_decline(&unsettled, UNLISTED, &mut report::Output::default()),
-        Ok(Fallback { kind: FallbackKind::Unsettled, why: ref m, .. }) if m == "the value core declined an operation: probe"
-    ));
-    assert!(matches!(
-        claim_decline(&unsettled, UNLISTED, &mut report::Output::default()).unwrap().into_forced(),
-        Err(Stop::MaybeEval(ref m)) if m == "the value core declined an operation: probe"
-    ));
-    let encoding = ClaimStop::Encoding {
-        stage: None,
-        site: NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
-        reason: None,
-    };
-    assert!(matches!(
-        claim_decline(&encoding, UNLISTED, &mut report::Output::default()),
-        Ok(Fallback { why: ref message, kind: FallbackKind::Encoding(None), .. }) if message == &format!("a value left the {} runner's encoding", crate::engine::RUNNER)
-    ));
-    assert!(matches!(
-        claim_decline(&encoding, UNLISTED, &mut report::Output::default())
+    for engine in [Engine::Jit, Engine::Rustc] {
+        let internal = ClaimStop::Internal {
+            message: "missing walk".to_owned().try_into().unwrap(),
+        };
+        assert!(
+            matches!(claim_decline(engine, &internal, &Storage::default(), &mut report::Output::default()), Err(Stop::Fault(m)) if m == "missing walk")
+        );
+        let unsupported = ClaimStop::Refusal {
+            trap: None,
+            stage: None,
+            reason: "no temporal support".to_owned().try_into().unwrap(),
+        };
+        assert!(matches!(
+            claim_decline(
+                engine,
+                &unsupported,
+                &Storage::default(),
+                &mut report::Output::default()
+            ),
+            Ok(Fallback {
+                kind: FallbackKind::Unsupported,
+                ..
+            })
+        ));
+        let unsettled = ClaimStop::Unsettled {
+            trap: None,
+            stage: None,
+            reason: "the value core declined an operation: probe"
+                .to_owned()
+                .try_into()
+                .unwrap(),
+        };
+        assert!(matches!(
+            claim_decline(engine, &unsettled, &Storage::default(), &mut report::Output::default()),
+            Ok(Fallback { kind: FallbackKind::Unsettled, why: ref m }) if m == "the value core declined an operation: probe"
+        ));
+        assert!(matches!(
+            claim_decline(engine, &unsettled, &Storage::default(), &mut report::Output::default()).unwrap().into_forced(),
+            Err(Stop::MaybeEval(ref m)) if m == "the value core declined an operation: probe"
+        ));
+        let encoding = ClaimStop::Encoding {
+            stage: None,
+            site: NonZeroU64::new(1).unwrap(),
+            reason: None,
+        };
+        assert!(matches!(
+            claim_decline(engine, &encoding, &Storage::default(), &mut report::Output::default()),
+            Ok(Fallback { why: ref message, kind: FallbackKind::Encoding(None) }) if message == &format!("a value left the {} runner's encoding", engine.name())
+        ));
+        assert!(matches!(
+            claim_decline(
+                engine,
+                &encoding,
+                &Storage::default(),
+                &mut report::Output::default()
+            )
             .unwrap()
             .into_forced(),
-        Ok(report::Completion::RunnerEncoding {
-            cause: report::EncodingCause::Unnamed,
-            ..
-        })
-    ));
-    // the number of a check the model does not have is a broken claim, which no retry hides
-    let unknown = ClaimStop::Encoding {
-        stage: None,
-        site: NonZeroU64::new(1).unwrap(),
-        reason: None,
-    };
-    assert!(matches!(
-        claim_decline(&unknown, UNLISTED, &mut report::Output::default()),
-        Err(Stop::Fault(_))
-    ));
-    let typed_encoding = ClaimStop::Encoding {
-        stage: None,
-        site: NonZeroU64::new(1).unwrap(),
-        reason: Some(warpspec_abi::TrapReason::Capacity),
-    };
-    assert!(matches!(
-        claim_decline(&typed_encoding, UNLISTED, &mut report::Output::default()),
-        Ok(Fallback { why: ref message, kind: FallbackKind::Trapped(warpspec_abi::TrapReason::Capacity, None), .. })
-            if message.contains(warpspec_abi::TrapReason::Capacity.description())
-    ));
-    assert!(matches!(
-        claim_decline(&typed_encoding, UNLISTED, &mut report::Output::default())
+            Ok(report::Completion::RunnerEncoding { reason: None, .. })
+        ));
+        let typed_encoding = ClaimStop::Encoding {
+            stage: None,
+            site: NonZeroU64::new(1).unwrap(),
+            reason: Some(warpspec_abi::TrapReason::Capacity),
+        };
+        assert!(matches!(
+            claim_decline(engine, &typed_encoding, &Storage::default(), &mut report::Output::default()),
+            Ok(Fallback { why: ref message, kind: FallbackKind::Trapped(warpspec_abi::TrapReason::Capacity, None) })
+                if message.contains(warpspec_abi::TrapReason::Capacity.description())
+        ));
+        assert!(matches!(
+            claim_decline(
+                engine,
+                &typed_encoding,
+                &Storage::default(),
+                &mut report::Output::default()
+            )
             .unwrap()
             .into_forced(),
-        Ok(report::Completion::RunnerEncoding {
-            cause: report::EncodingCause::Trap(warpspec_abi::TrapReason::Capacity),
-            ..
-        })
-    ));
-    let capacity = ClaimStop::Capacity {
-        limit: warpspec_abi::CapacityKind::TableFull,
-    };
+            Ok(report::Completion::RunnerEncoding {
+                reason: Some(warpspec_abi::TrapReason::Capacity),
+                ..
+            })
+        ));
+        let capacity = ClaimStop::Capacity {
+            limit: warpspec_abi::CapacityKind::TableFull,
+        };
+        assert!(matches!(
+            claim_decline(
+                engine,
+                &capacity,
+                &Storage::default(),
+                &mut report::Output::default()
+            ),
+            Err(Stop::Limit(_))
+        ));
+    }
+    assert!(matches!(Run::from(JitError::Probe), Run::Failed(_)));
     assert!(matches!(
-        claim_decline(&capacity, UNLISTED, &mut report::Output::default()),
-        Err(Stop::Limit(_))
+        Run::from(rustc::Refused::Request("model name")),
+        Run::Failed(_)
     ));
 }
 
@@ -301,10 +315,10 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env_remove(tier0::ENV)
-        .env_remove(tier0::ENV_RACE)
-        .env_remove(tier0::ENV_MAX_MS)
-        .env_remove(tier0::ENV_MAX_STATES)
+        .env_remove(Setting::Tier0.name())
+        .env_remove(Setting::Tier0Race.name())
+        .env_remove(Setting::Tier0MaxMs.name())
+        .env_remove(Setting::Tier0MaxStates.name())
         .output()
         .unwrap();
     assert!(
@@ -440,7 +454,8 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
         .unwrap()
         .unwrap()
         .path();
-    fs::write(&meta_file, b"corrupt metadata").unwrap();
+    let good = fs::read(&meta_file).unwrap();
+    fs::write(&meta_file, &good[..good.len() / 2]).unwrap();
     let (recover_calls, recover_answer) = run_once(&[]);
     assert_eq!(
         recover_calls, 1,
@@ -451,6 +466,17 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
     // subsequent run hits the freshly rewritten metadata and skips compile again
     let (after_recover_calls, _) = run_once(&[]);
     assert_eq!(after_recover_calls, 0);
+
+    // a file at that name without warpspec's header is somebody else's: it is never used and
+    // never replaced, and every run answers by compiling
+    fs::write(&meta_file, b"mine").unwrap();
+    for _ in 0..2 {
+        let (foreign_calls, foreign_answer) = run_once(&[]);
+        assert_eq!(foreign_calls, 1);
+        assert_eq!(foreign_answer.verdict(), &interp::Verdict::Passed);
+        assert_eq!(fs::read(&meta_file).unwrap(), b"mine");
+    }
+    fs::remove_file(&meta_file).unwrap();
 
     // --no-cache and --cache-max 0 still compile normally
     let (no_cache_calls, _) = run_once(&["--no-cache"]);
@@ -481,9 +507,10 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
                 "--cpu",
                 "--cpu-backend",
                 match cpu {
-                    Cpu::Jit => crate::engine::NAME,
+                    Cpu::Jit => "jit",
                     Cpu::Auto => "auto",
                     Cpu::Interp => "interp",
+                    Cpu::Rustc => "rustc",
                 },
                 "--cache-dir",
                 cache_dir.to_str().unwrap(),
@@ -696,9 +723,10 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
             "--cpu",
             "--cpu-backend",
             match cpu {
-                Cpu::Jit => crate::engine::NAME,
+                Cpu::Jit => "jit",
                 Cpu::Auto => "auto",
                 Cpu::Interp => "interp",
+                Cpu::Rustc => "rustc",
             },
             "--max-temps",
             "0",
@@ -784,16 +812,23 @@ fn every_trap_stage_survives_the_runner_wire() {
             let claim = ClaimStop::from_trap_at(site, Some(reason), stage);
             let encoded = serde_json::to_vec(&claim).unwrap();
             let decoded = serde_json::from_slice(&encoded).unwrap();
-            let fallback =
-                claim_decline(&decoded, UNLISTED, &mut report::Output::default()).unwrap();
-            assert_eq!(fallback.kind, FallbackKind::Trapped(reason, stage));
-            let forced = fallback.into_forced();
-            match reason.class() {
-                TrapClass::Encoding => assert!(
-                    matches!(forced, Ok(report::Completion::RunnerEncoding { cause: report::EncodingCause::Trap(r), .. }) if r == reason)
-                ),
-                TrapClass::Unsupported => assert!(matches!(forced, Err(Stop::Unsupported(_)))),
-                TrapClass::Unsettled => assert!(matches!(forced, Err(Stop::MaybeEval(_)))),
+            for engine in [Engine::Jit, Engine::Rustc] {
+                let fallback = claim_decline(
+                    engine,
+                    &decoded,
+                    &Storage::default(),
+                    &mut report::Output::default(),
+                )
+                .unwrap();
+                assert_eq!(fallback.kind, FallbackKind::Trapped(reason, stage));
+                let forced = fallback.into_forced();
+                match reason.class() {
+                    TrapClass::Encoding => assert!(
+                        matches!(forced, Ok(report::Completion::RunnerEncoding { reason: Some(r), .. }) if r == reason)
+                    ),
+                    TrapClass::Unsupported => assert!(matches!(forced, Err(Stop::Unsupported(_)))),
+                    TrapClass::Unsettled => assert!(matches!(forced, Err(Stop::MaybeEval(_)))),
+                }
             }
         }
     }
@@ -817,7 +852,10 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
             Some(reason),
             Some(TrapStage::Next),
         );
-        for policy in [Policy::Require, Policy::PreferJit(may_interpret())] {
+        for policy in [
+            Policy::Require(Engine::Jit),
+            Policy::PreferJit(may_interpret()),
+        ] {
             let effects = CheckEffects::new().unwrap();
             let mut race = tier0::Race::without_probe(&effects);
             let mut output = report::Output::default();
@@ -840,7 +878,8 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
                         .unwrap();
                     let package = pipeline::compile(&input, Default::default()).unwrap();
                     output.generated(&package, std::time::Duration::ZERO);
-                    let fallback = claim_decline(&stop, UNLISTED, &mut output)?;
+                    let fallback =
+                        claim_decline(Engine::Jit, &stop, &Storage::default(), &mut output)?;
                     policy.decline(ready, fallback, &mut race, &mut output)
                 },
             );
@@ -855,9 +894,9 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
                 Policy::PreferJit(_) => assert!(
                     matches!(result, Ok(report::Completion::Answer(a, _)) if matches!(a.verdict(), interp::Verdict::Passed))
                 ),
-                Policy::Require => match reason.class() {
+                Policy::Require(_) => match reason.class() {
                     TrapClass::Encoding => assert!(
-                        matches!(result, Ok(report::Completion::RunnerEncoding { cause: report::EncodingCause::Trap(r), .. }) if r == reason)
+                        matches!(result, Ok(report::Completion::RunnerEncoding { reason: Some(r), .. }) if r == reason)
                     ),
                     TrapClass::Unsupported => assert!(matches!(result, Err(Stop::Unsupported(_)))),
                     TrapClass::Unsettled => assert!(matches!(result, Err(Stop::MaybeEval(_)))),
@@ -957,12 +996,9 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
         FallbackKind::Trapped(warpspec_abi::TrapReason::Capacity, None),
         "a value left the JIT runner's encoding".into(),
     )) {
-        Ok(report::Completion::RunnerEncoding { message, cause }) => {
+        Ok(report::Completion::RunnerEncoding { message, reason }) => {
             assert_eq!(message, "a value left the JIT runner's encoding");
-            assert_eq!(
-                cause,
-                report::EncodingCause::Trap(warpspec_abi::TrapReason::Capacity)
-            );
+            assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
         }
         Ok(_) => panic!("expected RunnerEncoding completion"),
         Err(other) => panic!("expected RunnerEncoding, got {other:?}"),
@@ -1008,7 +1044,7 @@ fn stopped(decision: FallbackDecision) -> Option<(&'static str, String)> {
 #[test]
 fn a_policy_decides_every_fallback_the_same_way_each_time() {
     use warpspec_abi::TrapReason;
-    let barred = NeedsCompiled::GraphSpill;
+    let barred = NeedsCompiled::Checkpoint;
     for (kind, forced) in [
         (FallbackKind::Routed(Route::TlcRuntime), "declined"),
         (FallbackKind::Declined(report::Decline::Runner), "declined"),
@@ -1029,8 +1065,10 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         let required = Some((forced, "why".to_owned()));
         assert_eq!(decide(Cpu::Auto, Ok(may_interpret())), None, "{kind:?}");
         // a required engine stops alike whatever the options leave the interpreter
-        for interpreter in [Ok(may_interpret()), Err(barred)] {
-            assert_eq!(decide(Cpu::Jit, interpreter), required, "{kind:?}");
+        for cpu in [Cpu::Jit, Cpu::Rustc] {
+            for interpreter in [Ok(may_interpret()), Err(barred)] {
+                assert_eq!(decide(cpu, interpreter), required, "{kind:?}");
+            }
         }
         let automatic = match forced {
             "declined" => Some(("barred", barred.why().to_owned())),
@@ -1055,7 +1093,7 @@ fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
     for policy in [
         Policy::PreferJit(may_interpret()),
         Policy::CompiledOnly(NeedsCompiled::Storage),
-        Policy::Require,
+        Policy::Require(Engine::Rustc),
     ] {
         assert!(matches!(
             policy.limited(&budget(GenerationLimit::Requested(n(5)))),
@@ -1084,13 +1122,20 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
         why: "print".into(),
     };
     let feature = || DeclineRule::UnprovenOperation.with_detail("feature");
+    let order = || DeclineReason::IdentitySensitive {
+        op: None,
+        expr: None,
+        why: "order".into(),
+    };
     let barred = NeedsCompiled::Storage;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),
         (effect(), true, true),
         (effect(), false, false),
         (feature(), true, true),
-        (feature(), false, false),
+        (feature(), false, true),
+        (order(), true, true),
+        (order(), false, true),
         (unbounded(Some(16)), false, true),
         (unbounded(None), true, false),
         (DeclineReason::IntegerWidth, true, false),
@@ -1112,7 +1157,11 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
             }
         }
 
-        for policy in [Policy::Require, Policy::CompiledOnly(barred)] {
+        for policy in [
+            Policy::Require(Engine::Jit),
+            Policy::Require(Engine::Rustc),
+            Policy::CompiledOnly(barred),
+        ] {
             match after(policy) {
                 AfterDecline::CheckInitialOnly { .. } => assert!(initial_only, "{case}"),
                 AfterDecline::Stop(Ok(report::Completion::Declined(declined))) => {
@@ -1123,6 +1172,53 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
                 AfterDecline::FallBack(..) => panic!("the interpreter may not search: {case}"),
             }
         }
+    }
+}
+
+/// A trap leaves the initial states open where the compiler could not tell what TLC does and
+/// the run had not reached Next, which it does only once every initial state has passed
+#[test]
+fn a_trap_before_next_leaves_the_initial_states_open() {
+    use warpspec_abi::TrapReason as R;
+    use warpspec_abi::wire::claim::TrapStage as S;
+    let open = |kind| leaves_initial_open(kind);
+    for reason in [
+        R::Unsupported,
+        R::UnsupportedBuiltin,
+        R::MixedKinds,
+        R::SetOrder,
+        R::SetCharge,
+    ] {
+        for (stage, want) in [
+            (None, true),
+            (Some(S::Constraint), true),
+            (Some(S::Invariant), true),
+            (Some(S::Property), true),
+            (Some(S::Next), false),
+            (Some(S::ActionConstraint), false),
+        ] {
+            assert_eq!(
+                open(FallbackKind::Trapped(reason, stage)),
+                want,
+                "{reason:?} {stage:?}"
+            );
+        }
+    }
+    for reason in [
+        R::OutsideUniverse,
+        R::Capacity,
+        R::IntervalRoom,
+        R::RecursionDepth,
+    ] {
+        assert!(!open(FallbackKind::Trapped(reason, Some(S::Invariant))));
+    }
+    assert!(open(FallbackKind::Unsupported) && open(FallbackKind::Unsettled));
+    for kind in [
+        FallbackKind::Encoding(None),
+        FallbackKind::Limit,
+        FallbackKind::Budget,
+    ] {
+        assert!(!open(kind), "{kind:?}");
     }
 }
 

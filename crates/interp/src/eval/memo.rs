@@ -431,6 +431,7 @@ mod tests {
                 uses_cfg_replace: false,
                 recursive: false,
                 instance: Default::default(),
+                evaluated_as: None,
             }],
         }
     }
@@ -487,5 +488,67 @@ mod tests {
         assert!(cyclic.borrow().is_empty());
         assert!(outer_weak.upgrade().is_none());
         assert!(inner_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn memo_cached_lambda_breaks_direct_and_nested_rc_cycles() {
+        let g_outer = dummy_let_group();
+        let g_inner = dummy_let_group();
+        let body = Expr::new(ExprKind::Lit(Literal::Int(0)));
+        let cyclic = RefCell::new(Vec::new());
+
+        let weak_direct = {
+            let env = let_frame(&g_outer, &None, LetFrom::Expression);
+            let frame = env.as_ref().expect("let frame");
+            let Binding::Let(_, _, memo) = &frame.slots[0] else {
+                panic!("expected a LET memo");
+            };
+            let lam = Callable::Lambda {
+                binds: &[],
+                sets: Vec::new(),
+                body: &body,
+                env: env.clone(),
+                state: EntryState::Use,
+                walk: Default::default(),
+            };
+            memo.put_callable(&Ctx::CONSTANT, &lam, Some(frame), &cyclic);
+            assert!(cyclic.borrow().is_empty());
+            assert!(matches!(
+                memo.get_callable(&Ctx::CONSTANT, value::Budget::TLC32_TEST, Some(frame)),
+                Some(Callable::Lambda { env: Some(ref e), .. }) if Rc::ptr_eq(e, frame)
+            ));
+            Rc::downgrade(frame)
+        };
+        assert_eq!(weak_direct.strong_count(), 0);
+
+        let (weak_outer, weak_inner) = {
+            let outer = let_frame(&g_outer, &None, LetFrom::Expression);
+            let inner = let_frame(&g_inner, &outer, LetFrom::Expression);
+            let outer_frame = outer.as_ref().expect("outer frame");
+            let inner_frame = inner.as_ref().expect("inner frame");
+            let Binding::Let(_, _, memo) = &outer_frame.slots[0] else {
+                panic!("expected a LET memo");
+            };
+            let lam = Callable::Lambda {
+                binds: &[],
+                sets: Vec::new(),
+                body: &body,
+                env: inner.clone(),
+                state: EntryState::Use,
+                walk: Default::default(),
+            };
+            memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame), &cyclic);
+            assert_eq!(cyclic.borrow().len(), 1);
+            collect_cycles(&mut cyclic.borrow_mut());
+            assert!(matches!(
+                memo.get_callable(&Ctx::CONSTANT, value::Budget::TLC32_TEST, Some(outer_frame)),
+                Some(Callable::Lambda { env: Some(ref e), .. }) if Rc::ptr_eq(e, inner_frame)
+            ));
+            (Rc::downgrade(outer_frame), Rc::downgrade(inner_frame))
+        };
+        collect_cycles(&mut cyclic.borrow_mut());
+        assert!(cyclic.borrow().is_empty());
+        assert_eq!(weak_outer.strong_count(), 0);
+        assert_eq!(weak_inner.strong_count(), 0);
     }
 }

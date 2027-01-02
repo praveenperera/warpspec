@@ -10,16 +10,18 @@ use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail, eyre};
+use warpspec_abi::wire::claim::{Edge, Node, Occurrence, ViewTurns};
 use warpspec_abi::wire::{ArrayBytes, LivenessStats, ProductStats};
 use warpspec_tableau::product::ViewAgreement;
 
 use super::product::Pair;
 use super::store::{Column, Mem};
-use super::{LiveSpill, Rec, SafetyCheckers, observe_alias, pack, product, replay_view, view_error};
+use super::{LiveSpill, Rec, SafetyCheckers, follow_views, observe_alias, pack, product, view_error};
 use crate::check_order::{AtomOn, AtomRaised, NextStateOutcome, state_key, walk_next_state_solutions};
 use crate::generated::{AtomAt, FpKey, Spec, SpecMeta};
+use crate::search::evidence::first_successor;
 
-type ReplayCycleFn = fn(&super::Graph, usize, &[Pair], &[Pair], Generated) -> Result<()>;
+type ReplayCycleFn = fn(&super::Graph, usize, Vec<Pair>, Vec<Pair>, Generated) -> Result<Cycle>;
 
 /// Non-generic core of a claimed search's liveness graph
 struct RecorderCore {
@@ -242,6 +244,18 @@ impl Found {
     }
 }
 
+/// The atom of an initial tableau node that raised on initial state `s`, which TLC evaluates
+/// before the state's invariants
+pub(crate) fn initial_atom<P: Spec>(s: &P::St) -> Option<AtomRaised<P::St>> {
+    let live = &P::meta().live;
+    let mut bits = vec![0; words(live.state_atoms)];
+    let code = P::live_state(s, true, &mut bits);
+    match live.atom_at(code, true, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1) {
+        Some(AtomAt::Found) => Some(AtomRaised { code, on: AtomOn::State(*s) }),
+        Some(AtomAt::Initial | AtomAt::Expanded) | None => None,
+    }
+}
+
 /// Words that hold `atoms` bits
 fn words(atoms: usize) -> usize {
     atoms.div_ceil(64).max(1)
@@ -267,12 +281,21 @@ pub(crate) enum Next<St> {
 pub(crate) struct Cycle {
     /// The check's index in `live.checks`
     pub check: usize,
-    /// Each node's discovery and tableau node, the stem followed by one turn of the cycle
-    pub nodes: Vec<(u32, u32)>,
+    /// The stem followed by one turn of the cycle
+    pub walk: CycleWalk,
     /// Where the cycle starts
     pub close: usize,
     /// For each acceptance set, a node of the cycle in it
     pub witnesses: Vec<usize>,
+}
+
+/// The nodes of a [`Cycle`]
+pub(crate) enum CycleWalk {
+    /// Each node's discovery and tableau node
+    Found(Vec<(u32, u32)>),
+    /// The concrete walk that replays a VIEW's cycle from discovery `root`, as often as the replay
+    /// went round it. Whether its turns go on for ever is for the interpreter to prove
+    Replayed { root: u32, nodes: Vec<Node>, turns: ViewTurns },
 }
 
 /// How many successors the search generated, for a VIEW whose counterexample TLC replays
@@ -403,10 +426,14 @@ impl RecorderCore {
             let outcome = outcome?;
             product_nodes = product_nodes.max(outcome.nodes as u64);
             if let Some((stem, cycle)) = outcome.lasso {
-                if meta.view {
-                    replay(&graph, check, &stem, &cycle, generated)?;
-                }
-                found = Some(witness(meta, check, stem, cycle)?);
+                found = Some(if meta.view {
+                    replay(&graph, check, stem, cycle, generated)?
+                } else {
+                    let close = stem.len();
+                    let witnesses = witnesses(meta, check, &cycle, close)?;
+                    let walk = stem.into_iter().chain(cycle).map(|p| (p.state, p.tableau)).collect();
+                    Cycle { check, walk: CycleWalk::Found(walk), close, witnesses }
+                });
                 break;
             }
         }
@@ -428,9 +455,9 @@ impl<P: Spec> Recorder<P> {
     /// An empty graph kept within `spill`, or why the model's temporal checks cannot run on
     /// the graph this search records
     pub(crate) fn new(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::TemporalGraph;
+        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
         let m = P::meta();
-        if m.temporal_graph().map_err(|why| crate::HostStop::unsupported(why.to_string()))? != TemporalGraph::Direct {
+        if TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
             return Err(crate::HostStop::unsupported(
                 "temporal PROPERTIES under SYMMETRY, which need the graph of every state rather than of orbits",
             )
@@ -444,9 +471,9 @@ impl<P: Spec> Recorder<P> {
 
     /// An empty full-state graph kept within `spill`, for temporal checks under SYMMETRY
     pub(crate) fn new_full_states(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::TemporalGraph;
+        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
         let m = P::meta();
-        if m.temporal_graph().map_err(|why| crate::HostStop::unsupported(why.to_string()))? != TemporalGraph::FullStates {
+        if TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
             return Err(crate::HostStop::unsupported(
                 "full-state liveness graph requires SYMMETRY without VIEW",
             )
@@ -539,23 +566,11 @@ impl<P: Spec> Recorder<P> {
                 next.push(*s);
             }
             let (graph, trackers) = (&self.core.graph, &mut self.core.trackers);
-            // TLC reports a finite counterexample once the step's other solutions ran
-            let mut found: Option<(usize, Vec<u32>)> = None;
-            let outcome = walk_next_state_solutions::<P, ()>(s, initial, &next, |k| {
-                match (trackers.step_checks(graph, src, k)?, &found) {
-                    (None, _) => Ok(None),
-                    (Some(hit), None) => {
-                        found = Some(hit);
-                        Ok(None)
-                    }
-                    (Some(_), Some(_)) => Err(second_error()),
-                }
-            })?;
-            match (outcome, found) {
-                (NextStateOutcome::Atom(raised), None) => return Ok(Next::Atom(raised)),
-                (NextStateOutcome::Atom(_), Some(_)) => return Err(second_error()),
-                (_, Some((check, path))) => return Ok(Next::Safety { check, path }),
-                (NextStateOutcome::Ok | NextStateOutcome::Early(()), None) => {}
+            // TLC throws once it reported a finite counterexample, so no later solution runs
+            match walk_next_state_solutions::<P, _>(s, initial, &next, |k| trackers.step_checks(graph, src, k))? {
+                NextStateOutcome::Atom(raised) => return Ok(Next::Atom(raised)),
+                NextStateOutcome::Early((check, path)) => return Ok(Next::Safety { check, path }),
+                NextStateOutcome::Ok => {}
             }
             // TLC's step reads every atom a state's own expansion can raise, so an error it
             // never reached would leave a bit of the graph undefined
@@ -575,16 +590,8 @@ impl<P: Spec> Recorder<P> {
     /// Checks the finished graph on up to `threads` workers: the first check a fair accepting
     /// cycle violates, in cfg order
     pub(crate) fn finish(self, threads: usize, generated: Generated) -> Result<(Option<Cycle>, LivenessStats)> {
-        self.core.finish(threads, generated, replays::<P>)
+        self.core.finish(threads, generated, replayed::<P>)
     }
-}
-
-/// A liveness step with two errors, both of which TLC reports
-fn second_error() -> color_eyre::eyre::Report {
-    crate::HostStop::unsupported(
-        "a liveness step that meets a safety-temporal violation and another error, both of which TLC reports",
-    )
-    .into()
 }
 
 fn stats(meta: &'static SpecMeta, mem: &Mem, states: usize, edges: usize, checked: Option<ProductStats>) -> LivenessStats {
@@ -602,50 +609,124 @@ fn stats(meta: &'static SpecMeta, mem: &Mem, states: usize, edges: usize, checke
     }
 }
 
-/// Requires TLC's replay of a VIEW's counterexample from the states its views stand for, and
-/// every step of the walk to reach such a state itself, as the claim names concrete states
-fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[Pair], generated: Generated) -> Result<()> {
+/// The cycle TLC replays from the first state of `stem`'s VIEW, by the first successor in each
+/// next view, or why it has not one whole turn. A view stands for every state with it, so the
+/// replay may pass states the search merged into others, and may go round the views several times
+/// before it repeats a state or not repeat one at all
+fn replayed<P: Spec>(graph: &super::Graph, check: usize, stem: Vec<Pair>, cycle: Vec<Pair>, generated: Generated) -> Result<Cycle> {
     let property = P::meta().live.checks[check].0;
     // TLC's replay walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, so it may step
     // to a state they prune ahead of a kept one in its view
-    if generated.all > generated.kept {
-        return Err(crate::HostStop::unsupported(format!(
+    let pruned = || {
+        crate::HostStop::unsupported(format!(
             "liveness under the cfg's VIEW: {property} is violated, but TLC's replay of its counterexample walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, through states they prune that the compiled model does not generate (--cpu-backend interp replays them)"
         ))
-        .into());
+    };
+    if generated.all > generated.kept {
+        return Err(pruned().into());
     }
-    let states = |walk: &[Pair]| walk.iter().map(|p| p.state).collect();
-    replay_view::<P>(graph, states(stem), states(cycle))?;
-    let view = graph.view(P::meta());
-    let back = cycle.first().map(|p| p.state);
-    let walk: Vec<u32> = stem.iter().chain(cycle).map(|p| p.state).chain(back).collect();
-    for step in walk.windows(2) {
-        if step[0] != step[1] && !view.edges(step[0]).any(|e| view.dst[e] == step[1] && view.reaches_own(e, step[1])) {
-            return Err(crate::HostStop::unsupported(format!(
-                "liveness under VIEW: replay of the counterexample to {property} reaches a state other than the one its view stands for"
-            ))
-            .into());
+    let views = |walk: &[Pair]| walk.iter().map(|p| p.state).collect::<Vec<_>>();
+    let level = std::cell::Cell::new(0);
+    let past_pruned = std::cell::Cell::new(false);
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    let walk = follow_views::<P, _>(graph, views(&stem), views(&cycle), |from, to| {
+        level.set(level.get() + 1);
+        let view = P::fp(to);
+        let met = first_successor::<P>(from, level.get(), |s| P::fp(s) == view)?;
+        if met.past_pruned {
+            past_pruned.set(true);
+            return Err(pruned().into());
         }
+        Ok(met.found)
+    });
+    crate::rt::mute(was);
+    let path: Vec<(P::St, Option<Occurrence>)> = match walk {
+        Ok(closed) => {
+            let back = closed.back.map(|step| (closed.path[closed.first].0, Some(step)));
+            closed.path.into_iter().chain(back).collect()
+        }
+        Err(open) if !past_pruned.get() && open.path.len() > open.first => open.path,
+        Err(open) => return Err(open.why),
+    };
+    let (spread, arrival) = spread(&stem, &cycle, path.len());
+    if arrival + 1 != path.len() {
+        bail!("checker error: the replay of the counterexample to {property} is not its walk");
     }
-    Ok(())
+    let words = |at: usize| path[at].0.as_ref()[..P::words()].to_vec();
+    let targets = spread.iter().skip(1).map(|&(_, at)| at).chain([arrival]);
+    let nodes = spread
+        .iter()
+        .zip(targets)
+        .map(|(&(tableau, at), to)| {
+            let edge = if at == to {
+                Edge::Stutter {}
+            } else {
+                let step = path[to].1.clone();
+                Edge::Real { occurrence: step.ok_or_else(|| eyre!("checker error: a replayed step to {property} has no occurrence"))? }
+            };
+            Ok(Node { state: words(at), tableau, edge })
+        })
+        .collect::<Result<_>>()?;
+    let root = stem.first().unwrap_or(&cycle[0]).state;
+    let close = stem.len();
+    let turns = ViewTurns { nodes: cycle.len() as u64, arrival: words(arrival) };
+    Ok(Cycle { check, witnesses: witnesses(P::meta(), check, &cycle, close)?, walk: CycleWalk::Replayed { root, nodes, turns }, close })
 }
 
-/// The walk with a node of the cycle in each acceptance set of the check's tableau
-fn witness(meta: &'static SpecMeta, check: usize, stem: Vec<Pair>, cycle: Vec<Pair>) -> Result<Cycle> {
+/// The tableau node and the state of each node of a walk, the stem and then whole turns of the
+/// cycle, and the state it arrives at. A state is an index into a path of `len` states, which
+/// has one for consecutive nodes of one view
+fn spread(stem: &[Pair], cycle: &[Pair], len: usize) -> (Vec<(u32, usize)>, usize) {
+    let (mut at, mut view) = (0, None);
+    let mut enter = |p: &Pair| {
+        if view.replace(p.state).is_some_and(|last| last != p.state) {
+            at += 1;
+        }
+        at
+    };
+    let mut nodes: Vec<_> = stem.iter().map(|p| (p.tableau, enter(p))).collect();
+    loop {
+        nodes.extend(cycle.iter().map(|p| (p.tableau, enter(p))));
+        let arrival = enter(&cycle[0]);
+        if arrival + 1 >= len {
+            return (nodes, arrival);
+        }
+    }
+}
+
+/// A node of the turn of `cycle` from `close` in each acceptance set of the check's tableau
+fn witnesses(meta: &'static SpecMeta, check: usize, cycle: &[Pair], close: usize) -> Result<Vec<usize>> {
     let (property, _, accept) = meta.live.checks[check];
-    let close = stem.len();
-    let witnesses = accept
+    accept
         .iter()
         .map(|set| cycle.iter().position(|p| set.contains(&p.tableau)).map(|i| close + i))
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| eyre!("checker error: the cycle violating {property} misses an acceptance set"))?;
-    let nodes = stem.into_iter().chain(cycle).map(|p| (p.state, p.tableau)).collect();
-    Ok(Cycle { check, nodes, close, witnesses })
+        .ok_or_else(|| eyre!("checker error: the cycle violating {property} misses an acceptance set"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walk_shares_a_path_state_among_consecutive_nodes_of_a_view() {
+        let pairs = |walk: &[(u32, u32)]| walk.iter().map(|&(state, tableau)| Pair { state, tableau }).collect::<Vec<_>>();
+        // two whole turns through three views, the stem ending and the cycle closing in the
+        // view the cycle starts in
+        let (stem, cycle) = (pairs(&[(4, 0), (5, 1)]), pairs(&[(5, 2), (6, 3), (6, 4), (5, 5)]));
+        let turn = |at| [(2, at), (3, at + 1), (4, at + 1), (5, at + 2)];
+        let nodes: Vec<_> = [(0, 0), (1, 1)].into_iter().chain(turn(1)).chain(turn(3)).collect();
+        assert_eq!(spread(&stem, &cycle, 6), (nodes, 5));
+        // a cycle in one view stutters
+        let cycle = pairs(&[(5, 2), (5, 3)]);
+        assert_eq!(spread(&stem, &cycle, 2), (vec![(0, 0), (1, 1), (2, 1), (3, 1)], 1));
+        // a step within a view stays where it is, in the stem too
+        let (stem, cycle) = (pairs(&[(0, 0), (0, 1)]), pairs(&[(1, 2), (1, 3), (2, 4)]));
+        assert_eq!(spread(&stem, &cycle, 4), (vec![(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)], 3));
+        // a walk with no stem starts at the cycle's first state
+        let cycle = pairs(&[(1, 0), (2, 1)]);
+        assert_eq!(spread(&[], &cycle, 5), (vec![(0, 0), (1, 1), (0, 2), (1, 3)], 4));
+    }
 
     #[test]
     fn single_word_labels_are_distinct_per_destination_and_row() {

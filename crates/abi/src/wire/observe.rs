@@ -612,9 +612,9 @@ fn key_text(k: &Actual) -> Option<String> {
     }
 }
 
-/// The kind of predicate that evaluated to FALSE on a matching path
+/// How a check failed on a matching path
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum FalsePredicate {
+pub enum FailedCheck {
     /// A state invariant
     #[serde(rename = "invariant")]
     Invariant,
@@ -624,15 +624,23 @@ pub enum FalsePredicate {
     /// A property of a step
     #[serde(rename = "action property")]
     Action,
+    /// A state invariant whose evaluation raised an error TLC raises too
+    #[serde(rename = "invariant evaluation error")]
+    InvariantError,
+    /// A property whose evaluation raised an error TLC raises too
+    #[serde(rename = "property evaluation error")]
+    PropertyError,
 }
 
-impl FalsePredicate {
-    /// The predicate kind in a conformance report
+impl FailedCheck {
+    /// The failure in a conformance report
     pub fn label(self) -> &'static str {
         match self {
             Self::Invariant => "invariant",
             Self::Initial => "initial-state property",
             Self::Action => "action property",
+            Self::InvariantError => "invariant evaluation error",
+            Self::PropertyError => "property evaluation error",
         }
     }
 }
@@ -673,23 +681,52 @@ pub fn first_action_note(first: &Observation) -> Option<String> {
 }
 
 /// Report a check that fails on only some consistent paths
-pub fn undecidable_note(kind: FalsePredicate, name: &str, multiple_checks: bool) -> String {
+pub fn undecidable_note(kind: FailedCheck, name: &str, multiple_checks: bool) -> String {
     let caveat = if multiple_checks {
         " (each violating path stops at its first failure, so later checks along those paths are not separately evaluated)"
     } else {
         ""
     };
-    let kind = kind.label();
+    let label = kind.label();
+    let (joins, elsewhere) = match kind {
+        FailedCheck::Invariant | FailedCheck::Initial | FailedCheck::Action => (
+            " ",
+            "holds on some spec behaviors consistent with the log and is violated on others",
+        ),
+        FailedCheck::InvariantError | FailedCheck::PropertyError => (
+            " in ",
+            "occurs on some spec behaviors consistent with the log and not on others",
+        ),
+    };
     format!(
-        "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others{caveat}; observe more variables or lower --hidden to decide it"
+        "undecidable check: {label}{joins}{name} {elsewhere}{caveat}; observe more variables or lower --hidden to decide it"
     )
 }
 
+/// Name a temporal PROPERTY in a failure: a finite log checks only that its state predicates
+/// evaluate
+pub fn temporal_property(name: &str) -> String {
+    format!("temporal property {}", name.trim())
+}
+
+/// Say that a conforming log left successors aside that could not be computed
+pub fn raised_note(why: &str) -> String {
+    let why = why.trim_end_matches('.');
+    format!("{why}; the log conforms without what this leaves out")
+}
+
 /// Explain why one witness cannot represent every failing path
-pub fn mixed_violation_note(obs_line: usize, failures: &[(FalsePredicate, String)]) -> String {
+pub fn mixed_violation_note(obs_line: usize, failures: &[(FailedCheck, String)]) -> String {
     let names: Vec<String> = failures
         .iter()
-        .map(|(k, n)| format!("{} {n}", k.label()))
+        .map(|(kind, name)| match kind {
+            FailedCheck::Invariant | FailedCheck::Initial | FailedCheck::Action => {
+                format!("{} {name}", kind.label())
+            }
+            FailedCheck::InvariantError | FailedCheck::PropertyError => {
+                format!("{} in {name}", kind.label())
+            }
+        })
         .collect();
     format!(
         "every spec behavior consistent with the log up to log line {obs_line} fails a check, though different consistent behaviors have different first failures ({}); the reported violation is one witness",

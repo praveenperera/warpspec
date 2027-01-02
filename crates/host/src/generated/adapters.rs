@@ -65,8 +65,6 @@ impl<P: Spec> Spec for Wide<P> {
 
     fn fp128_support() -> Result<()> { P::fp128_support() }
 
-    fn ordered_support() -> Result<()> { P::ordered_support() }
-
     #[inline(always)]
     fn fingerprint_hi(s: &Self::St) -> u64 {
         P::fingerprint_hi(s)
@@ -111,6 +109,10 @@ impl<P: Spec> Spec for Wide<P> {
         P::step_fault(s, t)
     }
 
+    fn compiled_on_demand() -> core::time::Duration {
+        P::compiled_on_demand()
+    }
+
     fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32 {
         P::atom_fault(s, t, k)
     }
@@ -125,6 +127,14 @@ impl<P: Spec> Spec for Wide<P> {
 
     fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
         P::traced_successors(s, f)
+    }
+
+    fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+        P::ordered_builds(s, visit)
+    }
+
+    fn lean_builds<F: FnMut(u32, u32, BuildOutcome, &Self::St) -> bool>(s: &Self::St, visit: &mut F) -> OrderedWalk {
+        P::lean_builds(s, visit)
     }
 
     fn traced_pruned(s: &Self::St, f: &mut dyn FnMut(u32, u32, &[u64])) {

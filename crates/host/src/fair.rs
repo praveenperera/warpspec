@@ -17,23 +17,12 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{ActionFail, KeepCallStack, OrderedStep, OrderedStop, StepConfig, with_keep_call_stack};
-use crate::fairstep::{self, At, Desc, Flags, LiveModel, Need, Rec, Sweep, Tally, ctl};
+use crate::fairstep::{At, Desc, Flags, LiveModel, Need, Rec, Sweep, Tally, ctl};
 use crate::generated::{
     AtomAt, Fault, GenSink, LiveCheck, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
-
-// Compile-time lock between the `shared/fair.rs` error bits and `warpspec-abi`
-const _: () = {
-    assert!(fairstep::ERR_INVARIANT == warpspec_abi::ERR_INVARIANT);
-    assert!(fairstep::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
-    assert!(fairstep::ERR_TABLE_FULL == warpspec_abi::ERR_TABLE_FULL);
-    assert!(fairstep::ERR_DEADLOCK == warpspec_abi::ERR_DEADLOCK);
-    assert!(fairstep::ERR_STATES_FULL == warpspec_abi::ERR_STATES_FULL);
-    assert!(fairstep::ERR_EDGES_FULL == warpspec_abi::ERR_EDGES_FULL);
-    assert!((fairstep::Need::Disabled(0).code() >> 32) == warpspec_abi::NEED_DISABLED);
-};
 
 /// Where the coloring pass runs its steps
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1504,7 +1493,7 @@ mod tests {
 
     /// Runs both passes through `cross` and returns the agreed status, property and counts
     fn agree<P: Spec<Fp = u64>>(threads: usize) -> (String, Option<String>, u64, u64) {
-        let v = cross::<P>(false, threads, 1 << 16, &CAPS, false, P::meta().check_deadlock, &crate::liveness::LiveSpill::standalone(None).unwrap()).unwrap();
+        let v = cross::<P>(false, threads, 1 << 16, &CAPS, false, P::meta().check_deadlock, &crate::liveness::LiveSpill::auto(None).unwrap()).unwrap();
         assert_eq!(v["cross"]["agree"], json!(true));
         let s = |k: &str| v[k].as_str().map(str::to_string);
         (
@@ -1623,7 +1612,7 @@ mod tests {
         // first, and in the Dead cfg x = 0's successor x = 2 fails Check before the initial
         // x = 1 deadlocks; TLC stops on Second and on Check
         let stop = |r: Result<Value>| r.unwrap_err().to_string();
-        let live = || crate::liveness::LiveSpill::standalone(None).unwrap();
+        let live = || crate::liveness::LiveSpill::auto(None).unwrap();
         assert_eq!(
             stop(cross::<live_safety_order::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
             "checker error: invariant violated: Second"
@@ -1689,10 +1678,10 @@ mod tests {
         // cap, so both passes must stop there as an overflow a wider cap may hold rather than
         // pass
         let runs = [
-            ("Prop", cross::<pruned_seq_prop::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::standalone(None).unwrap())),
-            ("PropFold", cross::<pruned_seq_guard_fold::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::standalone(None).unwrap())),
-            ("PropFork", cross::<pruned_seq_guard_fork::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::standalone(None).unwrap())),
-            ("PropElem", cross::<pruned_seq_guard_elem::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::standalone(None).unwrap())),
+            ("Prop", cross::<pruned_seq_prop::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::auto(None).unwrap())),
+            ("PropFold", cross::<pruned_seq_guard_fold::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::auto(None).unwrap())),
+            ("PropFork", cross::<pruned_seq_guard_fork::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::auto(None).unwrap())),
+            ("PropElem", cross::<pruned_seq_guard_elem::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::auto(None).unwrap())),
         ];
         for (prop, r) in runs {
             assert_eq!(

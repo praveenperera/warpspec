@@ -248,6 +248,7 @@ fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             write_json(o, &mat, budget)?;
         }
+        Value::Misread(m) => write_json(o, m.look(), budget)?,
     }
     Ok(())
 }

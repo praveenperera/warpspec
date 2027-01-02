@@ -2,8 +2,8 @@
 //! A visitor can take over a region when its result depends on control flow.
 
 use super::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Effect, End, FoldPlan,
-    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Domain, Effect, End,
+    EntryKeys, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
 };
 use warpspec_value::canon::CanonValue;
 
@@ -13,6 +13,8 @@ pub(crate) enum Use {
     Value,
     Key,
     MembershipSet,
+    /// The set a loop walks
+    Domain,
 }
 
 /// Binding and operand events, in evaluation order.
@@ -33,8 +35,6 @@ pub(crate) trait Visit<'a> {
     fn seen(&mut self, _: Seen<'a>) {}
     fn image(&mut self, _: &'a [(CanonValue, CanonValue)]) {}
     fn yields(&mut self, _: &'a Block, _: &'a Sort) {}
-    /// The value `dst` of an `If`, once both its arms are visited
-    fn joined(&mut self, _dst: TempId, _arms: [&'a Block; 2]) {}
     fn fault(&mut self) {}
 
     fn read(&mut self, v: &'a CoreVal) {
@@ -43,7 +43,13 @@ pub(crate) trait Visit<'a> {
 
     fn plan(&mut self, plan: &'a IterPlan) {
         for bound in &plan.bounds {
-            bound.domain.operands().for_each(|v| self.read(v));
+            match &bound.domain {
+                Domain::Set(set) => self.seen(Seen::Val(set, Use::Domain)),
+                Domain::Interval { lo, hi } => {
+                    self.read(lo);
+                    self.read(hi);
+                }
+            }
         }
     }
 
@@ -103,6 +109,17 @@ pub(crate) trait Visit<'a> {
                 self.seen(Seen::Val(key, Use::Key));
                 self.read(value);
             }
+            CoreExpr::Put {
+                base,
+                key,
+                value,
+                domain,
+            } => {
+                self.read(base);
+                domain.listed.iter().for_each(|k| self.seen(Seen::Key(k)));
+                self.seen(Seen::Val(key, Use::Key));
+                self.read(value);
+            }
             CoreExpr::Insert { base, key, value } => {
                 self.read(base);
                 self.seen(Seen::Key(key));
@@ -156,17 +173,16 @@ pub(crate) trait Visit<'a> {
             },
             Stmt::If {
                 cond,
-                join,
                 sort,
                 then,
                 els,
+                ..
             } => {
                 self.read(cond);
                 self.yields(then, sort);
                 self.yields(els, sort);
                 self.block(then);
                 self.block(els);
-                self.joined(*join, [then, els]);
             }
             Stmt::Fold { plan, body, .. } => match plan {
                 FoldPlan::Quantifier { plan, .. } => {
@@ -178,12 +194,20 @@ pub(crate) trait Visit<'a> {
                     self.seen(Seen::Coerce(seed, sort));
                     self.yields(body, sort);
                     match source {
-                        FoldSource::Members(plan) => self.plan(plan),
+                        FoldSource::Members(plan) | FoldSource::Backward(plan) => self.plan(plan),
                         FoldSource::Copies { count, .. } => {
                             self.read(count);
                             self.fault();
                         }
+                        FoldSource::While { .. } => {}
                     }
+                    self.block(body);
+                }
+                FoldPlan::Entries { elem, keys, .. } => {
+                    if let EntryKeys::Listed(keys) = keys {
+                        keys.iter().for_each(|key| self.seen(Seen::Key(key)));
+                    }
+                    self.yields(body, elem);
                     self.block(body);
                 }
             },
@@ -238,7 +262,7 @@ pub(crate) trait Visit<'a> {
 
     fn judge(&mut self, j: &'a Judge) {
         match j {
-            Judge::Constraint { check, .. } => self.judge(check),
+            Judge::Constraint { check, .. } | Judge::Fingerprint(check) => self.judge(check),
             Judge::Keep | Judge::Prune => {}
             Judge::Raise(_) => self.fault(),
             Judge::Do(stmts, rest) => {

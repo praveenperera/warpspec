@@ -35,7 +35,7 @@
     },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],
-      "description": "What ran a CPU check: jit or the interpreter (interp). The values c and rustc are retained for schema v1 compatibility with the reports of releases before 0.3.0 and 0.5.0."
+      "description": "What ran a CPU check: jit, rustc or the interpreter (interp). The value c is retained for schema v1 compatibility with pre-v0.3 reports."
     },
     "threads": { "type": ["integer", "null"], "minimum": 1, "description": "The CPU threads that searched. The interpreter searches on one, whatever --threads asks, where a spec needs TLC's order on one worker" },
     "workers_ran": { "type": "integer", "minimum": 1, "description": "Most workers that took work in the same search batch, or one for serial execution. Absent when not measured" },
@@ -65,6 +65,14 @@
     "trace_rebuild": {
       "enum": ["assert", "error", "module", "undefined", "unknown", "too_many_next_states", "null_successor", "recovered_null"],
       "description": "What TLC encountered rebuilding the final trace step, omitted on success"
+    },
+    "also_violated": {
+      "type": "string",
+      "description": "A temporal PROPERTY that the states up to the failure already violate, which TLC reports after the failure that stopped the search and which keeps its exit code; omitted where there is none"
+    },
+    "trace_unshown": {
+      "enum": ["assert", "error", "module", "undefined", "unknown"],
+      "description": "What TLC raised writing or fingerprinting the state after the last one in `trace`, which it prints no row for. Omitted where it printed every state"
     },
     "lasso_trace": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/lasso_trace" }],
@@ -97,8 +105,8 @@
           "description": "Stable route, compiler decline or trap identifier when recorded.",
           "enum": [null, "graph", "continue", "tlc_runtime", "behavior_files", "stateless", "interpreter",
             "deadline", "table_full", "frontier_full", "compact_set_full", "frontier_overflow", "candidate_overflow",
-            "intern_order", "opaque_value", "shared_union_in_register", "cache_filled", "detached_eval", "queue_stopped", "runtime_effects_denied", "action_split", "unresolved_check", "permutation",
-            "expansion", "budget", "initial_evaluation", "integer_width", "state_arithmetic", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
+            "intern_order", "opaque_value", "shared_union_in_register", "shared_names", "cache_filled", "detached_eval", "queue_stopped", "runtime_effects_denied", "action_split", "unresolved_check", "permutation",
+            "expansion", "budget", "initial_evaluation", "integer_width", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
             "unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin", "coupled_symmetry"]
         },
         "stage": { "enum": [null, "next", "constraint", "action_constraint", "invariant", "property"] },
@@ -142,11 +150,11 @@
       "type": "object",
       "required": ["generate_s", "build_s", "run_s", "search_s", "total_s"],
       "properties": {
-        "generate_s": { "$ref": "#/$defs/seconds" },
-        "build_s": { "$ref": "#/$defs/seconds" },
-        "run_s": { "$ref": "#/$defs/seconds" },
-        "search_s": { "$ref": "#/$defs/seconds" },
-        "total_s": { "$ref": "#/$defs/seconds" }
+        "generate_s": { "$ref": "#/$defs/seconds", "description": "Compiling the spec to a model, 0 when the cache had the model or the interpreter answered" },
+        "build_s": { "$ref": "#/$defs/seconds", "description": "Compiling the model to machine code or GPU kernels, with any code the search called for only once it ran. 0 when the cache had all of it or the interpreter answered" },
+        "run_s": { "$ref": "#/$defs/seconds", "description": "The engine that answered, from its start to the report: the search, the trace and the checks after it" },
+        "search_s": { "$ref": "#/$defs/seconds", "description": "The search alone, the same number as the `seconds` of `stats` or `simulation`; 0 when the check stopped without an answer" },
+        "total_s": { "$ref": "#/$defs/seconds", "description": "The whole check" }
       }
     },
     "checkpoint": {
@@ -311,7 +319,7 @@
       }
     },
     "auto_widen": {
-      "description": "Retained for schema v1 compatibility. Always null in v0.5.0 because the compiled layout is chosen once before search.",
+      "description": "How the check widened its compiled layout for values that outgrew it, null when none did. A stopped or interpreted check lists the steps taken before it.",
       "oneOf": [
         { "type": "null" },
         {
@@ -320,7 +328,7 @@
           "properties": {
             "steps": {
               "type": "array",
-              "description": "In older reports, each rerun with a wider layout, in order",
+              "description": "Each search given up for one with a wider layout, in order",
               "items": {
                 "type": "object",
                 "required": ["cause", "action", "from", "to"],
@@ -356,6 +364,7 @@
         "cache": { "type": "null" },
         "runner": { "type": "null" },
         "trace_rebuild": false,
+        "also_violated": false,
         "failures_before_stop": false,
         "error_before_stop": false,
         "speculative": false,
@@ -433,7 +442,7 @@
           "type": "object",
           "required": ["outcome"],
           "properties": {
-            "outcome": { "enum": ["answered", "declined", "encoding_overflow", "fault", "paused", "stopped"] },
+            "outcome": { "enum": ["answered", "declined", "encoding_overflow", "fault", "no_cargo", "paused", "stopped"] },
             "verdict": { "type": "string" },
             "counts": { "$ref": "#/$defs/compare_counts" }
           }
@@ -455,7 +464,7 @@
         },
         "queue": { "$ref": "#/$defs/count", "description": "States left on the BFS queue when the search ended" },
         "widest_level": { "$ref": "#/$defs/count" },
-        "seconds": { "$ref": "#/$defs/seconds" },
+        "seconds": { "$ref": "#/$defs/seconds", "description": "The search alone, its check of the temporal properties included: no startup, compilation or trace. Both rates divide by it" },
         "distinct_per_s": { "$ref": "#/$defs/rate" },
         "generated_per_s": { "$ref": "#/$defs/rate" },
         "dfid": {
@@ -502,7 +511,7 @@
         "max_depth_reached": { "$ref": "#/$defs/count" },
         "mean_depth": { "type": "number", "minimum": 0 },
         "failing_trace": { "type": ["integer", "null"], "minimum": 0 },
-        "seconds": { "$ref": "#/$defs/seconds" },
+        "seconds": { "$ref": "#/$defs/seconds", "description": "The walks alone: no startup, compilation or trace. `states_per_s` divides by it" },
         "states_per_s": { "$ref": "#/$defs/rate" }
       },
       "dependentRequired": {
@@ -615,7 +624,7 @@
       "properties": {
         "kind": {
           "enum": [
-            "assumption", "evaluation",
+            "assumption", "evaluation", "view_evaluation",
             "int_overflow", "int_error", "number_too_big",
             "assert", "next_evaluation", "composed_evaluation", "incomplete_successor",
             "init_evaluation", "possible_evaluation", "no_next_action", "action_property_assert",
@@ -623,7 +632,7 @@
             "property_evaluation", "temporal_evaluation", "spec_evaluation",
             "invariant_level", "tautology"
           ],
-          "description": "possible_evaluation is historical and retained for schema v1 compatibility. v0.5.0 does not emit it."
+          "description": "view_evaluation, possible_evaluation and init_evaluation: an error on an initial state, in the VIEW, in a _POSSIBLE predicate, or in Init or a CONSTRAINT. int_overflow and int_error: an error of TLC's 32-bit integers, under `--tlc-ints`. One that TLC wraps, as in a function's entry, has the name of its step or of `Init` instead"
         },
         "invariant": { "type": ["string", "null"], "description": "evaluation and int errors in an invariant, and invariant_level: the INVARIANT; temporal_evaluation on an initial state: the predicate that raised" },
         "action": { "type": ["string", "null"], "description": "int_overflow and int_error at next, assert, next_evaluation, composed_evaluation and incomplete_successor: the action whose successor failed, when known" },
@@ -657,13 +666,13 @@
       }
     },
     "widen_cause": {
-      "description": "The reason a compiled check reached a limit, also used by historical auto_widen reports.",
+      "description": "The reason a compiled check reached a limit, also used by auto_widen.",
       "type": "object",
       "required": ["kind"],
       "properties": {
         "kind": {
           "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level", "runtime_effect", "invariant_effect"],
-          "description": "In v0.5.0, int, seq_len and set_cap mark an integer, sequence or set that Next made and its place cannot hold. The value kind marks any other value that Next made and its place cannot hold. The at field names the variable (or \"VIEW\" for a VIEW layout stop), or the operator that made the value. With limit, at gives the recorded encoding trap code. In each case detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
+          "description": "With limit, at gives the recorded encoding trap code and detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
         },
         "at": { "type": "string" },
         "detail": { "type": "string" }
@@ -677,7 +686,9 @@
         "int_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
         "seq_words": { "type": ["integer", "null"], "minimum": 1, "maximum": 16, "description": "null: the generator's own choice of one or two words" },
         "seq_cap_room": { "type": "boolean", "description": "Whether a sequence a CONSTRAINT caps held one element past its cap (--seq-cap-room)" },
-        "set_cap": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "description": "Member capacity for unbounded sparse sets (--set-cap)" }
+        "set_cap": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "description": "Member capacity for unbounded sparse sets (--set-cap)" },
+        "set_range": { "type": "boolean", "description": "Whether a set of no known size had one bit for each of the few integers it can hold, which no member outgrows" },
+        "set_whole": { "type": "boolean", "description": "Whether each set of no known size was kept whole outside the state, which has room for any" }
       }
     },
     "stop": {
@@ -699,7 +710,10 @@
       "required": ["backend", "outcome", "blockers"],
       "properties": {
         "backend": { "enum": ["metal", "cuda"] },
-        "outcome": { "enum": ["cpu_fallback", "refused"] },
+        "outcome": {
+          "enum": ["cpu_fallback", "cpu_settled", "refused"],
+          "description": "cpu_fallback: the GPU could not check the model; cpu_settled: the GPU searched and met a failure, which the CPU settled; refused: --gpu stopped"
+        },
         "blockers": {
           "type": "array",
           "items": {
@@ -759,7 +773,7 @@
         "mode": { "type": "string" },
         "recovered_from": { "type": ["string", "null"] },
         "recovered_depth": { "type": ["integer", "null"], "minimum": 0 },
-        "seconds_total": { "$ref": "#/$defs/seconds" }
+        "seconds_total": { "$ref": "#/$defs/seconds", "description": "The search's time in this run and in the runs its checkpoint came from" }
       }
     },
     "found": {

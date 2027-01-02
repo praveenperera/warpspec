@@ -244,39 +244,39 @@ impl<'p> ActiveCode<'p> {
         self.activity[id.index()]
     }
 
+    /// Whether a check, a finalizer, a substitution or a definition that `shows` picks reads
+    /// each definition, by id. Startup computes a definition none of them reads, and nothing
+    /// else ever sees its value
+    pub(crate) fn read(&self, shows: impl Fn(OpId) -> bool) -> Vec<bool> {
+        let whole: Vec<bool> = (self.activity.iter().enumerate())
+            .map(|(i, activity)| match activity {
+                Activity::Root => true,
+                Activity::Used => shows(OpId::from_index(i)),
+                Activity::Unread => false,
+            })
+            .collect();
+        let bodies =
+            (self.ops.iter().zip(&whole)).filter_map(|(op, whole)| whole.then_some(&op.body));
+        let called = hir::reachable(self.ops, self.checks.iter().copied().chain(bodies), |_| {
+            true
+        });
+        (whole.iter().zip(called))
+            .map(|(whole, called)| *whole || called)
+            .collect()
+    }
+
     /// The checks, then the body of each definition that runs
     pub(crate) fn bodies(&self) -> impl Iterator<Item = &'p Expr> {
-        self.readers().map(|(_, body)| body)
-    }
-
-    /// [`Self::bodies`], each with what it is the body of
-    pub(crate) fn readers(&self) -> impl Iterator<Item = (Reader, &'p Expr)> {
-        let ran =
-            self.ops
-                .iter()
-                .zip(&self.activity)
-                .enumerate()
-                .filter_map(|(i, (op, activity))| match activity {
-                    Activity::Used | Activity::Root => {
-                        Some((Reader::Definition(OpId::from_index(i)), &op.body))
-                    }
-                    Activity::Unread => None,
-                });
-        self.checks
+        let ran = self
+            .ops
             .iter()
-            .map(|check| (Reader::Check, *check))
-            .chain(ran)
+            .zip(&self.activity)
+            .filter_map(|(op, activity)| match activity {
+                Activity::Used | Activity::Root => Some(&op.body),
+                Activity::Unread => None,
+            });
+        self.checks.iter().copied().chain(ran)
     }
-}
-
-/// What reads a definition
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reader {
-    /// TLC itself, for a finalizer or a constant the cfg replaces ([`Activity::Root`])
-    Tlc,
-    /// Init, Next or a check the cfg names
-    Check,
-    Definition(OpId),
 }
 
 /// Definitions by id

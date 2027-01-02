@@ -8,10 +8,10 @@ use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
 use warpspec_cuda::compile::{compile_program, options};
 use warpspec_cuda::nvrtc::Nvrtc;
-use warpspec_cuda::search::SearchError;
 use warpspec_cuda::sim::{CHUNK, ERR_DEADLOCK, ERR_INVARIANT, Options, Simulator};
-use warpspec_cuda::{Model, Program, StepRule};
+use warpspec_cuda::{Kernels, Model, Program, StepRule};
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::{Admitted, Refusal, Simulate};
 
 fn nvrtc() -> Nvrtc {
     Nvrtc::load().unwrap_or_else(|e| panic!("{e}"))
@@ -128,15 +128,18 @@ fn by_action(model: &Model) -> StepRule {
     }
 }
 
-/// `model`'s simulation kernels on device 0
-fn simulator_of(nvrtc: &Nvrtc, model: &Model, rule: StepRule) -> Simulator {
+/// `model`'s simulation kernels for device 0
+fn kernels_of(nvrtc: &Nvrtc, model: &Model, rule: StepRule) -> Kernels {
     let arch = warpspec_cuda::driver::Driver::load()
         .and_then(|d| d.device(0))
         .unwrap_or_else(|e| panic!("{e}"))
         .arch();
-    let kernels = compile_program(nvrtc, model, Program::Simulate(rule), &arch, None)
-        .unwrap_or_else(|e| panic!("{e}"));
-    Simulator::open(&kernels, 0).unwrap_or_else(|e| panic!("{e}"))
+    compile_program(nvrtc, model, Program::Simulate(rule), &arch, None)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn open(kernels: &Kernels) -> Simulator<'_> {
+    Simulator::open(Admitted::check(kernels).unwrap(), 0).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
@@ -160,7 +163,8 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
         (by_action(&model), 265, 7976),
         (StepRule::Successor, 230, 6909),
     ] {
-        let sim = simulator_of(&nvrtc, &model, rule);
+        let kernels = kernels_of(&nvrtc, &model, rule);
+        let sim = open(&kernels);
         let o = opts(&model, 2000, 30, 7);
         let out = sim.run(&o).expect("the walks run");
         let failed = out.failed.expect("the jugs reach 4 gallons");
@@ -204,7 +208,8 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     }
 
     let model = lowered("trace_widedead");
-    let sim = simulator_of(&nvrtc, &model, by_action(&model));
+    let kernels = kernels_of(&nvrtc, &model, by_action(&model));
+    let sim = open(&kernels);
     let out = sim.run(&opts(&model, 50, 100, 1)).unwrap();
     assert_eq!(out.failed.map(|f| f.err), Some(ERR_DEADLOCK));
 }
@@ -214,7 +219,6 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
 #[test]
 #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn no_initial_state_walks_nothing() {
-    let nvrtc = nvrtc();
     let mut raw = warpspec_gen::fixtures::width(1).into_module();
     raw.meta.init.clear();
     raw.meta.init_generated = 0;
@@ -224,12 +228,8 @@ fn no_initial_state_walks_nothing() {
         .expect("CUDA lower")
         .into_runnable();
     let model = Model::from_runnable(&runnable).expect("sealed model");
-    let sim = simulator_of(&nvrtc, &model, StepRule::Successor);
-    let o = opts(&model, 10, 5, 1);
-    for e in [sim.run(&o).err(), sim.replay(&o, 0, 5).err()] {
-        assert!(
-            matches!(&e, Some(SearchError::Stopped(m)) if m.contains("no initial")),
-            "{e:?}"
-        );
-    }
+    assert_eq!(
+        Admitted::<Simulate>::check(model.meta()).unwrap_err(),
+        Refusal::NoInitialState
+    );
 }

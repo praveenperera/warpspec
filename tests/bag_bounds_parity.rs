@@ -263,7 +263,7 @@ fn fold_bag_walks_a_listed_bag_in_order() {
 /// `@@` grows the same bounded vector, while `(-)` and `\sqsubseteq` grow none
 #[test]
 fn neighboring_function_operators_keep_their_limits() {
-    for (site, declined) in [(Site::Guard, NO_BUILTIN), (Site::Invariant, NO_PLAN)] {
+    for site in [Site::Guard, Site::Invariant] {
         let merge = |last| format!("(SetToBag(1..6) @@ SetToBag(7..{last})) # <<>>");
         verify(&merge(TEN), site, ALL, Want::Passed);
         verify(&merge(ELEVEN), site, DYNAMIC, Want::Limited);
@@ -272,8 +272,7 @@ fn neighboring_function_operators_keep_their_limits() {
         let difference = format!("(SetToBag(1..{ELEVEN}) (-) SetToBag(1..1)) # <<>>");
         verify(&difference, site, ALL, Want::Passed);
         let subset = format!(r"~(SetToBag(1..{ELEVEN}) \sqsubseteq SetToBag(1..2))");
-        verify(&subset, site, DYNAMIC, Want::Passed);
-        verify(&subset, site, JIT, declined);
+        verify(&subset, site, ALL, Want::Passed);
     }
 }
 

@@ -102,7 +102,7 @@ impl<'a> Checked<'a> {
             java_operators,
             locations,
             mut ops,
-            mut cache_plan,
+            cache_plan,
             fields,
             invariants,
             init,
@@ -157,9 +157,6 @@ impl<'a> Checked<'a> {
             &loader.interner,
             opts.seed.is_some(),
         );
-        for (i, plan) in cache_plan.iter_mut().enumerate() {
-            plan.whole_reader = facts.whole_reader(OpId::from_index(i));
-        }
         let walk = fields.ordered(ops.len(), alias.iter().chain(&postconditions));
         let startup = loader.startup(
             StartupDefinitions {
@@ -478,11 +475,11 @@ impl Loader<'_> {
                     } else {
                         Destination::Declaration
                     };
-                    let in_place = match facts.placement(e, self.standard.library.contains(&m.name))
-                    {
-                        Placement::InPlace(_) => true,
-                        Placement::Deferrable => false,
-                    };
+                    let in_place =
+                        match facts.placement(e, self.standard.is_library(&m.name, &d.name)) {
+                            Placement::InPlace(_) => true,
+                            Placement::Deferrable => false,
+                        };
                     walk.define(
                         DefinitionSite {
                             at,

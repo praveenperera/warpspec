@@ -401,7 +401,7 @@ Next == x < 3 /\ (Inc \cdot Inc)"
         ),
         "CHECK_DEADLOCK FALSE PROPERTY Prop",
     )
-    .declines(End::Pass, (3, 5, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 5, 3));
 }
 
 #[test]
@@ -911,7 +911,12 @@ Next == UNCHANGED x"
         Some((0, 1, 1)),
         None,
     );
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(End::Refused, None, None);
+    // TLC compares the images as it fingerprints the state, which it has counted by then
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(
+        End::InitError,
+        Some((0, 2, 1)),
+        None,
+    );
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
@@ -1210,24 +1215,28 @@ Inv == R(x)",
     });
 }
 
-/// A SUBSET family whose continuation forks, and 2^10 subsets of a state's set
+/// A SUBSET family whose continuation forks, over 2^5 and 2^10 subsets of a state's set
 #[test]
 fn a_subset_family_forks() {
-    case(
-        "FamilyFork",
-        r#"EXTENDS Naturals, FiniteSets
+    for (size, some, most, counts) in [(5, 2, 4, (33, 850, 2)), (10, 4, 7, (1025, 914_882, 2))] {
+        case(
+            &format!("FamilyFork{size}"),
+            &format!(
+                r#"EXTENDS Naturals, FiniteSets
 VARIABLES s, pc, rcvd
-Init == s = 1..5 /\ pc = "V0" /\ rcvd = {}
+Init == s = 1..{size} /\ pc = "V0" /\ rcvd = {{}}
 Step == /\ \E m \in SUBSET s : rcvd' = rcvd \cup m
-        /\ \/ (pc = "V0" /\ Cardinality(rcvd') >= 2 /\ pc' = "SE")
-           \/ (pc = "V0" /\ Cardinality(rcvd') >= 4 /\ pc' = "AC")
-           \/ (pc = "SE" /\ Cardinality(rcvd') >= 4 /\ pc' = "AC")
+        /\ \/ (pc = "V0" /\ Cardinality(rcvd') >= {some} /\ pc' = "SE")
+           \/ (pc = "V0" /\ Cardinality(rcvd') >= {most} /\ pc' = "AC")
+           \/ (pc = "SE" /\ Cardinality(rcvd') >= {most} /\ pc' = "AC")
            \/ (pc = "AC" /\ pc' = "AC")
 Next == (Step /\ UNCHANGED s) \/ UNCHANGED <<s, pc, rcvd>>
-TypeOK == s \subseteq 1..5 /\ pc \in {"V0", "SE", "AC"} /\ rcvd \subseteq 1..5"#,
-        "INVARIANT TypeOK",
-    )
-    .compiles(End::Pass, (33, 850, 2));
+TypeOK == s \subseteq 1..{size} /\ pc \in {{"V0", "SE", "AC"}} /\ rcvd \subseteq 1..{size}"#
+            ),
+            "INVARIANT TypeOK",
+        )
+        .compiles(End::Pass, counts);
+    }
 }
 
 /// A filter that ranges over subsets reads each whole subset, so an error on one stops TLC
@@ -1246,12 +1255,12 @@ fn a_filter_over_subsets() {
         ),
         (
             "SubsetAssert",
-            Answer::Declines(End::InitError, (2, 2, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (2, 2, 1)),
             "Assert(e # 2, \"e = 2\")",
         ),
         (
             "SubsetInt",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (1, 1, 1)),
             "e",
         ),
     ] {
@@ -1371,7 +1380,7 @@ fn regression_specs() {
         ),
         (
             "SparseBitsetUnion",
-            Answer::Stops(End::Pass, (301, 301, 301), None),
+            Answer::Compiles(End::Pass, (301, 301, 301)),
         ),
         (
             "SparseNatField",
@@ -1394,6 +1403,14 @@ fn regression_specs() {
         ("InvBoundKept", Answer::Compiles(End::Pass, (4, 5, 4))),
         ("InvBoundCon", Answer::Compiles(violated("Inv"), (1, 2, 1))),
         (
+            "InvBoundConPred",
+            Answer::Compiles(violated("Inv"), (1, 2, 1)),
+        ),
+        (
+            "InvBoundConViol",
+            Answer::Compiles(violated("Inv"), (3, 3, 3)),
+        ),
+        (
             "InvBoundSeen",
             Answer::Compiles(violated("TypeOK"), (2, 2, 2)),
         ),
@@ -1401,18 +1418,6 @@ fn regression_specs() {
     on_checker_stack(|| {
         each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
     });
-    for (cfg, answer) in [
-        (
-            "InvBoundConViol",
-            Answer::Compiles(violated("Inv"), (1, 2, 1)),
-        ),
-        (
-            "InvBoundConPred",
-            Answer::Compiles(violated("Inv"), (1, 2, 1)),
-        ),
-    ] {
-        Case::regress("InvBoundCon", cfg).gives(answer);
-    }
     Case::regress("ParamAssume", "ParamAssume").settles(End::Pass);
     Case::regress("ParamAssume", "ParamAssumeFalse").settles(End::AssumeFailed);
 }
@@ -1687,7 +1692,7 @@ Inv == x = 1",
         .compiled
         .expect("startup gives snapshot")
         .expect("compiles with arena sink");
-    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(model.lir().meta.init_at, vec![1, 0]);
     assert_eq!(
         model.found().stop,
@@ -1799,8 +1804,8 @@ Inv == x \subseteq x",
     .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
-/// Always-raising TLC evaluation errors in invariants compile, while non-boolean invariants
-/// decline cleanly so replay never sees an unclaimed NotBoolean error
+/// An invariant that raises, or whose value is no Boolean, compiles to TLC's evaluation error
+/// on the states where it does, whether its sort says so at once or only its value does
 #[test]
 fn raising_and_non_boolean_invariants_match_tlc() {
     case(
@@ -1822,7 +1827,7 @@ Next == x' = 1 - x
 Inv == x + 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    .compiles(invariant_error("Inv"), (1, 1, 1));
     case(
         "NonBooleanInvConditional",
         r"EXTENDS Integers
@@ -1832,11 +1837,7 @@ Next == x' = 1 - x
 Inv == IF x = 0 THEN TRUE ELSE 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .gives(Answer::Stops(
-        invariant_error("Inv"),
-        (2, 2, 2),
-        Some(TrapReason::Unsupported),
-    ));
+    .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
 /// Non-empty tuples stored in sequence-sorted temporaries prove Head/Tail total without
@@ -2418,10 +2419,7 @@ Inv == n < 2"
 
 #[test]
 fn product_key_receivers() {
-    use warpspec_gen::pipeline::{
-        self, CompileRequest, CompileTarget, DeclineReason, lower::LowerError,
-    };
-    let symmetry = case(
+    let product = case(
         "ProductSymmetry",
         r#"EXTENDS TLC, Naturals
 CONSTANTS a,b
@@ -2433,19 +2431,12 @@ Sym == Permutations({a,b})
 TypeOK == f \in [Keys -> BOOLEAN]"#,
         "CONSTANTS a=a b=b\nSYMMETRY Sym\nINVARIANT TypeOK",
     );
-    let model = symmetry.compiles(End::Pass, (3, 7, 3));
+    let model = product.compiles(End::Pass, (3, 7, 3));
     assert_eq!(model.lir().meta.words, 1);
     assert!(
         matches!(&model.package.plan().schema.vars[0].repr, VarRepr::Function { keys, .. } if keys.len() == 8)
     );
-    symmetry.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
-        assert!(matches!(
-            pipeline::compile(input, Default::default()),
-            Err(LowerError::Declined(
-                DeclineReason::UnsupportedFeature { .. }
-            ))
-        ));
-    });
+    product.answers_on_gpus(End::Pass, (3, 7, 3));
     rustc_agrees(&[&model]);
 
     case(

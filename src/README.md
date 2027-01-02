@@ -39,6 +39,7 @@ is published, and `src/cache.rs` holds compiled code between checks.
 | Which cold pass a later check may replay | `Candidate` in `src/dispatch/warm/keep.rs` |
 | Where the trace walks of a run come from | `TraceWalks` in `src/dispatch.rs` |
 | Which entry may be seen, published or removed | `src/cache/lease.rs` |
+| Whether warpspec wrote a file or directory in the cache | `src/cache/entry.rs` |
 | What a stopped report may carry | `StopCause` in `src/report/stop.rs` |
 | What a compiled search used | `SearchEvidence` in `src/report.rs`, held by its answer |
 | Which fields a report has | `Kind` in `src/report/draft.rs` |
@@ -55,19 +56,20 @@ with the CPU engine asked for, and `Policy::decide` says who answers next.
 | --- | --- | --- | --- |
 | `auto` | allowed | `PreferJit` | The probe answers if it proved complete, else the interpreter runs |
 | `auto` | barred | `CompiledOnly` | The check stops. A decline also names the option that bars the interpreter |
-| `jit` | either | `Require` | `Fallback::into_forced` stops the check |
+| `jit`, `rustc` | either | `Require` | `Fallback::into_forced` stops the check |
 | `interp` | either | none | No compiled attempt is made, and a barred interpreter stops the check |
 
 A compiler that declines the spec leaves one more choice, `AfterDecline`. `FallBack`
 gives the interpreter the search. `Stop` ends the check. `CheckInitialOnly` is for
 checks that may not use the interpreter to search: it still checks the initial states
 where the decline leaves their verdict open, such as an invariant that builds a set
-past `--max-set-size`. A failure there is the answer. The report leaves `cpu_backend`
+past `--max-set-size`. A forced backend whose run trapped as unsupported or unsettled
+before it expanded a state gets the same check. A failure there is the answer. The report leaves `cpu_backend`
 null, since no search ran, and a note says the interpreter checked the initial states.
 
 `--gpu` and `--build-only` never reach the interpreter either. Each hand-over holds a
 `FallbackKind`, so the trap and its stage reach the report without reading a message.
-A full table and a compiler defect stop the check under every
+A full table, a damaged runner and a compiler defect stop the check under every
 policy, since the interpreter would hide them.
 
 ## Compiled code has no effects
@@ -77,7 +79,7 @@ Every CPU and GPU model is compiled with `EffectGrant::Denied`. A model granted
 writes to stdout as the search runs and never asks the check's gate, so a fallback could
 print a line twice and a stopped report could not hold one back. The compiler
 declines a spec whose search prints, writes a register or draws at random. Under `auto`
-the interpreter answers it. Under `jit` the check stops.
+the interpreter answers it. Under `jit` and `rustc` the check stops.
 
 ## The probe and the check
 
@@ -109,9 +111,11 @@ through `prepare` and `run`. The cache gives each step a type that the next one 
 2. `PublishPermit` is consumed by publishing one staged entry. An entry is staged
    under a private name and renamed, so no reader sees part of one. A failed compile
    drops the permit and publishes nothing.
+3. `ArtifactLease` keeps a `rustc` runner in place while its process runs. Only
+   `HeldRunner` in `src/cache/runner.rs` holds one, beside the runner it protects.
 
-A JIT image is read whole into memory, so nothing holds it while it runs. A damaged
-image, or one of another build, counts as a miss.
+A JIT image is read whole into memory, so it needs no lease. A damaged image, or one
+of another build, counts as a miss.
 
 `Candidate::of` reads the run before its claim is spent, and `Candidate::keep` reads
 the finished report. `plain_pass` names every field of that report, so a new one does
@@ -153,7 +157,7 @@ ready, and before the first line of the answer. A failed write is a stop.
 | Each side of the race wins | `tests/cold_selection.rs`, the tests in `src/tier0.rs` |
 | One owner of effects | `tests/effect_grants.rs`, `tests/tier0_io.rs`, `tests/print_order.rs` |
 | Which pass is replayed | `only_a_pass_without_effects_leaves_a_warm_startup_entry` in `tests/check.rs`, `tests/warm_traced_cache.rs` |
-| Publication, leases and eviction | `src/cache/lease.rs`, `tests/code_cache.rs`, `tests/cache_eviction.rs` |
+| Publication, leases and eviction | `src/cache/lease.rs`, `src/cache/runner.rs`, `tests/cache_eviction.rs` |
 | Stopped reports | `tests/schema.rs` |
 | Traps and their stages | `tests/trap_reasons.rs`, `tests/device_result.rs` |
 | The claim between a runner and the check | `tests/runner_wire.rs` |

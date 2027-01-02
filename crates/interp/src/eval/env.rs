@@ -5,6 +5,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Bind, Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
 use crate::error::{Fault, R};
+use crate::eval::made::Made;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::Activation;
 use crate::value::{Dom, Value};
@@ -16,6 +17,8 @@ pub(crate) struct Frame<'p> {
     pub slots: Vec<Binding<'p>>,
     pub(super) activation: Option<Rc<Activation<'p>>>,
     pub next: Env<'p>,
+    /// What a diagnostic pass knows of the members each slot is bound to, none outside one
+    made: Vec<Made>,
 }
 
 impl<'p> Frame<'p> {
@@ -24,7 +27,13 @@ impl<'p> Frame<'p> {
             slots,
             next,
             activation: None,
+            made: Vec::new(),
         }
+    }
+
+    /// What is known of the member slot `i` is bound to
+    pub(super) fn made(&self, i: usize) -> Made {
+        self.made.get(i).cloned().unwrap_or_default()
     }
 
     /// Whether the frame evaluates an entry of a recursive function being built
@@ -103,12 +112,19 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
     Some(Rc::new(Frame::new(slots, env.clone())))
 }
 
+/// [`push`] for names bound to members of which `made` tells
+pub(super) fn push_members<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>, made: &[Made]) -> Env<'p> {
+    Some(Rc::new(Frame {
+        made: made.to_vec(),
+        ..Frame::new(slots, env.clone())
+    }))
+}
+
 /// The frame of a LET's definitions
 pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> Env<'p> {
     push(
         env,
-        g.defs
-            .iter()
+        g.bound(!from.in_tlc_context())
             .map(|d| Binding::Let(d, from, Memo::definition(from, d)))
             .collect(),
     )

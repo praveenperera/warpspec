@@ -67,14 +67,16 @@ impl Producer<'_> {
         name: &str,
         digest: &str,
         abi: u64,
+        constants: &str,
     ) -> String {
         let mut hash = Sha256::new();
         let mut add = |part: &str| {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part.as_bytes());
         };
-        add("warpspec-cuda-v2");
+        add("warpspec-cuda-v3");
         add(&abi.to_string());
+        add(constants);
         add(arch);
         add(match program {
             Program::Search => "search",

@@ -101,10 +101,37 @@ fn temporary_limit_is_inclusive_and_zero_removes_it() {
     }
 }
 
+/// The limit `gen` names where it stops is the least that admits the model
 #[test]
-fn generated_bytes_are_checked_before_search() {
+fn a_generation_limit_names_the_least_that_admits_the_model() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("Many.tla");
+    let spec = many(dir.path());
+    let (cfg, out) = (spec.with_extension("cfg"), dir.path().join("out.rs"));
+    let [spec, cfg, rust] = [&spec, &cfg, &out].map(|p| p.to_str().unwrap());
+    for flag in ["--max-code-mb", "--max-temps"] {
+        let limited = |n: u64| run(&["gen", spec, cfg, rust, flag, &n.to_string()]);
+        let named = |n: u64| -> u64 {
+            let stopped = limited(n);
+            assert_eq!(stopped.status.code(), Some(1), "{flag} {n}");
+            assert!(!out.exists(), "{flag} {n}");
+            let why = String::from_utf8_lossy(&stopped.stderr).into_owned();
+            let (_, rest) = why.split_once(&format!("raise {flag} to ")).expect(&why);
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            digits.parse().expect(&why)
+        };
+        let least = named(1);
+        assert!(least > 1, "{flag}: {least}");
+        assert_eq!(named(least - 1), least, "{flag}");
+        for n in [least, 0] {
+            assert_eq!(limited(n).status.code(), Some(0), "{flag} {n}");
+            std::fs::remove_file(&out).unwrap();
+        }
+    }
+}
+
+/// A spec with many successors, whose generated Rust is past 1 MiB
+fn many(dir: &Path) -> std::path::PathBuf {
+    let spec = dir.join("Many.tla");
     std::fs::write(
         &spec,
         r"---- MODULE Many ----
@@ -116,10 +143,17 @@ Next == x = 0 /\ \E i \in 1..1200 : x' = i
     )
     .unwrap();
     std::fs::write(
-        dir.path().join("Many.cfg"),
+        dir.join("Many.cfg"),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
+    spec
+}
+
+#[test]
+fn generated_bytes_are_checked_before_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = many(dir.path());
     budget(&spec, "--max-code-mb", "1", None);
     budget(&spec, "--max-code-mb", "4", Some((1201, 1201, 2)));
     budget(
@@ -128,6 +162,31 @@ Next == x = 0 /\ \E i \in 1..1200 : x' = i
         "0",
         Some((101, 101, 101)),
     );
+}
+
+/// `gen` takes the limits `check` takes, with the same bounds and defaults
+#[test]
+fn gen_stops_at_the_limits_of_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.rs");
+    let spec = "tests/specs/WidenCount.tla";
+    let gen_with = |args: &[&str]| {
+        let cfg = "tests/specs/WidenCount.cfg";
+        let out = run(&[&["gen", spec, cfg, model.to_str().unwrap()], args].concat());
+        let said = String::from_utf8(out.stderr).unwrap();
+        let wrote = std::fs::remove_file(&model).is_ok();
+        (out.status.code(), wrote, said)
+    };
+    for flag in ["--max-code-mb", "--max-temps"] {
+        let (code, wrote, said) = gen_with(&[flag, "0"]);
+        assert_eq!((code, wrote), (Some(0), true), "{flag}: {said}");
+    }
+    let (code, wrote, said) = gen_with(&["--max-temps", "1"]);
+    assert_eq!((code, wrote), (Some(1), false), "{said}");
+    // one past the MiB count whose bytes fit 64 bits
+    let (code, wrote, said) = gen_with(&["--max-code-mb", "17592186044416"]);
+    assert_eq!((code, wrote), (Some(1), false), "{said}");
+    assert!(said.contains("--max-code-mb"), "{said}");
 }
 
 /// The generated model of a fold over SUBSET takes one stage per member, not one per subset
@@ -180,6 +239,67 @@ fn snapshot_fold_stays_within_budget() {
             if violated.is_none() {
                 assert!(v["trace"].is_null());
             }
+        }
+    }
+}
+
+#[test]
+fn runtime_funcset_explosion_stops_within_staging_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("FuncSetCap.tla");
+    let cfg = dir.path().join("FuncSetCap.cfg");
+    let body = "\
+EXTENDS Naturals
+Nodes == 1..5
+VARIABLES a, b
+Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes
+Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :
+          \\/ (a' = a /\\ b' = {f[v] : v \\in a})
+          \\/ (a' = b /\\ b' = a)
+TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes
+";
+    std::fs::write(&spec, format!("---- MODULE FuncSetCap ----\n{body}====\n")).unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").unwrap();
+
+    for backend in ["interp", harness::AUTO_COLD, "jit"] {
+        let args = [
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+        ];
+        let (status, usage) = measure(warpspec(&args), Duration::from_secs(30));
+        assert!(
+            usage.wall < Duration::from_secs(15),
+            "{backend}: {:?}",
+            usage.wall
+        );
+        assert!(
+            usage.max_rss_kib < 512 * 1024,
+            "{backend}: {} KiB",
+            usage.max_rss_kib
+        );
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(status, out.status, "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+            assert!(
+                v["stats"].is_null() && v["trace"].is_null(),
+                "{backend}: {v}"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(11), "{backend}: {v}");
+            assert_eq!(v["result"], "deadlock", "{backend}: {v}");
         }
     }
 }

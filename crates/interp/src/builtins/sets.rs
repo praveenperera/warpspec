@@ -7,9 +7,9 @@ use warpspec_tlc_value::stdlib::{self, ModelUpdate};
 use warpspec_tlc_value::{contains_failed_filter, tlc_enumerable};
 
 use super::unlisted;
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R, WalkFault};
-use crate::eval::{Ctx, Elements, Env, Machine, Members};
+use crate::eval::{Ctx, Elements, Env, Machine, Members, Unions};
 use crate::value::{
     self, Budget, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
@@ -47,6 +47,23 @@ enum RightOperand {
     /// It is one model value or none, whose update of the left operand is the whole result
     Updated(Value),
     Evaluated(Value),
+}
+
+/// What is known of an evaluated operand of a set operation
+#[derive(Clone, Copy)]
+pub(crate) struct Built {
+    source: ValueSource,
+    unions: Unions,
+}
+
+impl Built {
+    /// The operand for an error it raises itself, whatever its parts hold
+    fn itself(self) -> Self {
+        Self {
+            source: self.source.itself(),
+            ..self
+        }
+    }
 }
 
 /// The members a `\cap` or `\` keeps of the operand it walks
@@ -137,6 +154,62 @@ impl<'p> Machine<'p> {
             RightOperand::Updated(result) => return Ok(result),
             RightOperand::Evaluated(b) => b,
         };
+        // `Tool` gives the operand TLC returns as it is the source of the union
+        if is_empty_reducible(&a) {
+            self.adopt(&b);
+        } else if !is_reducible(&a) && is_empty_reducible(&b) {
+            self.adopt(&a);
+        }
+        let operands = self.in_diagnostic().then(|| (a.clone(), b.clone()));
+        self.list_union(a, b).inspect_err(|f| {
+            if let Some((a, b)) = &operands
+                && let Some(source) = self.cup_source(args, [a, b], env, cx)
+            {
+                self.raised_on(source, &[a, b], f);
+            }
+        })
+    }
+
+    /// The source an error adding the members of one operand of `\cup` to the other leaves
+    /// through, where no member of either holds it. TLC asks the first operand it can reduce
+    /// whether it holds each member of the other
+    fn cup_source(
+        &self,
+        args: &'p [Expr],
+        [a, b]: [&Value; 2],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> Option<ValueSource> {
+        let (receiver, asked, added) = match is_reducible(a) {
+            true => (&args[0], a, b),
+            false => (&args[1], b, a),
+        };
+        self.search_meets_no_source(added, asked)
+            .then(|| self.receiver(receiver, asked, env, cx).itself())
+    }
+
+    /// Whether an error searching `set` for each of `members` leaves through no member of
+    /// either. An interval refuses a value of another kind itself, and a sorted set is searched
+    /// by comparing what is sought with its members, which a scalar refuses itself
+    fn search_meets_no_source(&self, members: &Value, set: &Value) -> bool {
+        let listed = match members {
+            Value::Set(_) => true,
+            Value::Lazy(l) => matches!(**l, Lazy::Interval(..)),
+            _ => false,
+        };
+        let scalars = || match members {
+            Value::Set(xs) => xs.iter().all(|x| is_scalar(x) && !self.adopted(x)),
+            _ => true,
+        };
+        listed
+            && match set {
+                Value::Set(_) => scalars(),
+                Value::Lazy(l) => matches!(**l, Lazy::Interval(..)),
+                _ => false,
+            }
+    }
+
+    fn list_union(&self, a: Value, b: Value) -> R<Value> {
         let budget = self.budget();
         // the standard implementation owns lazy dispatch and the written order of set
         // literals. For two reducible operands, keep intervals unlisted until both size
@@ -149,7 +222,8 @@ impl<'p> Machine<'p> {
             return stdlib::cup(a, b, budget);
         }
         if is_empty_reducible(&a) {
-            return Ok(b);
+            // TLC returns the right operand itself, which then gets the union's source
+            return Ok(self.literal(b));
         }
         let ma = Members::of(&a, budget)?;
         let mb = Members::of(&b, budget)?;
@@ -180,8 +254,8 @@ impl<'p> Machine<'p> {
         match self.right_operand(&a, ModelUpdate::Remove, args, env, cx)? {
             RightOperand::Updated(result) => Ok(result),
             RightOperand::Evaluated(b) => {
-                let source = self.receiver(&args[0], &a, env, cx);
-                self.builtin_set_minus_vals(a, b, source)
+                let built = self.operand(&args[0], &a, env, cx);
+                self.builtin_set_minus_vals(a, b, built)
             }
         }
     }
@@ -224,21 +298,29 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// What is known of `v`, an operand `e` of a set operation just evaluated to
+    pub(crate) fn operand(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> Built {
+        Built {
+            source: self.receiver(e, v, env, cx),
+            unions: Unions::built(self.fresh_unions(e, 32)),
+        }
+    }
+
     /// `S \cap T` on evaluated operands `a` and `b`, built at `sources`
     pub(crate) fn builtin_intersect_vals(
         &self,
         a: Value,
         b: Value,
-        sources: [ValueSource; 2],
+        sources: [Built; 2],
     ) -> R<Value> {
         let lazy = (!is_reducible(&a)
             && !is_reducible(&b)
-            && (self.in_fold() || (!contains_failed_filter(&a) && !contains_failed_filter(&b))))
+            && (self.in_fold() || !contains_failed_filter(&b)))
         .then(|| Lazy::Cap(a.clone(), b.clone()));
         self.listed_or_kept(self.list_intersect(a, b, sources), lazy)
     }
 
-    fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [ValueSource; 2]) -> R<Value> {
+    fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [Built; 2]) -> R<Value> {
         let reducible = is_reducible(&a) || is_reducible(&b);
         if !reducible
             && (listed_when_asked(&a)
@@ -261,23 +343,27 @@ impl<'p> Machine<'p> {
     }
 
     /// `S \ T` on evaluated operands `a`, built at `receiver`, and `b`
-    pub(crate) fn builtin_set_minus_vals(
-        &self,
-        a: Value,
-        b: Value,
-        receiver: ValueSource,
-    ) -> R<Value> {
-        let lazy = (!is_reducible(&a) && (self.in_fold() || !contains_failed_filter(&a)))
-            .then(|| Lazy::Diff(a.clone(), b.clone()));
+    pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value, receiver: Built) -> R<Value> {
+        let lazy = (!is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
         self.listed_or_kept(self.list_minus(a, b, receiver), lazy)
     }
 
-    fn list_minus(&self, a: Value, b: Value, receiver: ValueSource) -> R<Value> {
+    fn list_minus(&self, a: Value, b: Value, receiver: Built) -> R<Value> {
         let reducible = is_reducible(&a);
         if listed_when_asked(&a) || !reducible && self.holds_filter_effect(&b) {
             return unlisted(Lazy::Diff(a, b));
         }
-        let other = (&b, ValueSource::Unknown);
+        let source = match b.is_set() {
+            true => ValueSource::Unknown,
+            false => self.source_of(&b),
+        };
+        let other = (
+            &b,
+            Built {
+                source,
+                unions: Unions::Kept,
+            },
+        );
         let narrowed = self.narrow((&a, receiver), other, Keeps::Outside, reducible)?;
         narrowed.finish((!reducible).then(|| Origin::Diff(a, b)), self.budget())
     }
@@ -286,11 +372,16 @@ impl<'p> Machine<'p> {
     /// other operand. `reducible` says TLC lists the result as it builds it
     fn narrow(
         &self,
-        (walked, receiver): (&Value, ValueSource),
-        (other, tested): (&Value, ValueSource),
+        (walked, receiver): (&Value, Built),
+        (other, tested): (&Value, Built),
         keeps: Keeps,
         reducible: bool,
     ) -> R<Narrowed> {
+        // a value that is no set refuses the first member itself, which asks no part of `walked`
+        let receiver = match other.is_set() {
+            true => receiver,
+            false => receiver.itself(),
+        };
         let what = keeps.operation();
         let budget = self.budget();
         if let (Value::Lazy(lhs), Value::Lazy(rhs)) = (walked, other)
@@ -321,16 +412,19 @@ impl<'p> Machine<'p> {
         let unsorted = value::unsorted_enum(walked);
         let members = match unsorted {
             Some(xs) => Members::Walk(xs.clone()),
-            None => listing(Members::of(walked, budget), reducible, what)?,
+            None => {
+                let members = Members::walk_in(walked, budget, receiver.unions, None);
+                listing(members.map_err(WalkFault::into_fault), reducible, what)?
+            }
         };
         let mut kept = Vec::new();
         for i in 0..members.len() {
             budget.tick()?;
             let x = listing(members.get(i, budget), reducible, what)?;
             let inside = self
-                .member_in(&x, other, tested)
+                .member_in(&x, other, tested.source)
                 .map_err(budget.on_source(Fault::demote_module))
-                .inspect_err(|f| self.raised_on(receiver, &[], f));
+                .inspect_err(|f| self.raised_on(receiver.source, &[], f));
             if keeps.accepts(listing(inside, reducible, what)?) {
                 budget.push(&mut kept, x)?;
                 if reducible {
@@ -354,6 +448,16 @@ impl<'p> Machine<'p> {
             _ => false,
         };
         let source = || match (listed, sa) {
+            // `Tool` refuses a left operand that is no set, and such a right one refuses the
+            // first member, each itself
+            _ if !a.is_set() => ValueSource::Unsourced,
+            _ if !b.is_set() => self.between(sa.itself(), sb.itself()),
+            // only the two sets have a handler around the search
+            (_, ValueSource::Unsourced | ValueSource::Parts)
+                if self.search_meets_no_source(a, b) =>
+            {
+                sb.itself()
+            }
             (true, ValueSource::Unsourced) => sb,
             _ => self.between(sa, sb),
         };

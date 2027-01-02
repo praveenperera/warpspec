@@ -12,15 +12,20 @@
 //! 3. Verifies every `BuildError` validation guard rejects ill-typed or malformed IR at
 //!    construction time.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
 use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Table, Ty};
+use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Ty};
+use warpspec_lir::meta::LiveMeta;
 use warpspec_lir::opt::optimize;
-use warpspec_lir::{Dialect, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe};
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
+use warpspec_lir::{
+    Dialect, GpuModule, RustOptions, VerifyError, emit, emit_rust_with, program_head, verify,
+    verify_probe,
+};
 
 #[path = "support/build_harness.rs"]
 mod harness;
@@ -39,7 +44,7 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let mask_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
 
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1)
         .set_check_deadlock(true)
         .set_invariants(vec!["InBounds".into()], true);
@@ -196,17 +201,8 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
     .unwrap();
 
     // Liveness module with 1 state atom and 1 step atom.
-    let mut tables = BTreeMap::new();
-    tables.insert(
-        "atom_names".into(),
-        Table::List(vec![Table::Str("x = 7".into()), Table::Str("wrap".into())]),
-    );
-    tables.insert("fair".into(), Table::List(vec![]));
-    tables.insert("init".into(), Table::List(vec![]));
-    tables.insert("action".into(), Table::List(vec![]));
-    tables.insert("checks".into(), Table::List(vec![]));
-    tables.insert("solutions".into(), Table::List(vec![]));
-    mb.build_live(1, 1, tables, |lb| {
+    let tables = LiveMeta::of_atoms(&["x = 7"], &["wrap"]);
+    mb.build_live(tables, |lb| {
         let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
         lb.func("live_state", Ty::Int(Int::U32), |fb| {
             let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
@@ -446,7 +442,7 @@ fn main() {{
 
 #[test]
 fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1).set_check_deadlock(false);
     mb.add_u64_const("W", 1).unwrap();
     mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
@@ -889,7 +885,8 @@ fn main() {{
         let c_code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{c_code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{c_code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
+            program_head(1, Dialect::Cuda),
             host_dir.join("cuda_prelude.h").display()
         );
         for &(a, b) in &arith_inputs {
@@ -904,12 +901,12 @@ fn main() {{
                 format!("{b}ll")
             };
             cpp.push_str(&format!(
-                "    printf(\"arith %016llx\\n\", (unsigned long long)m_arith_all({a_lit}, {b_lit}));\n"
+                "    printf(\"arith %016llx\\n\", (unsigned long long)m_arith_all({a_lit}, {b_lit}, ws_trap));\n"
             ));
         }
         for &s in &control_inputs {
             cpp.push_str(&format!(
-                "    printf(\"ctrl %08x\\n\", (unsigned)m_control_all({s}u));\n"
+                "    printf(\"ctrl %08x\\n\", (unsigned)m_control_all({s}u, ws_trap));\n"
             ));
         }
         for &(o, c, a, b) in &abi_inputs {
@@ -952,7 +949,7 @@ fn main() {{
 
 #[test]
 fn builder_rejects_all_malformed_constructs() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
 
     // Invalid identifiers (empty, digit prefix, Rust 2024 keyword `gen`, `match`).
     for bad in ["", "123abc", "gen", "match", "a-b"] {
@@ -982,7 +979,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     // Undefined forward declaration caught on `finish()`.
-    let mut mb_undef = ModuleBuilder::new();
+    let mut mb_undef = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_undef
         .declare_func("missing", vec![], Ty::Unit, false)
         .unwrap();
@@ -1179,15 +1176,12 @@ fn builder_rejects_all_malformed_constructs() {
     .unwrap();
 
     // Invalid liveness tables (atom_names count mismatch) rejected cleanly.
-    let mut bad_tables = BTreeMap::new();
-    bad_tables.insert("atom_names".into(), Table::List(vec![]));
-    bad_tables.insert("fair".into(), Table::List(vec![]));
-    bad_tables.insert("init".into(), Table::List(vec![]));
-    bad_tables.insert("action".into(), Table::List(vec![]));
-    bad_tables.insert("checks".into(), Table::List(vec![]));
-    bad_tables.insert("solutions".into(), Table::List(vec![]));
+    let bad_tables = LiveMeta {
+        state_atoms: 2,
+        ..LiveMeta::of_atoms(&[], &[])
+    };
     assert!(matches!(
-        mb.build_live(2, 0, bad_tables, |_| Ok(())),
+        mb.build_live(bad_tables, |_| Ok(())),
         Err(BuildError::InvalidLiveness(_))
     ));
 
@@ -1195,19 +1189,13 @@ fn builder_rejects_all_malformed_constructs() {
     // is rejected, and `Interp::new` also refuses duplicate safety/liveness names.
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-    let mut mb_dup_live = ModuleBuilder::new();
+    let mut mb_dup_live = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_dup_live
         .set_init(1, vec![0], 1)
         .set_check_deadlock(false);
-    let mut ok_tables = BTreeMap::new();
-    ok_tables.insert("atom_names".into(), Table::List(vec![]));
-    ok_tables.insert("fair".into(), Table::List(vec![]));
-    ok_tables.insert("init".into(), Table::List(vec![]));
-    ok_tables.insert("action".into(), Table::List(vec![]));
-    ok_tables.insert("checks".into(), Table::List(vec![]));
-    ok_tables.insert("solutions".into(), Table::List(vec![]));
+    let ok_tables = LiveMeta::of_atoms(&[], &[]);
     mb_dup_live
-        .build_live(0, 0, ok_tables.clone(), |lb| {
+        .build_live(ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let _init = fb.param_typed::<bool>("init", Pass::Value)?;
@@ -1228,10 +1216,10 @@ fn builder_rejects_all_malformed_constructs() {
         })
         .unwrap();
     // Missing `live_step` or wrong `live_state` signature in `build_live` is rejected.
-    let mut mb_missing_step = ModuleBuilder::new();
+    let mut mb_missing_step = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_missing_step.set_init(1, vec![0], 1);
     assert!(matches!(
-        mb_missing_step.build_live(0, 0, ok_tables.clone(), |lb| {
+        mb_missing_step.build_live(ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let _init = fb.param_typed::<bool>("init", Pass::Value)?;
@@ -1241,10 +1229,10 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::InvalidLiveness(_))
     ));
-    let mut mb_bad_sig = ModuleBuilder::new();
+    let mut mb_bad_sig = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_sig.set_init(1, vec![0], 1);
     assert!(matches!(
-        mb_bad_sig.build_live(0, 0, ok_tables.clone(), |lb| {
+        mb_bad_sig.build_live(ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
@@ -1255,7 +1243,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidLiveness(_))
     ));
     // Out-of-range parameter local in a raw `Live` passed via `set_liveness` returns `Err`, not panic.
-    let mut mb_bad_local = ModuleBuilder::new();
+    let mut mb_bad_local = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_local.set_init(1, vec![0], 1);
     let mut bad_live = match mb_dup_live.clone().finish().unwrap().live {
         warpspec_lir::ir::Liveness::Lowered(l) => l,
@@ -1268,7 +1256,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidLiveness(_))
     ));
     // Non-unit function that can fall through without returning is rejected at build time.
-    let mut mb_fallthrough = ModuleBuilder::new();
+    let mut mb_fallthrough = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     assert!(matches!(
         mb_fallthrough.func("no_ret", Ty::Int(Int::U32), false, |_fb| Ok(())),
         Err(BuildError::MissingReturn { ref func, .. }) if func == "no_ret"
@@ -1337,16 +1325,8 @@ fn builder_rejects_all_malformed_constructs() {
         Err(VerifyError::Malformed { item, .. }) if item == "live_dup_helper"
     ));
 
-    // `meta.init_pruned` without `pruned_checks && pruned_lowered` is rejected by `finish`.
-    let mut mb_bad_pruned = ModuleBuilder::new();
-    mb_bad_pruned.set_init(1, vec![0], 1);
-    mb_bad_pruned.meta_mut().init_pruned = vec![1];
-    assert!(matches!(
-        mb_bad_pruned.finish(),
-        Err(BuildError::InvalidMeta(_))
-    ));
-    // Inline `sink_pruned` without `pruned_checks && pruned_lowered` is also rejected by `finish`.
-    let mut mb_unmarked_pruned = ModuleBuilder::new();
+    // Inline `sink_pruned` without lowered checks on pruned states is rejected by `finish`.
+    let mut mb_unmarked_pruned = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_unmarked_pruned.set_init(1, vec![0], 1);
     mb_unmarked_pruned
         .func("successors", Ty::Int(Int::U32), true, |fb| {
@@ -1359,12 +1339,11 @@ fn builder_rejects_all_malformed_constructs() {
         mb_unmarked_pruned.finish(),
         Err(BuildError::InvalidMeta(_))
     ));
-    // Explicit `HAS_PRUNED_CHECKS = false` disagreeing with `meta.pruned_checks = true` is rejected.
-    let mut mb_bad_hpc = ModuleBuilder::new();
+    // Explicit `HAS_PRUNED_CHECKS = false` disagreeing with the checks the module holds is rejected.
+    let mut mb_bad_hpc = ModuleBuilder::new(CheckCoverage::Complete(PrunedChecks::Lowered(
+        PrunedCodes::canonical(vec![1]),
+    )));
     mb_bad_hpc.set_init(1, vec![0], 1);
-    mb_bad_hpc.meta_mut().pruned_checks = true;
-    mb_bad_hpc.meta_mut().pruned_lowered = true;
-    mb_bad_hpc.meta_mut().init_pruned = vec![1];
     mb_bad_hpc
         .add_bool_const("HAS_PRUNED_CHECKS", false)
         .unwrap();
@@ -1374,9 +1353,9 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Foreign `ConstRef` from another `ModuleBuilder` (different type, missing, or even same
     // name and same type with a different value) is rejected with `BuildError::ForeignConst`.
-    let mut mb_const_a = ModuleBuilder::new();
+    let mut mb_const_a = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let foreign_k = mb_const_a.add_u32_const("K", 1).unwrap();
-    let mut mb_const_b = ModuleBuilder::new();
+    let mut mb_const_b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_const_b.add_u64_const("K", 0).unwrap();
     assert!(matches!(
         mb_const_b.func("bad_foreign_const", Ty::Int(Int::U64), false, |fb| {
@@ -1385,7 +1364,7 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::ForeignConst(_))
     ));
-    let mut mb_const_same_ty = ModuleBuilder::new();
+    let mut mb_const_same_ty = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_const_same_ty.add_u32_const("K", 2).unwrap();
     assert!(matches!(
         mb_const_same_ty.func("bad_foreign_same_ty", Ty::Int(Int::U32), false, |fb| {
@@ -1393,7 +1372,7 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::ForeignConst(_))
     ));
-    let mut mb_const_c = ModuleBuilder::new();
+    let mut mb_const_c = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     assert!(matches!(
         mb_const_c.func("bad_missing_const", Ty::Int(Int::U32), false, |fb| {
             fb.body().ret(foreign_k.val())
@@ -1401,7 +1380,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::ForeignConst(_))
     ));
     // Cloned `ModuleBuilder` gets a fresh `mod_id`, and `BlockBuilder::const_val` carries it too.
-    let mut mb_orig = ModuleBuilder::new();
+    let mut mb_orig = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut mb_cloned = mb_orig.clone();
     let orig_k = mb_orig.add_u32_const("K", 1).unwrap();
     mb_cloned.add_u32_const("K", 2).unwrap();
@@ -1427,7 +1406,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Aliased `&mut` + `&` call arguments (`helper(&mut x, &x)`) are rejected at build time so
     // C++/CUDA/MSL and `Interp` can never disagree on aliasing.
-    let mut mb_alias = ModuleBuilder::new();
+    let mut mb_alias = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_alias
         .func("helper", Ty::Int(Int::U32), false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1453,7 +1432,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidPass { .. })
     ));
 
-    let mut mb_mismatch = ModuleBuilder::new();
+    let mut mb_mismatch = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_mismatch.set_check_deadlock(true);
     mb_mismatch.add_bool_const("CHECK_DEADLOCK", false).unwrap();
     assert!(matches!(
@@ -1462,7 +1441,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     // Non-canonical `W` type (e.g. `u32` instead of `u64`/`usize`) is rejected by `finish`.
-    let mut mb_bad_w_ty = ModuleBuilder::new();
+    let mut mb_bad_w_ty = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_w_ty.set_init(1, vec![0], 1);
     mb_bad_w_ty.add_u32_const("W", 1).unwrap();
     assert!(matches!(
@@ -1470,7 +1449,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "W"
     ));
     // Non-canonical `INIT` element type (`[[u32; 1]; 1]` instead of `[[u64; 1]; 1]`) is rejected.
-    let mut mb_bad_init_ty = ModuleBuilder::new();
+    let mut mb_bad_init_ty = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_init_ty.set_init(1, vec![0], 1);
     mb_bad_init_ty
         .add_const(
@@ -1485,7 +1464,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Even an explicit `INIT` constant whose type and values match `meta.init` is rejected
     // because `INIT` is owned exclusively by `Meta`.
-    let mut mb_matching_init = ModuleBuilder::new();
+    let mut mb_matching_init = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_matching_init.set_init(1, vec![0], 1);
     mb_matching_init
         .add_const(
@@ -1499,7 +1478,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
     // `sink_emit` with the wrong word count (`[u64; 1]` when `W = 2`) is rejected.
-    let mut mb_bad_emit_w = ModuleBuilder::new();
+    let mut mb_bad_emit_w = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_emit_w.set_init(2, vec![0, 0], 1);
     assert!(matches!(
         mb_bad_emit_w.func("successors", Ty::Int(Int::U32), true, |fb| {
@@ -1516,7 +1495,7 @@ fn builder_rejects_all_malformed_constructs() {
         })
     ));
     // Also rejected in `finish()` if `set_init(2, ...)` is called AFTER defining `successors`.
-    let mut mb_bad_emit_late = ModuleBuilder::new();
+    let mut mb_bad_emit_late = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_emit_late
         .func("successors", Ty::Int(Int::U32), true, |fb| {
             let mut b = fb.body();
@@ -1537,14 +1516,14 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Partial initial-state rows (`meta.init.len()` not a multiple of `meta.words`) are rejected
     // even when no explicit `INIT` constant is declared.
-    let mut mb_partial_init = ModuleBuilder::new();
+    let mut mb_partial_init = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_partial_init.set_init(2, vec![7], 1);
     assert!(matches!(
         mb_partial_init.finish(),
         Err(BuildError::InvalidMeta(_))
     ));
     // Foreign label handle saved from function A's `labeled` block cannot exit function B's block.
-    let mut mb_lbl = ModuleBuilder::new();
+    let mut mb_lbl = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut leaked_lbl = None;
     mb_lbl
         .func("lbl_a", Ty::Unit, false, |fb| {
@@ -1577,7 +1556,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::SignatureMismatch { ref func, .. }) if func == "late_param"
     ));
 
-    let mut mb_init_gen = ModuleBuilder::new();
+    let mut mb_init_gen = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_init_gen.set_init(1, vec![0], 5);
     mb_init_gen.add_u64_const("INIT_GENERATED", 1).unwrap();
     assert!(matches!(
@@ -1585,7 +1564,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT_GENERATED"
     ));
 
-    let mut mb_init_states = ModuleBuilder::new();
+    let mut mb_init_states = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_init_states.set_init(1, vec![0], 1);
     mb_init_states
         .add_const(
@@ -1598,7 +1577,7 @@ fn builder_rejects_all_malformed_constructs() {
         mb_init_states.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
-    let mut mb_init_at = ModuleBuilder::new();
+    let mut mb_init_at = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_init_at.set_init(1, vec![0], 1);
     mb_init_at.meta_mut().init_at = vec![0];
     mb_init_at.add_u32_table("INIT_AT", &[0]).unwrap();
@@ -1612,7 +1591,7 @@ fn builder_rejects_all_malformed_constructs() {
         "INIT_EVAL_ERROR",
         "INIT_CONSTRAINT_ERROR",
     ] {
-        let mut mb_res = ModuleBuilder::new();
+        let mut mb_res = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         mb_res.add_u32_const(reserved_meta_const, 0).unwrap();
         assert!(matches!(
             mb_res.finish(),
@@ -1621,16 +1600,10 @@ fn builder_rejects_all_malformed_constructs() {
     }
 
     // LiveBuilder rejects colliding mapped names (`live_state` + `state`) and live constant names (`ON`).
-    let mut mb_live_col = ModuleBuilder::new();
-    let mut empty_tables = BTreeMap::new();
-    empty_tables.insert("atom_names".into(), Table::List(vec![]));
-    empty_tables.insert("fair".into(), Table::List(vec![]));
-    empty_tables.insert("init".into(), Table::List(vec![]));
-    empty_tables.insert("action".into(), Table::List(vec![]));
-    empty_tables.insert("checks".into(), Table::List(vec![]));
-    empty_tables.insert("solutions".into(), Table::List(vec![]));
+    let mut mb_live_col = ModuleBuilder::new(CheckCoverage::UNPRUNED);
+    let empty_tables = LiveMeta::of_atoms(&[], &[]);
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables.clone(), |lb| {
+        mb_live_col.build_live(empty_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
@@ -1641,7 +1614,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidIdent(_))
     ));
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables.clone(), |lb| {
+        mb_live_col.build_live(empty_tables.clone(), |lb| {
             lb.func("ON", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
@@ -1650,7 +1623,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Bare hook spelling `init` is rejected even when `live_init` is absent.
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+        mb_live_col.build_live(empty_tables, |lb| {
             lb.func("init", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
@@ -1658,7 +1631,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidIdent(_))
     ));
     // Top-level function colliding with reserved metadata item `INVARIANT_NAMES` is rejected.
-    let mut mb_fn_meta = ModuleBuilder::new();
+    let mut mb_fn_meta = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     assert!(matches!(
         mb_fn_meta.func("INVARIANT_NAMES", Ty::Unit, false, |fb| fb
             .body()
@@ -1667,7 +1640,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     // Local handles captured from one function cannot be used in another function.
-    let mut mb_foreign = ModuleBuilder::new();
+    let mut mb_foreign = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut stolen_local = None;
     let mut stolen_typed = None;
     mb_foreign
@@ -1707,7 +1680,7 @@ fn builder_rejects_all_malformed_constructs() {
 
 #[test]
 fn abi_helpers_evaluate_effectful_operands_once() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     // Increments `counter` and returns its pre-increment value.
     mb.func("tick", Ty::Int(Int::U32), false, |fb| {
         let counter = fb.param_typed::<u32>("counter", Pass::RefMut)?;
@@ -1810,7 +1783,7 @@ fn main() {{
 
 #[test]
 fn c_emitter_hoists_nested_blocks_without_lambdas_for_msl_and_cuda() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0u64], 1);
     mb.set_check_deadlock(false);
     mb.add_abi_model_consts().unwrap();
@@ -2098,7 +2071,7 @@ fn main() {{
             .collect();
         let msl = emit(&harness::gpu(&m), Dialect::Msl).unwrap();
         let tu = format!(
-            "#include <cstdio>\n#include \"{shim}\"\n#define WS_W 1\n{prelude}\n{msl}\n\
+            "#include <cstdio>\n#include \"{shim}\"\n{defs}{prelude}\n{msl}\n\
              int main() {{\n\
                  uint ws_trap = 0u;\n\
                  for (ulong x = 0; x < 10; x++) {{\n\
@@ -2109,6 +2082,7 @@ fn main() {{
                  return 0;\n\
              }}\n",
             shim = host.join("msl_shim.h").display(),
+            defs = program_head(1, Dialect::Msl),
         );
         let cpp = dir.join("nested.cpp");
         let bin = dir.join("nested_msl");
@@ -2136,13 +2110,250 @@ fn main() {{
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Names that mean something in one of the emitted languages, a switch on the smallest `i32`,
+/// a comparison whose right side writes the left, and a liveness hook that calls another give
+/// one value in the interpreter, in Rust and in both shader languages
+#[cfg(unix)]
+#[test]
+fn clashing_names_and_evaluation_order_agree_in_every_language() {
+    let u64_ty = Ty::Int(Int::U64);
+    let state_ty = Ty::Array(Box::new(u64_ty.clone()), 1);
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
+    mb.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb.add_abi_model_consts().unwrap();
+    mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    for (name, v) in [
+        ("FAIL", 1000),
+        ("ws_sink", 3),
+        ("ws_v", 5),
+        ("p", 7),
+        ("j", 11),
+    ] {
+        mb.add_u64_const(name, v).unwrap();
+    }
+    mb.func("mixed", u64_ty.clone(), false, |fb| {
+        let x = fb.param_typed::<u64>("static_cast", Pass::Value)?;
+        let mut b = fb.body();
+        let local = b.let_typed::<u64>("m_FAIL", x.get() + TypedVal::lit(10u64))?;
+        let mut sum = local.get();
+        for name in ["FAIL", "ws_sink", "ws_v", "p", "j"] {
+            sum = sum + b.const_typed::<u64>(name)?;
+        }
+        let key = b.let_typed::<i32>(
+            "key",
+            x.get()
+                .eq(TypedVal::lit(0u64))
+                .select(TypedVal::lit(i32::MIN), TypedVal::lit(0i32)),
+        )?;
+        let chosen = b.expr_block(u64_ty.clone(), |eb, lbl| {
+            eb.switch(key.get(), |sw| {
+                sw.arm(&[i128::from(i32::MIN)], |a| {
+                    a.exit_val(lbl, StagedVal::u64(100_000))
+                })?;
+                sw.default(|a| a.exit_val(lbl, StagedVal::u64(200_000)))
+            })
+        })?;
+        let arm = TypedVal::<u64>::from_val(chosen)?;
+        let one = |v| StagedVal::array(Ty::Int(Int::U64), vec![StagedVal::u64(v)]);
+        let left = b.let_val("left", one(1)?)?;
+        let right = b.expr_block(Ty::Array(Box::new(Ty::Int(Int::U64)), 1), |eb, lbl| {
+            eb.assign(left.place(), one(2)?)?;
+            eb.exit_val(lbl, one(2)?)
+        })?;
+        let same = b.let_val("same", left.get().eq(right)?)?;
+        let same = TypedVal::<bool>::from_val(same.get())?;
+        let written = TypedVal::<u64>::from_val(left.get().index(StagedVal::u64(0))?)?;
+        b.ret(
+            sum + arm
+                + same.select(TypedVal::lit(1_000_000u64), TypedVal::lit(0u64))
+                + written * TypedVal::lit(10_000_000u64),
+        )
+    })
+    .unwrap();
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("fingerprint", u64_ty.clone(), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let b = fb.body();
+        let x = s.get().index(StagedVal::u64(0))?;
+        let mixed = b.call("mixed", vec![StagedArg::value(x)])?;
+        let mut b = b;
+        b.ret(mixed)
+    })
+    .unwrap();
+    mb.build_live(LiveMeta::of_atoms(&["odd"], &["never"]), |lb| {
+        lb.func("live_init", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let out = fb.param("out", state_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+            b.assign(
+                out.place().index(StagedVal::u64(0))?,
+                x % TypedVal::lit(2u64),
+            )?;
+            b.ret(TypedVal::lit(0u32))
+        })?;
+        lb.func("live_state", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+            let out = fb.param("out", state_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            let code = b.call(
+                "live_init",
+                vec![StagedArg::local_ref(&s), StagedArg::local_ref(&out)],
+            )?;
+            b.ret(code)
+        })?;
+        lb.func("live_step", Ty::Int(Int::U32), |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+            let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+            let _out = fb.param("out", state_ty.clone(), Pass::RefMut)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+    })
+    .unwrap();
+    let m = mb.finish().unwrap();
+
+    let want = [20_101_036u64, 20_201_037, 20_201_038, 20_201_039];
+    for module in [m.clone(), optimize(&m)] {
+        let it = Interp::new(&module).unwrap();
+        for (x, want) in want.iter().enumerate() {
+            let state = Value::Array(vec![Value::Int(Int::U64, x as i128)]);
+            assert_eq!(
+                it.call("fingerprint", &mut [state], None).unwrap(),
+                Value::Int(Int::U64, i128::from(*want)),
+                "{x}"
+            );
+        }
+    }
+
+    let dir = scratch("clashing-names");
+    let emitted = emit_rust_with(
+        &harness::probe(&m),
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .unwrap();
+    let source = format!(
+        "#![allow(dead_code, unused_variables, non_upper_case_globals)]\nmod m {{\n{}\n}}\nfn main() {{\n    for x in 0u64..4 {{\n        println!(\"{{}}\", m::fingerprint(&[x]));\n    }}\n}}\n",
+        emitted.code
+    );
+    let path = dir.join("names.rs");
+    std::fs::write(&path, source).unwrap();
+    let ran = compile_and_run_rust(&path, &dir.join("names"));
+    assert_eq!(
+        ran.lines().collect::<Vec<_>>(),
+        want.map(|v| v.to_string()),
+        "Rust"
+    );
+
+    for (d, key) in [
+        (Dialect::Cuda, "ulong key = fingerprint(s);"),
+        (
+            Dialect::Msl,
+            "ulong key = 0; if (!fingerprint(s, key)) return 1;",
+        ),
+    ] {
+        let key = if d == Dialect::Cuda {
+            key.replace("ulong", "unsigned long long")
+        } else {
+            key.into()
+        };
+        let source = format!(
+            "{}\nint main() {{\n    for (unsigned x = 0; x < 4; x++) {{\n        State s{{}}; s[0] = x; {key}\n        State odd{{}}; if (live_state(s, false, odd) != 0u) return 2;\n        printf(\"%llu %llu\\n\", (unsigned long long)key, (unsigned long long)odd[0]);\n    }}\n}}\n",
+            harness::host_source(&m, d)
+        );
+        let lines = harness::compile_and_run_cpp(&dir, &format!("names-{d:?}"), &source);
+        let want: Vec<String> = want
+            .iter()
+            .enumerate()
+            .map(|(x, v)| format!("{v} {}", x % 2))
+            .collect();
+        assert_eq!(lines, want, "{d:?}");
+    }
+
+    // what the kernels and the host would read differently is refused before any code is
+    // written: an invariant check only liveness has, a flag that disagrees with the module, a
+    // state of another width and a symmetry without its function
+    let mut only_live = m.clone();
+    let at = only_live
+        .funcs
+        .iter()
+        .position(|f| f.name == "invariants_hold")
+        .unwrap();
+    let hook = only_live.funcs.remove(at);
+    let warpspec_lir::ir::Liveness::Lowered(live) = &mut only_live.live else {
+        panic!("the module has liveness")
+    };
+    live.funcs.push(hook);
+    let refused = match verify_probe(only_live) {
+        Err(_) => true,
+        Ok(m) => {
+            Interp::new(&m).is_err()
+                && GpuModule::try_from(m).is_ok_and(|m| emit(&m, Dialect::Cuda).is_err())
+        }
+    };
+    assert!(refused, "a live function stood in for the safety check");
+
+    let mut flag = m.clone();
+    let deadlock = flag
+        .consts
+        .iter_mut()
+        .find(|c| c.name == "CHECK_DEADLOCK")
+        .expect("the flag's constant");
+    deadlock.value = ConstVal::Bool(true);
+    assert!(verify_probe(flag).map_or(true, |m| {
+        emit_rust_with(&m, &RustOptions::default()).is_err()
+    }));
+
+    let mut orbit = m.clone();
+    orbit.meta.symmetry = true;
+    assert!(verify_probe(orbit).map_or(true, |m| {
+        emit_rust_with(&m, &RustOptions::default()).is_err()
+    }));
+
+    let mut wide = ModuleBuilder::new(CheckCoverage::UNPRUNED);
+    wide.set_init(1, vec![0], 1);
+    let two = Ty::Array(Box::new(Ty::Int(Int::U64)), 2);
+    let built = wide
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let t = b.let_val(
+                "t",
+                StagedVal::array(
+                    Ty::Int(Int::U64),
+                    vec![StagedVal::u64(0), StagedVal::u64(0)],
+                )?,
+            )?;
+            assert_eq!(t.get().ty(), &two);
+            b.sink_emit(t.get())?;
+            b.ret(TypedVal::lit(0u32))
+        })
+        .map_err(|_| ())
+        .and_then(|_| wide.finish().map_err(|_| ()))
+        .and_then(|m| verify_probe(m).map_err(|_| ()));
+    assert!(built.is_err(), "a two-word successor of a one-word state");
+}
+
 #[test]
 fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
     use warpspec_lir::gpu::Kind;
     use warpspec_lir::{lower_cpu_module, lower_module};
 
-    let build_base = |pruned_checks: bool, pruned_lowered: bool| {
-        let mut mb = ModuleBuilder::new();
+    let build_base = |checks: CheckCoverage| {
+        let mut mb = ModuleBuilder::new(checks);
         mb.set_init(1, vec![0u64], 1);
         mb.set_check_deadlock(false);
         mb.add_abi_model_consts().unwrap();
@@ -2183,14 +2394,11 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
             fb.body().ret(cur)
         })
         .unwrap();
-        let mut m = mb.finish().unwrap();
-        m.meta.pruned_checks = pruned_checks;
-        m.meta.pruned_lowered = pruned_lowered;
-        m
+        mb.finish().unwrap()
     };
 
     // Valid module lowers directly to Metal, CUDA, and CPU without Rust re-parsing.
-    let ok_mod = verify(build_base(false, false)).expect("a verdict module");
+    let ok_mod = verify(build_base(CheckCoverage::UNPRUNED)).expect("a verdict module");
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = lower_module(ok_mod.clone(), "direct_ok", d).expect("direct GPU lower");
         assert_eq!(low.meta().name, "direct_ok");
@@ -2202,7 +2410,7 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
 
     // Soundness guard: a module that omits pruned checks never becomes a verdict module, the
     // only kind the CPU and GPU lowerings take, and its blocker says why
-    let skipped = build_base(true, false);
+    let skipped = build_base(CheckCoverage::Incomplete(MissingChecks::Pruned));
     let err = verify(skipped.clone()).unwrap_err();
     assert_eq!(err, VerifyError::DroppedPrunedChecks);
     assert_eq!(warpspec_lir::Blocker::from(err).kind, Kind::PrunedChecks);
@@ -2225,7 +2433,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     use warpspec_lir::ir::{Block, Expr, ExprKind, Label, Stmt};
 
     // the first index captures k before the second index writes it
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0u64], 1);
     mb.set_check_deadlock(false);
     mb.add_abi_model_consts().unwrap();
@@ -2294,7 +2502,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
 
     // 2. Non-clashing nested array indexing with a block index + unit-typed ExprKind::Block
     //    exiting with a `void` call must emit cleanly in MSL and CUDA C++ and match `interp`.
-    let mut mb2 = ModuleBuilder::new();
+    let mut mb2 = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb2.set_init(1, vec![0u64], 1);
     mb2.set_check_deadlock(false);
     mb2.add_abi_model_consts().unwrap();
@@ -2457,10 +2665,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     for d in [Dialect::Msl, Dialect::Cuda] {
         let code = emit(&harness::gpu(&ok_mod), d).expect("emit succeeds");
         assert!(!code.contains("[&]"), "{d:?} emitted lambda:\n{code}");
-        let call = match d {
-            Dialect::Msl => "m_bump(acc, ws_trap);",
-            Dialect::Cuda => "m_bump(acc);",
-        };
+        let call = "m_bump(acc, ws_trap);";
         assert!(code.contains(call), "{d:?} missed unit exit call:\n{code}");
     }
 }
@@ -2475,7 +2680,7 @@ fn wire_preserves_one_initial_stop_and_rejects_conflicts() {
         Some(InitStop::eval("eval").unwrap()),
         Some(InitStop::constraint("constraint").unwrap()),
     ] {
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         builder.set_init(1, vec![0], 1);
         builder.meta_mut().view = true;
         builder.meta_mut().init_stop = stop.clone();

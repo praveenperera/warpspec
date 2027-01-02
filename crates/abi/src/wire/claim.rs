@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -263,8 +263,17 @@ impl Discovery {
     }
 }
 
+/// Whether a claim's occurrences name the model's actions and slots
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Naming {
+    #[default]
+    Named,
+    Unnamed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct HistoryIndex {
+    naming: Naming,
     /// The discoveries the claim carries, in ascending order
     origins: Vec<(u64, Discovery)>,
     slots: BTreeSet<(u32, u32, usize)>,
@@ -677,7 +686,7 @@ pub struct Node {
     pub state: Vec<u64>,
     /// Tableau node at this occurrence
     pub tableau: u32,
-    /// Goes to the next node, or back to the closing index for the last node
+    /// Goes to the next node, or for the last node to the closing index or the walk's arrival
     #[serde(deserialize_with = "object")]
     pub edge: Edge,
 }
@@ -692,6 +701,18 @@ pub enum Acceptance {
     Sets { witnesses: Vec<u64> },
 }
 
+/// How a walk of views went through concrete states. A view stands for many of them, so a turn of
+/// the cycle need not return to the state it started from. Whether a later turn goes the same way
+/// is for the receiver to decide
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewTurns {
+    /// Nodes of one turn, each turn with the tableau nodes of the first
+    pub nodes: u64,
+    /// The state the last node's edge reaches, in the view each turn starts from
+    pub arrival: Vec<u64>,
+}
+
 /// A temporal counterexample, without a duplicate copy of the closing state
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,11 +722,14 @@ pub struct Lasso {
     pub property: Check,
     /// Zero-based Init occurrence of the first node
     pub initial: u64,
-    /// Stem followed by one complete turn of the cycle
+    /// Stem followed by one complete turn of the cycle, or by each turn taken under a VIEW
     #[serde(deserialize_with = "objects")]
     pub nodes: Vec<Node>,
-    /// First cycle node and target of the closing edge
+    /// First cycle node, and target of the closing edge but under a VIEW
     pub close_to: u64,
+    /// The turns the walk took under a VIEW, whose nodes hold the states it reached rather than
+    /// the ones the search kept for their views
+    pub views: Option<ViewTurns>,
     /// Acceptance witnesses on this turn
     #[serde(deserialize_with = "object")]
     pub acceptance: Acceptance,
@@ -758,10 +782,15 @@ impl Fault {
 
 impl Occurrence {
     fn admit(&self, index: &mut HistoryIndex) -> Result<(), ClaimError> {
-        if self.action == crate::NO_SLOT
-            || self.slot == crate::NO_SLOT
-            || self.copy >= crate::MULT_MAX
-        {
+        let placed = match index.naming {
+            Naming::Named => self.action != crate::NO_SLOT && self.slot != crate::NO_SLOT,
+            Naming::Unnamed => {
+                self.action == crate::NO_SLOT
+                    && self.slot == crate::NO_SLOT
+                    && self.cursor.len() == 1
+            }
+        };
+        if !placed || self.copy >= crate::MULT_MAX {
             return Err(ClaimError::Evidence);
         }
         index
@@ -1193,8 +1222,6 @@ pub enum BfsExit {
         /// Distinct initial states after constraints and deduplication
         roots: u64,
     },
-    /// Drained queue with the graph a dump or coverage reads, whose rows give the totals
-    Recorded(History),
     /// During Init
     InitFailure(InitExit),
     /// During a worker expansion (with full history)
@@ -1213,6 +1240,9 @@ pub enum BfsExit {
     Lasso(LassoExit),
     /// Infinite behavior (with lineage stop path)
     LassoStop(LassoStop),
+    /// A temporal atom raised on a state the SYMMETRY merges into another. TLC's search by orbits
+    /// may meet the error, or a failure before it, so the interpreter's own search gives the answer
+    OrbitsRaised(OrbitsRaised),
     /// Committed frontier
     Paused(Checkpoint),
 }
@@ -1222,6 +1252,8 @@ pub enum BfsExit {
 pub struct Checkpoint {
     /// Zero-based manifest identifier
     pub sequence: u64,
+    /// Distinct initial states after constraints and deduplication
+    pub roots: u64,
     /// Work to resume
     pub frontier: BfsFrontier,
 }
@@ -1550,8 +1582,7 @@ pub struct ExpansionExit {
 }
 
 /// The liveness step TLC still makes after a failure stopped an expansion, which decides
-/// whether it recovers the failure's call stack. A finite counterexample there would be a
-/// second error, so no claim carries one
+/// whether it recovers the failure's call stack and reports a second error
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     deny_unknown_fields,
@@ -1564,6 +1595,15 @@ pub enum StoppedStep {
     Passed,
     /// A temporal predicate raised
     Raised(RaisedStep),
+    /// The step met a finite counterexample
+    Violated {
+        /// Temporal predicate
+        #[serde(deserialize_with = "object")]
+        property: Check,
+        /// Finite counterexample
+        #[serde(deserialize_with = "object")]
+        path: Path,
+    },
 }
 
 /// Where a temporal predicate raised in the liveness step on an expanded parent
@@ -1614,6 +1654,12 @@ pub enum ExpansionFault {
         constraint: ConstraintKind,
         fault: Fault,
     },
+    /// TLC counted the state this occurrence generated and failed to list a value of it for its
+    /// fingerprint. No stored form holds the state, and no emission lists it
+    Fingerprint {
+        occurrence: Occurrence,
+        fault: Fault,
+    },
     /// Last complete emission failed
     Check(SuccessorCheck),
     /// No emissions
@@ -1659,6 +1705,17 @@ pub struct TemporalNextStop {
     /// The predicate and the step it raised on
     #[serde(deserialize_with = "object")]
     pub raised: RaisedStep,
+}
+
+/// A temporal predicate that raised on a reachable state the search by orbits did not keep
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitsRaised {
+    /// Temporal predicate that raised
+    #[serde(deserialize_with = "object")]
+    pub atom: Check,
+    /// Evaluation error
+    pub fault: Fault,
 }
 
 /// A finite bad behavior at a liveness check
@@ -1809,6 +1866,9 @@ struct Record {
     version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<Dispatch>,
+    /// How long the search took
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nanoseconds: Option<u64>,
     #[serde(deserialize_with = "object")]
     request: Request,
     #[serde(deserialize_with = "object")]
@@ -1827,13 +1887,39 @@ impl ExitClaim {
         self.0.dispatch
     }
 
+    /// Attach how long the search took, by its own clock: no compilation, startup or table
+    /// allocation. Every engine that searches measures it once, here, and every report reads it
+    pub fn with_elapsed(mut self, elapsed: core::time::Duration) -> Self {
+        self.0.nanoseconds = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        self
+    }
+
+    /// Seconds the search took, 0 for a claim no search made
+    pub fn seconds(&self) -> f64 {
+        let taken = self.0.nanoseconds.unwrap_or(0);
+        core::time::Duration::from_nanos(taken).as_secs_f64()
+    }
+
     /// Admits native evidence under the same rules as JSON
     pub fn new(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
-        let (totals, index) = admission::admit(&request, &outcome)?;
+        Self::admit(request, outcome, Naming::Named)
+    }
+
+    /// Admits the exit of a model that cannot tell its actions apart, for the process that
+    /// searched it. Every occurrence has [`NO_SLOT`](crate::NO_SLOT) for its action and slot,
+    /// and its build's place among the state's builds for its cursor. Such a claim matches no
+    /// model's slots, and [`Self::decode`] refuses it
+    pub fn unnamed(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
+        Self::admit(request, outcome, Naming::Unnamed)
+    }
+
+    fn admit(request: Request, outcome: SearchExit, naming: Naming) -> Result<Self, ClaimError> {
+        let (totals, index) = admission::admit(&request, &outcome, naming)?;
         Ok(Self(
             Record {
                 version: VERSION,
                 dispatch: None,
+                nanoseconds: None,
                 request,
                 outcome,
             },
@@ -1865,6 +1951,7 @@ impl ExitClaim {
         }
         let mut claim = Self::new(record.request, record.outcome)?;
         claim.0.dispatch = record.dispatch;
+        claim.0.nanoseconds = record.nanoseconds;
         Ok(claim)
     }
     /// Claimed history for model replay

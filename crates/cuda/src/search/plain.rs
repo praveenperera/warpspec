@@ -3,20 +3,23 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-use warpspec_gpu::abi::{ERR_TABLE_FULL, inv_code};
+use warpspec_abi::kernel::cuda::{CTL_WORDS, SET_WORDS, ST_ERR, ST_GEN_ALL, ST_GEN_IN, ST_WORDS};
+use warpspec_abi::kernel::{CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST};
+use warpspec_gpu::SearchError;
+use warpspec_gpu::abi::ERR_TABLE_FULL;
 use warpspec_gpu::bfs::{
     BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, PlainOutcome, SymCommitResult,
     SymExpandResult, first_fit, growth_sizes, run_plain,
 };
 use warpspec_gpu::launch::buffer_words;
-use warpspec_gpu::{SearchError, init_pruned_stats};
-use warpspec_ptx::abi::{CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS};
+use warpspec_lir::admission::{Admitted, Search};
 
+use crate::ModelMeta;
 use crate::driver::Buffer;
-use crate::search::kernels::{Commit, Gpu, Level, Ranked, SymTable, Visited};
-use crate::search::{Options, R, Searched, drv_err};
-use crate::{Model, ModelMeta};
+use crate::search::kernels::{
+    Commit, Gpu, Level, Ranked, Rehashed, SymTable, Visited, read_stats, seed_stats,
+};
+use crate::search::{Options, R, drv_err};
 
 /// Staging buffers allocated only when `meta.needs_ordered_representatives()` is true for
 /// deterministic parent-order tie-breaking in plain BFS.
@@ -72,7 +75,7 @@ impl BfsDevice for CudaBfs<'_> {
                 cand: self.0.alloc(cap, self.0.w)?,
                 ranked: Ranked::alloc(self.0, cap)?,
                 cand_len: self.0.alloc(1, 1)?,
-                span_stats: self.0.alloc(5, 1)?,
+                span_stats: self.0.alloc(1, ST_WORDS)?,
                 cap,
             };
             sb.cand_len.zero().map_err(drv_err)?;
@@ -88,8 +91,8 @@ impl BfsDevice for CudaBfs<'_> {
             ],
             table: self.0.alloc(slots, 1)?,
             next_len: self.0.alloc(1, 1)?,
-            stats: self.0.alloc(5, 1)?,
-            ctl: self.0.alloc(CTL_WORDS as u64, 1)?,
+            stats: self.0.alloc(1, ST_WORDS)?,
+            ctl: self.0.alloc(1, CTL_WORDS)?,
             slots,
             frontier,
             sym,
@@ -98,9 +101,7 @@ impl BfsDevice for CudaBfs<'_> {
             b.zero().map_err(drv_err)?;
         }
         p.front[0].upload(&meta.init).map_err(drv_err)?;
-        p.stats
-            .upload_at(3, &init_pruned_stats(meta)?)
-            .map_err(drv_err)?;
+        seed_stats(&mut p.stats, meta)?;
         self.0.dev.synchronize().map_err(drv_err)?;
         Ok(p)
     }
@@ -166,18 +167,11 @@ impl BfsDevice for CudaBfs<'_> {
     }
 
     fn read_stats(&self, state: &PlainState) -> R<BfsStats> {
-        let st = state.stats.download_prefix(5).map_err(drv_err)?;
-        Ok(BfsStats {
-            gen_all: st[0],
-            gen_in: st[1],
-            added: st[2],
-            err: st[3],
-            inv: inv_code(st[4]),
-        })
+        read_stats(&state.stats).map_err(drv_err)
     }
 
     fn read_progress_counts(&self, state: &PlainState, ctl: &BfsControl) -> R<(u64, u64)> {
-        let distinct = state.stats.download_prefix(3).map_err(drv_err)?[2];
+        let distinct = self.read_stats(state)?.added;
         Ok((ctl.snap_gen_all, distinct))
     }
 
@@ -187,15 +181,19 @@ impl BfsDevice for CudaBfs<'_> {
             return Ok(None);
         };
         grown.zero().map_err(drv_err)?;
-        let mut moved = self.0.alloc(4, 1)?;
-        moved.zero().map_err(drv_err)?;
-        self.0
-            .rehash(&state.table, state.slots, &grown, to, &moved)?;
-        let m = moved.download_prefix(4).map_err(drv_err)?;
-        if m != [added, 0, 0, 0] {
+        let mut counts = self.0.alloc(1, SET_WORDS)?;
+        let m = self
+            .0
+            .rehash(&state.table, state.slots, &grown, to, &mut counts)?;
+        let whole = Rehashed {
+            moved: added,
+            seen: 0,
+            err: 0,
+        };
+        if m != whole {
             return Err(SearchError::Stopped(format!(
                 "checker error: growing the visited set from {} to {to} slots moved {} of {added} fingerprints ({} already there, error bits {})",
-                state.slots, m[0], m[1], m[3]
+                state.slots, m.moved, m.seen, m.err
             )));
         }
         state.table = grown;
@@ -229,14 +227,15 @@ impl BfsDevice for CudaBfs<'_> {
 
     fn resume(&self, state: &mut PlainState, ctl: &BfsControl, refill: bool) -> R<()> {
         if refill {
+            const { assert!(ST_GEN_IN.at() == ST_GEN_ALL.at() + 1) };
             state
                 .stats
-                .upload_at(0, &[ctl.snap_gen_all, ctl.snap_gen_in])
+                .upload_at(ST_GEN_ALL.at(), &[ctl.snap_gen_all, ctl.snap_gen_in])
                 .map_err(drv_err)?;
-            let err = state.stats.download_prefix(4).map_err(drv_err)?[3];
+            let err = self.read_stats(state)?.err;
             state
                 .stats
-                .upload_at(3, &[err & !ERR_TABLE_FULL])
+                .upload_at(ST_ERR.at(), &[err & !ERR_TABLE_FULL])
                 .map_err(drv_err)?;
         }
         state.ctl.upload_at(CTL_STOPPED, &[0]).map_err(drv_err)
@@ -275,13 +274,13 @@ impl BfsDevice for CudaBfs<'_> {
             &sym.span_stats,
         )?;
         let n_cand = sym.cand_len.download_prefix(1).map_err(drv_err)?[0];
-        let st = sym.span_stats.download_prefix(5).map_err(drv_err)?;
+        let st = read_stats(&sym.span_stats).map_err(drv_err)?;
         Ok(SymExpandResult {
             n_cand,
-            gen_all: st[0],
-            gen_in: st[1],
-            err: st[3],
-            inv: inv_code(st[4]),
+            gen_all: st.gen_all,
+            gen_in: st.gen_in,
+            err: st.err,
+            inv: st.inv,
             gpu_s_nanos: 0,
         })
     }
@@ -316,26 +315,29 @@ impl BfsDevice for CudaBfs<'_> {
             Commit::Insert(&state.table, state.slots),
             &sym.span_stats,
         )?;
-        let st = sym.span_stats.download_prefix(5).map_err(drv_err)?;
+        let st = read_stats(&sym.span_stats).map_err(drv_err)?;
         Ok(SymCommitResult {
-            added: st[2],
-            err: st[3],
-            inv: inv_code(st[4]),
+            added: st.added,
+            err: st.err,
+            inv: st.inv,
             gpu_s_nanos: 0,
         })
     }
 }
 
 pub(super) fn plain(
-    model: &Model,
+    admitted: Admitted<'_, Search>,
     gpu: &Gpu,
     opts: &Options,
     frontier: u64,
     t_setup: Instant,
 ) -> R<(PlainOutcome, Option<warpspec_gpu::dense::DenseKey>)> {
     // a dense bitmap is a fixed table of its words, which no state the model reaches fills
-    let dense =
-        warpspec_gpu::dense::plain_key(model.meta(), opts.dense, opts.max_slots.saturating_mul(8));
+    let dense = warpspec_gpu::dense::plain_key(
+        admitted.meta(),
+        opts.dense,
+        opts.max_slots.saturating_mul(8),
+    );
     let (slots, max_slots, visited) = match dense {
         Some(key) => (key.words(), key.words(), Visited::Dense),
         None => (opts.slots, opts.max_slots, Visited::Hashed),
@@ -355,29 +357,6 @@ pub(super) fn plain(
         log2_grows: false,
         log_post_level: false,
     };
-    let out = run_plain(&CudaBfs(gpu, visited), model.meta(), &cfg, t_setup)?;
+    let out = run_plain(&CudaBfs(gpu, visited), admitted, &cfg, t_setup)?;
     Ok((out, dense))
-}
-
-pub(super) fn summarize(
-    out: PlainOutcome,
-    dense: Option<warpspec_gpu::dense::DenseKey>,
-) -> Searched {
-    let mut extra = json!({
-        "slots": out.slots,
-        "dense": dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
-        "frontier": out.frontier,
-        "table_grows": out.table_grows,
-        "frontier_grows": out.frontier_grows,
-        "frontier_restarts": out.frontier_restarts,
-    });
-    extra["levels"] = json!(out.per_level);
-    Searched {
-        totals: out.totals,
-        stop: out.stop,
-        device: out.device,
-        setup_s: out.setup_s,
-        seconds: out.seconds,
-        extra,
-    }
 }

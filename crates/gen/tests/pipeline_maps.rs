@@ -9,6 +9,7 @@ use warpspec_gen::pipeline::{
     lower::LowerError,
     types::{DeclineReason, DeclineRule, VarRepr},
 };
+use warpspec_lir::Dialect;
 use warpspec_trace::{Val, layout::DecodeError};
 
 const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -183,47 +184,41 @@ Next == r' = IF r = [a |-> 1] THEN [b |-> 2, c |-> 3] ELSE [a |-> 1]"#,
     assert!(!matches!(record, VarRepr::Map { .. }), "{record:?}");
 }
 
+/// A GPU reads a state with functions of several domains as the CPU does
 #[test]
-fn a_gpu_target_declines_a_map() {
-    assert!(matches!(
-        declined(NET, "", GPU),
-        DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "net"
-    ));
-    // a map no variable holds, beside an application of one that needs no function built
-    let sets = |inv: &str| {
-        format!(
+fn a_map_packs_alike_on_every_target() {
+    let alike = |body: &str, cfg: &str| {
+        let (cpu, gpu) = (compile(body, cfg, CPU), compile(body, cfg, GPU));
+        let (cpu, gpu) = (cpu.unwrap(), gpu.unwrap());
+        assert_eq!(cpu.layout(), gpu.layout(), "{body}");
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            gpu.runnable_gpu(dialect)
+                .unwrap_or_else(|e| panic!("{dialect:?}: {e}\n{body}"));
+        }
+    };
+    alike(NET, "");
+    // a map no variable holds, and an application of one that needs no function built
+    for inv in [
+        r"DOMAIN [i \in x |-> 1] = x",
+        r"\A n \in x : [i \in x |-> i + 1][n] = n + 1",
+    ] {
+        let body = format!(
             r"VARIABLE x
 Init == x = {{}}
 Next == \E n \in 1..3 : n \notin x /\ x' = x \cup {{n}}
 Inv == {inv}"
-        )
-    };
-    let built = sets(r"DOMAIN [i \in x |-> 1] = x");
-    assert_eq!(
-        declined(&built, "INVARIANT Inv\n", GPU),
-        DeclineRule::GpuTargetRefusal.with_detail("a GPU target: a function built a key at a time")
-    );
-    compile(&built, "INVARIANT Inv\n", CPU).unwrap();
-    let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
-    compile(&applied, "INVARIANT Inv\n", GPU).unwrap();
-    // a fixed domain compiles there on integers and only on a CPU on tuples
-    let fixed = |key: &str, other: &str| {
-        format!(
+        );
+        alike(&body, "INVARIANT Inv\n");
+    }
+    // a fixed domain of integers and of tuples
+    for (key, other) in [("4", "7"), ("<<1, 2>>", "<<2, 1>>")] {
+        let body = format!(
             r"VARIABLE f
 Init == f = [k \in {{{key}, {other}}} |-> 0]
 Next == f' = [f EXCEPT ![{key}] = 1 - @]"
-        )
-    };
-    compile(&fixed("4", "7"), "", GPU).unwrap();
-    let pairs = fixed("<<1, 2>>", "<<2, 1>>");
-    compile(&pairs, "", CPU).unwrap();
-    assert!(matches!(
-        declined(&pairs, "", GPU),
-        DeclineReason::UnsupportedFeature {
-            rule: DeclineRule::UnsupportedFunctionDomainSort,
-            why,
-        } if why.starts_with("a function on values of sort")
-    ));
+        );
+        alike(&body, "");
+    }
 }
 
 #[test]
@@ -348,6 +343,27 @@ fn bag_sum_doubles_the_count_and_difference_removes_the_key() {
     }
 }
 
+#[test]
+fn a_bag_is_within_another_where_no_count_is_greater() {
+    for (left, within) in [
+        ("b", true),
+        ("<<2>>", false),
+        ("EmptyBag", true),
+        ("SetToBag({2})", false),
+    ] {
+        let held = if within { "<<1>>" } else { "<<>>" };
+        let step = format!(r"(IF {left} \sqsubseteq b THEN b ELSE EmptyBag)");
+        let body = format!("{}\nInv == n = 0 \\/ b = {held}", bag_step(&step));
+        let package = compile(&body, "INVARIANT Inv\n", CPU).unwrap();
+        let model = package.lir().unwrap();
+        let jit = CompiledModel::compile(model).unwrap();
+        let mut out = StateBuf::new(jit.words());
+        assert_eq!(jit.successors(&model.meta.init, &mut out), 1, "{left}");
+        let successor = out.states().next().unwrap();
+        assert_eq!(jit.invariants_hold(successor), 0, "{left}");
+    }
+}
+
 /// `SubBag` recurses once per key, so a bag of few possible values bounds it
 #[test]
 fn sub_bags_of_a_bounded_bag_match_tlc() {
@@ -375,14 +391,13 @@ fn open_ended(body: &str) -> String {
         .replace("n' = 1", "n' = n + 1")
 }
 
-/// An unplanned Bags operator or an unbounded recursion stops the step that reaches it by name,
-/// and `SubBag` of a bag nothing bounds declines the model
+/// An unplanned Bags operator, an unbounded recursion or `SubBag` of a bag nothing bounds stops the
+/// step that reaches it by name
 #[test]
 fn bag_operators_without_a_plan_stop_by_name() {
     for (e, op) in [
         ("BagUnion({b})", "Bags!BagUnion"),
         ("BagOfAll(Id, b)", "Bags!BagOfAll"),
-        (r"(IF b \sqsubseteq b THEN b ELSE b)", r"Bags!\sqsubseteq"),
     ] {
         let traps = trapped(&bag_step(e));
         assert!(traps.contains(op), "{e}: {traps}");
@@ -396,11 +411,8 @@ fn bag_operators_without_a_plan_stop_by_name() {
     let growing = open_ended(&bag_step(
         "(IF SubBag(b) # {} THEN b (+) SetToBag({n}) ELSE b)",
     ));
-    let reason = declined(&growing, "", CPU);
-    assert!(
-        matches!(&reason, DeclineReason::UnsupportedFeature { .. }),
-        "{reason:?}"
-    );
+    let traps = trapped(&growing);
+    assert!(traps.contains("a set larger than the room"), "{traps}");
     compile(&bag_step("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
 }
 

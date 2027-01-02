@@ -4,17 +4,17 @@ use crate::pipeline::DeclineRule;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
-use warpspec_lir::build::state::read;
-use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::compare::eq;
 use super::super::parts::Part;
-use super::super::rep::{Keys, Kind, Rep, ints};
+use super::super::rep::{Keys, Kind, Rep, contiguous, ints};
 use super::super::state::Field;
 use super::super::stop::{LR, bug, carry};
-use super::{At, Ctx, Room, u64v};
+use super::graph::Graph;
+use super::{Ctx, u64v};
 use crate::pipeline::core_ir::{Block, CoreVal, End, Stmt, TempId};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
@@ -69,17 +69,33 @@ impl<'m> Ctx<'m> {
                 None => (StagedVal::bool(false), u64v(0)),
             });
         }
-        if let Keys::Scalar(k) = keys {
-            return self.scalar_position(b, x, k);
-        }
         let rep = self.rep_of(x)?;
-        if rep == Rep::Handle {
+        let v = self.operand(x, &rep)?;
+        self.value_position(b, (&rep, &sorts::of(x)), v, keys)
+    }
+
+    /// [`Self::key_position`] of the value `v` of form `rep` and sort `sort`
+    pub(super) fn value_position(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        (rep, sort): (&Rep, &Sort),
+        v: StagedVal,
+        keys: Keys,
+    ) -> LR<(StagedVal, StagedVal)> {
+        if let Some(table) = self.u().key_table(keys) {
+            let (found, at) = self.place_form(b, table, rep, sort, v, &Rep::Mask(table))?;
+            return Ok((found.unwrap_or_else(|| StagedVal::bool(true)), at));
+        }
+        if let Keys::Scalar(k) = keys {
+            return self.scalar_position(b, rep, v, k);
+        }
+        if *rep == Rep::Handle {
             return self.l.no(
                 DeclineRule::IncompatibleRegisterForm,
                 "a key held behind a handle",
             );
         }
-        let v = b.let_val("key", self.operand(x, &rep)?)?;
+        let v = b.let_val("key", v)?;
         let found = b.let_val("found", StagedVal::bool(false))?;
         let at = b.let_val("at", u64v(0))?;
         for (j, key) in self.u().keys(keys).iter().enumerate() {
@@ -87,7 +103,7 @@ impl<'m> Ctx<'m> {
             let Some(key) = rep.konst(key, self.u())? else {
                 continue;
             };
-            let hit = eq(b, &rep, &v.get(), &key, self.u())?;
+            let hit = eq(b, rep, &v.get(), &key, self.u())?;
             b.if_then(hit, |b| {
                 b.assign_local(&found, StagedVal::bool(true))?;
                 b.assign_local(&at, u64v(j as u64))
@@ -118,20 +134,21 @@ impl<'m> Ctx<'m> {
                 None => (StagedVal::bool(false), u64v(0)),
             });
         }
-        self.scalar_position(b, x, k)
+        let rep = self.rep_of(x)?;
+        let v = self.operand(x, &rep)?;
+        self.scalar_position(b, &rep, v, k)
     }
 
-    /// Whether the computed scalar `x` of kind `k` is in its kind's universe, for an integer
+    /// Whether the computed scalar `v` of form `rep` of kind `k` is in its kind's universe, for an integer
     /// one of the keys functions have, and its position there
     fn scalar_position(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        x: &CoreVal,
+        rep: &Rep,
+        v: StagedVal,
         k: Kind,
     ) -> LR<(StagedVal, StagedVal)> {
-        let rep = self.rep_of(x)?;
-        let v = self.operand(x, &rep)?;
-        match (k, &rep) {
+        match (k, rep) {
             (Kind::Bool, Rep::Bool) => Ok((StagedVal::bool(true), v.cast(Int::U64)?)),
             (Kind::Str | Kind::Model | Kind::Symbol, Rep::Atom(j)) if *j == k => {
                 Ok((StagedVal::bool(true), v.cast(Int::U64)?))
@@ -152,9 +169,8 @@ impl<'m> Ctx<'m> {
             }
             (Kind::Int, Rep::Int) => {
                 let ints = ints(self.u().keys(Keys::Scalar(Kind::Int)));
-                let contiguous = ints.windows(2).all(|w| w[1] == w[0] + 1);
                 match (ints.first(), ints.last()) {
-                    (Some(&lo), Some(&hi)) if contiguous => {
+                    (Some(&lo), Some(&hi)) if contiguous(&ints) => {
                         let found = v
                             .clone()
                             .ge(StagedVal::i64(lo))?
@@ -194,10 +210,7 @@ impl<'m> Ctx<'m> {
             && let Field::Seq { len, .. } = &self.l.fields[var.index()]
         {
             let state = self.states.read(*side)?;
-            return Ok(match len {
-                Some(leaf) => read(state.get(), *leaf)?,
-                None => u64v(0),
-            });
+            return Ok(len.read(&state.get())?);
         }
         let val = self.operand(f, rep)?;
         if let Rep::Seq(_, spec) = rep
@@ -231,12 +244,20 @@ impl<'m> Ctx<'m> {
                 .ge(StagedVal::i64(1))?
                 .and(i.le(StagedVal::i64(xs.len() as i64))?)?);
         }
+        if let Some(graph) = Graph::of(&rep) {
+            let held = b.share("base", self.operand(f, &rep)?)?;
+            return Ok(self.graph_position(b, graph, &held, x)?.0);
+        }
         let Rep::Fun(keys, _) = rep else {
             return bug("the keys of a value that is no represented function");
         };
         let held = self.operand(f, &rep)?.field(0)?;
         let (found, at) = self.key_position(b, x, keys)?;
-        Ok(found.and(held.shift_right(at)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
+        // without a key there is no word to look in
+        if self.u().keys(keys).is_empty() {
+            return Ok(StagedVal::bool(false));
+        }
+        Ok(found.and(self.u().present(keys).has(held, &at)?)?)
     }
 
     /// Whether the variant record `f` of forms `rows` has the field `x` names
@@ -282,6 +303,7 @@ impl<'m> Ctx<'m> {
                 | Node::Int(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => None,
@@ -386,6 +408,19 @@ impl<'m> Ctx<'m> {
                 let (_, idx) = self.key_position(b, k, *kind)?;
                 Ok(fv.field(1)?.index(idx)?)
             }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(&fr) else {
+                    return bug("a listed function without entries");
+                };
+                if *graph.range != *rep {
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a function's value in another form",
+                    );
+                }
+                let (_, at) = self.graph_position(b, graph, &fv, k)?;
+                Graph::value_at(&fv, at)
+            }
             Rep::Tuple(rs) => match k {
                 CoreVal::Static(c) => match c.node() {
                     Node::Int(i) if i >= 1 && (i as usize) <= rs.len() => {
@@ -402,6 +437,7 @@ impl<'m> Ctx<'m> {
                     | Node::Str(_)
                     | Node::Model(_)
                     | Node::Set(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => self.l.no(
@@ -447,25 +483,24 @@ impl<'m> Ctx<'m> {
                 }
             }
             Rep::Variants(rows) => {
-                let CoreVal::Static(key) = k else {
-                    return self.l.no(
-                        DeclineRule::RuntimeOperand,
-                        "a variant field chosen at run time",
-                    );
-                };
+                let key = self.field_key(b, k)?;
                 let mut fields = Vec::with_capacity(rows.len());
                 for (tag, row) in rows.iter().enumerate() {
                     let Rep::Record(fs) = row else {
                         return bug("non-record variant");
                     };
-                    if let Some(i) = field_index(fs, key) {
-                        let here = (fv.clone().field(0)?)
-                            .eq(StagedVal::u32(super::super::rep::index(tag)?))?;
-                        let field = fv
-                            .clone()
-                            .field(super::super::rep::index(tag + 1)?)?
-                            .field(super::super::rep::index(i)?)?;
-                        fields.push((here, &fs[i].1, field));
+                    let here = b.share("alternative", variant_is(&fv, tag)?)?;
+                    let record = fv.clone().field(super::super::rep::index(tag + 1)?)?;
+                    for (i, (name, r)) in fs.iter().enumerate() {
+                        let here = match &key {
+                            FieldKey::Named(key) if *key == Some(name.as_str()) => here.clone(),
+                            FieldKey::Named(_) => continue,
+                            FieldKey::Ranked(key) => {
+                                (here.clone()).and(key.clone().eq(self.field_rank(name)?)?)?
+                            }
+                        };
+                        let field = record.clone().field(super::super::rep::index(i)?)?;
+                        fields.push((here, r, field));
                     }
                 }
                 self.one_of(b, fields, rep)
@@ -517,7 +552,7 @@ impl<'m> Ctx<'m> {
     /// the domain or the length before every such read, and that check always fails here, so
     /// this dead branch stops the walk rather than give a zero for a part that does not exist
     pub(super) fn no_part(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep) -> LR<StagedVal> {
-        self.fail(b, At::Room(Room::Forms))?;
+        self.fail(b, None)?;
         Ok(rep.zero(self.u())?)
     }
 
@@ -536,6 +571,72 @@ impl<'m> Ctx<'m> {
                 "a record field without a string rank",
             ),
         }
+    }
+
+    /// `key` as the key of a record
+    fn field_key<'k>(&self, b: &mut BlockBuilder<'_, '_>, key: &'k CoreVal) -> LR<FieldKey<'k>> {
+        Ok(match key {
+            CoreVal::Static(c) => FieldKey::Named(match c.node() {
+                Node::Str(s) => Some(s.as_str()),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Unsorted(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            }),
+            CoreVal::Dynamic(..) => {
+                let key = self.operand(key, &Rep::Atom(Kind::Str))?;
+                FieldKey::Ranked(b.share("key", key)?)
+            }
+        })
+    }
+
+    /// The record `old` of the fields `fs` with `value` at `key`, where `here` holds if given. A
+    /// key outside the domain names no field and leaves the record as it is
+    fn record_except<'r>(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        (fs, old, here): (&'r [(String, Rep)], StagedVal, Option<StagedVal>),
+        key: &FieldKey<'_>,
+        value: &CoreVal,
+        replacements: &mut HashMap<&'r Rep, StagedVal>,
+    ) -> LR<StagedVal> {
+        let mut parts = Vec::with_capacity(fs.len());
+        for (i, (name, r)) in fs.iter().enumerate() {
+            let old = old.clone().field(super::super::rep::index(i)?)?;
+            let hit = match key {
+                FieldKey::Named(key) if *key != Some(name.as_str()) => {
+                    parts.push(old);
+                    continue;
+                }
+                FieldKey::Named(_) => here.clone(),
+                FieldKey::Ranked(key) => {
+                    let hit = key.clone().eq(self.field_rank(name)?)?;
+                    Some(match &here {
+                        Some(here) => here.clone().and(hit)?,
+                        None => hit,
+                    })
+                }
+            };
+            // the sort of every field the key may name joined the new value's, so each form
+            // holds it
+            let new = match replacements.entry(r) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    let val = self.operand_in(b, value, r)?;
+                    slot.insert(b.share("replacement", val)?)
+                }
+            }
+            .clone();
+            parts.push(match hit {
+                Some(hit) => StagedVal::select(hit, new, old)?,
+                None => new,
+            });
+        }
+        Ok(StagedVal::tuple(parts))
     }
 
     pub(super) fn except(
@@ -557,15 +658,22 @@ impl<'m> Ctx<'m> {
                 let (found, idx) = self.key_position(b, key, *kind)?;
                 let idx = b.share("index", idx)?;
                 let f = b.let_val("ex", fv)?;
-                let present = found.and(
-                    f.get()
-                        .field(0)?
-                        .shift_right(idx.clone())?
-                        .bit_and(u64v(1))?
-                        .ne(u64v(0))?,
-                )?;
+                let held = self.u().present(*kind).has(f.get().field(0)?, &idx)?;
+                let present = found.and(held)?;
                 let v = self.operand_in(b, value, r)?;
                 b.if_then(present, |b| b.assign(f.place().field(1)?.index(idx)?, v))?;
+                Ok(f.get())
+            }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let (present, at) = self.graph_position(b, graph, &fv, key)?;
+                let f = b.let_val("ex", fv)?;
+                let v = self.operand_in(b, value, graph.range)?;
+                b.if_then(present, |b| {
+                    b.assign(f.place().field(1)?.index(at)?.field(1)?, v)
+                })?;
                 Ok(f.get())
             }
             Rep::Tuple(rs) => match key {
@@ -590,6 +698,7 @@ impl<'m> Ctx<'m> {
                     | Node::Str(_)
                     | Node::Model(_)
                     | Node::Set(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => Ok(fv),
@@ -634,8 +743,7 @@ impl<'m> Ctx<'m> {
                         b.if_then(inside, |b| {
                             if !pack.elem.always_fits() {
                                 let ok = pack.elem.fits(&v)?;
-                                let room = pack.elem.room();
-                                held.hold(self.guard_fail(b, ok, At::Room(room)))?;
+                                held.hold(self.guard_fail(b, ok, None))?;
                             }
                             let code = pack.elem.encode(&v)?;
                             let updated = pack.set_raw(b, &s.get(), idx, code)?;
@@ -658,48 +766,27 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(s.get())
             }
-            Rep::Variants(_) => self.l.no(
-                DeclineRule::IncompatibleRegisterForm,
-                "EXCEPT on a variant record",
-            ),
-            Rep::Record(fs) => match key {
-                CoreVal::Static(c) => match field_index(fs, c) {
-                    Some(j) => {
-                        let v = self.operand_in(b, value, &fs[j].1)?;
-                        let parts = (0..fs.len())
-                            .map(|n| {
-                                if n == j {
-                                    Ok(v.clone())
-                                } else {
-                                    fv.clone().field(n as u32)
-                                }
-                            })
-                            .collect::<BuildResult<_>>()?;
-                        Ok(StagedVal::tuple(parts))
-                    }
-                    None => Ok(fv),
-                },
-                CoreVal::Dynamic(..) => {
-                    // a key outside the domain matches no field and leaves the record as it is
-                    let key = b.share("key", self.operand(key, &Rep::Atom(Kind::Str))?)?;
-                    let mut replacements = HashMap::new();
-                    let mut parts = Vec::with_capacity(fs.len());
-                    for (i, (name, r)) in fs.iter().enumerate() {
-                        let old = fv.clone().field(super::super::rep::index(i)?)?;
-                        // every field's sort joined the new value's, so each form holds it
-                        let v = match replacements.entry(r) {
-                            Entry::Occupied(slot) => slot.into_mut(),
-                            Entry::Vacant(slot) => {
-                                let val = self.operand_in(b, value, r)?;
-                                slot.insert(b.share("replacement", val)?)
-                            }
-                        };
-                        let hit = key.clone().eq(self.field_rank(name)?)?;
-                        parts.push(StagedVal::select(hit, v.clone(), old)?);
-                    }
-                    Ok(StagedVal::tuple(parts))
+            Rep::Variants(rows) => {
+                // the other alternatives hold zeros, which the update leaves as they are
+                let key = self.field_key(b, key)?;
+                let mut replacements = HashMap::new();
+                let mut parts = Vec::with_capacity(rows.len() + 1);
+                parts.push(fv.clone().field(0)?);
+                for (tag, row) in rows.iter().enumerate() {
+                    let Rep::Record(fs) = row else {
+                        return bug("non-record variant");
+                    };
+                    let here = b.share("alternative", variant_is(&fv, tag)?)?;
+                    let record = fv.clone().field(super::super::rep::index(tag + 1)?)?;
+                    let fields = (fs.as_slice(), record, Some(here));
+                    parts.push(self.record_except(b, fields, &key, value, &mut replacements)?);
                 }
-            },
+                Ok(StagedVal::tuple(parts))
+            }
+            Rep::Record(fs) => {
+                let key = self.field_key(b, key)?;
+                self.record_except(b, (fs, fv, None), &key, value, &mut HashMap::new())
+            }
             Rep::Handle
             | Rep::Bool
             | Rep::Int
@@ -733,20 +820,37 @@ impl Ctx<'_> {
         let sv = self.operand_in(b, x, rep)?;
         if let Some(id) = spec.pack {
             let yv = self.operand_in(b, y, e)?;
-            return self.u().seq_pack(id).append(b, &sv, &yv, &|b, ok, room| {
-                self.guard_fail(b, ok, At::Room(room))
-            });
+            return self
+                .u()
+                .seq_pack(id)
+                .append(b, &sv, &yv, &|b, ok| self.guard_fail(b, ok, None));
         }
-        let elements = At::Room(self.u().seq_room(*spec));
         let s = b.let_val("app", sv)?;
+        self.push(b, &s, y, rep)?;
+        Ok(s.get())
+    }
+
+    /// Lengthens the sequence `s` of form `rep`, which holds one value an entry, by `y`
+    pub(super) fn push(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        y: &CoreVal,
+        rep: &Rep,
+    ) -> LR<()> {
+        let Rep::Seq(e, spec) = rep else {
+            return self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "Append in another form",
+            );
+        };
         let n = b.share("len", s.get().field(0)?)?;
-        self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, elements)?;
+        self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, None)?;
         if spec.cap > 0 {
             let yv = self.operand_in(b, y, e)?;
             b.assign(s.place().field(1)?.index(n.clone())?, yv)?;
         }
-        b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?;
-        Ok(s.get())
+        Ok(b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?)
     }
 
     /// `x \o y`: both sequences' elements, which stop with an encoding error past the longest
@@ -766,17 +870,17 @@ impl Ctx<'_> {
         let lv = self.operand_in(b, x, rep)?;
         let rv = self.operand_in(b, y, rep)?;
         if let Some(id) = spec.pack {
-            return self.u().seq_pack(id).concat(b, &lv, &rv, &|b, ok, room| {
-                self.guard_fail(b, ok, At::Room(room))
-            });
+            return self
+                .u()
+                .seq_pack(id)
+                .concat(b, &lv, &rv, &|b, ok| self.guard_fail(b, ok, None));
         }
-        let elements = At::Room(self.u().seq_room(*spec));
         let out = b.let_val("cat", lv)?;
         let right = b.let_val("cat_r", rv)?;
         let m = b.share("len", out.get().field(0)?)?;
         let n = b.share("more", right.get().field(0)?)?;
         let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
-        self.guard_fail(b, total.clone().le(u64v(u64::from(spec.cap)))?, elements)?;
+        self.guard_fail(b, total.clone().le(u64v(u64::from(spec.cap)))?, None)?;
         if spec.cap > 0 {
             b.for_range_val("i", u64v(0), n, |b, i| {
                 let v = right.get().field(1)?.index(i.clone())?;
@@ -788,6 +892,21 @@ impl Ctx<'_> {
     }
 }
 
+/// What a record is read or updated at
+enum FieldKey<'k> {
+    /// The field of a name known here, none for a key that is no string
+    Named(Option<&'k str>),
+    /// A string by its rank, as a field's name has one
+    Ranked(StagedVal),
+}
+
+/// Whether the variant record `v` holds its alternative `tag`
+fn variant_is(v: &StagedVal, tag: usize) -> LR<StagedVal> {
+    Ok(v.clone()
+        .field(0)?
+        .eq(StagedVal::u32(super::super::rep::index(tag)?))?)
+}
+
 /// The position of the field a static string names among `fs`
 fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
     match c.node() {
@@ -796,6 +915,7 @@ fn field_index(fs: &[(String, Rep)], c: &CanonValue) -> Option<usize> {
         | Node::Int(_)
         | Node::Model(_)
         | Node::Set(_)
+        | Node::Unsorted(_)
         | Node::Seq(_)
         | Node::Rec(_)
         | Node::Fun(_) => None,

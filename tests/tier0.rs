@@ -9,7 +9,6 @@
 
 #[path = "support/harness.rs"]
 mod harness;
-use harness::SelectCpu;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -163,12 +162,21 @@ fn the_interpreter_reaches_tlcs_counts_where_the_compiled_model_cannot() {
 
 #[test]
 fn a_violation_past_the_compiled_encoding_is_tlcs() {
-    // the compiled model alone stops at x = 32 with an encoding overflow
+    // on the JIT alone and with no widening the compiled model stops at x = 32 with an
+    // encoding overflow
     let s = spec("Runaway");
-    let forced = ["check", &s, "--cpu", "--no-cache", "--json"];
-    let out = tier0(&[&forced[..], &["--cpu-backend", "jit"]].concat())
-        .output()
-        .expect("run warpspec");
+    let out = warpspec(&[
+        "check",
+        &s,
+        "--cpu-backend",
+        "jit",
+        "--cpu",
+        "--no-cache",
+        "--json",
+        "--no-auto-widen",
+    ])
+    .output()
+    .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
@@ -177,15 +185,21 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
     }
 
     // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
-    // overflows and falls back to the interpreter, whether or not
-    // --no-auto-widen is given
+    // overflows, widens and finds it on the JIT, a record of the promotion kept through the
+    // reruns, and with widening off falls back to the interpreter
     let promote = ("WARPSPEC_TIER0_MAX_STATES", "1");
-    for (env, widen, kind) in [
-        (None, true, None),
-        (Some(promote), true, Some("encoding")),
-        (Some(promote), false, Some("encoding")),
+    for (env, widen, how, backend, kind) in [
+        (None, true, "checked", "interp", Value::Null),
+        (Some(promote), true, "promoted", "jit", Value::Null),
+        (
+            Some(promote),
+            false,
+            "fallback",
+            "interp",
+            "encoding".into(),
+        ),
     ] {
-        let mut cmd = tier0(&forced);
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
         cmd.envs(env);
         if !widen {
             cmd.arg("--no-auto-widen");
@@ -193,19 +207,58 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
         let out = cmd.output().expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{v}");
-        match kind {
-            None => assert_eq!(outcome(&v), "checked", "{v}"),
-            Some(kind) => {
-                assert_eq!(outcome(&v), "fallback", "{v}");
-                assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
-                assert_eq!(v["cpu_backend"], "interp", "{v}");
-            }
-        }
+        assert_eq!(outcome(&v), how, "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
+        let widenings = v["auto_widen"]["steps"].as_array().map_or(0, Vec::len);
+        assert_eq!(widenings > 0, backend == "jit", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
         assert_eq!(trace[40]["vars"]["x"], 40);
         assert_eq!(trace[40]["vars"]["log"].as_array().map(Vec::len), Some(40));
+    }
+}
+
+#[test]
+fn an_overflow_past_every_widening_falls_back_to_tlcs_verdict() {
+    // promoted at once, the compiled check widens --seq-words to 16, the most it gives, and
+    // still overflows, so tier 0 checks it; on the JIT alone the overflow stands
+    let s = spec("PastRoom");
+    for (tier0_on, code, how) in [(true, 12, "fallback"), (false, 1, "none")] {
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
+        cmd.env("WARPSPEC_TIER0_MAX_STATES", "1");
+        if !tier0_on {
+            cmd.args(["--cpu-backend", "jit"]);
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{v}");
+        assert_eq!(outcome(&v), how, "{v}");
+        let widened: Vec<Option<u64>> = v["auto_widen"]["steps"]
+            .as_array()
+            .expect("the widenings")
+            .iter()
+            .map(|step| step["to"]["seq_words"].as_u64())
+            .collect();
+        assert_eq!(widened, [Some(4), Some(8), Some(16)], "{v}");
+        assert!(
+            v["auto_widen"]["refused"]
+                .as_str()
+                .is_some_and(|r| r.contains("--seq-words is already 16")),
+            "{v}"
+        );
+        if tier0_on {
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(v["tier0"]["fallback_kind"], "encoding", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
+            assert_eq!(trace[40]["vars"]["s"].as_array().map(Vec::len), Some(40));
+            assert_eq!(trace[40]["vars"]["s"][39], 2147483647);
+        } else {
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+        }
     }
 }
 
@@ -310,6 +363,11 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
     assert_eq!(outcome(&v), "promoted", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (64, 193, 7));
+    assert_eq!(v["tier0"]["reason"], "more than 5 distinct states", "{v}");
+    assert!(
+        v["tier0"]["seconds"].as_f64().is_some_and(|s| s > 0.0),
+        "{v}"
+    );
 }
 
 #[test]
@@ -518,8 +576,7 @@ fn a_constant_invariant_that_is_no_boolean_refuses_the_cfg() {
             let out = tier0(&["check"])
                 .arg(&tla)
                 .arg(&cfg)
-                .args(["--cpu", "--no-cache", "--json"])
-                .cpu_backend_arg(backend)
+                .args(["--cpu", "--cpu-backend", backend, "--no-cache", "--json"])
                 .output()
                 .expect("run warpspec");
             let v = json(&out);
@@ -630,17 +687,25 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (2, 3, 2));
     }
 
-    // an encoding overflow, with or without --no-auto-widen: TLC's violation from the
-    // interpreter
+    // an encoding overflow: TLC's violation, widened on the JIT, and with widening off from
+    // the interpreter
     let runaway = spec("Runaway");
-    for (extra, kind) in [(None, "encoding"), (Some("--no-auto-widen"), "encoding")] {
+    for (extra, how, backend, kind) in [
+        (None, "promoted", "jit", Value::Null),
+        (
+            Some("--no-auto-widen"),
+            "fallback",
+            "interp",
+            "encoding".into(),
+        ),
+    ] {
         let mut args = vec!["check", &runaway, "--cpu", "--no-cache", "--json"];
         args.extend(extra);
         let (code, v) = check(&args, &promote);
         assert_eq!(code, Some(12), "{v}");
         assert_eq!(
             (outcome(&v), &v["cpu_backend"]),
-            ("fallback", &"interp".into()),
+            (how, &backend.into()),
             "{v}"
         );
         assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
@@ -815,8 +880,9 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r6_repros() {
         ("LocalLen", 12, "Inv", &[]),
         ("LocalLenInst", 12, "Inv", &[]),
         ("LocalInstLen", 12, "Inv", &[]),
-        // a function's entries TLC never applies run no TLCSet, which the generator refuses
-        ("LazyFalsePass", 12, "Inv", &["jit"]),
+        // a function's entries TLC never applies run no TLCSet. The generator refuses one in an
+        // invariant, unless an initial state violates it already
+        ("LazyFalsePass", 12, "Inv", &[]),
         ("LazyFalseFail", 0, "", &["jit"]),
         // TLC fails to list Nat \ Nat (exit 75)
         ("InfiniteEq", 75, "", every),
@@ -1025,7 +1091,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         ("NotPerm", &[], Refused, Refused, Refused),
         // TLC still checks these invariants when liveness is skipped
         ("SkipForall", skip, forall, forall, forall),
-        ("SkipParam", skip, param, param, Refused),
+        ("SkipParam", skip, param, param, param),
         ("SkipLet", skip, local, local, local),
         // a VIEW reads TLCGet("level") of the successor it fingerprints
         (
@@ -1731,7 +1797,7 @@ fn a_module_exception_in_next_keeps_tlcs_exit_code_on_every_auto_path() {
     let check = |extra: &[&str], env: &[(&str, &str)], dir: &std::path::Path| {
         let mut args = vec!["check", spec, "--cpu", "--json"];
         args.extend_from_slice(extra);
-        let out = Command::new(harness::program_for(&args))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(&args)
             .arg("--cache-dir")
             .arg(dir)
@@ -1816,7 +1882,7 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
     let run = |spec: &str, extra: &[&str], env: &[(&str, &str)]| {
         let mut args = vec!["check", spec, "--cpu", "--json"];
         args.extend_from_slice(extra);
-        let out = Command::new(harness::program_for(&args))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(&args)
             .arg("--cache-dir")
             .arg(&dir)
@@ -1982,9 +2048,8 @@ fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
     let dir = tempfile::tempdir().expect("a cache directory");
     let check_in = |dir: &Path, spec: &str, backend: &str, env: &[(&str, &str)]| {
         let spec = format!("crates/interp/tests/specs/{spec}.tla");
-        let out = Command::new(harness::program(backend))
-            .args(["check", &spec, "--cpu", "--json"])
-            .cpu_backend_arg(backend)
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check", &spec, "--cpu", "--json", "--cpu-backend", backend])
             .arg("--cache-dir")
             .arg(dir)
             .env_remove("WARPSPEC_TIER0")
@@ -2200,8 +2265,14 @@ fn a_declined_walk_past_the_memory_it_may_hold_is_no_refusal() {
         std::fs::write(&s, read("tla").replace("2500000", entries)).expect("write the spec");
         let path = s.to_str().expect("utf-8 temp dir");
         let mut cmd = tier0(&["check", path, "--simulate", "--cpu", "--no-cache", "--json"]);
-        cmd.args(["--num-traces", "1", "--depth", "1"])
-            .cpu_backend_arg(backend);
+        cmd.args([
+            "--num-traces",
+            "1",
+            "--depth",
+            "1",
+            "--cpu-backend",
+            backend,
+        ]);
         // a walk maps the interpreter's whole 256 MiB stack, which must fit for it to start
         harness::limit_address_space(&mut cmd, 1024 << 20);
         let out = cmd.output().expect("run warpspec");
@@ -2275,7 +2346,7 @@ fn passes_or_stops_under_a_memory_limit(name: &str, one_entry: &[(&str, &str)]) 
         assert_eq!(out.status.signal(), None, "{at}: {out:?}");
         (at, out.status.code(), json(&out))
     };
-    for backend in ["interp", "auto"] {
+    for backend in ["interp", "auto", "jit"] {
         // a tighter limit stops the loader, or leaves no room for the threads
         let least = (32..1024)
             .step_by(16)
@@ -2295,8 +2366,11 @@ fn passes_or_stops_under_a_memory_limit(name: &str, one_entry: &[(&str, &str)]) 
             }
             _ => v["tier0"]["reason"].as_str(),
         };
-        let limit = format!("near its limit of {mib} MiB");
-        assert!(tier0.is_some_and(|m| m.contains(&limit)), "{at}: {v}");
+        // the compiler lists fewer members under a limit, whatever the process holds
+        if backend != "jit" {
+            let limit = format!("near its limit of {mib} MiB");
+            assert!(tier0.is_some_and(|m| m.contains(&limit)), "{at}: {v}");
+        }
 
         // near what the value needs, either end is right
         for more in [96, 144, 192] {
@@ -2308,6 +2382,9 @@ fn passes_or_stops_under_a_memory_limit(name: &str, one_entry: &[(&str, &str)]) 
                 }
                 (at, code, v) => panic!("{at}: exit {code:?}: {v}"),
             }
+        }
+        if backend == "jit" {
+            continue;
         }
 
         let (at, code, v) = check(backend, least + 512);
@@ -2683,7 +2760,7 @@ Inv == x = 0
             .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
             .current_dir(dir.path())
             .env("WARPSPEC_NO_GPU", "1")
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);

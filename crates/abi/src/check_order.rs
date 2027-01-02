@@ -31,47 +31,28 @@ use crate::packed::{
     DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_pruned_code,
 };
 
-/// The reductions in effect on the states a check keeps
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reductions {
-    /// Whether the cfg has a VIEW
-    pub view: bool,
-    /// Whether the cfg's SYMMETRY moves anything. A set that holds only the identity reduces
-    /// no state, so it counts as no SYMMETRY
-    pub permutes: bool,
-}
-
-/// Why no graph answers a temporal PROPERTY: the VIEW and the SYMMETRY both merge states
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MergedTwice;
-
-impl core::fmt::Display for MergedTwice {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(
-            "temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --skip-liveness for safety only",
-        )
-    }
-}
-
-impl core::error::Error for MergedTwice {}
-
 /// Which graph can establish a temporal verdict
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemporalGraph {
-    /// Record the safety graph directly, including a configured VIEW
+    /// Record the safety graph directly, including a configured VIEW, and a SYMMETRY beside it
+    /// where the run searches for no cycle
     Direct,
     /// Keep reduced safety counts but record a separate graph of concrete states
     FullStates,
 }
 
 impl TemporalGraph {
-    /// The graph for a check under `reductions`, which every engine asks here. Dropping the
-    /// SYMMETRY while keeping the VIEW does not recover the concrete graph
-    pub fn select(reductions: Reductions) -> Result<Self, MergedTwice> {
-        match (reductions.permutes, reductions.view) {
-            (false, _) => Ok(Self::Direct),
-            (true, false) => Ok(Self::FullStates),
-            (true, true) => Err(MergedTwice),
+    /// Dropping symmetry while keeping a VIEW does not recover the concrete graph. A run that
+    /// searches for no cycle makes TLC's liveness step as it keeps each state. Where merged
+    /// states could hide or invent a violation of a property's safety part, the interpreter
+    /// asks every state under a SYMMETRY alone, and requires the states to agree under a VIEW
+    pub fn select(cycles: CycleSearch, symmetry: bool, view: bool) -> Result<Self, &'static str> {
+        match (cycles, symmetry, view) {
+            (CycleSearch::Skip, _, _) | (CycleSearch::Run, false, _) => Ok(Self::Direct),
+            (CycleSearch::Run, true, false) => Ok(Self::FullStates),
+            (CycleSearch::Run, true, true) => Err(
+                "temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --skip-liveness for safety only",
+            ),
         }
     }
 }

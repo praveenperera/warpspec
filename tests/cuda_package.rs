@@ -11,6 +11,8 @@
 pub mod device;
 #[path = "support/pipeline.rs"]
 mod pipeline;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use device::{
     Backend, ConstraintNames, CudaCompiler, DeviceRequest, DeviceStop, Mismatch, Runner, cuda,
@@ -54,9 +56,6 @@ fn options(model: &Model) -> Options {
         batch: 1,
         deadlock: model.meta().check_deadlock,
         fit_frontier: false,
-        compact: None,
-        spill: None,
-        threads: 1,
         levels: false,
         progress: None,
         dense: false,
@@ -180,7 +179,12 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         // other kernels, and the same module under another name, are another model
         for handed in [&mixed, &other] {
             assert_eq!(
-                refused(cuda::run(&admitted, handed, &options(handed), Some(&cache))),
+                refused(cuda::run(
+                    &admitted,
+                    handed,
+                    (&options(handed), None),
+                    toolchain::installed(Some(&cache))
+                )),
                 Mismatch::Model,
                 "{compiler:?}"
             );
@@ -188,17 +192,16 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         let mut opts = options(&model);
         opts.deadlock = !opts.deadlock;
         assert_eq!(
-            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
+            refused(cuda::run(
+                &admitted,
+                &sealed.model,
+                (&opts, None),
+                toolchain::installed(Some(&cache))
+            )),
             Mismatch::Deadlock {
                 request: model.meta().check_deadlock,
                 model: !model.meta().check_deadlock,
             }
-        );
-        let mut opts = options(&model);
-        opts.compact = Some(1024);
-        assert_eq!(
-            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
-            Mismatch::Storage
         );
     }
     // an MSL artifact admits a Metal request, which the CUDA runner refuses
@@ -207,7 +210,12 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         .unwrap();
     assert_eq!(metal.backend(), Backend::Metal);
     assert_eq!(
-        refused(cuda::run(&metal, &model, &options(&model), Some(&cache))),
+        refused(cuda::run(
+            &metal,
+            &model,
+            (&options(&model), None),
+            toolchain::installed(Some(&cache))
+        )),
         Mismatch::Backend {
             request: Backend::Metal,
             runner: Runner::Cuda,
@@ -308,8 +316,8 @@ fn both_cuda_compilers_settle_tlc_verdicts_and_traces() {
                     let exit = cuda::run(
                         &admitted,
                         &sealed.model,
-                        &options(&sealed.model),
-                        Some(&cache),
+                        (&options(&sealed.model), None),
+                        toolchain::installed(Some(&cache)),
                     )
                     .unwrap_or_else(|e| panic!("{compiler:?} {}: {e}", case.extra));
                     let failed = matches!(

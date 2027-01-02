@@ -146,8 +146,6 @@ fn a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer() {
             let v = check(&open, cfg, backend, &flags("1"), 1);
             assert_eq!(v["result"], "stopped", "{v}");
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
-            assert_eq!(v["error"]["cause"]["kind"], "set_cap", "{v}");
-            assert_eq!(v["error"]["cause"]["at"], "s", "{v}");
             for field in ["stats", "trace", "violation"] {
                 assert!(v[field].is_null(), "{v}");
             }

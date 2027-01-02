@@ -9,18 +9,53 @@ use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Deferral;
 use crate::finalize::Printer;
-use crate::fingerprint;
+use crate::fingerprint::{self, text_error};
 use crate::list::List;
+use crate::regenerated::Rebuilt;
 use crate::value::{self, Budget, Items, Value};
 
 use crate::check::failure::{At, recovery};
 use crate::check::recovery::Step;
 use crate::check::recovery::{PrintedPrefix, RecoveryNotes, recovered_fault};
+use crate::check::report::Unshown;
 use crate::check::search::Search;
 use crate::check::verdict::CheckRaised;
 use crate::check::witness::Evidence;
 
+/// What a walk of a counterexample is made for
+#[derive(Clone, Copy)]
+pub(super) enum WalkFor {
+    /// TLC's printer recovers the trace
+    Printer,
+    /// TLC's worker builds it again for what follows
+    Worker(tr::CounterexampleRecovery),
+    /// The worker builds it again with nothing to follow, so only what it generates counts.
+    /// TLC takes the first state that fingerprints like the path's, whichever it is
+    Count(tr::CounterexampleRecovery),
+}
+
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Whether `generated` is the state `kept`. A state kept under a VIEW still holds its sets
+    /// as its step built them, so the values are compared, not their forms
+    pub(super) fn same_state(&self, generated: &List<Value>, kept: &List<Value>) -> R<bool> {
+        if generated == kept {
+            return Ok(true);
+        }
+        let m = self.m;
+        let _deferred = m.defer(Deferral::Verification);
+        // comparing a function builds it, and TLC replays the step on a kept one it never built
+        let built = |state: &List<Value>| {
+            let parts = state.iter().map(|v| v.graph_copy(m.budget()));
+            parts.collect::<R<Vec<_>>>().map(List::from)
+        };
+        let same =
+            m.fast_tool(|| compare_held_state(&built(kept)?, &built(generated)?, m.budget()));
+        Ok(matches!(
+            same.map_err(recovered_fault)?,
+            HeldComparison::Equal
+        ))
+    }
+
     /// The states from an initial one to `at`, each with the action into it
     pub(in crate::check) fn path(&self, at: &At) -> Vec<Step> {
         let mut out = Vec::new();
@@ -62,11 +97,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         path: &[Step],
         plan: &tr::RecoveryPlan,
         partial: Option<(&[Option<Value>], &Label)>,
-        counterexample: Option<tr::CounterexampleRecovery>,
+        walk_for: WalkFor,
         mut printer: Option<&mut Printer<'_, '_>>,
         notes: &mut RecoveryNotes,
     ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
+        let counts_only = matches!(walk_for, WalkFor::Count(_));
+        let counterexample = match walk_for {
+            WalkFor::Printer => None,
+            WalkFor::Worker(c) | WalkFor::Count(c) => Some(c),
+        };
+        // the state a count goes on from where another one fingerprints like the path's
+        let mut alike: Option<List<Value>> = None;
         let mut evidence = PassEvidence::NOT_REQUIRED;
         if !plan.tlc_evaluates() && counterexample.is_none() {
             return Ok(evidence);
@@ -78,6 +120,22 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut buf = vec![None; prog.hir.vars.len()];
         let expanded = path.len()
             - usize::from(partial.is_none() && plan.performs(RecoveryPhase::FinalActionRebuild));
+        // TLC's printing ended on a state it cannot fingerprint, and its recovery with it
+        let ended = |mut evidence: PassEvidence| {
+            for (phase, step) in [
+                (RecoveryPhase::PrefixRecovery, &mut evidence.prefix),
+                (RecoveryPhase::LastStateRecovery, &mut evidence.last_state),
+                (RecoveryPhase::FinalActionRebuild, &mut evidence.final_step),
+            ] {
+                if plan.evidence_required(phase) && *step == StepEvidence::NotRequired {
+                    *step = StepEvidence::NotReached;
+                }
+            }
+            evidence
+        };
+        if printer.as_deref().is_some_and(|p| p.unshown().is_some()) {
+            return Ok(ended(evidence));
+        }
         let stored = |step: &Step| {
             step.3
                 .clone()
@@ -94,20 +152,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             key
         };
-        let same_state = |a: &List<Value>, b: &List<Value>| -> R<bool> {
-            if a.len() != b.len() {
-                return Ok(false);
-            }
-            for (left, right) in a.iter().zip(b.iter()) {
-                if left != right
-                    && left.graph_copy(m.budget()).map_err(recovered_fault)?
-                        != right.graph_copy(m.budget()).map_err(recovered_fault)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
         if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
             m.set_rng_state(self.init_rng);
             let want = stored(first);
@@ -115,10 +159,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let mut problem: Option<&'static str> = None;
             let mut found = false;
             let res = {
-                let (problem, found) = (&mut problem, &mut found);
+                let (problem, found, alike) = (&mut problem, &mut found, &mut alike);
                 // TLC's `getInitStates` generates every initial state, fingerprinting none
                 // past the match
                 let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                    m.output.regenerated.initial();
                     if *found {
                         return Ok(true);
                     }
@@ -131,7 +176,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(true);
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
-                    if !same_state(effective, want_state)? {
+                    if !self.same_state(effective, want_state)? {
+                        if counts_only {
+                            *alike = Some(effective.clone());
+                            *found = true;
+                            return Ok(true);
+                        }
                         *problem = Some("an earlier initial state that fingerprints alike");
                         return Ok(false);
                     }
@@ -139,7 +189,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Ok(true)
                 };
                 let mut sink = Sink::new(&mut emit);
-                enumerate_init(m, self.init, &mut buf, &mut sink, None)
+                m.output.regenerated.of_init(true, || {
+                    enumerate_init(m, self.init, &mut buf, &mut sink, None)
+                })
             };
             if let Err(f) = res {
                 return Err(recovered_fault(f.fault));
@@ -151,6 +203,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 evidence.prefix = StepEvidence::Clean;
                 if let Some(p) = printer.as_deref_mut() {
                     p.reached(m, 0)?;
+                    if p.threw() {
+                        return Ok(plan.printed_pass());
+                    }
+                    if p.unshown().is_some() {
+                        return Ok(ended(evidence));
+                    }
                 }
             } else {
                 evidence.prefix =
@@ -170,6 +228,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .take(path.len() - 1 + usize::from(partial.is_some()))
             .enumerate()
         {
+            let recovered = alike.take();
+            let from = recovered.as_ref().unwrap_or(from);
             let next = path.get(j + 1);
             let depth = j as u64 + 1;
             // Tool.getState(t, s) compares the held final successor by equality
@@ -189,7 +249,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             };
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
-            let mut action: Option<(u64, u64)> = None;
+            let mut rebuilt = Rebuilt::new(m, true);
             let mut over_cap = false;
             let mut incomparable = false;
             let boundary = Cell::new(None);
@@ -198,7 +258,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 m.seed_state_rng(from);
             }
             let res = {
-                let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+                let (matched, problem, alike) = (&mut matched, &mut problem, &mut alike);
 
                 let mut emit = |values: &[Option<Value>], act: &crate::action::Act| -> R<bool> {
                     let split = act.split();
@@ -206,17 +266,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(false);
                     }
 
-                    let count = match action {
-                        Some((s, n)) if *s == split => {
-                            *n += 1;
-                            *n
-                        }
-                        _ => {
-                            *action = Some((split, 1));
-                            1
-                        }
-                    };
-                    if count > cap {
+                    if rebuilt.next(act) > cap {
                         over_cap = true;
                         return Ok(false);
                     }
@@ -266,7 +316,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         if key != *want {
                             return Ok(true);
                         }
-                        same_state(norm_t.as_ref().unwrap_or(&t), to)?
+                        let effective = norm_t.as_ref().unwrap_or(&t);
+                        let same = self.same_state(effective, to)?;
+                        if counts_only && !same {
+                            *alike = Some(effective.clone());
+                        }
+                        same || counts_only
                     };
                     let named = label
                         .as_ref()
@@ -293,7 +348,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 enumerate_named(m, from, &mut buf, &mut sink)
             };
             buf.iter_mut().for_each(|x| *x = None);
+            match &res {
+                Ok(_) => rebuilt.ended(),
+                Err(f) => rebuilt.raised(f.split),
+            }
             let final_action = j + 2 > expanded;
+            if over_cap && counts_only {
+                return Ok(evidence);
+            }
             if over_cap {
                 if !final_action || problem.is_some() {
                     return Err(recovery(
@@ -314,7 +376,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 // TLC builds the entire matching action before it compares successors
                 Err(f) if final_action && problem.is_none() => {
-                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).map(CheckRaised::kind) else {
                         return Err(recovered_fault(f.fault));
                     };
                     notes.raised = TlcError::of(&f.fault);
@@ -335,19 +397,27 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 &mut evidence.prefix
             };
             if matched.is_none() {
-                if incomparable
-                    && counterexample.is_none()
-                    && printer.is_some()
-                    && plan.exhausted_actions(RecoveryPhase::FinalActionRebuild)
-                        == tr::RecoveryFailureKind::NullSuccessor
-                    && let Some(finalizing) = &self.finalizing
-                {
+                let prints_null = plan.exhausted_actions(RecoveryPhase::FinalActionRebuild)
+                    == tr::RecoveryFailureKind::NullSuccessor;
+                if incomparable && counterexample.is_none() && printer.is_some() && prints_null {
                     // The comparison did not recover this row. The diagnostic
                     // trace must end at the last row the printer could reach.
-                    finalizing.interrupted.set(Some(PrintedPrefix {
+                    self.interrupted.set(Some(PrintedPrefix {
                         path: path.len(),
                         shown: j + 1,
                     }));
+                }
+                // TLC prints the held state by itself before it exits, and a value it cannot
+                // sort raises there, which ends the trace and not the run. A missing successor
+                // of an initial state raises as null before TLC writes anything of it
+                if held
+                    && !prints_null
+                    && let Some((to, ..)) = next
+                    && let Some(f) = text_error(m, to.iter())?
+                {
+                    notes.unshown = Some(Unshown::of(&f)?);
+                    *step = StepEvidence::NotReached;
+                    return Ok(evidence);
                 }
                 *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingTransition);
                 return Ok(evidence);
@@ -355,13 +425,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             *step = StepEvidence::Clean;
             if let Some(p) = printer.as_deref_mut() {
                 p.reached(m, j + 1)?;
+                if p.threw() {
+                    return Ok(plan.printed_pass());
+                }
+                if p.unshown().is_some() {
+                    return Ok(ended(evidence));
+                }
             }
         }
         Ok(evidence)
     }
 }
 
-enum HeldComparison {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldComparison {
     Equal,
     Different,
     Incomparable,
@@ -369,7 +446,7 @@ enum HeldComparison {
 
 /// Tool.getState compares in variable order and skips candidates that raise
 /// TLCRuntimeException during equality.
-fn compare_held_state(
+pub(super) fn compare_held_state(
     held: &List<Value>,
     candidate: &List<Value>,
     budget: Budget<'_>,

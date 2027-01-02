@@ -8,13 +8,13 @@ use warpspec_lir::meta::ModelMeta;
 use warpspec_store::cset;
 
 use super::bfs::MockBfsModel;
-use super::{FpFn, InvFn, PLAIN, SuccFn, base_meta};
+use super::{FpFn, InvFn, PLAIN, SuccFn, admit, base_meta};
 use crate::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
-    inv_key,
+    inv_code, inv_key,
 };
-use crate::bfs::{PlainConfig, run_plain};
-use crate::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
+use crate::bfs::{BfsStats, PlainConfig, run_plain};
+use crate::compact::{CompactDevice, DeviceCompactConfig, SetStats, run_device_compact};
 use crate::error::SearchError;
 
 pub(super) struct MockDeviceCompact {
@@ -34,8 +34,8 @@ pub(super) struct MockDeviceCompact {
     cand_key: Vec<u64>,
     next: Vec<u64>,
     n_cand: u64,
-    stats: [u64; 5],
-    fstats: [u64; 4],
+    stats: BfsStats,
+    fstats: SetStats,
     checked_calls: usize,
 }
 
@@ -64,8 +64,8 @@ impl MockDeviceCompact {
             cand_key: Vec::new(),
             next: Vec::new(),
             n_cand: 0,
-            stats: [0; 5],
-            fstats: [0; 4],
+            stats: BfsStats::default(),
+            fstats: SetStats::default(),
             checked_calls: 0,
         }
     }
@@ -90,8 +90,8 @@ impl CompactDevice for MockDeviceCompact {
     fn seed_init(&mut self, meta: &ModelMeta) -> Result<(), SearchError> {
         self.cur = meta.init.clone();
         let p = crate::init_pruned_stats(meta)?;
-        self.stats[3] = p[0];
-        self.stats[4] = p[1];
+        self.stats.err = p[0];
+        self.stats.inv = inv_code(p[1]);
         Ok(())
     }
 
@@ -101,14 +101,14 @@ impl CompactDevice for MockDeviceCompact {
         let inputs: Vec<u64> = self.cur[..n as usize].to_vec();
         let emit = |s: u64, me: &mut Self| {
             let Some(fp) = me.key(s) else {
-                me.stats[3] |= ERR_ENCODING;
+                me.stats.err |= ERR_ENCODING;
                 return;
             };
             if me.table.contains(&fp) {
                 return;
             }
             if me.table.len() >= me.table_cap {
-                me.stats[3] |= ERR_TABLE_FULL;
+                me.stats.err |= ERR_TABLE_FULL;
                 return;
             }
             me.table.insert(fp);
@@ -116,7 +116,7 @@ impl CompactDevice for MockDeviceCompact {
             if me.cand.len() < me.cands_cap {
                 me.cand.push(s);
             } else {
-                me.stats[3] |= ERR_FRONTIER_FULL;
+                me.stats.err |= ERR_FRONTIER_FULL;
             }
         };
         if seed {
@@ -127,10 +127,10 @@ impl CompactDevice for MockDeviceCompact {
             for s in inputs {
                 let succs = (self.succ)(s);
                 if succs.is_empty() {
-                    self.stats[3] |= ERR_DEADLOCK;
+                    self.stats.err |= ERR_DEADLOCK;
                 }
-                self.stats[0] += succs.len() as u64;
-                self.stats[1] += succs.len() as u64;
+                self.stats.gen_all += succs.len() as u64;
+                self.stats.gen_in += succs.len() as u64;
                 for t in succs {
                     emit(t, self);
                 }
@@ -140,7 +140,7 @@ impl CompactDevice for MockDeviceCompact {
     }
 
     fn read_expand_header(&self) -> Result<(u64, u64), SearchError> {
-        Ok((self.n_cand, self.stats[3]))
+        Ok((self.n_cand, self.stats.err))
     }
 
     fn zero_next_len(&mut self) -> Result<(), SearchError> {
@@ -152,7 +152,7 @@ impl CompactDevice for MockDeviceCompact {
         for &s in &self.cand[..n_cand as usize] {
             if !self.set.contains(&(self.fp)(s)) {
                 self.next.push(s);
-                self.fstats[2] += 1;
+                self.fstats.added += 1;
             }
         }
         Ok(self.next.len() as u64)
@@ -166,19 +166,18 @@ impl CompactDevice for MockDeviceCompact {
         for &s in &self.next[..n_next as usize] {
             let c = (self.inv)(s);
             if c != 0 {
-                self.stats[3] |= ERR_INVARIANT;
-                let k = u64::from(inv_key(c));
-                self.stats[4] = self.stats[4].max(k);
+                self.stats.err |= ERR_INVARIANT;
+                self.stats.inv = inv_code(u64::from(inv_key(self.stats.inv).max(inv_key(c))));
             }
         }
         Ok(())
     }
 
-    fn read_stats_pair(&self) -> Result<([u64; 5], [u64; 4]), SearchError> {
+    fn read_stats(&self) -> Result<(BfsStats, SetStats), SearchError> {
         Ok((self.stats, self.fstats))
     }
 
-    fn vinsert(&mut self, n_next: u64) -> Result<[u64; 4], SearchError> {
+    fn vinsert(&mut self, n_next: u64) -> Result<SetStats, SearchError> {
         let mut lost = 0u64;
         for &s in &self.next[..n_next as usize] {
             let fp = (self.fp)(s);
@@ -189,8 +188,8 @@ impl CompactDevice for MockDeviceCompact {
             }
         }
         if lost > 0 {
-            self.fstats[0] += lost;
-            self.fstats[3] |= ERR_SET_FULL;
+            self.fstats.lost += lost;
+            self.fstats.err |= ERR_SET_FULL;
         }
         Ok(self.fstats)
     }
@@ -236,14 +235,14 @@ impl CompactDevice for MockDeviceCompact {
             let s = inputs[parent_i];
             let succs = (self.succ)(s);
             if succs.is_empty() {
-                self.stats[3] |= ERR_DEADLOCK;
+                self.stats.err |= ERR_DEADLOCK;
             }
-            self.stats[0] += succs.len() as u64;
-            self.stats[1] += succs.len() as u64;
+            self.stats.gen_all += succs.len() as u64;
+            self.stats.gen_in += succs.len() as u64;
             let mut ord = 0u32;
             for t in succs {
                 let Some(fp) = self.key(t) else {
-                    self.stats[3] |= ERR_ENCODING;
+                    self.stats.err |= ERR_ENCODING;
                     continue;
                 };
                 if self.set.contains(&fp) {
@@ -258,7 +257,7 @@ impl CompactDevice for MockDeviceCompact {
                     self.cand_key
                         .push(crate::symmetry::pack_key(parent_i as u32, my_ord));
                 } else {
-                    self.stats[3] |= ERR_FRONTIER_FULL;
+                    self.stats.err |= ERR_FRONTIER_FULL;
                 }
             }
         }
@@ -277,9 +276,8 @@ impl CompactDevice for MockDeviceCompact {
             let s = self.cand[src as usize];
             let c = (self.inv)(s);
             if c != 0 {
-                self.stats[3] |= ERR_INVARIANT;
-                let k = u64::from(inv_key(c));
-                self.stats[4] = self.stats[4].max(k);
+                self.stats.err |= ERR_INVARIANT;
+                self.stats.inv = inv_code(u64::from(inv_key(self.stats.inv).max(inv_key(c))));
             }
             self.next.push(s);
         }
@@ -306,7 +304,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         levels: false,
         progress: None,
     };
-    let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.distinct, 16);
     assert_eq!(out.totals.depth, 16);
@@ -320,7 +318,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         100,
         100,
     );
-    let err = run_device_compact(&mut full_dev, &meta, &cfg, Instant::now()).unwrap_err();
+    let err = run_device_compact(&mut full_dev, admit(&meta), &cfg, Instant::now()).unwrap_err();
     assert!(
         err.to_string().contains("compact set full at depth"),
         "{err}"
@@ -338,7 +336,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
     let mut sym_meta = base_meta(vec![0], vec!["Inv"]);
     sym_meta.symmetry = true;
     let sym_cfg = DeviceCompactConfig { cands: 2, ..cfg };
-    let out = run_device_compact(&mut sym_dev, &sym_meta, &sym_cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut sym_dev, admit(&sym_meta), &sym_cfg, Instant::now()).unwrap();
     let stop = out.stop.expect("stops on ERR_FRONTIER_FULL");
     assert_eq!(stop.err, ERR_FRONTIER_FULL);
     // Only checked level 0 (init), NOT level 1 where candidates overflowed!
@@ -370,7 +368,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
             levels: false,
             progress: None,
         };
-        let out = run_device_compact(&mut dl_dev, &m, &tight_cfg, Instant::now()).unwrap();
+        let out = run_device_compact(&mut dl_dev, admit(&m), &tight_cfg, Instant::now()).unwrap();
         let stop = out.stop.expect("stops at level 2");
         assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "sym={sym}: {stop:?}");
         if sym {
@@ -383,7 +381,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         }
     }
 
-    // Even if `filter` exceeds `cfg.frontier` without setting fstats[3], run_device_compact
+    // Even if `filter` exceeds `cfg.frontier` without setting fstats.err, run_device_compact
     // still ORs ERR_FRONTIER_FULL into stop.err when another error stops the level.
     let mut over_next = MockDeviceCompact::new(
         |s| match s {
@@ -407,7 +405,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         levels: false,
         progress: None,
     };
-    let out = run_device_compact(&mut over_next, &m, &over_cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut over_next, admit(&m), &over_cfg, Instant::now()).unwrap();
     let stop = out.stop.expect("stops at level 2");
     assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
     assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "{stop:?}");
@@ -478,7 +476,7 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(
         out.stop, None,
         "asymmetric invariant must hold when (a, y) wins"
@@ -497,7 +495,7 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
         levels: false,
         progress: None,
     };
-    let cout = run_device_compact(&mut cdev, &meta, &ccfg, Instant::now()).unwrap();
+    let cout = run_device_compact(&mut cdev, admit(&meta), &ccfg, Instant::now()).unwrap();
     assert_eq!(cout.stop, None);
     assert_eq!(cout.totals.distinct, 192);
     assert_eq!(cout.totals.gen_all, 448);
@@ -513,7 +511,7 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
     }
     let mut rev_meta = base_meta(rev_init, vec!["AsymInv"]);
     rev_meta.symmetry = true;
-    let out_fail = run_plain(&dev, &rev_meta, &cfg, Instant::now()).unwrap();
+    let out_fail = run_plain(&dev, admit(&rev_meta), &cfg, Instant::now()).unwrap();
     let stop = out_fail
         .stop
         .expect("when (b, y) comes first, AsymInv must fail");
@@ -550,7 +548,7 @@ fn device_compact_symmetry_overflow_never_reports_later_parent_deadlock() {
         levels: false,
         progress: None,
     };
-    let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut dev, admit(&meta), &cfg, Instant::now()).unwrap();
     let stop = out.stop.expect("must stop on candidate overflow");
     assert_eq!(
         stop.err, ERR_FRONTIER_FULL,

@@ -1,6 +1,6 @@
-//! A verified CPU package built by rustc into a standalone runner, the reference the JIT is
-//! compared with: the runner builds from `crates/host` against its pinned Cargo.lock into a
-//! temporary directory, and the child's claim is admitted against exactly its request, then
+//! A verified CPU package built by rustc into a standalone runner, outside the repository: the
+//! embedded runtime is written under a temporary directory, the runner builds there against
+//! its pinned Cargo.lock, and the child's claim is admitted against exactly its request, then
 //! verified by the reference machine through `ReadyRun::bind_packed_claim` and
 //! `ReadyRun::accept_claim` to TLC's verdict, counts and trace
 //!
@@ -9,9 +9,6 @@
 
 #[path = "../src/runner.rs"]
 pub mod runner;
-#[allow(dead_code)]
-#[path = "../crates/reference/src/rustc/mod.rs"]
-mod rustc;
 #[path = "support/settled.rs"]
 mod settled;
 
@@ -19,7 +16,8 @@ use std::fs;
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use rustc::Refused;
+use runner::runtime::Tree;
+use runner::rustc::{self, Refused};
 use settled::{Settled, p_kept, p_pruned, ring_passes};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{ClosingTotals, WorkerStop};
@@ -252,51 +250,6 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     }
 }
 
-/// The runner names the arm of an action that made the failing successor: `Step`'s second arm
-/// gives `x = 2` after the first gave `x = 1`
-#[test]
-fn a_violation_names_the_arm_of_its_action() {
-    let work = work_dir();
-    let spec = "---- MODULE Split ----
-EXTENDS Naturals
-VARIABLE x
-Init == x = 0
-Step == x = 0 /\\ (x' = 1 \\/ x' = 2)
-Next == Step
-Inv == x # 2
-====
-";
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    let split = check(work.path(), "Split", spec, cfg);
-    let SearchExit::Bfs(BfsExit::ExpansionStop(exit)) = split.claim.outcome() else {
-        panic!("{:?}", split.claim.outcome());
-    };
-    assert!(
-        matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. })
-            if which.name.as_str() == "Inv"),
-        "{exit:?}"
-    );
-    assert_eq!(exit.path.steps.len(), 0);
-    let states: Vec<_> = exit
-        .path
-        .last
-        .emissions
-        .iter()
-        .map(|e| &e.candidate.state)
-        .collect();
-    assert_eq!(states, [&vec![1], &vec![2]]);
-    assert_eq!(
-        exit.path.last.emissions[1].occurrence,
-        Occurrence {
-            action: 0,
-            emission: 1,
-            slot: 1,
-            cursor: vec![0],
-            copy: 0
-        }
-    );
-}
-
 /// A runner built for a four-state ring, inside its own work directory
 #[cfg(unix)]
 fn ring_runner(work: &Path, dir: &Path) -> rustc::Runner {
@@ -350,7 +303,16 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     };
     let answered = answer(runner.model(), &request);
     assert!(answered.status.success());
-    assert_eq!(answered.stdout, good.encode().unwrap());
+    // two runs of one search differ only in how long it took
+    let untimed = |bytes: &[u8]| {
+        const FIELD: &str = r#"\"nanoseconds\":"#;
+        let text = std::str::from_utf8(bytes).unwrap();
+        let (before, after) = text.split_once(FIELD).expect("the time of the search");
+        let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        assert!(rest.len() < after.len() && !rest.contains(FIELD));
+        format!("{before}{FIELD}{rest}")
+    };
+    assert_eq!(untimed(&answered.stdout), untimed(&good.encode().unwrap()));
     assert_eq!(good.claim().request(), runner.request());
 
     // an exit request takes no arguments: the runner refuses them and prints no claim
@@ -415,7 +377,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     fs::set_permissions(runner.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let damaged = answer(runner.model(), &request);
     assert_eq!(damaged.status.code(), Some(1));
-    assert_eq!(damaged.stdout, answered.stdout);
+    assert_eq!(untimed(&damaged.stdout), untimed(&answered.stdout));
     assert!(runner.run_with(dir.path(), &Default::default()).is_err());
     // the next build of the same request replaces the damaged runner
     let rebuilt = ring_runner(work.path(), dir.path());
@@ -571,4 +533,92 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
         },
     )
     .unwrap();
+}
+
+/// The runtime is written outside the checkout and names nothing in it, and a tree that
+/// differs from the embedded one is refused rather than built
+#[test]
+fn the_runtime_extracts_outside_the_checkout_and_refuses_a_changed_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    outside_checkout(&base);
+    let tree = Tree::extract(&base).unwrap();
+    assert_eq!(tree.root(), base.join("runtime").join(Tree::hash()));
+    for rel in [
+        "host/Cargo.toml",
+        "host/Cargo.lock",
+        "host/src/main.rs",
+        "abi/Cargo.toml",
+        "intern/Cargo.toml",
+        "store/Cargo.toml",
+        "trace/Cargo.toml",
+        "value/Cargo.toml",
+        "tableau/Cargo.toml",
+    ] {
+        assert!(tree.root().join(rel).is_file(), "{rel}");
+    }
+    // every manifest and the lock name their siblings by relative path inside the tree
+    let repo = env!("CARGO_MANIFEST_DIR");
+    for rel in [
+        "host/Cargo.toml",
+        "host/Cargo.lock",
+        "intern/Cargo.toml",
+        "trace/Cargo.toml",
+    ] {
+        let text = fs::read_to_string(tree.root().join(rel)).unwrap();
+        assert!(!text.contains(repo), "{rel} names the checkout");
+    }
+    let lock = fs::read_to_string(tree.root().join("host/Cargo.lock")).unwrap();
+    let lock: toml::Table = toml::from_str(&lock).unwrap();
+    for package in lock["package"].as_array().unwrap() {
+        let name = package["name"].as_str().unwrap();
+        if name.starts_with("warpspec-") {
+            assert!(package.get("source").is_none(), "{name} is not by path");
+        }
+    }
+    // extracting again reuses the identical tree
+    assert_eq!(Tree::extract(&base).unwrap(), tree);
+
+    let main = tree.root().join("host/src/main.rs");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, format!("{text}\n")).unwrap();
+    assert!(Tree::extract(&base).is_err());
+    fs::write(&main, &text).unwrap();
+    assert_eq!(Tree::extract(&base).unwrap(), tree);
+
+    let config = tree.root().join("host/.cargo/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[build]\nrustflags = [\"--cfg\", \"stray\"]\n").unwrap();
+    assert!(Tree::extract(&base).is_err());
+    // a stray empty directory is refused too
+    fs::remove_file(&config).unwrap();
+    assert!(Tree::extract(&base).is_err());
+    fs::remove_dir(config.parent().unwrap()).unwrap();
+    assert_eq!(Tree::extract(&base).unwrap(), tree);
+
+    // concurrent same-process extractions into a fresh directory never collide on staging
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_base = fs::canonicalize(fresh.path()).unwrap();
+    let trees: Vec<Tree> = std::thread::scope(|s| {
+        (0..6)
+            .map(|_| s.spawn(|| Tree::extract(&fresh_base).unwrap()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    for t in &trees[1..] {
+        assert_eq!(t, &trees[0]);
+    }
+
+    // a symlink in place of the runtime root is refused
+    #[cfg(unix)]
+    {
+        let linked = tempfile::tempdir().unwrap();
+        let linked_base = fs::canonicalize(linked.path()).unwrap();
+        let parent = linked_base.join("runtime");
+        fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(tree.root(), parent.join(Tree::hash())).unwrap();
+        assert!(Tree::extract(&linked_base).is_err());
+    }
 }

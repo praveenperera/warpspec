@@ -677,3 +677,190 @@ fn warpspec_java_stages_disabled_cdot_behind_runtime_guard() {
         );
     }
 }
+
+#[test]
+fn typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let refused = [
+        ("tlc2.TLC.bar", "TLC may set"),
+        ("jdk.debug", "JVM owns"),
+        ("native.encoding", "JVM owns"),
+        ("stdin.encoding", "JVM owns"),
+        ("java.vendor", "JVM owns"),
+        ("sun.java.command", "JVM owns"),
+        ("os.name", "JVM owns"),
+    ];
+    for (i, (key, reason)) in refused.into_iter().enumerate() {
+        let name = format!("Prop{i}");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\n\
+             ASSUME TLCGet(\"-D{key}\") = \"sentinel\"\n\
+             Init == x = 0\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, conf) = write_spec(
+            dir.path(),
+            &name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(1), "{key} on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{key} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{key} on {backend}: {v}"
+            );
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(msg.contains(reason), "{key} on {backend}: {msg}");
+        }
+    }
+
+    let cdot_tla = "---- MODULE NativeCdot ----\nEXTENDS TLC\nVARIABLE x\n\
+        ASSUME TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") = \"true\"\n\
+        Init == x = 0\nNext == UNCHANGED x\n====\n";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "NativeCdot",
+        cdot_tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "native cdot on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "native cdot on {backend}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (1, 2, 1),
+            "native cdot on {backend}: {v}"
+        );
+    }
+
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let java_opts = [
+        "-Djava.version=warpspec-sentinel",
+        "-Djava.vendor=sentinel",
+        "-Dsun.java.command=sentinel",
+        "-Dos.name=sentinel",
+        "-Djdk.debug=sentinel",
+        "-Dnative.encoding=sentinel",
+        "-Dstdin.encoding=sentinel",
+        "-Dfoo=bar",
+        "-Dtlc2.tool.impl.Tool.cdot=TrUe",
+        "-Dtlc2.TLC.foo=custom",
+    ];
+    let jvm_owned = [
+        "-Djava.version",
+        "-Djava.vendor",
+        "-Dsun.java.command",
+        "-Dos.name",
+        "-Djdk.debug",
+        "-Dnative.encoding",
+        "-Dstdin.encoding",
+    ];
+    for (i, key) in jvm_owned.into_iter().enumerate() {
+        let name = format!("JvmOverride{i}");
+        write_spec(
+            dir.path(),
+            &name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\n\
+                 ASSUME TLCGet({key:?}) = \"sentinel\"\n\
+                 Init == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let out = java(dir.path(), backend, &java_opts, &format!("{name}.tla"));
+            let out_text = text(&out);
+            assert_eq!(out.status.code(), Some(1), "{key} on {backend}: {out_text}");
+            assert!(
+                out_text.contains("JVM owns"),
+                "{key} on {backend}: {out_text}"
+            );
+        }
+    }
+
+    write_spec(
+        dir.path(),
+        "JavaUserAndTlcProps",
+        "---- MODULE JavaUserAndTlcProps ----\nEXTENDS TLC\nVARIABLE x\n\
+         ASSUME TLCGet(\"-Dfoo\") = \"bar\"\n\
+         ASSUME TLCGet(\"-Dunset.prop\") = \"-Dunset.prop\"\n\
+         ASSUME TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") = \"TrUe\"\n\
+         ASSUME TLCGet(\"-Dtlc2.TLC.foo\") = \"custom\"\n\
+         Init == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    write_spec(
+        dir.path(),
+        "JavaUnsetTlc",
+        "---- MODULE JavaUnsetTlc ----\nEXTENDS TLC\nVARIABLE x\n\
+         ASSUME TLCGet(\"-Dtlc2.TLC.bar\") = \"-Dtlc2.TLC.bar\"\n\
+         Init == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+        let ok = java(dir.path(), backend, &java_opts, "JavaUserAndTlcProps.tla");
+        let ok_text = text(&ok);
+        assert_eq!(
+            ok.status.code(),
+            Some(0),
+            "user+tlc on {backend}: {ok_text}"
+        );
+        assert!(
+            ok_text.contains("2 states generated, 1 distinct states found"),
+            "user+tlc on {backend}: {ok_text}"
+        );
+
+        let unset = java(dir.path(), backend, &java_opts, "JavaUnsetTlc.tla");
+        let unset_text = text(&unset);
+        assert_eq!(
+            unset.status.code(),
+            Some(1),
+            "unset tlc on {backend}: {unset_text}"
+        );
+        assert!(
+            unset_text.contains("TLC may set"),
+            "unset tlc on {backend}: {unset_text}"
+        );
+    }
+}
+
+#[test]
+fn native_jvm_and_config_tlcget_in_init_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "JvmInit",
+            "---- MODULE JvmInit ----\nEXTENDS TLC, Integers\nVARIABLE x\n\
+             Init == x = TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\")\nNext == UNCHANGED x\n====\n",
+        ),
+        (
+            "ConfigInit",
+            "---- MODULE ConfigInit ----\nEXTENDS TLC, Integers\nVARIABLE x\n\
+             Init == x = TLCGet(\"config\").mode\nNext == UNCHANGED x\n====\n",
+        ),
+    ];
+    for (name, tla) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(0), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+            assert_eq!(
+                crate::harness::counts(&v),
+                (1, 2, 1),
+                "{name} on {backend}: {v}"
+            );
+        }
+    }
+}

@@ -6,6 +6,7 @@
 //! two scopes share stays one. A compiler projects it ([`FrozenChecks::project`]) and a search
 //! worker takes it over ([`super::transport`])
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,15 +14,15 @@ use std::sync::Arc;
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, OpId};
 use warpspec_sema::startup::{
-    ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
-    CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom, TemporalCheck,
-    TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
-    TemporalSolution, TemporalTest,
+    ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CAPTURED_ARGUMENTS, CapturedBinding,
+    CapturedOperator, CapturedScope, CheckSource, Compound, DeferredBinding, Fairness,
+    StartupAction, TemporalAtom, TemporalCheck, TemporalFormula, TemporalNode, TemporalPlan,
+    TemporalReplay, TemporalSchedule, TemporalSolution, TemporalTest,
 };
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{self, AtomKind};
 use warpspec_tableau::tlc_schedule;
-use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline, LazyState};
 
 use super::checks::{ActiveList, Entry, ResolvedChecks};
 use super::{Started, TransportRefusal};
@@ -426,27 +427,72 @@ impl FrozenChecks {
         };
         let value = |r: &Encoded| match r {
             Some(r) => admit(&self.buf[r.clone()]),
-            None => Err(opaque()),
+            None => Err(AdmissionError::Decline(Decline::Lazy(LazyState::Unsettled))),
         };
-        let binding = |b: &FrozenBinding<Encoded>| match b {
-            FrozenBinding::Value(v) => CapturedBinding::Value(value(v)),
-            FrozenBinding::Thunk(..) | FrozenBinding::Argument(..) => {
-                CapturedBinding::Deferred(DeferredBinding::Argument)
-            }
-            FrozenBinding::Operator(_) => CapturedBinding::Deferred(DeferredBinding::Operator),
-            FrozenBinding::Definition(body, _) => {
-                CapturedBinding::Deferred(DeferredBinding::Definition(*body))
-            }
-        };
-        let scope = |innermost: FrozenScope| {
+        fn project_scope(
+            run: &FrozenRun<Encoded>,
+            value: &dyn Fn(&Encoded) -> Result<CanonValue, AdmissionError>,
+            innermost: FrozenScope,
+            arguments: &Cell<usize>,
+        ) -> CapturedScope {
             let chain = std::iter::successors(innermost.map(|id| &run.frames[id.0]), |f| {
                 f.next.map(|id| &run.frames[id.0])
             });
             CapturedScope {
                 frames: chain
-                    .map(|f| f.slots.iter().map(binding).collect())
+                    .map(|f| {
+                        f.slots
+                            .iter()
+                            .map(|b| match b {
+                                FrozenBinding::Value(v) => CapturedBinding::Value(value(v)),
+                                FrozenBinding::Thunk(id, env)
+                                | FrozenBinding::Argument(id, env) => {
+                                    if arguments.get() == 0 {
+                                        return CapturedBinding::Deferred(
+                                            DeferredBinding::Argument,
+                                        );
+                                    }
+                                    arguments.set(arguments.get() - 1);
+                                    let inner = project_scope(run, value, *env, arguments);
+                                    CapturedBinding::Argument(*id, Box::new(inner))
+                                }
+                                FrozenBinding::Operator(op) => {
+                                    let (op, env) = match op {
+                                        FrozenOperator::Global(id) => {
+                                            (CapturedOperator::Global(*id), None)
+                                        }
+                                        FrozenOperator::Lambda(body, env) => {
+                                            (CapturedOperator::Lambda(*body), *env)
+                                        }
+                                        FrozenOperator::Let(body, frame) => {
+                                            (CapturedOperator::Definition(*body), Some(*frame))
+                                        }
+                                        FrozenOperator::Undefined => {
+                                            return CapturedBinding::Deferred(
+                                                DeferredBinding::Operator,
+                                            );
+                                        }
+                                    };
+                                    if arguments.get() == 0 {
+                                        return CapturedBinding::Deferred(
+                                            DeferredBinding::Operator,
+                                        );
+                                    }
+                                    arguments.set(arguments.get() - 1);
+                                    let inner = project_scope(run, value, env, arguments);
+                                    CapturedBinding::Operator(op, Box::new(inner))
+                                }
+                                FrozenBinding::Definition(body, _) => {
+                                    CapturedBinding::Deferred(DeferredBinding::Definition(*body))
+                                }
+                            })
+                            .collect()
+                    })
                     .collect(),
             }
+        }
+        let scope = |innermost: FrozenScope| {
+            project_scope(run, &value, innermost, &Cell::new(CAPTURED_ARGUMENTS))
         };
         let checks = |cs: &[FrozenCheck]| -> Result<Vec<ActiveCheck<'s>>, CompileDecline> {
             cs.iter()
@@ -495,13 +541,6 @@ impl FrozenChecks {
             .transpose()?;
         Ok((active, actions, plan))
     }
-}
-
-/// Why a value that lives in one machine has no canonical form
-fn opaque() -> AdmissionError {
-    AdmissionError::Decline(Decline::Identity(
-        "a lazy function or filter startup bound, which lives in one machine".into(),
-    ))
 }
 
 /// Visits every expression of the operator bodies, the plan's checked roots and the property

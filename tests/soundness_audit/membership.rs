@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{self as audit, Decline as Stop};
-use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
+use crate::gen_error_class::{Answer, check_every_mode, forced_run};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
@@ -41,7 +41,6 @@ fn first(v: &Value) -> Value {
     v["trace"][0]["tla"]["v"].clone()
 }
 
-const UNBUILT: Stop = Stop::Runner("unsupported construct in compiled model");
 /// A runtime record asked about a `Permutations` the search builds
 const UNPLANNED: Stop = Stop::Runner("unsupported builtin in compiled model");
 pub(crate) const EMPTY_INTERVAL: Stop = Stop::Identity(
@@ -60,6 +59,13 @@ fn declined(dir: &Path, name: &str, tla: &str, cfg: &str, why: Stop, want: audit
     });
 }
 
+/// Every engine gives TLC's `want` in every storage mode
+fn answered(dir: &Path, name: &str, tla: &str, cfg: &str, want: audit::Answer) {
+    check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want);
+    });
+}
+
 /// TLC 2.19 stops (exit 75) on the first initial state, which it names
 #[test]
 fn membership_tlc_cannot_compare_is_its_error() {
@@ -72,21 +78,12 @@ fn membership_tlc_cannot_compare_is_its_error() {
             r"<<v>> \notin SUBSET {1}",
             b,
         );
-        if audit::forces_compiled(b) {
-            audit::assert_declined(
-                b,
-                code,
-                &v,
-                Stop::Generation("membership in a powerset of a value that may be no set"),
-            );
-        } else {
-            audit::assert_answer(
-                b,
-                code,
-                &v,
-                &audit::Answer::invariant_error(75, "Inv", (1, 2, 1), &[json!({"v":"0"})]),
-            );
-        }
+        audit::assert_answer(
+            b,
+            code,
+            &v,
+            &audit::Answer::invariant_error(75, "Inv", (1, 2, 1), &[json!({"v":"0"})]),
+        );
     }
     // Seq raises a module error before TLC can print the initial state
     for b in BACKENDS.into_iter().chain(["interp"]) {
@@ -337,12 +334,11 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
         r"v \in {[k \in 0..1 |-> 1], [k \in 0..1 |-> 2]}",
         r"[v EXCEPT ![M] = 2] = v",
     );
-    declined(
+    answered(
         dir.path(),
         name,
         &tla,
         &cfg,
-        Stop::Identity("an EXCEPT whose key's kind depends on the function's form"),
         audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v":"(0 :> 1 @@ 1 :> 1)"})]),
     );
 }
@@ -476,34 +472,13 @@ fn spec(name: &str, defs: &str, init: &str, inv: &str) -> (String, String) {
 /// Each `(name, defs, init, inv, first state)` stops with TLC's exit 75 at that state, on
 /// both CPU backends in exact, compact and spilled storage
 fn stops_everywhere(dir: &Path, cases: &[(&str, &str, &str, &str, &str)]) {
-    stops_or_declines(dir, cases, None);
-}
-
-/// Each case stops as [`stops_everywhere`] says. Where `why` is given, only the default cold
-/// check and the interpreter stop so, counting and showing the one initial state they stop at,
-/// and each compiled backend asked for by name declines the case for that reason instead
-fn stops_or_declines(dir: &Path, cases: &[(&str, &str, &str, &str, &str)], why: Option<Decline>) {
     for &(name, defs, init, inv, state) in cases {
         let (tla, cfg) = spec(name, defs, init, inv);
-        let stops = |at: &str, code, v: &Value| {
+        check_all_modes(dir, name, &tla, &cfg, |at, code, v| {
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
             assert_eq!(first(v), json!(state), "{at}: {v}");
-        };
-        let Some(why) = why else {
-            check_all_modes(dir, name, &tla, &cfg, stops);
-            continue;
-        };
-        let shown = format!("v = {state}");
-        check_every_mode(dir, name, &tla, &cfg, |at, code, v| {
-            if forced_run(at) {
-                why.assert(at, code, v);
-                return;
-            }
-            stops(at, code, v);
-            let answer = Answer::new(75, (1, 1, 1));
-            answer.trace(&[&shown]).assert(at, code, v);
         });
     }
 }
@@ -535,14 +510,13 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
     check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
         audit::assert_answer(at, code, v, &want)
     });
-    for (name, defs, init, inv, state, why, totals) in [
+    for (name, defs, init, inv, state, totals) in [
         (
             "RuntimeSubsetOrder",
             "",
             "v = 1",
             r"~({<<v, 1>>, <<0, 2>>} \subseteq {<<0, TRUE>>})",
             "1",
-            Stop::Receiver("test inclusion of"),
             (1, 1, 1),
         ),
         (
@@ -551,7 +525,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r"~({<<0, 2>>, <<v, 1>>} \subseteq {<<0, TRUE>>})",
             "1",
-            Stop::Receiver("test inclusion of"),
             (1, 1, 1),
         ),
         (
@@ -560,7 +533,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r"~({<<v, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
             "1",
-            Stop::Receiver("test inclusion of"),
             (1, 1, 1),
         ),
         (
@@ -569,7 +541,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r"v = 1 /\ ~({<<1, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
             "1",
-            Stop::Receiver("test inclusion of"),
             (1, 1, 1),
         ),
         (
@@ -578,7 +549,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r#"v = 1 /\ ~({100, "a"} \in SUBSET (0..15))"#,
             "1",
-            Stop::Incomparable,
             (1, 1, 1),
         ),
         (
@@ -587,7 +557,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 100",
             r#"~({v, "a"} \in SUBSET (0..15))"#,
             "100",
-            Stop::Incomparable,
             (1, 1, 1),
         ),
         (
@@ -596,7 +565,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             r"v \in {1, 2}",
             r#"~({100, IF v = 2 THEN "a" ELSE 100} \in SUBSET (0..15))"#,
             "2",
-            Stop::RuntimeSort,
             (2, 2, 1),
         ),
         (
@@ -605,7 +573,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r"[[F EXCEPT ![0] = [i \in 1..0 |-> 2]] EXCEPT ![0][M] = 3] = [F EXCEPT ![0] = [i \in 1..0 |-> 2]] /\ v = 1",
             "1",
-            Stop::Identity("an EXCEPT whose key's kind depends on the function's form"),
             (1, 1, 1),
         ),
         (
@@ -614,17 +581,15 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
             "1",
-            Stop::Identity("an EXCEPT at a non-integer key of a tuple"),
             (1, 1, 1),
         ),
     ] {
         let (tla, cfg) = spec(name, defs, init, inv);
-        declined(
+        answered(
             dir.path(),
             name,
             &tla,
             &cfg,
-            why,
             audit::Answer::invariant_error(75, "Inv", totals, &[json!({"v":state})]),
         );
     }
@@ -748,37 +713,23 @@ fn record_set_membership_follows_tlc_field_order() {
 
 /// TLC sorts the left side of `\subseteq` before it tests any element, which stops on an
 /// integer and a string (exit 75) whatever the right side holds. The generator once tested
-/// the elements first and returned FALSE at `0`, and the compiled search now declines the set
+/// the elements first and returned FALSE at `0`
 #[test]
 fn subset_sorts_its_left_side_first() {
     let dir = tempfile::tempdir().expect("temp dir");
-    stops_or_declines(
-        dir.path(),
-        &[
-            (
-                "SubsetMixedConst",
-                "",
-                "v = 0",
-                r#"v = 0 /\ ~({"a", 0} \subseteq {1})"#,
-                "0",
-            ),
-            (
-                "SubsetMixedReverse",
-                "",
-                "v = 0",
-                r#"v = 0 /\ ~({0, "a"} \subseteq {1})"#,
-                "0",
-            ),
-            (
-                "SubsetMixedRuntime",
-                "",
-                "v = 0",
-                r#"~({v, "a"} \subseteq {1})"#,
-                "0",
-            ),
-        ],
-        Some(Decline::MixedSet),
-    );
+    for (name, inv) in [
+        ("SubsetMixedConst", r#"v = 0 /\ ~({"a", 0} \subseteq {1})"#),
+        (
+            "SubsetMixedReverse",
+            r#"v = 0 /\ ~({0, "a"} \subseteq {1})"#,
+        ),
+        ("SubsetMixedRuntime", r#"~({v, "a"} \subseteq {1})"#),
+    ] {
+        let (tla, cfg) = spec(name, "", "v = 0", inv);
+        let trace = [json!({"v":"0"})];
+        let want = audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+        answered(dir.path(), name, &tla, &cfg, want);
+    }
 }
 
 /// An EXCEPT sees how its function's domain was built through definitions of no
@@ -835,33 +786,29 @@ fn except_sees_domains_through_definitions() {
 fn subset_and_powerset_follow_tlc_order_and_sort() {
     let dir = tempfile::tempdir().expect("temp dir");
 
-    for (name, init, inv, operation) in [
+    for (name, init, inv) in [
         (
             "RuntimeSubsetOrderBefore",
             "v = 0",
             r"~({<<v, 1>>, <<1, 2>>} \subseteq {<<1, TRUE>>})",
-            "test inclusion of",
         ),
         (
             "RuntimePowerOrderBefore",
             "v = 0",
             r"~({<<v, 1>>, <<1, 2>>} \in SUBSET {<<1, TRUE>>})",
-            "test inclusion of",
         ),
         (
             "LiteralSetOfSets",
             "v = 1",
             r"~({<<v, 1>>, <<0, 2>>} \in {{}, {<<0, TRUE>>}})",
-            "check equality of",
         ),
     ] {
         let (tla, cfg) = spec(name, "", init, inv);
-        declined(
+        answered(
             dir.path(),
             name,
             &tla,
             &cfg,
-            Stop::Receiver(operation),
             audit::Answer::passed((1, 2, 1)),
         );
     }
@@ -989,15 +936,25 @@ fn union_with_infinite_set_preserves_tlc_order() {
     );
 }
 
+/// TLC's whole answer to `case`, whose trace is `trace` where it stops
+fn step_answer<'a>(case: &Step, trace: &'a [Value]) -> audit::Answer<'a> {
+    match case.want {
+        Tlc::Holds(n) => audit::Answer::passed(n),
+        Tlc::Errs | Tlc::StopsUnsure => audit::Answer::invariant_error(76, "Inv", (2, 2, 2), trace),
+    }
+}
+
 /// Check a step whose compiled execution must stop before producing an answer
 pub(crate) fn declined_step(dir: &Path, case: Step, why: Stop, trace: &[Value]) {
     let (tla, cfg) = case.spec();
-    let Step { name, want, .. } = case;
-    let answer = match want {
-        Tlc::Holds(n) => audit::Answer::passed(n),
-        Tlc::Errs | Tlc::StopsUnsure => audit::Answer::invariant_error(76, "Inv", (2, 2, 2), trace),
-    };
-    declined(dir, name, &tla, &cfg, why, answer);
+    let want = step_answer(&case, trace);
+    declined(dir, case.name, &tla, &cfg, why, want);
+}
+
+/// Check a step every engine must answer
+fn answered_step(dir: &Path, case: Step, trace: &[Value]) {
+    let (tla, cfg) = case.spec();
+    answered(dir, case.name, &tla, &cfg, step_answer(&case, trace));
 }
 
 #[test]
@@ -1226,23 +1183,21 @@ fn set_and_function_representations_follow_tlc() {
     check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
         audit::assert_answer(at, code, v, &want)
     });
-    declined_step(
+    answered_step(
         dir.path(),
         Step {
             defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
             ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
         },
-        UNBUILT,
         &trace,
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step {
             defs: r"F == [i \in SUBSET {1} |-> 0]",
             f: Some(("F", "f")),
             ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
         },
-        Stop::Generation("startup kept a lazy function or filter"),
         &[],
     );
     steps_follow_tlc(
@@ -1390,14 +1345,13 @@ Inv == msgs \subseteq Msg";
 #[test]
 fn product_and_sequence_keys_use_their_runtime_kind() {
     let dir = tempfile::tempdir().expect("temp dir");
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new(
             "MembershipProductKeyRt",
             r"~([i \in {2, 3} |-> v] \in (Nat \X Nat))",
             STEP,
         ),
-        UNBUILT,
         &[],
     );
     let case = Step::new(
@@ -1411,14 +1365,13 @@ fn product_and_sequence_keys_use_their_runtime_kind() {
     check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
         audit::assert_answer(at, code, v, &want)
     });
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new(
             "MembershipSeqKeyRt",
             r"~([i \in {2} |-> v] \in Seq(Nat))",
             Tlc::Errs,
         ),
-        UNBUILT,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
 }
@@ -1480,39 +1433,35 @@ fn membership_keeps_set_representation_and_comparison_order() {
             f: Some(("((SUBSET {1}) \\ {{}, {1}})", "f")),
             ..Step::new("StoredDiff", r"m \notin f", Tlc::Errs)
         },
-        MIXED,
+        Stop::Identity("membership in a set TLC may keep by parts an empty set does not show"),
         &[json!({"f":"{}","v":"0"}), json!({"f":"{}","v":"1"})],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new(
             "MixedIntervalCap",
             r#"v \notin ((1..2) \cap {"a"})"#,
             Tlc::Errs,
         ),
-        Stop::SetOrder,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new(
             "SetDiffIncomparable",
             r#"n \notin ({1, "s"} \ {"s"})"#,
             Tlc::Errs,
         ),
-        Stop::SetOrder,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("CapOrder1", r#"1 \in ({1, "a"} \cap {1})"#, Tlc::Errs),
-        Stop::SetOrder,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("CapOrder2", r#"1 \in ({1} \cap {1, "a"})"#, STEP),
-        Stop::SetOrder,
         &[],
     );
 }
@@ -1537,7 +1486,7 @@ fn lazy_except_uses_the_application_key() {
     let (spec, conf) = write_spec(dir.path(), case.name, &tla, &cfg);
     let (code, v) = crate::support::check(&spec, &conf, "auto", &[]);
     audit::assert_answer(case.name, code, &v, &want);
-    declined_step(
+    answered_step(
         dir.path(),
         Step {
             defs: r"F == [i \in {1}, j \in {1} |-> v]",
@@ -1547,24 +1496,21 @@ fn lazy_except_uses_the_application_key() {
                 Tlc::Errs,
             )
         },
-        UNBUILT,
-        &[json!({"v":"0"}), json!({"v":"1"})],
+        &trace,
     );
 }
 
 #[test]
 fn typed_membership_observes_receiver_order() {
     let dir = tempfile::tempdir().expect("temp dir");
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("TypedConstMembership", r#"t \in {t, "a"}"#, STEP),
-        Stop::SetOrder,
         &[],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("MixedTypedUnion", r#"t \in ({t, "a"} \cup {t})"#, STEP),
-        Stop::SetOrder,
         &[],
     );
 }
@@ -1592,22 +1538,19 @@ fn a_set_as_built_is_searched_member_by_member() {
         &[],
     );
     declined_step(dir.path(), stored_rec, UNPLANNED, &[]);
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("LitTupRec", r"[a |-> 1] \notin {<<1, 2>>, <<2, 1>>}", holds),
-        Stop::SetOrder,
         &[],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("LitRecTup", r"<<1, 2>> \in {[a |-> 1]}", Tlc::Errs),
-        Stop::SetOrder,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
-    declined_step(
+    answered_step(
         dir.path(),
         Step::new("PermEmptyRec", r"[a |-> 1] \notin Permutations({})", holds),
-        Stop::SetOrder,
         &[],
     );
     declined_step(
@@ -1637,12 +1580,11 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == [i \in 2..1 |-> x] \notin [a: {0}]
 ====";
-    declined(
+    answered(
         dir.path(),
         "EmptyDomain",
         tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        EMPTY_INTERVAL,
         audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
     );
 }

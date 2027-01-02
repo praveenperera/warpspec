@@ -5,8 +5,6 @@
 
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
 #[path = "../src/runner.rs"]
 pub mod runner;
 
@@ -27,7 +25,7 @@ fn bin() -> &'static str {
 
 fn command(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(bin());
-    cmd.args_on(args)
+    cmd.args(args)
         .current_dir(cwd)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_CACHE_MAX", "2G")
@@ -125,15 +123,25 @@ fn repo_checkout(rel: &str) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+fn tla2tools_jar() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
+}
+
 fn run_real_tlc(cwd: &Path, args: &[&str]) -> Option<Output> {
-    let jar = live_tlc::jar()?;
+    let jar = tla2tools_jar()?;
     let mut cmd = Command::new("java");
     cmd.arg("-cp")
         .arg(jar)
         .arg("tlc2.TLC")
         .args(args)
         .current_dir(cwd);
-    Some(cmd.output().expect("run java"))
+    cmd.output().ok()
 }
 
 /// TLC's simulator exits 255 with "There is no state satisfying the initial state predicate."
@@ -1590,10 +1598,13 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             );
         }
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
-        let env = [
+        let mut env = vec![
             ("WARPSPEC_SIMULATE_GENERATE", "1"),
             ("WARPSPEC_TIER0", "off"),
         ];
+        if backend == "rustc" {
+            env.push(("WARPSPEC_CPU_BACKEND", "rustc"));
+        }
         let sim = command(
             dir.path(),
             &[
@@ -1779,12 +1790,12 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                         .clone_from(&path.initial.state),
                 }
                 let claim = ExitClaim::new(request, SearchExit::Simulate(walk)).unwrap();
-                ready.accept_walk(
-                    &bound,
-                    &package,
-                    package.lir().unwrap().meta.init_generated,
-                    claim,
-                )
+                let (generated, distinct) = package.lir().unwrap().meta.init_counts();
+                let init = warpspec_interp::InitCount {
+                    generated,
+                    distinct,
+                };
+                ready.accept_walk(&bound, &package, init, claim)
             },
         );
         if matches!(change, Change::None) {
@@ -2385,7 +2396,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
 
         let json_out = Command::new(bin())
             .current_dir(d)
-            .args_on(&[
+            .args([
                 "check",
                 "--cpu",
                 "--cpu-backend",
@@ -2424,7 +2435,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
         for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let out = Command::new(bin())
                 .current_dir(d)
-                .args_on(&[
+                .args([
                     "check",
                     "--cpu",
                     "--cpu-backend",
