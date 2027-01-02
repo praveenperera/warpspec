@@ -1,0 +1,1011 @@
+//! Operators on a value whose kind is known only while the check runs. An operator that needs a
+//! Boolean, a set, a sequence, a record or a function once refused to compile where the static
+//! sort was not exactly the one it expected, so a forced compiled search, and every `--compact`
+//! or `--spill` one, stopped without an answer. Each answer here is TLC's (tla2tools.jar,
+//! `-workers 1`): its exit, totals and trace
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::evaluation_order::{Answer, assert_answer};
+use crate::gen_error_class::check_every_mode;
+use crate::harness::AUTO_COLD;
+use crate::support::{check, check_modes, write_spec};
+
+/// A module's body and the lines of its cfg past INIT, NEXT and CHECK_DEADLOCK
+struct Case {
+    body: &'static str,
+    cfg: &'static str,
+    want: Want,
+}
+
+/// How TLC ends, with its distinct states, generated states and depth
+enum Want {
+    Passes((u64, u64, u64)),
+    /// Exit 12 for the invariant, each state of the trace by what TLC prints for its variables
+    Violates(&'static str, (u64, u64, u64), &'static [&'static str]),
+    /// An error evaluating the invariant
+    Fails(i32, &'static str, (u64, u64, u64), &'static [&'static str]),
+    /// An error computing the initial states or a successor, by the report's kind
+    Stops(i32, &'static str, (u64, u64, u64), &'static [&'static str]),
+}
+
+/// Requires TLC's whole answer on the interpreter, the default backend and the JIT under every
+/// storage
+fn agrees(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        for backend in ["interp", AUTO_COLD] {
+            let (spec, conf) = write_spec(dir, "M", tla, cfg);
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_case(backend, code, &v);
+        }
+        for (at, (code, v)) in check_modes(tla, cfg, &[], "jit") {
+            // a table of fingerprints alone refuses a VIEW
+            if at.ends_with("exact") || !cfg.contains("VIEW") {
+                assert_case(&format!("jit {at}"), code, &v);
+            }
+        }
+    });
+}
+
+/// Requires it of the interpreter and the default backend
+fn agrees_by_default(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        for backend in ["interp", AUTO_COLD] {
+            let (spec, conf) = write_spec(dir, "M", tla, cfg);
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_case(backend, code, &v);
+        }
+    });
+}
+
+/// Requires it of both compiled backends too, which takes a compile by `rustc` for each storage
+fn agrees_everywhere(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        check_every_mode(dir, "M", tla, cfg, assert_case);
+    });
+}
+
+type Assert<'a> = &'a mut dyn FnMut(&str, Option<i32>, &Value);
+
+fn agrees_on(case: Case, run: impl FnOnce(&Path, &str, &str, Assert<'_>)) {
+    let states = |trace: &[&str]| -> Vec<Value> {
+        (trace.iter())
+            .map(|s| serde_json::from_str(s).expect("a state"))
+            .collect()
+    };
+    let (trace, want);
+    let want = match case.want {
+        Want::Passes(totals) => Answer::passed(totals),
+        Want::Violates(name, totals, steps) => {
+            trace = states(steps);
+            want = Answer::violated(name, totals, &trace);
+            want
+        }
+        Want::Fails(exit, name, totals, steps) => {
+            trace = states(steps);
+            want = Answer::invariant_error(exit, name, totals, &trace);
+            want
+        }
+        Want::Stops(exit, kind, totals, steps) => {
+            trace = states(steps);
+            want = Answer::error(exit, kind, totals, &trace);
+            want
+        }
+    };
+    let extends = match case.body.starts_with("EXTENDS") {
+        true => "",
+        false => "EXTENDS Integers, Sequences, FiniteSets, TLC\n",
+    };
+    let tla = format!("---- MODULE M ----\n{extends}{}\n====\n", case.body);
+    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{}\n", case.cfg);
+    let dir = tempfile::tempdir().expect("temp dir");
+    run(dir.path(), &tla, &cfg, &mut |at, code, v| {
+        assert_answer(at, code, v, &want);
+    });
+}
+
+crate::support::case_tests! {
+    /// TLC tests the value an invariant gave, and fails on one that is no Boolean
+    an_invariant_that_is_no_boolean, agrees;
+    one_arm => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == IF x = 2 THEN 5 ELSE TRUE"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    always => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == x + 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"x":"0"}"#]),
+    },
+    a_set => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == IF x = 1 THEN {} ELSE x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    later_invariant => Case {
+        body: r#"VARIABLE x
+Init == x = TRUE
+Next == x' = FALSE \/ x' = 3
+A == TRUE
+Inv == x = x /\ A
+B == x"#,
+        cfg: "INVARIANTS A Inv B",
+        want: Want::Violates("B", (2, 2, 2), &[r#"{"x":"TRUE"}"#, r#"{"x":"FALSE"}"#]),
+    },
+    state_part => Case {
+        body: r#"VARIABLE x
+Init == x = <<TRUE>>
+Next == x' \in {<<3>>, <<TRUE, 1>>}
+Inv == x[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 2, 2), &[r#"{"x":"<<TRUE>>"}"#, r#"{"x":"<<3>>"}"#]),
+    },
+    first_conjunct => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == (IF x = 1 THEN 7 ELSE TRUE) /\ (x < 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLE x
+Init == x \in [P -> {0}]
+Next == \E p \in P: x' = [x EXCEPT ![p] = 1]
+S == Permutations(P)
+Inv == IF \A p \in P : x[p] = 1 THEN x ELSE TRUE"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S\nINVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 5, 3), &[r#"{"x":"(a :> 0 @@ b :> 0)"}"#, r#"{"x":"(a :> 1 @@ b :> 0)"}"#, r#"{"x":"(a :> 1 @@ b :> 1)"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC asks that a bound is a set before it evaluates the next one. The loop over the
+    /// members once raised the error without saying it was TLC's
+    a_bound_that_is_no_set, agrees;
+    exists_order => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == \E i \in (IF x = 1 THEN x ELSE {1}), j \in (IF x = 1 THEN <<1>>[2] ELSE {1}) : x' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    exists_reordered => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == \E j \in (IF x = 1 THEN <<1>>[2] ELSE {1}), i \in (IF x = 1 THEN x ELSE {1}) : x' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    assigned_in => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x' \in (IF x = 1 THEN <<1>> ELSE {1}) \/ x' = 7"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    state_part => Case {
+        body: r#"VARIABLE x
+Init == x = <<0, {1}>>
+Next == \E i \in x[2] : x' = IF i = 2 THEN <<1, 1>> ELSE <<1, {2}>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 3), &[r#"{"x":"<<0, {1}>>"}"#, r#"{"x":"<<1, {2}>>"}"#, r#"{"x":"<<1, 1>>"}"#]),
+    },
+    past_an_empty_bound => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == \A i \in {}, j \in (IF x = 1 THEN 1 ELSE {1}) : i = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    filter => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == {i \in (IF x = 2 THEN "a" ELSE {1}) : i = 1} = {1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    map => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == {i + 1 : i \in (IF x = 2 THEN [a |-> 1] ELSE {1})} = {2}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    choose => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == (CHOOSE i \in (IF x = 2 THEN x ELSE {1}) : TRUE) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    constructor => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == [i \in (IF x = 2 THEN x ELSE {1}) |-> 0] = <<0>>"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    function_set_domain => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == Cardinality([(IF x = 1 THEN 1 ELSE {1}) -> {1}]) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    function_set_range => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == [1..1 -> (IF x = 1 THEN 1 ELSE {1})] = {<<1>>}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// One case of each rule on the `rustc` runner too
+    both_compiled_backends, agrees_everywhere;
+    bound_that_is_no_set => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == \E i \in (IF x = 1 THEN x ELSE {1}), j \in (IF x = 1 THEN <<1>>[2] ELSE {1}) : x' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC reads a function on `1..n`, and the empty one, as a sequence. It fails on any other function,
+    /// on a record and, but for `Len`, `Tail`, `SubSeq` and `\o`, on a string
+    an_operand_read_as_a_sequence, agrees;
+    len => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{}, {1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = Len([i \in d |-> 7])"#,
+        cfg: "",
+        want: Want::Passes((5, 7, 2)),
+    },
+    len_of_a_hole => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {2}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = Len([i \in d |-> 7])"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"d":"{2}","x":"0"}"#]),
+    },
+    len_of_a_kind => Case {
+        body: r#"VARIABLES r, x
+Init == r \in {1, 2} /\ x = 0
+Next == UNCHANGED r /\ x' = IF x = 0 THEN 1 ELSE Len(r)"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (4, 4, 2), &[r#"{"r":"1","x":"0"}"#, r#"{"r":"1","x":"1"}"#]),
+    },
+    head_of_none => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {}} /\ x = 0
+Next == UNCHANGED d /\ x' = Head([i \in d |-> i + 3])"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"d":"{}","x":"0"}"#]),
+    },
+    tail => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = <<>>
+Next == UNCHANGED d /\ x' = Tail([i \in d |-> i + 3])"#,
+        cfg: "",
+        want: Want::Passes((3, 5, 2)),
+    },
+    append_to_a_string => Case {
+        body: r#"VARIABLES s, x
+Init == s \in {"ab", "c"} /\ x = 0
+Next == UNCHANGED s /\ x' = Append(s, 1)"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"s":"\"ab\"","x":"0"}"#]),
+    },
+    concat => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}, {}} /\ x = <<>>
+Next == UNCHANGED d /\ Len(x) < 4 /\ x' = [i \in d |-> i + 3] \o x"#,
+        cfg: "",
+        want: Want::Passes((9, 10, 5)),
+    },
+    sub_seq => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1, 2, 3}, {1, 2}} /\ x = <<>>
+Next == UNCHANGED d /\ x' = SubSeq([i \in d |-> i + 3], 2, 3)"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"d":"{1, 2}","x":"<<>>"}"#]),
+    },
+    select => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1, 2, 3}, {1, 2}} /\ x = <<>>
+Next == UNCHANGED d /\ x' = SelectSeq([i \in d |-> i + 3], LAMBDA v : v # 5)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    select_of_a_hole => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1, 2, 3}, {1, 3}} /\ x = <<>>
+Next == UNCHANGED d /\ x' = SelectSeq([i \in d |-> i + 3], LAMBDA v : v # 5)"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"d":"{1, 3}","x":"<<>>"}"#]),
+    },
+    string_keys => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{"a"}, {}} /\ x = 0
+Next == UNCHANGED d /\ x' = Len([i \in d |-> 1])"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 3, 1), &[r#"{"d":"{\"a\"}","x":"0"}"#]),
+    },
+    in_seq => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x < 3 /\ x' = x + 1
+Inv == [i \in d |-> x] \in Seq(0..1)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (5, 5, 3), &[r#"{"d":"{1}","x":"0"}"#, r#"{"d":"{1}","x":"1"}"#, r#"{"d":"{1}","x":"2"}"#]),
+    },
+    in_a_record => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = [q |-> <<>>]
+Next == UNCHANGED d /\ x' = [q |-> [i \in d |-> Len(x.q)]]
+Inv == x \in [q : Seq(0..1)]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (6, 6, 3), &[r#"{"d":"{1, 2}","x":"[q |-> <<>>]"}"#, r#"{"d":"{1, 2}","x":"[q |-> <<0, 0>>]"}"#, r#"{"d":"{1, 2}","x":"[q |-> <<2, 2>>]"}"#]),
+    },
+    tail_of_two_kinds => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1, 2}, {1, 2, 3}} /\ x = <<>>
+Next == UNCHANGED d /\ x' = Tail([i \in d |-> IF i = 2 THEN {i} ELSE i])"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    under_a_view => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = x + 1
+V == <<Len([i \in d |-> 1]), x>>"#,
+        cfg: "VIEW V",
+        want: Want::Passes((6, 6, 3)),
+    },
+    under_symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLES d, x
+Init == d \in {{1, 2}, {1, 2, 3}} /\ x = <<>>
+Next == UNCHANGED d /\ \E p \in P : x' = Append([i \in d |-> p], p)
+S == Permutations(P)"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S",
+        want: Want::Passes((4, 10, 2)),
+    },
+    fold => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldLeft(LAMBDA a, b : a + b, 0, [i \in d |-> i + 1])"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    fold_of_a_hole => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {{1}, {1, 3}} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldLeft(LAMBDA a, b : a + b, 0, [i \in d |-> i + 1])"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"d":"{1, 3}","x":"0"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC finds a function on `1..n` in a product of `n` factors by its parts, and any other on
+    /// integers outside. It fails on one with a key that is no integer
+    a_function_in_a_product, agrees;
+    by_its_parts => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}, {}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = IF [i \in d |-> i] \in Nat \X {2, 3} THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Passes((6, 7, 2)),
+    },
+    a_string_key => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{"a"}, {}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = IF [i \in d |-> i] \in Nat \X {2, 3} THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"d":"{\"a\"}","x":"0"}"#]),
+    },
+    integer_keys => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{2, 3}, {0}, {1, 2, 3}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = IF [i \in d |-> i] \in Nat \X {2, 3} THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 2)),
+    },
+    in_a_tuple => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1, 2}} /\ x = 0
+Next == d' = {1} \cup d /\ x < 2 /\ x' = IF <<[i \in d |-> i], 1>> \in (Nat \X {2, 3}) \X Nat THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_part_of_another_kind => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = IF [i \in d |-> IF i = 1 THEN "a" ELSE 2] \in Nat \X {2, 3} THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"d":"{1, 2}","x":"0"}"#]),
+    },
+    in_a_set => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = IF {[i \in d |-> i]} \subseteq Nat \X {2, 3} THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Passes((4, 5, 2)),
+    },
+    a_value_of_two_kinds => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = 0
+Next == UNCHANGED d /\ x < 2 /\ x' = IF (IF x = 0 THEN [i \in d |-> i] ELSE "s") \in Nat \X {2, 3} THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (4, 4, 2), &[r#"{"d":"{1, 2}","x":"0"}"#, r#"{"d":"{1, 2}","x":"1"}"#]),
+    },
+    in_a_record => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{1}, {1, 2}} /\ x = [k |-> <<1, 2>>]
+Next == UNCHANGED d /\ x' = [k |-> [i \in d |-> i]]
+Inv == x \in [k : {1} \X {2}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (3, 3, 2), &[r#"{"d":"{1}","x":"[k |-> <<1, 2>>]"}"#, r#"{"d":"{1}","x":"[k |-> <<1>>]"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// A key known only while the check runs reads or updates whichever record the value is, and an
+    /// update of a field that record lacks leaves it as it is
+    a_record_field_a_run_chooses, agrees;
+    read => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"f", "g", "h"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2]} /\ x[key] < 9"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (5, 5, 2), &[r#"{"key":"\"g\"","x":"[f |-> 0]"}"#]),
+    },
+    parts_of_two_kinds => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f"}
+Next == key' \in {"f", "g", "h"} /\ x' \in {[f |-> 1], [g |-> 0, h |-> <<2>>]} /\ x[key] = x[key]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (8, 8, 2), &[r#"{"key":"\"g\"","x":"[f |-> 0]"}"#]),
+    },
+    update_by_name => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2], [x EXCEPT !["h"] = 7], [x EXCEPT !.g = 4]}"#,
+        cfg: "",
+        want: Want::Passes((12, 42, 4)),
+    },
+    through_a_constructor => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f", "z"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2], [k \in DOMAIN x \cup {key} |-> IF k \in DOMAIN x THEN x[k] ELSE 6]}"#,
+        cfg: "",
+        want: Want::Passes((15, 46, 3)),
+    },
+    under_a_view => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2], [x EXCEPT ![key] = 6]}
+V == <<x, key = "f">>
+Inv == x[CHOOSE k \in DOMAIN x : TRUE] < 6"#,
+        cfg: "VIEW V\nINVARIANT Inv",
+        want: Want::Violates("Inv", (4, 4, 2), &[r#"{"key":"\"f\"","x":"[f |-> 0]"}"#, r#"{"key":"\"f\"","x":"[f |-> 6]"}"#]),
+    },
+    under_symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLES x, key
+Init == x = [f |-> {}] /\ key \in {"g", "f"}
+Next == UNCHANGED key /\ x' \in {[f |-> p] : p \in P} \cup {[g |-> p, h |-> {p}] : p \in P} \cup {[x EXCEPT ![key] = p] : p \in P}
+S == Permutations(P)"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S",
+        want: Want::Passes((7, 33, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC keeps a function, record set, function set or product over a non-set unbuilt, and fails only
+    /// where something lists it, after it counted the successor. `DOMAIN` of such a function lists nothing.
+    /// Where TLC then ends with a `RuntimeException` (exit 1), the answer is the evaluation error it holds
+    a_value_tlc_leaves_lazy, agrees_by_default;
+    function => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [p \in g |-> 1]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    in_a_tuple => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE <<[p \in g |-> 1]>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    domain => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE DOMAIN [p \in g |-> 1]"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    two_bounds => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [p \in g, q \in {1} |-> 1]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    product => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE g \X g"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    records => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [a : g]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    functions => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [g -> g]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    applied => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [p \in g |-> 1][1]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    mapped => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE {p + 1 : p \in g}"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// A function may take a tuple apart in one bound and not in another, in any order
+    a_tuple_bound_beside_another, agrees;
+    pair_first_member => Case {
+        body: r#"VARIABLE d
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}}
+Next == UNCHANGED d
+Inv == /\ DOMAIN [z \in {0}, <<x, y>> \in d |-> x + y + z] = {<<0, e>> : e \in d}
+       /\ [z \in {0}, <<x, y>> \in d |-> x + y + z][<<0, <<1, 2>>>>] = 3"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    stored => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    longer_tuple => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2, 3>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    two_tuples => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, <<p, q>> \in {<<8, 9>>}, z \in {5} |-> <<a, z, q>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    in_a_record => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [f |-> [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>]][IF x = 0 THEN "f" ELSE "f"][<<<<3, 4>>, 5>>]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"d":"{<<1, 2>>}","x":"0"}"#]),
+    },
+    empty => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {1} |-> a]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    updated => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [[<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>] EXCEPT ![<<<<3, 4>>, 6>>] = <<0, 0>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    missing_key => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>][<<<<3, 4>>, 6>>]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"d":"{<<1, 2>>}","x":"0"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// The members of a set of functions come from the domain and range of the run, in the order TLC
+    /// lists them
+    functions_over_sets_a_run_decides, agrees;
+    count => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {} /\ x = 0
+Next == \E k \in SUBSET {1, 2, 3} : ks' = k /\ x' = Cardinality([ks -> ks])"#,
+        cfg: "",
+        want: Want::Passes((25, 201, 3)),
+    },
+    many_ranges => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {} /\ x = {}
+Next == \E k \in SUBSET {1, 2} : ks' = k /\ x' = [1..Cardinality(ks) -> {<<y, 3>> : y \in ks} \cup k]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (6, 10, 3), &[r#"{"ks":"{}","x":"{}"}"#, r#"{"ks":"{1}","x":"{<<>>}"}"#]),
+    },
+    chosen => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {1, 2} /\ x = <<1, 2>>
+Next == \E k \in {{1, 3}, {2, 4}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> ks] : f[1] # f[2]"#,
+        cfg: "",
+        want: Want::Passes((13, 40, 3)),
+    },
+    none_to_choose => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {1, 2} /\ x = 0
+Next == \E k \in {{1, 3}, {2}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> ks] : f[1] # f[2]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (4, 4, 2), &[r#"{"ks":"{1, 2}","x":"0"}"#, r#"{"ks":"{2}","x":"<<1, 2>>"}"#]),
+    },
+    no_order_kept => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {1, 2} /\ x = <<1, 1>>
+Next == \E k \in {{1, 3}, {2}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> ks] : f[1] # f[2]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (4, 4, 2), &[r#"{"ks":"{1, 2}","x":"<<1, 1>>"}"#, r#"{"ks":"{2}","x":"<<1, 2>>"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC lists a powerset or a set of functions to compare it with the domain of a function
+    a_function_set_over_a_lazy_domain, agrees;
+    powerset => Case {
+        body: r#"VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' \in {Append(q, [s \in SUBSET {1, 2} |-> Len(q)]), Append(q, [s \in SUBSET {1} |-> 0])}
+Inv == \A i \in DOMAIN q : q[i] \in [SUBSET {1, 2} -> {0}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (2, 2, 2), &[r#"{"q":"<<>>"}"#, r#"{"q":"<<({} :> 0 @@ {1} :> 0)>>"}"#]),
+    },
+    functions => Case {
+        body: r#"VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' \in {Append(q, [s \in [{"a", "b"} -> {1, 2}] |-> s.a]), Append(q, [s \in [{"a"} -> {1}] |-> 0])}
+Inv == \A i \in DOMAIN q : q[i] \in [[{"a", "b"} -> {1, 2}] -> {1, 2}] \cup [[{"a"} -> {1}] -> {0}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((7, 7, 3)),
+    },
+    under_symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ \E p \in P : q' = Append(q, [s \in SUBSET P |-> p \in s])
+Inv == \A i \in DOMAIN q : q[i] \in [SUBSET P -> BOOLEAN] /\ q[i] \notin [SUBSET {} -> BOOLEAN]
+S == Permutations(P)"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S\nINVARIANT Inv",
+        want: Want::Passes((4, 5, 3)),
+    },
+    nested => Case {
+        body: r#"VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' = Append(q, [s \in SUBSET (SUBSET {1}) |-> Len(q)])
+Inv == \A i \in DOMAIN q : q[i] \in [SUBSET (SUBSET {1}) -> {0}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (3, 3, 3), &[r#"{"q":"<<>>"}"#, r#"{"q":"<<({} :> 0 @@ {{}} :> 0 @@ {{1}} :> 0 @@ {{}, {1}} :> 0)>>"}"#, r#"{"q":"<<({} :> 0 @@ {{}} :> 0 @@ {{1}} :> 0 @@ {{}, {1}} :> 0), ({} :> 1 @@ {{}} :> 1 @@ {{1}} :> 1 @@ {{}, {1}} :> 1)>>"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// The set map of a body that gives no value for any member is empty until the domain has one
+    a_set_map_whose_body_always_fails, agrees;
+    over_no_member => Case {
+        body: r#"VARIABLES g, x
+Init == g = {} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = {p + 1 : p \in g}"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    over_a_filter => Case {
+        body: r#"VARIABLES g, x
+Init == g = {} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = {p.a : p \in {q \in g : q[1]}}"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    over_a_member_a_run_adds => Case {
+        body: r#"VARIABLES g, x
+Init == g = {} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = {p + 1 : p \in (IF x = 1 THEN {TRUE} ELSE {})}"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{}","x":"0"}"#, r#"{"g":"{}","x":"1"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// A set that only ever holds no members, listed, filtered and stored again. Nothing says what kind
+    /// a member would have
+    a_set_of_members_no_value_has, agrees;
+    a_filtered_product => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {p \in y \X y : FALSE}
+Inv == x \in {0, 1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_filtered_powerset => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {s \in SUBSET y : FALSE}
+Inv == x \in {0, 1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_filtered_powerset_by_its_members => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {s \in SUBSET y : s # {}}
+Inv == x \in {0, 1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_map_to_tuples => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {<<p, x>> : p \in y}"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    inside_a_sequence => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = <<{}>>
+Next == x' = 1 - x /\ y' = <<{p \in y[1] \X {x} : TRUE}>>"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    inside_a_record => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = [a |-> {}]
+Next == x' = 1 - x /\ y' = [y EXCEPT !.a = {p \in [f : @, g : @] : TRUE}]"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+}
+
+crate::support::case_tests! {
+    /// A fold whose accumulator grows on one side each round, over a sequence whose length a run
+    /// decides
+    a_fold_whose_bound_grows_by_turns, agrees;
+    a_difference => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<1, 4, 9>>} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : a - b, d, 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    a_difference_over_a_function => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {{1, 2}, {1, 2, 3}} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : a - b, [i \in d |-> i], 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    swapped_operands => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : b - a, d, 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    inside_a_sequence => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = <<0>>
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : <<a - b[1]>>, d, <<0>>)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    inside_a_record => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = [n |-> 0, m |-> 0]
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : [n |-> a - b.m, m |-> b.n - a], d, [n |-> 0, m |-> 0])"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    over_a_set => Case {
+        body: r#"EXTENDS Integers, FiniteSets, FiniteSetsExt
+VARIABLES d, x
+Init == d \in {{1, 4}, {1, 4, 9}} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldSet(LAMBDA a, b : 10 - (a + b), 0, d)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    a_difference_either_way => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : IF b > 0 THEN a - b ELSE b - a, d, 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+}
+
+crate::support::case_tests! {
+    /// An argument that reads or assigns a next state by a name: a parameter, a definition, a local one
+    /// or the operator an instance was given. The layout has to see what it assigns
+    an_argument_that_names_a_next_state, agrees;
+    through_an_instance => Case {
+        body: r#"CONSTANTS H, NB, NH, Calc(_,_)
+VARIABLES hf, last
+---- MODULE Inner ----
+CONSTANT Calc(_,_)
+VARIABLE last
+Go == last = 0 /\ Calc([t |-> "g"], last')
+====
+I == INSTANCE Inner
+CalcI(b, n) == LET h == CHOOSE h \in H : hf[h] = NB IN n = h /\ hf' = [hf EXCEPT ![h] = b]
+Init == hf = [h \in H |-> NB] /\ last = 0
+Next == I!Go"#,
+        cfg: "CONSTANTS H = {1, 2}\nCalc <- CalcI\nNB = NB\nNH = NH",
+        want: Want::Passes((2, 2, 2)),
+    },
+    an_action_by_its_name => Case {
+        body: r#"VARIABLES hf, last
+Go == hf' = [hf EXCEPT ![1] = [t |-> "g"]]
+Wrap(A) == last = 0 /\ last' = 1 /\ A
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(Go)"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    an_operator_and_a_primed_name => Case {
+        body: r#"VARIABLES hf, last
+Go(n) == hf' = [hf EXCEPT ![1] = [t |-> "g", s |-> n]]
+Wrap(A(_), n) == n = 7 /\ last = 0 /\ A(n)
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(Go, last')"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_condition_on_a_passed_name => Case {
+        body: r#"VARIABLES hf, last
+Go(n, c) == n = 1 /\ c /\ hf' = [hf EXCEPT ![n] = [t |-> "g", s |-> n]]
+Wrap(n) == last = 0 /\ Go(n, n + 1 > 1)
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(last')"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_set_over_a_passed_name => Case {
+        body: r#"VARIABLES hf, last
+Go(n, c) == n = 1 /\ c = {1} /\ hf' = [hf EXCEPT ![n] = [t |-> "g", s |-> c]]
+Wrap(n) == last = 0 /\ Go(n, {m \in 1..3 : m = n})
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(last')"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_passed_variable => Case {
+        body: r#"VARIABLES hf, last
+Put(h, v) == h' = v
+Wrap(h, v) == Put(h, v)
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == last = 0 /\ Wrap(last, 1) /\ Wrap(hf, [h \in {1, 2} |-> [s |-> h]])"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_local_action => Case {
+        body: r#"VARIABLES hf, last
+Wrap(A) == last = 0 /\ last' = 1 /\ A
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == LET Go(n) == hf' = [hf EXCEPT ![1] = [t |-> n]]
+            G == Go("g")
+            H(n) == G
+        IN Wrap(H(1))"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_recursive_action => Case {
+        body: r#"VARIABLES hf, last
+RECURSIVE Put(_, _)
+Put(n, c) == IF n = 0 THEN hf' = [hf EXCEPT ![1] = [t |-> c]] ELSE Put(n - 1, c)
+Wrap(A) == last = 0 /\ last' = 1 /\ A
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(Put(2, {last'}))"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+}
+
+crate::support::case_tests! {
+    /// IsFiniteSet of TLC's infinite sets, of a set held whole and of a value that is no set
+    is_finite_set_of_any_kind, agrees;
+    of_nat => Case {
+        body: "VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet(Nat) THEN 1 ELSE 2",
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    of_named_infinite_sets => Case {
+        body: r#"VARIABLE x
+S == Int
+Init == x = 0
+Next == x' = IF IsFiniteSet(S) \/ IsFiniteSet(STRING) THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    of_an_integer => Case {
+        body: r#"VARIABLES x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == x = 0 \/ IsFiniteSet(x)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    of_sets_of_two_kinds => Case {
+        body: r#"VARIABLES v, x
+Init == v = <<{1}>> /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ (v' = <<{1}>> \/ v' = <<{"a"}>>)
+Inv == \A i \in DOMAIN v : IsFiniteSet(v[i]) /\ IsFiniteSet(SUBSET v[i])"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    of_a_boolean => Case {
+        body: r#"VARIABLES x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == x = 0 \/ IsFiniteSet(x = 1)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}

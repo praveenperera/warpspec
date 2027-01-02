@@ -7,6 +7,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{self, CanonValue, Node};
 
 use super::super::env::{Bound, Callable, Env, lookup};
+use super::super::operand::Reads;
 use super::super::value::{Demand, may_be_model, mixed};
 use super::super::varying::varies;
 use super::super::{
@@ -897,19 +898,8 @@ impl<'a> Spec<'a> {
                 if sort == Sort::Model {
                     return self.no_member(&x, id);
                 }
-                if matches!(sort, Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_)) {
-                    return self.fail(
-                        FaultCause::ModuleError,
-                        "Expected a sequence in Seq membership".into(),
-                        id,
-                    );
-                }
-                if !matches!(sort, Sort::Seq(_) | Sort::Tuple(_)) {
-                    return unsupported(
-                        DeclineRule::OperandSort,
-                        "a Seq membership test on a value without a sequence sort",
-                    );
-                }
+                // the test of a sort that is a sequence's has nothing to check
+                let _ = self.sequence_len(&x, Reads::Tuple, "Seq membership", id)?;
                 let domain = self.domain(x.clone(), id)?;
                 let (bound, i) = self.bound(Domain::Set(domain));
                 let plan = IterPlan {
@@ -968,6 +958,9 @@ impl<'a> Spec<'a> {
                     // an interval equals the enumeration of its members
                     SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
                     SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
+                    lazy @ (SetVal::Subset(_) | SetVal::FuncSet(..)) => {
+                        self.listed_domain(&x, lazy, id)?
+                    }
                     SetVal::Opaque
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
@@ -975,8 +968,6 @@ impl<'a> Spec<'a> {
                     | SetVal::Int
                     | SetVal::Strings
                     | SetVal::Sequences(_)
-                    | SetVal::Subset(_)
-                    | SetVal::FuncSet(..)
                     | SetVal::Union(_)
                     | SetVal::Either { .. }
                     | SetVal::Intersect(..)
@@ -1183,55 +1174,46 @@ impl<'a> Spec<'a> {
                     if xs.len() != factors.len() {
                         return Ok(self.bool(false));
                     }
-                    let mut acc = self.bool(true);
-                    for (i, f) in factors.iter().enumerate() {
-                        acc = self.short(true, acc, |s| {
-                            let k = CoreVal::Static(s.tree.int(i as i32 + 1));
-                            let elem = s.apply(x.clone(), k, id)?;
-                            s.member(elem, f, FuncKind::Unknown, st, id)
-                        })?;
-                    }
-                    Ok(acc)
+                    self.parts_in(&x, factors, st, id)
                 }
                 (CoreVal::Dynamic(..), Sort::Seq(_)) => {
                     let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, x.clone()), Sort::Int);
                     let want = CoreVal::Static(self.tree.int(factors.len() as i32));
                     let same = self.eq(len, want, id)?;
-                    self.short(true, same, |s| {
-                        let mut acc = s.bool(true);
-                        for (i, f) in factors.iter().enumerate() {
-                            acc = s.short(true, acc, |s| {
-                                let k = CoreVal::Static(s.tree.int(i as i32 + 1));
-                                let elem = s.apply(x.clone(), k, id)?;
-                                s.member(elem, f, FuncKind::Unknown, st, id)
-                            })?;
-                        }
-                        Ok(acc)
-                    })
+                    self.short(true, same, |s| s.parts_in(&x, factors, st, id))
                 }
-                (CoreVal::Dynamic(..), Sort::Symbol) => unsupported(
-                    DeclineRule::VaryingShape,
-                    "a product membership of a value of varying shape",
-                ),
                 (CoreVal::Dynamic(..), Sort::Model) => self.no_member(&x, id),
-                (CoreVal::Dynamic(..), Sort::Dynamic) if self.has_arena() => {
+                (CoreVal::Dynamic(..), Sort::Dynamic | Sort::Symbol) => {
                     // Len accepts strings. The product test rejects them and
                     // distinguishes non-tuple functions from model values
-                    let mut acc =
-                        self.on_arena(ArenaOp::ProductArity(factors.len()), [x.clone()], id)?;
-                    for (i, f) in factors.iter().enumerate() {
-                        let at = self.int(i + 1)?;
-                        acc = self.short(true, acc, |s| {
-                            let part = s.apply(x.clone(), at, id)?;
-                            s.member(part, f, FuncKind::Unknown, st, id)
-                        })?;
-                    }
-                    Ok(acc)
+                    let arity = ArenaOp::ProductArity(factors.len());
+                    let tuple = self.on_arena(arity, [x.clone()], id)?;
+                    self.short(true, tuple, |s| s.parts_in(&x, factors, st, id))
                 }
-                (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => unsupported(
-                    DeclineRule::RuntimeOperand,
-                    "membership of a function or dynamic value in a Cartesian product",
-                ),
+                (CoreVal::Dynamic(..), Sort::Function { dom, .. }) => {
+                    let keys = self.domain(x.clone(), id)?;
+                    if *dom != Sort::Int {
+                        // the empty function is a tuple of no parts
+                        let n = self.cardinality(keys, id)?;
+                        let none = self.int(0)?;
+                        let empty = self.eq(n, none, id)?;
+                        let label = "Attempted to check if a non-tuple is in a Cartesian product";
+                        self.check(empty, FaultCause::EvalError, label.into(), id)?;
+                        return Ok(self.bool(false));
+                    }
+                    let places = (1..=factors.len())
+                        .map(|i| i32::try_from(i).map(|i| self.tree.int(i)))
+                        .collect::<Result<Vec<_>, _>>();
+                    let Ok(places) = places else {
+                        return unsupported(
+                            DeclineRule::LoweringCapacityLimit,
+                            "a product past 32-bit indices",
+                        );
+                    };
+                    let places = self.op(self.tree.set(places), id)?;
+                    let tuple = self.eq(keys, CoreVal::Static(places), id)?;
+                    self.short(true, tuple, |s| s.parts_in(&x, factors, st, id))
+                }
                 (
                     CoreVal::Dynamic(..),
                     Sort::Bottom
@@ -1258,6 +1240,26 @@ impl<'a> Spec<'a> {
                 })
             }
         }
+    }
+
+    /// Whether each part of the tuple `x`, which has one for each of `factors`, is in its factor,
+    /// tested in order up to one that is not
+    fn parts_in(
+        &mut self,
+        x: &CoreVal,
+        factors: &[SetVal<'a>],
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let mut acc = self.bool(true);
+        for (i, f) in factors.iter().enumerate() {
+            let at = self.int(i + 1)?;
+            acc = self.short(true, acc, |s| {
+                let part = s.apply(x.clone(), at, id)?;
+                s.member(part, f, FuncKind::Unknown, st, id)
+            })?;
+        }
+        Ok(acc)
     }
 
     /// Whether every element of the sequence `x`, held whole, is in `base`

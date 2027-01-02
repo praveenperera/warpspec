@@ -55,12 +55,14 @@ pub(in crate::pipeline::specialize) enum BoundWalk {
     Joined(Vec<Domain>, Join),
 }
 
-/// How the parts of a member of a product or a record set make that member
+/// How the parts of a member of a product, a record set or a set of functions make that member
 #[derive(Clone)]
 pub(in crate::pipeline::specialize) enum Join {
     Tuple,
     /// The names of the fields, one for each part
     Record(Rc<[Name]>),
+    /// The keys of the function, one for each part
+    Function(Rc<[CanonValue]>),
 }
 
 /// The member one bound has in a loop's body
@@ -361,6 +363,9 @@ impl<'a> Spec<'a> {
             Join::Record(names) => {
                 let fields = names.iter().copied().zip(parts).collect();
                 self.make_record(fields, id)
+            }
+            Join::Function(keys) => {
+                self.make_function(keys.iter().cloned().zip(parts).collect(), id)
             }
         }
     }

@@ -216,7 +216,7 @@ impl<'a> Spec<'a> {
                 | Demand::Sorted
                 | Demand::SameKind
                 | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(..) => {
+                Demand::Truth(_) | Demand::Injectivity(..) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
@@ -240,8 +240,7 @@ impl<'a> Spec<'a> {
                 | Demand::Normalized
                 | Demand::Sorted
                 | Demand::SameKind
-                | Demand::Truth(_)
-                | Demand::Invariant,
+                | Demand::Truth(_),
                 Some(frame),
             ) => Some(frame),
         };

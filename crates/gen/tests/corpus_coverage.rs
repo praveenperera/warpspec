@@ -36,10 +36,7 @@ fn configured_processes_keep_a_listed_domain() {
 #[test]
 fn interval_replacements_and_typed_model_mismatches_fail_in_init() {
     on_checker_stack(|| {
-        for (binding, why) in [
-            ("q <- Ids", Decline::InitialEvaluation),
-            ("q = {Q_a}", Decline::Identity),
-        ] {
+        for binding in ["q <- Ids", "q = {Q_a}"] {
             let cfg = format!("CONSTANT {binding}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
             Case::new("Client", CLIENT, &cfg).declines(
                 End::InitError,

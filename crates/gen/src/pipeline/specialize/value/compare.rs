@@ -6,7 +6,7 @@ use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, CheckError, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
@@ -25,8 +25,6 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 /// A part of a lazy set: its value, and the expression and scope that gave it
 type Part<'a> = (CoreVal, &'a Expr, Env<'a>);
 
-/// TLC's error where no member of a `CHOOSE`'s set satisfies its predicate, the empty set
-/// included
 /// The most keys an update of a function is compared with another at one by one
 pub(super) const COMPARED_KEYS: usize = 16;
 
@@ -1063,7 +1061,8 @@ impl<'a> Spec<'a> {
                 let label = "A value that is no integer was used as an integer".to_owned();
                 Ok(self.of_kind(v, Sort::Int, (cause, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
+            CoreVal::Dynamic(_, Sort::Bottom) => self.no_value("an arithmetic operand", id),
+            CoreVal::Dynamic(_, Sort::Dynamic) => unsupported(
                 DeclineRule::VaryingShape,
                 "an arithmetic operand whose shape varies across states",
             ),

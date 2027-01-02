@@ -282,7 +282,7 @@ impl<'a> Spec<'a> {
 
     fn finite_form(&mut self, form: &SetForm<'a, Env<'a>>, st: &St) -> R<Told<'a, Finite>> {
         Ok(Told::Is(match form {
-            SetForm::Interval(..) => Finite::Yes,
+            SetForm::Interval { .. } => Finite::Yes,
             SetForm::Nat | SetForm::Int | SetForm::Strings => Finite::No,
             // TLC asks whether the elements are finite, and then whether there are none
             SetForm::Sequences(base) => {
@@ -549,8 +549,9 @@ impl<'a> Spec<'a> {
         if let SetForm::Nat | SetForm::Int | SetForm::Strings | SetForm::Sequences(_) = factor {
             return Ok(Some(false));
         }
-        if let SetForm::Interval(lo, hi, env) = factor {
-            let ends = self.or_declined(|s| Ok([s.value(lo, env, st)?, s.value(hi, env, st)?]))?;
+        if let SetForm::Interval { lo, hi, frames, .. } = factor {
+            let ends =
+                self.or_declined(|s| Ok([s.value(lo, frames, st)?, s.value(hi, frames, st)?]))?;
             return Ok(ends.and_then(|[lo, hi]| Some(static_int(&lo)? > static_int(&hi)?)));
         }
         if let SetForm::BigUnion { sets, frames, .. } = factor {

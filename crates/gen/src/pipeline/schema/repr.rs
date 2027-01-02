@@ -593,7 +593,11 @@ fn integers(
 fn orders_all(bounds: &Bounds, tree: &Tree) -> bool {
     match bounds {
         Bounds::FiniteDomain(vs) => tree.orders_all(vs),
-        Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => orders_all(elem, tree),
+        Bounds::SetCap { elem, .. } => orders_all(elem, tree),
+        Bounds::SeqLen { elem: slots, .. } | Bounds::Function { range: slots, .. } => {
+            let own = slots.own().unwrap_or_default();
+            orders_all(slots, tree) && own.iter().all(|b| orders_all(b, tree))
+        }
         Bounds::Tuple(parts) => parts.iter().all(|b| orders_all(b, tree)),
         Bounds::Record(fields) => fields.values().all(|b| orders_all(b, tree)),
         Bounds::Map { universe, range } => tree.orders_all(universe) && orders_all(range, tree),

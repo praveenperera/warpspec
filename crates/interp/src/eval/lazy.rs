@@ -691,6 +691,7 @@ impl<'p> Machine<'p> {
                 built @ ValueSource::Built(_) => built,
                 ValueSource::Unknown if self.may_choose_union(e, env, cx) => ValueSource::Unknown,
                 ValueSource::Unsourced
+                | ValueSource::Function
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown => known,

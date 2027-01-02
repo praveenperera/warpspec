@@ -9,6 +9,7 @@ use warpspec_value::canon::{Node, OpError, ops};
 use super::super::apply::Constructor as Lambda;
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Callable, Env};
+use super::super::operand::Reads;
 use super::super::varying::varies;
 use super::super::{
     Halt, R, Spec, St, decline, is_set, members, model_member, sorts, static_int, static_str,
@@ -503,55 +504,17 @@ impl<'a> Spec<'a> {
         // the binding is resolved even if the method never invokes the predicate
         let c = self.callable(test, env)?;
         let (body, outer, literal) = self.method_operand(c);
-        // it converts its operand to a tuple, which a string is not, before it asks the length
-        let error = "SelectSeq expected a sequence";
-        match &value {
-            CoreVal::Static(v) => match v.node() {
-                Node::Seq([]) => return Ok(value),
-                Node::Seq(_) => {}
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Unsorted(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => return self.fail(FaultCause::ModuleError, error.into(), id),
-            },
-            CoreVal::Dynamic(_, Sort::Symbol) => {
-                return self.fail(FaultCause::ModuleError, error.into(), id);
-            }
-            CoreVal::Dynamic(..) => {}
+        if matches!(&value, CoreVal::Static(v) if matches!(v.node(), Node::Seq([]))) {
+            return Ok(value);
         }
+        let len = self.sequence_len(&value, Reads::Tuple, "SelectSeq", id)?;
         if literal {
             return unsupported(
                 DeclineRule::UnprovenOperation,
                 "SelectSeq with a literal instead of an operator",
             );
         }
-        if !matches!(
-            sorts::of(&value),
-            Sort::Seq(_) | Sort::Tuple(_) | Sort::Dynamic
-        ) {
-            return unsupported(
-                DeclineRule::OperandSort,
-                "SelectSeq of a value whose sort is no sequence",
-            );
-        }
         let room = self.room(&value);
-        let len = match &value {
-            CoreVal::Dynamic(_, Sort::Dynamic) => {
-                let site = self.site(FaultCause::ModuleError, error.into(), id);
-                let tuple = CoreExpr::Arena {
-                    op: ArenaOp::TupleLen,
-                    held: self.functions,
-                    args: vec![value.clone()],
-                    site,
-                };
-                self.bind(tuple, Sort::Int)
-            }
-            CoreVal::Static(_) | CoreVal::Dynamic(..) => self.length(&value, id)?,
-        };
         let limit = self.vector_limit();
         self.sequence_walk(len, room, id, |s, i, acc| {
             let within = static_int(&i).is_some_and(|i| u64::try_from(i).is_ok_and(|i| i <= limit));

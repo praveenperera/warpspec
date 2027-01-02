@@ -90,39 +90,6 @@ impl<'a> Spec<'a> {
 
     // Booleans and conditionals
 
-    /// `v` as a Boolean invariant: declines known non-booleans and converts dynamic values with
-    /// an encoding trap so replay never sees an unclaimed `NotBoolean`
-    pub(super) fn invariant_boolean(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        match &v {
-            CoreVal::Static(_) if static_bool(&v).is_some() => Ok(v),
-            CoreVal::Dynamic(_, Sort::Bool) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
-                Ok(self.convert(v, &Sort::Bool, id))
-            }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
-                DeclineRule::VaryingShape,
-                "an invariant whose shape varies across states",
-            ),
-            CoreVal::Static(_)
-            | CoreVal::Dynamic(
-                _,
-                Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. },
-            ) => unsupported(
-                DeclineRule::OperandSort,
-                "an invariant that evaluates to a non-boolean value",
-            ),
-        }
-    }
-
     /// `v` as a Boolean, TLC's error for a value of another kind
     pub(in crate::pipeline::specialize) fn boolean(
         &mut self,
@@ -150,7 +117,8 @@ impl<'a> Spec<'a> {
                 let label = format!("A non-boolean expression was used as {what}");
                 Ok(self.of_kind(v, Sort::Bool, (FaultCause::EvalError, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
+            CoreVal::Dynamic(_, Sort::Bottom) => self.no_value(what, id),
+            CoreVal::Dynamic(_, Sort::Dynamic) => unsupported(
                 DeclineRule::VaryingShape,
                 format!("{what} whose shape varies across states"),
             ),

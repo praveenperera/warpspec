@@ -507,9 +507,11 @@ fn ordered_universes(repr: &VarRepr, tree: &Tree) -> bool {
         VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => {
             tree.listed(universe) == *universe
         }
-        VarRepr::SparseSet { elem, .. }
-        | VarRepr::Seq { elem, .. }
-        | VarRepr::Function { range: elem, .. } => ordered_universes(elem, tree),
+        VarRepr::SparseSet { elem, .. } => ordered_universes(elem, tree),
+        VarRepr::Seq { elem: slots, .. } | VarRepr::Function { range: slots, .. } => {
+            let own = slots.own().unwrap_or_default();
+            ordered_universes(slots, tree) && own.iter().all(|r| ordered_universes(r, tree))
+        }
         VarRepr::Tuple(parts) => parts.iter().all(|r| ordered_universes(r, tree)),
         VarRepr::Record(fields) => fields.iter().all(|(_, r)| ordered_universes(r, tree)),
         VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Enum { .. } | VarRepr::Interned => true,

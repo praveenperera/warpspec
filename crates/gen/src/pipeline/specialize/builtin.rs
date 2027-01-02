@@ -17,7 +17,6 @@ mod sequence;
 mod union;
 
 use crate::pipeline::DeclineRule;
-use sequence::is_sequence;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative};
@@ -27,6 +26,7 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
+use super::operand::Reads;
 use super::value::{Demand, all_static, comparable, is_always_set};
 use super::varying::ModelTypes;
 use super::{
@@ -241,14 +241,43 @@ impl<'a> Spec<'a> {
             );
         }
         let v = self.value_by(operand, env, st, Demand::Normalized)?;
-        if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
-        {
-            return unsupported(
-                DeclineRule::OperandSort,
-                "Len of a value whose sort is no sequence",
-            );
+        self.length_of(v, id)
+    }
+
+    fn length_of(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(_) => self.length(&v, id),
+            CoreVal::Dynamic(..) => self.sequence_len(&v, Reads::TupleOrString, "Len", id),
         }
-        self.length(&v, id)
+    }
+
+    /// `IsFiniteSet(v)` of a value that is not one of TLC's infinite sets. TLC takes a tuple, a
+    /// record and a function it listed for finite, and fails on a function it keeps lazily
+    fn is_finite(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match (v, sorts::of(v)) {
+            (CoreVal::Static(s), _) if is_set(s) => Ok(self.bool(true)),
+            _ if sorts::kind_of(v) == Some(sorts::Kind::Function) => unsupported(
+                DeclineRule::LazyValue,
+                "IsFiniteSet of a function, which TLC tells by the form it holds",
+            ),
+            (CoreVal::Dynamic(..), Sort::Set(_)) => Ok(self.bool(true)),
+            (CoreVal::Dynamic(..), Sort::Dynamic) => {
+                let is_set = self.is_set(v, id)?;
+                self.trap_unless(
+                    is_set,
+                    TrapReason::Unsupported,
+                    "IsFiniteSet of a value that is no set",
+                    id,
+                )?;
+                Ok(self.bool(true))
+            }
+            (CoreVal::Dynamic(..), Sort::Bottom) => self.no_value("IsFiniteSet", id),
+            _ => self.fail(
+                FaultCause::EvalError,
+                "Attempted to check if a value that is no set is a finite set".into(),
+                id,
+            ),
+        }
     }
 
     /// `Permutations(set)`, which has a plan only for the empty set
@@ -390,61 +419,8 @@ impl<'a> Spec<'a> {
                     "Cardinality of a value with no sort",
                 ),
             },
-            B::IsFiniteSet => match arg(0) {
-                CoreVal::Static(s) if is_set(&s) => Ok(self.bool(true)),
-                // a tuple or record is finite to TLC, and a function it keeps by its rule is not
-                v if sorts::kind_of(&v) == Some(sorts::Kind::Function) => {
-                    unsupported(DeclineRule::LazyValue, "IsFiniteSet of a function")
-                }
-                CoreVal::Static(s) => self.fail(
-                    FaultCause::EvalError,
-                    format!("Attempted to check if {s} is a finite set"),
-                    id,
-                ),
-                CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
-                v @ CoreVal::Dynamic(_, Sort::Dynamic) => {
-                    let is_set = self.is_set(&v, id)?;
-                    self.check(
-                        is_set,
-                        FaultCause::EvalError,
-                        "Attempted to check if a non-set is a finite set".into(),
-                        id,
-                    )?;
-                    Ok(self.bool(true))
-                }
-                CoreVal::Dynamic(
-                    _,
-                    Sort::Bool
-                    | Sort::Int
-                    | Sort::Str
-                    | Sort::Symbol
-                    | Sort::Model
-                    | Sort::Seq(_)
-                    | Sort::Tuple(_)
-                    | Sort::Record(_)
-                    | Sort::Variants(_)
-                    | Sort::Function { .. },
-                ) => self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to check if a non-set is a finite set".into(),
-                    id,
-                ),
-                CoreVal::Dynamic(_, Sort::Bottom) => unsupported(
-                    DeclineRule::OperandSort,
-                    "IsFiniteSet of a value with no sort",
-                ),
-            },
-            B::Len => {
-                let v = arg(0);
-                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
-                {
-                    return unsupported(
-                        DeclineRule::OperandSort,
-                        "Len of a value whose sort is no sequence",
-                    );
-                }
-                self.length(&v, id)
-            }
+            B::IsFiniteSet => self.is_finite(&arg(0), id),
+            B::Len => self.length_of(arg(0), id),
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
             B::AtAt => self.merge(args, [arg(0), arg(1)], env, st, id),
@@ -690,7 +666,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Short-circuit over a domain without constructing a set of results.
-    fn test_members(
+    pub(super) fn test_members(
         &mut self,
         all: bool,
         domain: Domain,

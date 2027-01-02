@@ -37,7 +37,6 @@ pub(crate) use class::{Basis, SetClass, UnionOrder, ValueClass};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
 pub(crate) use sorts::{AssignedSorts, SlotSorts};
-pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
 pub(super) use variables::{disorders, variables};
 
@@ -201,8 +200,10 @@ impl<'a, F> SetForm<'a, F> {
             | Self::RecordSet(_)
             | Self::Product(_)
             | Self::Union { .. }
+            | Self::BigUnion { .. }
             | Self::Intersect(..)
             | Self::Difference(..)
+            | Self::IfSets(_)
             | Self::Filter { .. }
             | Self::BigUnionProduct { .. } => None,
         };
@@ -224,8 +225,10 @@ impl<'a, F> SetForm<'a, F> {
             | Self::Interval { .. }
             | Self::Sequences(_)
             | Self::Union { .. }
+            | Self::BigUnion { .. }
             | Self::Intersect(..)
             | Self::Difference(..)
+            | Self::IfSets(_)
             | Self::Filter { .. }
             | Self::BigUnionProduct { .. }
             | Self::Value { .. } => None,

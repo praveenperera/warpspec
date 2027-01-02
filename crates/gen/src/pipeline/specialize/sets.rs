@@ -58,7 +58,8 @@ use crate::pipeline::analysis::{
     inspect_set, member_func_kind, unwrap_set, value_class,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort,
+    stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -297,6 +298,9 @@ impl SetVal<'_> {
             SetVal::Union(sets) => sets.iter().all(|s| s.compares_all(sort, types)),
             SetVal::Intersect(a, b) | SetVal::Difference(a, b) => {
                 a.compares_all(sort, types) && b.compares_all(sort, types)
+            }
+            SetVal::Either { yes, no, .. } => {
+                yes.compares_all(sort, types) && no.compares_all(sort, types)
             }
             SetVal::Filter { base, .. } => base.compares_all(sort, types),
             SetVal::Doubtful(set) | SetVal::Sourced(set) => set.compares_all(sort, types),
@@ -643,7 +647,9 @@ impl<'a> Spec<'a> {
             Collect::Map => match &body.end {
                 End::Yield(v) if varies(v) => Sort::Dynamic,
                 End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
-                End::If { .. } | End::Raise(_) => {
+                // no member gets past the body, so the set is empty wherever the loop ends
+                End::Raise(_) => Sort::Bottom,
+                End::If { .. } => {
                     return unsupported(
                         DeclineRule::UnprovenOperation,
                         "a set map without a returning body",
@@ -976,7 +982,7 @@ impl<'a> Spec<'a> {
                 | SetForm::Nat
                 | SetForm::Int
                 | SetForm::Strings
-                | SetForm::Interval(..)
+                | SetForm::Interval { .. }
                 | SetForm::Sequences(_)
                 | SetForm::Subset(_)
                 | SetForm::FuncSet(..)

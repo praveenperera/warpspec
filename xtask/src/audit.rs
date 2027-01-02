@@ -230,6 +230,7 @@ const RULES: &[(&str, &[&str])] = &[
             "evaluation_order",
             "let_effects",
             "runtime_effects",
+            "runtime_kinds",
             "successor_order",
             "pruned_invariant",
             "argument_order",

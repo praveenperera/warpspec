@@ -783,7 +783,7 @@ impl FactorSupport {
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => Self::None,
             Node::Model(_) => Self::atom(factor(v)),
-            Node::Set(xs) => Self::set(xs.iter().map(of)),
+            Node::Set(xs) | Node::Unsorted(xs) => Self::set(xs.iter().map(of)),
             Node::Seq(xs) => Self::product(xs.iter().map(of)),
             Node::Rec(fields) => Self::product(fields.iter().map(|(_, x)| of(x))),
             Node::Fun(graph) => Self::function(graph.iter().map(|(k, x)| (of(k), of(x)))),

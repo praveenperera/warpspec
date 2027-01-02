@@ -174,6 +174,19 @@ impl Spec<'_> {
         args: [CoreVal; N],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        let error = (op.fault_cause(), format!("{op:?} of values TLC fails on"));
+        self.on_arena_as(op, args, error, id)
+    }
+
+    /// [`Self::on_arena`] with the TLC error `cause` and `label` where it fails, for an operator
+    /// that tests its operand as `op` does and raises an error of its own
+    pub(super) fn on_arena_as<const N: usize>(
+        &mut self,
+        op: ArenaOp,
+        args: [CoreVal; N],
+        (cause, label): (FaultCause, String),
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         if !self.has_arena() {
             return unsupported(
                 DeclineRule::VaryingShape,
@@ -186,11 +199,7 @@ impl Spec<'_> {
             .zip(wants)
             .map(|(v, want)| self.convert(v, want, id))
             .collect();
-        let site = self.site(
-            op.fault_cause(),
-            format!("{op:?} of values TLC fails on"),
-            id,
-        );
+        let site = self.site(cause, label, id);
         let held = self.functions;
         Ok(self.bind(
             CoreExpr::Arena {

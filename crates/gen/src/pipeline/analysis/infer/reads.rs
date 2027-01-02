@@ -50,6 +50,7 @@ impl CallHost for Touches {
                     | ExprKind::Unchanged(_)
                     | ExprKind::SquareAct(..)
                     | ExprKind::AngleAct(..)
+                    | ExprKind::Compose(..)
             ),
             state: matches!(e.kind, ExprKind::Var(_)),
         }

@@ -7,7 +7,9 @@ use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, Walk
 
 use super::super::sorts::Kind;
 use super::super::value::{comparable, mixed};
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int, too_large, unsupported};
+use super::super::{
+    Halt, MAX_UNROLL, R, Spec, St, members, sorts, static_int, too_large, unsupported,
+};
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreVal, Sort};
@@ -31,17 +33,145 @@ impl<'a> Spec<'a> {
         parts: &[SetVal<'a>],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        // TLC normalizes the candidate before checking its range in key order
         let keys = self.product_keys(parts, id)?;
+        self.keyed_by(x, keys, id)
+    }
+
+    /// A powerset or set of functions as the domain of a function set. TLC lists it to compare
+    /// it with the domain of `x`
+    pub(super) fn listed_domain(
+        &mut self,
+        x: &CoreVal,
+        set: &SetVal<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let keys = self.lazy_keys(set, id)?;
+        self.keyed_by(x, keys, id)
+    }
+
+    /// The set `keys` where comparing it with the domain of `x` raises nothing, or the run's
+    /// arena compares them as TLC does
+    fn keyed_by(&mut self, x: &CoreVal, keys: Vec<CanonValue>, id: Option<ExprId>) -> R<CoreVal> {
+        // TLC normalizes the candidate before checking its range in key order
         let dom = self.op(self.tree.set(keys), id)?;
         let key = sorts::elem(&sorts::of_value(&dom));
-        if !comparable(&sorts::domain(&sorts::of(x)), &key, self.types) {
+        if !self.has_arena() && !comparable(&sorts::domain(&sorts::of(x)), &key, self.types) {
             return mixed(
                 id,
-                "a function domain product with uncertain key comparisons".into(),
+                "a function domain with uncertain key comparisons".into(),
             );
         }
         Ok(CoreVal::Static(dom))
+    }
+
+    /// The members of a lazy `set` of known parts, bounded before any is made
+    fn lazy_keys(&mut self, set: &SetVal<'a>, id: Option<ExprId>) -> R<Vec<CanonValue>> {
+        match set {
+            SetVal::Subset(base) => {
+                let base = self.key_factor(base, id)?;
+                let size = u32::try_from(self.set_members(&base, id)?.len()).ok();
+                self.fitting(size.and_then(|n| 2usize.checked_pow(n)), 1, id)?;
+                let all = self.static_power(&base, id)?;
+                Ok(self.set_members(&all, id)?.to_vec())
+            }
+            SetVal::FuncSet(dom, range) => {
+                let dom = self.key_factor(dom, id)?;
+                let range = self.key_factor(range, id)?;
+                let keys = self.set_members(&dom, id)?.to_vec();
+                let range = self.set_members(&range, id)?;
+                let size = u32::try_from(keys.len()).ok();
+                self.fitting(
+                    size.and_then(|n| range.len().checked_pow(n)),
+                    keys.len(),
+                    id,
+                )?;
+                let choices = vec![range; keys.len()];
+                let rows = ops::product_rows(choices, MAX_UNROLL, "a function domain");
+                let rows = self.op(rows, id)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let graph = keys.iter().cloned().zip(row).collect();
+                    out.push(self.op(self.tree.function(graph), id)?);
+                }
+                Ok(out)
+            }
+            SetVal::Product(parts) => self.product_keys(parts, id),
+            SetVal::Value(_)
+            | SetVal::Opaque
+            | SetVal::Doubtful(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Interval(..)
+            | SetVal::Sequences(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Either { .. }
+            | SetVal::Filter { .. }
+            | SetVal::Sourced(_) => unsupported(
+                DeclineRule::LazyValue,
+                "a function set over a domain TLC keeps lazily",
+            ),
+        }
+    }
+
+    /// Charges the `count` members of `parts` parts each that a listing makes, if they fit
+    fn fitting(&mut self, count: Option<usize>, parts: usize, id: Option<ExprId>) -> R<()> {
+        match count {
+            Some(n) if n <= MAX_UNROLL => {
+                self.lists(Some(n as u64), id)?;
+                self.charge(n.saturating_mul(parts.max(1)))
+            }
+            _ => too_large("a function domain", count, id),
+        }
+    }
+
+    /// A part of a lazy domain as the set it is, whose members any two compare
+    fn key_factor(&mut self, part: &SetVal<'a>, id: Option<ExprId>) -> R<CanonValue> {
+        let set = match part {
+            SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
+            SetVal::Value(v) => v.clone(),
+            SetVal::Doubtful(inner) => return self.key_factor(inner, id),
+            SetVal::Subset(_) | SetVal::FuncSet(..) | SetVal::Product(_) => {
+                let keys = self.lazy_keys(part, id)?;
+                return self.op(self.tree.set(keys), id);
+            }
+            SetVal::Opaque
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Sequences(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Either { .. }
+            | SetVal::RecordSet(_)
+            | SetVal::Filter { .. }
+            | SetVal::Sourced(_) => {
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "a function set over a domain TLC keeps lazily",
+                );
+            }
+        };
+        let CoreVal::Static(set) = set else {
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a lazy function domain over a set known only at run time",
+            );
+        };
+        let elem = sorts::elem(&sorts::of_value(&set));
+        if members(&set).is_none() || !comparable(&elem, &elem, self.types) {
+            return mixed(
+                id,
+                "a lazy function domain without comparable members".into(),
+            );
+        }
+        Ok(set)
     }
 
     /// Bound the rows and columns before materializing any interval

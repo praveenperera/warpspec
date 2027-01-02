@@ -7,9 +7,9 @@ use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, Repeats};
 use super::super::env::{Bound, Env};
+use super::super::operand::Reads;
 use super::super::value::Demand;
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
-use super::sequence::is_sequence;
 use crate::pipeline::analysis::{
     FoldMethod, FuncKind, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval,
 };
@@ -19,7 +19,8 @@ use crate::pipeline::core_ir::{
 };
 use crate::pipeline::types::DeclineReason;
 
-/// Most times the body of a fold is specialized to settle what its accumulator holds
+/// Most times the body of a fold widens what its accumulator holds. The last of them is still
+/// checked to hold what the body gives back
 const FOLD_ROUNDS: usize = 8;
 
 /// A resolved binary operator with its lexical frame, not the caller's
@@ -93,32 +94,20 @@ impl<'a> Spec<'a> {
         }
         let shape = sorts::of(input);
         let varies = shape == Sort::Dynamic && matches!(input, CoreVal::Dynamic(..));
-        if varies && method != FoldMethod::Set {
-            // the methods refuse a value of another kind than they walk before any step
-            let sequence = matches!(
-                method,
-                FoldMethod::Left
-                    | FoldMethod::Right
-                    | FoldMethod::LeftDomain
-                    | FoldMethod::RightDomain
-            );
-            let op = match sequence {
-                true => ArenaOp::Len,
-                false => ArenaOp::ModuleDomain,
-            };
-            self.on_arena(op, [input.clone()], id)?;
-        } else if matches!(
+        // the methods refuse a value of another kind than they walk before any step
+        let sequence = matches!(
             method,
             FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
-        ) && !is_sequence(&shape)
-        {
-            return self.fail(
-                FaultCause::ModuleError,
-                "Expected a sequence as the fold argument".into(),
-                id,
-            );
-        }
-        if method != FoldMethod::Set && !varies && !shape.is_function() {
+        );
+        let length = match sequence {
+            true => Some(self.sequence_len(input, Reads::Tuple, "A fold", id)?),
+            false => None,
+        };
+        if length.is_some() || method == FoldMethod::Set {
+            // tested above, and below where it is listed
+        } else if varies {
+            self.on_arena(ArenaOp::ModuleDomain, [input.clone()], id)?;
+        } else if !shape.is_function() {
             let name = if method == FoldMethod::Bag {
                 "FoldBag"
             } else if method == FoldMethod::OnSet {
@@ -224,9 +213,8 @@ impl<'a> Spec<'a> {
         });
         self.fold_steps(base.clone(), plan, id, |s, acc| {
             let mut k = key.clone();
-            if method.reverse() {
-                let len = s.length(input, id)?;
-                let offset = s.arith(CoreBinOp::Sub, len, k, id)?;
+            if let (true, Some(len)) = (method.reverse(), &length) {
+                let offset = s.arith(CoreBinOp::Sub, len.clone(), k, id)?;
                 k = s.arith(CoreBinOp::Add, offset, CoreVal::Static(s.tree.int(1)), id)?;
             }
             if method == FoldMethod::Bag {
@@ -411,7 +399,7 @@ impl<'a> Spec<'a> {
             shape: self.shape(&seed.value),
         };
         let mut round = 0;
-        while round < FOLD_ROUNDS {
+        loop {
             let next = self.trial(|s| {
                 let acc =
                     CoreVal::Dynamic(s.temp(held.sort.clone(), held.shape), held.sort.clone());
@@ -456,6 +444,9 @@ impl<'a> Spec<'a> {
             if !grown {
                 continue;
             }
+            if round == FOLD_ROUNDS {
+                return super::super::too_large("a fold's accumulator", None, id);
+            }
             held.sort = wider;
             // an accumulator that keeps growing is bounded only by its register
             held.shape = match round + 2 < FOLD_ROUNDS {
@@ -463,8 +454,10 @@ impl<'a> Spec<'a> {
                 false => self.shapes.widen(held.shape, joined, &[]),
             };
             round += 1;
+            if round == FOLD_ROUNDS {
+                held.shape = self.shapes.unending(held.shape);
+            }
         }
-        super::super::too_large("a fold's accumulator", None, id)
     }
 
     fn settled_fold(

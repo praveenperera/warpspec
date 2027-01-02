@@ -20,7 +20,6 @@ use super::super::varying::varies;
 use super::super::{
     Fails, Halt, R, Spec, St, is_set, members, sorts, static_bool, static_int, unsupported,
 };
-use super::access::Room;
 use super::compare::{comparable, may_be_model, mixed};
 use super::quantify::{CHOOSE_NONE, unrolled_sets};
 use super::{Demand, is_always_set};
@@ -286,12 +285,6 @@ impl<'a> Spec<'a> {
         (d, e): (Demand, &'a Expr),
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
-            return unsupported(
-                DeclineRule::UnsupportedSyntax,
-                "a function constructor mixing a tuple bound with others",
-            );
-        }
         let constructor = self.construction(
             self.facts.recursion.recursive_function(e.id()),
             binds,
@@ -343,20 +336,9 @@ impl<'a> Spec<'a> {
         }
         let sets = self.bind_sets(binds, env, st, d.of_domain(), id)?;
         // The canonical empty graph is a sequence. A multi-argument lambda
-        // never is, even after conversion, and EXCEPT still checks its arity.
-        if binds.len() > 1
-            && !builds
-            && binds.iter().zip(&sets).any(|(b, set)| match set {
-                CoreVal::Static(s) => matches!(s.node(), Node::Set(xs) if xs.is_empty()),
-                CoreVal::Dynamic(..) => {
-                    self.form(st, &b.set, env) != SetClass::Lazy(LazyForm::Subset)
-                }
-            })
-        {
-            return unsupported(
-                DeclineRule::LazyValue,
-                "a possibly empty multi-bound lazy function loses its arity",
-            );
+        // never is, even after conversion, and EXCEPT still checks its arity
+        if binds.len() > 1 && !builds {
+            self.nonempty_bounds(binds, &sets, env, st, id)?;
         }
         let Some(statics) = unrolled_sets(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
@@ -445,6 +427,7 @@ impl<'a> Spec<'a> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => false,
@@ -470,6 +453,30 @@ impl<'a> Spec<'a> {
             let x = s.raising(raising, |s| s.value(body, &inner, st))?;
             s.extend(true, acc, x, id)
         })
+    }
+
+    /// Stops where one of `sets`, the domains of `binds`, has no member
+    fn nonempty_bounds(
+        &mut self,
+        binds: &'a [Bind],
+        sets: &[CoreVal],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        const WHY: &str = "a possibly empty multi-bound lazy function loses its arity";
+        for (b, set) in binds.iter().zip(sets) {
+            if self.form(st, &b.set, env) == SetClass::Lazy(LazyForm::Subset) {
+                continue;
+            }
+            let empty = self.is_empty_set(set, id)?;
+            if static_bool(&empty) == Some(true) {
+                return unsupported(DeclineRule::LazyValue, WHY);
+            }
+            let some = self.not(empty);
+            self.trap_unless(some, TrapReason::Unsupported, WHY, id)?;
+        }
+        Ok(())
     }
 
     pub(super) fn function_entries(
@@ -1075,29 +1082,38 @@ impl<'a> Spec<'a> {
                 .map(CoreVal::Static);
         }
         const FUNC_SET_CASES: usize = 32;
+        // both are sets by now, and comparing one with a value of another kind fails
+        let sets = |vs: Option<Vec<CanonValue>>| {
+            vs.map(|vs| vs.into_iter().filter(is_set).collect::<Vec<_>>())
+        };
         let ds = match &dom {
             CoreVal::Static(c) => Some(vec![c.clone()]),
             CoreVal::Dynamic(..) => {
                 let shape = self.shape(&dom);
-                self.shapes.list(shape, FUNC_SET_CASES)
+                sets(self.shapes.list(shape, FUNC_SET_CASES))
             }
         };
         let rs = match &rng {
             CoreVal::Static(c) => Some(vec![c.clone()]),
             CoreVal::Dynamic(..) => {
                 let shape = self.shape(&rng);
-                self.shapes.list(shape, FUNC_SET_CASES)
+                sets(self.shapes.list(shape, FUNC_SET_CASES))
             }
         };
-        let Some((ds, rs)) = ds.zip(rs).filter(|(ds, rs)| {
-            ds.len()
-                .checked_mul(rs.len())
-                .is_some_and(|n| n <= FUNC_SET_CASES)
-        }) else {
+        let Some(ds) = ds else {
             return unsupported(
                 DeclineRule::RuntimeOperand,
                 "a set of functions over a set known only at run time",
             );
+        };
+        let few = rs.filter(|rs| {
+            ds.len()
+                .checked_mul(rs.len())
+                .is_some_and(|n| n <= FUNC_SET_CASES)
+        });
+        let Some(rs) = few else {
+            let range = self.factor(rng, r, r_env, st);
+            return self.func_set_domains(&dom, &range, &ds, id);
         };
         let mut pairs = Vec::with_capacity(ds.len() * rs.len());
         for di in &ds {
@@ -1458,6 +1474,9 @@ impl<'a> Spec<'a> {
                 let keys = names.iter().map(|n| self.string(*n)).collect::<R<_>>()?;
                 self.build_static_product(keys, choices, "a set of records", id)
             }
+            Join::Function(keys) => {
+                self.build_static_product(keys.to_vec(), choices, "a set of functions", id)
+            }
         }
     }
 
@@ -1571,6 +1590,39 @@ impl<'a> Spec<'a> {
             },
             sorts::set(elem),
             id,
+        )
+    }
+
+    /// Case-splits `[dom -> range]` over the sets `ds` its domain may be, each a product of the
+    /// members the range has in the run, trapping where the domain is none of them
+    fn func_set_domains(
+        &mut self,
+        dom: &CoreVal,
+        range: &Factor<CoreVal>,
+        ds: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Some((di, rest)) = ds.split_first() else {
+            let site = self.trap(
+                TrapReason::OutsideUniverse,
+                "a function set's domain lies outside its inferred shape".into(),
+                id,
+            );
+            return Err(Halt::Fails(Fails::Raise(site)));
+        };
+        let hit = self.eq(dom.clone(), CoreVal::Static(di.clone()), id)?;
+        self.cond(
+            hit,
+            |s| {
+                let keys = s.set_members(di, id)?.to_vec();
+                if keys.is_empty() {
+                    let empty = s.op(s.tree.seq(Vec::new()), id)?;
+                    return s.op(s.tree.set(vec![empty]), id).map(CoreVal::Static);
+                }
+                let choices = vec![range.clone(); keys.len()];
+                s.dynamic_product(choices, &Join::Function(keys.into()), id)
+            },
+            |s| s.func_set_domains(dom, range, rest, id),
         )
     }
 

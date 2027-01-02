@@ -295,6 +295,10 @@ impl GraphDomain {
 /// Each field starts at whatever TLC allows, and a caller that proves the operands hold no
 /// function of a class takes it away
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field is a fact of its own, and any set of them can hold"
+)]
 pub struct Held {
     /// Whether a function on `1..n`, the empty one included, may be a `TupleValue`
     pub tuples: bool,

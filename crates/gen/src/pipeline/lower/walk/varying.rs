@@ -207,6 +207,10 @@ impl Ctx<'_> {
                 if *fcap > *tcap {
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
                 }
+                // a form of no members has none in any form
+                if *fcap == 0 || *tcap == 0 {
+                    return Ok(to.zero(self.u())?);
+                }
                 let out = b.let_val("set_dst", to.zero(self.u())?)?;
                 b.assign(out.place().field(0)?, len.clone())?;
                 carry(|held| {
