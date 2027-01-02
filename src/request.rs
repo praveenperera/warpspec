@@ -1220,4 +1220,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn slots_accept_two_to_the_32_and_refuse_larger() {
+        for ok in ["2^32", "4294967296"] {
+            assert_eq!(
+                request(&["--slots", ok]).storage.table,
+                Table::Fixed(1 << 32),
+                "{ok}"
+            );
+        }
+        for bad in ["4294967297", "2^61", "2^63", "9223372036854775809"] {
+            let err = Cli::try_parse_from(["warpspec", "check", "Ring.tla", "--slots", bad])
+                .err()
+                .expect(bad)
+                .to_string();
+            assert!(err.contains("at most 2^32 slots"), "{bad}: {err}");
+        }
+    }
 }

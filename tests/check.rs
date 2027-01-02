@@ -16810,3 +16810,648 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
         }
     }
 }
+
+/// Init's second branch divides by zero after `x = 0` passes `Inv`, so TLC stops with exit 75
+/// and `(1, 1, 1)`; spilling Init's level (with or without `--checkpoint`) must keep that stop
+#[test]
+fn init_fault_stops_when_init_spills_with_or_without_checkpoint() {
+    let spec = "tests/specs/tlc/InitFaultPasses.tla";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{backend}: {v}");
+        assert_eq!(totals["distinct"], 1, "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sp1 = dir.path().join("spill-1");
+    let sp2 = dir.path().join("spill-2");
+    let ck = dir.path().join("ck");
+    let (sp1_s, sp2_s, ck_s) = (
+        sp1.to_str().unwrap(),
+        sp2.to_str().unwrap(),
+        ck.to_str().unwrap(),
+    );
+    for (label, extra, ck_mode) in [
+        ("auto-ram-0", vec!["--auto-ram", "0"], None),
+        (
+            "spill-ram-0",
+            vec!["--spill", sp1_s, "--spill-ram", "0"],
+            None,
+        ),
+        (
+            "spill-checkpoint",
+            vec!["--spill", sp2_s, "--spill-ram", "0", "--checkpoint", ck_s],
+            Some("spill"),
+        ),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend(extra);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{label}: {v}");
+        assert_eq!(v["result"], "error", "{label}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{label}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{label}: {v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill", "{label}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{label}: {v}");
+        assert_eq!(totals["distinct"], 1, "{label}: {v}");
+        assert!(v["trace"].is_null(), "{label}: {v}");
+        if let Some(mode) = ck_mode {
+            assert_eq!(v["checkpoint"]["mode"], mode, "{label}: {v}");
+        }
+    }
+}
+
+/// Under `--continue`, `ContinueKinds` meets `Boom`'s Assert expanding `x = 1` before `Inv`'s
+/// evaluation error on `x = 3`, so TLC stops with exit 14 (`Boom`); spilling under `--auto-ram 0`
+/// must preserve that exact stop order rather than falling back to the evaluation error
+#[test]
+fn spilled_continue_keeps_tlc_stop_order_on_continue_kinds() {
+    let spec = "tests/specs/tlc/ContinueKinds.tla";
+    for (backend, extra, expect_spill) in [
+        (AUTO_COLD, &[][..], false),
+        ("interp", &[][..], false),
+        ("jit", &[][..], false),
+        ("jit", &["--auto-ram", "0"][..], true),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--continue",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        let v = json(&out);
+        let at = format!("{backend} {extra:?}");
+        assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
+        assert_eq!(v["error"]["action"], "Boom", "{at}: {v}");
+        assert_eq!(trace_xs(&v), [0, 1], "{at}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 3, "{at}: {v}");
+        assert_eq!(totals["distinct"], 3, "{at}: {v}");
+        assert_eq!(totals["depth"], 2, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+        if expect_spill {
+            assert_eq!(v["runner"]["index"]["kind"], "spill", "{at}: {v}");
+        }
+    }
+}
+
+/// Constrained `MC_EWD998_big_N2` keeps TLC's exact per-action coverage and pruned count
+/// across backends and between 1 and 4 threads
+#[test]
+fn coverage_of_constrained_ewd998_matches_tlc_on_one_and_four_threads() {
+    let spec = "specs/ewd998/MC_EWD998_big.tla";
+    let cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let plain = json(&run(&[
+        "check",
+        spec,
+        cfg,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "4",
+        "--json",
+    ]));
+    assert_eq!(plain["exit_code"], 0, "{plain}");
+    assert_eq!(counts(&plain), (16_354, 83_308, 35), "{plain}");
+    assert!(plain["coverage"].is_null(), "{plain}");
+
+    let expected_rows = serde_json::json!([
+        ["Init", 32, 32],
+        ["InitiateProbe", 140, 26_528],
+        ["PassToken", 822, 1_562],
+        ["SendMsg", 3_821, 15_777],
+        ["RecvMsg", 3_284, 23_632],
+        ["Deactivate", 8_255, 15_777]
+    ]);
+    for (backend, threads) in [
+        (AUTO_COLD, "1"),
+        ("interp", "1"),
+        ("jit", "1"),
+        ("jit", "4"),
+    ] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            threads,
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{backend} t={threads}");
+        assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "{at}: {v}");
+        assert_eq!(v["coverage_constraint_pruned"], 4_385, "{at}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(Value::Array(rows), expected_rows, "{at}: {v}");
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 16_354, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+    }
+}
+
+/// DOT dumps stay byte-identical between 1 and 4 threads on wide levels (`MC_EWD998_big_N2`)
+/// and keep exact node, edge, and state counts on `SYMMETRY` safety models (`MCVoting`)
+#[test]
+fn dump_dot_and_states_cover_symmetry_and_multi_thread_parity() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ewd_spec = "specs/ewd998/MC_EWD998_big.tla";
+    let ewd_cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let dot1 = dir.path().join("ewd-t1.dot");
+    let dot4 = dir.path().join("ewd-t4.dot");
+    for (threads, path) in [("1", &dot1), ("4", &dot4)] {
+        let out = run(&[
+            "check",
+            ewd_spec,
+            ewd_cfg,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            threads,
+            "--dump-dot",
+            path.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "t={threads}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "t={threads}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 16_354, "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 78_891, "t={threads}: {v}");
+    }
+    assert_eq!(
+        std::fs::read(&dot1).expect("read t1 dot"),
+        std::fs::read(&dot4).expect("read t4 dot"),
+        "1-thread and 4-thread DOT dumps must match byte for byte"
+    );
+
+    let sym_spec = "specs/sym/Paxos/MCVoting.tla";
+    let sym_cfg = "specs/sym/Paxos/MCVoting.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let dot = dir.path().join(format!("voting-{backend}.dot"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-dot",
+            dot.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} dot: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 77, "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 450, "{backend} dot: {v}");
+        assert!(
+            std::fs::read_to_string(&dot)
+                .expect("read dot")
+                .starts_with("strict digraph DiskGraph {"),
+            "{backend} dot header"
+        );
+
+        let states = dir.path().join(format!("voting-{backend}.states"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-states",
+            states.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} states: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} states: {v}");
+        assert_eq!(v["dump_states"]["states"], 77, "{backend} states: {v}");
+        let body = std::fs::read_to_string(&states).expect("read states");
+        assert!(body.contains("State 77:\n"), "{backend} states 77");
+        assert!(!body.contains("State 78:\n"), "{backend} states 78");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.dot")).expect("interp dot"),
+        std::fs::read(dir.path().join("voting-jit.dot")).expect("jit dot"),
+        "MCVoting DOT dumps must match between interp and jit"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.states")).expect("interp states"),
+        std::fs::read(dir.path().join("voting-jit.states")).expect("jit states"),
+        "MCVoting states dumps must match between interp and jit"
+    );
+}
+
+/// A violated temporal property under `--coverage` still reports per-action coverage rows
+/// whose distinct counts sum to the model's distinct states
+#[test]
+fn liveness_violation_reports_coverage_rows() {
+    let spec = "tests/specs/tier0_liveness/Counter.tla";
+    let cfg = "tests/specs/tier0_liveness/CounterUnfair.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "temporal", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Done", "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 3, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 3, "{backend}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(
+            Value::Array(rows),
+            serde_json::json!([["Init", 1, 1], ["Next", 2, 2]]),
+            "{backend}: {v}"
+        );
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 3, "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+}
+
+/// Config substitutions (`C <- x`, `x <- Two`, cyclic `C <- Back`, `C <- Pass` with `Pass = 0`,
+/// and `C <- GuardShown`), `VIEW` refusals (`VIEW x`, `VIEW ViewOf`, `--skip-liveness`),
+/// `VIEW` errors during Init beside a temporal `PROPERTY`, and module-scoped `ViewOp <-[Sub] Rep`
+/// follow TLC's rules across backends
+#[test]
+fn cfg_substitutions_and_view_rules_follow_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+
+    let subst_tla = d.join("Subst.tla");
+    std::fs::write(
+        &subst_tla,
+        "---- MODULE Subst ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+Pass == x
+Two == 1 + 1
+Uses == C >= 0
+GuardShown == IF TRUE THEN PrintT(1) ELSE x
+Back == C
+====
+",
+    )
+    .unwrap();
+    let run_cfg = |spec: &Path, cfg_name: &str, cfg_body: &str, backend: &str, extra: &[&str]| {
+        let cfg = d.join(cfg_name);
+        std::fs::write(&cfg, cfg_body).unwrap();
+        let mut args = vec![
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
+
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstCx.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- x\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "C<-x {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "C<-x {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "The configuration file substitutes for C with the undefined identifier x.",
+            "C<-x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstXTwo.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C = 1\nCONSTANT x <- Two\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "x<-Two {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "x<-Two {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "x<-Two {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "In the configuration file, the identifier x does not appear in the specification.",
+            "x<-Two {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstBack.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Back\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(1), "C<-Back {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-Back {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "C<-Back {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstPassZero.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Pass\nCONSTANT Pass = 0\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(printed(&v), Vec::<&str>::new(), "C<-Pass=0 {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "C<-Pass=0: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstGuardShown.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- GuardShown\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        if backend == "jit" {
+            assert_eq!(code, Some(1), "GuardShown jit: {v}");
+            assert_eq!(v["result"], "stopped", "GuardShown jit: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "GuardShown jit: {v}");
+            assert_eq!(printed(&v), ["1"], "GuardShown jit: {v}");
+        } else {
+            assert_eq!(code, Some(75), "GuardShown {backend}: {v}");
+            assert_eq!(v["result"], "error", "GuardShown {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "evaluation",
+                "GuardShown {backend}: {v}"
+            );
+            assert_eq!(v["error"]["invariant"], "Uses", "GuardShown {backend}: {v}");
+            assert_eq!(printed(&v), ["1", "1"], "GuardShown {backend}: {v}");
+        }
+    }
+
+    let view_init_live_tla = d.join("ViewInitLive.tla");
+    std::fs::write(
+        &view_init_live_tla,
+        "---- MODULE ViewInitLive ----
+EXTENDS Naturals, Sequences
+VARIABLES x, tag, hist
+Init == x \\in {1, 2, 3, 0} /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>
+Next == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)
+W == [i \\in 0..2 |-> i * 10]
+Picky == W[x]
+Live == <>(x = 2)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_init_live_tla,
+            "ViewInitLive.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Picky\nPROPERTY Live\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(75), "ViewInitLive {backend}: {v}");
+        assert_eq!(v["result"], "error", "ViewInitLive {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "init_evaluation",
+            "ViewInitLive {backend}: {v}"
+        );
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 7, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["distinct"], 3, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["depth"], 1, "ViewInitLive {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewInitLive: {v}");
+        }
+    }
+
+    let view_refuse_tla = d.join("ViewRefuse.tla");
+    std::fs::write(
+        &view_refuse_tla,
+        "---- MODULE ViewRefuse ----
+EXTENDS Naturals, TLC
+CONSTANT P
+VARIABLES x, n, p
+Init == x = 0 /\\ n = 0 /\\ p \\in P
+Next == x' = 1 - x /\\ n' = (n + 1) % 3 /\\ p' = p
+View == x
+ViewOf(a) == a
+Spec == Init /\\ [][Next]_<<x, n, p>> /\\ WF_<<x, n, p>>(Next)
+Live == []<>(x = 1)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseX.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW x\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW x {backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("The view function x specified in the configuration file"),
+            "VIEW x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseArgs.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW ViewOf\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW ViewOf {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW ViewOf {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "TLC requires view function not to take any argument, but one was given: ViewOf",
+            "VIEW ViewOf {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewSkipLive.cfg",
+            "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
+            backend,
+            &["--skip-liveness"],
+        );
+        assert_eq!(code, Some(0), "skip-liveness {backend}: {v}");
+        assert_eq!(counts(&v), (2, 4, 2), "skip-liveness {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "skip-liveness: {v}");
+        }
+    }
+
+    std::fs::write(
+        d.join("Sub.tla"),
+        "---- MODULE Sub ----
+EXTENDS Naturals
+VARIABLE x
+ViewOp == x
+Rep == x \\div 2
+====
+",
+    )
+    .unwrap();
+    let scoped_tla = d.join("ScopedView.tla");
+    std::fs::write(
+        &scoped_tla,
+        "---- MODULE ScopedView ----
+EXTENDS Sub
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedSub.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 3, "ViewOp<-[Sub] {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewOp<-[Sub]: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedGlobal.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <- Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(counts(&v), (2, 5, 1), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 2, "ViewOp<-Rep {backend}: {v}");
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedConst.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\nCONSTANT ViewOp = 0\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "ViewOp=0 {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "ViewOp=0 {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"], "The view function ViewOp cannot be a constant.",
+            "ViewOp=0 {backend}: {v}"
+        );
+    }
+}
