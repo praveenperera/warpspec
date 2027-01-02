@@ -56,35 +56,45 @@ struct Part {
 enum Step {
     /// To the value itself
     Same,
-    /// To the entry at this key
-    Key(CanonValue),
-    /// To an entry only a run knows, or to one of a function, which has one form for all
+    /// To the component at this place of a tuple, counted from 0
+    Place(usize),
+    /// To this field of a record
+    Named(String),
+    /// To an entry no step tells from the others: one of a function or a sequence, which have one
+    /// form for all, or one only a run knows
     Entry,
 }
 
 impl Step {
+    /// To the entry at `key`, whatever holds it
+    fn to(key: &CanonValue) -> Self {
+        match key.node() {
+            Node::Int(i) => (usize::try_from(i).ok())
+                .and_then(|i| i.checked_sub(1))
+                .map_or(Self::Entry, Self::Place),
+            Node::Str(name) => Self::Named(name.as_str().into()),
+            _ => Self::Entry,
+        }
+    }
+
     /// The stored part of `field` this leads to
     fn from<'f>(&self, field: &'f Field) -> Option<&'f Field> {
-        let place = |key: &CanonValue| match key.node() {
-            Node::Int(i) => usize::try_from(i64::from(i)).ok()?.checked_sub(1),
-            _ => None,
-        };
         match (self, field) {
             (Self::Same, _) => Some(field),
-            (Self::Key(key), Field::Record(fs)) => match key.node() {
-                Node::Str(name) => fs.iter().find(|(n, _)| *n == *name).map(|(_, f)| f),
-                _ => None,
-            },
-            (Self::Key(key), Field::Tuple(fs)) => fs.get(place(key)?),
-            (Self::Entry, Field::Record(_) | Field::Tuple(_)) => None,
+            (Self::Named(name), Field::Record(fs)) => {
+                fs.iter().find(|(n, _)| n == name).map(|(_, f)| f)
+            }
+            (Self::Place(i), Field::Tuple(fs)) => fs.get(*i),
+            (Self::Place(_) | Self::Entry, Field::Record(_))
+            | (Self::Named(_) | Self::Entry, Field::Tuple(_)) => None,
             (
-                Self::Key(_) | Self::Entry,
+                Self::Place(_) | Self::Named(_) | Self::Entry,
                 Field::Fun { range: fs, .. }
                 | Field::Map { range: fs, .. }
                 | Field::Seq { elems: fs, .. },
             ) => fs.first(),
             (
-                Self::Key(_) | Self::Entry,
+                Self::Place(_) | Self::Named(_) | Self::Entry,
                 Field::Handle(_)
                 | Field::Bool(_)
                 | Field::Int { .. }
@@ -204,15 +214,15 @@ fn held(e: &CoreExpr) -> Vec<Part> {
         } => ([then_val, else_val].into_iter())
             .filter_map(|v| part(v, Step::Same))
             .collect(),
-        CoreExpr::MakeSeq(vs) => (vs.iter().zip(1..))
-            .filter_map(|(v, i)| part(v, Step::Key(CanonValue::int(i))))
+        CoreExpr::MakeSeq(vs) => (vs.iter().enumerate())
+            .filter_map(|(i, v)| part(v, Step::Place(i)))
             .collect(),
         CoreExpr::MakeRecord(fs) => (fs.iter())
-            .filter_map(|(name, v)| part(v, Step::Key(CanonValue::str(name))))
+            .filter_map(|(name, v)| part(v, Step::Named(name.to_string())))
             .collect(),
         CoreExpr::Except { base, key, value } => {
             let step = match key {
-                CoreVal::Static(key) => Step::Key(key.clone()),
+                CoreVal::Static(key) => Step::to(key),
                 CoreVal::Dynamic(..) => Step::Entry,
             };
             (part(base, Step::Same).into_iter())
@@ -220,7 +230,7 @@ fn held(e: &CoreExpr) -> Vec<Part> {
                 .collect()
         }
         CoreExpr::Insert { base, key, value } => (part(base, Step::Same).into_iter())
-            .chain(part(value, Step::Key(key.clone())))
+            .chain(part(value, Step::to(key)))
             .collect(),
         CoreExpr::ReadVar(_)
         | CoreExpr::ReadPrime(_)

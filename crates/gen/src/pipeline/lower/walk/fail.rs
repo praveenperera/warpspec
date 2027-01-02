@@ -121,13 +121,8 @@ impl Lowering<'_> {
         };
         let at = match (longer, making) {
             (Some(operator), _) => operator,
-            (
-                None,
-                Making::Value {
-                    operator, variable, ..
-                },
-            ) => match variable {
-                Some(var) => name(var)?,
+            (None, Making::Value { operator, home, .. }) => match home {
+                Some(home) => name(home.variable)?,
                 None => operator,
             },
             (None, Making::Stored { variable, .. }) => name(variable)?,
