@@ -28,6 +28,7 @@ use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
+use warpspec_abi::wire::graph::GraphWriter;
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
@@ -61,6 +62,8 @@ pub(crate) struct Discoveries<P: Spec> {
     /// Only a search that reached the expansion pool measured worker participation
     pub(crate) dispatch: Option<Dispatch>,
     pub(crate) tally: Tally,
+    /// The steps taken, where the request asks for the state graph
+    pub(crate) graph: Option<GraphWriter>,
     states: Discovered<P>,
 }
 
@@ -133,6 +136,7 @@ impl<P: Spec> Discoveries<P> {
             encoding: None,
             dispatch: None,
             tally: Tally::default(),
+            graph: storage.graph.then(|| GraphWriter::new(P::words())),
         })
     }
 
@@ -183,7 +187,7 @@ pub(crate) fn run_sized<P: Spec>(
     let route = Route::of::<P>(request, storage);
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
-        if direct_liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if direct_liveness || storage.graph || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
@@ -267,6 +271,7 @@ fn begin<P: Spec>(
         listed: route.is_some_and(Route::lists_rows),
         events: Vec::new(),
         bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
+        log: row::RowLog::default(),
     };
     let mut roots = roots::Occurrences::default();
     let mut lineage = lineage::Lineage::new(storage.lineage_spill().as_ref())?;
@@ -311,6 +316,11 @@ fn begin<P: Spec>(
             return Ok(refusal("depth-first replay of an entirely pruned Init", Progress::Unavailable));
         }
         _ => {}
+    }
+    if let Some(graph) = &mut seen.graph {
+        for root in seen.states.range(0..seen.states.len()) {
+            graph.root(&root?.as_ref()[..P::words()]);
+        }
     }
     // only a claim that lists its rows lists the roots before them
     let history = History { roots: if route.lists_rows() { roots.into_candidates::<P>()? } else { vec![] }, rows: vec![] };

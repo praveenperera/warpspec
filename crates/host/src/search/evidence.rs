@@ -739,7 +739,7 @@ mod tests {
         };
         let mut rows = Rows {
             mode: CheckMode::Bfs, deadlock: true, properties: &LaterModel::<MODE>::meta().live,
-            liveness: false, max_set_size: None, listed: true, events: vec![], bits: vec![0],
+            liveness: false, max_set_size: None, listed: true, events: vec![], bits: vec![0], log: Default::default(),
         };
         let mut seen = Discoveries::<LaterModel<MODE>>::new(&storage).unwrap();
         let mut table = Visited::new::<LaterModel<MODE>>(&storage, Numbering::Numbered).unwrap();
@@ -752,7 +752,7 @@ mod tests {
                 visit(build)
             })
         });
-        assert_eq!((row.inserted, row.log.emitted, row.log.kept), (0, 0, 0));
+        assert_eq!((row.inserted, rows.log.emitted, rows.log.kept), (0, 0, 0));
         let site = std::num::NonZeroU64::new(7).unwrap();
         let expected_stop = Stop::from_trap_at(site, expected, Some(TrapStage::Next));
         let stop = row.stop.expect("lost trap");

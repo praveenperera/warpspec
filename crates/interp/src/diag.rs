@@ -3,8 +3,7 @@
 //! and collecting all failure kinds (`--continue`).
 //!
 //! One [`Graph`] writes both for every engine: the interpreter's search feeds it each step as
-//! it meets it, and a compiled search's claim feeds it the history the claim was admitted
-//! with, so the labels, the order and the counts come from the same place
+//! it meets it, and a compiled search's log of its steps is read into it once the search ends, so the labels, the order and the counts come from the same place
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -12,18 +11,19 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use warpspec_abi::wire::claim;
+use warpspec_abi::wire::graph::{Entry, GraphLog, GraphTotals, InvalidGraph, RowEnd, Unread};
 
 use crate::action::Act;
+use crate::action::split::Planned;
 use crate::capability::Authority;
 use crate::check::PrintAt;
-use crate::check::{CheckError, InitTotals, Stats, Trace};
+use crate::check::{CheckError, InitTotals, Trace};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::finalize::Transcript;
 use crate::host::OutputPermit;
 use crate::load::Program;
-use crate::render::show_state;
+use crate::render::{show_state, state_text};
 use crate::value::{Budget, Value};
 use warpspec_tlc_value::tlc_ext::ValueFp64;
 
@@ -184,15 +184,17 @@ impl CoverageTracker {
         &mut self.actions[i]
     }
 
-    fn step(&mut self, action: &str, new: bool) {
+    fn step(&mut self, action: &str, to: Target) {
         let row = self.row(action);
         row.1 += 1;
-        row.2 += u64::from(new);
+        row.2 += u64::from(to == Target::New);
+        self.pruned += u64::from(to == Target::Pruned);
     }
 
-    fn finish(self, prog: &Program, stats: &Stats) -> CoverageReport {
+    /// `init` are the states Init generated and the distinct ones, for a search it stopped
+    fn finish(self, prog: &Program, init: (u64, u64)) -> CoverageReport {
         let site = |name: &str| prog.sites.as_ref()?.action(name);
-        let (generated, distinct) = self.init.unwrap_or((stats.generated, stats.distinct));
+        let (generated, distinct) = self.init.unwrap_or(init);
         let init = prog.sites.as_ref().and_then(|s| s.init.as_deref());
         let name = init.unwrap_or("Init");
         let mut rows = vec![ActionCoverage {
@@ -228,6 +230,14 @@ impl CoverageTracker {
             constraint_pruned: self.pruned,
         }
     }
+}
+
+/// What a generated successor counts as
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    New,
+    Seen,
+    Pruned,
 }
 
 /// Where a generated successor went
@@ -330,14 +340,12 @@ impl Graph {
             return Ok(());
         }
         if let Some(c) = &mut self.cov {
-            match to {
-                Went::New(_) => c.step(&act.name, true),
-                Went::Seen(_) => c.step(&act.name, false),
-                Went::Pruned => {
-                    c.step(&act.name, false);
-                    c.pruned += 1;
-                }
-            }
+            let to = match to {
+                Went::New(_) => Target::New,
+                Went::Seen(_) => Target::Seen,
+                Went::Pruned => Target::Pruned,
+            };
+            c.step(&act.name, to);
         }
         let Some(w) = &mut self.dump else {
             return Ok(());
@@ -362,7 +370,8 @@ impl Graph {
             None => *self.from.insert(w.id(m.prog, from, m.budget())?),
         };
         let to = w.id(m.prog, state, m.budget())?;
-        w.edge(from, to, act)?;
+        let drawn = w.drawn(act);
+        w.edge(from, to, &drawn)?;
         if new {
             w.node(m.prog, m.budget(), to, state)?;
         }
@@ -394,78 +403,151 @@ impl Graph {
         self.stopped = true;
     }
 
-    /// The reports of a search that ended with `stats`, its dump written out
+    /// The reports of a search, its dump written out. Where it stopped in Init, that had
+    /// generated and found the `init` states
     pub(crate) fn finish(
         self,
         prog: &Program,
-        stats: &Stats,
+        init: (u64, u64),
     ) -> R<(Option<CoverageReport>, Option<DumpReport>)> {
         let dump = self.dump.map(DumpWriter::finish).transpose()?;
-        Ok((self.cov.map(|c| c.finish(prog, stats)), dump))
+        Ok((self.cov.map(|c| c.finish(prog, init)), dump))
     }
 
-    /// Feeds the steps of a claim's admitted `history`, whose words `decode` reads. Its last
-    /// row is the one the search stopped in where it `failed`
+    /// Feeds the steps a compiled search logged, whose Init generated `initial` states of `words`
+    /// words each. `decode` reads a state once, where the dump writes it
     pub(crate) fn replay(
         &mut self,
         m: &Machine<'_>,
-        history: &claim::History,
-        failed: bool,
+        log: &GraphLog,
+        words: usize,
+        initial: u64,
         decode: impl Fn(&[u64]) -> R<Vec<Value>>,
-    ) -> R<()> {
-        let invalid = || Fault::Internal("a claimed history this run did not make".into());
-        // a coverage report or a dump covers every row the search expanded
-        if !history.complete() {
-            return Err(invalid());
-        }
-        let mut states = Vec::new();
-        for root in &history.roots {
-            if root.admission == claim::Admission::New {
-                states.push(decode(&root.state)?);
+    ) -> R<GraphTotals> {
+        let invalid =
+            |InvalidGraph(why)| Fault::Internal(format!("the log of a state graph has {why}"));
+        let actions = m
+            .actions
+            .get()
+            .ok_or_else(|| invalid(InvalidGraph("no actions")))?;
+        let mut counts = vec![[0u64; 3]; actions.len()];
+        let mut steps = self.dump.as_mut().map(|w| LoggedSteps::new(w, m, actions));
+        let totals = log
+            .read(words, actions.len(), |entry| {
+                match entry {
+                    Entry::New { action, .. } => counts[action][0] += 1,
+                    Entry::Seen { action, .. } => counts[action][1] += 1,
+                    Entry::Pruned { action } => counts[action][2] += 1,
+                    Entry::Root(_) | Entry::End(_) => {}
+                }
+                match &mut steps {
+                    Some(steps) => steps.write(entry, &decode),
+                    None => Ok(()),
+                }
+            })
+            .map_err(|e| match e {
+                Unread::Invalid(why) => invalid(why),
+                Unread::Reader(fault) => fault,
+            })?;
+        if let Some(c) = &mut self.cov {
+            c.init = Some((initial, totals.roots));
+            for ([new, seen, pruned], action) in counts.into_iter().zip(actions) {
+                let row = c.row(&action.act.name);
+                row.1 += new + seen + pruned;
+                row.2 += new;
+                c.pruned += pruned;
             }
         }
-        let generated = history.roots.len() as u64;
-        self.init(m, generated, states.iter().map(Vec::as_slice))?;
-        let actions = m.actions.get().ok_or_else(invalid)?;
-        let mut level_end = states.len();
-        for (i, row) in history.rows.iter().enumerate() {
-            if i == level_end {
-                self.level()?;
-                level_end = states.len();
+        Ok(totals)
+    }
+}
+
+/// The dump of a compiled search's log
+struct LoggedSteps<'a, 'p> {
+    w: &'a mut DumpWriter,
+    m: &'a Machine<'p>,
+    actions: &'a [Planned<'p>],
+    /// How each action's edges are drawn, once it has one
+    drawn: Vec<Option<String>>,
+    /// The node of each state found, in a graph
+    nodes: Vec<Node>,
+    /// States found, and those found before the level being expanded ends
+    found: usize,
+    level_end: usize,
+    /// States expanded, and whether the next entry starts another one
+    row: usize,
+    fresh: bool,
+    pruned: bool,
+}
+
+impl<'a, 'p> LoggedSteps<'a, 'p> {
+    fn new(w: &'a mut DumpWriter, m: &'a Machine<'p>, actions: &'a [Planned<'p>]) -> Self {
+        Self {
+            w,
+            m,
+            actions,
+            drawn: vec![None; actions.len()],
+            nodes: Vec::new(),
+            found: 0,
+            level_end: 0,
+            row: 0,
+            fresh: true,
+            pruned: false,
+        }
+    }
+
+    fn write(&mut self, entry: Entry<'_>, decode: impl Fn(&[u64]) -> R<Vec<Value>>) -> R<()> {
+        let Self { w, m, .. } = self;
+        let (prog, budget) = (m.prog, m.budget());
+        let graph = w.format != DumpFormat::States;
+        if let Entry::Root(words) = entry {
+            let node = w.init(prog, budget, &decode(words)?)?;
+            self.nodes.extend(node);
+            self.found += 1;
+            self.level_end = self.found;
+            return Ok(());
+        }
+        if std::mem::take(&mut self.fresh) && self.row == self.level_end {
+            w.level()?;
+            self.level_end = self.found;
+        }
+        match entry {
+            Entry::Root(_) => {}
+            Entry::New { action, state } => {
+                let state = decode(state)?;
+                self.found += 1;
+                if graph {
+                    let to = w.id(prog, &state, budget)?;
+                    self.edge(action, to)?;
+                    self.nodes.push(to);
+                    self.w.node(prog, budget, to, &state)?;
+                } else {
+                    w.state(prog, budget, &state)?;
+                }
             }
-            let from = states.get(i).ok_or_else(invalid)?.clone();
-            let stopped = failed && i + 1 == history.rows.len();
-            let (settled, ending) = row.settled();
-            self.expand();
-            for e in settled {
-                let act = usize::try_from(e.occurrence.action)
-                    .ok()
-                    .and_then(|a| actions.get(a))
-                    .ok_or_else(invalid)?;
-                let to = match e.candidate.admission {
-                    claim::Admission::New => {
-                        states.push(decode(&e.candidate.state)?);
-                        Went::New(states.last().ok_or_else(invalid)?)
-                    }
-                    claim::Admission::Seen { discovery } => {
-                        let i = usize::try_from(discovery).map_err(|_| invalid())?;
-                        Went::Seen(states.get(i).ok_or_else(invalid)?)
-                    }
-                    claim::Admission::Pruned => Went::Pruned,
-                    claim::Admission::Visited | claim::Admission::BeforeInsertion => {
-                        return Err(invalid());
-                    }
-                };
-                self.step(m, &from, &act.act, to)?;
+            Entry::Seen { action, discovery } if graph => {
+                self.edge(action, self.nodes[discovery])?
             }
-            match (ending, stopped) {
-                (claim::RowEnding::Settled, false) => self.expanded(m, &from)?,
-                // a state whose check raised before its insertion never became a step
-                (claim::RowEnding::Settled | claim::RowEnding::Raised(_), true) => {}
-                (claim::RowEnding::Raised(_), false) => return Err(invalid()),
+            Entry::Seen { .. } => {}
+            Entry::Pruned { .. } => self.pruned = true,
+            Entry::End(end) => {
+                // TLC ranks a state whose successors all passed even where it kept none of them
+                if std::mem::take(&mut self.pruned) && graph && end == RowEnd::Settled {
+                    w.rank(self.nodes[self.row]);
+                }
+                self.row += 1;
+                self.fresh = true;
             }
         }
         Ok(())
+    }
+
+    fn edge(&mut self, action: usize, to: Node) -> R<()> {
+        let drawn = match &mut self.drawn[action] {
+            Some(drawn) => drawn,
+            none => none.insert(self.w.drawn(&self.actions[action].act)),
+        };
+        self.w.edge(self.nodes[self.row], to, drawn)
     }
 }
 
@@ -580,20 +662,23 @@ impl DumpWriter {
     /// The next state of a plain dump
     fn state(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<()> {
         self.nodes += 1;
-        let (shown, _, _) = show_state(prog, budget, state.iter().map(Some))?;
-        self.text(&format!("State {}:\n{shown}\n\n", self.nodes))
+        write!(self.out, "State {}:\n", self.nodes).map_err(|e| self.failed(e))?;
+        let shown = state_text(prog, budget, state)?;
+        self.text(&shown)?;
+        self.text("\n\n")
     }
 
     fn label(prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<String> {
-        let (shown, _, _) = show_state(prog, budget, state.iter().map(Some))?;
+        let shown = state_text(prog, budget, state)?;
         let mut label = String::new();
         escape_dot(&shown, &mut label);
         Ok(label)
     }
 
-    fn init(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<()> {
+    /// Writes an initial state, whose node it gives in a graph
+    fn init(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<Option<Node>> {
         if self.format == DumpFormat::States {
-            return self.state(prog, budget, state);
+            return self.state(prog, budget, state).map(|()| None);
         }
         let (id, label) = (
             self.id(prog, state, budget)?,
@@ -602,7 +687,8 @@ impl DumpWriter {
         self.nodes += 1;
         self.rank.push(id);
         self.init_level = true;
-        self.text(&format!("{id} [label=\"{label}\",style = filled]\n"))
+        self.text(&format!("{id} [label=\"{label}\",style = filled]\n"))?;
+        Ok(Some(id))
     }
 
     fn node(&mut self, prog: &Program, budget: Budget<'_>, id: Node, state: &[Value]) -> R<()> {
@@ -618,12 +704,11 @@ impl DumpWriter {
         }
     }
 
-    fn edge(&mut self, from: Node, to: Node, act: &Act) -> R<()> {
+    /// How a graph draws the edges of `act`, which stays the same from the first one on
+    fn drawn(&mut self, act: &Act) -> String {
         let DumpFormat::Dot { labels, colorize } = self.format else {
-            return Ok(());
+            return String::new();
         };
-        self.rank(from);
-        self.edges += 1;
         let mut label = String::new();
         if labels {
             escape_dot(&act.graph_label(), &mut label);
@@ -638,9 +723,14 @@ impl DumpWriter {
         } else {
             "black".into()
         };
-        self.text(&format!(
-            "{from} -> {to} [label=\"{label}\",color=\"{color}\",fontcolor=\"{color}\"];\n"
-        ))
+        format!(" [label=\"{label}\",color=\"{color}\",fontcolor=\"{color}\"];\n")
+    }
+
+    /// An edge drawn as [`Self::drawn`] says for its action
+    fn edge(&mut self, from: Node, to: Node, drawn: &str) -> R<()> {
+        self.rank(from);
+        self.edges += 1;
+        write!(self.out, "{from} -> {to}{drawn}").map_err(|e| self.failed(e))
     }
 
     /// Closes the group of the level just expanded

@@ -11,7 +11,9 @@ use std::fmt;
 use std::ops::Deref;
 
 use warpspec_abi::RaisedKind;
+use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::Admission;
+use warpspec_abi::wire::graph::GraphTotals;
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -58,6 +60,10 @@ pub(crate) enum WitnessMismatch {
         actual: u64,
     },
     SeenStateMissing,
+    GraphTotalsMismatch {
+        logged: GraphTotals,
+        totals: ClosingTotals,
+    },
     EmptyExpansionHistory,
     UnsupportedSearchExit,
     ClosingTotalsUnavailable,
@@ -383,6 +389,10 @@ impl fmt::Display for WitnessMismatch {
             Self::SeenStateMissing => {
                 write!(f, "reached state missing from supplied seen set")
             }
+            Self::GraphTotalsMismatch { logged, totals } => write!(
+                f,
+                "the state graph's log adds up to {logged:?}, the search to {totals:?}"
+            ),
             Self::EmptyExpansionHistory => write!(f, "expansion history has no rows"),
             Self::UnsupportedSearchExit => write!(f, "unsupported search exit variant"),
             Self::ClosingTotalsUnavailable => write!(f, "closing totals unavailable"),

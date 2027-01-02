@@ -1089,12 +1089,6 @@ impl<'a> AdmissionContext<'a> {
                         self.index.initial = *roots;
                         Ok(ClosingTotals::Bfs(*totals))
                     }
-                    BfsExit::Recorded(h) => {
-                        require(h.complete())?;
-                        let t = self.history(h, &[], None)?;
-                        counts(matches!(t, ClosingTotals::Bfs(b) if b.queue == 0))?;
-                        Ok(t)
-                    }
                     BfsExit::Paused(p) => {
                         counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;
                         Ok(ClosingTotals::Unavailable)

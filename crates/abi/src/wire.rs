@@ -1,6 +1,7 @@
 //! The private runner protocol, shared by native and subprocess checks
 mod canonical;
 pub mod envelope;
+pub mod graph;
 pub mod observe;
 
 mod checkpoint;

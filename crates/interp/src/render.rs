@@ -185,6 +185,47 @@ pub(crate) fn show_record(
     })
 }
 
+/// The value TLC prints for `v`, where its text is known
+fn printable(prog: &Program, b: Budget<'_>, v: &Value) -> R<Value> {
+    let v = v.graph_copy(b).map_err(|f| {
+        Fault::unsupported(format!(
+            "printing a stored function whose conversion fails: {f}"
+        ))
+    })?;
+    if v.has_opaque_lazy() {
+        return Err(Fault::unsupported(
+            "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+        ));
+    }
+    if prog.replay_trace {
+        crate::value::check_replay_text(&v)?;
+    }
+    Ok(v)
+}
+
+/// Starts the line of a state's field `name`, the `first` and the `last` of them
+fn push_line(text: &mut String, first: bool, last: bool, name: &str) {
+    if !first {
+        text.push('\n');
+    }
+    if !first || !last {
+        text.push_str("/\\ ");
+    }
+    text.push_str(name);
+    text.push_str(" = ");
+}
+
+/// The text [`show_state`] gives a complete state, for a dump, which needs no JSON of it
+pub(crate) fn state_text(prog: &Program, b: Budget<'_>, state: &[Value]) -> R<String> {
+    check_width(prog, state.len())?;
+    let mut text = String::new();
+    for (i, (name, v)) in prog.hir.vars.iter().zip(state).enumerate() {
+        push_line(&mut text, i == 0, i + 1 == state.len(), name);
+        text.push_str(&shown_value(prog, &printable(prog, b, v)?));
+    }
+    Ok(text)
+}
+
 fn render<'a, 'v>(
     prog: &Program,
     b: Budget<'_>,
@@ -198,21 +239,8 @@ fn render<'a, 'v>(
     while let Some((name, value)) = fields.next() {
         let (shown, json) = match value {
             Some(v) => {
-                let graph = v.graph_copy(b).map_err(|f| {
-                    Fault::unsupported(format!(
-                        "printing a stored function whose conversion fails: {f}"
-                    ))
-                })?;
-                let v = &graph;
-                if v.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                if prog.replay_trace {
-                    crate::value::check_replay_text(v)?;
-                }
-                (shown_value(prog, v), v.to_json())
+                let v = printable(prog, b, v)?;
+                (shown_value(prog, &v), v.to_json())
             }
             None => ("null".into(), Json::Null),
         };
@@ -222,14 +250,7 @@ fn render<'a, 'v>(
             })?;
             text.push_str(&line);
         } else {
-            if !vars.is_empty() {
-                text.push('\n');
-            }
-            if !vars.is_empty() || fields.peek().is_some() {
-                text.push_str("/\\ ");
-            }
-            text.push_str(name);
-            text.push_str(" = ");
+            push_line(&mut text, vars.is_empty(), fields.peek().is_none(), name);
             text.push_str(&shown);
         }
         vars.insert(name.to_owned(), json);

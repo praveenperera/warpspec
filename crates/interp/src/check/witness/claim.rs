@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use warpspec_abi::RaisedKind;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
+use warpspec_abi::wire::graph::GraphLog;
 
 use crate::error::{Fault, R};
 use crate::eval::{Deferral, Machine, St};
@@ -131,7 +132,6 @@ impl<'a> Terminal<'a> {
         match exit {
             SearchExit::Dfid(DfidExit::Finished { .. })
             | SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
-            SearchExit::Bfs(BfsExit::Recorded(h)) => Ok(Self::Pass(Some(h))),
             SearchExit::Dfid(DfidExit::InitFailure(e))
             | SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
             SearchExit::Dfid(DfidExit::ExpansionFailure(e))
@@ -206,13 +206,90 @@ impl<'a> Terminal<'a> {
     }
 }
 
+/// A run's coverage and its state dump, each where it was asked for
+pub(crate) type GraphReports = (
+    Option<crate::diag::CoverageReport>,
+    Option<crate::diag::DumpReport>,
+);
+
+/// Where the coverage and the state dump of a claimed search come from
+pub(crate) enum GraphEvidence {
+    /// The search stopped in Init, which the confirming run repeats and records itself
+    /// ([`Evidence::feeds_graph`](crate::check::witness::Evidence::feeds_graph))
+    Repeated,
+    /// The log of its steps, which has to add up to `totals`, `stopped` while the search
+    /// expanded a state
+    Logged {
+        totals: ClosingTotals,
+        stopped: bool,
+    },
+    /// Written from that log
+    Written(GraphReports),
+}
+
+impl GraphEvidence {
+    pub(crate) fn of(claim: &claim::ExitClaim) -> R<Self> {
+        let stopped = match Terminal::of(claim.outcome())? {
+            Terminal::Init(_) => return Ok(Self::Repeated),
+            Terminal::Expansion { .. } => true,
+            // TLC's liveness step follows a whole row, so the row it stops on counts in full
+            Terminal::Pass(_)
+            | Terminal::TemporalNext { .. }
+            | Terminal::SafetyTemporal { .. }
+            | Terminal::Cycle { .. } => false,
+        };
+        Ok(Self::Logged {
+            totals: claim.unverified_totals(),
+            stopped,
+        })
+    }
+
+    /// Writes what the run asked for from the `log` of the search, in states of `words` words
+    /// that `decode` reads
+    pub(crate) fn write(
+        &mut self,
+        m: &Machine<'_>,
+        log: &GraphLog,
+        words: usize,
+        decode: impl Fn(&[u64]) -> R<Vec<Value>>,
+    ) -> R<()> {
+        let Self::Logged { totals, stopped } = *self else {
+            return Ok(());
+        };
+        let Some(mut graph) = crate::diag::Graph::new(m)? else {
+            return Ok(());
+        };
+        let initial = match totals {
+            ClosingTotals::Bfs(t) => t.initial,
+            ClosingTotals::Dfid(_) | ClosingTotals::Unavailable => 0,
+        };
+        let logged = graph.replay(m, log, words, initial, decode)?;
+        check(logged.matches(totals, stopped), || {
+            WitnessMismatch::GraphTotalsMismatch { logged, totals }
+        })?;
+        *self = Self::Written(graph.finish(m.prog, (initial, logged.roots))?);
+        Ok(())
+    }
+
+    /// The reports of a run that asks for them as `prog` says, None where the confirming run
+    /// makes them
+    pub(crate) fn reports(self, prog: &crate::load::Program) -> R<Option<GraphReports>> {
+        match self {
+            Self::Written(reports) => Ok(Some(reports)),
+            Self::Repeated => Ok(None),
+            Self::Logged { .. } if !prog.coverage && prog.dump.is_none() => Ok(Some((None, None))),
+            Self::Logged { .. } => Err(Fault::Internal(
+                "a compiled search that recorded no state graph".into(),
+            )),
+        }
+    }
+}
+
 pub(crate) enum BoundEvidence {
     Passed {
         stats: super::claimed::ClaimTotals,
         initial: u64,
         lookups: Box<Lookups>,
-        /// The claim itself where it holds the whole graph
-        graph: Option<Box<WireReplay>>,
     },
     Witness(Box<WireReplay>),
 }
@@ -450,13 +527,12 @@ impl WireReplay {
                 }
             }
         }
-        if let Terminal::Pass(history) = terminal
+        if let Terminal::Pass(_) = terminal
             && w.continued.is_none()
         {
             if let ClosingTotals::Bfs(t) = w.claim.unverified_totals() {
                 check(t.finished(), || WitnessMismatch::UnfinishedPassTotals)?;
             }
-            let recorded = history.is_some();
             return Ok(BoundEvidence::Passed {
                 stats: w.totals(),
                 initial: w
@@ -465,7 +541,6 @@ impl WireReplay {
                     .ok_or_else(|| WitnessMismatch::MissingInitialTotals.into_fault())?
                     .generated,
                 lookups: Box::new(lookups),
-                graph: recorded.then(|| Box::new(w)),
             });
         }
         *w.pending.get_mut() = Some(lookups);
@@ -488,71 +563,6 @@ impl WireReplay {
 
     pub(in crate::check) fn terminal(&self) -> R<Terminal<'_>> {
         Terminal::of(self.claim.outcome())
-    }
-
-    /// The coverage and state dump of the claimed search, from the history it was admitted
-    /// with. None where it stopped in Init, which the confirming run writes itself
-    /// ([`Evidence::feeds_graph`](crate::check::witness::Evidence::feeds_graph))
-    pub(crate) fn graph(
-        &self,
-        m: &Machine<'_>,
-    ) -> R<
-        Option<(
-            Option<crate::diag::CoverageReport>,
-            Option<crate::diag::DumpReport>,
-        )>,
-    > {
-        let terminal = self.terminal()?;
-        if let Terminal::Init(_) = terminal {
-            return Ok(None);
-        }
-        let Some(mut graph) = crate::diag::Graph::new(m)? else {
-            return Ok(Some((None, None)));
-        };
-        let decode = |words: &[u64]| self.decode(words);
-        match terminal {
-            Terminal::Pass(Some(h)) => graph.replay(m, h, false, decode)?,
-            Terminal::Expansion {
-                source: ExpansionSource::History(h),
-                ..
-            } => graph.replay(m, h, true, decode)?,
-            // TLC's liveness step follows a whole row, so the row it stops on counts in full
-            Terminal::TemporalNext {
-                source: ExpansionSource::History(h),
-                ..
-            }
-            | Terminal::SafetyTemporal {
-                source: ExpansionSource::History(h),
-                ..
-            }
-            | Terminal::Cycle {
-                source: ExpansionSource::History(h),
-                ..
-            } => graph.replay(m, h, false, decode)?,
-            Terminal::Init(_)
-            | Terminal::Pass(None)
-            | Terminal::Expansion {
-                source: ExpansionSource::StopPath(_),
-                ..
-            }
-            | Terminal::TemporalNext {
-                source: ExpansionSource::StopPath(_),
-                ..
-            }
-            | Terminal::SafetyTemporal {
-                source: ExpansionSource::StopPath(_),
-                ..
-            }
-            | Terminal::Cycle {
-                source: ExpansionSource::StopPath(_),
-                ..
-            } => {
-                return Err(Fault::Internal(
-                    "a compiled search that recorded no state graph".into(),
-                ));
-            }
-        }
-        graph.finish(m.prog, &self.expected).map(Some)
     }
 
     pub(super) fn decode(&self, words: &[u64]) -> R<Vec<Value>> {

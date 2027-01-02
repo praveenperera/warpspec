@@ -42,7 +42,7 @@ pub(crate) enum OrderedBecause {
     DepthFirst { max_set_size: NonZeroU64 },
     /// The claim lists every row, as each event of a continued search names its own
     Continue,
-    /// The request asks for the whole state graph
+    /// The request asks for the state graph, whose steps are logged as one worker takes them
     Graph,
     /// Next writes registers, so its rows have one order and no second expansion
     RegisterWrites,
@@ -79,8 +79,8 @@ impl Route {
                 return Some(Self::Ordered { because: OrderedBecause::DepthFirst { max_set_size }, ahead: None });
             }
             Search::Continue => OrderedBecause::Continue,
-            Search::Bfs if storage.graph => OrderedBecause::Graph,
             Search::Bfs => match (quiet, runtime) {
+                (Some(_), _) if storage.graph => OrderedBecause::Graph,
                 (Some(quiet), _) => return Some(Self::Parallel(quiet)),
                 (None, Some(rt)) if rt.one_worker => OrderedBecause::RegisterWrites,
                 (None, Some(rt)) if rt.prints => OrderedBecause::Prints,
@@ -98,10 +98,9 @@ impl Route {
             Self::Ordered { because, .. } => match because {
                 OrderedBecause::DepthFirst { .. }
                 | OrderedBecause::Continue
-                | OrderedBecause::Graph
                 | OrderedBecause::RegisterWrites
                 | OrderedBecause::Prints => true,
-                OrderedBecause::RuntimeReads => false,
+                OrderedBecause::Graph | OrderedBecause::RuntimeReads => false,
             },
         }
     }

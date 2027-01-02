@@ -6,6 +6,7 @@ use color_eyre::eyre::Result;
 use warpspec_abi::check_order::{CheckMode, Fate, InitPropCheck};
 use warpspec_abi::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, decode_inv_code, decode_pruned_code};
 use warpspec_abi::walk::EmissionCounter;
+use warpspec_abi::wire::graph::RowEnd;
 use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
     Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Visit,
@@ -26,22 +27,20 @@ pub(crate) fn numbered(discovery: Option<u64>) -> Result<u64> {
     discovery.ok_or_else(|| color_eyre::eyre::eyre!("an index of keys alone has no discovery numbers"))
 }
 
-/// A state the constraints kept, as a claim that lists every row holds it
-pub(crate) fn kept_candidate<P: Spec>(state: &P::St, admitted: Admitted) -> Result<Candidate> {
-    let admission = match admitted {
+/// How a claim that lists every row holds a state the constraints kept
+fn listed_admission(admitted: Admitted) -> Result<Admission> {
+    Ok(match admitted {
         Admitted::New => Admission::New,
         Admitted::Repeat(discovery) => Admission::Seen { discovery: numbered(discovery)? },
-    };
-    Ok(Candidate { state: state.as_ref()[..P::words()].to_vec(), admission })
+    })
 }
 
-/// A state the constraints kept, as a [`StopPath`] row holds it (repeats carry no discovery ID)
-pub(crate) fn stop_candidate<P: Spec>(state: &P::St, admitted: Admitted) -> Candidate {
-    let admission = match admitted {
+/// How a [`StopPath`] row holds one, where repeats carry no discovery ID
+fn stop_admission(admitted: Admitted) -> Admission {
+    match admitted {
         Admitted::New => Admission::New,
         Admitted::Repeat(_) => Admission::Visited,
-    };
-    Candidate { state: state.as_ref()[..P::words()].to_vec(), admission }
+    }
 }
 
 pub(crate) fn occurrence<St>(
@@ -53,25 +52,91 @@ pub(crate) fn occurrence<St>(
     Occurrence { action, emission, slot: build.slot, cursor: build.cursor.to_vec(), copy }
 }
 
-/// The occurrences of the row being expanded: counted and listed
+/// The occurrences of the row being expanded: counted and listed. Few rows end up in a claim,
+/// so it keeps its memory from one row to the next and makes the claim's [`Emission`]s only
+/// for a row that does
+#[derive(Default)]
 pub(crate) struct RowLog {
     pub(super) intermediates: u64,
     pub(super) emitted: u64,
     /// Those the constraints kept
     pub(super) kept: u64,
-    pub(super) emissions: Vec<Emission>,
+    noted: Vec<Noted>,
+    /// The cursor and then the state of each of `noted`
+    words: Vec<u64>,
+}
+
+/// An occurrence without its words
+struct Noted {
+    action: u32,
+    emission: u64,
+    slot: u32,
+    copy: u32,
+    cursor: usize,
+    state: usize,
+    admission: Admission,
 }
 
 impl RowLog {
-    fn new() -> Self {
-        Self { intermediates: 0, emitted: 0, kept: 0, emissions: Vec::new() }
+    fn clear(&mut self) {
+        (self.intermediates, self.emitted, self.kept) = (0, 0, 0);
+        self.noted.clear();
+        self.words.clear();
     }
 
-    /// Counts an occurrence, `kept` where the constraints kept its state
-    fn push(&mut self, kept: bool, emission: Emission) {
+    /// Counts copy `copy` of `build`, the `emission`th of `action`, `kept` where the constraints
+    /// kept its `state`
+    #[allow(clippy::too_many_arguments)]
+    fn push<St>(
+        &mut self,
+        kept: bool,
+        action: u32,
+        emission: u64,
+        build: &OrderedBuild<'_, St>,
+        copy: u32,
+        state: &[u64],
+        admission: Admission,
+    ) {
         self.emitted += 1;
         self.kept += u64::from(kept);
-        self.emissions.push(emission);
+        self.words.extend_from_slice(build.cursor);
+        self.words.extend_from_slice(state);
+        let (cursor, state) = (build.cursor.len(), state.len());
+        self.noted.push(Noted { action, emission, slot: build.slot, copy, cursor, state, admission });
+    }
+
+    /// Counts the emission a raising VIEW ends the row with
+    fn push_ending(&mut self, Emission { occurrence, candidate }: Emission) {
+        let Occurrence { action, emission, slot, cursor, copy } = occurrence;
+        self.emitted += 1;
+        self.kept += 1;
+        self.words.extend_from_slice(&cursor);
+        self.words.extend_from_slice(&candidate.state);
+        let (cursor, state) = (cursor.len(), candidate.state.len());
+        self.noted.push(Noted { action, emission, slot, copy, cursor, state, admission: candidate.admission });
+    }
+
+    /// What the row that ends a search adds to its [`StopPath`]: the intermediate states and the
+    /// occurrences
+    pub(super) fn ending(&self) -> (u64, Vec<Emission>) {
+        (self.intermediates, self.emissions())
+    }
+
+    /// The occurrences as a claim lists them
+    pub(super) fn emissions(&self) -> Vec<Emission> {
+        let mut words = self.words.as_slice();
+        let mut take = |n| {
+            let (taken, rest) = words.split_at(n);
+            words = rest;
+            taken.to_vec()
+        };
+        self.noted
+            .iter()
+            .map(|n| Emission {
+                occurrence: Occurrence { action: n.action, emission: n.emission, slot: n.slot, cursor: take(n.cursor), copy: n.copy },
+                candidate: Candidate { state: take(n.state), admission: n.admission.clone() },
+            })
+            .collect()
     }
 }
 
@@ -375,11 +440,12 @@ pub(super) struct Rows {
     pub(super) events: Vec<Event>,
     /// Scratch words for the atoms of properties
     pub(super) bits: Vec<u64>,
+    /// The occurrences of the row expanded last
+    pub(super) log: RowLog,
 }
 
 /// One state expanded
 pub(super) struct Row<St> {
-    pub(super) log: RowLog,
     pub(super) visit: Visit,
     /// States it discovered
     pub(super) inserted: u64,
@@ -409,13 +475,14 @@ pub(super) fn ordered_row<P: Spec>(
 ) -> Row<P::St> {
     let before = seen.states.len();
     table.start_row(before);
+    rows.log.clear();
     let mut expansion = Expansion::<P> {
         rows, seen, table, lineage, index, state,
         built: 0,
         action_size: None,
         replay: EmissionCounter::default(),
         tail: None,
-        row: Row { log: RowLog::new(), visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
+        row: Row { visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
     };
     let walked = walk(&mut |build| match expansion.build(build) {
         Ok(()) => false,
@@ -455,9 +522,18 @@ impl<P: Spec> Expansion<'_, P> {
             self.row.stop = Some(RowStop::Damaged(why));
         } else if self.row.stop.is_none() {
             self.row.stop = self.tail.map(|(_, stop)| stop);
-            if self.row.stop.is_none() && self.row.log.emitted == 0 && self.row.log.intermediates == 0 && self.rows.deadlock {
+            if self.row.stop.is_none() && self.rows.log.emitted == 0 && self.rows.log.intermediates == 0 && self.rows.deadlock {
                 self.row.stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
             }
+        }
+        if let Some(graph) = &mut self.seen.graph {
+            graph.end(self.rows.log.intermediates, match &self.row.stop {
+                None => RowEnd::Settled,
+                Some(RowStop::Fault(
+                    ExpansionFault::Constraint { .. } | ExpansionFault::Check(SuccessorCheck::View { .. }),
+                )) => RowEnd::Raised,
+                Some(_) => RowEnd::Stopped,
+            });
         }
         self.row
     }
@@ -490,7 +566,7 @@ impl<P: Spec> Expansion<'_, P> {
         let action = self.action(&b)?;
         if b.outcome == BuildOutcome::Intermediate {
             if self.rows.max_set_size.is_none() {
-                self.row.log.intermediates += u64::from(b.copies);
+                self.rows.log.intermediates += u64::from(b.copies);
             }
             return Ok(());
         }
@@ -527,7 +603,7 @@ impl<P: Spec> Expansion<'_, P> {
     fn copies(&mut self, action: u32, b: &OrderedBuild<'_, P::St>, successor: Successor) -> Result<(), RowStop> {
         for copy in 0..b.copies {
             let number = self.replay.number(action).ok_or(RowStop::Damaged(ACTIONS_OUT_OF_ORDER))?;
-            let emission = self.row.log.emitted;
+            let emission = self.rows.log.emitted;
             let stop = match successor {
                 Successor::Kept => {
                     let pending = self.admit(b, action, number, copy)?;
@@ -539,8 +615,10 @@ impl<P: Spec> Expansion<'_, P> {
                     stop
                 }
                 Successor::Pruned(check) => {
-                    let candidate = Candidate { state: b.state.as_ref()[..P::words()].to_vec(), admission: Admission::Pruned };
-                    self.row.log.push(false, Emission { occurrence: occurrence(action, number, b, copy), candidate });
+                    self.rows.log.push(false, action, number, b, copy, &b.state.as_ref()[..P::words()], Admission::Pruned);
+                    if let Some(graph) = &mut self.seen.graph {
+                        graph.pruned(action);
+                    }
                     let Some(check) = check.map_err(RowStop::Damaged)? else { continue };
                     let stop = pruned_stop::<P>(self.rows.mode, check);
                     if self.rows.mode == CheckMode::Continue
@@ -570,14 +648,26 @@ impl<P: Spec> Expansion<'_, P> {
         let pending = self.seen.admit_for_check(self.table, self.rows.mode, *b.state).map_err(RowStop::Storage)?;
         let admitted = pending.admission();
         if admitted == Admitted::New && let Some(lineage) = self.lineage.as_deref_mut() {
-            lineage.push(self.index as u64, self.row.log.kept).map_err(|e| RowStop::Storage(e.into()))?;
+            lineage.push(self.index as u64, self.rows.log.kept).map_err(|e| RowStop::Storage(e.into()))?;
         }
-        let candidate = if self.rows.listed {
-            kept_candidate::<P>(b.state, admitted).map_err(|e| RowStop::Storage(e.into()))?
+        let admission = if self.rows.listed {
+            listed_admission(admitted).map_err(|e| RowStop::Storage(e.into()))?
         } else {
-            stop_candidate::<P>(b.state, admitted)
+            stop_admission(admitted)
         };
-        self.row.log.push(true, Emission { occurrence: occurrence(action, number, b, copy), candidate });
+        let words = &b.state.as_ref()[..P::words()];
+        self.rows.log.push(true, action, number, b, copy, words, admission);
+        if let Some(graph) = &mut self.seen.graph {
+            match admitted {
+                Admitted::New => graph.new_state(action, words),
+                Admitted::Repeat(discovery) => {
+                    let discovery = numbered(discovery).map_err(|e| RowStop::Storage(e.into()))?;
+                    if !graph.seen(action, discovery) {
+                        return Err(RowStop::Damaged("a repeated state the search never found"));
+                    }
+                }
+            }
+        }
         if self.rows.liveness {
             let discovery = match admitted {
                 Admitted::New => Some(self.seen.states.len() as u64 - 1),
@@ -638,7 +728,7 @@ impl<P: Spec> Expansion<'_, P> {
             let (ending, failure) = ExpansionFault::view(
                 at, b.state.as_ref()[..P::words()].to_vec(), ClaimFault { site, raised },
             );
-            self.row.log.push(true, ending);
+            self.rows.log.push_ending(ending);
             return RowStop::Fault(failure);
         }
         let stop = build_stop(kind, site, at);

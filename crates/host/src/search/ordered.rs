@@ -8,7 +8,7 @@ use color_eyre::eyre::{Result, ensure, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate};
 use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, VisitEnd, WorkerStop};
 use warpspec_abi::wire::claim::{
-    self, BfsExit, Checkpoint, ContinueExit, DfidExit, Emission, EngineStop, Expansion, ExpansionExit,
+    self, BfsExit, Checkpoint, ContinueExit, DfidExit, EngineStop, Expansion, ExpansionExit,
     ExpansionFault, ExpansionStop, FatalEvent, FiniteTemporalExit, FiniteTemporalStop, FinishedCounts, History,
     LassoExit, LassoStop, Passed, Progress, Request, SearchExit, Stop, StopPath, StoppedStep, SuccessorCheck,
     TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
@@ -23,7 +23,7 @@ use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
 use super::pool::Pool;
 use super::route::{Quiet, Route};
-use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
+use super::row::{RowLog, RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
 use super::unreduced;
 use super::visited::{Numbering, Visited};
@@ -213,7 +213,7 @@ impl<P: Spec> Search<'_, P> {
             Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
-        let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let keep_all = route.lists_rows() || self.request.seen_states;
         // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
         let can_fast_bitmap = matches!(route, Route::Parallel(_))
             && self.table.bitmap().is_some()
@@ -395,15 +395,14 @@ impl<P: Spec> Search<'_, P> {
                     None => P::ordered_builds(&state, visitor),
                 },
             );
-            let emitted = row.log.emitted + row.log.intermediates;
-            self.seen.tally.keep(row.log.kept)?;
+            let emitted = self.rows.log.emitted + self.rows.log.intermediates;
+            self.seen.tally.keep(self.rows.log.kept)?;
             expanded += 1;
-            let row_emissions = if self.rows.listed {
-                self.history.rows.push(Expansion { intermediates: row.log.intermediates, parent: index as u64, visit: row.visit, emissions: row.log.emissions });
-                (0, Vec::new())
-            } else {
-                (row.log.intermediates, row.log.emissions)
-            };
+            if self.rows.listed {
+                let RowLog { intermediates, .. } = self.rows.log;
+                let emissions = self.rows.log.emissions();
+                self.history.rows.push(Expansion { intermediates, parent: index as u64, visit: row.visit, emissions });
+            }
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
             if let Some(stop) = row.stop {
@@ -419,7 +418,7 @@ impl<P: Spec> Search<'_, P> {
                 return match stop {
                     RowStop::Storage(_) => unreachable!("handled above"),
                     RowStop::Fault(failure) => {
-                        self.fail(failure, index, row.log.emitted, &state, row_emissions, row_before, keep_all, step)
+                        self.fail(failure, index, &state, row_before, keep_all, step)
                     }
                     // a new state is not queued before its invariants pass
                     RowStop::Unchecked => Ok(refusal(
@@ -456,7 +455,7 @@ impl<P: Spec> Search<'_, P> {
                                 raised,
                             })));
                         }
-                        let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(&state), row_emissions, row_before)?;
+                        let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(&state), self.rows.log.ending(), row_before)?;
                         let raised = match raised_step_on::<P>(&path.last.emissions, &state, &raised) {
                             Ok(raised) => raised,
                             Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
@@ -465,7 +464,7 @@ impl<P: Spec> Search<'_, P> {
                     }
                     Ok(Next::Safety { check, path }) => {
                         let status = if expanded < self.seen.states.len() { TemporalStatus::Partial } else { TemporalStatus::Complete };
-                        return self.finite(check, &path, status, index, &state, row_emissions, row_before);
+                        return self.finite(check, &path, status, index, &state, row_before);
                     }
                     Err(e) => return refused(e),
                 }
@@ -574,11 +573,7 @@ impl<P: Spec> Search<'_, P> {
                 counts: FinishedCounts::Recorded(self.history),
             })
         } else {
-            SearchExit::Bfs(if self.storage.graph {
-                BfsExit::Recorded(self.history)
-            } else {
-                BfsExit::Finished { totals, roots: prefix.inserted }
-            })
+            SearchExit::Bfs(BfsExit::Finished { totals, roots: prefix.inserted })
         })
     }
 
@@ -613,15 +608,13 @@ impl<P: Spec> Search<'_, P> {
         mut self,
         mut failure: ExpansionFault,
         index: usize,
-        emitted: u64,
         state: &P::St,
-        row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
         keep_all: bool,
         step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
     ) -> Result<SearchExit> {
         if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
-            *later = later_successors(&self.seen.states, self.table, state, emitted, keep_all && self.rows.listed)?;
+            *later = later_successors(&self.seen.states, self.table, state, self.rows.log.emitted, keep_all && self.rows.listed)?;
         }
         let depth_first = self.rows.mode == CheckMode::Dfid;
         if depth_first
@@ -632,7 +625,7 @@ impl<P: Spec> Search<'_, P> {
             return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
         }
         if !self.rows.listed {
-            let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
+            let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), self.rows.log.ending(), row_before)?;
             let step = match &mut self.live {
                 None => None,
                 Some(recorder) => {
@@ -701,7 +694,6 @@ impl<P: Spec> Search<'_, P> {
         status: TemporalStatus,
         index: usize,
         state: &P::St,
-        row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
     ) -> Result<SearchExit> {
         let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
@@ -716,7 +708,7 @@ impl<P: Spec> Search<'_, P> {
                 status,
             })));
         }
-        let stop = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
+        let stop = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), self.rows.log.ending(), row_before)?;
         let path = finite_path_from_lineage::<P>(&self.lineage, self.table, path)?;
         Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop { stop, property, path, status })))
     }

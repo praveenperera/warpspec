@@ -118,7 +118,6 @@ pub(super) fn invariant_overflow<'c>(
             .transpose(),
         SearchExit::Bfs(
             BfsExit::Finished { .. }
-            | BfsExit::Recorded(_)
             | BfsExit::TemporalNext(_)
             | BfsExit::TemporalNextStop(_)
             | BfsExit::SafetyTemporal(_)

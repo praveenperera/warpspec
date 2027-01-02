@@ -447,7 +447,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
         report::overflow(&package, which, reason, path, stats_at(claim)?)
     }
 
-    fn verify(self, search: Search<'run, '_>, exit: HostExit) -> Outcome {
+    fn verify(self, search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
+        let graph = exit.take_graph();
         let engine = self.engine();
         let ready = &self.ready;
         let input = search.input;
@@ -511,7 +512,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
             && !matches!(
                 claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
+                SearchExit::Bfs(BfsExit::Finished { .. })
                     | SearchExit::Dfid(DfidExit::Finished { .. })
             );
         let cold = Cold {
@@ -526,12 +527,16 @@ impl<'a, 'run> Attempt<'a, 'run> {
             },
         };
         let warm = Candidate::of(&cold, &claim, self.output);
-        let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
+        let mut bound =
+            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
         if needs_registers {
             return self.decline(Fallback::new(
                 FallbackKind::Unsupported,
                 "verifying this witness requires a TLC register read in Init".into(),
             ));
+        }
+        if let Some(log) = &graph {
+            ready.record_graph(&search.bound, exec_model, &mut bound, log)?;
         }
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;

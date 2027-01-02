@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -1193,8 +1193,6 @@ pub enum BfsExit {
         /// Distinct initial states after constraints and deduplication
         roots: u64,
     },
-    /// Drained queue with the graph a dump or coverage reads, whose rows give the totals
-    Recorded(History),
     /// During Init
     InitFailure(InitExit),
     /// During a worker expansion (with full history)

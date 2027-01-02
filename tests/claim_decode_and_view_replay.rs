@@ -14,8 +14,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Candidate, Emission, Encoding, ExecutionId, ExitClaim, Expansion, History,
-    Occurrence, Request, Search, SearchExit, StartupId, Visit,
+    Admission, Candidate, ContinueExit, Emission, Encoding, ExecutionId, ExitClaim, Expansion,
+    FinishedCounts, History, Occurrence, Request, Search, SearchExit, StartupId, Visit,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 
@@ -423,7 +423,7 @@ fn recorded() -> HostExit {
         deadlock: false,
         liveness: false,
         seen_states: true,
-        search: Search::Bfs,
+        search: Search::Continue,
     };
     let state = |n: u64| vec![n, n % 7];
     let new = |n| Candidate {
@@ -451,7 +451,10 @@ fn recorded() -> HostExit {
         })
         .collect();
     let roots = vec![new(0)];
-    let outcome = SearchExit::Bfs(BfsExit::Recorded(History { roots, rows }));
+    let outcome = SearchExit::Continue(ContinueExit::Finished {
+        violations: vec![],
+        counts: FinishedCounts::Recorded(History { roots, rows }),
+    });
     HostExit::admit(
         ExitClaim::new(request, outcome).unwrap(),
         Registers::Unchanged {},
@@ -477,7 +480,9 @@ fn a_recorded_search_crosses_the_runner_protocol_in_bounded_memory() {
         let claim = serde_json::from_slice::<Value>(&bytes).unwrap()["claim"].take();
         serde_json::from_str::<Value>(claim.as_str().unwrap()).unwrap()
     });
-    let rows = tree["outcome"]["data"]["data"]["rows"].as_array().unwrap();
+    let rows = tree["outcome"]["data"]["data"]["counts"]["data"]["rows"]
+        .as_array()
+        .unwrap();
     assert_eq!(rows.len() as u64, STATES);
     println!(
         "message {}, encode {}, receive {}, one tree {} bytes a state",

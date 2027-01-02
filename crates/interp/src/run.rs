@@ -89,7 +89,7 @@
 //! }
 //! ```
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
@@ -98,6 +98,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
+use warpspec_abi::wire::graph::GraphLog;
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
@@ -107,9 +108,9 @@ use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
-    StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    settle_result, stop,
+    BoundEvidence, Ending, Finalizing, Found, GraphEvidence, Limits, Lookups, Report, SearchInput,
+    SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup,
+    conclude, settle_result, stop,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
@@ -877,7 +878,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     fn complete(
         self,
-        evidence: SearchInput<BoundEvidence>,
+        evidence: SearchInput<(BoundEvidence, GraphEvidence)>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         self.until_boundary(evidence, progress)?
@@ -886,7 +887,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     fn until_boundary(
         self,
-        evidence: SearchInput<BoundEvidence>,
+        evidence: SearchInput<(BoundEvidence, GraphEvidence)>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<Option<(SearchedRun<'run, C>, VerifiedSearchExit<'run>)>, Stop> {
         let prog = self.prog;
@@ -904,25 +905,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             )
         };
         let r = match evidence {
-            SearchInput::Compiled(BoundEvidence::Passed {
-                stats,
-                initial,
-                lookups,
+            SearchInput::Compiled((
+                BoundEvidence::Passed {
+                    stats,
+                    initial,
+                    lookups,
+                },
                 graph,
-            }) => {
-                let (coverage, dump) = match graph {
-                    Some(graph) => graph.graph(&self.m),
-                    None if prog.coverage || prog.dump.is_some() => Ok(None),
-                    None => Ok(Some((None, None))),
-                }
-                .and_then(|recorded| {
-                    recorded.ok_or_else(|| {
-                        crate::error::Fault::Internal(
-                            "a compiled search that recorded no state graph".into(),
-                        )
-                    })
-                })
-                .map_err(|f| after_startup(&self.m, stop(f)))?;
+            )) => {
+                let (coverage, dump) = graph
+                    .reports(prog)
+                    .map_err(|f| after_startup(&self.m, stop(f)))?
+                    .ok_or_else(|| Stop::Fault("a passing search that stopped in Init".into()))?;
                 self.m.output.prints.enter(PrintPhase::Search);
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
@@ -947,14 +941,14 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     finalizing.map(|_| Ending::NoTrace { initial }),
                 )))
             }
-            SearchInput::Compiled(BoundEvidence::Witness(w)) => {
-                let history = w
-                    .graph(&self.m)
+            SearchInput::Compiled((BoundEvidence::Witness(w), graph)) => {
+                let logged = graph
+                    .reports(prog)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
                 run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(|answer| {
                     answer.map(
                         |((verdict, stats, trace, symmetry, coverage, dump), ending)| {
-                            let (coverage, dump) = history.unwrap_or((coverage, dump));
+                            let (coverage, dump) = logged.unwrap_or((coverage, dump));
                             ((verdict, stats, trace, symmetry, coverage, dump), ending)
                         },
                     )
@@ -1157,12 +1151,53 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     .collect::<Result<_, _>>()?,
             ),
         };
+        let graph = GraphEvidence::of(claim).map_err(|f| after_startup(&self.m, stop(f)))?;
         let evidence = WireReplay::bind(matched, states, lookups)
             .map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
             made_strings,
             evidence,
+            graph,
             brand: PhantomData,
+        })
+    }
+
+    /// Writes the coverage and the state dump this run asks for from the `log` of the search
+    /// that `exit` claims, with the package that bound it
+    pub fn record_graph(
+        &self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+        exit: &mut BoundClaim<'run>,
+        log: &GraphLog,
+    ) -> Result<(), Stop> {
+        let vars = self.prog.hir.vars.len();
+        let value = self.decoder(input, exit.made_strings);
+        // the writer fails with its own faults. A state that does not decode stops the run as it
+        // does where a claim carries it
+        let undecoded = RefCell::new(None);
+        let decode = |words: &[u64]| {
+            let row = model
+                .decode(&input.input.startup.tree, words)
+                .map_err(|_| self.rejected())
+                .and_then(|row| row.iter().map(value).collect::<Result<Vec<_>, _>>())
+                .and_then(|row| {
+                    (row.len() == vars)
+                        .then_some(row)
+                        .ok_or_else(|| self.rejected())
+                });
+            row.map_err(|stop| {
+                *undecoded.borrow_mut() = Some(stop);
+                crate::error::Fault::Internal("a logged state does not decode".into())
+            })
+        };
+        let written = usize::try_from(model.words())
+            .map_err(|_| self.rejected())
+            .map(|words| exit.graph.write(&self.m, log, words, decode))?;
+        written.map_err(|f| {
+            undecoded
+                .take()
+                .unwrap_or_else(|| after_startup(&self.m, stop(f)))
         })
     }
 
@@ -1201,7 +1236,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .check_order()
                 .map_err(Stop::Unsupported)?;
         }
-        self.complete(SearchInput::Compiled(exit.evidence), |_| {})
+        self.complete(SearchInput::Compiled((exit.evidence, exit.graph)), |_| {})
     }
 
     fn decoder(
@@ -1342,6 +1377,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 pub struct BoundClaim<'run> {
     made_strings: MadeStrings,
     evidence: BoundEvidence,
+    graph: GraphEvidence,
     brand: PhantomData<RunIdentity<'run>>,
 }
 
