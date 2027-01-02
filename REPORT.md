@@ -1,4 +1,4 @@
-WORKING
+DONE: 4f22e5a149cc16898cff12df896cd86d9966315d
 
 # Output safety, `doctor`, `cache status` and cache ownership
 
@@ -68,8 +68,8 @@ Commits after `84151cbe` change only tests (`git diff --stat 84151cbe HEAD`), so
 | `cargo fmt --check` (workspace, `xtask`), clippy `-D warnings` (workspace, `xtask`), `check-arch`, `check-internal-ids` | `4f22e5a1` | pass |
 | `warpspec` unit tests 205, `cache_eviction` 43, `cache_doctor` 16, `output_safety` 10, `schema` 28, `cli_surface` 44, `code_cache` 18, `gen_outputs` 6, `single_binary` 2 | `4f22e5a1` | pass |
 | `tests/tlc.rs` | `8a707f9a` | 126 pass |
-| `tests/check.rs`, whole | `4f22e5a1` | CHECK_RESULT |
-| `tests/tier0.rs`, whole | `4f22e5a1` | TIER0_RESULT |
+| `tests/check.rs`, whole | `4f22e5a1` | 225 pass, 2 fail as on the base commit, below |
+| `tests/tier0.rs`, whole | `4f22e5a1` | 41 pass |
 | `soundness_audit`, modules `shadowing`, `hostile_text`, `gen_error_class`, `stop_cause`, `tool_answers`, `emitted_stop`, `warm_cache`, `generator_record`, `speculative` | `84151cbe` | 133 pass, 3 failed for want of `third_party/CommunityModules`; those 3 pass with the repository's own copy put there |
 | `warpspec-tlc-value` and `warpspec-interp` `--lib`, `community` | `84151cbe` | pass |
 | `warpspec-cuda`, all tests that need no GPU | `84151cbe` | pass |
