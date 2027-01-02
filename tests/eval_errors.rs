@@ -622,12 +622,15 @@ Inv == y = 0 \/ y = -x
     )
     .expect("write spec");
     std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
-    for (backend, want_engine) in [
-        ("jit", Some("jit")),
-        ("rustc", Some("rustc")),
-        ("interp", Some("interp")),
-        (harness::AUTO_COLD, None),
-    ] {
+    for (backend, want_engine) in harness::active_rows(
+        [
+            ("jit", Some("jit")),
+            ("rustc", Some("rustc")),
+            ("interp", Some("interp")),
+            (harness::AUTO_COLD, None),
+        ],
+        |row| row.0,
+    ) {
         let out = harness::warpspec(&[
             "check",
             ok_spec.to_str().expect("spec"),

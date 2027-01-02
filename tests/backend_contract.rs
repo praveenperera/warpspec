@@ -173,15 +173,18 @@ fn forced_cpu_runners() {
 
 #[test]
 fn cpu_selection_bypasses_device_admission() {
-    for (args, cpu) in [
-        (&["--cpu"][..], "jit"),
-        (&["--cpu", "--cpu-backend", "jit"], "jit"),
-        (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
-        (&["--cpu", "--cpu-backend", "interp"], "interp"),
-        (&["--cpu-backend", "jit"], "jit"),
-        (&["--cpu-backend", "rustc"], "rustc"),
-        (&["--cpu-backend", "interp"], "interp"),
-    ] {
+    for (args, cpu) in crate::harness::active_rows(
+        [
+            (&["--cpu"][..], "jit"),
+            (&["--cpu", "--cpu-backend", "jit"], "jit"),
+            (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu", "--cpu-backend", "interp"], "interp"),
+            (&["--cpu-backend", "jit"], "jit"),
+            (&["--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu-backend", "interp"], "interp"),
+        ],
+        |row| row.1,
+    ) {
         let r = check("", args, Some("nvrtc"), 0);
         assert_eq!(r["backend"], "cpu");
         assert_eq!(r["cpu_backend"], cpu);

@@ -26,11 +26,13 @@ fn assert_runtime_sort(module: &str, want: Tlc, answer: &Answer) {
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    for mode in &crate::support::modes(dir.path(), module)[1..] {
-        let mut args = vec!["--cpu-backend".into(), "rustc".into()];
-        args.extend_from_slice(mode);
-        let (code, v) = crate::support::check_fixture_with(module, &args);
-        assert_declined(module, code, &v, RuntimeSort);
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for mode in &crate::support::modes(dir.path(), module)[1..] {
+            let mut args = vec!["--cpu-backend".into(), backend.into()];
+            args.extend_from_slice(mode);
+            let (code, v) = crate::support::check_fixture_with(module, &args);
+            assert_declined(module, code, &v, RuntimeSort);
+        }
     }
 }
 

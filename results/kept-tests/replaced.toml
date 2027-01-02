@@ -854,7 +854,49 @@ protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
 reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
 
 [[replaced]]
+test = "warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_with_rustc"
+change = "deleted"
+protected_by = ["warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/function_domain_error_parity::the_rustc_runner_raises_and_refuses_as_the_jit_does"
+change = "deleted"
+protected_by = ["warpspec/function_domain_error_parity::raises_and_refuses_as_the_jit_does_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/nested_temporal::the_rustc_runner_gives_tlcs_answer"
+change = "deleted"
+protected_by = ["warpspec/nested_temporal::tlcs_answer_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/parallel_search::the_rustc_runner_answers_the_same_on_any_threads"
+change = "deleted"
+protected_by = ["warpspec/parallel_search::the_same_answer_on_any_threads_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
 test = "warpspec/symmetry_generated::asymmetric_invariants_see_each_orbits_first_state_with_rustc"
 change = "deleted"
 protected_by = ["warpspec/symmetry_generated::asymmetric_invariants_see_each_orbits_first_state_on_rustc"]
 reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/check::dump_dot_and_coverage_under_a_view_match_tlc"
+change = { weakened = "8c1051b2b0b6c037cc3c1edaf4dd369160d1a15dfbe5fb9beeea44f40860ca39" }
+protected_by = ["warpspec/check::dump_dot_and_coverage_under_a_view_match_tlc"]
+reason = "It makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec/check::view_collapses_states_with_one_view"
+change = { weakened = "a0586293f741bbab6f200f9ed95ca6a74739c3a9871d4ca95ea51d4f23341311" }
+protected_by = ["warpspec/check::view_collapses_states_with_one_view"]
+reason = "The JIT's run moved into the loop over both compiled backends, which makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"
+change = { weakened = "d51630838235c29294e6d0002ecb3f01ff656e338e243314a2140cc28778608b" }
+protected_by = ["warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"]
+reason = "It requires the refusal under each storage of the JIT as well as of the rustc runner. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"

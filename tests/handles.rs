@@ -1,5 +1,8 @@
 //! The state words, their decoder and the producing arena travel together
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::{fs, path::Path, process::Command, sync::Arc};
 
 use serde_json::Value as Json;
@@ -101,7 +104,10 @@ fn nested_state_replays_across_engines_and_requires_the_saved_arena() {
     // the trace is the same whichever engine wins the race
     let cold = check_with("auto", &[], false, 12, Tier0::Cold);
     assert_eq!(cold["trace"], expected["trace"]);
-    for (save, load) in [("jit", "rustc"), ("rustc", "jit")] {
+    for (save, load) in harness::active_rows(
+        [("jit", "jit"), ("jit", "rustc"), ("rustc", "jit")],
+        |&(save, load)| if load == "jit" { save } else { load },
+    ) {
         let direct = check(save, &[], false, 12);
         assert_eq!(direct["cpu_backend"], save);
         assert_eq!(direct["trace"], expected["trace"]);

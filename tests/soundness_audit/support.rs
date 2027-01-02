@@ -641,6 +641,19 @@ pub fn between(text: &str, from: &str, to: &str) -> String {
     lines[start..end].join("\n")
 }
 
+/// Each active backend with its exit, from the exits of interp, a cold check, jit and rustc
+pub fn exits_by_backend([interp, auto, jit, rustc]: [i32; 4]) -> Vec<(&'static str, i32)> {
+    crate::harness::active_rows(
+        [
+            ("interp", interp),
+            (AUTO_COLD, auto),
+            ("jit", jit),
+            ("rustc", rustc),
+        ],
+        |row| row.0,
+    )
+}
+
 /// The storage modes a check runs under: exact, `--compact` and `--spill`, the spill
 /// directory under `dir`
 pub fn modes(dir: &Path, name: &str) -> [Vec<String>; 3] {

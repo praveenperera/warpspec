@@ -65,10 +65,12 @@ fn branches_of_one_member_come_before_the_next_member() {
         assert_eq!(ys, [json!(0), json!(1)], "{backend}: {v}");
     }
     // under the VIEW, y = 1 is the view's state, so Inv holds: TLC's 5 states generated, 2
-    // distinct, depth 2 (results/tlc/regress/member_order-w1.log); only rustc checks a VIEW
-    let (code, v) = check("MemberOrder", "MemberOrder", "rustc");
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(counts(&v), (2, 5, 2), "{v}");
+    // distinct, depth 2 (results/tlc/regress/member_order-w1.log)
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        let (code, v) = check("MemberOrder", "MemberOrder", backend);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(counts(&v), (2, 5, 2), "{v}");
+    }
 }
 
 /// A branching conjunct after an `\E` over a 257-member runtime set must still try its
@@ -437,19 +439,21 @@ fn a_powerset_successor_walk_follows_tlcs_subset_order() {
             assert_eq!(trace_of(&v, "x"), [json!(0), json!(1)], "{at}: {v}");
         }
     }
-    for mode in view_modes(dir.path()) {
-        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-        let at = format!("ViewPowersetOrder rustc {mode:?}");
-        let (code, v) = check_with("ViewPowersetOrder", "ViewPowersetOrder", "rustc", &mode);
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
-        assert_eq!(counts(&v), (3, 35, 2), "{at}: {v}");
-        if !mode.contains(&"--no-trace") {
-            assert_eq!(
-                lasso_of(&v, "x"),
-                (vec![json!(0), json!(1)], json!("Stuttering")),
-                "{at}: {v}"
-            );
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for mode in view_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("ViewPowersetOrder {backend} {mode:?}");
+            let (code, v) = check_with("ViewPowersetOrder", "ViewPowersetOrder", backend, &mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+            assert_eq!(counts(&v), (3, 35, 2), "{at}: {v}");
+            if !mode.contains(&"--no-trace") {
+                assert_eq!(
+                    lasso_of(&v, "x"),
+                    (vec![json!(0), json!(1)], json!("Stuttering")),
+                    "{at}: {v}"
+                );
+            }
         }
     }
 }
@@ -550,18 +554,20 @@ fn strings_follow_tlcs_intern_order() {
         pair.sort_unstable();
         assert_eq!(pair, ["se", "sf"], "{backend}: {v}");
     }
-    for mode in view_modes(dir.path()) {
-        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-        let at = format!("ViewStringOrder rustc {mode:?}");
-        let (code, v) = check_with("ViewStringOrder", "ViewStringOrder", "rustc", &mode);
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(counts(&v), (2, 4, 2), "{at}: {v}");
-        if !mode.contains(&"--no-trace") {
-            assert_eq!(
-                lasso_of(&v, "x"),
-                (vec![json!("init"), json!("zq")], json!("Stuttering")),
-                "{at}: {v}"
-            );
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for mode in view_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("ViewStringOrder {backend} {mode:?}");
+            let (code, v) = check_with("ViewStringOrder", "ViewStringOrder", backend, &mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(counts(&v), (2, 4, 2), "{at}: {v}");
+            if !mode.contains(&"--no-trace") {
+                assert_eq!(
+                    lasso_of(&v, "x"),
+                    (vec![json!("init"), json!("zq")], json!("Stuttering")),
+                    "{at}: {v}"
+                );
+            }
         }
     }
 }
@@ -607,23 +613,25 @@ fn initial_states_and_built_sets_follow_tlcs_string_order() {
             "{backend}: {v}"
         );
     }
-    for mode in view_modes(dir.path()) {
-        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-        let at = format!("ViewInitUniqueStrings rustc {mode:?}");
-        let (code, v) = check_with(
-            "ViewInitUniqueStrings",
-            "ViewInitUniqueStrings",
-            "rustc",
-            &mode,
-        );
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(counts(&v), (1, 3, 1), "{at}: {v}");
-        if !mode.contains(&"--no-trace") {
-            assert_eq!(
-                lasso_of(&v, "x"),
-                (vec![json!("zz_value_pr130")], json!("Stuttering")),
-                "{at}: {v}"
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for mode in view_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("ViewInitUniqueStrings {backend} {mode:?}");
+            let (code, v) = check_with(
+                "ViewInitUniqueStrings",
+                "ViewInitUniqueStrings",
+                backend,
+                &mode,
             );
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 3, 1), "{at}: {v}");
+            if !mode.contains(&"--no-trace") {
+                assert_eq!(
+                    lasso_of(&v, "x"),
+                    (vec![json!("zz_value_pr130")], json!("Stuttering")),
+                    "{at}: {v}"
+                );
+            }
         }
     }
 }

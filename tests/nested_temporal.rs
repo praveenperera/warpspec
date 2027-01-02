@@ -193,6 +193,8 @@ fn the_jit_gives_tlcs_answer() {
 }
 
 #[test]
-fn the_rustc_runner_gives_tlcs_answer() {
-    compiled_gives_tlcs_answer("rustc");
+fn tlcs_answer_on_rustc() {
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        compiled_gives_tlcs_answer(backend);
+    }
 }

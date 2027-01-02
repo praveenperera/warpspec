@@ -1249,13 +1249,16 @@ fn pending_writes_preserve_file_access_and_create_parent_directories() {
         let tla = format!(
             "---- MODULE Main ----\nEXTENDS Naturals, TLC, CSV, Json\nVARIABLE x\nInit == x = 0{init}\nNext == x' = x\n{property}\n====\n"
         );
-        for (backend, extra) in [
-            (AUTO_COLD, &[][..]),
-            ("interp", &[]),
-            ("jit", &[]),
-            ("jit", &["--compact", "64"]),
-            ("rustc", &[]),
-        ] {
+        for (backend, extra) in crate::harness::active_rows(
+            [
+                (AUTO_COLD, &[][..]),
+                ("interp", &[]),
+                ("jit", &[]),
+                ("jit", &["--compact", "64"]),
+                ("rustc", &[]),
+            ],
+            |row| row.0,
+        ) {
             let dir = tempdir().unwrap();
             let file = dir.path().join(path);
             let restricted = path == "state.json";

@@ -432,17 +432,20 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
         "--spill-ram",
         "0",
     ];
-    for (backend, ran, storage) in [
-        ("interp", "interp", &[][..]),
-        (AUTO_COLD, "auto-cold", &[]),
-        ("auto", "jit", &[]),
-        ("jit", "jit", &[]),
-        ("jit", "jit", &compact),
-        ("jit", "jit", &spilled),
-        ("rustc", "rustc", &[]),
-        ("rustc", "rustc", &compact),
-        ("rustc", "rustc", &spilled),
-    ] {
+    for (backend, ran, storage) in crate::harness::active_rows(
+        [
+            ("interp", "interp", &[][..]),
+            (AUTO_COLD, "auto-cold", &[]),
+            ("auto", "jit", &[]),
+            ("jit", "jit", &[]),
+            ("jit", "jit", &compact),
+            ("jit", "jit", &spilled),
+            ("rustc", "rustc", &[]),
+            ("rustc", "rustc", &compact),
+            ("rustc", "rustc", &spilled),
+        ],
+        |row| row.0,
+    ) {
         let _ = std::fs::remove_dir_all(&spill);
         let mut args = vec!["--cpu-backend", backend];
         args.extend_from_slice(storage);

@@ -1600,29 +1600,31 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
     // a Boolean on both branches lets the compiled model reach the same failed VIEW
     let compiled = view_tla.replace("ELSE x", "ELSE TRUE");
     let view_tla = compiled.as_str();
-    for extra in [&[][..], &["--slots", "16"][..]] {
-        let (code, v) = check(
-            dir.path(),
-            "PrunedBeforeViewError",
-            view_tla,
-            view_cfg,
-            "rustc",
-            extra,
-        );
-        assert_eq!(code, Some(75), "view {extra:?}: {v}");
-        assert_eq!(
-            *crate::harness::continued_stop(&v),
-            stopped(2),
-            "view {extra:?}: {v}"
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for extra in [&[][..], &["--slots", "16"][..]] {
+            let (code, v) = check(
+                dir.path(),
+                "PrunedBeforeViewError",
+                view_tla,
+                view_cfg,
+                backend,
+                extra,
+            );
+            assert_eq!(code, Some(75), "view {backend} {extra:?}: {v}");
+            assert_eq!(
+                *crate::harness::continued_stop(&v),
+                stopped(2),
+                "view {backend} {extra:?}: {v}"
+            );
+        }
+        let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
+        let (code, text) = tlc(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(75), "view tlc {backend}:\n{text}");
+        assert!(
+            text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
+            "view tlc {backend}:\n{text}"
         );
     }
-    let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
-    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
-    assert_eq!(code, Some(75), "view tlc:\n{text}");
-    assert!(
-        text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
-        "view tlc:\n{text}"
-    );
 }
 
 /// When an initial temporal atom error triggers TLC's second Init pass and
@@ -1887,16 +1889,18 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     }
 
     let (spec, conf) = write_spec(dir.path(), "ViewReplay", tla, cfg);
-    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
-    assert_eq!(code, Some(255), "tlc:\n{text}");
-    assert!(
-        text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
-        "tlc:\n{text}"
-    );
-    assert!(
-        text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
-        "tlc:\n{text}"
-    );
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        let (code, text) = tlc(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(255), "tlc {backend}:\n{text}");
+        assert!(
+            text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
+            "tlc {backend}:\n{text}"
+        );
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
+            "tlc {backend}:\n{text}"
+        );
+    }
 }
 
 /// A fixed table (`--slots`) must dispatch initial-state PROPERTY checks just like a growing

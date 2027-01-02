@@ -12,15 +12,20 @@ use serde_json::Value;
 use std::{fs, path::Path};
 
 /// Every engine and storage mode, each forced so that no other one answers for it
-const RUNS: [(&str, &str, &[&str]); 7] = [
-    ("interp", "interp", &[]),
-    ("jit", "jit", &[]),
-    ("rustc", "rustc", &[]),
-    ("jit --compact", "jit", &["--compact", "1048576"]),
-    ("jit --spill", "jit", &["--spill", "spill"]),
-    ("rustc --compact", "rustc", &["--compact", "1048576"]),
-    ("auto cold", AUTO_COLD, &[]),
-];
+fn runs() -> Vec<(&'static str, &'static str, &'static [&'static str])> {
+    harness::active_rows(
+        [
+            ("interp", "interp", &[][..]),
+            ("jit", "jit", &[]),
+            ("rustc", "rustc", &[]),
+            ("jit --compact", "jit", &["--compact", "1048576"]),
+            ("jit --spill", "jit", &["--spill", "spill"]),
+            ("rustc --compact", "rustc", &["--compact", "1048576"]),
+            ("auto cold", AUTO_COLD, &[]),
+        ],
+        |run| run.1,
+    )
+}
 
 struct Tlc {
     exit: i32,
@@ -68,7 +73,7 @@ fn check_all(body: &str, cfg: &str, want: &Tlc, witness: impl Fn(&str, &Value)) 
     fs::write(dir.path().join("M.tla"), module).unwrap();
     let cfg = format!("INIT Init\nNEXT Next\nCONSTANT None = None\n{cfg}\n");
     fs::write(dir.path().join("M.cfg"), cfg).unwrap();
-    for run in RUNS {
+    for run in runs() {
         let v = check(dir.path(), run, want);
         witness(run.0, &v);
     }

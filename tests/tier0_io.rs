@@ -177,11 +177,14 @@ ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FAL
 
 #[test]
 fn a_compiled_check_starts_from_startup_s_one_run_of_its_effects() {
-    for (more, engine) in [
-        (&["--json"][..], "jit"),
-        (&["--json", "--cpu-backend", "jit"], "jit"),
-        (&["--json", "--cpu-backend", "rustc"], "rustc"),
-    ] {
+    for (more, engine) in crate::harness::active_rows(
+        [
+            (&["--json"][..], "jit"),
+            (&["--json", "--cpu-backend", "jit"], "jit"),
+            (&["--json", "--cpu-backend", "rustc"], "rustc"),
+        ],
+        |row| row.1,
+    ) {
         let d = workdir(TIER0, "IoWrites", |_| {});
         let out = check(d.path(), "IoWrites", &[], more);
         let v = json(&out);

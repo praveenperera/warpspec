@@ -388,7 +388,7 @@ Inv == x \\in {0, 1, 2}
 /// 32767 * 32769 = 2^30 - 1 copies, the most `build` packs, all counted as TLC counts them.
 /// Run only on rustc because streaming a billion copies through the JIT takes too long
 #[test]
-fn the_widest_packed_fork_counts_every_copy() {
+fn the_widest_packed_fork_counts_every_copy_on_rustc() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let forks = "    /\\ \\E a \\in 1..32767 : TRUE\n    /\\ \\E b \\in 1..32769 : TRUE\n";
     let (tla, cfg) = write_spec(
@@ -397,35 +397,48 @@ fn the_widest_packed_fork_counts_every_copy() {
         &forking("Widest", forks, "x \\in {0, 1}"),
         CFG,
     );
-    let (code, v) = check(&tla, &cfg, "rustc");
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["stats"]["distinct"], 2, "{v}");
-    assert_eq!(v["stats"]["generated"], 1 + 1_073_741_823u64, "{v}");
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        let (code, v) = check(&tla, &cfg, backend);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{v}");
+        assert_eq!(v["stats"]["generated"], 1 + 1_073_741_823u64, "{v}");
+    }
 }
 
-/// Four slots of 2^30 - 1 copies and one of 4 generate 2^32 successors of x = 0, which a u32
-/// count of them once wrapped to 0, a deadlock TLC never reports
+/// `Wide` holds for 32767 * 32769 pairs
+const COUNT_SUM: &str = "---- MODULE CountSum ----\nEXTENDS Naturals\nVARIABLE x\nWide == (\\E a \\in 1..32767 : TRUE) /\\ (\\E b \\in 1..32769 : TRUE)\nInit == x = 0\nNext ==\n    \\/ x = 0 /\\ Wide /\\ x' = 1\n    \\/ x = 0 /\\ Wide /\\ x' = 2\n    \\/ x = 0 /\\ Wide /\\ x' = 3\n    \\/ x = 0 /\\ Wide /\\ x' = 4\n    \\/ x = 0 /\\ (\\E c \\in 1..4 : TRUE) /\\ x' = 5\n    \\/ x > 0 /\\ x' = x\n====\n";
+
+/// TLC caches the constant `Wide` as TRUE, so each slot under it gives one successor and only
+/// the quantifier written in place forks
 #[test]
 fn slots_counting_past_a_u32_are_no_deadlock() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let spec = "---- MODULE CountSum ----\nEXTENDS Naturals\nVARIABLE x\nWide == (\\E a \\in 1..32767 : TRUE) /\\ (\\E b \\in 1..32769 : TRUE)\nInit == x = 0\nNext ==\n    \\/ x = 0 /\\ Wide /\\ x' = 1\n    \\/ x = 0 /\\ Wide /\\ x' = 2\n    \\/ x = 0 /\\ Wide /\\ x' = 3\n    \\/ x = 0 /\\ Wide /\\ x' = 4\n    \\/ x = 0 /\\ (\\E c \\in 1..4 : TRUE) /\\ x' = 5\n    \\/ x > 0 /\\ x' = x\n====\n";
-    let (tla, cfg) = write_spec(dir.path(), "CountSum", spec, "INIT Init\nNEXT Next\n");
-    // TLC caches constant Wide as TRUE, so only the inline quantifier forks
+    let (tla, cfg) = write_spec(dir.path(), "CountSum", COUNT_SUM, "INIT Init\nNEXT Next\n");
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend);
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(v["stats"]["distinct"], 6, "{backend}: {v}");
         assert_eq!(v["stats"]["generated"], 14, "{backend}: {v}");
     }
+}
+
+/// Four slots of 2^30 - 1 copies and one of 4 generate 2^32 successors of x = 0, which a u32
+/// count of them once wrapped to 0, a deadlock TLC never reports. Only the rustc runner counts
+/// them in time
+#[test]
+fn copies_past_a_u32_are_no_deadlock_on_rustc() {
     // reading x keeps Wide as an action. Each of its four calls now forks
     // 32767 * 32769 times, so the sum exercises the full counter
-    let action = spec.replace("Wide == ", "Wide == x = 0 /\\ ");
-    std::fs::write(&tla, action).unwrap();
-    let (code, v) = check(&tla, &cfg, "rustc");
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["stats"]["distinct"], 6, "{v}");
-    // Init, 2^32 successors of x = 0, and one of each other state
-    assert_eq!(v["stats"]["generated"], 1 + (1u64 << 32) + 5, "{v}");
+    let action = COUNT_SUM.replace("Wide == ", "Wide == x = 0 /\\ ");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(dir.path(), "CountSum", &action, "INIT Init\nNEXT Next\n");
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        let (code, v) = check(&tla, &cfg, backend);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(v["stats"]["distinct"], 6, "{v}");
+        // Init, 2^32 successors of x = 0, and one of each other state
+        assert_eq!(v["stats"]["generated"], 1 + (1u64 << 32) + 5, "{v}");
+    }
 }
 
 /// TLC's integers are 32-bit, and `-2147483648 \div -1` leaves them: an ASSUME fails (exit
@@ -1540,12 +1553,15 @@ Next == x = 0 /\ q' = Append(q, [b |-> x, c |-> 1])
 Inv == x = 0
 ====
 ";
-    for (backend, invariant, continued) in [
-        ("jit", false, false),
-        ("jit", true, false),
-        ("jit", true, true),
-        ("rustc", false, false),
-    ] {
+    for (backend, invariant, continued) in crate::harness::active_rows(
+        [
+            ("jit", false, false),
+            ("jit", true, false),
+            ("jit", true, true),
+            ("rustc", false, false),
+        ],
+        |row| row.0,
+    ) {
         let config = if invariant {
             CFG
         } else {
@@ -1828,16 +1844,19 @@ Inv == TRUE
             &model,
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         );
-        for (backend, hit) in [
-            (AUTO_COLD, None),
-            ("interp", None),
-            ("jit", Some(false)),
-            ("rustc", Some(false)),
-            ("auto", Some(true)),
-            ("interp", None),
-            ("jit", Some(true)),
-            ("rustc", Some(true)),
-        ] {
+        for (backend, hit) in crate::harness::active_rows(
+            [
+                (AUTO_COLD, None),
+                ("interp", None),
+                ("jit", Some(false)),
+                ("rustc", Some(false)),
+                ("auto", Some(true)),
+                ("interp", None),
+                ("jit", Some(true)),
+                ("rustc", Some(true)),
+            ],
+            |row| row.0,
+        ) {
             let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
             let at = format!("{name} on {backend}");
             Answer::new(0, counts).assert(&at, code, &v);

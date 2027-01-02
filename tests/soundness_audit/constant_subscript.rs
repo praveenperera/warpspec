@@ -9,20 +9,14 @@
 
 use serde_json::Value;
 
-use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{check, exits_by_backend, write_spec};
 
 /// Each backend's exit on a PROPERTY: interp, a cold check, jit and rustc
-type Exits = [(&'static str, i32); 4];
+type Exits = [i32; 4];
 
 /// Every engine either gives TLC's verdict or refuses (exit 1)
 const fn exits(interp: i32, auto: i32, jit: i32, rustc: i32) -> Exits {
-    [
-        ("interp", interp),
-        (AUTO_COLD, auto),
-        ("jit", jit),
-        ("rustc", rustc),
-    ]
+    [interp, auto, jit, rustc]
 }
 
 /// PROPERTYs on which TLC stops with a division by zero (exit 255) on the first step it reads
@@ -111,8 +105,8 @@ fn spec(prop: &str) -> String {
 const CFG: &str = "INIT Init\nNEXT Next\nPROPERTY P\n";
 
 fn run(cases: &[(&str, &str, Exits)]) {
-    for &(name, prop, backends) in cases {
-        for (backend, want) in backends {
+    for &(name, prop, exits) in cases {
+        for (backend, want) in exits_by_backend(exits) {
             let dir = tempfile::tempdir().expect("temp dir");
             let (p, c) = write_spec(dir.path(), "M", &spec(prop), CFG);
             let (code, v) = check(&p, &c, backend, &["--no-cache".to_string()]);

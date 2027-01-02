@@ -34,15 +34,19 @@ const LEVEL: Decline = Decline::Generation(r#"unsupported effect: the named TLC 
 fn check_tier0_only(module: &str, want: &Tlc, compiled: impl Fn(&str, Option<i32>, &Value)) {
     let dir = tempfile::tempdir().expect("a spill directory");
     let spill = dir.path().join("spill");
-    let runs: [(&str, &[&str]); 7] = [
-        ("interp", &[]),
-        (AUTO_COLD, &[]),
-        ("jit", &[]),
-        ("jit", &["--compact", "1024"]),
-        ("jit", &["--compact", "1024", "--spill", arg(&spill)]),
-        ("rustc", &[]),
-        ("auto", &[]),
-    ];
+    let spilled = ["--compact", "1024", "--spill", arg(&spill)];
+    let runs = crate::harness::active_rows(
+        [
+            ("interp", &[][..]),
+            (AUTO_COLD, &[]),
+            ("jit", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &spilled),
+            ("rustc", &[]),
+            ("auto", &[]),
+        ],
+        |row| row.0,
+    );
     for (backend, flags) in runs {
         let args: Vec<String> = ["--cpu-backend", backend]
             .iter()

@@ -13,20 +13,14 @@
 
 use serde_json::Value;
 
-use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{check, exits_by_backend, write_spec};
 
 /// Each backend's exit: interp, a cold check, jit and rustc
-type Exits = [(&'static str, i32); 4];
+type Exits = [i32; 4];
 
 /// Every engine either gives TLC's verdict or refuses (exit 1)
 const fn exits(interp: i32, auto: i32, jit: i32, rustc: i32) -> Exits {
-    [
-        ("interp", interp),
-        (AUTO_COLD, auto),
-        ("jit", jit),
-        ("rustc", rustc),
-    ]
+    [interp, auto, jit, rustc]
 }
 
 /// A spec with TLC's exit and its totals: generated, distinct and left on the queue. Each
@@ -206,7 +200,7 @@ fn spec(defs: &str) -> String {
 #[test]
 fn an_error_in_the_liveness_step_after_a_stop_skips_tlc_s_replay() {
     for case in CASES {
-        for (backend, want) in case.exits {
+        for (backend, want) in exits_by_backend(case.exits) {
             let dir = tempfile::tempdir().expect("temp dir");
             let (p, c) = write_spec(dir.path(), "M", &spec(case.defs), case.cfg);
             let (code, v) = check(&p, &c, backend, &["--no-cache".to_string()]);
@@ -468,7 +462,7 @@ Live == <>(x = 1)
 #[test]
 fn tlc_s_liveness_step_after_a_stop_follows_its_call_stack() {
     for case in WHOLE {
-        for (backend, want) in case.exits {
+        for (backend, want) in exits_by_backend(case.exits) {
             let dir = tempfile::tempdir().expect("temp dir");
             let (p, c) = write_spec(dir.path(), "M", case.tla, case.cfg);
             let d = dir.path().display().to_string();

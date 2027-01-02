@@ -87,11 +87,14 @@ fn spill_to_files_keeps_tlc_counts() {
 fn fan_fill_spill_to_files_keeps_tlc_counts() {
     // TLC generates 1,024 initial states, then 300 successors per root and one self-loop per leaf
     let dir = tempfile::tempdir().unwrap();
-    for (cpu, table) in [
-        ("jit", &["--compact", "1024"][..]),
-        ("rustc", &["--fp128"]),
-        ("jit", &["--no-dense-bitmap"]),
-    ] {
+    for (cpu, table) in harness::active_rows(
+        [
+            ("jit", &["--compact", "1024"][..]),
+            ("rustc", &["--fp128"]),
+            ("jit", &["--no-dense-bitmap"]),
+        ],
+        |row| row.0,
+    ) {
         let args = [
             "check",
             "tests/specs/FanFill.tla",
@@ -979,8 +982,10 @@ fn compact_and_spill_check_invariants_only_on_new_orbits() {
 
 /// `compact_and_spill_check_invariants_only_on_new_orbits` on the rustc runner
 #[test]
-fn compact_and_spill_check_invariants_only_on_new_orbits_with_rustc() {
-    cpu_orbit_checks("rustc");
+fn compact_and_spill_check_invariants_only_on_new_orbits_on_rustc() {
+    for backend in harness::active_backends(&["rustc"]) {
+        cpu_orbit_checks(backend);
+    }
 }
 
 /// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC,
@@ -3827,12 +3832,15 @@ Inv == x # 1
     let checks: Vec<_> = cases
         .iter()
         .flat_map(|c| {
-            let backends = [
-                ("interp", true),
-                (AUTO_COLD, true),
-                ("jit", c.compiled),
-                ("rustc", built.contains(&c.name)),
-            ];
+            let backends = harness::active_rows(
+                [
+                    ("interp", true),
+                    (AUTO_COLD, true),
+                    ("jit", c.compiled),
+                    ("rustc", built.contains(&c.name)),
+                ],
+                |row| row.0,
+            );
             backends
                 .into_iter()
                 .filter_map(move |(b, on)| on.then_some((c, b)))
@@ -4445,21 +4453,21 @@ fn initial_errors_show_only_the_state_attached_by_tlc() {
 /// initial state is kept (ViewEvalErrorNat): TLC's exit 75, message and counts
 #[test]
 fn view_error_on_an_initial_state_exits_75() {
-    for (cfg, backend, message, tlc) in [
-        (
-            "ViewEvalErrorInit",
-            "rustc",
-            "Attempted to apply function:\n(0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)\n\
-             to argument 4, which is not in the domain of the function.",
-            (1, 2, 1),
-        ),
-        (
-            "ViewEvalErrorNat",
-            AUTO_COLD,
-            "TLC has found a state in which the value of a variable contains Nat",
-            (0, 1, 1),
-        ),
-    ] {
+    let argument = "Attempted to apply function:\n(0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)\n\
+                    to argument 4, which is not in the domain of the function.";
+    for (cfg, backend, message, tlc) in harness::active_rows(
+        [
+            ("ViewEvalErrorInit", "jit", argument, (1, 2, 1)),
+            ("ViewEvalErrorInit", "rustc", argument, (1, 2, 1)),
+            (
+                "ViewEvalErrorNat",
+                AUTO_COLD,
+                "TLC has found a state in which the value of a variable contains Nat",
+                (0, 1, 1),
+            ),
+        ],
+        |row| row.1,
+    ) {
         let out = run(&[
             "check",
             "specs/regress/ViewEvalError.tla",
@@ -4470,14 +4478,14 @@ fn view_error_on_an_initial_state_exits_75() {
             backend,
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{cfg}: {v}");
-        assert_eq!(v["result"], "error", "{cfg}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{cfg}");
-        assert_eq!(v["error"]["message"], message, "{cfg}");
-        assert_eq!(counts(&v), tlc, "{cfg}: {v}");
+        assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
+        assert_eq!(v["result"], "error", "{cfg} {backend}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{cfg} {backend}");
+        assert_eq!(v["error"]["message"], message, "{cfg} {backend}");
+        assert_eq!(counts(&v), tlc, "{cfg} {backend}: {v}");
         assert!(
             !v["error"]["hint"].to_string().contains("--int-bits"),
-            "{cfg}: {v}"
+            "{cfg} {backend}: {v}"
         );
     }
 }
@@ -4486,29 +4494,31 @@ fn view_error_on_an_initial_state_exits_75() {
 /// at x = 2, the last new view, with TLC's counts (2 distinct, 3 generated, depth 2)
 #[test]
 fn view_liveness_finds_tlcs_counterexample() {
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownViewLive.cfg",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ]);
-    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(v["result"], "violation", "{v}");
-    assert_eq!(v["violation"]["property"], "Done", "{v}");
-    let stats = &v["stats"];
-    assert_eq!(
-        (&stats["distinct"], &stats["generated"], &stats["depth"]),
-        (
-            &serde_json::json!(2),
-            &serde_json::json!(3),
-            &serde_json::json!(2)
-        ),
-        "{v}"
-    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownViewLive.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+        let v = json(&out);
+        assert_eq!(v["result"], "violation", "{v}");
+        assert_eq!(v["violation"]["property"], "Done", "{v}");
+        let stats = &v["stats"];
+        assert_eq!(
+            (&stats["distinct"], &stats["generated"], &stats["depth"]),
+            (
+                &serde_json::json!(2),
+                &serde_json::json!(3),
+                &serde_json::json!(2)
+            ),
+            "{v}"
+        );
+    }
 }
 
 /// Every CPU backend checks liveness PROPERTIES on TLC's graph of views, so a VIEW model with
@@ -4536,25 +4546,25 @@ fn view_liveness_runs_on_every_cpu_backend() {
             )])
             .collect()
     };
-    let rustc = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(rustc["cpu_backend"], "rustc", "{rustc}");
-    assert!(steps(&rustc).len() > 1, "{rustc}");
-    for backend in [&[][..], &["--cpu-backend", "jit"]] {
+    let interp = json(&run(&[&args[..], &["--cpu-backend", "interp"]].concat()));
+    assert!(steps(&interp).len() > 1, "{interp}");
+    for (backend, ran) in harness::active_rows(
+        [
+            (&[][..], "jit"),
+            (&["--cpu-backend", "jit"], "jit"),
+            (&["--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu-backend", "interp"], "interp"),
+        ],
+        |row| row.1,
+    ) {
         let out = run(&[&args[..], backend].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(13), "{backend:?}: {v}");
-        assert_eq!(v["cpu_backend"], "jit", "{backend:?}: {v}");
+        assert_eq!(v["cpu_backend"], ran, "{backend:?}: {v}");
         assert_eq!(v["violation"]["property"], "Done", "{backend:?}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{backend:?}: {v}");
-        assert_eq!(steps(&v), steps(&rustc), "{backend:?}: {v}");
+        assert_eq!(steps(&v), steps(&interp), "{backend:?}: {v}");
     }
-    let out = run(&[&args[..], &["--cpu-backend", "interp"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(13), "{v}");
-    assert_eq!(v["cpu_backend"], "interp", "{v}");
-    assert_eq!(v["violation"]["property"], "Done", "{v}");
-    assert_eq!(counts(&v), (2, 3, 2), "{v}");
-    assert_eq!(steps(&v), steps(&rustc), "{v}");
     let out = run(&[&args[..], &["--skip-liveness"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
@@ -4592,11 +4602,14 @@ fn a_function_set_too_large_to_list_is_refused_with_its_size() {
 #[test]
 fn wide_inits_and_runtime_permutations_match_tlc() {
     // TLC 2026.11.28: (distinct, generated, depth)
-    for (spec, backend, want) in [
-        ("InitFilterRuns", "jit", (80601, 160800, 2)),
-        ("InitFilterRuns", "rustc", (80601, 160800, 2)),
-        ("PermsOfRuntime", "interp", (120, 588, 1)),
-    ] {
+    for (spec, backend, want) in harness::active_rows(
+        [
+            ("InitFilterRuns", "jit", (80601, 160800, 2)),
+            ("InitFilterRuns", "rustc", (80601, 160800, 2)),
+            ("PermsOfRuntime", "interp", (120, 588, 1)),
+        ],
+        |row| row.1,
+    ) {
         let tla = format!("specs/regress/{spec}.tla");
         let cfg = format!("specs/regress/{spec}.cfg");
         let out = run(&[
@@ -4908,28 +4921,30 @@ fn view_specs_match_tlc_on_every_backend() {
 
 #[test]
 fn view_collapses_states_with_one_view() {
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--json",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    assert_eq!(out.status.code(), Some(0));
-    let v = json(&out);
-    assert_eq!(v["result"], "ok");
-    let stats = &v["stats"];
-    assert_eq!(
-        (&stats["distinct"], &stats["generated"], &stats["depth"]),
-        (
-            &serde_json::json!(2),
-            &serde_json::json!(3),
-            &serde_json::json!(2)
-        )
-    );
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        let v = json(&out);
+        assert_eq!(v["result"], "ok");
+        let stats = &v["stats"];
+        assert_eq!(
+            (&stats["distinct"], &stats["generated"], &stats["depth"]),
+            (
+                &serde_json::json!(2),
+                &serde_json::json!(3),
+                &serde_json::json!(2)
+            )
+        );
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+    }
     // a cold check on the default backend runs the VIEW on the tier-0 interpreter, with
     // TLC's counts
     let v = json(
@@ -4948,42 +4963,30 @@ fn view_collapses_states_with_one_view() {
     );
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), (2, 3, 2), "{v}");
-    // and the JIT checks it too
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--json",
-        "--cpu-backend",
-        "jit",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert_eq!(counts(&v), (2, 3, 2), "{v}");
 
     // a compact run checks invariants before it drops views it has seen, so it is refused
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--compact",
-        "1024",
-    ]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        all.contains("--compact under the cfg's VIEW is not supported"),
-        "{all}"
-    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--compact",
+            "1024",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            all.contains("--compact under the cfg's VIEW is not supported"),
+            "{all}"
+        );
+    }
 
     // --dfid keeps a state per view in an order TLC randomizes, and a compiled walk could not
     // start from every initial state
@@ -4999,63 +5002,71 @@ fn view_collapses_states_with_one_view() {
             "compiled walks require safety checks and a complete initial vector without VIEW",
         ),
     ] {
-        let out = run(&[
-            &[
-                "check",
-                "tests/specs/Countdown.tla",
-                "tests/specs/CountdownView.cfg",
-                "--cpu",
-                "--cpu-backend",
-                "rustc",
-                "--json",
-            ][..],
-            mode,
-        ]
-        .concat());
-        let v = json(&out);
-        assert_stopped(&format!("{mode:?}"), &out, &v, (kind, why));
-        assert_eq!(v["error"]["reason"], "unsupported", "{mode:?}: {v}");
+        for backend in harness::active_backends(&["jit", "rustc"]) {
+            let out = run(&[
+                &[
+                    "check",
+                    "tests/specs/Countdown.tla",
+                    "tests/specs/CountdownView.cfg",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ][..],
+                mode,
+            ]
+            .concat());
+            let v = json(&out);
+            assert_stopped(&format!("{mode:?} {backend}"), &out, &v, (kind, why));
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{mode:?} {backend}: {v}"
+            );
+        }
     }
 
     // --continue finds what TLC's -continue does, and stops at a view's evaluation error as it
     // does
-    for (backend, spec, cfg, code, tlc) in [
-        (
-            "rustc",
-            "tests/specs/Countdown",
-            "tests/specs/CountdownView",
-            0,
-            Some((2, 3, 2)),
-        ),
-        (
-            "jit",
-            "tests/specs/Countdown",
-            "tests/specs/CountdownView",
-            0,
-            Some((2, 3, 2)),
-        ),
-        (
-            "jit",
-            "specs/regress/ViewHistory",
-            "specs/regress/ViewHistory",
-            0,
-            Some((4, 7, 4)),
-        ),
-        (
-            "jit",
-            "specs/regress/ViewEvalError",
-            "specs/regress/ViewEvalError",
-            75,
-            None,
-        ),
-        (
-            AUTO_COLD,
-            "specs/regress/ViewEvalError",
-            "specs/regress/ViewEvalErrorInit",
-            75,
-            None,
-        ),
-    ] {
+    for (backend, spec, cfg, code, tlc) in harness::active_rows(
+        [
+            (
+                "rustc",
+                "tests/specs/Countdown",
+                "tests/specs/CountdownView",
+                0,
+                Some((2, 3, 2)),
+            ),
+            (
+                "jit",
+                "tests/specs/Countdown",
+                "tests/specs/CountdownView",
+                0,
+                Some((2, 3, 2)),
+            ),
+            (
+                "jit",
+                "specs/regress/ViewHistory",
+                "specs/regress/ViewHistory",
+                0,
+                Some((4, 7, 4)),
+            ),
+            (
+                "jit",
+                "specs/regress/ViewEvalError",
+                "specs/regress/ViewEvalError",
+                75,
+                None,
+            ),
+            (
+                AUTO_COLD,
+                "specs/regress/ViewEvalError",
+                "specs/regress/ViewEvalErrorInit",
+                75,
+                None,
+            ),
+        ],
+        |row| row.0,
+    ) {
         let out = run(&[
             "check",
             &format!("{spec}.tla"),
@@ -5090,24 +5101,26 @@ fn view_collapses_states_with_one_view() {
         assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
     }
 
-    // --coverage runs under a VIEW on the rustc runner, which tier 0 and the JIT leave it to,
-    // and lists what TLC 2026.12.01 lists for it
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--coverage",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    for row in [
-        "  <Init line 11, col 1 to line 11, col 4 of module Countdown>: 1:1\n",
-        "  <Next line 13, col 1 to line 13, col 4 of module Countdown>: 1:2\n",
-    ] {
-        assert!(text.contains(row), "{text}");
+    // --coverage runs under a VIEW on each compiled search, which tier 0 leaves it to, and lists
+    // what TLC 2026.12.01 lists for it
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--coverage",
+            "--cpu-backend",
+            backend,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        for row in [
+            "  <Init line 11, col 1 to line 11, col 4 of module Countdown>: 1:1\n",
+            "  <Next line 13, col 1 to line 13, col 4 of module Countdown>: 1:2\n",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
     }
 }
 
@@ -9269,6 +9282,15 @@ fn generator_limits_are_flags_that_key_the_model() {
     assert_eq!(counts(&v), (602, 1002, 3), "{v}");
 }
 
+/// The `InternAction` models of `specs/regress`, each with the action that fails in it
+const INTERNED_ACTIONS: [(&str, Option<&str>); 5] = [
+    ("InternActionExists", None),
+    ("InternActionNest", None),
+    ("InternActionRecords", None),
+    ("InternActionError", Some("Past")),
+    ("InternActionErrorNone", Some("None")),
+];
+
 /// An action's `\E` over a set of interned values that assigns inside walks the members as a
 /// loop level of one slot, beside a second bound or inside another `\E`, with the members'
 /// parts indexing packed functions, through a nested EXCEPT path too, and deciding IFs and
@@ -9277,13 +9299,7 @@ fn generator_limits_are_flags_that_key_the_model() {
 /// (specs/regress/manifest.json), on one worker and on four
 #[test]
 fn interned_action_exists_follows_tlc() {
-    for (cfg, action) in [
-        ("InternActionExists", None),
-        ("InternActionNest", None),
-        ("InternActionRecords", None),
-        ("InternActionError", Some("Past")),
-        ("InternActionErrorNone", Some("None")),
-    ] {
+    for (cfg, action) in INTERNED_ACTIONS {
         let (spec, cfg_path, result, want) = regress_verdict(cfg);
         for threads in ["1", "4"] {
             let out = run_without_toolchain(&[
@@ -9317,26 +9333,6 @@ fn interned_action_exists_follows_tlc() {
                 .collect();
             assert_eq!(steps, ["Initial predicate", "Grow"], "{tag}: {v}");
         }
-        // rustc backend agrees too
-        let out = run(&[
-            "check",
-            &spec,
-            &cfg_path,
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        if let Some(action) = action {
-            assert_eq!(out.status.code(), Some(75), "{cfg} rustc: {v}");
-            assert_eq!(v["error"]["kind"], "next_evaluation", "{cfg} rustc: {v}");
-            assert_eq!(v["error"]["action"], action, "{cfg} rustc: {v}");
-        } else {
-            assert_tlc_verdict(&format!("{cfg} rustc"), &out, &v, &result, want);
-        }
     }
     // a body that forks at a member still walks the members in TLC's order: 49 distinct states
     // of 80 generated, depth 8
@@ -9352,6 +9348,38 @@ fn interned_action_exists_follows_tlc() {
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (49, 80, 8), "{v}");
+}
+
+/// The rustc runner gives the JIT's answers of [`interned_action_exists_follows_tlc`]
+#[test]
+fn interned_action_exists_follows_tlc_on_rustc() {
+    for (cfg, action) in INTERNED_ACTIONS {
+        let (spec, cfg_path, result, want) = regress_verdict(cfg);
+        for backend in harness::active_backends(&["rustc"]) {
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg_path,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            if let Some(action) = action {
+                assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "next_evaluation",
+                    "{cfg} {backend}: {v}"
+                );
+                assert_eq!(v["error"]["action"], action, "{cfg} {backend}: {v}");
+            } else {
+                assert_tlc_verdict(&format!("{cfg} {backend}"), &out, &v, &result, want);
+            }
+        }
+    }
 }
 
 /// Regression tests for soundness edge cases in interned `\E` loops and sparse-bitset unions:
@@ -9575,8 +9603,9 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
 }
 
 /// Nested sequences under SYMMETRY and interned values on the Cranelift JIT: a trace decodes
-/// exactly as the rustc runner's does, and a checkpoint saves the arena, so a search paused on
-/// either backend recovers on the JIT with no Rust toolchain and reads the same handles
+/// exactly as the interpreter's and the rustc runner's do, and a checkpoint saves the arena, so
+/// a search paused on either backend recovers on the JIT with no Rust toolchain and reads the
+/// same handles
 #[test]
 fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
     let spec = "specs/regress/InternSymSeqs.tla";
@@ -9601,23 +9630,30 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
         assert_eq!(v["cpu_backend"], "jit", "{v}");
         (out, v)
     };
-    let rustc = |spec: &str, cfg: &str| {
+    let others = harness::active_backends(&["interp", "rustc"]);
+    let trace = |spec: &str, cfg: &str, backend: &str| {
         let v = json(&run(&[
             "check",
             spec,
             cfg,
             "--cpu",
             "--cpu-backend",
-            "rustc",
+            backend,
             "--json",
         ]));
-        assert_eq!(v["cpu_backend"], "rustc", "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
         v["trace"].clone()
     };
     let (out, v) = jit(spec, trace_cfg, &[]);
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["violation"]["property"], "Short", "{v}");
-    assert_eq!(v["trace"], rustc(spec, trace_cfg), "{v}");
+    for backend in &others {
+        assert_eq!(
+            v["trace"],
+            trace(spec, trace_cfg, backend),
+            "{backend}: {v}"
+        );
+    }
     assert_eq!(v["trace"].as_array().map(Vec::len), Some(4), "{v}");
 
     // --continue reports every violation, each with its shortest trace
@@ -9628,30 +9664,39 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
     // a paused search saves the JIT's arena beside the frontier; one the rustc runner paused
     // saves its own, which the JIT installs before it first interns a value
     // TLC: InternActionNest passes, and PrunedSeqMaps' Inv fails on its third state
-    let pruned = rustc(
-        "tests/specs/PrunedSeqMaps.tla",
-        "tests/specs/PrunedSeqMaps.cfg",
-    );
-    for (name, model, pauser, pause) in [
-        (
-            "cranelift-ckpt-nest",
-            "specs/regress/InternActionNest",
-            "cranelift",
-            "2",
-        ),
-        (
-            "cranelift-ckpt-trace",
-            "tests/specs/PrunedSeqMaps",
-            "cranelift",
-            "1",
-        ),
-        (
-            "cranelift-ckpt-from-rustc",
-            "tests/specs/PrunedSeqMaps",
-            "rustc",
-            "1",
-        ),
-    ] {
+    let pruned: Vec<Value> = others
+        .iter()
+        .map(|backend| {
+            trace(
+                "tests/specs/PrunedSeqMaps.tla",
+                "tests/specs/PrunedSeqMaps.cfg",
+                backend,
+            )
+        })
+        .collect();
+    for (name, model, pauser, pause) in harness::active_rows(
+        [
+            (
+                "cranelift-ckpt-nest",
+                "specs/regress/InternActionNest",
+                "cranelift",
+                "2",
+            ),
+            (
+                "cranelift-ckpt-trace",
+                "tests/specs/PrunedSeqMaps",
+                "cranelift",
+                "1",
+            ),
+            (
+                "cranelift-ckpt-from-rustc",
+                "tests/specs/PrunedSeqMaps",
+                "rustc",
+                "1",
+            ),
+        ],
+        |row| row.2,
+    ) {
         let spec = &format!("{model}.tla")[..];
         let cfg = &format!("{model}.cfg")[..];
         let dir = fresh_dir(name);
@@ -9695,7 +9740,9 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
         if name != "cranelift-ckpt-nest" {
             assert_eq!(done.status.code(), Some(12), "{name}: {v}");
             assert_eq!(counts(&v), (2, 3, 2), "{name}: {v}");
-            assert_eq!(v["trace"], pruned, "{name}: {v}");
+            for trace in &pruned {
+                assert_eq!(v["trace"], *trace, "{name}: {v}");
+            }
             assert_eq!(
                 v["trace"][2]["tla"]["s"], "<<[a |-> 0], [a |-> 1, b |-> 1]>>",
                 "{v}"
@@ -9800,18 +9847,20 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
         .map(|s| s["tla"]["q"].as_str().expect("q"))
         .collect();
     assert_eq!(qs, want[..4], "{v}");
-    // the rustc runner's generated decoders print the same trace
-    let rustc = run(&[
-        "check",
-        spec,
-        "specs/regress/InternLivePruned.cfg",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ]);
-    assert_eq!(rustc.status.code(), Some(12), "{}", stdout(&rustc));
-    assert_eq!(json(&rustc)["trace"], v["trace"], "{v}");
+    // the interpreter and the rustc runner's generated decoders print the same trace
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let other = run(&[
+            "check",
+            spec,
+            "specs/regress/InternLivePruned.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        assert_eq!(other.status.code(), Some(12), "{}", stdout(&other));
+        assert_eq!(json(&other)["trace"], v["trace"], "{v}");
+    }
 
     // the deadlock TLC reports, which --no-deadlock waives
     let (out, v) = check("specs/regress/InternLiveDeadlock.cfg", &["--no-deadlock"]);
@@ -11326,12 +11375,15 @@ fn prints_require_all_values_to_format_before_emitting_a_line() {
             .unwrap();
             let path = spec.to_str().unwrap();
             let base = ["check", path, "--cpu", "--threads", "1", "--json"];
-            let answers = [
-                &["--cpu-backend", AUTO_COLD][..],
-                &["--cpu-backend", "interp"],
-                &["--cpu-backend", "jit"],
-                &["--cpu-backend", "rustc"],
-            ];
+            let answers = harness::active_rows(
+                [
+                    &["--cpu-backend", AUTO_COLD][..],
+                    &["--cpu-backend", "interp"],
+                    &["--cpu-backend", "jit"],
+                    &["--cpu-backend", "rustc"],
+                ],
+                |flags| harness::selected(flags),
+            );
             // an ASSUME is evaluated before a backend is chosen, while no compiled search can
             // build a set in Next that TLC cannot
             let answers = if exit == 10 {
@@ -11714,67 +11766,76 @@ fn coverage_lists_untaken_actions_where_the_spec_defines_them() {
 fn dump_dot_and_coverage_under_a_view_match_tlc() {
     let dir = tempfile::tempdir_in(target()).expect("temp dir");
     let dot = dir.path().join("view.dot");
-    let out = run(&[
-        "check",
-        "specs/regress/ViewHistory.tla",
-        "--cpu",
-        "--coverage",
-        "--dump-dot",
-        dot.to_str().expect("utf-8 path"),
-        "--json",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    let tlc = std::fs::read_to_string(repo().join("results/tlc/dump/viewhistory.dot"))
-        .expect("TLC's dump");
-    assert_eq!(
-        parse_dot(&std::fs::read_to_string(&dot).expect("the dump")),
-        parse_dot(&tlc)
-    );
-    assert_eq!(
-        coverage_rows(&v),
-        [
-            ("Init".to_string(), 1, 1),
-            ("Up".to_string(), 3, 3),
-            ("Down".to_string(), 0, 3)
-        ]
-    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "specs/regress/ViewHistory.tla",
+            "--cpu",
+            "--coverage",
+            "--dump-dot",
+            dot.to_str().expect("utf-8 path"),
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        let tlc = std::fs::read_to_string(repo().join("results/tlc/dump/viewhistory.dot"))
+            .expect("TLC's dump");
+        assert_eq!(
+            parse_dot(&std::fs::read_to_string(&dot).expect("the dump")),
+            parse_dot(&tlc)
+        );
+        assert_eq!(
+            coverage_rows(&v),
+            [
+                ("Init".to_string(), 1, 1),
+                ("Up".to_string(), 3, 3),
+                ("Down".to_string(), 0, 3)
+            ]
+        );
 
-    let out = run(&[
-        "check",
-        "specs/regress/ViewEvalError.tla",
-        "specs/regress/ViewEvalErrorInit.cfg",
-        "--cpu",
-        "--coverage",
-        "--json",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(75), "{v}");
-    assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
+        let out = run(&[
+            "check",
+            "specs/regress/ViewEvalError.tla",
+            "specs/regress/ViewEvalErrorInit.cfg",
+            "--cpu",
+            "--coverage",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
+    }
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
     // the plain search's verdict, TLC's: Live holds, and Settles fails, on a lasso only the
     // interpreter closes
-    for (cfg, code, property) in [("ViewLive", 0, None), ("ViewLiveFail", 13, Some("Settles"))] {
+    for (cfg, backend, code, property) in harness::active_rows(
+        [
+            ("ViewLive", "jit", 0, None),
+            ("ViewLive", "rustc", 0, None),
+            ("ViewLiveFail", "auto", 13, Some("Settles")),
+        ],
+        |row| row.1,
+    ) {
         let out = run(&[
             "check",
             "specs/regress/ViewLive.tla",
             &format!("specs/regress/{cfg}.cfg"),
             "--cpu",
             "--cpu-backend",
-            if code == 0 { "rustc" } else { "auto" },
+            backend,
             "--coverage",
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(code), "{cfg}: {v}");
+        assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
         match property {
-            None => assert_eq!(counts(&v), (2, 3, 2), "{cfg}: {v}"),
-            Some(p) => assert_eq!(v["violation"]["property"], p, "{cfg}: {v}"),
+            None => assert_eq!(counts(&v), (2, 3, 2), "{cfg} {backend}: {v}"),
+            Some(p) => assert_eq!(v["violation"]["property"], p, "{cfg} {backend}: {v}"),
         }
     }
 }
@@ -13370,7 +13431,7 @@ fn path_without_cargo() -> std::ffi::OsString {
             .is_file()
     };
     let kept: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|d| !exe(d, "cargo") && !exe(d, "rustc"))
+        .filter(|d| !["cargo", "rustc"].iter().any(|tool| exe(d, tool)))
         .collect();
     std::env::join_paths(kept).expect("a PATH")
 }
@@ -13549,8 +13610,9 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let wide = WIDTH;
     // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
     // model stops cleanly on each and falls back to the interpreter under auto
-    for extra in [&["--cpu-backend", "rustc"], &["--cpu-backend", "jit"]] {
-        let out = run(&[&wide[..], extra].concat());
+    for backend in harness::active_backends(&["rustc", "jit"]) {
+        let extra = ["--cpu-backend", backend];
+        let out = run(&[&wide[..], &extra].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "{extra:?}: {v}");
         assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
@@ -13600,23 +13662,25 @@ fn cpu_backend_choice_falls_back_or_refuses() {
         "{v}"
     );
     // the variable picks the backend when the flag does not
-    let out = warpspec(&[
-        "check",
-        "specs/regress/InternActionNest.tla",
-        "--cpu",
-        "--json",
-    ])
-    .env("WARPSPEC_CPU_BACKEND", "rustc")
-    .output()
-    .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert_eq!(counts(&v), (158, 727, 8), "{v}");
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let out = warpspec(&[
+            "check",
+            "specs/regress/InternActionNest.tla",
+            "--cpu",
+            "--json",
+        ])
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), (158, 727, 8), "{v}");
+    }
 }
 
 /// A model that checks the states its CONSTRAINT prunes, as TLC does, runs on the Cranelift
 /// JIT, which makes those checks: `auto` finds the violation only a pruned state shows and
-/// prints its trace as the rustc runner does
+/// prints its trace as the interpreter and the rustc runner do
 #[test]
 fn pruned_state_checks_run_on_the_jit() {
     let args = ["check", "specs/regress/TracePruned.tla", "--cpu", "--json"];
@@ -13626,17 +13690,19 @@ fn pruned_state_checks_run_on_the_jit() {
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    let rustc = run(&[&args[..], &["--cpu-backend", "rustc"]].concat());
-    let r = json(&rustc);
-    assert_eq!(rustc.status.code(), Some(12), "{r}");
-    assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let other = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let r = json(&other);
+        assert_eq!(other.status.code(), Some(12), "{r}");
+        assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    }
     let last = &v["trace"][2];
     assert_eq!(last["pruned"], true, "{v}");
     assert_eq!(last["tla"]["pair"], "{2, 4}", "{v}");
     assert_eq!(last["tla"]["r"], "[a |-> 4, b |-> \"hi\"]", "{v}");
 
     // a PROPERTY's state predicate, checked on the initial states the constraint prunes,
-    // fails there as under the rustc runner
+    // fails there as under the interpreter and the rustc runner
     let args = [
         "check",
         "specs/regress/PrunedStart.tla",
@@ -13646,12 +13712,14 @@ fn pruned_state_checks_run_on_the_jit() {
     ];
     let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
-    let rustc = run(&[&args[..], &["--cpu-backend", "rustc"]].concat());
-    let r = json(&rustc);
     assert_eq!(out.status.code(), Some(13), "{v}");
-    assert_eq!(rustc.status.code(), Some(13), "{r}");
-    assert_eq!(v["violation"], r["violation"], "{v}\n{r}");
-    assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let other = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let r = json(&other);
+        assert_eq!(other.status.code(), Some(13), "{r}");
+        assert_eq!(v["violation"], r["violation"], "{v}\n{r}");
+        assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    }
 }
 
 /// The code Cranelift compiled is cached, so a second check maps it and compiles nothing. The
@@ -15321,13 +15389,16 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
     ];
     let dir = tempfile::tempdir().expect("temp dir");
     for (spec, flags, result, code) in cases {
-        let mut args = vec!["check", spec, "--cpu", "--cpu-backend", "rustc", "--json"];
-        args.extend_from_slice(flags);
-        let plain = json(&run(&args));
-        assert_eq!(plain["result"], result, "{spec} {flags:?}: {plain}");
-
         let mut seen = Vec::new();
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let mut args = vec!["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
+            args.extend_from_slice(flags);
+            let plain = json(&run(&args));
+            assert_eq!(
+                plain["result"], result,
+                "{spec} {flags:?} {backend}: {plain}"
+            );
+
             let dot = dir.path().join(format!("{backend}.dot"));
             let dot_arg = dot.to_str().expect("utf-8 path");
             // no --cpu: the flags take the check to the CPU themselves
@@ -15394,25 +15465,27 @@ fn dump_dot_and_coverage_check_pruned_states() {
             2,
         ),
     ] {
-        let out = run(&[
-            "check",
-            &format!("{spec}.tla"),
-            &format!("{cfg}.cfg"),
-            "--cpu-backend",
-            "rustc",
-            "--coverage",
-            "--dump-dot",
-            dot.to_str().expect("utf-8 path"),
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{cfg}: {v}");
-        assert_eq!(v["violation"]["property"], inv, "{cfg}: {v}");
-        assert_eq!(
-            v["trace"].as_array().map(Vec::len),
-            Some(states),
-            "{cfg}: {v}"
-        );
+        for backend in harness::active_backends(&["jit", "rustc"]) {
+            let out = run(&[
+                "check",
+                &format!("{spec}.tla"),
+                &format!("{cfg}.cfg"),
+                "--cpu-backend",
+                backend,
+                "--coverage",
+                "--dump-dot",
+                dot.to_str().expect("utf-8 path"),
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{cfg} {backend}: {v}");
+            assert_eq!(v["violation"]["property"], inv, "{cfg} {backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(states),
+                "{cfg} {backend}: {v}"
+            );
+        }
     }
 }
 
@@ -15429,15 +15502,6 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
     let dir = tempfile::tempdir().expect("temp dir");
     for name in ["FailOrder", "OverflowRepeat", "Prefix"] {
         let spec = format!("tests/specs/{name}.tla");
-        let plain = json(&run(&[
-            "check",
-            &spec,
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--json",
-        ]));
-        assert_eq!(plain["result"], "error", "{name}: {plain}");
         let mut tlc = parse_dot(
             &std::fs::read_to_string(
                 repo().join(format!("results/tlc/dump/{}.dot", name.to_lowercase())),
@@ -15447,6 +15511,15 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
         tlc.drop_rewritten_steps();
         let mut seen = Vec::new();
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let plain = json(&run(&[
+                "check",
+                &spec,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]));
+            assert_eq!(plain["result"], "error", "{name} {backend}: {plain}");
             let dot = dir.path().join(format!("{name}-{backend}.dot"));
             let dot_arg = dot.to_str().expect("utf-8 path");
             let out = run(&[
