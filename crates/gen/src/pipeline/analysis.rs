@@ -24,6 +24,7 @@ mod misguess;
 mod recursion;
 mod search;
 mod shape;
+mod written;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -49,6 +50,7 @@ pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrin
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};
+use self::written::WrittenRecords;
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{
     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
@@ -446,6 +448,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
+    written: WrittenRecords,
     symmetry: Option<Group>,
 }
 
@@ -468,6 +471,11 @@ impl<'i, 's> ProgramFacts<'i, 's> {
     /// Sequence variables whose length a CONSTRAINT inspects
     pub(crate) fn constrained_sequences(&self) -> &BTreeSet<VarId> {
         &self.constrained_sequences
+    }
+
+    /// How the search builds records
+    pub(crate) fn written(&self) -> &WrittenRecords {
+        &self.written
     }
 
     /// The group of the cfg's SYMMETRY
@@ -497,6 +505,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             forms,
             frozen,
             constrained_sequences,
+            written: WrittenRecords::of(input, &graph),
             input,
             compilation,
             search,
