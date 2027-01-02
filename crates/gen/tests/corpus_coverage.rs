@@ -178,7 +178,7 @@ Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {3, 4} |-> k]
         )
         .compiles(End::Pass, (4, 8, 4));
 
-        // a record fails on the key even where the function of an unknown form is empty
+        // TLC leaves an empty function of any form as it is at an integer
         Case::new(
             "RecordForm",
             r#"EXTENDS Integers
@@ -188,7 +188,18 @@ Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {y \in {"a"} : x > 0} |-> 1]
         \/ x = 1 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]"#,
             cfg,
         )
-        .stops(End::Pass, Some((2, 3, 2)), Some(TrapReason::MixedKinds));
+        .compiles(End::Pass, (2, 3, 2));
+
+        // a record with a field fails on the key
+        Case::new(
+            "FilledRecordForm",
+            r#"EXTENDS Integers
+VARIABLES f, x
+Init == x = 1 /\ f \in {[a |-> 1], [k \in {} |-> 1]}
+Next == x = 1 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]"#,
+            cfg,
+        )
+        .compiles(End::NextError, (2, 3, 1));
     });
 }
 
