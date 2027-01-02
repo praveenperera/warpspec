@@ -114,6 +114,7 @@ fn listed_and_built_sets_are_tested_as_tlc_tests_them() {
         ("specs/regress/MapExceptKey", "Holds", (0, (2, 4, 1))),
         ("specs/regress/EmptyExcept", "", (0, (3, 3, 3))),
         ("specs/regress/SubstScope", "", (0, (18, 76, 5))),
+        ("specs/regress/SubsetFilterForms", "", (0, (1, 2, 1))),
         ("tests/specs/tier0/StandardReplace", "", (0, (13, 22, 3))),
         ("tests/specs/tlc/LazyTupCupFiltMem", "", (11, (2, 2, 2))),
     ] {
@@ -1564,4 +1565,131 @@ Bad == {q \in SUBSET (1..21) : \A e \in q : 6 \div (21 - e) > 5}",
             want: (0, (3, 5, 2)),
         },
     ]);
+}
+
+/// No stored form bounds the sequence a record beside a model value holds, so what a definition
+/// makes of it by taking one member off per call is unfolded as far as there is room
+#[test]
+fn a_recursion_over_a_sequence_of_unknown_length_is_unfolded() {
+    let cases = [
+        (
+            "SeqSum",
+            4,
+            "n",
+            r"RECURSIVE Sum(_)
+Sum(q) == IF q = <<>> THEN 0 ELSE Head(q) + Sum(Tail(q))",
+            r"Ready => Sum(r.got) <= 7",
+            (0, (5, 5, 5)),
+        ),
+        (
+            "SeqSumPasses",
+            4,
+            "n",
+            r"RECURSIVE Sum(_)
+Sum(q) == IF q = <<>> THEN 0 ELSE Head(q) + Sum(Tail(q))",
+            r"Ready => Sum(r.got) <= 6",
+            (12, (5, 5, 5)),
+        ),
+        (
+            "SeqSumLong",
+            15,
+            "1",
+            r"RECURSIVE Sum(_)
+Sum(q) == IF q = <<>> THEN 0 ELSE Head(q) + Sum(Tail(q))",
+            r"Ready => Sum(r.got) = n",
+            (0, (16, 16, 16)),
+        ),
+        (
+            "SetCount",
+            5,
+            "n + 1",
+            r"RECURSIVE Cnt(_)
+Cnt(s) == IF s = {} THEN 0 ELSE LET x == CHOOSE x \in s : TRUE IN 1 + Cnt(s \ {x})",
+            r"Ready => Cnt({r.got[i] : i \in DOMAIN r.got}) = n",
+            (0, (6, 6, 6)),
+        ),
+        (
+            "FailsInside",
+            4,
+            "n",
+            r"RECURSIVE Div(_)
+Div(q) == IF q = <<>> THEN 0 ELSE (6 \div (3 - Head(q))) + Div(Tail(q))",
+            r"Ready => Div(r.got) >= 0",
+            (76, (5, 5, 5)),
+        ),
+        (
+            "Tailed",
+            4,
+            "n",
+            r"RECURSIVE Long(_, _)
+Long(q, k) == IF q = <<>> THEN k ELSE Long(Tail(q), k + 1)",
+            r"Ready => Long(r.got, 0) = n",
+            (0, (5, 5, 5)),
+        ),
+    ];
+    for (name, last, added, defs, inv, want) in cases {
+        let (_dir, spec, cfg) = growing(name, last, added, defs, inv);
+        every_engine(&spec, &cfg, want);
+    }
+    let spec = "specs/regress/SnapshotFold.tla";
+    every_engine(spec, "specs/regress/SnapshotFold.cfg", (0, (860, 1763, 9)));
+    every_engine(
+        spec,
+        "specs/regress/SnapshotFoldUnfair.cfg",
+        (13, (860, 1763, 9)),
+    );
+}
+
+/// The run stops, with no part of an answer, at the first state that needs more levels than
+/// there is room for
+#[test]
+fn a_recursion_past_the_room_for_it_stops() {
+    let defs = r"RECURSIVE Sum(_)
+Sum(q) == IF q = <<>> THEN 0 ELSE Head(q) + Sum(Tail(q))";
+    let (_dir, spec, cfg) = growing("SeqSumTooLong", 18, "1", defs, "Ready => Sum(r.got) = n");
+    let args = ["check", &spec, &cfg, "--cpu", "--json", "--cpu-backend"];
+    let out = run(&[&args[..], &["jit"]].concat());
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["compile"]["reason"], "recursion_depth", "{v}");
+    assert!(v["stats"].is_null() && v["violation"].is_null(), "{v}");
+    let out = run(&[&args[..], &["interp"]].concat());
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (19, 19, 19), "{v}");
+}
+
+/// A model whose record `r`, a model value at first, holds a sequence that grows by `added` until
+/// `n` is `last`
+fn growing(
+    name: &str,
+    last: u32,
+    added: &str,
+    defs: &str,
+    inv: &str,
+) -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |ext: &str| dir.path().join(format!("{name}.{ext}"));
+    let text = format!(
+        r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, FiniteSets
+CONSTANT None
+VARIABLES n, r
+Init == n = 0 /\ r = None
+Next ==
+    /\ n < {last}
+    /\ n' = n + 1
+    /\ r' = IF r = None THEN [got |-> <<1>>] ELSE [r EXCEPT !.got = Append(@, {added})]
+Ready == r # None
+{defs}
+Inv == {inv}
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT None = None\n";
+    std::fs::write(path("tla"), text).unwrap();
+    std::fs::write(path("cfg"), cfg).unwrap();
+    let [spec, cfg] = ["tla", "cfg"].map(|ext| path(ext).to_str().unwrap().to_string());
+    (dir, spec, cfg)
 }

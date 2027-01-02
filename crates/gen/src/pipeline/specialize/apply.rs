@@ -22,6 +22,10 @@ use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
+/// How many levels a definition may unfold where no stored form bounds the argument it shrinks.
+/// A run that needs more stops there
+const UNSIZED_LEVELS: usize = 16;
+
 enum TupleUse {
     SingleFormal,
     MultipleFormals,
@@ -517,8 +521,15 @@ impl<'a> Spec<'a> {
         match self.argument(slot, plan, st)? {
             Argument::Known | Argument::Stops => Ok(None),
             Argument::Bounded(n) if n < MAX_UNFOLD => Ok(Some(n)),
-            Argument::Bounded(_) | Argument::Open => {
-                deep("a call whose shrinking argument no stored form bounds")
+            // a program too large with these levels is tried with fewer, and last with none
+            Argument::Open if self.unroll > 1 => {
+                let levels = UNSIZED_LEVELS.min(self.unroll);
+                self.unrolled = self.unrolled.max(levels);
+                Ok(u32::try_from(levels).ok())
+            }
+            Argument::Open => deep("a call whose shrinking argument no stored form bounds"),
+            Argument::Bounded(_) => {
+                deep("a call whose shrinking argument may need too many levels")
             }
         }
     }
