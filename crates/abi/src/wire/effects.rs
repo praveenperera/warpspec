@@ -1,0 +1,66 @@
+//! What a compiled search printed and set, as it proposes them to the check
+
+use serde::{Deserialize, Serialize};
+use std::string::String;
+use std::vec::Vec;
+
+/// One `Print` or `PrintT`: its values, each as TLC's one-line text. The check's printer joins
+/// them and breaks them over lines
+pub type PrintedValues = Vec<String>;
+
+/// The prints a compiled search made past startup, in the order TLC's one worker makes them.
+/// None of them has been shown: the check that accepts the search's claim prints them once
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedPrints {
+    /// Those TLC makes before it counts the initial states
+    pub initial: Vec<PrintedValues>,
+    /// Those it makes after, none for a search that stopped in Init
+    pub search: Option<SearchPrints>,
+}
+
+/// The prints of a search past Init
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchPrints {
+    pub lines: Vec<PrintedValues>,
+    /// Where in `lines` each level of a depth-first search starts, by the length in states of
+    /// the behaviors it explores
+    pub levels: Vec<(u64, u64)>,
+}
+
+/// What a compiled search did past startup. It happens once the check accepts the search's
+/// claim, and never where it does not
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedEffects {
+    /// The value the search left in each numbered register it knows, in ascending order
+    pub registers: Vec<(i64, i64)>,
+    pub prints: ProposedPrints,
+    /// What each row of the claim's path started from, none for a claim of no path
+    pub rows: Vec<RowInputs>,
+}
+
+/// What TLC's one worker had done before it expanded a row, as far as the row can tell. A
+/// check that walks the claim's path again starts each of its rows from these
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowInputs {
+    /// The value of each numbered register the search knows
+    pub registers: Vec<(i64, i64)>,
+    /// The kept successors that the row found first and that come before the path's own, whose
+    /// invariants TLC checked in between
+    pub earlier: Vec<u64>,
+}
+
+impl ProposedPrints {
+    pub fn is_empty(&self) -> bool {
+        self.initial.is_empty() && self.search.as_ref().is_none_or(|s| s.lines.is_empty())
+    }
+
+    /// These prints, of a search that got past Init
+    pub fn past_init(mut self) -> Self {
+        self.search.get_or_insert_default();
+        self
+    }
+}

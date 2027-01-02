@@ -322,7 +322,6 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
         return Err(Failure::Unsettled(PRINTS));
     }
     let was = crate::rt::mute(crate::rt::Mute::All);
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(level);
     crate::rt::expand_begin();
     let mut row = Expansion::new();
@@ -362,7 +361,7 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
         error.is_some() || row.failed.is_some()
     });
     crate::rt::mute(was);
-    crate::rt::set_thread_level(Some(level));
+    crate::rt::set_level(level);
     if let Some(e) = error {
         return Err(e);
     }
@@ -380,7 +379,7 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
         OrderedWalk::Walked(_) | OrderedWalk::Malformed => return Err(eyre!("invalid ordered depth-first walk").into()),
     }
     let slots = trace::expansion_slots::<P>(s, level);
-    crate::rt::set_thread_level(Some(level));
+    crate::rt::set_level(level);
     from_slots::<P>(sink, slots.ok_or(Failure::Unsettled(INCOMPLETE))?)
 }
 
@@ -502,7 +501,7 @@ impl<P: Spec> Search<P> {
     fn expand(&mut self, s: P::St, id: usize, k: u32) -> Result<(), Failure<P::St>> {
         self.sink.clear();
         let level = self.walk.path().len() as u64;
-        crate::rt::set_thread_level(Some(level));
+        crate::rt::set_level(level);
         let n = P::successors(&s, self.inline, &mut self.sink);
         if self.sink.interruption.is_some() {
             return self.resolve_expansion(&s, id, k, None);
@@ -680,7 +679,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     check_pre_init_eval::<P>()?;
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, max_depth, deadlock);
-    crate::rt::set_thread_level(Some(0));
+    crate::rt::set_level(0);
     let run = search.run();
     let secs = start.elapsed().as_secs_f64();
     let (mut tot, widths) = (search.tot, search.widths);

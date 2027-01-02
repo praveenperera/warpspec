@@ -888,7 +888,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 4;
+pub const HOST_VERSION: u64 = 5;
 
 /// An invariant raised during a compiled walk. Only replay can establish the error class.
 #[derive(Debug, PartialEq, Eq)]
@@ -898,13 +898,13 @@ pub struct WalkFault {
     pub generated: u64,
 }
 
-/// Register evidence at the original stop, before any diagnostic evaluation
+/// What the search proposes its run printed and left in TLC's registers, before any diagnostic
+/// evaluation. None of it has happened: the check that accepts the exit makes it
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registers {
-    /// The model has no runtime register operations
+    /// The model has no runtime operations
     Unchanged {},
-    /// Numbered runtime slots in ascending order
-    Recorded { entries: Vec<(i64, i64)> },
+    Recorded(warpspec_abi::wire::ProposedEffects),
     /// No search result to finalize
     Unavailable {},
 }
@@ -1040,9 +1040,9 @@ impl HostExit {
             matches!(registers, Registers::Unavailable {}) == stopped,
             "wrong register provenance"
         );
-        if let Registers::Recorded { entries } = &registers {
+        if let Registers::Recorded(effects) = &registers {
             ensure!(
-                entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                effects.registers.windows(2).all(|pair| pair[0].0 < pair[1].0),
                 "unordered register slots"
             );
         }
@@ -1148,7 +1148,7 @@ impl HostExit {
             claim: &serde_json::to_string(&self.claim)?,
             registers: match &self.registers {
                 Registers::Unchanged {} => envelope::Registers::Unchanged {},
-                Registers::Recorded { entries } => envelope::Registers::Recorded { entries },
+                Registers::Recorded(effects) => envelope::Registers::Recorded(effects),
                 Registers::Unavailable {} => envelope::Registers::Unavailable {},
             },
             seen_states: match &self.seen_states {

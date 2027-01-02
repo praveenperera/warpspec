@@ -97,7 +97,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::claim;
+use warpspec_abi::wire::{ProposedEffects, claim};
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
@@ -106,12 +106,12 @@ use warpspec_syntax::ReadPolicy;
 use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
+use crate::check::PrintLog;
 use crate::check::{
-    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
-    StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    settle_result, stop,
+    BoundEvidence, ClaimedRow, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput,
+    SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup,
+    conclude, settle_result, stop,
 };
-use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
@@ -923,9 +923,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     })
                 })
                 .map_err(|f| after_startup(&self.m, stop(f)))?;
-                self.m.output.prints.enter(PrintPhase::Search);
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
+                    .map_err(|f| after_startup(&self.m, stop(f)))?;
+                self.m
+                    .print_proposed(lookups.prints.past_init())
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
                 let mut stats = stats.install(&self.m);
                 if let Some(regs) = lookups.registers {
@@ -1093,10 +1095,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
     ) -> Result<BoundClaim<'run>, Stop> {
-        self.bind_claim_with(input, claim, registers, seen, None)
+        let effects = ProposedEffects::default();
+        self.bind_claim_with(input, claim, registers, seen, effects, None)
     }
 
-    /// Bind packed evidence using the same package that supplied the execution contract
+    /// Bind packed evidence using the same package that supplied the execution contract.
+    /// Accepting the claim makes `effects`, and nothing else does
     pub fn bind_packed_claim(
         &self,
         input: &BoundInput<'run, '_>,
@@ -1104,8 +1108,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         claim: claim::ExitClaim,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        effects: ProposedEffects,
     ) -> Result<BoundClaim<'run>, Stop> {
-        self.bind_claim_with(input, claim, registers, seen, Some(model))
+        self.bind_claim_with(input, claim, registers, seen, effects, Some(model))
     }
 
     fn bind_claim_with(
@@ -1114,6 +1119,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         claim: claim::ExitClaim,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        effects: ProposedEffects,
         packed: Option<&dyn PackedModel>,
     ) -> Result<BoundClaim<'run>, Stop> {
         let expected = self.request_with(input, packed)?;
@@ -1122,7 +1128,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let claim = matched.claim();
         let made_strings = packed.map_or(MadeStrings::None, PackedModel::made_strings);
         let value = self.decoder(input, made_strings);
-        let lookups = self.decode_lookups(registers, seen, self.counts_witness(claim), value)?;
+        let lookups =
+            self.decode_lookups(registers, seen, effects, self.counts_witness(claim), value)?;
         let states = match packed {
             Some(decode) => {
                 let vars = self.prog.hir.vars.len();
@@ -1255,9 +1262,15 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         &self,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        effects: ProposedEffects,
         counts_witness: bool,
         value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
     ) -> Result<Lookups, Stop> {
+        let ProposedEffects {
+            registers: written,
+            prints,
+            rows,
+        } = effects;
         let registers = match registers {
             CompiledRegisters::Unused(_) => None,
             CompiledRegisters::Supplied(entries) => {
@@ -1293,6 +1306,25 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 Some(map)
             }
         };
+        // the search numbers the registers it wrote, over those startup set
+        let over = |startup: &HashMap<Register, Value>, written: Vec<(i64, i64)>| {
+            let mut all = startup.clone();
+            all.extend(
+                written
+                    .into_iter()
+                    .map(|(i, v)| (Register::Index(i), Value::Int(v))),
+            );
+            all
+        };
+        let startup = self.m.registers.values.borrow().clone();
+        let rows = rows
+            .into_iter()
+            .map(|row| ClaimedRow {
+                registers: over(&startup, row.registers),
+                earlier: row.earlier,
+            })
+            .collect();
+        let registers = registers.map(|startup| over(&startup, written));
         if !matches!(seen, CompiledSeenStates::Unused(_))
             && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
         {
@@ -1317,10 +1349,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 SeenInput::Supplied(decoded.states)
             }
         };
+        let impure = crate::par::search_uses_impure(&self.m);
+        if !impure && !prints.is_empty() {
+            return Err(self.rejected());
+        }
         if let Some(regs) = &registers {
-            if !crate::par::search_uses_impure(&self.m)
-                && *regs != *self.m.registers.values.borrow()
-            {
+            if !impure && *regs != *self.m.registers.values.borrow() {
                 return Err(self.rejected());
             }
             // the first predicate counted writes the register, so a search that stopped before
@@ -1334,7 +1368,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 return Err(self.rejected());
             }
         }
-        Ok(Lookups { registers, seen })
+        Ok(Lookups {
+            registers,
+            prints,
+            rows,
+            seen,
+        })
     }
 }
 

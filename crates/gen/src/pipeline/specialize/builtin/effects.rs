@@ -103,19 +103,18 @@ impl<'a> Spec<'a> {
     }
 
     /// Writes an ordered effect where the walk stands
-    pub(super) fn effect(&mut self, effect: Effect) -> R<()> {
+    pub(super) fn effect(&mut self, effect: Effect, mode: Mode) -> R<()> {
         self.require_effects()?;
-        self.effect_gate()?;
+        self.effect_gate(mode)?;
         let site = self.b.effect_site(self.phase, self.loops > 0);
         self.b.effect(effect, site);
         Ok(())
     }
 
-    /// Declines an effect where the runtime cannot run it as TLC does: in an invariant or the
-    /// VIEW, which TLC evaluates again whenever it checks a state, inside a run-time loop,
-    /// whose effects the runtime does not number, or in an entry of a function TLC may leave
-    /// unbuilt
-    fn effect_gate(&self) -> R<()> {
+    /// Declines an effect where the runtime cannot run it as TLC does: in an atom the search
+    /// evaluates as often as it likes, inside a run-time loop of Init or Next, whose effects the
+    /// runtime does not number, or in an entry of a function TLC may leave unbuilt
+    fn effect_gate(&self, mode: Mode) -> R<()> {
         let why = match self.phase {
             _ if self.raising == Raising::Entry => {
                 "an effect in a function entry, which TLC may never build"
@@ -123,13 +122,27 @@ impl<'a> Spec<'a> {
             _ if self.raising == Raising::Unordered => {
                 "an effect in a walk of a set whose order the syntax does not tell"
             }
-            EffectPhase::State => "an effect in an invariant or the VIEW",
+            _ if matches!(
+                mode,
+                Mode::View
+                    | Mode::Atom
+                    | Mode::Edge
+                    | Mode::Post
+                    | Mode::Witness
+                    | Mode::WitnessPrime
+            ) =>
+            {
+                "an effect in the VIEW, a PROPERTY or an ENABLED"
+            }
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
                 if self.loops > 0 =>
             {
                 "an effect inside a loop over a set known only at run time"
             }
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => return Ok(()),
+            EffectPhase::Init
+            | EffectPhase::InitCheck
+            | EffectPhase::Successor
+            | EffectPhase::State => return Ok(()),
         };
         Err(Halt::from(DeclineReason::UnsupportedEffect {
             op: None,
@@ -188,7 +201,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    pub(super) fn tlc_get(&mut self, key: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn tlc_get(&mut self, key: CoreVal, mode: Mode, id: Option<ExprId>) -> R<CoreVal> {
         let reg = self.register(&key)?;
         if let Some(regs) = &self.regs {
             self.init_reads = true;
@@ -238,7 +251,7 @@ impl<'a> Spec<'a> {
                 why: why.into(),
             }));
         }
-        self.read_gate(&reg)?;
+        self.read_gate(&reg, mode)?;
         let site = self.b.effect_site(self.phase, self.loops > 0);
         Ok(self.b.read_register(reg, site))
     }
@@ -247,7 +260,7 @@ impl<'a> Spec<'a> {
     /// Init or Next over a set known only at run time, whose reads the runtime does not
     /// number. A check of a state reads the registers afresh each time, as TLC does, so its
     /// read needs no number; the lowering declines one in the VIEW
-    fn read_gate(&self, reg: &StartupRegister) -> R<()> {
+    fn read_gate(&self, reg: &StartupRegister, mode: Mode) -> R<()> {
         match self.phase {
             EffectPhase::State => {
                 // startup can leave a value which the integer runtime cannot represent, even
@@ -263,7 +276,7 @@ impl<'a> Spec<'a> {
                 Ok(())
             }
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
-                self.effect_gate()
+                self.effect_gate(mode)
             }
         }
     }
@@ -275,19 +288,16 @@ impl<'a> Spec<'a> {
         st: &St,
         _id: Option<ExprId>,
     ) -> R<CoreVal> {
-        if matches!(
-            st.mode,
-            Mode::State | Mode::View | Mode::Atom | Mode::Edge | Mode::Post
-        ) {
-            return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
-        }
         let reg = self.register(&key)?;
         match (&self.regs, &value) {
             (Some(_), CoreVal::Static(v)) => {
-                self.effect(Effect::WriteRegister {
-                    key: reg.clone(),
-                    value: value.clone(),
-                })?;
+                self.effect(
+                    Effect::WriteRegister {
+                        key: reg.clone(),
+                        value: value.clone(),
+                    },
+                    st.mode,
+                )?;
                 let regs = self.regs.as_mut().expect("Init register write");
                 let previous = regs.insert(reg.clone(), Ok(v.clone()));
                 if let Some(log) = &mut self.changes {
@@ -305,7 +315,7 @@ impl<'a> Spec<'a> {
                     why: "TLCSet in Next of a value that is no integer".into(),
                 }));
             }
-            (None, _) => self.effect(Effect::WriteRegister { key: reg, value })?,
+            (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, st.mode)?,
         }
         Ok(self.bool(true))
     }

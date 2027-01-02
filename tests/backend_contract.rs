@@ -651,6 +651,7 @@ fn damaged_evidence_never_settles() {
                     claim,
                     CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                     CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    Default::default(),
                 )
             };
             bind(claim)?;
@@ -719,7 +720,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
                     &package,
                     claim.clone(),
                     CompiledRegisters::Unused(ready.prove_unused().unwrap()),
-                    CompiledSeenStates::Unused(ready.prove_unused().unwrap())
+                    CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    Default::default()
                 )
                 .is_err()
         );
@@ -756,7 +758,7 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
             if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));
         let reject = |claim| ready.bind_packed_claim(&bound, &failing, claim,
             CompiledRegisters::Unused(ready.prove_unused().unwrap()),
-            CompiledSeenStates::Unused(ready.prove_unused().unwrap())).is_err();
+            CompiledSeenStates::Unused(ready.prove_unused().unwrap()),Default::default()).is_err();
         assert!(reject(finished.clone()));
         let mut foreign = request.clone();
         foreign.startup = other.startup;

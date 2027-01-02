@@ -20,6 +20,7 @@ use warpspec_abi::wire::claim::{
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, Stop, WalkEnd,
     WalkInit, WalkRequest,
 };
+use warpspec_abi::wire::{ProposedEffects, ProposedPrints};
 use warpspec_cranelift::{ModelImage, wscode::Artifact};
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 use warpspec_host::{HostExit, Registers, SeenStates};
@@ -159,9 +160,14 @@ Keep == {keep}
 }
 
 fn recorded(value: i64) -> Registers {
-    Registers::Recorded {
-        entries: vec![(1, value)],
-    }
+    Registers::Recorded(ProposedEffects {
+        registers: vec![(1, value)],
+        prints: ProposedPrints {
+            initial: Vec::new(),
+            search: Some(Default::default()),
+        },
+        rows: Vec::new(),
+    })
 }
 
 #[test]

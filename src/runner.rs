@@ -34,7 +34,7 @@ pub mod storage;
 )]
 enum RegisterWire {
     Unchanged {},
-    Recorded { entries: Vec<(i64, i64)> },
+    Recorded(warpspec_abi::wire::ProposedEffects),
     Unavailable {},
 }
 

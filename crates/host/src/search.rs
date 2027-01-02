@@ -12,8 +12,9 @@ mod direct;
 mod evidence;
 mod frontier;
 mod init;
-mod lineage;
+pub(crate) mod lineage;
 mod ordered;
+mod pace;
 pub(crate) mod pool;
 mod roots;
 mod route;
@@ -315,8 +316,8 @@ fn begin<P: Spec>(
     // only a claim that lists its rows lists the roots before them
     let history = History { roots: if route.lists_rows() { roots.into_candidates::<P>()? } else { vec![] }, rows: vec![] };
     let workers = match route {
-        Route::Parallel(_) | Route::Ordered { ahead: Some(_), .. } => storage.workers.unwrap_or(NonZeroUsize::MIN),
-        Route::Ordered { ahead: None, .. } => NonZeroUsize::MIN,
+        Route::Parallel | Route::Ordered { ahead: true } => storage.workers.unwrap_or(NonZeroUsize::MIN),
+        Route::Ordered { ahead: false } => NonZeroUsize::MIN,
     };
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);

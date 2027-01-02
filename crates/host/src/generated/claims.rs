@@ -70,6 +70,7 @@ impl WithModel for ClaimSearch<'_> {
             bail!("request does not identify the installed model");
         }
         let mut seen = Discoveries::<P>::new(self.storage)?;
+        let _effects = crate::rt::Ending::guard();
         let outcome = match RouteRefusal::of::<P>() {
             Some(RouteRefusal(why)) => claim_refusal(why, Progress::BeforeInit),
             None => crate::search::run::<P>(&mut seen, request, self.storage)?,
@@ -118,12 +119,9 @@ impl WithModel for ClaimSearch<'_> {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, checkpoint));
         }
-        let registers = if meta.runtime.is_some() {
-            Registers::Recorded {
-                entries: crate::rt::snapshot().into_iter().collect(),
-            }
-        } else {
-            Registers::Unchanged {}
+        let registers = match crate::rt::finish() {
+            Some(effects) if meta.runtime.is_some() => Registers::Recorded(effects),
+            Some(_) | None => Registers::Unchanged {},
         };
         let index = seen.index;
         let liveness = seen.liveness.take();

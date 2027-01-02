@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::claim;
+use warpspec_abi::wire::{ProposedPrints, claim};
 
 use crate::error::{Fault, R};
 use crate::eval::{Deferral, Machine, St};
@@ -28,7 +28,19 @@ use crate::check::witness::{RowStanding, WitnessMismatch, check};
 
 pub(crate) struct Lookups {
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
+    /// What the claimed search printed, which accepting its claim prints
+    pub prints: ProposedPrints,
+    /// What each row of the claim's path started from, none where the search did not say
+    pub rows: Vec<ClaimedRow>,
     pub seen: SeenInput,
+}
+
+/// The registers a row of the claimed search started from
+pub(crate) struct ClaimedRow {
+    pub registers: HashMap<crate::eval::Register, Value>,
+    /// The kept successors, in ascending order, whose invariants TLC checks before it comes to
+    /// the path's own
+    pub earlier: Vec<u64>,
 }
 
 pub(crate) enum SeenInput {
@@ -77,7 +89,15 @@ impl Lookups {
             )?;
             *s.m.seen_states.borrow_mut() = seen;
         }
-        Ok(())
+        // only a search that failed in Init printed nothing after it
+        let init = matches!(s.evidence.0.terminal()?, Terminal::Init(_));
+        let prints = if init {
+            self.prints
+        } else {
+            self.prints.past_init()
+        };
+        let _accepted = s.m.run_effects();
+        s.m.print_proposed(prints)
     }
 }
 
@@ -479,6 +499,36 @@ impl WireReplay {
             .take()
             .ok_or_else(|| WitnessMismatch::LookupsAlreadyConfirmed.into_fault())?;
         lookups.verify(s)
+    }
+
+    /// What each of the path's `len` rows started from, which a path through rows whose
+    /// registers depend on others cannot do without. None where they all start from the same
+    pub(super) fn rows(&self, len: usize, written: bool) -> R<Option<Vec<ClaimedRow>>> {
+        let mut pending = self.pending.borrow_mut();
+        let rows = pending.as_mut().map(|l| std::mem::take(&mut l.rows));
+        match rows {
+            Some(rows) if !rows.is_empty() => {
+                check(rows.len() == len, || WitnessMismatch::ClaimedRowCount {
+                    expected: len,
+                    actual: rows.len(),
+                })?;
+                Ok(Some(rows))
+            }
+            Some(_) | None if written => Err(Fault::unsupported(
+                "a counterexample through states that read TLC registers other states wrote",
+            )),
+            Some(_) | None => Ok(None),
+        }
+    }
+
+    /// Refuses a path whose rows started from registers the claim does not give
+    pub(super) fn same_registers(&self, written: bool) -> R<()> {
+        match written {
+            true => Err(Fault::unsupported(
+                "a temporal counterexample of a search that writes TLC registers",
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Whether a run confirmed every fact of the claim

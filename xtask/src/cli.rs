@@ -229,6 +229,9 @@ pub enum VerifyCmd {
     /// with warpspec and compare them; writes results/tlc-suite/tlc-suite.tsv and gates on
     /// results/tlc-suite/baseline.tsv
     TlcSuite(TlcSuiteArgs),
+    /// Compare the prints and TLC registers of models on TLC, a baseline release and a candidate
+    /// build in every engine and storage mode; writes results/effects/report.md
+    Effects(crate::verify::effects::EffectsArgs),
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
@@ -969,6 +972,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     update_baseline: a.update_baseline,
                 };
                 return Ok(code(tlc_suite::tlc_suite(&opts)?));
+            }
+            VerifyCmd::Effects(a) => {
+                return Ok(code(crate::verify::effects::run(&root, a)?));
             }
             VerifyCmd::Traces(a) => {
                 let file = if a.warpspec.is_some() {

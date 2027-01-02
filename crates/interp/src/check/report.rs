@@ -353,8 +353,7 @@ impl PrintLog {
     }
 
     /// Where the prints of the depth-first level that explores behaviors of `depth` states
-    /// begin, none where the interpreter searched no such level. A compiled search logs no
-    /// levels, and prints nothing in one
+    /// begin, none where no search explored them
     pub fn level_start(&self, depth: u64) -> Option<PrintAt> {
         let level = self.levels.iter().find(|(d, _)| *d == depth);
         level.map(|(_, at)| *at)
@@ -436,6 +435,13 @@ impl Printing {
             log.initial_end.get_or_insert(end);
         }
         self.phase.replace(phase)
+    }
+
+    /// Moves the check from Init to the search, whose prints begin here
+    pub(crate) fn end_initial(&self) {
+        let mut log = self.log.borrow_mut();
+        log.initial_end = Some(PrintAt(log.entries.len()));
+        self.phase.set(PrintPhase::Search);
     }
 
     /// Marks where a depth-first search starts exploring behaviors of `depth` states

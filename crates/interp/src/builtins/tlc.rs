@@ -10,7 +10,7 @@ use warpspec_tlc_value::{RecordForm, fun_sorted};
 
 use super::arg_error;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Draws, Env, Machine, Queue, Register, Shared, Stage};
+use crate::eval::{Ctx, Draws, Effects, Env, Machine, Queue, Register, Shared, Stage};
 use crate::value::{self, Dom, Lazy, Value};
 
 /// TLC's `Assert`, whose Java holds only on TRUE: any other value, a non-Boolean one included,
@@ -94,6 +94,12 @@ impl<'p> Machine<'p> {
             // in Init, TLC's main thread sets every worker's register; here one search
             // stands for them all, as one worker that took every step
             k if let Some(r) = Register::of(&k) => {
+                let rehearsed = self.effects() == Effects::Rehearsed;
+                if rehearsed && matches!(r, Register::Named(_)) {
+                    return Err(Fault::unsupported(
+                        "TLCSet of a named register in compiled witness verification",
+                    ));
+                }
                 // SpecProcessor computes definitions before a checker or simulator
                 // exists. TLCSet skips a named write then, but a numeric write needs
                 // the missing simulator and leaves the definition to run at each use
@@ -107,7 +113,9 @@ impl<'p> Machine<'p> {
                 }
                 self.require_register_worker()?;
                 let v = v.normalized(self.budget())?;
-                self.observe(EffectEvent::RegisterWrite)?;
+                if !rehearsed {
+                    self.observe(EffectEvent::RegisterWrite)?;
+                }
                 if let Register::Named(name) = &r {
                     self.note_named_write(&r, name, &v);
                 }

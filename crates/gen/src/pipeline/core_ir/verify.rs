@@ -162,6 +162,8 @@ enum Region {
     StoredInitJudge(Option<usize>),
     NextBody,
     NextJudge,
+    Invariant,
+    /// The VIEW or a liveness atom of one state
     State,
     /// A liveness atom over a step, which reads both its states
     Edge,
@@ -175,7 +177,9 @@ impl Region {
             Region::InitBody => EffectPhase::Init,
             Region::InitJudge(_) | Region::StoredInitJudge(_) => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::State | Region::Edge | Region::Witness => EffectPhase::State,
+            Region::Invariant | Region::State | Region::Edge | Region::Witness => {
+                EffectPhase::State
+            }
         }
     }
 
@@ -183,6 +187,7 @@ impl Region {
         match self {
             Region::InitBody
             | Region::NextBody
+            | Region::Invariant
             | Region::State
             | Region::Edge
             | Region::Witness => stage == FaultStage::Next,
@@ -201,6 +206,7 @@ impl Region {
             Region::StoredInitJudge(_)
             | Region::NextBody
             | Region::NextJudge
+            | Region::Invariant
             | Region::State
             | Region::Edge
             | Region::Witness => true,
@@ -213,6 +219,7 @@ impl Region {
             Region::StoredInitJudge(_) => Region::StoredInitJudge(None),
             Region::NextBody
             | Region::NextJudge
+            | Region::Invariant
             | Region::State
             | Region::Edge
             | Region::Witness => Region::NextJudge,
@@ -278,7 +285,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         effect_cuts.push(v.effects);
     }
     for inv in &p.invariants {
-        v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::State))?;
+        v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::Invariant))?;
     }
     if let Some(view) = &p.view {
         v.scoped(|v| v.block_any(view, Region::State))?;
@@ -714,7 +721,7 @@ impl Verifier<'_> {
                     }
                 }
                 Stmt::Effect { effect, site } => {
-                    if r.phase() == EffectPhase::State {
+                    if matches!(r, Region::State | Region::Edge | Region::Witness) {
                         return Err(CoreVerifyError::StateEffect);
                     }
                     match effect {

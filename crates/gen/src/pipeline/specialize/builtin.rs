@@ -276,19 +276,22 @@ impl<'a> Spec<'a> {
                 // TLC prints both arguments and returns the second
                 self.printable(&vals[0])?;
                 self.printable(&vals[1])?;
-                self.effect(Effect::Print {
-                    label: arg(0),
-                    value: arg(1),
-                })?;
+                self.effect(
+                    Effect::Print {
+                        label: arg(0),
+                        value: arg(1),
+                    },
+                    st.mode,
+                )?;
                 Ok(arg(1))
             }
             B::PrintT => {
                 self.printable(&vals[0])?;
-                self.effect(Effect::PrintT { value: arg(0) })?;
+                self.effect(Effect::PrintT { value: arg(0) }, st.mode)?;
                 Ok(self.bool(true))
             }
             B::Assert => self.assert(arg(0), &vals[1], id),
-            B::TlcGet => self.tlc_get(arg(0), id),
+            B::TlcGet => self.tlc_get(arg(0), st.mode, id),
             B::TlcSet => self.tlc_set(arg(0), arg(1), st, id),
             B::RandomElement => Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,

@@ -523,8 +523,11 @@ fn recorded_registers_and_invalid_state_sets() {
         SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 }),
     )
     .unwrap();
-    let registers = || Registers::Recorded {
-        entries: vec![(3, -8)],
+    let registers = || {
+        Registers::Recorded(warpspec_abi::wire::ProposedEffects {
+            registers: vec![(3, -8)],
+            ..Default::default()
+        })
     };
     for states in [
         vec![vec![1]],
@@ -537,7 +540,7 @@ fn recorded_registers_and_invalid_state_sets() {
     }
     let run = HostExit::admit(claim, registers(), SeenStates::Verify {}).unwrap();
     let wire: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
-    assert_eq!(wire["registers"]["entries"], serde_json::json!([[3, -8]]));
+    assert_eq!(wire["registers"]["registers"], serde_json::json!([[3, -8]]));
     assert_eq!(wire["seen_states"]["kind"], "verify");
 }
 
@@ -566,7 +569,9 @@ fn search_mode<M: warpspec_host::generated::Registry>(model: &str, words: u64, s
 fn runtime_claim_records_startup_registers() {
     let (claim, registers, _) = search_model::<Models>("register_model", 1).into_parts();
     assert!(matches!(claim.outcome(), SearchExit::Bfs(BfsExit::InitFailure(_))));
-    assert_eq!(registers, warpspec_host::Registers::Recorded { entries: vec![(3, -8)] });
+    let warpspec_host::Registers::Recorded(effects) = registers else { panic!("{registers:?}") };
+    assert_eq!(effects.registers, [(3, -8)]);
+    assert!(effects.prints.is_empty());
 }
 
 #[test]

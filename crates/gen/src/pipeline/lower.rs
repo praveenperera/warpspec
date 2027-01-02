@@ -354,15 +354,6 @@ fn build_raw(
     if l.view.is_some() {
         initial_views(budget, &l, input, &mut init, words)?;
     }
-    if init.writes_registers()
-        && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
-    {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "Init sets a register a POSTCONDITION or ALIAS may read".into(),
-        }
-        .into());
-    }
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     // TLC checks the invariants and the initial-state and `[][A]_v` PROPERTIES on a state
     // before a CONSTRAINT drops it

@@ -275,8 +275,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     };
     let workers = if s.parallel() { prog.workers } else { 1 };
     if !E::LIVE {
-        // verification cannot publish a search effect
-        m.set_effects(Effects::Deferred(exec.verification()));
+        m.set_effects(Effects::Rehearsed);
     }
     let mut publish = progress(&m.output.prints.log(), under_symmetry.as_ref());
     let r = explore(&mut s, &mut publish);

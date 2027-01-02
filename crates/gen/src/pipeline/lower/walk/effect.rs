@@ -5,8 +5,7 @@
 //! ([`EffectSite`]), the same in every walk of its slot: the runtime does a numbered print or
 //! write once per state expanded, and reads a numbered register once, so `build` and `fault`
 //! replaying the walk `successors` made repeat nothing, and a trace replayed to rebuild a step
-//! does what TLC did there. An invariant may read a register, afresh on each check (number 0);
-//! its prints and writes, which TLC does on every check, are declined
+//! does what TLC did there. An invariant's effects and reads happen afresh on each check (number 0)
 //!
 //! A print passes TLC's one-line form of each value: text known at compile time as bytes, and
 //! the parts known only at run time (a Boolean, an integer, a set's members) piece by piece in
@@ -79,9 +78,9 @@ impl Lowering<'_> {
 }
 
 impl Ctx<'_> {
-    /// The number the runtime knows a print or register write at `site` by, where a slot walk
-    /// does it. An invariant's print or write is declined: TLC does it on every check, which
-    /// neither the numbered effects nor a trace's recovery replays
+    /// The number the runtime knows the print, register write or register read at `site` by: its
+    /// own where a slot walk does it, and 0 in an invariant, which the runtime does each time the
+    /// search checks it
     fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
         let in_slot = matches!(
             self.role,
@@ -89,31 +88,19 @@ impl Ctx<'_> {
         );
         match (site.phase, site.number) {
             (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
+            (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => Ok(u64v(0)),
             (EffectPhase::Successor, None) => self.l.no_effect(
                 "a print or register access inside a loop over a set known only at run time",
             ),
             (
-                EffectPhase::Successor | EffectPhase::Init | EffectPhase::InitCheck,
-                Some(_) | None,
-            )
-            | (EffectPhase::State, Some(_) | None) => self.l.no_effect(
-                "a print or register access outside Next, which TLC evaluates per check",
-            ),
-        }
-    }
-
-    /// The number a register read at `site` passes: an invariant's read is unnumbered (0), so
-    /// the runtime reads the registers afresh on each check and saves nothing for a replay
-    fn read_number(&self, site: &EffectSite) -> LR<StagedVal> {
-        match (site.phase, site.number) {
-            (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => Ok(u64v(0)),
-            (
-                EffectPhase::State
-                | EffectPhase::Successor
+                EffectPhase::Successor
                 | EffectPhase::Init
-                | EffectPhase::InitCheck,
+                | EffectPhase::InitCheck
+                | EffectPhase::State,
                 Some(_) | None,
-            ) => self.effect_number(site),
+            ) => self
+                .l
+                .no_effect("a print or register access outside Next and the invariants"),
         }
     }
 
@@ -153,7 +140,7 @@ impl Ctx<'_> {
                 .l
                 .no_effect("a register read of another form than an integer");
         }
-        let fx = self.read_number(site)?;
+        let fx = self.effect_number(site)?;
         let i = self.l.register(key)?;
         if let Role::Check(code) = self.role {
             let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;

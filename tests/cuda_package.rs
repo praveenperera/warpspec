@@ -328,6 +328,7 @@ fn both_cuda_compilers_settle_tlc_verdicts_and_traces() {
                         exit.into_claim(),
                         CompiledRegisters::Supplied(vec![]),
                         CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                        Default::default(),
                     )?;
                     let (searched, verified) = ready.accept_claim(bound_exit)?;
                     searched.finish(verified)

@@ -7,7 +7,7 @@
 //! (initial state, every step including the one closing the cycle, and fairness) that
 //! violates the named temporal property. The checks are in [`oracle`]
 
-mod driver;
+pub(crate) mod driver;
 pub mod oracle;
 pub mod report;
 

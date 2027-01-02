@@ -216,6 +216,7 @@ fn run_spec_with_storage(
                     claim.clone(),
                     CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                     CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    Default::default(),
                 )
                 .and_then(|bound| ready.accept_claim(bound))
                 .and_then(|(searched, verified)| searched.finish(verified))

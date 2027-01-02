@@ -44,16 +44,13 @@ pub(crate) enum InitEffects {
 
 /// Readies the checker's runtime (`crate::rt`) for a model that calls it, before its search:
 /// keeps what the ASSUMEs set and Init printed and set, and does it as `fx` says, and gives
-/// the workers the search runs on, one when the model writes TLC's registers or draws with
-/// RandomElement as it searches, as every state's expansion shares the registers and the
-/// random stream
+/// the workers the search runs on, one for a model of TLC's runtime operators, as only this
+/// thread may evaluate them
 pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize> {
+    crate::rt::begin();
     let Some(rt) = P::meta().runtime else {
         return Ok(threads);
     };
-    crate::rt::set_level(0);
-    // a run in the same process, as the host API's tests make, starts with no register set
-    crate::rt::begin();
     crate::rt::set_init_in_order(matches!(fx, InitEffects::InOrder));
     crate::rt::record_start(rt.start);
     match fx {
@@ -64,11 +61,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
             crate::rt::started();
         }
     }
-    if rt.one_worker && threads > 1 {
-        eprintln!("note: the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so the search runs on one worker, as TLC's does");
-        return Ok(1);
-    }
-    Ok(threads)
+    Ok(1)
 }
 
 /// `f` on the thread count it may use, as the search's states are explored again to find a
@@ -80,14 +73,12 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
 pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) -> T) -> T {
     if replays_registers::<P>() {
         return crate::rt::rehearse(|| {
-            crate::rt::set_thread_level(None);
             crate::rt::set_level(0);
             crate::rt::replay_from_init();
             f(1)
         });
     }
     let was = crate::rt::mute(crate::rt::Mute::All);
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let r = f(threads);
     crate::rt::mute(was);

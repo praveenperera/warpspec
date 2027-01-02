@@ -141,6 +141,7 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
                 claim,
                 CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                 CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                Default::default(),
             )?;
             let (searched, verified) = ready.accept_claim(exit)?;
             let report = searched.finish(verified)?.report;

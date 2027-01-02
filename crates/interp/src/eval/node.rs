@@ -8,7 +8,6 @@ use warpspec_tlc_value::RuntimeClass;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
-use crate::eval::effects::Effects;
 use crate::eval::env::{Binding, Closure, Env, LetFrom, let_frame, lookup, push};
 use crate::eval::filter::FilterSite;
 use crate::eval::function::{FunctionBuild, concrete_function};
@@ -435,7 +434,7 @@ impl<'p> Machine<'p> {
                         _ => None,
                     };
                     if let Some(res) = direct {
-                        if let Effects::Deferred(at) = self.effects() {
+                        if let Some(at) = self.effects().deferral() {
                             return Err(Fault::unsupported(format!("TlcGet in {}", at.site())));
                         }
                         return res;

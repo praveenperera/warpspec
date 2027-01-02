@@ -106,13 +106,6 @@ impl InitEntry {
 }
 
 impl InitStates {
-    /// Whether a later register read could observe a write in the generated prefix
-    pub fn writes_registers(&self) -> bool {
-        self.start
-            .iter()
-            .any(|(_, action)| matches!(action, InitAction::WriteRegister { .. }))
-    }
-
     /// Whether Init generated any state
     pub fn emission(&self) -> InitEmission {
         InitEmission::of(self.generated)

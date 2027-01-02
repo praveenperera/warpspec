@@ -7,7 +7,7 @@ use warpspec_cranelift::wscode::Artifact;
 use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
 use warpspec_interp::PackedModel;
 use warpspec_lir::{
-    ir::{InitReplay, InitStop, Intern, LayoutId},
+    ir::{InitStop, Intern, LayoutId},
     meta::{Liveness, ModelMeta},
 };
 use warpspec_trace::{Layout, Val};
@@ -25,7 +25,6 @@ pub(crate) struct CachedModel {
     pub(crate) layout: Layout,
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
-    pub(crate) init_replay: InitReplay,
     pub(crate) unkeyed_init: Vec<UnkeyedInit>,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
@@ -70,7 +69,6 @@ impl CachedModel {
             layout: meta.layout,
             intern: meta.intern,
             init_stop: meta.init_stop,
-            init_replay: artifact.model.meta().init_replay,
             unkeyed_init: meta.unkeyed_init,
             checks_liveness: meta.checks_liveness,
             module_digest: meta.module_digest,

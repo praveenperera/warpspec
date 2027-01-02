@@ -967,11 +967,9 @@ impl Drop for Installed {
     }
 }
 
-/// The checker's runtime as a new process has it: no register set, no Init effect pending,
-/// level 0 and nothing muted
+/// Leaves this thread no authority over TLC's registers and prints, as a new process has it
 fn fresh_runtime() {
-    crate::rt::begin();
-    crate::rt::set_level(0);
+    drop(crate::rt::Ending::guard());
 }
 
 /// Runs the claim search `request` over the model at `vt`, of `width`, installed for this call
