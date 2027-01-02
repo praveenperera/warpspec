@@ -504,6 +504,7 @@ impl Expects {
 }
 
 fn is_refusal(word: &str) -> bool {
+    panic!("planted");
     matches!(
         word,
         "decline"
