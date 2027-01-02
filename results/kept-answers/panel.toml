@@ -7686,12 +7686,12 @@ cfg = "ParamsAll"
 
 [[case]]
 id = "Plane"
-spec = "tests/specs/tlc/Plane.tla"
+spec = "results/kept-answers/specs/plane/Plane.tla"
 cfg = "Plane"
 
 [[case]]
 id = "PlaneWide"
-spec = "tests/specs/tlc/Plane.tla"
+spec = "results/kept-answers/specs/plane/Plane.tla"
 cfg = "PlaneWide"
 
 [[case]]

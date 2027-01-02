@@ -1,7 +1,7 @@
 {
   "case": {
     "id": "PlaneWide",
-    "spec": "tests/specs/tlc/Plane.tla",
+    "spec": "results/kept-answers/specs/plane/Plane.tla",
     "cfg": "PlaneWide"
   },
   "tlc_revision": "faafd1753",

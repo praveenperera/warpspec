@@ -1,7 +1,7 @@
 {
   "case": {
     "id": "Plane",
-    "spec": "tests/specs/tlc/Plane.tla",
+    "spec": "results/kept-answers/specs/plane/Plane.tla",
     "cfg": "Plane"
   },
   "tlc_revision": "faafd1753",
