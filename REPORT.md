@@ -24,6 +24,7 @@ Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a
 - TLC binds witness variables by name and follows a substitution out of `ENABLED (A \cdot B)`. Both give wrong answers. They are recorded as TLC soundness bugs in `docs/tlc-compatibility.md`; WarpSpec keeps the sound answer, as v0.4.0 did, and a test rejects TLC's.
 - An `ENABLED` read in a state where an instance variable is already assigned (between composed actions, or under a prime) is refused with a typed reason, as in v0.4.0. It has a test, supported neighbors and documentation.
 - `crates/gen/tests/pipeline_actions.rs` asserted that a captured operator is declined. It now asserts that it compiles, and the decline is asserted for a scope past the capture limit.
+- The two TLC soundness bugs are also registered in `xtask/src/verify/expected.rs`, which a test holds equal to the documentation.
 - `xtask/src/sentinel.rs` needed a closure type to compile its tests on this toolchain.
 - `corpus/examples` was fetched at the commit the brief names, into the ignored folder.
 
@@ -41,6 +42,7 @@ The directed folders (about 1,400 models: every form of the brief, nested instan
 
 All are forced `--cpu-backend jit` stops (exit 1, no answer) that the parent `7e32ce3` already has. `auto` and `interp` answer every one.
 
-- **`ENABLED` in a `CONSTRAINT`, `ACTION_CONSTRAINT` or `Init`**, with or without an instance: "an ENABLED outside a predicate over a stored state". It is the only reason any of the random models v0.4.0's JIT answered stops now (29 of 1,348). `master` refuses it on purpose (`EnabledState::NotStored`), so I did not rework it here.
+- **`ENABLED` in a `CONSTRAINT`, `ACTION_CONSTRAINT` or `Init`**, with or without an instance: "an ENABLED outside a predicate over a stored state", or "unsupported construct in compiled model" for an `ACTION_CONSTRAINT`. It is the only reason any of the random models v0.4.0's JIT answered stops now (29 of 1,348). `master` refuses it on purpose (`EnabledState::NotStored`), so I did not rework it here.
 - **`PrintT` in an action**, with or without an operator argument: "the compilation is granted no effects". It belongs to the branch that changes the compiler's effects.
+- **An `ENABLED` of a composition `A \cdot B` outside an instance**: "composition outside a successor walk".
 - **A non-boolean invariant**, such as `T == []c` with `c` an integer: v0.4.0's JIT gave TLC's error.
