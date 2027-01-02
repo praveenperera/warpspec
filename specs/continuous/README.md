@@ -114,5 +114,8 @@ and all sibling TLA+ modules. Use a separate cache per measurement host.
   `refusal`, and why. The timeout is the default limit, whatever `limits` says for the
   others. Exactly these processes must end so. The row fails when one of them leaves
   evidence, when another one does not, and when one crashes. The rest are graded as in any
-  other row, and the listed gaps show as a note.
+  other row, and the listed gaps show as a note. A change that makes a listed process leave
+  evidence therefore fails its row on purpose, and removes the entry in the same commit, or
+  that process from it where others still leave none. The reason says so when the previous
+  release answered the model. Such an entry is a regression to fix, not an accepted gap.
 - `reads_examples` names the models that read files by a path from the Examples folder.
