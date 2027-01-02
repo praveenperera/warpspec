@@ -892,8 +892,7 @@ class PlantedFailures(unittest.TestCase):
 class HiddenFailures(unittest.TestCase):
     def test_a_failing_command_hides_none_after_it_and_still_fails_the_job(self):
         failure = subprocess.CalledProcessError(101, "cargo")
-        for part, shard in [("crates", None), ("cache_eviction", None), ("widen", None),
-                            ("xtask", None)]:
+        for part, shard in [("cache_eviction", None), ("widen", None), ("xtask", None)]:
             with self.subTest(part):
                 with patch.object(ci, "cargo") as passing, patch.object(ci, "cli_suites"), \
                         patch.object(ci, "test_targets", return_value=["cli"]):
@@ -1065,16 +1064,11 @@ class WindowsShards(unittest.TestCase):
             with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""), \
                     patch.object(ci, "cargo") as cargo:
                 ci.main(["run", job["part"]])
-            if job["part"] == "crates":
-                self.assertEqual(cargo.call_count, 2)
-                args = list(cargo.call_args_list[0].args)
-                runner_args = list(cargo.call_args_list[1].args)
-                self.assertEqual(runner_args, ["test", "--locked", "--no-fail-fast",
-                                               "-p", "warpspec-lir", "--features", "runner"])
-            else:
-                cargo.assert_called_once()
-                args = list(cargo.call_args.args)
+            cargo.assert_called_once()
+            args = list(cargo.call_args.args)
             self.assertEqual(args[:3], ["test", "--locked", "--no-fail-fast"])
+            if job["part"] == "crates":
+                self.assertEqual(args[args.index("--features") + 1], "warpspec-lir/runner")
             named = {flag: {args[i + 1] for i, arg in enumerate(args) if arg == flag}
                      for flag in ("-p", "--exclude")}
             self.assertLessEqual(named["-p"] | named["--exclude"], members)

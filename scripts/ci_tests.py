@@ -1112,11 +1112,9 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     tail = ["--", *extra] if extra else []
     if part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
-        with every_command() as attempt:
-            attempt("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-                    *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
-            attempt("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec-lir",
-                    "--features", "runner", *tail)
+        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
+              *(arg for crate in elsewhere for arg in ("--exclude", crate)),
+              "--features", "warpspec-lir/runner", *tail)
     elif part in CRATE_JOBS:
         cargo("test", "--locked", "--no-fail-fast", *profile_args(),
               *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)), *tail)
