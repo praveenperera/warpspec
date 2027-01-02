@@ -4124,21 +4124,40 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         ("CdotNestedConstraint", "Inv", &[0, 1, 2]),
     ];
     // TLC's distinct and generated states at a violation; its depth there is the trace's
-    let stopped: &[(&str, u64, u64)] = &[("LiveActionStops", 2, 2), ("CdotNested", 2, 2)];
+    let stopped: &[(&str, u64, u64)] = &[
+        ("LiveActionStops", 2, 2),
+        ("CdotNested", 2, 2),
+        ("CdotNestedConstraint", 2, 3),
+        ("CdotAssigned", 2, 2),
+        ("CdotAFailEnabled", 1, 1),
+        ("CdotAFailProp", 2, 2),
+        ("CdotPrimeLateEnabled", 1, 1),
+        ("CdotPrunedBad", 1, 3),
+    ];
     // cfgs checked under --compact and --spill too, which store the states another way
-    let stored = ["AliasLevelNext", "CdotAssignedOr"];
+    let stored = [
+        "AliasLevelNext",
+        "CdotAssignedOr",
+        "CdotStateEnabled",
+        "CdotAFailProp",
+        "CdotAFailEnabled",
+        "CdotPruned",
+        "CdotPrunedBad",
+        "CdotPrimeLateEnabled",
+        "CdotAssigned",
+        "LiveCdotFair",
+        "LiveCdotFairOn",
+        "LiveCdotFairOnBad",
+        "CdotNested",
+        "CdotNestedConstraint",
+    ];
     // cfgs only the interpreter answers: each compiled backend stops with no answer
     let interpreted = [
         "SpecPartsInitOnly",
         "SpecPartsInitOnlyStarts",
-        "CdotStateEnabled",
         "CdotStateLevel",
-        "CdotAFailProp",
-        "CdotAFailEnabled",
         "LiveFirst",
         "CdotConstraint",
-        "CdotPruned",
-        "CdotPrunedBad",
         "LiveRuntimeReturn",
         "LiveRuntimeInit",
         "LiveInitProp",
@@ -4147,18 +4166,11 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         "CdotConstraintLevel",
         "SpecLevelsEnabled",
         "PropIgnoreArg",
-        "CdotPrimeLateEnabled",
         "LevelLive",
         "LevelLiveViolated",
-        "CdotAssigned",
-        "LiveCdotFair",
-        "LiveCdotFairOn",
-        "LiveCdotFairOnBad",
         "LiveInitPropOrder",
         "LivePrunedOrder",
         "LiveInitPrint",
-        "CdotNested",
-        "CdotNestedConstraint",
         "ActionFnOrder",
     ];
     // the totals of a finished search, or those where a failure stopped it
