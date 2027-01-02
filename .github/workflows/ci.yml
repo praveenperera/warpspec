@@ -679,9 +679,11 @@ jobs:
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops --no-run && echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
           # spill and auto each spend 3 minutes in one search that leaves cores idle
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test spill > "$RUNNER_TEMP/spill.log" 2>&1 &
-          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test stops
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto
           wait $! || report_check "cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test spill"
           cat "$RUNNER_TEMP/spill.log"
+          # these time their workers or limit their memory, so nothing runs beside them
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test stops
 
   # macOS and Windows jobs build for themselves and take the longest, so they do not wait for
   # quick-gate. A failure there wastes their runners, and waiting would end every batch later

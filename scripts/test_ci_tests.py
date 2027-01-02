@@ -250,15 +250,29 @@ class FastLocal(unittest.TestCase):
             self.assertEqual(step("set +e\ntrue\necho last").returncode, 0)
             self.assertNotIn("last", step("false\necho last").stdout)
 
-    def test_host_suites_that_run_side_by_side_both_report(self):
+    def test_only_auto_runs_beside_spill_and_every_host_suite_reports(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         report = workflow.split("  REPORT_CHECK: |\n")[1].split("\n\n")[0]
         step = workflow.split("if: matrix.part == 'suites'\n")[1].split("run: |\n")[1].split("\n\n")[0]
-        for broken in ("", "spill", "auto"):
+        for broken in ("", "spill", "auto", "chaos"):
             with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
                 cargo = Path(tmp) / "cargo"
-                cargo.write_text('#!/bin/sh\ncase "$*" in *--no-run*) exit 0;; esac\necho "ran $*"\n'
-                                 f'case "$*" in *"--test {broken or "none"}"*) exit 101;; esac\n')
+                # spill and auto wait for each other to start, and spill ends last
+                cargo.write_text(f"""#!/bin/sh
+case "$*" in *--no-run*) exit 0;; esac
+echo "ran $*"
+meet() {{
+  touch "{tmp}/$1"
+  for _ in $(seq 100); do [ -e "{tmp}/$2" ] && return; sleep 0.05; done
+  echo "$1 ran without $2"
+}}
+case "$*" in
+  *"--test spill"*) meet spill auto; sleep 0.2; touch "{tmp}/ended";;
+  *"--test auto"*) meet auto spill;;
+  *) [ -e "{tmp}/ended" ] || echo "ran beside spill";;
+esac
+case "$*" in *"--test {broken or "none"}"*) exit 101;; esac
+""")
                 cargo.chmod(0o755)
                 env = dict(os.environ, GITHUB_JOB="host", RUNNER_TEMP=tmp, GITHUB_ENV=f"{tmp}/env",
                            GITHUB_STEP_SUMMARY=f"{tmp}/summary", PATH=f"{tmp}:{os.environ['PATH']}")
@@ -268,7 +282,8 @@ class FastLocal(unittest.TestCase):
                 self.assertEqual(sorted(suite for line in ran for suite in re.findall(r"--test (\w+)", line)),
                                  sorted(p.stem for p in (ci.ROOT / "crates/host/tests").glob("*.rs")
                                         if p.stem != "model_abi"))
-                self.assertEqual(result.returncode, 1 if broken else 0, result.stderr)
+                self.assertNotRegex(result.stdout, "ran without|ran beside")
+                self.assertEqual(result.returncode != 0, bool(broken), result.stderr)
                 errors = [line for line in result.stdout.splitlines() if line.startswith("::error::")]
                 self.assertEqual(len(errors), 1 if broken else 0)
                 self.assertTrue(all(f"--test {broken}" in line for line in errors), errors)
