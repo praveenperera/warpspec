@@ -3415,3 +3415,39 @@ test = "xtask/cli::gen_models_writes_every_model_and_drops_notes"
 change = "deleted"
 protected_by = ["xtask/cli::gen_models_exports_only_the_verified_kernel_snapshots"]
 reason = "Checks that every built-in model is exported with its exact text, and that the command prints only its closing line"
+
+[[replaced]]
+test = "xtask/cli::gpu_modal_forwards_the_sanitizer_list_to_the_container"
+change = "deleted"
+words_gone = ["verify gpu-modal"]
+reason = "The command that ran the GPU checks on a rented machine is gone, and no command replaces it"
+
+[[replaced]]
+test = "xtask/lib::bench::tlamc::tests::mode_words_follow_the_shell_expansion"
+change = "deleted"
+words_gone = ["-interpret -x"]
+reason = "The benchmark against the tla-mc checker is gone, and with it the words that chose the mode of that checker"
+
+[[replaced]]
+test = "xtask/shards::the_repo_kernels_crate_gates_its_builtin_models"
+change = "deleted"
+words_gone = ["gen_live_kernels live_counter"]
+reason = "The crate that compiled GPU kernels from Rust was removed with the cuda-oxide backend, which alone used it"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_build::tests::embedded_kernels_crate_includes_the_models_list_and_gates_the_rest"
+change = "deleted"
+words_gone = ["kernels/src/models.rs"]
+reason = "The kernel crate inside the program served only the cuda-oxide backend, which was removed"
+
+[[replaced]]
+test = "warpspec-gen/io_replay::a_run_without_effects_says_when_it_needed_one"
+change = "deleted"
+words_gone = ["--no-effects --meta-out"]
+reason = "The option belonged to the separate generator program, which is gone"
+
+[[replaced]]
+test = "warpspec-gen/io_replay::an_after_check_evaluation_never_writes_over_its_replay_record"
+change = "deleted"
+words_gone = ["--io-replay rec.json"]
+reason = "The record file and the options that read it belonged to the separate generator program, which is gone"
