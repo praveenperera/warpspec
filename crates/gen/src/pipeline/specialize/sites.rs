@@ -134,6 +134,7 @@ impl<'a> Spec<'a> {
             expr,
         } = trap;
         let stage = self.stage;
+        if std::env::var_os("WSDBG").is_some() { eprintln!("TRAP {reason:?} {label} {expr:?}"); }
         self.b.site(SiteCause::Trap { reason, stage }, label, expr)
     }
 

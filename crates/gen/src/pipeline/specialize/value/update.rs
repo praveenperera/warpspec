@@ -70,6 +70,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
+        if std::env::var_os("WSDBG").is_some() { eprintln!("EXCEPT {kind:?} {:.300}", format!("{:?}", f.kind)); }
         let domain = if kind.is_built()
             || kind == FuncKind::LazyListed
             || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
