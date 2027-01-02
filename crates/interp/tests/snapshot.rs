@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use warpspec_interp::{
     CapturedInputs, CompileDecline, CompileRequest, CompileTarget, EffectGrant, FinalReport,
-    Limits, NoEffects, Options, Postconditions, PrintPhase, ProbePlatform, Recorded, RunConfig,
-    RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
+    Limits, NoEffects, OpaqueHolder, Options, Postconditions, PrintPhase, ProbePlatform, Recorded,
+    RunConfig, RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict,
+    WholeReader, startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----
@@ -250,28 +251,18 @@ Applied == G[n % 2, 1, 1] = n + 1
 Shared == H[0, 0, 0] = 1
 ====
 ";
+    let shared_by_h = || {
+        CompileDecline::OpaqueValue(OpaqueHolder::Definition {
+            name: "G".into(),
+            reader: Some(WholeReader::Definition("H".into())),
+        })
+    };
     for (name, checks, declined) in [
         ("unread", "", None),
-        (
-            "invariant",
-            "INVARIANT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "constraint",
-            "CONSTRAINT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "action",
-            "ACTION_CONSTRAINT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "property",
-            "PROPERTY Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
+        ("invariant", "INVARIANT Shared\n", Some(shared_by_h())),
+        ("constraint", "CONSTRAINT Shared\n", Some(shared_by_h())),
+        ("action", "ACTION_CONSTRAINT Shared\n", Some(shared_by_h())),
+        ("property", "PROPERTY Shared\n", Some(shared_by_h())),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied\n{checks}");
         let Ran::Finished {

@@ -42,7 +42,7 @@ pub(crate) use row::EncodingOrigin;
 pub(crate) use span::Sizes;
 pub(crate) use visited::{Numbering, Visited};
 
-use crate::Storage;
+use crate::ResolvedStorage;
 use crate::check_order::walk;
 use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, replays_registers, rt_begin};
 use crate::init_order::claim_progress;
@@ -131,7 +131,7 @@ impl Properties {
 }
 
 impl<P: Spec> Discoveries<P> {
-    pub(crate) fn new(storage: &Storage) -> Result<Self> {
+    pub(crate) fn new(storage: &ResolvedStorage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
             walks: walk::Left::default(),
@@ -168,7 +168,7 @@ impl<P: Spec> Discoveries<P> {
 
 /// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
 /// depends on the workers `storage` asks for
-pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
+pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &ResolvedStorage) -> Result<SearchExit> {
     run_sized(seen, request, storage, Properties::Checked, InitEvidence::Strict, None)
 }
 
@@ -177,7 +177,7 @@ pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage
 pub(crate) fn run_sized<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &Request,
-    storage: &Storage,
+    storage: &ResolvedStorage,
     properties: Properties,
     evidence: InitEvidence,
     sizes: Option<Sizes>,
@@ -186,9 +186,10 @@ pub(crate) fn run_sized<P: Spec>(
     seen.walks = walk::Left::default();
     let route = Route::of::<P>(request, storage);
     let revisits = Revisits::of::<P>().filter(|_| request.liveness && matches!(request.search, Search::Bfs));
-    let direct_liveness = request.liveness && !P::meta().symmetry;
+    let numbers_graph = request.liveness
+        && P::meta().temporal_graph() == Ok(warpspec_abi::check_order::TemporalGraph::Direct);
     let numbering =
-        if direct_liveness || revisits.is_some() || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if numbers_graph || revisits.is_some() || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
@@ -209,7 +210,7 @@ fn begin<P: Spec>(
     seen: &mut Discoveries<P>,
     table: &mut Visited,
     request: &Request,
-    storage: &Storage,
+    storage: &ResolvedStorage,
     checked: &'static LiveMeta,
     evidence: InitEvidence,
     route: Option<Route>,
@@ -245,9 +246,9 @@ fn begin<P: Spec>(
     };
     let (mut live, full_states) = if request.liveness && walks.is_none() {
         use warpspec_abi::check_order::TemporalGraph;
-        match TemporalGraph::select(meta.symmetry, meta.view) {
-            Err(why) => return refused(crate::HostStop::unsupported(why).into()),
-            Ok(TemporalGraph::Direct) => match storage.live_spill().and_then(|s| Recorder::<P>::new(&s)) {
+        match meta.temporal_graph() {
+            Err(why) => return refused(crate::HostStop::unsupported(why.to_string()).into()),
+            Ok(TemporalGraph::Direct) => match Recorder::<P>::new(storage.live_spill()) {
                 Ok(recorder) => (Some(recorder), false),
                 Err(e) => return refused(e),
             },
@@ -339,11 +340,8 @@ fn begin<P: Spec>(
         {
             return Ok(refusal(why, Progress::Unavailable));
         }
-        let temporal = match request.liveness.then(|| storage.live_spill()).transpose() {
-            Ok(temporal) => temporal,
-            Err(e) => return refused(e),
-        };
-        let checks = walk::Checks { mode, deadlock: request.deadlock, properties: checked, temporal: temporal.as_ref() };
+        let temporal = request.liveness.then(|| storage.live_spill());
+        let checks = walk::Checks { mode, deadlock: request.deadlock, properties: checked, temporal };
         return walk::search::<P>(w, checks, &mut seen.walks);
     }
     let progress = claim_progress::<P>(mode, roots.len(), seen.states.len());

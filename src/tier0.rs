@@ -23,8 +23,8 @@
 //! compiled pass in its place
 //!
 //! A warm check whose code cache already holds the model's `.wscode` image gives the probe up
-//! before compilation starts and runs the cached image directly (or on a usable GPU), as do
-//! `--cpu-backend jit` and `rustc`, which start no probe; `--cpu-backend interp` runs the
+//! before compilation starts and runs the cached image directly (or on a usable GPU), as does
+//! `--cpu-backend jit`, which starts no probe; `--cpu-backend interp` runs the
 //! interpreter alone. Only a plain breadth-first check starts one: `--continue`, `--dfid`,
 //! random walks, checkpoints, dumps, coverage, user-requested compile budgets (`--max-temps`,
 //! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`,
@@ -57,7 +57,7 @@ use crate::report::{
     Tier0CompareSide,
 };
 use crate::request::{Asked, Backend, Cpu, Request};
-use crate::runner::runtime::Probe;
+use crate::runner::probe::Probe;
 
 /// The variable that turns tier 0 off (`off`, `0`, `false` or `no`)
 pub(crate) const ENV: &str = "WARPSPEC_TIER0";
@@ -228,11 +228,7 @@ impl RacePolicy {
                     "{ENV_POLICY}=compare-both conflicts with --cpu-backend interp"
                 )),
             },
-            Backend::Cpu(Cpu::Jit | Cpu::Rustc)
-            | Backend::Automatic {
-                cpu: Cpu::Jit | Cpu::Rustc,
-                ..
-            } => match explicit {
+            Backend::Cpu(Cpu::Jit) | Backend::Automatic { cpu: Cpu::Jit, .. } => match explicit {
                 Some(Self::CompareBoth) => Ok(Self::CompareBoth),
                 None | Some(Self::FirstWins | Self::Named(RaceEngine::Compiled)) => {
                     Ok(Self::Named(RaceEngine::Compiled))
@@ -1144,7 +1140,7 @@ impl CompiledSnapshot {
         match result {
             Ok(Completion::Answer(answer, _)) => {
                 let declined = match path {
-                    Some(Path::Device(..) | Path::Compiled(_)) => None,
+                    Some(Path::Device(..) | Path::Compiled) => None,
                     Some(Path::InitialStates(why)) => Some(why.clone()),
                     Some(Path::Fallback(fallback)) => Some(fallback.why.clone()),
                     Some(Path::Interpreter) | None => Some("the interpreter answered".into()),
@@ -1176,11 +1172,6 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some("compiled search hit an encoding overflow".into()),
             },
-            Ok(Completion::Encoding { name, limit }) => Self {
-                outcome: CompiledCompareOutcome::EncodingOverflow,
-                answer: None,
-                detail: Some(format!("compiled encoding limit on {name}: {limit}")),
-            },
             Ok(Completion::RunnerEncoding { message, .. }) => Self {
                 outcome: CompiledCompareOutcome::EncodingOverflow,
                 answer: None,
@@ -1190,11 +1181,6 @@ impl CompiledSnapshot {
                 outcome: CompiledCompareOutcome::Fault,
                 answer: None,
                 detail: Some(message.clone()),
-            },
-            Ok(Completion::NoCargo) => Self {
-                outcome: CompiledCompareOutcome::NoCargo,
-                answer: None,
-                detail: Some("cargo is unavailable to build the compiled runner".into()),
             },
             Ok(Completion::Paused { .. }) => Self {
                 outcome: CompiledCompareOutcome::Paused,
@@ -1353,7 +1339,6 @@ mod tests {
     use warpspec_interp::Options;
 
     use super::*;
-    use crate::dispatch::Engine;
     use crate::dispatch::plan::test_support::may_interpret;
     use crate::request::CudaBackend;
 
@@ -1370,6 +1355,7 @@ mod tests {
                     table: crate::request::Table::Growing,
                     spill: None,
                     live_spill_ram: None,
+                    cache_dir: None,
                 },
                 compile: &warpspec_gen::pipeline::CompileOptions::default(),
                 features: &crate::request::Features::default(),
@@ -1411,7 +1397,7 @@ mod tests {
             ),
             racing
         );
-        for explicit in [Cpu::Jit, Cpu::Rustc, Cpu::Interp] {
+        for explicit in [Cpu::Jit, Cpu::Interp] {
             assert_eq!(plan(Backend::Cpu(explicit), &[]), None);
             let automatic = Backend::Automatic {
                 cpu: explicit,
@@ -2419,7 +2405,7 @@ mod tests {
         // finish_compare reconciles both completed engines and accepts the matching compiled answer
         let compiled_report = run_interp_report(&spec, &cfg);
         let compiled = Ok(Completion::finished(compiled_report));
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let final_out = race.finish_compare(compiled, &mut output);
         assert!(final_out.is_ok());
         assert!(!race.is_running());
@@ -2466,7 +2452,7 @@ mod tests {
             race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
         let mut output = test_output(&spec);
         tx.send(Ok(probe)).unwrap();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let err = race
             .finish_compare(Ok(Completion::finished(wrong_verdict)), &mut output)
             .err()
@@ -2488,7 +2474,7 @@ mod tests {
             race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
         let mut output = test_output(&spec);
         tx.send(Ok(probe)).unwrap();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let err = race
             .finish_compare(Ok(Completion::finished(wrong_counts)), &mut output)
             .err()
@@ -2529,7 +2515,7 @@ mod tests {
             sources: Some(Arc::clone(&sources)),
         }))
         .unwrap();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let err = race
             .finish_compare(
                 Ok(Completion::finished(run_interp_report(&spec, &cfg))),

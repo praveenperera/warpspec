@@ -3,14 +3,11 @@
 
 use super::*;
 
-/// Refuses liveness PROPERTIES under both a VIEW and a SYMMETRY. Under a VIEW the graph's
-/// nodes are views, each the first state found with it, as TLC's are; under SYMMETRY too the
-/// temporal pass walks single states, whose fingerprints are not their views
+/// Refuses liveness PROPERTIES no graph answers ([`SpecMeta::temporal_graph`]), and those of a
+/// library too old to list the atoms TLC tests under a VIEW
 pub(crate) fn view_liveness_ok<P: Spec>() -> Result<()> {
-    if P::meta().view && P::meta().symmetry {
-        return Err(Report::new(crate::HostStop::need_skip_liveness(
-            "liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)",
-        )));
+    if let Err(why) = P::meta().temporal_graph() {
+        return Err(Report::new(crate::HostStop::need_skip_liveness(why.to_string())));
     }
     if P::meta().view && P::meta().live.tableau.is_none() {
         return Err(Report::new(crate::HostStop::need_skip_liveness(
@@ -279,6 +276,12 @@ pub(crate) enum ActionKey {
 }
 
 impl SpecMeta {
+    /// The graph that answers the model's temporal PROPERTIES, if any does
+    pub(crate) fn temporal_graph(&self) -> Result<warpspec_abi::check_order::TemporalGraph, warpspec_abi::check_order::MergedTwice> {
+        use warpspec_abi::check_order::{Reductions, TemporalGraph};
+        TemporalGraph::select(Reductions { view: self.view, permutes: self.symmetry })
+    }
+
     pub(crate) fn action_key(&self, slot: u32) -> ActionKey {
         let i = slot as usize;
         match self.tlc_action_ids.get(i) {

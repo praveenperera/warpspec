@@ -24,7 +24,7 @@ pub(crate) struct CodeUse {
     pub(crate) key: Key,
     /// The cache already held the code, so nothing was compiled
     pub(crate) hit: bool,
-    /// The code image area for a JIT image, or a runner's own entry directory
+    /// The directory the entry is in
     pub(crate) dir: PathBuf,
 }
 
@@ -136,7 +136,7 @@ impl<'s> InputKey<'s> {
     /// [`WarmLookup::Miss`] when either file is missing, corrupt, mismatched, or incompatible so
     /// the caller cleanly falls back to compiling
     pub(crate) fn warm_jit(&self, input: &CompilerInput<'_>, opts: CompileOptions) -> WarmLookup {
-        let jit_plan = crate::dispatch::Engine::Jit.compilation(opts);
+        let jit_plan = crate::dispatch::cpu_plan(opts);
         if !self.store.limits.serves_images(opts)
             || self.successor_sink != jit_plan.successor_sink
             || input.identity.id != self.startup
@@ -174,7 +174,6 @@ impl<'s> InputKey<'s> {
         }
         let verdict = VerdictPackage::of(package)?;
         Some(Keyed {
-            runner_key: key::package_key(&self.key, package),
             code_key: self.key,
             store: self.store,
             verdict,
@@ -217,11 +216,9 @@ pub(super) fn load_warm_jit(
 /// One check's compiled package under its cache keys
 pub(crate) struct Keyed<'s> {
     verdict: VerdictPackage<'s>,
-    pub(super) store: &'s Store,
+    store: &'s Store,
     /// Pre-compile key for JIT `.wscode` images (verified against the package's module on load)
     code_key: Key,
-    /// Package-bound key for cached rustc runners
-    pub(super) runner_key: Key,
 }
 
 impl Keyed<'_> {
@@ -252,11 +249,6 @@ impl Keyed<'_> {
     /// warm walks skip recompiling `TraceWalk::Ordered`
     pub(crate) fn image_with_traced(&self) -> Option<(Artifact, CodeUse)> {
         self.held_or_compiled(TraceCode::Eager)
-    }
-
-    /// Whether rustc runners may be kept ([`Store::keeps_runners`])
-    pub(crate) fn keeps_runners(&self) -> bool {
-        self.store.keeps_runners()
     }
 
     fn held(&self, trace: TraceCode) -> Option<(Artifact, CodeUse)> {

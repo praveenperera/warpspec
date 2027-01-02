@@ -27,16 +27,17 @@ use warpspec_interp::{
     LiveEffects, PendingWrites, ProbeAnswer, ProcessGrant, ReadyRun, StartupWrite, Stop,
 };
 
-use super::{Engine, Fallback, FallbackKind};
+use super::{Fallback, FallbackKind};
 
 use crate::atomic::{AtomicFile, Installed};
-use crate::runner::runtime::Probe;
+use crate::engine;
+use crate::runner::probe::Probe;
 use crate::tlc::tool::UserOutput;
 
 warpspec_abi::effect_io!();
 
 /// What a compiled search proposes to have printed and set
-pub(super) fn proposed(registers: Registers, engine: Engine) -> Result<ProposedEffects, Stop> {
+pub(super) fn proposed(registers: Registers) -> Result<ProposedEffects, Stop> {
     match registers {
         Registers::Unchanged {} => Ok(ProposedEffects {
             rows: PathRows::Alike,
@@ -45,7 +46,7 @@ pub(super) fn proposed(registers: Registers, engine: Engine) -> Result<ProposedE
         Registers::Recorded(effects) => Ok(effects),
         Registers::Unavailable {} => Err(Stop::Fault(format!(
             "the {} runner answered without its registers",
-            engine.name()
+            engine::RUNNER
         ))),
     }
 }
@@ -57,9 +58,8 @@ pub(super) fn searched<'run>(
     ready: &ReadyRun<'run, LiveEffects>,
     input: &CompilerInput<'_>,
     registers: Registers,
-    engine: Engine,
 ) -> Result<Result<(CompiledRegisters<'run>, ProposedEffects), Fallback>, Stop> {
-    let effects = proposed(registers, engine)?;
+    let effects = proposed(registers)?;
     let left = match ready.prove_unused() {
         Some(proof) => CompiledRegisters::Unused(proof),
         None => {

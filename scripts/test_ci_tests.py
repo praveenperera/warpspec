@@ -1513,27 +1513,22 @@ class RustcComparison(unittest.TestCase):
     def test_each_system_compares_the_suites_it_compared_before(self):
         moved = ("alias", "conform", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "progress",
                  "small_shapes_cli", "symmetry")
-        for system, suites, skips in (("macos", (*moved, "tlc"), ["real_rustc", "metal"]),
-                                      ("windows", moved, ["real_rustc"])):
+        for system, suites, skips in (("macos", (*moved, "tlc"), ["metal"]),
+                                      ("windows", moved, [])):
             ran = []
             with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
                     patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
                 ci.main(["run", f"{system}-rustc"])
             self.assertEqual([on for on, _ in ran], ["1", "1"])
             build, tests = (args for _, args in ran)
-            self.assertEqual(build, (*tests[:tests.index("--")], "--no-run"))
+            self.assertEqual(build, (*(tests[:tests.index("--")] if "--" in tests else tests), "--no-run"))
             self.assertEqual(re.findall(r"--test (\S+)", " ".join(tests)), sorted(suites))
-            self.assertIn("--bins", build)
+            self.assertNotIn("--bins", build)
             self.assertEqual(re.findall(r"--skip (\S+)", " ".join(tests)), skips)
 
-    def test_a_shard_runs_the_unit_tests_with_the_comparison(self):
-        plan = ci.rustc_cli_shards(self.workspace)
-        [k] = [k for k, suites in enumerate(plan, 1) if ci.UNIT_TESTS in suites]
-        ran = []
-        with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
-                patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
-            ci.main(["run", "rustc-cli", f"{k}/{len(plan)}"])
-        self.assertEqual([on for on, args in ran if "--bins" in args], ["1"])
+    def test_the_unit_tests_of_the_command_start_no_rustc(self):
+        self.assertNotIn(ci.command_target(ci.UNIT_TESTS), self.workspace.gated_by(ci.TEST_RUSTC))
+        self.assertNotIn(ci.UNIT_TESTS, sum(ci.rustc_cli_shards(self.workspace), []))
 
     def test_a_system_without_the_comparison_is_refused(self):
         audit, nightly = self.workflows["soundness-audit.yml"], self.workflows["nightly-soundness.yml"]
@@ -1904,8 +1899,8 @@ class KaniPlan(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out:
                 ci.kani_matrix(root)
             self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
-                {"package": "warpspec-sema", "flags": ""},
-                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"}]})
+                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"},
+                {"package": "warpspec-sema", "flags": ""}]})
             (root / "crates/tableau/proofs/p.rs").unlink()
             (root / "crates/sema/proofs/p.rs").unlink()
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -2145,7 +2140,6 @@ class JobShards(unittest.TestCase):
                     self.assertEqual("--skip metal" in command, system == "macos", command)
                     self.assertEqual("--test-threads=1" in command,
                                      bool(serial) and "cache_eviction" in command)
-                    self.assertEqual("--skip real_rustc" in command, "--lib" not in command)
                     units += re.findall(r"--test (\w+)|(--bins|-p warpspec-metal --lib)", command)
             self.assertEqual(sorted(map(str, units)), sorted(map(str, [
                 *((suite, "") for suite in ci.PLATFORM_CLI), ("", "--bins"),
@@ -2349,7 +2343,7 @@ class JobShards(unittest.TestCase):
 
     def test_macos_runs_every_eligible_tlc_test_once(self):
         names = list("abcdefg")
-        full = [*names, "metal_case", "cold_real_rustc"]
+        full = [*names, "metal_case"]
         tests = binary("tlc", full)
         with patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run:
             for shard in ("1/2", "2/2"):

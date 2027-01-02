@@ -1,6 +1,10 @@
 //! End-to-end TLC protocol checks for both launchers
+
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
+use harness::SelectCpu;
 
 use std::{
     fs,
@@ -22,7 +26,7 @@ fn command() -> Command {
 }
 
 fn run(args: &[&str]) -> Output {
-    command().args(args).output().unwrap()
+    command().args_on(args).output().unwrap()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -312,7 +316,7 @@ Inv == x = "from-env"
     .unwrap();
     for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", cpu)
+            .cpu_backend_env(cpu)
             .env("JAVA_TOOL_OPTIONS", "-Dtest.option=from-env")
             .args(["java", "tlc2.TLC", "-tool"])
             .arg(&spec)
@@ -326,7 +330,7 @@ Inv == x = "from-env"
         );
 
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", cpu)
+            .cpu_backend_env(cpu)
             .args(["tlc", "-tool", "tests/specs/tlc/PostLiveStats"])
             .output()
             .unwrap();
@@ -348,7 +352,6 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["--max-code-mb", "17592186044416"],
         &["-postCondition", "X"],
         &["-view", "-dfid", "3"],
-        &["-lncheck", "off"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 1),
@@ -367,6 +370,8 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["-continue"][..],
         &["-checkpoint", "1", "-metadir", "dir"],
         &["-recover", "dir"],
+        &["-metadir", "dir"],
+        &["-lncheck", "off"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
@@ -396,24 +401,17 @@ fn oracle_command(jar: &Path, dir: &Path, args: &[&str]) -> Command {
 }
 
 #[test]
-fn compare_with_local_tlc_when_available() {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+fn the_fixtures_frames_are_tlcs() {
+    let jar = live_tlc::jar();
     let passing = run(&["tlc", "-tool", "tests/specs/tlc/Counter"]);
     assert!(frames(&passing, 0).contains(&(2193, 0)));
     assert!(
         String::from_utf8_lossy(&passing.stdout)
             .contains("4 states generated, 3 distinct states found, 0 states left on queue.")
     );
-    if !jar.is_file() {
-        assert!(
-            std::env::var_os("TLA2TOOLS_JAR").is_none(),
-            "missing jar: {}",
-            jar.display()
-        );
+    let Some(jar) = jar else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().unwrap();
     for (name, exit) in [
         ("Counter", 0),
@@ -433,7 +431,7 @@ fn compare_with_local_tlc_when_available() {
         let args = ["-tool", "-workers", "1", "-config", name, spec];
         let log = dir.path().join("user.txt");
         let oracle = oracle_command(
-            &jar,
+            jar,
             dir.path(),
             &[&["-userFile", log.to_str().unwrap()][..], &args].concat(),
         )
@@ -486,12 +484,9 @@ fn compare(args: &[&str], exit: i32) -> String {
     let text = String::from_utf8(actual.stdout).unwrap();
     assert_eq!(actual.status.code(), Some(exit), "{args:?}\n{text}");
     assert!(actual.stderr.is_empty(), "{:?}", actual.stderr);
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
-    if jar.is_file() {
+    if let Some(jar) = live_tlc::jar() {
         let dir = tempfile::tempdir().unwrap();
-        let oracle = oracle_command(&jar, dir.path(), &args).output().unwrap();
+        let oracle = oracle_command(jar, dir.path(), &args).output().unwrap();
         let expected = String::from_utf8(oracle.stdout).unwrap();
         assert_eq!(oracle.status.code(), Some(exit), "{args:?}\n{expected}");
         assert_eq!(
@@ -1774,18 +1769,16 @@ Inv == x = 0"#,
 // TLC's default random fingerprint can change which tableau successor it visits first
 fn diagnostic(spec: &str, exit: i32, first: &str) -> (String, String) {
     let args = ["-workers", "1", "-fp", "0", spec];
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let jar = live_tlc::jar();
     let run_mode = |tool: bool| {
         let flags = if tool { &["-tool"][..] } else { &[] };
         let actual = run(&[&["tlc"][..], flags, &args].concat());
         let text = String::from_utf8(actual.stdout).unwrap();
         assert_eq!(actual.status.code(), Some(exit), "{text}");
         assert!(actual.stderr.is_empty(), "{:?}", actual.stderr);
-        if jar.is_file() {
+        if let Some(jar) = jar {
             let dir = tempfile::tempdir().unwrap();
-            let oracle = oracle_command(&jar, dir.path(), &[flags, &args].concat())
+            let oracle = oracle_command(jar, dir.path(), &[flags, &args].concat())
                 .output()
                 .unwrap();
             let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -2151,12 +2144,9 @@ fn outdegree_counts_new_successors_once_per_expansion() {
         let expected = degree.map(|(avg,min,max,p95)| format!("The average outdegree of the complete state graph is {avg} (minimum is {min}, the maximum {max} and the 95th percentile is {p95})."));
         assert_eq!(events(&tool).contains(&"2268:0"), expected.is_some());
         let plain = String::from_utf8(plain.stdout).unwrap();
-        let jar = std::env::var_os("TLA2TOOLS_JAR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
-        if jar.is_file() {
+        if let Some(jar) = live_tlc::jar() {
             let temp = tempfile::tempdir().unwrap();
-            let oracle = oracle_command(&jar, temp.path(), &["-workers", "1", &spec])
+            let oracle = oracle_command(jar, temp.path(), &["-workers", "1", &spec])
                 .output()
                 .unwrap();
             assert_eq!(oracle.status.code(), Some(exit));
@@ -2432,9 +2422,7 @@ fn values_a_step_builds_keep_their_source_through_its_checks() {
 #[test]
 fn evaluation_errors_answer_with_tlcs_exit_and_counts() {
     let dir = tempfile::tempdir().unwrap();
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let jar = live_tlc::jar();
     // TLC frames a failure on a value its replay built with the value's source (2147) and any
     // other with the nested expressions (2103), a stack the interpreter may print either way
     for (init, next, inv, first, shown, (generated, distinct, queued)) in [
@@ -2566,8 +2554,8 @@ fn evaluation_errors_answer_with_tlcs_exit_and_counts() {
             (&generated.into(), &distinct.into(), &queued.into()),
             "{report}"
         );
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+        if let Some(jar) = jar {
+            let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &spec])
                 .output()
                 .unwrap();
             let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -2581,9 +2569,7 @@ fn evaluation_errors_answer_with_tlcs_exit_and_counts() {
 #[test]
 fn tools_own_errors_checking_an_initial_state_stop_before_the_next() {
     let dir = tempfile::tempdir().unwrap();
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let jar = live_tlc::jar();
     // TLC's `Tool` raises these itself, outside any value's source, so its second pass over
     // Init stops at the first initial state and never counts the second
     let failures = [
@@ -2633,8 +2619,8 @@ fn tools_own_errors_checking_an_initial_state_stop_before_the_next() {
                 (&1.into(), &distinct.into(), &queued.into()),
                 "{cfg} {failure}: {report}"
             );
-            if jar.is_file() {
-                let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+            if let Some(jar) = jar {
+                let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &spec])
                     .output()
                     .unwrap();
                 let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -2764,12 +2750,9 @@ fn placed_failure(spec: &str, stack: &str, totals: (u64, u64, u64)) {
     let flags = ["-tool", "-workers", "1", "-fp", "0", spec];
     let out = run(&[&["tlc"][..], &flags].concat());
     let mut answers = vec![out];
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
-    if jar.is_file() {
+    if let Some(jar) = live_tlc::jar() {
         let dir = tempfile::tempdir().unwrap();
-        answers.push(oracle_command(&jar, dir.path(), &flags).output().unwrap());
+        answers.push(oracle_command(jar, dir.path(), &flags).output().unwrap());
     }
     for out in answers {
         let text = String::from_utf8(out.stdout).unwrap();
@@ -2798,9 +2781,7 @@ fn placed_failure(spec: &str, stack: &str, totals: (u64, u64, u64)) {
 #[test]
 fn wrong_type_keys_do_not_format_the_receiver() {
     let dir = tempfile::tempdir().unwrap();
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let jar = live_tlc::jar();
     for (definitions, expr) in [
         ("", r#"<<{1, "a"}>>["a"] = 1"#),
         ("", r#"[a |-> {1, "a"}][1] = 1"#),
@@ -2853,8 +2834,8 @@ fn wrong_type_keys_do_not_format_the_receiver() {
             (&4.into(), &2.into(), &0.into()),
             "{definitions} {expr}: {report}"
         );
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+        if let Some(jar) = jar {
+            let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &spec])
                 .output()
                 .unwrap();
             let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -2898,9 +2879,7 @@ fn printable_receivers_the_pass_built_count_every_initial_state() {
 #[test]
 fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
     let dir = tempfile::tempdir().unwrap();
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let jar = live_tlc::jar();
     let spec_for = |defs: &str, inv: &str| {
         let body = format!(
             "EXTENDS Naturals, Integers, Sequences, TLC\nVARIABLE x\n{defs}\nInit == x \\in {{0, 1}}\nNext == UNCHANGED x\nInv == {inv}"
@@ -2936,7 +2915,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
         placed_failure(&spec, "2147:1", (2, 1, 1));
         for backend in ["auto", "interp"] {
             let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
                 .output()
                 .unwrap();
@@ -2953,7 +2932,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
     let passing = spec_for("", r#"Nat \in [a |-> {Nat}]["a"]"#);
     for backend in ["auto", "interp"] {
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &passing])
             .output()
             .unwrap();
@@ -2961,8 +2940,8 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
         assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
         assert_totals(&text, 4, 2, 0, 1);
     }
-    if jar.is_file() {
-        let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &passing])
+    if let Some(jar) = jar {
+        let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &passing])
             .output()
             .unwrap();
         let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -3002,7 +2981,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
         let spec = spec_for("", inv);
         for backend in ["auto", "interp"] {
             let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
                 .output()
                 .unwrap();
@@ -3059,9 +3038,7 @@ fn printable_operands_stop_at_the_first_initial_state() {
 #[test]
 fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on_it() {
     let dir = tempfile::tempdir().unwrap();
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let jar = live_tlc::jar();
     let members = |init: &str| {
         format!(
             "VARIABLE x\nS == {{<<1>>, <<2>>}}\nInit == {init}\nNext == x' = x\nInv == x[2] = 1"
@@ -3103,8 +3080,8 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
         assert_eq!(report["result"], "stopped", "{report}");
         assert_eq!(report["error"]["reason"], "unsupported", "{report}");
         assert!(report["stats"].is_null(), "{report}");
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+        if let Some(jar) = jar {
+            let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &spec])
                 .output()
                 .unwrap();
             let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -3198,7 +3175,7 @@ fn undefined_primed_variable_in_next_is_a_wrapped_runtime_exception() {
         // a compiled run's claim must agree with the interpreter's replay of the error
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
                 .output()
                 .unwrap();
@@ -3308,7 +3285,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             for (flags, interpreted) in [(&["-tool"][..], &tool), (&[][..], &plain)] {
                 let out = command()
-                    .env("WARPSPEC_CPU_BACKEND", backend)
+                    .cpu_backend_env(backend)
                     .args(["tlc"])
                     .args(flags)
                     .args(["-workers", "1", "-fp", "0", &spec])
@@ -3338,7 +3315,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
     );
     for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
             .output()
             .unwrap();
@@ -3926,7 +3903,7 @@ fn a_walk_without_variables_is_no_pass_but_a_search_is() {
             for tool in [&[][..], &["-tool"]] {
                 let launch = |mode: &[&str]| {
                     let out = command()
-                        .env("WARPSPEC_CPU_BACKEND", backend)
+                        .cpu_backend_env(backend)
                         .arg("tlc")
                         .args(tool)
                         .args(mode)
@@ -4032,7 +4009,7 @@ Next == x' = 3 - x
         let out = command()
             .env_remove("WARPSPEC_CPU_BACKEND")
             .args(["check", "--json", "--cpu"])
-            .args(flags)
+            .args_on(flags)
             .arg(&spec)
             .output()
             .unwrap();

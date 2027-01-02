@@ -20,7 +20,7 @@ use warpspec_lir::ir::{ArenaFn, HostFn, Int};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
-use super::{Ctx, Delivery, Role, u64v};
+use super::{At, Ctx, Delivery, Role, Room, u64v};
 use crate::pipeline::core_ir::{
     CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Shown, ShownPart,
 };
@@ -194,7 +194,7 @@ impl Ctx<'_> {
                 let divisor = StagedVal::select(last.clone().eq(max())?, max(), size.clone())?;
                 let room = max().wrapping_sub(last)?.div_trunc(divisor)?;
                 let before = b.let_val("turns", at)?;
-                self.guard_fail(b, before.get().le(room)?, None)?;
+                self.guard_fail(b, before.get().le(room)?, At::Count)?;
                 at = before.get();
             }
             at = at.wrapping_mul(size)?.wrapping_add(turn.at.clone())?;
@@ -570,7 +570,8 @@ impl Ctx<'_> {
             }
             Rep::Handle => {
                 out.flush(b)?;
-                let len = self.arena(b, ArenaFn::TextLen, vec![x.clone()], None)?;
+                let len =
+                    self.arena(b, ArenaFn::TextLen, vec![x.clone()], At::Room(Room::Forms))?;
                 let len = b.share("len", len.cast(Int::U64)?)?;
                 let words = len.clone().wrapping_add(u64v(7))?.shift_right(u64v(3))?;
                 let tok = out.tok.clone();

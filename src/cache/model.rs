@@ -7,7 +7,7 @@ use warpspec_cranelift::wscode::Artifact;
 use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
 use warpspec_interp::PackedModel;
 use warpspec_lir::{
-    ir::{InitStop, Intern, LayoutId},
+    ir::{FaultSite, InitStop, Intern, LayoutId, TrapPlaces},
     meta::{Liveness, ModelMeta},
 };
 use warpspec_trace::{Layout, Val};
@@ -25,6 +25,9 @@ pub(crate) struct CachedModel {
     pub(crate) layout: Layout,
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
+    /// Where each trap of the model can have stopped a run
+    pub(crate) trap_places: Vec<TrapPlaces>,
+    pub(crate) sites: Vec<FaultSite>,
     pub(crate) unkeyed_init: Vec<UnkeyedInit>,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
@@ -69,6 +72,8 @@ impl CachedModel {
             layout: meta.layout,
             intern: meta.intern,
             init_stop: meta.init_stop,
+            trap_places: artifact.model.meta().trap_places.clone(),
+            sites: artifact.model.meta().sites.clone(),
             unkeyed_init: meta.unkeyed_init,
             checks_liveness: meta.checks_liveness,
             module_digest: meta.module_digest,

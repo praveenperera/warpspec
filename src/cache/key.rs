@@ -79,7 +79,6 @@ impl Sources {
         warpspec_gen::pipeline::types::feed_compiler_input(input, plan, &mut |bytes| {
             hash.update(bytes)
         });
-        field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
         field(&mut hash, warpspec_cranelift::target_id()?);
@@ -104,11 +103,8 @@ pub(crate) fn pre_startup_key_from_bytes(
     field(&mut hash, cfg.as_os_str().as_encoded_bytes());
     field(&mut hash, cfg_bytes);
     feed_source_options(&mut hash, opts);
-    let plan = crate::dispatch::Engine::Jit
-        .compilation(flags)
-        .cache_projection();
+    let plan = crate::dispatch::cpu_plan(flags).cache_projection();
     field(&mut hash, format!("{plan:?}"));
-    field(&mut hash, crate::runner::runtime::Tree::hash());
     field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
     field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
     field(
@@ -132,7 +128,7 @@ pub(crate) fn pre_startup_key(
     pre_startup_key_from_bytes(spec, &spec_bytes, cfg, &cfg_bytes, opts, flags)
 }
 
-/// Binds a pre-compile cache key to `package` so cached rustc runners stay cryptographically
+/// Binds a pre-compile cache key to `package` so files written for it stay cryptographically
 /// bound to the compiled package even if sources on disk change between startup and key read
 pub(crate) fn package_key(code_key: &Key, package: &CompiledPackage) -> Key {
     let mut hash = Sha256::new();

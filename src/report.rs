@@ -34,9 +34,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
+pub(crate) use stop::{
+    OverflowEnd, OverflowPath, fork_overflow, invariant_overflow, overflow, usage,
+};
 use transcript::OrderedTranscript;
 use warpspec_abi::{
+    CapacityKind,
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
@@ -62,21 +65,24 @@ pub(crate) enum Completion {
         prints: PrintLog,
     },
     RunnerFault(String),
-    /// The rustc runner cannot be compiled for want of cargo
-    NoCargo,
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
-    Encoding {
-        name: String,
-        limit: warpspec_gen::pipeline::types::EncodingLimit,
-    },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding {
         message: String,
-        reason: Option<warpspec_abi::TrapReason>,
+        cause: EncodingCause,
     },
     /// The compiler declined the spec and nothing else could answer
     Declined(Declined),
+}
+
+/// What a compiled runner says of the value that left its encoding
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EncodingCause {
+    /// Nothing that names one value
+    Unnamed,
+    Trap(warpspec_abi::TrapReason),
+    Misfit(warpspec_lir::ir::Misfit),
 }
 
 /// Why no engine answered a spec the compiler declined
@@ -157,7 +163,7 @@ enum Answerer {
 
 enum CompileStop {
     Cause(FallbackKind),
-    Capacity(warpspec_abi::CapacityKind),
+    Capacity(CapacityKind),
 }
 
 #[derive(Default)]
@@ -386,7 +392,7 @@ impl Output {
             )
             | (
                 Some(Started {
-                    path: Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_),
+                    path: Path::Compiled | Path::Device(..) | Path::InitialStates(_),
                     ..
                 })
                 | None,
@@ -454,14 +460,21 @@ impl Output {
     /// The stop of a search that ran out of `limit`, where `full` is the one of a full table
     pub(crate) fn capacity_stop(
         &mut self,
-        limit: warpspec_abi::CapacityKind,
+        limit: CapacityKind,
         full: impl FnOnce() -> Stop,
     ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
         match limit {
-            warpspec_abi::CapacityKind::TableFull => full(),
-            _ => Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire())),
+            // a full table's hint depends on whether it could grow, which the caller knows
+            CapacityKind::TableFull => return full(),
+            CapacityKind::CompactSetFull => self.hint = Some("Increase --compact"),
+            CapacityKind::FrontierFull
+            | CapacityKind::FrontierOverflow
+            | CapacityKind::CandidateOverflow => {
+                self.hint = Some("Increase --frontier or leave it out");
+            }
         }
+        Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
     pub(crate) fn compile_summary(&self) -> Value {
@@ -548,8 +561,7 @@ impl Output {
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
             Cpu::Interp => "interp",
-            Cpu::Jit => "jit",
-            Cpu::Rustc => "rustc",
+            Cpu::Jit => crate::engine::NAME,
         };
         let requested = match r.backend {
             Backend::Automatic { cpu, .. } => format!("auto (CPU: {})", cpu_name(cpu)),
@@ -615,16 +627,12 @@ impl Output {
                 code
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
-            Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
             }
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
-            Ok(Completion::Encoding { name, limit }) => {
-                stop::encoding(&self, &startup, &name, limit)
-            }
-            Ok(Completion::RunnerEncoding { message, reason }) => {
-                stop::runner_encoding(&self, &startup, &message, reason)
+            Ok(Completion::RunnerEncoding { message, cause }) => {
+                stop::runner_encoding(&self, &startup, &message, &cause)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
             Err(stop) => stop::show(&self, &stop, &startup),
@@ -911,10 +919,10 @@ mod tests {
                 let why = "the probe passed its limit".into();
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
-            let path = Path::Fallback(Fallback {
-                kind: FallbackKind::Declined(Decline::Runner),
-                why: "no compiler".into(),
-            });
+            let path = Path::Fallback(Fallback::new(
+                FallbackKind::Declined(Decline::Runner),
+                "no compiler".into(),
+            ));
             if name == "adopted" {
                 // stands until the check adopts the probe's answer, and must not outlive that
                 let why = "the check could not adopt the probe's answer".into();

@@ -155,6 +155,17 @@ test "$(grep -c '^test result: ok' "$inputs/cuda.log")" -eq 10
 
 Tests that need no GPU show as `filtered out`. CI runs them on Linux.
 
+### Check the CUDA kernels under compute-sanitizer
+
+No workflow has an NVIDIA GPU. Once for each candidate, and again after any change to `crates/ptx`, `crates/cuda`, `crates/gpu` or `crates/lir`, run the release binary under compute-sanitizer's three tools. Build `xtask` and get the binary first, then send only the last command through the GPU queue, where it takes a few minutes and can be stopped and started again:
+
+```bash
+cargo build --locked --manifest-path xtask/Cargo.toml
+xtask/target/debug/xtask verify gpu --bin "$candidate" --out "$inputs/gpu"
+```
+
+Keep `$inputs/gpu/gpu.json`. It counts as evidence only if `passed` is true and `binary_sha256` is the candidate's. Report a run marked `not_applicable` as that, not as clean, and what `not_covered` lists as unchecked. `xtask/README.md` says what it covers.
+
 ### Compare with earlier releases
 
 Capture the corpus comparison on the clean release commit before tagging. The collector writes `corpus.json` only if every run passes.
@@ -307,14 +318,14 @@ For a registry retry, run **Release** manually with `tag` set to an already publ
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` isn't published.
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` runs each compiled model through its search drivers. `xtask` and `warpspec-reference` (`crates/reference/`), which only tests use, aren't published.
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` updates the versions, pins and npm packages and refreshes the Cargo lockfiles for the workspace, `crates/host` and `xtask`.
 
 Two xtasks check this before a tag:
 
 - `cargo xtask package-check` (run by CI) checks that each published crate has a description, license and repository, pins its internal dependencies exactly, packages under crates.io's 10 MiB limit, and reads no file outside itself.
-- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with the rustc runner that install builds, comparing the verdict and counts with TLC's.
+- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with it on the JIT, comparing the verdict and counts with TLC's.
 
 ## Publishing
 

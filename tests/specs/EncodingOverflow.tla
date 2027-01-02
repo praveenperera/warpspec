@@ -1,6 +1,6 @@
 ---- MODULE EncodingOverflow ----
-\* TLC accepts it: x has no TypeOK bound, so warpspec encodes it up to 31 and x = 32 leaves the
-\* encoding, an overflow warpspec reports apart from any error TLC raises
+\* x has no TypeOK bound, but Next's guard proves that it ends at 40, which five bits do not
+\* hold: a compiled search gives it six. TLC: 41 distinct states
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0

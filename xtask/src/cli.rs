@@ -113,7 +113,7 @@ pub enum Cmd {
         verbose: bool,
     },
     /// Package every published crate, install warpspec from the tarballs alone outside the
-    /// checkout, and check a spec with it on the rustc runner
+    /// checkout, and check a spec with it on the JIT
     PackageSmoke {
         /// Work here instead of a fresh temporary directory, which must be outside the checkout
         #[arg(long)]
@@ -253,6 +253,12 @@ pub enum VerifyCmd {
     /// The host's unit, chaos and spill tests under AddressSanitizer and ThreadSanitizer
     /// (needs a nightly toolchain with rust-src)
     Sanitizers(SanitizerArgs),
+    /// The CUDA kernels of a built WarpSpec under compute-sanitizer, with planted faults that
+    /// it must find. Runs only in a job of the GPU queue, and goes on where a job stopped
+    Gpu(crate::verify::gpu::GpuArgs),
+    /// Launch one planted kernel, as `verify gpu` does under compute-sanitizer
+    #[command(hide = true)]
+    GpuFault { fault: crate::verify::gpu::Fault },
     /// Generate or verify the release record that binds a candidate commit and version to its
     /// archives, workflow runs, soundness-audit shards, TLC comparisons and hardware checks
     #[command(subcommand)]
@@ -1093,6 +1099,10 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     threads: a.threads,
                 };
                 return Ok(code(sanitizers::sanitizers(&root, &opts)?));
+            }
+            VerifyCmd::Gpu(a) => return crate::verify::gpu::run(&root, a),
+            VerifyCmd::GpuFault { fault } => {
+                fault.launch(&crate::verify::gpu::GpuJob::from_env()?)?;
             }
             VerifyCmd::Handoff(a) => {
                 let opts = HandoffOpts {
