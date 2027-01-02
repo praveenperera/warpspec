@@ -1024,9 +1024,14 @@ impl Program {
     /// once for each state it finds, as it writes the node. None where the run draws no graph:
     /// a list of states shows their variables
     pub(crate) fn node_alias(&self) -> Option<&CfgOp> {
-        match self.dump.as_ref()?.format {
-            DumpFormat::Dot { .. } => self.plan.alias.as_ref(),
-            DumpFormat::States => None,
+        (self.plan.alias.as_ref()).filter(|_| self.draws_graph())
+    }
+
+    /// Whether the run dumps its states as a graph, whose edges are every step to a kept state
+    pub(crate) fn draws_graph(&self) -> bool {
+        match self.dump.as_ref().map(|d| d.format) {
+            Some(DumpFormat::Dot { .. }) => true,
+            Some(DumpFormat::States) | None => false,
         }
     }
 }

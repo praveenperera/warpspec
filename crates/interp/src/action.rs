@@ -76,6 +76,21 @@ impl Deref for Act {
     }
 }
 
+impl Called {
+    /// The call a state graph labels its edges with, `Send(r1,r2)`, its arguments with no
+    /// space between them as TLC writes them there
+    pub fn graph_label(&self) -> String {
+        match &self.args {
+            None => self.name.to_string(),
+            Some(LabelArgs::Values(xs)) => {
+                let args: Vec<String> = xs.iter().map(ToString::to_string).collect();
+                format!("{}({})", self.name, args.join(","))
+            }
+            Some(LabelArgs::WithOperator(s)) => format!("{}({s})", self.name),
+        }
+    }
+}
+
 impl Label {
     pub fn new(called: Called) -> Self {
         Self(Rc::new(called))
@@ -113,19 +128,6 @@ impl Act {
     /// Which of TLC's actions this is, among those Next splits into
     pub fn split(&self) -> u64 {
         self.split
-    }
-
-    /// The call a state graph labels its edges with, `Send(r1,r2)`, its arguments with no
-    /// space between them as TLC writes them there
-    pub fn graph_label(&self) -> String {
-        match &self.args {
-            None => self.name.to_string(),
-            Some(LabelArgs::Values(xs)) => {
-                let args: Vec<String> = xs.iter().map(ToString::to_string).collect();
-                format!("{}({})", self.name, args.join(","))
-            }
-            Some(LabelArgs::WithOperator(s)) => format!("{}({s})", self.name),
-        }
     }
 
     /// The label a successor from this action is traced under

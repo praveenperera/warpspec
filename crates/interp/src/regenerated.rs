@@ -12,10 +12,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::action::Act;
+use crate::action::{Act, Label};
 use crate::error::R;
 use crate::eval::Machine;
+use crate::list::List;
 use crate::memory::BudgetedVec;
+use crate::value::Value;
 
 /// How many states a run generated again, by what gave them
 #[derive(Default)]
@@ -25,6 +27,30 @@ pub(crate) struct Regenerated {
     /// A walk of Init under way is one TLC makes too, for a run that reports its coverage
     counts_rejected: Cell<bool>,
     actions: RefCell<HashMap<Rc<str>, Again>>,
+    written: RefCell<BudgetedVec<Rewritten>>,
+}
+
+/// What the replay of the error a search stopped at writes to the state dump again, which comes
+/// after all the search wrote
+pub(crate) enum Rewritten {
+    /// Every step the search took from the state it stopped at
+    Row,
+    /// Successor `at` of the state `from`, by the action `act`, which went `to`
+    Step {
+        from: List<Value>,
+        at: u64,
+        act: Label,
+        to: RewrittenTo,
+    },
+}
+
+/// Where a step written again went
+pub(crate) enum RewrittenTo {
+    /// A state no search had found, with the label the ALIAS gives its node
+    New(List<Value>, Option<String>),
+    /// A state found before, `None` where only the search's own step there names the one that
+    /// stands for it
+    Seen(Option<List<Value>>),
 }
 
 /// What one action counts again
@@ -67,6 +93,18 @@ impl Regenerated {
     /// One of them is a state the search had not found
     pub(crate) fn found(&self, name: &Rc<str>) {
         self.of(name, |a| a.distinct = a.distinct.saturating_add(1));
+    }
+
+    /// TLC writes `again` to the dump it has open
+    pub(crate) fn write(&self, m: &Machine<'_>, again: Rewritten) -> R<()> {
+        let mut written = self.written.borrow_mut();
+        written.push(again, Some(&m.limits.memory), || {
+            "the steps a dump writes again".into()
+        })
+    }
+
+    pub(crate) fn take_written(&self) -> BudgetedVec<Rewritten> {
+        self.written.take()
     }
 
     fn of(&self, name: &Rc<str>, add: impl FnOnce(&mut Again)) {

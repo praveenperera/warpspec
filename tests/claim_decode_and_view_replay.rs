@@ -9,7 +9,7 @@ pub mod runner;
 
 use harness::{AUTO_COLD, json, repo, run, stdout};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,7 +80,12 @@ Keep == ~(x = 1 /\ y = 1)",
         trace: &[(0, 0), (1, 0)],
         coverage: [(2, 2), (5, 2), (4, 0)],
         states: &[(0, 0), (1, 0), (2, 0)],
-        edges: &[((0, 0), "A", (1, 0)), ((1, 0), "A", (2, 0))],
+        edges: &[
+            ((0, 0), "A", (1, 0)),
+            ((1, 0), "A", (2, 0)),
+            // the replay of the error
+            ((1, 0), "A", (2, 0)),
+        ],
         ranks: &[&[(0, 0)], &[(1, 0)]],
     },
     Case {
@@ -219,15 +224,6 @@ impl Dot {
             edges,
             ranks,
         }
-    }
-
-    /// Drops the steps TLC draws a second time when it expands `failing` again to print where
-    /// the error came from
-    fn without_repeats_from(mut self, failing: State) -> Self {
-        let mut seen = HashSet::new();
-        self.edges
-            .retain(|edge| seen.insert(edge.clone()) || edge.0 != failing);
-        self
     }
 }
 
@@ -398,10 +394,6 @@ fn the_answers_are_tlcs() {
                         assert_eq!(written, case.dump(), "{at}");
                     } else {
                         let graph = Dot::parse(&written);
-                        let graph = match case.trace.last() {
-                            Some(failing) => graph.without_repeats_from(*failing),
-                            None => graph,
-                        };
                         case.assert_dot(&graph, &written, &at);
                     }
                 });

@@ -11515,22 +11515,6 @@ struct Dot {
     ranks: Vec<Vec<String>>,
 }
 
-impl Dot {
-    /// TLC, as it stops at an error in a state's successors, writes that state's steps up to
-    /// the error a second time, the same edges of its strict digraph; drops the second copy
-    fn drop_rewritten_steps(&mut self) {
-        let Some((from, _, _)) = self.edges.last() else {
-            return;
-        };
-        let tail = self.edges.iter().rev().take_while(|e| &e.0 == from).count();
-        let start = self.edges.len() - tail;
-        let half = tail / 2;
-        if tail % 2 == 0 && self.edges[start..start + half] == self.edges[start + half..] {
-            self.edges.truncate(start + half);
-        }
-    }
-}
-
 fn parse_dot(text: &str) -> Dot {
     let body = text
         .strip_prefix("strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n")
@@ -12181,8 +12165,8 @@ fn dump_dot_and_coverage_match_tlc() {
     );
 
     // and at the first step whose action PROPERTY fails to evaluate: A's step to x = 1, so
-    // B's step from the same state is not written. TLC writes that edge twice, the same edge
-    // of its strict digraph
+    // B's step from the same state is not written. The replay of the error writes that edge
+    // once more
     let act = dir.path().join("actionfail.dot");
     let act_arg = act.to_str().expect("utf-8 path");
     let out = run(&[
@@ -12196,26 +12180,23 @@ fn dump_dot_and_coverage_match_tlc() {
     ]);
     // TLC's exit for a false Assert evaluating an action property
     assert_eq!(out.status.code(), Some(14), "{}", stdout(&out));
-    let mut tlc = parse_dot(
+    let tlc = parse_dot(
         &std::fs::read_to_string(repo().join("results/tlc/dump/actionfail.dot"))
             .expect("TLC's dump"),
     );
-    tlc.drop_rewritten_steps();
     let ours = parse_dot(&std::fs::read_to_string(&act).expect("the dump"));
     assert_eq!(ours, tlc);
-    assert_eq!(
-        ours.edges,
-        [("x = 0".to_string(), "x = 1".to_string(), "A".to_string())]
-    );
+    let step = ("x = 0".to_string(), "x = 1".to_string(), "A".to_string());
+    assert_eq!(ours.edges, [step.clone(), step]);
 
     // a run that ends in an error still reports what it explored: a step that fails to
     // evaluate stops LiveDiv's search before any state is new, and Prop's conjunct fails to
-    // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too
+    // evaluate on LiveAssert's first step, x = 0 to itself, which the replay writes once more
     // TLC counts Init again where it rebuilds a trace, and Next where it replays the error
     for (spec, extra, code, init, next, graph) in [
         // Next's division by zero, the Integers module's error, exits 255 as in TLC
         ("LiveDiv", &["--skip-liveness"][..], 255, 2, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 14, 1, (0, 5), (1, 1)),
+        ("LiveAssert", &[][..], 14, 1, (0, 5), (1, 2)),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         let mut args = vec![
@@ -15430,13 +15411,12 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
             "--json",
         ]));
         assert_eq!(plain["result"], "error", "{name}: {plain}");
-        let mut tlc = parse_dot(
+        let tlc = parse_dot(
             &std::fs::read_to_string(
                 repo().join(format!("results/tlc/dump/{}.dot", name.to_lowercase())),
             )
             .expect("TLC's dump"),
         );
-        tlc.drop_rewritten_steps();
         let mut seen = Vec::new();
         for backend in ["jit", "rustc"] {
             let dot = dir.path().join(format!("{name}-{backend}.dot"));
