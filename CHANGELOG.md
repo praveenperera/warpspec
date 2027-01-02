@@ -61,6 +61,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 ### Checks and TLC parity
 
+- Several temporal PROPERTIES are joined as TLC joins them. Every `[]<>` part of their negations becomes one `[]<>(A \/ B)` after the other parts, and B is read only where A is false, so `<>[](x # 0)` before `<>[](1 \div x # 1)` reports a violation (exit 13) where the check gave exit 255. The parts are searched in TLC's order.
 - A cfg set with more entries than `-maxSetSize` allows, or a declared constant's cfg set whose members TLC cannot compare, exits 255 at startup, as in TLC. Repeats written in a cfg set or an `INSTANCE ... WITH` count toward the limit wherever TLC keeps them. The size error comes before any later cfg error and every error in the spec, including a syntax error.
 - With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict, unless the cycle only makes logs grow behind a prefix, or moves numbers by a fixed amount, and nothing in the model can measure how far.
 - `UNCHANGED` across substitutions, such as `UNCHANGED I!vars` with `I == INSTANCE L WITH v <- x`, follows TLC's evaluation order, inside `ENABLED` too.
@@ -95,6 +96,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 ### CLI and reports
 
+- A temporal violation names every PROPERTY its counterexample violates, as TLC does (`Temporal properties P and Q were violated.`), after the errors evaluating the others on it raised. `check --json` gives both in `violated_properties`.
 - `check --json` gives `tier0.fallback_kind` when the interpreter answers in place of the compiled pipeline: `declined`, `unsupported`, `unsettled`, `encoding` or `limit`. An `encoding` fallback can also name its trap in `tier0.fallback_trap`.
 - JSON reports include `error.reason` to identify why a check stopped, and `invariants_before_stop` for violations a `--continue` check found before it stopped. `threads` gives how many threads the interpreter searched on. A stopped report never presents a partial search as a result.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without a retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.

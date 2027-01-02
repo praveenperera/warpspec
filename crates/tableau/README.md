@@ -11,14 +11,16 @@ automata TLC checks and the order TLC evaluates their atoms in. The interpreter
 | Choose the checks, number their atoms and order them (`assemble`) | `src/frontend.rs` |
 | Simplify formulas as TLC does | `src/tf.rs` |
 | Build a check's automaton | `src/gba.rs` |
+| Put the formula in TLC's normal form and group its disjuncts | `src/tlc_schedule/dnf.rs` |
 | Order and group the evaluation of atoms (`build_solutions`) | `src/tlc_schedule.rs` |
 | Follow TLC's own graph of states and particles | `src/tlc_graph.rs` |
 | Decide acceptance over what an engine observed | `src/product.rs` |
 
 `PropertyPlan`, which `assemble` returns, is the one schedule every engine follows. Its checks keep
-the cfg's order of properties. Its state atoms start with the properties' initial predicates and
-go on in the order the translation met them. An engine implements `PropertyHost` over its own
-tree and keeps to that numbering.
+the order in which TLC searches its solutions and their disjuncts. All `[]<>` disjuncts of one
+disjunction are one check, the last, whose disjunction of bodies is read in order. Its state
+atoms start with the properties' initial predicates and go on in the order the translation met
+them. An engine implements `PropertyHost` over its own tree and keeps to that numbering.
 
 `src/frontend.rs` needs the `frontend` feature, which `warpspec-host` leaves off.
 
