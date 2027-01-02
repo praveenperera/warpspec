@@ -6,9 +6,7 @@
 use serde_json::json;
 
 use crate::harness::counts;
-use crate::support::{
-    Expect, Tlc, Verdict, assert_every_run, assert_verdict, assert_verdict_past, check_modes,
-};
+use crate::support::{Expect, Tlc, Verdict, assert_every_run, assert_verdict, check_modes};
 
 fn assert_all_backends(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {
     assert_verdict(what, tla, cfg, others, want);
@@ -402,13 +400,12 @@ NextLetB == (LET B == UNCHANGED I!vars IN ENABLED B) /\ x' = x
             Verdict::Error(75),
         );
     }
-    assert_verdict_past(
+    assert_all_backends(
         "Next == (LET B == UNCHANGED I!vars IN ENABLED B) /\\ x' = x",
         indirect,
         "INIT Init\nNEXT NextLetB\n",
         &[("L", leaf)],
-        Verdict::Refused,
-        Verdict::Error(75),
+        Verdict::ErrorTrace(75, "x", &["0"]),
     );
 }
 
