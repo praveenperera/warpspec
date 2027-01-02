@@ -1839,8 +1839,6 @@ impl<'a> Tr<'a, '_> {
         Ok(self.b.use_var(var))
     }
 
-    /// `l op r` on aggregates of type `t`: equality leaf by leaf, order lexicographic, as
-    /// Rust compares arrays and tuples
     /// The value of `e` with each of its scalars in a variable, whatever their number
     fn spread(&mut self, e: &'a Expr) -> R<Val> {
         match self.eval(e)? {
@@ -1849,6 +1847,8 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
+    /// `l op r` on aggregates of type `t`: equality leaf by leaf, order lexicographic, as
+    /// Rust compares arrays and tuples
     fn compare_agg(&mut self, op: BinOp, t: &Ty, l: &Val, r: &Val) -> R<Value> {
         let (mut xs, mut ys, mut ints) = (Vec::new(), Vec::new(), Vec::new());
         l.leaves(&mut xs)?;
