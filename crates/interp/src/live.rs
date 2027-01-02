@@ -74,7 +74,7 @@ pub(crate) trait Replay: RecoverSteps {
 /// A temporal violation the liveness check found over its graph
 pub(crate) struct Violation {
     /// The property whose check found it
-    property: String,
+    pub(crate) property: String,
     pub(crate) lasso: Lasso,
     pub(crate) states: LassoStates,
     /// The graph's states the lasso walks, stem first, where the graph keeps TLC's schedule
