@@ -1679,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn suites_honor_the_prebuilt_manifest_and_profile() {
+    fn suite_honors_prebuilt_manifest_and_profile() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let head: CommitSha = HEAD.parse().unwrap();
