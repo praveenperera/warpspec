@@ -18,6 +18,8 @@
 //!   with its own short-circuit (`LNConj.eval`, `LNDisj.eval`). Each becomes a
 //!   [`Compound`], a derived state atom numbered after the model's own
 
+mod dnf;
+
 use crate::gba::{MAX_NODES, R};
 use crate::tf::{Tf, push_uniq};
 
