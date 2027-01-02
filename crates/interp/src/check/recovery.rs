@@ -22,12 +22,12 @@ use warpspec_abi::trace_recovery::{
 
 use crate::action::Label;
 use crate::check::{PrintAt, PrintPhase};
-use crate::error::{Fault, R, TlcError};
+use crate::error::{Fault, R, RecoveryGap, TlcError};
 use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
 use crate::list::List;
 use crate::value::Value;
 
-use crate::check::failure::{At, Failure, failure_end, recovery};
+use crate::check::failure::{At, Failure, failure_end, recovery, recovery_gap};
 use crate::check::judge::Breach;
 use crate::check::report::RecoveredTrace;
 use crate::check::search::Search;
@@ -606,7 +606,7 @@ pub(super) fn expanded(states: usize) -> ExpandedState {
 fn recovered_fault(f: Fault) -> Fault {
     match f {
         u if u.is_refusal() => u,
-        _ => recovery("an error"),
+        _ => recovery_gap(RecoveryGap::Raised, "an error"),
     }
 }
 

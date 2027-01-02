@@ -121,7 +121,8 @@ fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
     }
     match f {
         Fault::EffectRequired => SendFault::Unsupported(f.to_string()),
-        Fault::Unsupported(w) => SendFault::Unsupported(w),
+        // a worker expands states and recovers no trace
+        Fault::Unsupported(w) | Fault::Recovery(_, w) => SendFault::Unsupported(w),
         Fault::MaybeEval(w) => SendFault::MaybeEval(w),
         other => SendFault::MaybeEval(format!("an evaluation error outside a state: {other}")),
     }

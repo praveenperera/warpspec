@@ -31,6 +31,8 @@ pub(crate) enum StopCause<'a> {
     NoEngine,
     /// SANY rejects the module TLC generates for the `_POSSIBLE` predicates
     GeneratedModule,
+    /// TLC's recovery of the counterexample may show something else
+    Recovery(warpspec_interp::RecoveryGap),
     /// This INVARIANT is a temporal formula
     InvariantLevel(&'a str),
     /// No behavior can violate the PROPERTYs
@@ -264,6 +266,11 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             let (tag, why) = unsupported(output);
             hint = why;
             (tag, StopCause::Other)
+        }
+        Stop::Recovery { gap, .. } => {
+            let (tag, why) = unsupported(output);
+            hint = why;
+            (tag, StopCause::Recovery(*gap))
         }
         Stop::MaybeEval(_) => (
             StopTag::Reason(StopDisposition::Unsettled),

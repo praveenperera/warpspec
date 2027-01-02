@@ -99,7 +99,10 @@ pub(super) fn took_over(fallback: Fallback, stop: Stop) -> Outcome {
 /// supports the spec, and more room could answer it
 pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
     match stop {
-        Stop::Unsupported(reason) => Ok(Completion::Declined(report::Declined {
+        Stop::Unsupported(reason)
+        | Stop::Recovery {
+            message: reason, ..
+        } => Ok(Completion::Declined(report::Declined {
             why,
             interpreter: Some(report::Unanswered::Refused(reason)),
         })),

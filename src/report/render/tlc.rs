@@ -716,6 +716,7 @@ impl Render for Tlc<'_> {
             }
             StopCause::Tautology { warned } => self.startup(2253, stop, &prints, warned),
             StopCause::Other
+            | StopCause::Recovery(_)
             | StopCause::NoEngine
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)

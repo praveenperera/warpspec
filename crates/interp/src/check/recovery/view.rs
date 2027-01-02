@@ -6,14 +6,14 @@ use std::rc::Rc;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, RecoveryGap};
 use crate::eval::Deferral;
 use crate::list::List;
 use crate::live;
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::value::{Items, Value};
 
-use crate::check::failure::recovery;
+use crate::check::failure::{recovery, recovery_gap};
 use crate::check::recovery::Step;
 use crate::check::recovery::recovered_fault;
 use crate::check::search::Search;
@@ -116,7 +116,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // the match and the action it is in, once found
         let mut matched: Option<(u64, Label, List<Value>)> = None;
         let mut action: Option<(u64, u64)> = None;
-        let mut problem: Option<&'static str> = None;
+        let mut problem: Option<Fault> = None;
         let _level = m.at_level(level);
         // set once an action matched or passed the cap: TLC finishes that action and enters
         // no other
@@ -140,7 +140,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 };
                 if count > cap {
-                    *problem = Some("an action generating more than -maxSetSize successors");
+                    *problem = Some(recovery_gap(
+                        RecoveryGap::MaxSetSize,
+                        "an action generating more than -maxSetSize successors",
+                    ));
                     done.set(true);
                     return Ok(false);
                 }
@@ -187,7 +190,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Err(f) => return Err(recovered_fault(f.fault)),
         }
         if let Some(p) = problem {
-            return Err(recovery(p));
+            return Err(p);
         }
         Ok(matched.map(|(_, l, t)| (l, t)))
     }
@@ -449,7 +452,8 @@ impl<E: Evidence> live::Replay for ViewReplay<'_, '_, '_, E> {
                     }
                 };
                 if count > cap {
-                    return Err(recovery(
+                    return Err(recovery_gap(
+                        RecoveryGap::MaxSetSize,
                         "an action generating more than -maxSetSize successors",
                     ));
                 }

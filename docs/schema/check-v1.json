@@ -630,6 +630,7 @@
       "required": ["kind", "message", "hint"],
       "properties": {
         "reason": { "enum": ["unsupported", "unsettled", "init_encoding", "fault"], "description": "Why this backend could not give an answer, independent of the diagnostic message" },
+        "recovery": { "enum": ["earlier_twin", "max_set_size", "raised"], "description": "What leaves TLC's recovery of the counterexample unknown, where that is what stopped the check. earlier_twin: a state TLC generates first fingerprints alike; max_set_size: an action gives more than -maxSetSize successors; raised: regenerating a state raises an error" },
         "kind": {
           "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"],
           "description": "generation: startup or the compiler refused the spec before any search ran; runner: the engine that searched stopped it"

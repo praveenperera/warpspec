@@ -1,7 +1,7 @@
 //! Evaluation faults re-exported from [`warpspec_value::error`], and the walk faults this crate
 //! tells apart
 
-pub use warpspec_value::error::{Fault, R, TlcError};
+pub use warpspec_value::error::{Fault, R, RecoveryGap, TlcError};
 
 /// Why a set gave no walk of its members
 // no `From<WalkFault>` for `Fault`: a second `From` into `Fault` leaves `?` in closures

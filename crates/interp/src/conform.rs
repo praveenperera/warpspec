@@ -185,7 +185,9 @@ pub(crate) fn run_started<'a>(
         return Err(ConformStop::Stop(Stop::Memory(why)));
     }
     r.map_err(|e| match e {
-        ConformStop::Stop(Stop::Unsupported(_) | Stop::MaybeEval(_)) if m.expired() => {
+        ConformStop::Stop(Stop::Unsupported(_) | Stop::Recovery { .. } | Stop::MaybeEval(_))
+            if m.expired() =>
+        {
             ConformStop::Stop(Stop::Limit(limits.passed()))
         }
         other => other,

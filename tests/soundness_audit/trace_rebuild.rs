@@ -870,9 +870,8 @@ fn continue_checks_every_trace_tlc_recovers_past_a_pruned_state() {
                     assert!(v["trace"].is_null(), "{name} {flags:?} on {b}: {v}");
                     assert!(v["runner"].is_null(), "{b}: {v}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
-                    let why = v["error"]["message"].as_str().unwrap_or_default();
-                    assert!(
-                        why.contains("an earlier successor that fingerprints alike"),
+                    assert_eq!(
+                        v["error"]["recovery"], "earlier_twin",
                         "{name} {flags:?} on {b}: {v}"
                     );
                 }

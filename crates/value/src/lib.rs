@@ -34,7 +34,7 @@ pub mod operation;
 pub mod text;
 
 pub use error::{
-    ArithmeticFault, Failure, Fault, FaultClass, MessageProvenance, NoAnswer, R, Refusal,
+    ArithmeticFault, Failure, Fault, FaultClass, MessageProvenance, NoAnswer, R, RecoveryGap, Refusal,
     ResourceStop, TlcError, TlcException, undefined_identifier,
 };
 pub use kind::{

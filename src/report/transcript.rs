@@ -402,6 +402,7 @@ impl<'a> StopTranscript<'a> {
             StopCause::FullTable(printed) => (&[][..], printed.entries()),
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::Recovery(_)
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }

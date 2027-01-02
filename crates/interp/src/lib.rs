@@ -92,6 +92,7 @@ pub use diag::{
     CoverageReport, DumpFormat, DumpOption, DumpReport, TraceDump, TraceFormat,
 };
 pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
+pub use error::RecoveryGap;
 pub use eval::Draws;
 pub use finalize::{
     AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
