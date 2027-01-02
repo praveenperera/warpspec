@@ -1,14 +1,17 @@
 //! UNION, `\cup`, `\cap` and `\`, and `@@`
 
 use crate::pipeline::DeclineRule;
+use std::cmp::Ordering;
+
+use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, CheckError, Node, OpError, ops};
 
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
 use super::super::sets::TupleWidth;
-use super::super::value::comparable;
+use super::super::value::{Demand, all_static, comparable};
 use super::super::{R, Spec, St, members, sorts, unsupported};
 use super::Listing;
 use crate::pipeline::analysis::{Application, application};
@@ -17,11 +20,28 @@ use crate::pipeline::core_ir::{
 };
 use crate::pipeline::types::DeclineReason;
 
+/// What TLC does sorting members no one value holds together
+enum Sorting {
+    Passes,
+    Fails,
+    /// It compares a pair it fails on, or does not, as the sort goes
+    Depends,
+}
+
+/// The most members whose every pair is compared to tell whether TLC can sort them
+const SORTED_PAIRWISE: usize = 64;
+
 impl<'a> Spec<'a> {
     /// In UNION `{f[x] : x \in S}`, a local `f == [x \in S |-> body]` needs no
     /// membership test against S. The two references must name the very same
     /// binding in the defining frame, even when its lazy set form is unknown.
-    pub(super) fn union_operand(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn union_operand(
+        &mut self,
+        a: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<CoreVal> {
         if let ExprKind::SetMap(map, binds) = &a.kind
             && let [bind] = binds.as_slice()
             && !bind.tuple
@@ -42,7 +62,7 @@ impl<'a> Spec<'a> {
             && self.form(st, &bind.set, env).reduces().is_none()
         {
             let id = Some(a.id());
-            let sets = self.bind_sets(binds, env, st, id)?;
+            let sets = self.bind_sets(binds, env, st, Demand::Sorted, id)?;
             let charge = self.contexts_charge(st, binds, &sets, env, id)?;
             self.materialization(charge, false, id)?;
             return self.collect_set(
@@ -54,7 +74,7 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
-        self.value(a, env, st)
+        self.value_by(a, env, st, d)
     }
 
     /// `UNION sets`, which lists every member of each set in `sets`
@@ -63,10 +83,183 @@ impl<'a> Spec<'a> {
         sets: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let v = self.union_operand(sets, env, st)?;
-        self.big_union(v, sets, env, st, id)
+        let inner = super::unlabeled(sets);
+        let parts = if let ExprKind::SetEnum(xs) = &inner.kind {
+            xs.as_slice()
+        } else {
+            std::slice::from_ref(sets)
+        };
+        // a union made at once tests each member against those before it
+        let mut kept = d.is_evaluated() && !self.union_walk(sets, env, st).reducible();
+        if d.is_evaluated() && matches!(inner.kind, ExprKind::SetEnum(_)) {
+            for x in parts {
+                kept = kept || self.never_at_once(x, env, st)?;
+            }
+        }
+        if kept {
+            // TLC puts the sets of a literal together as they are, sorting them only later
+            for x in parts {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.discarded_set(id).map(Evaluated::from);
+        }
+        let v = if d.tests_empty()
+            && let ExprKind::SetEnum(xs) = &inner.kind
+        {
+            let vs = self.listed_sets(xs, env, st)?;
+            if let Some(all) = self.union_in_order(&vs, (sets, env, st), d, id)? {
+                return Ok(all);
+            }
+            self.set_of_sets(xs, vs, env, st, Some(inner.id()))?
+        } else {
+            self.union_operand(sets, env, st, d.of_operand())?
+        };
+        self.big_union(v, sets, env, st, d, id)
+    }
+
+    /// The union of `vs`, where the model tells the order TLC sorts them in. TLC sorts sets of
+    /// different sizes whatever their members, which no one set of them can show
+    fn union_in_order(
+        &mut self,
+        vs: &[CoreVal],
+        (sets, env, st): (&'a Expr, &Env<'a>, &St),
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Option<Evaluated>> {
+        let Some(vs) = all_static(vs) else {
+            return Ok(None);
+        };
+        if vs.iter().any(|v| members(v).is_none()) {
+            return Ok(None);
+        }
+        let Some(order) = self.set_order(&vs, id)? else {
+            return Ok(None);
+        };
+        let parts: Vec<CanonValue> = order.iter().map(|same| vs[same[0]].clone()).collect();
+        let walk = self.union_walk(sets, env, st);
+        let sizes: Vec<u64> = (parts.iter())
+            .filter_map(|part| members(part).map(|xs| xs.len() as u64))
+            .collect();
+        let charge = walk.charge_each(&sizes);
+        let listed = self.charge_union(walk, charge, id)?;
+        let mut all = Vec::new();
+        for part in &parts {
+            all.extend_from_slice(self.set_members(part, id)?);
+        }
+        if d.lists_whole() {
+            self.sorted_together(&all, id)?;
+        }
+        let all = self.op(self.tree.set(all), id).map(CoreVal::Static)?;
+        let reducible = walk.reducible();
+        let listed = listed.filter(|_| reducible);
+        Ok(Some(Evaluated::bounded(all, listed).reducible(reducible)))
+    }
+
+    /// TLC's error for members it cannot sort. Sorting compares each two that end up next to each
+    /// other, so it fails in whatever order it goes where no order has TLC compare every such
+    /// pair. Members it may or may not sort, as it goes, are declined
+    pub(in crate::pipeline::specialize) fn sorted_together(
+        &mut self,
+        members: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let fails = |s: &mut Self| {
+            s.fail(
+                FaultCause::EvalError,
+                "Attempted to sort a set of values of different kinds".into(),
+                id,
+            )
+        };
+        // only model values compare with every kind, and they all come first
+        let mut kinds = members.iter().filter_map(sorts::kind_of_value);
+        let first = kinds.next();
+        if kinds.any(|kind| Some(kind) != first) {
+            return fails(self);
+        }
+        match self.tree.set(members.to_vec()) {
+            Ok(_) => return Ok(()),
+            Err(OpError::Decline(_) | OpError::Tlc(_)) => {}
+            Err(e @ OpError::Stop(_)) => return self.op(Err(e), id),
+        }
+        match self.sorting(members) {
+            Sorting::Passes => Ok(()),
+            Sorting::Fails => fails(self),
+            Sorting::Depends => unsupported(
+                DeclineRule::IncomparableOperands,
+                "sorting members of which TLC compares some pairs only",
+            ),
+        }
+    }
+
+    /// What sorting `members` does. An order in which TLC compares every two neighbours is the
+    /// only one the pairs it compares allow
+    fn sorting(&self, members: &[CanonValue]) -> Sorting {
+        if members.len() > SORTED_PAIRWISE {
+            return Sorting::Depends;
+        }
+        let mut each = true;
+        let mut before = vec![vec![]; members.len()];
+        for (i, x) in members.iter().enumerate() {
+            for (j, y) in members.iter().enumerate().skip(i + 1) {
+                match canon::compare_to(self.tree, x, y) {
+                    Ok(Ordering::Less) => before[j].push(i),
+                    Ok(Ordering::Greater) => before[i].push(j),
+                    Ok(Ordering::Equal) | Err(CheckError::Decline(_)) => return Sorting::Depends,
+                    Err(CheckError::Tlc(_)) => each = false,
+                }
+            }
+        }
+        if each {
+            return Sorting::Passes;
+        }
+        let mut left: Vec<usize> = (0..members.len()).collect();
+        while !left.is_empty() {
+            let free = |i: &usize| before[*i].iter().all(|j| !left.contains(j));
+            let mut next = left.iter().copied().filter(free);
+            match (next.next(), next.next()) {
+                (Some(_), Some(_)) => return Sorting::Fails,
+                (Some(only), None) => left.retain(|i| *i != only),
+                (None, _) => return Sorting::Depends,
+            }
+        }
+        Sorting::Depends
+    }
+
+    /// The values of `xs`, sets TLC lists whole once it has evaluated them all
+    pub(in crate::pipeline::specialize) fn listed_sets(
+        &mut self,
+        xs: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Vec<CoreVal>> {
+        let mut vs = Vec::with_capacity(xs.len());
+        for (i, x) in xs.iter().enumerate() {
+            let later_can_preempt = xs[i + 1..]
+                .iter()
+                .any(|y| self.facts.effects.at(y.id()).any() || self.may_raise_non_eval(y, st, 16));
+            let elem_d = match later_can_preempt {
+                true => Demand::Value,
+                false => Demand::Normalized,
+            };
+            vs.push(self.value_by(x, env, st, elem_d)?);
+        }
+        Ok(vs)
+    }
+
+    /// The set of `vs`, the values of `xs`, as TLC makes it where it compares them
+    pub(in crate::pipeline::specialize) fn set_of_sets(
+        &mut self,
+        xs: &'a [Expr],
+        vs: Vec<CoreVal>,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.members_compared(st, xs, &vs, env, id)?;
+        self.make_set(vs, id)
     }
 
     /// A lazy UNION can repeat both entire component sets and members within each one.
@@ -76,37 +269,28 @@ impl<'a> Spec<'a> {
         sets: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let walk = self.union_walk(sets, env, st);
         let (value, listed) = match v {
             CoreVal::Static(s) => {
-                let sizes = match s.node() {
-                    Node::Set(parts) => parts
-                        .iter()
-                        .map(|part| match part.node() {
-                            Node::Set(xs) => Some(xs.len() as u64),
-                            Node::Bool(_)
-                            | Node::Int(_)
-                            | Node::Str(_)
-                            | Node::Model(_)
-                            | Node::Seq(_)
-                            | Node::Rec(_)
-                            | Node::Fun(_) => None,
-                        })
-                        .collect::<Option<Vec<_>>>(),
-                    Node::Bool(_)
-                    | Node::Int(_)
-                    | Node::Str(_)
-                    | Node::Model(_)
-                    | Node::Seq(_)
-                    | Node::Rec(_)
-                    | Node::Fun(_) => None,
+                // a part that is no set is listed by nothing, so it has no members to charge
+                let parts = members(&s).unwrap_or_default();
+                let sizes: Vec<u64> = (parts.iter())
+                    .filter_map(|part| members(part).map(|xs| xs.len() as u64))
+                    .collect();
+                // TLC keeps a UNION lazily where a member is no set
+                let all_sets = members(&s).is_some() && sizes.len() == parts.len();
+                let raising = match all_sets || d.tests_empty() {
+                    true => self.raising,
+                    false => self.raising.entry(),
                 };
-                let charge = sizes.and_then(|sizes| walk.charge_each(&sizes));
+                let charge = walk.charge_each(&sizes);
                 let listed = self.charge_union(walk, charge, id)?;
                 let r = ops::big_union::<_, OpError>(self.tree, &s);
-                (CoreVal::Static(self.op(r, id)?), listed)
+                let all = self.raising(raising, |s| s.op(r, id))?;
+                (CoreVal::Static(all), listed)
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_))
                 if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
@@ -122,11 +306,38 @@ impl<'a> Spec<'a> {
             }
             v @ CoreVal::Dynamic(_, Sort::Dynamic) => {
                 let outer = self.listed_most(&v, id)?;
-                let all = self.on_arena(ArenaOp::Flatten, [v], id)?;
+                let shape = self.shape(&v);
+                let member = self.shapes.elem(shape);
+                let fails = d.tests_empty()
+                    || (self.holds_sets(shape) == Some(true)
+                        && self.holds_sets(member) == Some(true));
+                let all = match fails {
+                    true => self.on_arena(ArenaOp::Flatten, [v], id)?,
+                    false => self.on_arena_or_trap(ArenaOp::Flatten, [v], id)?,
+                };
                 let each = self.listed_most(&all, id)?;
                 let charge = outer.zip(each).and_then(|(n, m)| walk.charge(n, m));
                 let listed = self.charge_union(walk, charge, id)?;
                 (all, listed)
+            }
+            CoreVal::Dynamic(
+                _,
+                Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Symbol
+                | Sort::Model
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. },
+            ) if d.tests_empty() => {
+                return self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to enumerate UNION of a non-set".into(),
+                    id,
+                );
             }
             CoreVal::Dynamic(..) => {
                 return unsupported(

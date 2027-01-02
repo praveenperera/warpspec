@@ -313,6 +313,10 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 self.on_arena(ArenaOp::TupleLen, [key.clone()], id)?
             }
+            CoreVal::Dynamic(
+                _,
+                Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Symbol | Sort::Set(_),
+            ) => return self.fail(FaultCause::EvalError, wrong.into(), id),
             CoreVal::Dynamic(..) => {
                 return unsupported(DeclineRule::OperandSort, "a key of parts that is no tuple");
             }

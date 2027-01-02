@@ -254,7 +254,7 @@ impl Tree {
     /// TLC's equality on `a` and `b`: TLC's error where their kinds clash, declined where
     /// they are otherwise not proven comparable
     pub fn eq(&self, a: &CanonValue, b: &CanonValue) -> Result<bool, CheckError> {
-        Ok(ComparablePair::new(self, "check equality of", a, b)?.eq())
+        super::eq(self, a, b)
     }
 }
 

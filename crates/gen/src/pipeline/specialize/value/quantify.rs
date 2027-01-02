@@ -5,9 +5,10 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::super::env::Env;
-use super::super::sets::TupleWidth;
-use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::super::env::{Bound, Env, LazyArgument};
+use super::super::sets::{Arm, Asked, Choice, TupleWidth};
+use super::super::{Halt, R, Spec, St, Trial, members, sorts, static_bool, unsupported};
+use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
@@ -32,7 +33,31 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        let domains = self.bind_domains(binds, env, st, id)?;
+        let domains = match self.or_declined(|s| s.bind_domains(binds, env, st, id))? {
+            Some(domains) => domains,
+            None => {
+                if let Some((_, at)) = self.lone_member(binds, env, st)? {
+                    return self.truth(body, &at, st, "a quantifier's body");
+                }
+                let loose = match binds {
+                    [bind] => self.loose_members(&bind.set, env, st)?,
+                    _ => None,
+                };
+                let loose = match loose {
+                    Some(set) => self.listed_loosely(set, Asked::Each, id)?,
+                    None => None,
+                };
+                if let Some(xs) = loose {
+                    self.sorted_together(&xs, id)?;
+                    return self.scanned(xs.len(), !forall, id, |s, i| {
+                        let member = [xs[i].clone()];
+                        let benv = s.bind_context(binds, &member, env, id)?;
+                        s.truth(body, &benv, st, "a quantifier's body")
+                    });
+                }
+                self.bind_domains(binds, env, st, id)?
+            }
+        };
         let statics = self.unrolled(&domains);
         let known = domains.iter().filter_map(static_domain);
         // every domain is evaluated by now, and an empty one leaves no member to test, whatever
@@ -63,6 +88,36 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(acc)
+    }
+
+    /// The member of `{x}` and the frames that name it, where `binds` bind one name to it and it
+    /// has no value of its own, such as a function TLC keeps unbuilt. Nothing compares a lone
+    /// member, so the name stands for it as written
+    fn lone_member(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<(&'a Expr, Env<'a>)>> {
+        let [bind] = binds else {
+            return Ok(None);
+        };
+        let ExprKind::SetEnum(xs) = &bind.set.kind else {
+            return Ok(None);
+        };
+        let [x] = xs.as_slice() else {
+            return Ok(None);
+        };
+        if bind.tuple
+            || self.constructor(x, env).is_none()
+            || self.facts.effects.at(x.id()).any()
+            || self.or_declined(|s| s.value(x, env, st))?.is_some()
+        {
+            return Ok(None);
+        }
+        self.value_by(x, env, st, Demand::Evaluated)?;
+        let named = Bound::Lazy(LazyArgument::new(x, env, self.loops));
+        Ok(Some((x, self.push_env(env, vec![named]))))
     }
 
     /// The sets of `domains` where the members of every one are known at compile time and the
@@ -126,10 +181,18 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (d, e): (Demand, &'a Expr),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let binds = std::slice::from_ref(b);
+        if let Some((member, at)) = self.lone_member(binds, env, st)? {
+            let holds = self.truth(body, &at, st, "a CHOOSE predicate")?;
+            return self.cond(
+                holds,
+                |s| s.value_by(member, env, st, d),
+                |s| s.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id),
+            );
+        }
         if let Some(chosen) = self.uniform_choice(b, body, env, st)? {
             return Ok(CoreVal::Static(chosen));
         }
@@ -142,9 +205,9 @@ impl<'a> Spec<'a> {
             self.check_listed(rows.len() as u64, id)?;
             CoreVal::Static(self.op(self.tree.set(rows), id)?)
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
-            self.func_set(d, r, Some(b.set.id()), env, st, true)?
+            self.func_set([d, r], Some(b.set.id()), env, st, (Demand::Listed, true))?
         } else {
-            self.value(&b.set, env, st)?
+            self.domain_set(&b.set, env, st, Demand::Sorted, id)?
         };
         let sets = [self.enumerable(domain, id)?];
         let Some(statics) = all_static(&sets) else {
@@ -218,9 +281,133 @@ impl<'a> Spec<'a> {
         p: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         e: &'a Expr,
     ) -> R<CoreVal> {
-        let computed = self.form(st, &b.set, env).reduces() == Some(true);
-        self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, e))
+        let id = Some(e.id());
+        let class = self.value_class(st, &b.set, env);
+        if d.is_evaluated() && self.never_at_once(&b.set, env, st)? {
+            self.value_by(&b.set, env, st, Demand::Evaluated)?;
+            return self.discarded_set(id);
+        }
+        if d.is_evaluated()
+            && let Some(choice) = self.evaluated_choice(&b.set, env, st)?
+        {
+            self.binds_tuples(st, std::slice::from_ref(b), env)?;
+            return self.filter_of_choice((b, p), env, &choice, st, e);
+        }
+        self.binds_tuples(st, std::slice::from_ref(b), env)?;
+        let d = self.opened((&b.set, env), st, d, id)?;
+        let base = |s: &mut Self| s.domain_set(&b.set, env, st, d.of_walked(), id);
+        let set = match self.or_declined(base)? {
+            Some(set) => set,
+            None => match self.loose_filter(b, p, env, st, d, id)? {
+                Some(kept) => return Ok(kept),
+                None => base(self)?,
+            },
+        };
+        let computed = class.class.reduces() == Some(true)
+            || (d.tests_empty()
+                && matches!(&set, CoreVal::Static(c) if members(c).is_some_and(|xs| xs.len() <= 1)));
+        self.order_free(computed, id, |s| s.filter_with(b, set, p, env, st, e))
+    }
+
+    /// `{b : p}` over the set `choice` gives, which TLC tests where it lists that set at once and
+    /// keeps where it does not
+    fn filter_of_choice(
+        &mut self,
+        (b, p): (&'a Bind, &'a Expr),
+        env: &Env<'a>,
+        choice: &Choice<'a>,
+        st: &St,
+        e: &'a Expr,
+    ) -> R<CoreVal> {
+        let id = Some(e.id());
+        let filter = |s: &mut Self, set: &'a Expr| {
+            if s.never_at_once(set, &choice.env, st)? {
+                s.value_by(set, &choice.env, st, Demand::Evaluated)?;
+                return s.discarded_set(id);
+            }
+            let listed = s.value_class(st, set, &choice.env).class.reduces() == Some(true);
+            let set = s.domain_set(set, &choice.env, st, Demand::Evaluated, id)?;
+            s.order_free(listed, id, |s| s.filter_with(b, set, p, env, st, e))
+        };
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.cond(
+                    test,
+                    |s| filter(s, set),
+                    |s| s.filter_of_choice((b, p), env, &rest, st, e),
+                )
+            }
+            Arm::Other(set) => filter(self, set),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    /// `{b : p}` where no one value holds the members of its base together and the model tells
+    /// which of them `p` keeps. TLC tests every member, so one whose test fails is its error in
+    /// any order
+    fn loose_filter(
+        &mut self,
+        b: &'a Bind,
+        p: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        // TLC keeps a filter over a set it keeps, and then tests no member before it is listed
+        let whole =
+            d.lists_whole() || self.value_class(st, &b.set, env).class.reduces() == Some(true);
+        if !whole && !d.tests_empty() {
+            return Ok(None);
+        }
+        let Some(base) = self.loose_members(&b.set, env, st)? else {
+            return Ok(None);
+        };
+        let asked = match whole && !self.may_raise_non_eval(p, st, 16) {
+            true => Asked::Each,
+            false => Asked::First,
+        };
+        let Some(xs) = self.listed_loosely(base, asked, id)? else {
+            return Ok(None);
+        };
+        let keeps = |s: &mut Self, x: &CanonValue| -> R<CoreVal> {
+            let env = s.bind_context(std::slice::from_ref(b), std::slice::from_ref(x), env, id)?;
+            s.truth(p, &env, st, "a set filter's predicate")
+        };
+        let kept = self.probe(|s| {
+            let mut kept = Vec::with_capacity(xs.len());
+            for x in &xs {
+                let Some(keep) = static_bool(&keeps(s, x)?) else {
+                    return Ok(Trial::Proof(None));
+                };
+                if keep {
+                    kept.push(x.clone());
+                }
+            }
+            Ok(Trial::Proof(Some(kept)))
+        });
+        match kept {
+            Ok(Some(kept)) => {
+                if d.lists_whole() {
+                    self.sorted_together(&kept, id)?;
+                }
+                self.op(self.tree.set(kept), id)
+                    .map(|set| Some(CoreVal::Static(set)))
+            }
+            Ok(None) | Err(Halt::Decline(_)) => Ok(None),
+            Err(Halt::Fails(_)) => {
+                // only the first member TLC keeps is sure to be asked for
+                self.scanned(xs.len(), !whole, id, |s, i| {
+                    let keep = keeps(s, &xs[i])?;
+                    Ok(if whole { s.bool(true) } else { keep })
+                })?;
+                Ok(None)
+            }
+            Err(h @ Halt::Halted(_)) => Err(h),
+        }
     }
 }

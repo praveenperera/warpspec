@@ -11,9 +11,12 @@ use super::super::env::{Bound, Env, lookup};
 use super::super::sets::TupleWidth;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
-use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
+use super::super::{
+    Halt, Mode, R, Spec, St, members, model_member, sorts, static_int, unsupported,
+};
 use super::build::{all_static, module_set};
-use crate::pipeline::analysis::{FuncKind, GraphKeys};
+use super::{Demand, is_always_set};
+use crate::pipeline::analysis::{FuncKind, GraphKeys, LazyForm, SetClass};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
@@ -93,12 +96,13 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
     ) -> R<Comparison> {
         if module_set(e) {
             self.set_val(e, env, st)?;
             return Ok(Comparison::ModuleSet);
         }
-        let value = self.value(e, env, st)?;
+        let value = self.value_by(e, env, st, d)?;
         if self.may_be_unlisted(st, e, env, &value) {
             return unsupported(DeclineRule::LazyValue, "a comparison with an unlisted set");
         }
@@ -144,7 +148,7 @@ impl<'a> Spec<'a> {
             recursive,
             binds
                 .iter()
-                .map(|b| self.form(st, &b.set, env).reduces() == Some(true)),
+                .map(|b| self.value_class(st, &b.set, env).always_reduces()),
         )
     }
 
@@ -158,11 +162,14 @@ impl<'a> Spec<'a> {
         if c.recursive || target == FunctionTarget::KeepLazy {
             return Ok(false);
         }
-        let reduces = |b: &Bind| self.form(st, &b.set, &c.env).reduces();
-        if c.binds.iter().any(|b| reduces(b) == Some(false)) {
+        let class = |b: &Bind| self.value_class(st, &b.set, &c.env);
+        if c.binds
+            .iter()
+            .any(|b| class(b).class.reduces() == Some(false))
+        {
             return Ok(false);
         }
-        if c.binds.iter().any(|b| reduces(b).is_none()) {
+        if c.binds.iter().any(|b| !class(b).always_reduces()) {
             return unsupported(
                 DeclineRule::LazyValue,
                 "an initial predicate applying a function over a set TLC may not list",
@@ -195,37 +202,390 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         if module_set(b) && !module_set(a) {
             let x = self.value(a, env, st)?;
-            let item = self.comparison_value(b, env, st)?;
+            let item = self.comparison_value(b, env, st, Demand::Value)?;
             return self.compare_value(x, item, id);
         }
         if let Some(bases) = self.power_bases([a, b], env, st) {
             return self.equal_powersets(bases, st, id);
         }
+        if let (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) = (&a.kind, &b.kind)
+            && let Some(equal) = self.equal_tuples([xs, ys], env, st, id)?
+        {
+            return Ok(equal);
+        }
+        self.held_entries([a, b], env, st)?;
+        let same_kind = may_skip_listing_eq(self.form(st, a, env), self.form(st, b, env));
+        let eq_demand = match same_kind {
+            true => Demand::SameKind,
+            false => Demand::Normalized,
+        };
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
-        let (x, y) = if let Some(c) = self.unbuilt(a, env, st) {
+        let (x, y) = if let Some(c) = self.unbuilt(a, env, st)
+            && !self.built_on_sets(&c, st)
+        {
             self.forced_operands(&c, b, env, st, id)?
         } else {
-            let x = self.value(a, env, st)?;
-            if sorts::of(&x) == Sort::Model
-                && model_member(&x, self.types.typed()) == Some(false)
-                && let Some(c) = self.unbuilt(b, env, st)
+            let quiet = !self.facts.effects.at(b.id()).any();
+            let x = if quiet && !self.may_raise_non_eval(b, st, 16) {
+                self.value_by(a, env, st, eq_demand)?
+            } else if let Some(x) = self.or_declined(|s| s.value(a, env, st))? {
+                x
+            } else if quiet
+                && (self.value_class(st, a, env).class.reduces() == Some(false)
+                    || self.constructor(a, env).is_some())
             {
-                self.bind_sets(c.binds, &c.env, st, id)?;
-                return Ok(self.bool(false));
+                for operand in [a, b] {
+                    self.value_by(operand, env, st, Demand::Evaluated)?;
+                }
+                self.value_by(a, env, st, eq_demand)?
+            } else {
+                self.value(a, env, st)?
+            };
+            if sorts::of(&x) == Sort::Model && model_member(&x, self.types.typed()) == Some(false) {
+                if let Some(c) = self.unbuilt(b, env, st)
+                    && self.surely_unbuilt(&c, st)?
+                {
+                    return Ok(self.bool(false));
+                }
+                if is_always_set(b) {
+                    self.value_by(b, env, st, Demand::Evaluated)?;
+                    return Ok(self.bool(false));
+                }
             }
-            (x, self.value(b, env, st)?)
+            let x_shape = self.shape(&x);
+            let x_is_set = self.holds_sets(x_shape) == Some(true);
+            if is_always_set(b) && !x_is_set && disjoint_value_class(&sorts::of(&x)).is_some() {
+                self.value_by(b, env, st, Demand::Evaluated)?;
+                return self.fail(
+                    FaultCause::EvalError,
+                    format!(
+                        "Attempted to check equality of incompatible values ({:?} and a set)",
+                        sorts::of(&x)
+                    ),
+                    id,
+                );
+            }
+            if x_is_set && self.constructor(b, env).is_some() && self.quiet(b, st) {
+                self.value_by(b, env, st, Demand::Evaluated)?;
+                return self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check equality of a set and a function".into(),
+                    id,
+                );
+            }
+            // a model value is unequal to anything, whatever listing it would raise
+            let b_demand = match x_is_set || !may_be_model(&x) {
+                true => eq_demand,
+                false => Demand::Value,
+            };
+            (x, self.value_by(b, env, st, b_demand)?)
         };
+        // TLC lists both sets, unless it holds them in one lazy form, and compares their sizes
+        // before any member
+        if !same_kind && let Some(same_size) = self.same_size([&x, &y], id)? {
+            return self.short(true, same_size, |s| {
+                match s.first_difference([a, b], [&x, &y], env, st, id)? {
+                    Some(equal) => Ok(equal),
+                    None => s.equal_values([a, b], [x, y], env, st, id),
+                }
+            });
+        }
         self.equal_values([a, b], [x, y], env, st, id)
     }
 
-    /// The function constructor `e` stands for, where TLC still holds it unbuilt
+    /// Whether the tuples of `xs` and of `ys` are equal, where one has an item with no value of
+    /// its own, such as a function TLC keeps unbuilt. TLC evaluates every item, compares the
+    /// lengths and then the items in order up to two unequal ones
+    fn equal_tuples(
+        &mut self,
+        [xs, ys]: [&'a [Expr]; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let items = || xs.iter().chain(ys);
+        if !items().any(|x| self.constructor(x, env).is_some())
+            || !items().all(|x| self.quiet(x, st))
+        {
+            return Ok(None);
+        }
+        let mut held = false;
+        for x in items() {
+            held |= self.or_declined(|s| s.value(x, env, st))?.is_none();
+        }
+        if !held {
+            return Ok(None);
+        }
+        for x in items() {
+            self.value_by(x, env, st, Demand::Evaluated)?;
+        }
+        let mut equal = self.bool(xs.len() == ys.len());
+        for (x, y) in xs.iter().zip(ys) {
+            equal = self.short(true, equal, |s| s.equal([x, y], env, st, id))?;
+        }
+        Ok(Some(equal))
+    }
+
+    /// Converts the first entry of `a`, where it is a function over the domain of the function `b`
+    /// and that entry is a function with no value of its own. TLC builds the outer functions, which
+    /// converts no entry, and fails as it compares the first two
+    fn held_entries(&mut self, [a, b]: [&'a Expr; 2], env: &Env<'a>, st: &St) -> R<()> {
+        if !self.quiet(a, st) || !self.quiet(b, st) {
+            return Ok(());
+        }
+        let (Some(f), Some(g)) = (self.constructor(a, env), self.constructor(b, env)) else {
+            return Ok(());
+        };
+        for (x, c) in [(a, &f), (b, &g)] {
+            if self.held_unbuilt(c.binds, &c.env, st)?
+                && self.or_declined(|s| s.value(x, env, st))?.is_none()
+            {
+                for operand in [a, b] {
+                    self.value_by(operand, env, st, Demand::Evaluated)?;
+                }
+                self.value_by(x, env, st, Demand::Normalized)?;
+            }
+        }
+        let ([over], [also]) = (f.binds, g.binds) else {
+            return Ok(());
+        };
+        if over.tuple || also.tuple || !self.built_on_sets(&f, st) || !self.built_on_sets(&g, st) {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        for (set, env) in [(&over.set, &f.env), (&also.set, &g.env)] {
+            match self.or_declined(|s| s.value(set, env, st))? {
+                Some(CoreVal::Static(keys_of)) => keys.push(keys_of),
+                Some(CoreVal::Dynamic(..)) | None => return Ok(()),
+            }
+        }
+        let Some(key) = members(&keys[0]).and_then(|xs| xs.first().cloned()) else {
+            return Ok(());
+        };
+        if keys[0] != keys[1] {
+            return Ok(());
+        }
+        let [f_env, g_env] = [&f, &g]
+            .map(|c| self.push_env(&c.env, vec![Bound::value(CoreVal::Static(key.clone()))]));
+        if self.constructor(f.body, &f_env).is_none()
+            || self.or_declined(|s| s.value(f.body, &f_env, st))?.is_some()
+        {
+            return Ok(());
+        }
+        for (body, env) in [(f.body, &f_env), (g.body, &g_env)] {
+            self.value_by(body, env, st, Demand::Evaluated)?;
+        }
+        self.value_by(f.body, &f_env, st, Demand::Normalized)?;
+        Ok(())
+    }
+
+    /// Whether two sets have as many members, where comparing those may fail
+    fn same_size(&mut self, sets: [&CoreVal; 2], id: Option<ExprId>) -> R<Option<CoreVal>> {
+        let fixed = sets.iter().all(|v| matches!(v, CoreVal::Static(_)));
+        let [a, b] = sets.map(sorts::of);
+        if !fixed && (!self.has_arena() || comparable(&a, &b, self.types)) {
+            return Ok(None);
+        }
+        for set in sets {
+            let shape = self.shape(set);
+            if self.holds_sets(shape) != Some(true) {
+                return Ok(None);
+            }
+        }
+        let [x, y] = sets;
+        let (x, y) = (self.set_count(x, id)?, self.set_count(y, id)?);
+        self.eq(x, y, id).map(Some)
+    }
+
+    /// What the first members two known sets of one size do not share settle. Where they are a
+    /// tuple and a function, the value core does not know which of them is a `TupleValue`
+    fn first_difference(
+        &mut self,
+        [a, b]: [&'a Expr; 2],
+        sets: [&CoreVal; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let [CoreVal::Static(x), CoreVal::Static(y)] = sets else {
+            return Ok(None);
+        };
+        let (Some(xs), Some(ys)) = (members(x), members(y)) else {
+            return Ok(None);
+        };
+        if let Ok(equal) = self.tree.eq(x, y) {
+            return Ok(Some(self.bool(equal)));
+        }
+        let Some((x, y)) = xs.iter().zip(ys.iter()).find(|(x, y)| x != y) else {
+            return Ok(None);
+        };
+        let kinds = [a, b].map(|set| self.member_func_kind(st, set, env));
+        self.tuple_is_function(kinds, [x, y], id)
+    }
+
+    /// Whether a `TupleValue` equals the function on other keys that TLC compares it with. Of
+    /// one size, TLC walks the keys up to the first that is no such index, and fails on one
+    /// that is no integer
+    fn tuple_is_function(
+        &mut self,
+        [a, b]: [FuncKind; 2],
+        [x, y]: [&CanonValue; 2],
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let (tuple, elements, graph) = match (x.node(), y.node()) {
+            (Node::Seq(elements), Node::Fun(graph)) => (a, elements, graph),
+            (Node::Fun(graph), Node::Seq(elements)) => (b, elements, graph),
+            _ => return Ok(None),
+        };
+        if tuple != FuncKind::Tuple {
+            return Ok(None);
+        }
+        if elements.len() != graph.len() {
+            return Ok(Some(self.bool(false)));
+        }
+        for (i, (key, _)) in (1..).zip(graph.iter()) {
+            match key.node() {
+                Node::Int(n) if n == i => {}
+                Node::Int(_) => return Ok(Some(self.bool(false))),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        format!("Attempted to compare an integer with non-integer: {key}"),
+                        id,
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether evaluating `e` shows nothing and raises at most an evaluation error, the class of
+    /// what listing or converting another operand raises, so that one may come first
+    pub(in crate::pipeline::specialize) fn quiet(&self, e: &'a Expr, st: &St) -> bool {
+        !self.facts.effects.at(e.id()).any() && !self.may_raise_non_eval(e, st, 16)
+    }
+
+    /// Whether evaluating `e` in `st` could raise a fault other than `EvalError`
+    /// (`ModuleError`, `AssertFalse`, or `UndefinedIdent`), which would preempt a left-operand
+    /// set-listing `EvalError` in `a = b` or an earlier element in `UNION { ... }`
+    pub(in crate::pipeline::specialize) fn may_raise_non_eval(
+        &self,
+        e: &'a Expr,
+        st: &St,
+        depth: usize,
+    ) -> bool {
+        let rec = |x: &'a Expr| self.may_raise_non_eval(x, st, depth);
+        match &e.kind {
+            ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Local(_) => false,
+            ExprKind::Var(_) => !matches!(
+                st.mode,
+                Mode::State
+                    | Mode::Next
+                    | Mode::Witness
+                    | Mode::View
+                    | Mode::Step
+                    | Mode::Atom
+                    | Mode::Edge
+            ),
+            ExprKind::SetEnum(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Product(xs)
+            | ExprKind::And(xs)
+            | ExprKind::Or(xs) => xs.iter().any(rec),
+            ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter().any(|(_, x)| rec(x)),
+            ExprKind::Not(x) | ExprKind::Label(x) | ExprKind::Field(x, _) => rec(x),
+            ExprKind::Implies(a, b)
+            | ExprKind::Equiv(a, b)
+            | ExprKind::Eq(a, b)
+            | ExprKind::Neq(a, b)
+            | ExprKind::In(a, b)
+            | ExprKind::NotIn(a, b)
+            | ExprKind::FuncSet(a, b) => rec(a) || rec(b),
+            ExprKind::If(c, a, b) => rec(c) || rec(a) || rec(b),
+            ExprKind::Case(arms, other) => {
+                arms.iter().any(|(p, x)| rec(p) || rec(x)) || other.as_deref().is_some_and(rec)
+            }
+            ExprKind::SetFilter(b, p) | ExprKind::Choose(b, p) => rec(&b.set) || rec(p),
+            ExprKind::Let(group, body) => group.defs.iter().any(|d| rec(&d.body)) || rec(body),
+            ExprKind::SetMap(body, binds)
+            | ExprKind::Quant(_, binds, body)
+            | ExprKind::FuncCons(binds, body) => binds.iter().any(|b| rec(&b.set)) || rec(body),
+            ExprKind::Builtin(b, args) => {
+                let listed = matches!(
+                    b,
+                    BuiltinId::Boolean
+                        | BuiltinId::Union
+                        | BuiltinId::Intersect
+                        | BuiltinId::SetMinus
+                        | BuiltinId::BigUnion
+                        | BuiltinId::Subset
+                        | BuiltinId::Subseteq
+                        | BuiltinId::Range
+                        | BuiltinId::Domain
+                        | BuiltinId::Cardinality
+                        | BuiltinId::IsFiniteSet
+                        | BuiltinId::TlcEval
+                        | BuiltinId::ColonGt
+                        | BuiltinId::AtAt
+                        | BuiltinId::Nat
+                        | BuiltinId::IntSet
+                        | BuiltinId::Strings
+                        | BuiltinId::Seq
+                );
+                !listed || args.iter().any(rec)
+            }
+            ExprKind::Call(id, args) => {
+                let op = &self.input.program.ops[*id];
+                let constant = args.is_empty() && depth > 0 && op.params.is_empty() && !op.rec_fn;
+                !constant || self.may_raise_non_eval(&op.body, st, depth - 1)
+            }
+            ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Prime(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::CallLocal(..)
+            | ExprKind::Lambda(_)
+            | ExprKind::OpRef(_)
+            | ExprKind::Except(..)
+            | ExprKind::App(..)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Temporal(..) => true,
+        }
+    }
+
+    /// The function constructor `e` stands for, where TLC may still hold it unbuilt
     pub(super) fn unbuilt(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> Option<Lambda<'a>> {
         self.constructor(e, env).filter(|c| {
             !self
                 .construction(c.recursive, c.binds, &c.env, st)
                 .builds(self.target)
         })
+    }
+
+    /// Whether TLC holds `c` unbuilt whatever its domains hold, and evaluates no entry of it. They
+    /// are evaluated here where it does
+    fn surely_unbuilt(&mut self, c: &Lambda<'a>, st: &St) -> R<bool> {
+        if self.held_unbuilt(c.binds, &c.env, st)? {
+            return Ok(true);
+        }
+        let lazy = |b: &Bind| self.form(st, &b.set, &c.env).reduces() == Some(false);
+        if !c.recursive && self.target == FunctionTarget::Reduce && !c.binds.iter().any(lazy) {
+            return Ok(false);
+        }
+        self.bind_sets(c.binds, &c.env, st, Demand::Value, None)?;
+        Ok(true)
     }
 
     fn equal_powersets(
@@ -240,6 +600,12 @@ impl<'a> Spec<'a> {
         self.eq(x, y, id)
     }
 
+    /// Whether TLC builds `c` at once where each of its domains is a set
+    fn built_on_sets(&self, c: &Lambda<'a>, st: &St) -> bool {
+        let reduced = |b: &Bind| self.form(st, &b.set, &c.env).reduces() == Some(true);
+        Constructor::of(c.recursive, c.binds.iter().map(reduced)).builds(self.target)
+    }
+
     /// The function `c`, built once the other operand `b` is evaluated, and that operand
     fn forced_operands(
         &mut self,
@@ -249,7 +615,11 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<(CoreVal, CoreVal)> {
-        let sets = self.bind_sets(c.binds, &c.env, st, id)?;
+        let walked = match self.quiet(b, st) {
+            true => Demand::Listed,
+            false => Demand::Value,
+        };
+        let sets = self.bind_sets(c.binds, &c.env, st, walked, id)?;
         let y = self.value(b, env, st)?;
         if !sorts::of(&y).is_function() {
             return unsupported(
@@ -296,6 +666,12 @@ impl<'a> Spec<'a> {
                         );
                     }
                 },
+            }
+        }
+        if let [CoreVal::Static(x), CoreVal::Static(y)] = [&x, &y] {
+            let kinds = [a, b].map(|e| self.func_kind(st, e, env));
+            if let Some(equal) = self.tuple_is_function(kinds, [x, y], id)? {
+                return Ok(equal);
             }
         }
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
@@ -470,10 +846,26 @@ impl<'a> Spec<'a> {
             return self.on_arena(ArenaOp::In, [x, set], id);
         }
         if !matches!(ss, Sort::Set(_)) {
-            return unsupported(
-                DeclineRule::OperandSort,
-                "membership in a value whose sort is no set",
-            );
+            return match ss {
+                Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Symbol
+                | Sort::Model
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. } => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to test membership in a value that is not a set".into(),
+                    id,
+                ),
+                Sort::Bottom | Sort::Dynamic | Sort::Set(_) => unsupported(
+                    DeclineRule::OperandSort,
+                    "membership in a value whose sort is no set",
+                ),
+            };
         }
         if !comparable(&sorts::of(&x), &sorts::elem(&ss), self.types) {
             return mixed(
@@ -491,8 +883,21 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let r = ops::is_subseteq::<_, OpError>(self.tree, x, y);
-            let r = self.op(r, id)?;
+            let r = match ops::is_subseteq::<_, OpError>(self.tree, x, y) {
+                // TLC walks `a` in order up to its first member outside `b`, and only fails
+                // on one it cannot compare before that
+                Err(OpError::Decline(_)) if self.raising != super::super::Raising::Unordered => {
+                    let mut inside = true;
+                    for member in self.set_members(x, id)? {
+                        inside = self.op(ops::mem::<_, OpError>(self.tree, member, y), id)?;
+                        if !inside {
+                            break;
+                        }
+                    }
+                    inside
+                }
+                r => self.op(r, id)?,
+            };
             return Ok(self.bool(r));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
@@ -654,6 +1059,52 @@ impl<'a> Spec<'a> {
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone
     pub(super) fn keyed_alike(&self, k: &CoreVal, dom: &Sort) -> bool {
         comparable(&sorts::of(k), dom, self.types)
+    }
+}
+
+/// Whether `a = b` could match one of TLC's structural same-kind shortcuts
+/// (`SubsetValue`, `SetOfFcnsValue`, `SetOfRcdsValue`, `SetOfTuplesValue`), where a nested
+/// `SUBSET V` is compared structurally without listing `V`
+fn may_skip_listing_eq(a: SetClass, b: SetClass) -> bool {
+    let structural = |c: SetClass| match c {
+        SetClass::Lazy(LazyForm::Subset | LazyForm::Product) => Some(c),
+        SetClass::Unknown => None,
+        SetClass::Enumerated
+        | SetClass::Interval
+        | SetClass::Reduced
+        | SetClass::Lazy(
+            LazyForm::Union
+            | LazyForm::BigUnion
+            | LazyForm::Intersect
+            | LazyForm::Difference
+            | LazyForm::Filter
+            | LazyForm::Infinite,
+        ) => Some(SetClass::Enumerated),
+    };
+    match (structural(a), structural(b)) {
+        (Some(SetClass::Enumerated), _) | (_, Some(SetClass::Enumerated)) => false,
+        (Some(x), Some(y)) => x == y,
+        (None, _) | (_, None) => true,
+    }
+}
+
+/// Whether a value of sort `s` may be a model value
+pub(in crate::pipeline::specialize) fn may_be_model(v: &CoreVal) -> bool {
+    let sort = match v {
+        CoreVal::Static(c) => return matches!(c.node(), Node::Model(_)),
+        CoreVal::Dynamic(_, sort) => sort,
+    };
+    match sort {
+        Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom => true,
+        Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Set(_)
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => false,
     }
 }
 

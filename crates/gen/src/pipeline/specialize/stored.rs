@@ -656,6 +656,7 @@ impl Spec<'_> {
             | ArenaOp::In
             | ArenaOp::SubsetEq
             | ArenaOp::IsEmptySet
+            | ArenaOp::IsSet
             | ArenaOp::InNatSeq
             | ArenaOp::ProductArity(_)
             | ArenaOp::RecordKey

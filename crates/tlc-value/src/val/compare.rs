@@ -7,7 +7,9 @@ use warpspec_value::error::R;
 use warpspec_value::kind::LIST_LIMIT;
 
 use super::budget::Budget;
-use super::classify::{definitely_non_enumerable, is_set_enum, is_unlisted, is_user_value};
+use super::classify::{
+    definitely_non_enumerable, is_empty, is_set_enum, is_user_value, tlc_enumerable,
+};
 use super::closure::LazyFunId;
 use super::convert::materialize;
 use super::graph::IntervalCheck;
@@ -496,19 +498,6 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
         let mb = budget.lazy_eval()?.filter_materialize(id)?;
         return Ok(eq(a, &mb, budget)?);
     }
-    // a computed empty domain also gives the singleton empty function, even
-    // when the static test cannot rule out a non-enumerable range
-    let unlisted = |v: &Value| -> R<bool> {
-        let Value::Lazy(l) = v else { return Ok(false) };
-        if !is_unlisted(l) {
-            return Ok(false);
-        }
-        if let Lazy::FunSet(d, _) = &**l {
-            return Ok(!tlc_is_empty(d, budget)?);
-        }
-        Ok(true)
-    };
-    let cannot_list = unlisted(a)? || unlisted(b)?;
     match (a, b) {
         (Value::Lazy(x), Value::Lazy(y)) if is_user_value(a) && is_user_value(b) => {
             match (&**x, &**y) {
@@ -524,8 +513,13 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
                 ))),
             }
         }
+        // `UserValue.compareTo` refuses every set that is not one, without listing it
+        (a, b) if is_user_value(a) && !is_user_value(b) => raise(non_overridden(a, b, budget)?),
         // TLC lists the left set, then fails to list the other
-        (a, b) if is_user_value(b) && !unlisted(a)? => {
+        (a, b) if is_user_value(b) => {
+            if is_user_unlisted(a, budget)? {
+                return raise(unlisted_eq(a, b));
+            }
             let a = match a {
                 Value::Lazy(_) if !is_set_enum(a) => &Value::Set(a.to_set_enum(budget)?),
                 _ => a,
@@ -536,16 +530,115 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
                 crate::formats::ppr(&b.to_tla_string(budget)?)
             )))
         }
-        // `UserValue.compareTo` refuses every set that is not one, without listing it
-        (a, b) if is_user_value(a) && !is_user_value(b) => raise(non_overridden(a, b, budget)?),
-        _ if cannot_list => raise(unlisted_eq(a, b)),
         _ => {
-            let (x, y) = (a.to_set_enum(budget)?, b.to_set_enum(budget)?);
+            // TLC compares sets of different kinds by listing `a` first, then `b`.
+            // Only sets non-enumerable due to an infinite `UserValue` stay unsettled;
+            // sets over non-sets fail listing with TLC's own evaluation error.
+            if is_user_unlisted(a, budget)? {
+                return raise(unlisted_eq(a, b));
+            }
+            let x = a.to_set_enum(budget)?;
+            if is_user_unlisted(b, budget)? {
+                return raise(unlisted_eq(a, b));
+            }
+            let y = b.to_set_enum(budget)?;
             // TLC dispatches `a.equals(b)` on `a`, calling `convertAndCache()` only on `a`
             // and `toSetEnum()` (which does not cache) on `b`
             budget.convert(a);
             Ok(eq(&Value::Set(x), &Value::Set(y), budget)?)
         }
+    }
+}
+
+/// Whether `v` is non-enumerable specifically because of an infinite `UserValue` (`Nat`, `Int`,
+/// `STRING`, `Seq(S)`, or `ANY`), rather than a non-set operand
+fn is_user_unlisted(v: &Value, budget: Budget<'_>) -> R<bool> {
+    let Value::Lazy(l) = v else { return Ok(false) };
+    match &**l {
+        Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(true),
+        Lazy::Perms(_)
+        | Lazy::Interval(..)
+        | Lazy::Unreduced(..)
+        | Lazy::Held(..)
+        | Lazy::FailedFilter(..) => Ok(false),
+        Lazy::Subset(s) | Lazy::Diff(s, _) => is_user_unlisted(s, budget),
+        Lazy::Filter(id) => {
+            let base = budget.lazy_eval()?.filter_base(*id)?;
+            is_user_unlisted(&base, budget)
+        }
+        Lazy::FunSet(d, r) => {
+            if is_user_unlisted(d, budget)? {
+                return Ok(!is_empty(r));
+            }
+            if is_user_unlisted(r, budget)? {
+                return Ok(!tlc_is_empty(d, budget)?);
+            }
+            Ok(false)
+        }
+        Lazy::RecSet(fs) => {
+            if fs.iter().any(|(_, s)| is_empty(s)) {
+                return Ok(false);
+            }
+            for (_, s) in fs {
+                if is_user_unlisted(s, budget)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Lazy::Product(ss) => {
+            if ss.iter().any(is_empty) {
+                return Ok(false);
+            }
+            for s in ss {
+                if is_user_unlisted(s, budget)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Lazy::Cup(a, b, _) => Ok(is_user_unlisted(a, budget)? || is_user_unlisted(b, budget)?),
+        Lazy::Cap(a, b) => {
+            if tlc_enumerable(a) {
+                is_user_unlisted(a, budget)
+            } else if tlc_enumerable(b) {
+                is_user_unlisted(b, budget)
+            } else {
+                Ok(is_user_unlisted(a, budget)? || is_user_unlisted(b, budget)?)
+            }
+        }
+        Lazy::Union(s) => union_user_unlisted(s, budget),
+    }
+}
+
+fn union_user_unlisted(s: &Value, budget: Budget<'_>) -> R<bool> {
+    if is_user_unlisted(s, budget)? {
+        return Ok(true);
+    }
+    match s {
+        Value::Set(xs) => {
+            for m in xs.iter() {
+                if is_user_unlisted(m, budget)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
+                for m in xs.iter() {
+                    if is_user_unlisted(m, budget)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Lazy::Cup(a, b, _) => {
+                Ok(union_user_unlisted(a, budget)? || union_user_unlisted(b, budget)?)
+            }
+            _ => Ok(false),
+        },
+        _ => Ok(false),
     }
 }
 

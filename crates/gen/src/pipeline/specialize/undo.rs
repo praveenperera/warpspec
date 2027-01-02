@@ -33,10 +33,11 @@ pub(super) struct SpecMark {
 }
 
 /// A proof describes a walk that will run separately. A folded result
-/// replaces the walk, so its argument reads still count
+/// replaces the walk, so its argument reads still count. A kept walk is the evaluation itself
 pub(super) enum Trial<T> {
     Proof(T),
     Folded(T),
+    Kept(T),
 }
 
 impl<'a> Spec<'a> {
@@ -61,9 +62,11 @@ impl<'a> Spec<'a> {
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         self.open();
         let r = f(self);
-        self.names.truncate(names);
-        self.levels.truncate(levels);
-        self.entries = entries;
+        if !matches!(r, Ok(Trial::Kept(_))) {
+            self.names.truncate(names);
+            self.levels.truncate(levels);
+            self.entries = entries;
+        }
         match r {
             Ok(Trial::Folded(value)) => {
                 self.discard_code(mark);
@@ -73,10 +76,28 @@ impl<'a> Spec<'a> {
                 self.forget(mark);
                 Ok(value)
             }
+            Ok(Trial::Kept(value)) => {
+                self.keep(mark);
+                self.merge_scope();
+                Ok(value)
+            }
             Err(h) => {
                 self.forget(mark);
                 Err(h)
             }
+        }
+    }
+
+    /// What `f` gives, none where it declines, with its code taken back so that the caller can do
+    /// the same another way. A caller that has none runs `f` again: what TLC checks before the
+    /// point that declines must still come before it
+    pub(super) fn or_declined<T>(&mut self, f: impl Fn(&mut Self) -> R<T>) -> R<Option<T>> {
+        match self.probe(|s| f(s).map(Trial::Kept)) {
+            Ok(v) => Ok(Some(v)),
+            Err(Halt::Decline(_)) => Ok(None),
+            // the trial took its fault sites back with it
+            Err(Halt::Fails(_)) => f(self).map(Some),
+            Err(h @ Halt::Halted(_)) => Err(h),
         }
     }
 

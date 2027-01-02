@@ -393,20 +393,18 @@ impl<'a> Spec<'a> {
         Ok(kept)
     }
 
-    /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
-    /// time: every member's predicate evaluated in order
-    pub(in crate::pipeline::specialize) fn filter(
+    /// The value of a filter `{x \in S : P}` computed whole over its already-evaluated domain
+    /// `set`: every member's predicate evaluated in order
+    pub(in crate::pipeline::specialize) fn filter_with(
         &mut self,
         b: &'a Bind,
+        set: CoreVal,
         p: &'a Expr,
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        self.binds_tuples(st, std::slice::from_ref(b), env)?;
-        let set = self.value(&b.set, env, st)?;
-        let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let charge = self.contexts_charge(st, one, sets, env, id)?;
         let class = self.form(st, &b.set, env);

@@ -13,6 +13,7 @@ mod frozen;
 mod kinds;
 mod scope;
 mod settle;
+mod sorts;
 mod variables;
 
 use std::cell::Cell;
@@ -26,12 +27,15 @@ use warpspec_sema::hir::{
 };
 use warpspec_sema::startup::CompilerInput;
 
+use super::super::core_ir::{SetOp, Sort};
 use super::callgraph::kept;
 use super::effects::EffectFacts;
 
-pub(crate) use class::{SetClass, UnionOrder};
+use class::Operands;
+pub(crate) use class::{Basis, SetClass, UnionOrder, ValueClass};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
+pub(crate) use sorts::{AssignedSorts, SlotSorts};
 pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
 
@@ -70,10 +74,19 @@ pub(crate) enum SetForm<'a, F> {
         order: Option<UnionOrder>,
         parts: Vec<SetForm<'a, F>>,
     },
+    /// `UNION {S1, ..., Sn}` TLC keeps lazily, as one of the sets is no `SetEnumValue`, with
+    /// the form of each. It tests them in the order of the normalized enumeration
+    BigUnion {
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, F>>,
+        frames: F,
+    },
     /// A lazy intersection whose operands are tested in order
     Intersect(Box<SetForm<'a, F>>, Box<SetForm<'a, F>>),
     /// A lazy difference whose operands are tested in order
     Difference(Box<SetForm<'a, F>>, Box<SetForm<'a, F>>),
+    /// An operation or filter of operands that may be no set
+    IfSets(Box<IfSets<'a, F>>),
     /// `{x \in base : pred}` over a proven lazy base
     Filter {
         base: Box<SetForm<'a, F>>,
@@ -92,6 +105,46 @@ pub(crate) enum SetForm<'a, F> {
     },
 }
 
+/// A set TLC holds as `class` says only where the operands that class rests on are sets. It
+/// keeps it as `lazy` otherwise
+pub(crate) struct IfSets<'a, F> {
+    pub lazy: LazySet<'a, F>,
+    /// The set, or the name that stands for it
+    pub expr: &'a Expr,
+    pub frames: F,
+    pub class: SetClass,
+    /// Whether evaluating it lazily gives it a source of its own
+    pub fresh: bool,
+}
+
+/// What TLC keeps of a set it does not compute
+pub(crate) enum LazySet<'a, F> {
+    /// The operands in written order
+    Operation(SetOp, [SetForm<'a, F>; 2]),
+    /// `{x \in base : pred}`
+    Filter {
+        base: SetForm<'a, F>,
+        pred: &'a Expr,
+        frames: F,
+    },
+    /// `UNION {S1, ..., Sn}`
+    BigUnion {
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, F>>,
+        frames: F,
+    },
+}
+
+impl<'a, F> LazySet<'a, F> {
+    fn parts(&self) -> &[SetForm<'a, F>] {
+        match self {
+            Self::Operation(_, parts) => parts,
+            Self::Filter { base, .. } => std::slice::from_ref(base),
+            Self::BigUnion { parts, .. } => parts,
+        }
+    }
+}
+
 impl<'a, F> SetForm<'a, F> {
     /// Whether testing membership in this form may enter a powerset or an opaque non-reducible set
     pub(crate) fn tests_subsets(&self) -> bool {
@@ -103,9 +156,10 @@ impl<'a, F> SetForm<'a, F> {
                 d.tests_subsets() || r.tests_subsets()
             }
             Self::RecordSet(fields) => fields.iter().any(|(_, s)| s.tests_subsets()),
-            Self::Product(parts) | Self::Union { parts, .. } => {
+            Self::Product(parts) | Self::Union { parts, .. } | Self::BigUnion { parts, .. } => {
                 parts.iter().any(Self::tests_subsets)
             }
+            Self::IfSets(form) => form.lazy.parts().iter().any(Self::tests_subsets),
             Self::Filter { base, .. } => base.tests_subsets(),
             Self::Value { class, .. } => class.reduces() != Some(true),
         }
@@ -147,9 +201,23 @@ impl<'a, F> SetForm<'a, F> {
                     p.for_each_frame(f);
                 }
             }
+            Self::BigUnion { parts, frames, .. } => {
+                for s in parts {
+                    s.for_each_frame(f);
+                }
+                f(frames);
+            }
             Self::Filter { base, frames, .. } => {
                 base.for_each_frame(f);
                 f(frames);
+            }
+            Self::IfSets(form) => {
+                form.lazy.parts().iter().for_each(|p| p.for_each_frame(f));
+                match &form.lazy {
+                    LazySet::Operation(..) => {}
+                    LazySet::Filter { frames, .. } | LazySet::BigUnion { frames, .. } => f(frames),
+                }
+                f(&form.frames);
             }
         }
     }
@@ -162,6 +230,8 @@ pub(crate) enum LazyForm {
     Subset,
     /// `SetCupValue`
     Union,
+    /// `UnionValue`
+    BigUnion,
     /// `SetCapValue`
     Intersect,
     /// `SetDiffValue`
@@ -249,6 +319,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     }
     /// How TLC represents the function `slot` was given, where evaluating it proved that
     fn func_kind(&self, _slot: LocalSlot) -> Option<FuncKind> {
+        None
+    }
+    /// The sort of the value `slot` was given
+    fn sort(&self, _slot: LocalSlot) -> Option<Sort> {
         None
     }
     /// Bind `@` to the part selected before this update
@@ -414,15 +488,15 @@ impl<'a> FrozenVars<'a> {
     }
 }
 
-/// The class of the set `e` evaluates to in `frames`
-pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
+/// The class of the value `e` evaluates to in `frames`
+pub(crate) fn value_class<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
     frames: &F,
-) -> SetClass {
-    Forms::new(input, vars, frozen, Asked::Computed).class(e, frames, DEPTH)
+) -> ValueClass {
+    Forms::new(input, vars, frozen, Asked::Computed).value_class(e, frames, DEPTH)
 }
 
 /// Whether TLC computed the set `e` evaluates to and every set inside it at once, so that it
@@ -720,6 +794,16 @@ impl<'a, 'v> Forms<'a, 'v> {
         let Some(next) = self.next(depth) else {
             return value(e, frames.clone());
         };
+        // a set TLC computes at once is the value of its name, which is evaluated once
+        let named = |form: SetForm<'a, F>| match form {
+            SetForm::Value { .. } => value(e, frames.clone()),
+            SetForm::IfSets(form) => SetForm::IfSets(Box::new(IfSets {
+                expr: e,
+                frames: frames.clone(),
+                ..*form
+            })),
+            form => form,
+        };
         let sourced = |inner: SetForm<'a, F>| match fresh {
             true => SetForm::Sourced(Box::new(inner)),
             false => inner,
@@ -731,27 +815,18 @@ impl<'a, 'v> Forms<'a, 'v> {
             }
             ExprKind::Let(g, body) => {
                 let inner = frames.let_group(g);
-                match self.inspect(body, effects, &inner, fresh, next) {
-                    SetForm::Value { .. } => value(e, frames.clone()),
-                    form => form,
-                }
+                named(self.inspect(body, effects, &inner, fresh, next))
             }
             ExprKind::Local(slot) => match frames.alias(*slot) {
                 Some((x, at)) if !effects.at(x.id()).any() => {
-                    match self.inspect(x, effects, &at, fresh, next) {
-                        SetForm::Value { .. } => value(e, frames.clone()),
-                        form => form,
-                    }
+                    named(self.inspect(x, effects, &at, fresh, next))
                 }
                 _ => value(e, frames.clone()),
             },
             ExprKind::Var(v) => match self.frozen.and_then(|f| f.init_expr(*v)) {
                 Some(rhs) if !effects.at(rhs.id()).any() => {
                     // a frozen state variable was built in Init and carries no replay source
-                    match self.inspect(rhs, effects, &F::global(), false, next) {
-                        SetForm::Value { .. } => value(e, frames.clone()),
-                        form => form,
-                    }
+                    named(self.inspect(rhs, effects, &F::global(), false, next))
                 }
                 _ => value(e, frames.clone()),
             },
@@ -778,10 +853,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     true => F::global(),
                     false => F::global().arguments(args, frames),
                 };
-                match self.inspect(&def.body, effects, &inner, child_fresh, next) {
-                    SetForm::Value { .. } => value(e, frames.clone()),
-                    form => form,
-                }
+                named(self.inspect(&def.body, effects, &inner, child_fresh, next))
             }
             ExprKind::If(c, a, b) => match &c.kind {
                 ExprKind::Lit(Literal::Bool(true)) => self.inspect(a, effects, frames, fresh, next),
@@ -829,56 +901,13 @@ impl<'a, 'v> Forms<'a, 'v> {
                 if self.is_empty_enum(&args[0], frames, next) {
                     return sourced(self.inspect(&args[1], effects, frames, false, next));
                 }
-                let class = self.class(e, frames, next);
-                if class.reduces() == Some(true) {
-                    return SetForm::Value {
-                        expr: e,
-                        frames: frames.clone(),
-                        class,
-                    };
-                }
-                let left_red = self.class(&args[0], frames, next).reduces();
-                let right_red = self.class(&args[1], frames, next).reduces();
-                let order =
-                    UnionOrder::of(left_red, right_red).filter(|_| class.reduces().is_some());
-                let a = self.inspect(&args[0], effects, frames, false, next);
-                let b = self.inspect(&args[1], effects, frames, false, next);
-                sourced(SetForm::Union {
-                    order,
-                    parts: vec![a, b],
-                })
+                self.inspect_operation((SetOp::Union, e), args, effects, frames, fresh, next)
             }
             ExprKind::Builtin(B::Intersect, args) if args.len() == 2 => {
-                let class = self.class(e, frames, next);
-                if class.reduces() == Some(true) {
-                    return SetForm::Value {
-                        expr: e,
-                        frames: frames.clone(),
-                        class,
-                    };
-                }
-                if class.reduces() == Some(false) {
-                    let a = self.inspect(&args[0], effects, frames, false, next);
-                    let b = self.inspect(&args[1], effects, frames, false, next);
-                    return sourced(SetForm::Intersect(Box::new(a), Box::new(b)));
-                }
-                value(e, frames.clone())
+                self.inspect_operation((SetOp::Intersect, e), args, effects, frames, fresh, next)
             }
             ExprKind::Builtin(B::SetMinus, args) if args.len() == 2 => {
-                let class = self.class(e, frames, next);
-                if class.reduces() == Some(true) {
-                    return SetForm::Value {
-                        expr: e,
-                        frames: frames.clone(),
-                        class,
-                    };
-                }
-                if class.reduces() == Some(false) {
-                    let a = self.inspect(&args[0], effects, frames, false, next);
-                    let b = self.inspect(&args[1], effects, frames, false, next);
-                    return sourced(SetForm::Difference(Box::new(a), Box::new(b)));
-                }
-                value(e, frames.clone())
+                self.inspect_operation((SetOp::Difference, e), args, effects, frames, fresh, next)
             }
             ExprKind::Builtin(B::BigUnion, args) if args.len() == 1 => {
                 if let Some((arg, arg_env)) =
@@ -888,8 +917,42 @@ impl<'a, 'v> Forms<'a, 'v> {
                         && let [single] = xs.as_slice()
                     {
                         let inner = self.inspect(single, effects, &arg_env, false, next);
-                        if !matches!(inner, SetForm::Value { .. }) {
-                            return sourced(inner);
+                        match inner {
+                            SetForm::Value { .. } => {}
+                            SetForm::IfSets(form) => {
+                                return named(SetForm::IfSets(Box::new(IfSets { fresh, ..*form })));
+                            }
+                            inner => return sourced(inner),
+                        }
+                    }
+                    if let ExprKind::SetEnum(xs) = &arg.kind
+                        && xs.len() > 1
+                        && !effects.at(e.id()).any()
+                    {
+                        let parts = |s: &Self| {
+                            xs.iter()
+                                .map(|x| s.inspect(x, effects, &arg_env, false, next))
+                                .collect()
+                        };
+                        if self.keeps_union(arg, &arg_env, next) {
+                            return sourced(SetForm::BigUnion {
+                                sets: xs,
+                                parts: parts(self),
+                                frames: arg_env,
+                            });
+                        }
+                        if self.may_keep_union(xs, &arg_env, next) {
+                            return SetForm::IfSets(Box::new(IfSets {
+                                lazy: LazySet::BigUnion {
+                                    sets: xs,
+                                    parts: parts(self),
+                                    frames: arg_env,
+                                },
+                                expr: e,
+                                frames: frames.clone(),
+                                class: self.class(e, frames, next),
+                                fresh,
+                            }));
                         }
                     }
                     if self.is_big_union_of_products(arg, &arg_env, next) {
@@ -901,10 +964,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 value(e, frames.clone())
             }
-            ExprKind::Builtin(B::Domain, args) if args.len() == 1 => self
-                .domain_source(&args[0], effects, frames, next)
-                .map(sourced)
-                .unwrap_or_else(|| value(e, frames.clone())),
+            ExprKind::Builtin(B::Domain, args) if args.len() == 1 => {
+                match self.domain_source(&args[0], effects, frames, next) {
+                    Some(SetForm::IfSets(form)) => {
+                        named(SetForm::IfSets(Box::new(IfSets { fresh, ..*form })))
+                    }
+                    Some(form) => sourced(form),
+                    None => value(e, frames.clone()),
+                }
+            }
             ExprKind::SetFilter(b, p)
                 if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>
             {
@@ -917,7 +985,79 @@ impl<'a, 'v> Forms<'a, 'v> {
                     frames: frames.clone(),
                 }
             }
+            ExprKind::SetFilter(b, p) if !b.tuple && !effects.at(e.id()).any() => {
+                let base = self.value_class(&b.set, frames, next);
+                if base.class.reduces() != Some(true) || base.always_reduces() {
+                    return value(e, frames.clone());
+                }
+                SetForm::IfSets(Box::new(IfSets {
+                    lazy: LazySet::Filter {
+                        base: self.inspect(&b.set, effects, frames, fresh, next),
+                        pred: p,
+                        frames: frames.clone(),
+                    },
+                    expr: e,
+                    frames: frames.clone(),
+                    class: self.class(e, frames, depth),
+                    fresh: false,
+                }))
+            }
             _ => value(e, frames.clone()),
+        }
+    }
+
+    /// The form of `args` combined by the set operation `e`
+    fn inspect_operation<F: ShapeFrames<'a>>(
+        &self,
+        (op, e): (SetOp, &'a Expr),
+        args: &'a [Expr],
+        effects: &EffectFacts,
+        frames: &F,
+        fresh: bool,
+        depth: u32,
+    ) -> SetForm<'a, F> {
+        let [a, b] = [&args[0], &args[1]];
+        let classes = [a, b].map(|x| self.value_class(x, frames, depth));
+        let operands = Operands::of(op, classes);
+        let class = self.class(e, frames, depth);
+        let parts = || [a, b].map(|x| self.inspect(x, effects, frames, false, depth));
+        // testing the operands evaluates them once more than computing the operation does
+        if operands == Operands::ToTest && !effects.at(e.id()).any() {
+            return SetForm::IfSets(Box::new(IfSets {
+                lazy: LazySet::Operation(op, parts()),
+                expr: e,
+                frames: frames.clone(),
+                class,
+                fresh,
+            }));
+        }
+        let sourced = |inner| match fresh {
+            true => SetForm::Sourced(Box::new(inner)),
+            false => inner,
+        };
+        match (op, class.reduces()) {
+            (_, Some(true)) | (SetOp::Intersect | SetOp::Difference, None) => SetForm::Value {
+                expr: e,
+                frames: frames.clone(),
+                class,
+            },
+            (SetOp::Union, known) => {
+                let [left, right] = classes.map(|x| x.class.reduces());
+                let order = UnionOrder::of(left, right)
+                    .filter(|_| known.is_some() && operands == Operands::Settled);
+                sourced(SetForm::Union {
+                    order,
+                    parts: parts().into(),
+                })
+            }
+            (SetOp::Intersect, Some(false)) => {
+                let [a, b] = parts().map(Box::new);
+                sourced(SetForm::Intersect(a, b))
+            }
+            (SetOp::Difference, Some(false)) => {
+                let [a, b] = parts().map(Box::new);
+                sourced(SetForm::Difference(a, b))
+            }
         }
     }
 

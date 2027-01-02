@@ -336,6 +336,9 @@ fn unreduced_member(
                 Ok(false) => Ok(false),
                 Err(f) => Err(f),
             };
+            if listed.known_unlisted() {
+                return tested;
+            }
             match (tested, listing()) {
                 (Ok(a), Ok(b)) if a == b => Ok(a),
                 // TLC raises an evaluation error either way, the test's until it lists the

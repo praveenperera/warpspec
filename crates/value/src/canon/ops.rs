@@ -470,8 +470,22 @@ fn merge<'s, S: Build + ?Sized, E: OpErr>(
     };
     let (xs, ys) = (set_members(s, a, op)?, set_members(s, b, op)?);
     if !xs.is_empty() && !ys.is_empty() {
-        // every member of one is compared with members of the other
-        super::ComparablePair::new(s, op, a, b).map_err(checked::<E>)?;
+        // TLC tests every member of one in the other, so one that it cannot compare there fails
+        let compared = super::ComparablePair::new(s, op, a, b).map(|_| ());
+        if let Err(CheckError::Decline(_)) = &compared {
+            let (tested, kept) = match operation {
+                Merge::Union => (ys, a),
+                Merge::Intersection | Merge::Difference => (xs, b),
+            };
+            for x in tested {
+                if let Err(e @ CheckError::Tlc(_)) =
+                    Probe::check(s, op, s.child(x), Collection::Set(kept))
+                {
+                    return Err(checked(e));
+                }
+            }
+        }
+        compared.map_err(checked::<E>)?;
     }
     let mut out = Vec::with_capacity(xs.len() + ys.len());
     let (mut i, mut j) = (0, 0);
@@ -544,15 +558,33 @@ pub fn is_subseteq<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     if ys.is_empty() {
         return Ok(false);
     }
-    // member by member even when `a` is larger, as TLC tests it
-    super::ComparablePair::new(s, "test inclusion of", a, b).map_err(checked::<E>)?;
-    for x in xs {
-        let x = s.child(x);
-        if ys
-            .binary_search_by(|y| cmp_proven(s, s.child(y), x))
-            .is_err()
-        {
-            return Ok(false);
+    let op = "test inclusion of";
+    let inside = |x: &'s S::Child| {
+        let probe = Probe::check(s, op, s.child(x), Collection::Set(b))?;
+        Ok::<_, CheckError>(probe.search(ys.len(), |i| s.child(&ys[i])).is_ok())
+    };
+    match super::ComparablePair::new(s, op, a, b) {
+        // member by member even when `a` is larger, as TLC tests it
+        Ok(_) => {
+            for x in xs {
+                if !inside(x).map_err(checked::<E>)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Err(e @ CheckError::Tlc(_)) => return Err(checked(e)),
+        // a member TLC cannot compare in `b` fails the test in every order of `a` unless one
+        // outside `b` may come first and end it
+        Err(unproven @ CheckError::Decline(_)) => {
+            let mut failed = None;
+            for x in xs {
+                match inside(x) {
+                    Ok(true) => {}
+                    Err(e @ CheckError::Tlc(_)) => failed = Some(e),
+                    Ok(false) | Err(CheckError::Decline(_)) => return Err(checked(unproven)),
+                }
+            }
+            return Err(checked(failed.unwrap_or(unproven)));
         }
     }
     Ok(true)
@@ -1074,14 +1106,13 @@ mod tests {
             sub(&s13, &t.int(1)),
             Err(OpError::Tlc(OpFault::TypeMismatch { .. }))
         ));
-        assert!(matches!(
-            sub(&s1, &s_str),
-            Err(OpError::Tlc(OpFault::KindClash { .. }))
-        ));
-        assert!(matches!(
-            sub(&s123, &s_str),
-            Err(OpError::Decline(Decline::Incomparable { .. }))
-        ));
+        // TLC fails on whichever member it tests first
+        for clashing in [&s1, &s123] {
+            assert!(matches!(
+                sub(clashing, &s_str),
+                Err(OpError::Tlc(OpFault::KindClash { .. }))
+            ));
+        }
         assert!(matches!(
             sub(&s13, &foreign),
             Err(OpError::Decline(Decline::Layout(_)))
