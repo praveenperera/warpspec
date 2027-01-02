@@ -286,7 +286,7 @@ impl<'a> Spec<'a> {
                 Sort::Function { dom, .. } => {
                     self.keyed_alike(k, &dom) && self.empty_function(&f) != Some(true)
                 }
-                Sort::Dynamic => sorts::of(k) == Sort::Int && self.has_arena(),
+                Sort::Dynamic => matches!(sorts::of(k), Sort::Int | Sort::Str) && self.has_arena(),
                 Sort::Bottom
                 | Sort::Bool
                 | Sort::Int

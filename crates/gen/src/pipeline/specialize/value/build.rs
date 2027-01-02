@@ -13,7 +13,7 @@ use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
-use super::access::SEQ_ROOM;
+use super::access::{Room, SEQ_ROOM};
 use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
@@ -283,7 +283,7 @@ impl<'a> Spec<'a> {
                 let most = self.range_of(&upper).hi.map_or(SEQ_ROOM, |hi| {
                     u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
                 });
-                return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
+                return self.sequence_walk(upper, Room::Most(most), id, |s, i, acc| {
                     let inner = s.push_env(env, vec![Bound::value(i)]);
                     let x = s.raising(raising, |s| s.value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
