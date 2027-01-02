@@ -1,8 +1,8 @@
 //! The CUDA liveness pass on the checked-in liveness models in model/gen, its PTX run on
 //! warpspec-ptx's host simulator with no GPU: the host driver (`warpspec_cuda::live::run`)
 //! against the CPU pass's verdicts (host/src/liveness.rs), as metal/tests/live.rs checks the
-//! Metal pass, with the safety search's counts from `warpspec_lir::interp`. On a machine with
-//! an NVIDIA GPU, the same models also run on device 0
+//! Metal pass, with the safety search's counts from `warpspec_lir::interp`. An
+//! ignored test runs the same models on device 0
 
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
@@ -478,18 +478,13 @@ fn initial_properties_fail_in_init_order() {
     assert_eq!(check("init_prop_order").verdict, p);
 }
 
-/// The same models on device 0, when this machine has an NVIDIA GPU and driver; the
-/// simulator runs them everywhere else
+/// The same models on device 0
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn live_models_on_the_gpu() {
-    let probe = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0));
-    let dev = match probe {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("skipped: no CUDA device ({e})");
-            return;
-        }
-    };
+    let dev = warpspec_cuda::driver::Driver::load()
+        .and_then(|d| d.device(0))
+        .unwrap_or_else(|e| panic!("{e}"));
     let arch = dev.arch();
     drop(dev);
     for (name, want) in [

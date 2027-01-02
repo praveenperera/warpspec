@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "tlc-cases-property_arity-M",
+    "spec": "tests/specs/tlc/cases/property_arity/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "9acefc7ddd66acdae19c51976291b15780b035d81dccf071b1437bc8813f821f",
+    "M.tla": "4be201735636eebef9d3ce5158f52bbff6257ecdc77a92838968d0e6df530b99"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P named in the cfg is not defined in the spec"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the PROPERTY P takes arguments, and TLC refuses that (\"TLC requires P not to take any argument\")"
+      }
+    }
+  }
+}

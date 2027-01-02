@@ -1,0 +1,242 @@
+{
+  "case": {
+    "id": "tlc-cases-scope_other_standard-M",
+    "spec": "tests/specs/tlc/cases/scope_other_standard/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Helper.tla": "cc5fd2d6b7d5f57bcd48ca872bd5b7c455a436a0afb3bfa7539b895d4ea0bab3",
+    "M.cfg": "3f8640e20f48818229ca4926c7e1d5d11d7c236d310475b6625bd2a6c729b3c9",
+    "M.tla": "d6605420a5ea2300f0ea05ff215406f674851c40f49a674f17e28d6f03d78d8e"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg entry for +, scoped to a module or at a point"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for + in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier + does not appear in the specification\")"
+      }
+    }
+  }
+}

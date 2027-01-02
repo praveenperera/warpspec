@@ -1,0 +1,346 @@
+{
+  "case": {
+    "id": "TraceValues",
+    "spec": "specs/regress/TraceValues.tla",
+    "cfg": "TraceValues"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "TraceValues.cfg": "0cb213734a4b43691fbbb63aa6273a432afb8df84d87f59eb3902d9ccdbf393b",
+    "TraceValues.tla": "5f7a2d83f596281382773125f1b2c7586a6e6c4d87af24a2a414351eed0f4b33"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 71,
+          "distinct": 70,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "big": "{1}",
+            "fn": "(\"node-1\" :> 0 @@ \"ok\" :> 0)",
+            "str": "\"say \\\"hi\\\"\\n\\\\\"",
+            "sub": "{{a}, {}}"
+          },
+          {
+            "big": "{1, 70}",
+            "fn": "(\"node-1\" :> 0 @@ \"ok\" :> 0)",
+            "str": "\"say \\\"hi\\\"\\n\\\\\"",
+            "sub": "{{a}, {}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "big": "{1}",
+            "fn": "(\"node-1\" :> 0 @@ \"ok\" :> 0)",
+            "str": "\"say \\\"hi\\\"\\n\\\\\"",
+            "sub": "{{a}, {}}"
+          },
+          {
+            "big": "{1, 70}",
+            "fn": "(\"node-1\" :> 0 @@ \"ok\" :> 0)",
+            "str": "\"say \\\"hi\\\"\\n\\\\\"",
+            "sub": "{{a}, {}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "big": "{1}",
+            "fn": "(\"node-1\" :> 0 @@ \"ok\" :> 0)",
+            "str": "\"say \\\"hi\\\"\\n\\\\\"",
+            "sub": "{{a}, {}}"
+          },
+          {
+            "big": "{1, 70}",
+            "fn": "(\"node-1\" :> 0 @@ \"ok\" :> 0)",
+            "str": "\"say \\\"hi\\\"\\n\\\\\"",
+            "sub": "{{a}, {}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 71,
+            "distinct": 70,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "big": "{1}",
+              "fn": "[node-1 |-> 0, ok |-> 0]",
+              "str": "\"say \\\"hi\\\"\\n\\\\\"",
+              "sub": "{{a}, {}}"
+            },
+            {
+              "big": "{1, 70}",
+              "fn": "[node-1 |-> 0, ok |-> 0]",
+              "str": "\"say \\\"hi\\\"\\n\\\\\"",
+              "sub": "{{a}, {}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 71,
+            "distinct": 70,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "big": "{1}",
+              "fn": "[node-1 |-> 0, ok |-> 0]",
+              "str": "\"say \\\"hi\\\"\\n\\\\\"",
+              "sub": "{{a}, {}}"
+            },
+            {
+              "big": "{1, 70}",
+              "fn": "[node-1 |-> 0, ok |-> 0]",
+              "str": "\"say \\\"hi\\\"\\n\\\\\"",
+              "sub": "{{a}, {}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 71,
+            "distinct": 70,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "big": "{1}",
+              "fn": "[node-1 |-> 0, ok |-> 0]",
+              "str": "\"say \\\"hi\\\"\\n\\\\\"",
+              "sub": "{{a}, {}}"
+            },
+            {
+              "big": "{1, 70}",
+              "fn": "[node-1 |-> 0, ok |-> 0]",
+              "str": "\"say \\\"hi\\\"\\n\\\\\"",
+              "sub": "{{a}, {}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "not_captured": "time"
+    },
+    "jit_continue": {
+      "not_captured": "time"
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

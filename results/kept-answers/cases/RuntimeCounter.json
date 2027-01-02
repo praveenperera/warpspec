@@ -1,0 +1,251 @@
+{
+  "case": {
+    "id": "RuntimeCounter",
+    "spec": "specs/regress/RuntimeCounter.tla",
+    "cfg": "RuntimeCounter"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimeCounter.cfg": "fe41d8b861197c517472508b8aa34eedefc368e2483c4f5e5594a5e7c5618d3f",
+    "RuntimeCounter.tla": "2410fbcaa56b48f4261e0f3700b79e61a1f571fd08afa847001def64a9040b8d"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCGet(\"distinct\") where TLC evaluates it for each state is not supported: the count depends on the order TLC explores states in"
+      }
+    }
+  }
+}

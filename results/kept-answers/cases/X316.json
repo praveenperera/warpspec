@@ -1,0 +1,261 @@
+{
+  "case": {
+    "id": "X316",
+    "spec": "results/kept-answers/specs/evaluation/X316.tla",
+    "cfg": "X316"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "X316.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "X316.tla": "c1ce133aef1c24db578f14baa4d7901d0a8254076772771c28aac3abb7834d93"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: sorting a set, which TLC sorts only when it must: Attempted to compare Nat with the value:\nSTRING"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at X316.tla:6:9)"
+      }
+    }
+  }
+}

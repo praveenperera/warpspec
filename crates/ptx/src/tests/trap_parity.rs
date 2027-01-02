@@ -9,13 +9,25 @@ mod trap_cases;
 /// gives Rust's value for every other call
 #[test]
 fn ptx_traps_where_rust_does() {
+    for (tag, p) in programs() {
+        let mut mc = Machine::new(&p);
+        for c in &trap_cases::calls() {
+            let got = mc.call(&c.func, &[c.a, c.b]);
+            match c.want {
+                Some(v) => assert_eq!(got, Ok(Some(v)), "{tag}: {c:?}"),
+                None => assert!(matches!(got, Err(Stop::Trap)), "{tag}: {c:?}: {got:?}"),
+            }
+        }
+    }
+}
+
+/// The catalog's PTX, as written and optimized
+pub(super) fn programs() -> [(&'static str, Ptx); 2] {
     let raw = trap_cases::module();
     warpspec_lir::verify_probe(raw.clone()).expect("a well-typed module");
     let calls = trap_cases::calls();
-    for (tag, m) in [
-        ("traps", raw.clone()),
-        ("traps-optimized", warpspec_lir::opt::optimize(&raw)),
-    ] {
+    let optimized = warpspec_lir::opt::optimize(&raw);
+    [("traps", raw), ("traps-optimized", optimized)].map(|(tag, m)| {
         let cx = ModuleCx::new(&m).expect("a context");
         let mut data = DataSet::default();
         let cases: Vec<Function> = trap_cases::names(&calls)
@@ -41,15 +53,6 @@ fn ptx_traps_where_rust_does() {
             data: data.data,
             funcs,
         };
-        let mut mc = Machine::new(&p);
-        for c in &calls {
-            let got = mc.call(&c.func, &[c.a, c.b]);
-            match c.want {
-                Some(v) => assert_eq!(got, Ok(Some(v)), "{tag}: {c:?}"),
-                None => assert!(matches!(got, Err(Stop::Trap)), "{tag}: {c:?}: {got:?}"),
-            }
-        }
-        drop(mc);
-        assembles(&p, tag);
-    }
+        (tag, p)
+    })
 }

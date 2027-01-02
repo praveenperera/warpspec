@@ -1,0 +1,369 @@
+{
+  "case": {
+    "id": "ContinueWide",
+    "spec": "tests/specs/ContinueWide.tla",
+    "cfg": "ContinueWide"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "ContinueWide.cfg": "3c283c3fc419af6d5267b45bfe29ef223ab630f670b89b91510fe6f027f79beb",
+    "ContinueWide.tla": "c75bc69fc0cd085b2c0cf49af77a49a3b5b7293fb2f1891965e06d11a7668442"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 7,
+          "distinct": 7,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "SumNotTwo"
+        },
+        "trace": [
+          {
+            "a": "0",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          },
+          {
+            "a": "1",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          },
+          {
+            "a": "2",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 143361,
+          "distinct": 32768,
+          "depth": 36
+        },
+        "failure": {
+          "invariant": "SumNotTwo"
+        },
+        "trace": [
+          {
+            "a": "0",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          },
+          {
+            "a": "1",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          },
+          {
+            "a": "2",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "SumNotTwo"
+        },
+        "trace": [
+          {
+            "a": "0",
+            "b": "0",
+            "c": "0",
+            "d": "0",
+            "e": "0"
+          },
+          {
+            "a": "0",
+            "b": "0",
+            "c": "1",
+            "d": "0",
+            "e": "0"
+          },
+          {
+            "a": "1",
+            "b": "0",
+            "c": "1",
+            "d": "0",
+            "e": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "SumNotTwo"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "SumNotTwo"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "SumNotTwo"
+          },
+          "trace": [
+            {
+              "a": "0",
+              "b": "0",
+              "c": "0",
+              "d": "0",
+              "e": "0"
+            },
+            {
+              "a": "1",
+              "b": "0",
+              "c": "0",
+              "d": "0",
+              "e": "0"
+            },
+            {
+              "a": "2",
+              "b": "0",
+              "c": "0",
+              "d": "0",
+              "e": "0"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "SumNotTwo"
+          },
+          "trace": [
+            {
+              "a": "0",
+              "b": "0",
+              "c": "0",
+              "d": "0",
+              "e": "0"
+            },
+            {
+              "a": "1",
+              "b": "0",
+              "c": "0",
+              "d": "0",
+              "e": "0"
+            },
+            {
+              "a": "2",
+              "b": "0",
+              "c": "0",
+              "d": "0",
+              "e": "0"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

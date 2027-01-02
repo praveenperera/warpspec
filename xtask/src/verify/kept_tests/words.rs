@@ -9,6 +9,9 @@ use serde::Deserialize;
 
 use super::inventory::Tree;
 
+/// Fewer characters stand in any text
+const SHORTEST: usize = 4;
+
 /// Two words or more, or a path. One common word says too little to show that a thing is gone
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -19,7 +22,9 @@ impl TryFrom<String> for Phrase {
 
     fn try_from(text: String) -> Result<Self, String> {
         let words = normal(&text);
-        if words.contains([' ', '/']) {
+        if words.len() < SHORTEST {
+            Err(format!("{text:?} is shorter than {SHORTEST} characters"))
+        } else if words.contains([' ', '/']) {
             Ok(Self(words))
         } else {
             Err(format!("{text:?} is neither two words nor a path"))
@@ -49,16 +54,19 @@ impl Phrase {
     }
 }
 
-/// The text of each source, and its path
+/// The text of each tracked file that may use a command, and its path
 #[derive(Debug, Default)]
 pub(super) struct Sources(BTreeMap<String, String>);
 
 impl Sources {
-    /// Everything but prose under the directories of code
+    /// Every tracked source, workflow and document. The changelog and recorded results say what
+    /// was, but the lists of commands that still run are among those results
     pub fn at(root: &Path, commit: &str) -> Result<Self> {
-        const CODE: [&str; 5] = ["xtask", "src", "crates", "scripts", ":(exclude)*.md"];
-        let tree = Tree::of_paths(root, commit, &CODE)?;
-        Ok(Self::of(tree.texts()?))
+        const ALL: [&str; 3] = [".", ":(exclude)CHANGELOG.md", ":(exclude)results"];
+        const LISTS: &str = "results/kept-answers/*.toml";
+        let mut texts = Tree::of_paths(root, commit, &ALL)?.texts()?;
+        texts.extend(Tree::of_paths(root, commit, &[LISTS])?.texts()?);
+        Ok(Self::of(texts))
     }
 
     pub fn of(texts: impl IntoIterator<Item = (String, String)>) -> Self {

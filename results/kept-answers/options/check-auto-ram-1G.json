@@ -1,0 +1,63 @@
+{
+  "list": {
+    "id": "check-auto-ram-1G",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "Steps",
+    "ask": {
+      "check": {
+        "args": [
+          "--auto-ram",
+          "1G"
+        ],
+        "tlc": []
+      }
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.cfg": "bd255dc0dddf9b614d232f56de48ff2ffc74eacc67d6eddc39d6aaed87320634",
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 0,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": null,
+      "trace": [],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

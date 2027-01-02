@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CfgSymbolsSynonym",
+    "spec": "tests/specs/tlc/CfgSymbols.tla",
+    "cfg": "CfgSymbolsSynonym"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "CfgSymbols.tla": "7cba4239341a7062d1c26b9526634388c49b2062e2109e6547a21b458bb22bf9",
+    "CfgSymbolsSynonym.cfg": "0b25be9950868f9c06f0b5189f5912cf019178c6329973b9428be58e9950228d"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg replaces the standard operator (-)"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names (-), which SANY spells \\ominus, and TLC refuses that (\"the identifier (-) does not appear in the specification\")"
+      }
+    }
+  }
+}

@@ -954,7 +954,8 @@ struct OrbitCase {
 
 /// The flags that keep one state's five successors from fitting the CPU's compact search
 const CPU_TIGHT: &[&str] = &["--slots", "4"];
-/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table
+/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table and,
+/// under SYMMETRY, its candidate buffer
 #[cfg(all(target_os = "macos", feature = "metal"))]
 const GPU_TIGHT: Option<u64> = Some(2);
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -988,10 +989,18 @@ fn compact_and_spill_check_invariants_only_on_new_orbits_on_rustc() {
     }
 }
 
-/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC,
-/// where a device runs them. Metal's is in `metal::`
+/// The command refuses the orbit cases on a GPU, with or without a device
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
+fn compact_and_spill_of_orbits_are_refused_on_a_gpu() {
+    gpu_refuses_orbit_checks(&spill_dir("compact-sym-defer-refused"));
+}
+
+/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC.
+/// Metal's is in `metal::`
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn compact_and_spill_on_cuda_check_invariants_only_on_new_orbits() {
     gpu_orbit_checks();
 }
@@ -1152,18 +1161,24 @@ fn gpu_refuses_flag(args: &[&str], flag: &str) {
 /// flags by name, and the device searches run on the model the check compiles
 fn gpu_orbit_checks() {
     let dir = spill_dir("compact-sym-defer-gpu");
+    gpu_refuses_orbit_checks(&dir);
+    device_orbit_checks(&dir);
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
+/// Asserts that the command refuses `orbit_cases` on a GPU, leaving nothing in `dir`
+fn gpu_refuses_orbit_checks(dir: &Path) {
     for c in &orbit_cases() {
         gpu_refuses_flag(
             &[&["check", c.spec, c.cfg][..], ORBIT_COMPACT].concat(),
             "--compact",
         );
         gpu_refuses_flag(
-            &[&["check", c.spec, c.cfg][..], &orbit_spill(&dir)].concat(),
+            &[&["check", c.spec, c.cfg][..], &orbit_spill(dir)].concat(),
             "--spill",
         );
     }
-    device_orbit_checks(&dir);
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    assert_eq!(std::fs::read_dir(dir).expect("spill dir").count(), 0);
 }
 
 /// The repository file at `path`
@@ -1219,27 +1234,15 @@ fn device_orbit_checks(dir: &Path) {
     }
 }
 
-/// Skipped where no CUDA device runs a search
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn device_orbit_checks(dir: &Path) {
     use cuda_fixture::device::CudaCompiler;
     use warpspec_abi::ERR_INVARIANT;
-    use warpspec_cuda::{Program, driver::Driver, search};
+    use warpspec_cuda::{Program, search};
     use warpspec_gpu::LevelStop;
 
-    let dev = match Driver::load().and_then(|d| d.device(0)) {
-        Ok(dev) => dev,
-        Err(e) => {
-            eprintln!("skipped: no GPU runs the search here: {e}");
-            return;
-        }
-    };
-    let mut compilers = vec![CudaCompiler::DirectPtx];
-    match warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
-        Ok(_) => compilers.push(CudaCompiler::Nvrtc),
-        Err(e) => eprintln!("no NVRTC on this machine ({e}): only direct PTX runs"),
-    }
-    for compiler in compilers {
+    let dev = cuda_fixture::device();
+    for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
         for c in &orbit_cases() {
             let model = cuda_model(&[c.spec, c.cfg], Some(16));
             let kernels =
@@ -1251,8 +1254,13 @@ fn device_orbit_checks(dir: &Path) {
                     dir: dir.into(),
                     ram: 0,
                 });
-                if let Some(slots) = c.gpu {
-                    (opts.slots, opts.max_slots) = (slots, slots);
+                if let Some(states) = c.gpu {
+                    (opts.slots, opts.max_slots) = (states, states);
+                    // a level under SYMMETRY skips the level table, and the candidate buffer,
+                    // as long as the frontier, is what bounds it
+                    if model.meta().symmetry {
+                        (opts.frontier, opts.max_frontier) = (states, states);
+                    }
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
                 let out = search::run(&kernels, &opts);
@@ -5393,15 +5401,12 @@ TypeOK == \A i \in 1..5 : f[i] \in {0, 30000, 60000}
 const WIDE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
 
 /// The direct PTX emitter names an arch older than sm_70 it does not write for, keeping
-/// nothing, and an NVRTC on this machine compiles the same model for it or names the targets
-/// it has
+/// nothing
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
-    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
-
+fn direct_ptx_names_an_old_arch_and_keeps_nothing() {
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
+    let [ptx, _] = kernel_dirs(cache.path());
     let model = cuda_model(&JUGS, None);
     let err = compile_direct_error(&model, "sm_61", &ptx);
     assert_eq!(
@@ -5409,14 +5414,20 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         "the direct PTX backend targets sm_70 and newer, not sm_61"
     );
     assert!(!cache.path().join("v1/ptx").exists());
-    let nvrtc = match Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC on this machine ({e}): its half is skipped");
-            return;
-        }
-    };
-    match compile(&nvrtc, &model, "sm_61", Some(&cuda)) {
+}
+
+/// NVRTC compiles the model `direct_ptx_names_an_old_arch_and_keeps_nothing` refuses, or names
+/// the targets it has
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
+    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
+
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let [_, cuda] = kernel_dirs(cache.path());
+    let nvrtc = Nvrtc::load().expect("NVRTC");
+    match compile(&nvrtc, &cuda_model(&JUGS, None), "sm_61", Some(&cuda)) {
         Ok(kernels) => has_kernels(kernels.ptx().expect("the PTX"), &SEARCH_KERNELS),
         Err(CompileError::UnsupportedArch {
             arch, supported, ..
@@ -5558,16 +5569,15 @@ fn direct_ptx_writes_the_simulation_without_nvrtc() {
     assert!(!cache.path().join("v1/cuda").exists());
 }
 
-/// Direct PTX's kernels are cached under `ptx/`, apart from NVRTC's `cuda/`: an NVRTC build of
-/// the same model (where there is one) keys and stores its own, and a second PTX build reads
-/// its PTX back, keyed by the model, so it emits nothing
+/// Direct PTX's kernels are cached under `ptx/`, apart from NVRTC's `cuda/`, and a second PTX
+/// build reads its PTX back, keyed by the model, so it emits nothing
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn direct_ptx_kernels_cache_apart_from_nvrtc() {
-    use warpspec_cuda::compile::{compile, compile_direct};
+    use warpspec_cuda::compile::compile_direct;
 
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
+    let [ptx, _] = kernel_dirs(cache.path());
     let model = cuda_model(&JUGS, None);
     let build = || compile_direct(&model, "sm_89", Some(&ptx)).expect("the kernels");
     let cold = build();
@@ -5586,17 +5596,23 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     let damaged = build();
     assert!(!damaged.cached());
     assert_eq!(damaged.ptx(), cold.ptx());
+}
 
-    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC here ({e}): the NVRTC half is skipped");
-            return;
-        }
-    };
+/// NVRTC keys and stores its own build of a model that direct PTX has already built
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_kernels_cache_apart_from_direct_ptx() {
+    use warpspec_cuda::compile::{compile, compile_direct};
+
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let [ptx, cuda] = kernel_dirs(cache.path());
+    let model = cuda_model(&JUGS, None);
+    let direct = compile_direct(&model, "sm_89", Some(&ptx)).expect("the kernels");
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     let other = compile(&nvrtc, &model, "sm_89", Some(&cuda)).expect("the kernels");
     assert!(!other.cached());
-    assert_ne!(other.key(), cold.key());
+    assert_ne!(other.key(), direct.key());
     assert!(cuda.path().join(format!("{}.ptx", other.key())).exists());
 }
 
@@ -5612,17 +5628,12 @@ fn install_nvrtc_is_refused_with_consent_given() {
 /// On a machine with NVRTC and no GPU a model's kernels compile in this process for the arch
 /// asked for, and a second build of it loads them from the cache
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     use warpspec_cuda::{compile, nvrtc::Nvrtc};
 
-    let nvrtc = match Nvrtc::load() {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("skipped: no NVRTC on this machine ({e})");
-            return;
-        }
-    };
+    let nvrtc = Nvrtc::load().expect("NVRTC");
     // the newest target this NVRTC has, so the test runs with whichever toolkit is installed
     let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
     let arch = format!("sm_{}", archs.last().expect("a target"));
@@ -5650,15 +5661,10 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
 /// A target the installed NVRTC does not compile for is refused with the toolkit and the
 /// targets it has named, not as a fault in the model's lowering
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_names_a_target_it_does_not_support() {
-    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("skipped: no NVRTC on this machine ({e})");
-            return;
-        }
-    };
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     let err = match warpspec_cuda::compile(&nvrtc, &cuda_model(&JUGS, None), "sm_10", None) {
         Ok(_) => panic!("NVRTC compiled for sm_10"),
         Err(e) => e,
@@ -5674,10 +5680,10 @@ fn nvrtc_names_a_target_it_does_not_support() {
     );
 }
 
-/// A violation the exhaustive CUDA search finds gets its counterexample trace from the
-/// zero-rustc CPU runner, with no cargo on PATH: the search's rerun lowers the model for the
-/// Cranelift JIT as a CPU check does. Skipped where no CUDA device runs the search
+/// The GPU rebuilds the counterexample of a violation its exhaustive search finds, the one the
+/// JIT prints, with no CPU runner and no cargo on PATH
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(target_os = "linux")]
 fn a_cuda_violation_is_traced_without_cargo() {
     let cache = tempfile::tempdir().expect("a temporary directory");
@@ -5698,84 +5704,89 @@ fn a_cuda_violation_is_traced_without_cargo() {
         .output()
         .expect("run warpspec");
     let v = json(&out);
-    if v["error"]["kind"] == "gpu_unavailable" {
-        eprintln!("skipped: no CUDA device runs the search here: {v}");
-        return;
-    }
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert!(v["trace"].as_array().is_some_and(|t| t.len() > 1), "{v}");
-    assert!(
-        v["notes"]
-            .to_string()
-            .contains("the CPU runner reconstructed its trace"),
-        "{v}"
-    );
+    assert!(v["cpu_backend"].is_null(), "{v}");
+    let jit = [
+        "check",
+        "tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ];
+    let cpu = json(&run(&jit));
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{v}");
+    assert_eq!(v["trace"], cpu["trace"], "{v}");
 }
 
+/// `warpspec check` of TracePruned with `backend`, and the exit code it gives
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn check_trace_pruned(backend: &str) -> (Option<i32>, Value) {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
+        .args(["check", "specs/regress/TracePruned.tla", "--json", backend])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_INSTALL_NVRTC")
+        .stdin(std::process::Stdio::null())
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    (out.status.code(), json(&out))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const TRACE_PRUNED: [&str; 2] = [
+    "specs/regress/TracePruned.tla",
+    "specs/regress/TracePruned.cfg",
+];
+
+/// The kernels that check the states a CONSTRAINT prunes, and end a counterexample at one
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const PRUNED_KERNELS: [&str; 4] = ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+
 /// A model that checks the states its CONSTRAINT prunes, as TLC does, builds for direct PTX
-/// and NVRTC, whose kernels make those checks and whose trace kernels end a counterexample at
-/// the pruned state; where a CUDA device runs the search it finds TLC's violation with the
-/// CPU runner's trace, reconstructed on the GPU
+/// with the kernels that make those checks, and the CPU's trace ends at the pruned state
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn pruned_state_checks_run_on_the_gpu() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let check = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args(["check", "specs/regress/TracePruned.tla", "--json"])
-            .args(extra)
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .env_remove("WARPSPEC_NO_GPU")
-            .env_remove("WARPSPEC_INSTALL_NVRTC")
-            .stdin(std::process::Stdio::null())
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        (out.status.code(), json(&out))
-    };
-
-    let model = cuda_model(
-        &[
-            "specs/regress/TracePruned.tla",
-            "specs/regress/TracePruned.cfg",
-        ],
-        None,
-    );
-    let traced = ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+fn pruned_state_checks_build_for_the_gpu() {
+    let model = cuda_model(&TRACE_PRUNED, None);
     let direct = warpspec_cuda::compile::compile_direct(&model, "sm_89", None).expect("PTX");
-    has_kernels(direct.ptx().expect("the PTX"), &traced);
-    match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(nvrtc) => {
-            let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
-            let arch = format!("sm_{}", archs.last().expect("a target"));
-            let built = warpspec_cuda::compile(&nvrtc, &model, &arch, None).expect("kernels");
-            has_kernels(built.ptx().expect("the PTX"), &traced);
-        }
-        Err(e) => eprintln!("no NVRTC on this machine ({e}): the NVRTC build is skipped"),
-    }
+    has_kernels(direct.ptx().expect("the PTX"), &PRUNED_KERNELS);
 
     // TLC: Inv is violated at x = 4, a successor Small prunes
-    let (code, cpu) = check(&["--cpu"]);
+    let (code, cpu) = check_trace_pruned("--cpu");
     assert_eq!(code, Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
     let trace = cpu["trace"].as_array().expect("a trace");
     assert_eq!(trace.len(), 3, "{cpu}");
     assert_eq!(trace[2]["pruned"], true, "{cpu}");
     assert_eq!(trace[2]["tla"]["r"], "[a |-> 4, b |-> \"hi\"]", "{cpu}");
+}
 
-    let (code, v) = check(&["--gpu"]);
-    if v["error"]["kind"] == "gpu_unavailable" {
-        eprintln!("skipped: no CUDA device runs the search here: {v}");
-        return;
-    }
+/// NVRTC builds the same kernels as `pruned_state_checks_build_for_the_gpu`, and the search
+/// finds TLC's violation with the CPU's trace, reconstructed on the GPU
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn pruned_state_checks_run_on_the_gpu() {
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    let arch = format!("sm_{}", archs.last().expect("a target"));
+    let model = cuda_model(&TRACE_PRUNED, None);
+    let built = warpspec_cuda::compile(&nvrtc, &model, &arch, None).expect("kernels");
+    has_kernels(built.ptx().expect("the PTX"), &PRUNED_KERNELS);
+
+    let (_, cpu) = check_trace_pruned("--cpu");
+    let (code, v) = check_trace_pruned("--gpu");
     assert_eq!(code, Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
     assert_eq!(v["trace"], cpu["trace"], "{v}");
     assert!(
         !v["notes"].to_string().contains("the CPU runner"),
@@ -5792,8 +5803,42 @@ pub mod cuda_fixture;
 #[path = "metal_matrix/fixture.rs"]
 pub mod metal_fixture;
 
-/// A forced GPU check must refuse cleanly or return TLC's pruned initial violation
+/// A forced GPU check without a device refuses, with no part of an answer
 #[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_cuda_check_of_pruned_states_without_a_device_gives_no_answer() {
+    for spec in [
+        "specs/regress/SpillAllPruned.tla",
+        "specs/regress/SpillFullPruned.tla",
+    ] {
+        let cache = tempfile::tempdir().unwrap();
+        let out = warpspec(&["check", spec, "--gpu", "--json", "--cache-dir"])
+            .arg(cache.path())
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .output()
+            .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["exit_code"], 1, "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        for field in [
+            "stats",
+            "backend",
+            "violation",
+            "trace",
+            "lasso_trace",
+            "simulation",
+        ] {
+            assert!(v[field].is_null(), "{field}: {v}");
+        }
+    }
+}
+
+/// A forced GPU check returns TLC's pruned initial violation
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn cuda_pruned_initial_cli_never_reports_success() {
     let spec = "specs/regress/SpillAllPruned.tla";
@@ -5803,42 +5848,22 @@ fn cuda_pruned_initial_cli_never_reports_success() {
         .output()
         .unwrap();
     let gpu = json(&out);
-    assert_eq!(gpu["exit_code"], out.status.code().unwrap(), "{gpu}");
+    assert_eq!(out.status.code(), Some(12), "{gpu}");
+    assert_eq!(gpu["exit_code"], 12, "{gpu}");
     assert!(gpu["stats"].is_null(), "{gpu}");
-    match out.status.code() {
-        Some(1) => {
-            assert_eq!(gpu["result"], "stopped", "{gpu}");
-            assert_eq!(gpu["gpu_ineligible"]["outcome"], "refused", "{gpu}");
-            for field in ["backend", "violation", "trace", "lasso_trace", "simulation"] {
-                assert!(gpu[field].is_null(), "{field}: {gpu}");
-            }
-        }
-        Some(12) => {
-            let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
-            let cpu = json(&reference);
-            assert_eq!(reference.status.code(), Some(12), "{cpu}");
-            assert_eq!(gpu["result"], "violation", "{gpu}");
-            assert_eq!(gpu["backend"], "gpu", "{gpu}");
-            assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
-            assert_eq!(gpu["trace"], cpu["trace"], "{gpu}");
-        }
-        _ => panic!("unexpected GPU result: {gpu}"),
-    }
+    assert_eq!(gpu["result"], "violation", "{gpu}");
+    assert_eq!(gpu["backend"], "gpu", "{gpu}");
+    assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
+    assert_eq!(gpu["trace"], pruned_initial_on_the_cpu()["trace"], "{gpu}");
 }
 
 /// A cold kernel write trims the cache even when the search ends at a pruned successor
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn cuda_pruned_successor_cli_trims_new_kernels() {
     let dir = tempfile::tempdir().unwrap();
     for (compiler, area) in [("ptx", "v1/ptx"), ("nvrtc", "v1/cuda")] {
-        if compiler == "nvrtc" {
-            let dev = cuda_fixture::device();
-            if let Err(error) = warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
-                eprintln!("skipped NVRTC comparison: {error}");
-                continue;
-            }
-        }
         let out = warpspec(&[
             "check",
             "specs/regress/SpillFullPruned.tla",
@@ -5852,20 +5877,6 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
         .output()
         .unwrap();
         let v = json(&out);
-        if v["error"]["kind"] == "gpu_unavailable" {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            return;
-        }
-        if compiler == "ptx"
-            && v["error"]["kind"] == "build"
-            && let Ok(dev) = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0))
-            && let (major, minor) = dev.compute_capability()
-            && major * 10 + minor < warpspec_ptx::MIN_SM as i32
-        {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            eprintln!("skipped CUDA CLI check on pre-Volta GPU {}", dev.arch());
-            continue;
-        }
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["backend"], "gpu", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
@@ -5876,51 +5887,43 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
     }
 }
 
-/// TLC fails on Init's only state even though the constraint leaves no state to expand.
-/// The CUDA matrix also checks this endpoint in compact, spill and simulation kernels
-#[test]
+/// The interpreter's report of SpillAllPruned, whose only initial state the constraint prunes
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
-    use cuda_fixture::device::CudaCompiler;
-    use warpspec_cuda::{CompileError, driver::Driver};
-
+fn pruned_initial_on_the_cpu() -> Value {
     let spec = "specs/regress/SpillAllPruned.tla";
     let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
     let cpu = json(&reference);
     assert_eq!(reference.status.code(), Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
+    cpu
+}
+
+/// TLC fails on Init's only state even though the constraint leaves no state to expand
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_the_cpu() {
+    let cpu = pruned_initial_on_the_cpu();
     assert_eq!(cpu["trace"].as_array().unwrap().len(), 1);
     assert_eq!(cpu["trace"][0]["pruned"], true);
     assert_eq!(cpu["trace"][0]["tla"]["x"], "1");
     assert!(cpu["stats"].is_null());
-    // this suite also runs on CPU hosts. cuda_matrix requires the device unconditionally
-    if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
-        eprintln!("skipped CUDA comparison because WARPSPEC_NO_GPU is set");
-        return;
-    }
-    let dev = match Driver::load().and_then(|driver| driver.device(0)) {
-        Ok(dev) => dev,
-        Err(error) => {
-            eprintln!("skipped CUDA comparison: {error}");
-            return;
-        }
-    };
+}
+
+/// The CUDA kernels fail on the same state with the CPU's trace, in the plain, compact, spill
+/// and simulation programs
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
+    use cuda_fixture::device::CudaCompiler;
+
+    let cpu = pruned_initial_on_the_cpu();
+    let dev = cuda_fixture::device();
     for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let rendered = match cuda_fixture::initial(&dev, backend) {
-            Ok(rendered) => rendered,
-            Err(error @ CompileError::ArchTooOld { .. }) => {
-                eprintln!("skipped CUDA comparison: {error}");
-                continue;
-            }
-            Err(error @ (CompileError::Nvrtc(_) | CompileError::UnsupportedArch { .. })) => {
-                eprintln!("skipped NVRTC comparison: {error}");
-                continue;
-            }
-            Err(error) => panic!("{backend:?}: {error}"),
-        };
+        let rendered =
+            cuda_fixture::initial(&dev, backend).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
         assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
-        eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
     }
 }
 
@@ -16826,5 +16829,650 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
             assert_eq!(v["cpu_backend"], engine, "{what}: {v}");
             assert_eq!(entries(), usize::from(kept), "{what}: {v}");
         }
+    }
+}
+
+/// Init's second branch divides by zero after `x = 0` passes `Inv`, so TLC stops with exit 75
+/// and `(1, 1, 1)`; spilling Init's level (with or without `--checkpoint`) must keep that stop
+#[test]
+fn init_fault_stops_when_init_spills_with_or_without_checkpoint() {
+    let spec = "tests/specs/tlc/InitFaultPasses.tla";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{backend}: {v}");
+        assert_eq!(totals["distinct"], 1, "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sp1 = dir.path().join("spill-1");
+    let sp2 = dir.path().join("spill-2");
+    let ck = dir.path().join("ck");
+    let (sp1_s, sp2_s, ck_s) = (
+        sp1.to_str().unwrap(),
+        sp2.to_str().unwrap(),
+        ck.to_str().unwrap(),
+    );
+    for (label, extra, ck_mode) in [
+        ("auto-ram-0", vec!["--auto-ram", "0"], None),
+        (
+            "spill-ram-0",
+            vec!["--spill", sp1_s, "--spill-ram", "0"],
+            None,
+        ),
+        (
+            "spill-checkpoint",
+            vec!["--spill", sp2_s, "--spill-ram", "0", "--checkpoint", ck_s],
+            Some("spill"),
+        ),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend(extra);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{label}: {v}");
+        assert_eq!(v["result"], "error", "{label}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{label}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{label}: {v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill", "{label}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{label}: {v}");
+        assert_eq!(totals["distinct"], 1, "{label}: {v}");
+        assert!(v["trace"].is_null(), "{label}: {v}");
+        if let Some(mode) = ck_mode {
+            assert_eq!(v["checkpoint"]["mode"], mode, "{label}: {v}");
+        }
+    }
+}
+
+/// Under `--continue`, `ContinueKinds` meets `Boom`'s Assert expanding `x = 1` before `Inv`'s
+/// evaluation error on `x = 3`, so TLC stops with exit 14 (`Boom`); spilling under `--auto-ram 0`
+/// must preserve that exact stop order rather than falling back to the evaluation error
+#[test]
+fn spilled_continue_keeps_tlc_stop_order_on_continue_kinds() {
+    let spec = "tests/specs/tlc/ContinueKinds.tla";
+    for (backend, extra, expect_spill) in [
+        (AUTO_COLD, &[][..], false),
+        ("interp", &[][..], false),
+        ("jit", &[][..], false),
+        ("jit", &["--auto-ram", "0"][..], true),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--continue",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        let v = json(&out);
+        let at = format!("{backend} {extra:?}");
+        assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
+        assert_eq!(v["error"]["action"], "Boom", "{at}: {v}");
+        assert_eq!(trace_xs(&v), [0, 1], "{at}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 3, "{at}: {v}");
+        assert_eq!(totals["distinct"], 3, "{at}: {v}");
+        assert_eq!(totals["depth"], 2, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+        if expect_spill {
+            assert_eq!(v["runner"]["index"]["kind"], "spill", "{at}: {v}");
+        }
+    }
+}
+
+/// Constrained `MC_EWD998_big_N2` keeps TLC's exact per-action coverage and pruned count
+/// across backends and between 1 and 4 threads
+#[test]
+fn coverage_of_constrained_ewd998_matches_tlc_on_one_and_four_threads() {
+    let spec = "specs/ewd998/MC_EWD998_big.tla";
+    let cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let plain = json(&run(&[
+        "check",
+        spec,
+        cfg,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "4",
+        "--json",
+    ]));
+    assert_eq!(plain["exit_code"], 0, "{plain}");
+    assert_eq!(counts(&plain), (16_354, 83_308, 35), "{plain}");
+    assert!(plain["coverage"].is_null(), "{plain}");
+
+    let expected_rows = serde_json::json!([
+        ["Init", 32, 32],
+        ["InitiateProbe", 140, 26_528],
+        ["PassToken", 822, 1_562],
+        ["SendMsg", 3_821, 15_777],
+        ["RecvMsg", 3_284, 23_632],
+        ["Deactivate", 8_255, 15_777]
+    ]);
+    for (backend, threads) in [
+        (AUTO_COLD, "1"),
+        ("interp", "1"),
+        ("jit", "1"),
+        ("jit", "4"),
+    ] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            threads,
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{backend} t={threads}");
+        assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "{at}: {v}");
+        assert_eq!(v["coverage_constraint_pruned"], 4_385, "{at}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(Value::Array(rows), expected_rows, "{at}: {v}");
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 16_354, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+    }
+}
+
+/// DOT dumps stay byte-identical between 1 and 4 threads on wide levels (`MC_EWD998_big_N2`)
+/// and keep exact node, edge, and state counts on `SYMMETRY` safety models (`MCVoting`)
+#[test]
+fn dump_dot_and_states_cover_symmetry_and_multi_thread_parity() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ewd_spec = "specs/ewd998/MC_EWD998_big.tla";
+    let ewd_cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let dot1 = dir.path().join("ewd-t1.dot");
+    let dot4 = dir.path().join("ewd-t4.dot");
+    for (threads, path) in [("1", &dot1), ("4", &dot4)] {
+        let out = run(&[
+            "check",
+            ewd_spec,
+            ewd_cfg,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            threads,
+            "--dump-dot",
+            path.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "t={threads}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "t={threads}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 16_354, "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 78_891, "t={threads}: {v}");
+    }
+    assert_eq!(
+        std::fs::read(&dot1).expect("read t1 dot"),
+        std::fs::read(&dot4).expect("read t4 dot"),
+        "1-thread and 4-thread DOT dumps must match byte for byte"
+    );
+
+    let sym_spec = "specs/sym/Paxos/MCVoting.tla";
+    let sym_cfg = "specs/sym/Paxos/MCVoting.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let dot = dir.path().join(format!("voting-{backend}.dot"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-dot",
+            dot.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} dot: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 77, "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 450, "{backend} dot: {v}");
+        assert!(
+            std::fs::read_to_string(&dot)
+                .expect("read dot")
+                .starts_with("strict digraph DiskGraph {"),
+            "{backend} dot header"
+        );
+
+        let states = dir.path().join(format!("voting-{backend}.states"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-states",
+            states.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} states: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} states: {v}");
+        assert_eq!(v["dump_states"]["states"], 77, "{backend} states: {v}");
+        let body = std::fs::read_to_string(&states).expect("read states");
+        assert!(body.contains("State 77:\n"), "{backend} states 77");
+        assert!(!body.contains("State 78:\n"), "{backend} states 78");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.dot")).expect("interp dot"),
+        std::fs::read(dir.path().join("voting-jit.dot")).expect("jit dot"),
+        "MCVoting DOT dumps must match between interp and jit"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.states")).expect("interp states"),
+        std::fs::read(dir.path().join("voting-jit.states")).expect("jit states"),
+        "MCVoting states dumps must match between interp and jit"
+    );
+}
+
+/// A violated temporal property under `--coverage` still reports per-action coverage rows
+/// whose distinct counts sum to the model's distinct states
+#[test]
+fn liveness_violation_reports_coverage_rows() {
+    let spec = "tests/specs/tier0_liveness/Counter.tla";
+    let cfg = "tests/specs/tier0_liveness/CounterUnfair.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "temporal", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Done", "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 3, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 3, "{backend}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(
+            Value::Array(rows),
+            serde_json::json!([["Init", 1, 1], ["Next", 2, 2]]),
+            "{backend}: {v}"
+        );
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 3, "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+}
+
+/// Config substitutions (`C <- x`, `x <- Two`, cyclic `C <- Back`, `C <- Pass` with `Pass = 0`,
+/// and `C <- GuardShown`), `VIEW` refusals (`VIEW x`, `VIEW ViewOf`, `--skip-liveness`),
+/// `VIEW` errors during Init beside a temporal `PROPERTY`, and module-scoped `ViewOp <-[Sub] Rep`
+/// follow TLC's rules across backends
+#[test]
+fn cfg_substitutions_and_view_rules_follow_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+
+    let subst_tla = d.join("Subst.tla");
+    std::fs::write(
+        &subst_tla,
+        "---- MODULE Subst ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+Pass == x
+Two == 1 + 1
+Uses == C >= 0
+GuardShown == IF TRUE THEN PrintT(1) ELSE x
+Back == C
+====
+",
+    )
+    .unwrap();
+    let run_cfg = |spec: &Path, cfg_name: &str, cfg_body: &str, backend: &str, extra: &[&str]| {
+        let cfg = d.join(cfg_name);
+        std::fs::write(&cfg, cfg_body).unwrap();
+        let mut args = vec![
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
+
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstCx.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- x\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "C<-x {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "C<-x {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "The configuration file substitutes for C with the undefined identifier x.",
+            "C<-x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstXTwo.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C = 1\nCONSTANT x <- Two\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "x<-Two {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "x<-Two {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "x<-Two {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "In the configuration file, the identifier x does not appear in the specification.",
+            "x<-Two {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstBack.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Back\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(1), "C<-Back {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-Back {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "C<-Back {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstPassZero.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Pass\nCONSTANT Pass = 0\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(printed(&v), Vec::<&str>::new(), "C<-Pass=0 {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "C<-Pass=0: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstGuardShown.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- GuardShown\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        if backend == "jit" {
+            assert_eq!(code, Some(1), "GuardShown jit: {v}");
+            assert_eq!(v["result"], "stopped", "GuardShown jit: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "GuardShown jit: {v}");
+            assert_eq!(printed(&v), ["1"], "GuardShown jit: {v}");
+        } else {
+            assert_eq!(code, Some(75), "GuardShown {backend}: {v}");
+            assert_eq!(v["result"], "error", "GuardShown {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "evaluation",
+                "GuardShown {backend}: {v}"
+            );
+            assert_eq!(v["error"]["invariant"], "Uses", "GuardShown {backend}: {v}");
+            assert_eq!(printed(&v), ["1", "1"], "GuardShown {backend}: {v}");
+        }
+    }
+
+    let view_init_live_tla = d.join("ViewInitLive.tla");
+    std::fs::write(
+        &view_init_live_tla,
+        "---- MODULE ViewInitLive ----
+EXTENDS Naturals, Sequences
+VARIABLES x, tag, hist
+Init == x \\in {1, 2, 3, 0} /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>
+Next == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)
+W == [i \\in 0..2 |-> i * 10]
+Picky == W[x]
+Live == <>(x = 2)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_init_live_tla,
+            "ViewInitLive.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Picky\nPROPERTY Live\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(75), "ViewInitLive {backend}: {v}");
+        assert_eq!(v["result"], "error", "ViewInitLive {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "init_evaluation",
+            "ViewInitLive {backend}: {v}"
+        );
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 7, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["distinct"], 3, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["depth"], 1, "ViewInitLive {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewInitLive: {v}");
+        }
+    }
+
+    let view_refuse_tla = d.join("ViewRefuse.tla");
+    std::fs::write(
+        &view_refuse_tla,
+        "---- MODULE ViewRefuse ----
+EXTENDS Naturals, TLC
+CONSTANT P
+VARIABLES x, n, p
+Init == x = 0 /\\ n = 0 /\\ p \\in P
+Next == x' = 1 - x /\\ n' = (n + 1) % 3 /\\ p' = p
+View == x
+ViewOf(a) == a
+Spec == Init /\\ [][Next]_<<x, n, p>> /\\ WF_<<x, n, p>>(Next)
+Live == []<>(x = 1)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseX.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW x\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW x {backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("The view function x specified in the configuration file"),
+            "VIEW x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseArgs.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW ViewOf\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW ViewOf {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW ViewOf {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "TLC requires view function not to take any argument, but one was given: ViewOf",
+            "VIEW ViewOf {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewSkipLive.cfg",
+            "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
+            backend,
+            &["--skip-liveness"],
+        );
+        assert_eq!(code, Some(0), "skip-liveness {backend}: {v}");
+        assert_eq!(counts(&v), (2, 4, 2), "skip-liveness {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "skip-liveness: {v}");
+        }
+    }
+
+    std::fs::write(
+        d.join("Sub.tla"),
+        "---- MODULE Sub ----
+EXTENDS Naturals
+VARIABLE x
+ViewOp == x
+Rep == x \\div 2
+====
+",
+    )
+    .unwrap();
+    let scoped_tla = d.join("ScopedView.tla");
+    std::fs::write(
+        &scoped_tla,
+        "---- MODULE ScopedView ----
+EXTENDS Sub
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedSub.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 3, "ViewOp<-[Sub] {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewOp<-[Sub]: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedGlobal.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <- Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(counts(&v), (2, 5, 1), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 2, "ViewOp<-Rep {backend}: {v}");
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedConst.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\nCONSTANT ViewOp = 0\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "ViewOp=0 {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "ViewOp=0 {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"], "The view function ViewOp cannot be a constant.",
+            "ViewOp=0 {backend}: {v}"
+        );
     }
 }

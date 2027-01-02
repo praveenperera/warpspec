@@ -38,7 +38,7 @@ enum Ground {
     ProtectedBy(Vec<TestId>),
     /// It tested this code, which no longer exists
     CodeGone(Vec<String>),
-    /// It ran the commands or files its strings name in these words, which no source has now
+    /// It ran the commands or files its strings name in these words, which no tracked text has now
     WordsGone(Vec<Phrase>),
 }
 

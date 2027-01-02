@@ -1,0 +1,244 @@
+{
+  "case": {
+    "id": "StartupSubstituted",
+    "spec": "tests/specs/tier0/StartupSubstituted.tla",
+    "cfg": "StartupSubstituted"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "StartupSubstituted.cfg": "907c5f7db09878993b74bb1f7671933ec13743fee63e0282fc710b61fcf91863",
+    "StartupSubstituted.tla": "8a7f6c6c4e691b6dc47e41cd55ebdbb57de1471fb5bc2ef12364883c683e06e4"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value)"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value)"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes B, which prints, writes a file or reads one the spec may change, for the constant C, which TLC computes anew at each use while it keeps B's first value"
+      }
+    }
+  }
+}
