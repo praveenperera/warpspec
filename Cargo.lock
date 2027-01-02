@@ -1713,6 +1713,7 @@ dependencies = [
 name = "warpspec-tlc-value"
 version = "0.5.0"
 dependencies = [
+ "itoa",
  "libc",
  "serde",
  "serde_json",

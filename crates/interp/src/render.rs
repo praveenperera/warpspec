@@ -1,7 +1,5 @@
 //! A trace row keeps TLC's text and the corresponding JSON from the same concrete values
 
-use std::borrow::Cow;
-
 use serde_json::{Map, Value as Json, json};
 use warpspec_tlc_value::formats::java_format;
 use warpspec_value::kind::value_vec_limit;
@@ -194,25 +192,31 @@ pub(crate) fn show_record(
     })
 }
 
-/// The value TLC prints for `v`, where its text is known
-#[inline]
-fn printable<'v>(prog: &Program, b: Budget<'_>, v: &'v Value) -> R<Cow<'v, Value>> {
+/// The value TLC prints for `v`, where its text is known: `v` itself, or the one `converted`
+/// then holds
+fn printable<'v>(
+    prog: &Program,
+    b: Budget<'_>,
+    v: &'v Value,
+    converted: &'v mut Option<Value>,
+) -> R<&'v Value> {
     let v = if v.has_opaque_lazy() {
-        Cow::Owned(v.graph_copy(b).map_err(|f| {
+        let listed = converted.insert(v.graph_copy(b).map_err(|f| {
             Fault::unsupported(format!(
                 "printing a stored function whose conversion fails: {f}"
             ))
-        })?)
+        })?);
+        if listed.has_opaque_lazy() {
+            return Err(Fault::unsupported(
+                "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+            ));
+        }
+        listed
     } else {
-        Cow::Borrowed(v)
+        v
     };
-    if matches!(v, Cow::Owned(_)) && v.has_opaque_lazy() {
-        return Err(Fault::unsupported(
-            "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
-        ));
-    }
     if prog.replay_trace {
-        crate::value::check_replay_text(&v)?;
+        crate::value::check_replay_text(v)?;
     }
     Ok(v)
 }
@@ -239,7 +243,7 @@ pub(crate) fn push_state(
     check_width(prog, state.len())?;
     for (i, (name, v)) in prog.hir.vars.iter().zip(state).enumerate() {
         push_line(text, i == 0, i + 1 == state.len(), name);
-        push_value(text, prog, &*printable(prog, b, v)?);
+        push_value(text, prog, printable(prog, b, v, &mut None)?);
     }
     Ok(())
 }
@@ -257,8 +261,9 @@ fn render<'a, 'v>(
     while let Some((name, value)) = fields.next() {
         let (shown, json) = match value {
             Some(v) => {
-                let v = printable(prog, b, v)?;
-                (shown_value(prog, &v), v.to_json())
+                let mut converted = None;
+                let v = printable(prog, b, v, &mut converted)?;
+                (shown_value(prog, v), v.to_json())
             }
             None => ("null".into(), Json::Null),
         };
