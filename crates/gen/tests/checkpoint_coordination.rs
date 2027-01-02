@@ -73,7 +73,7 @@ TypeOK == f \in [{factor} \X Nodes -> BOOLEAN]"
         ))
     };
     case("Nat").declines(invariant_error("TypeOK"), (1, 1, 1), Decline::Feature);
-    case("{1, TRUE}").declines(invariant_error("TypeOK"), (1, 1, 1), Decline::Identity);
+    case("{1, TRUE}").declines(invariant_error("TypeOK"), (1, 1, 1), Decline::Feature);
 }
 
 fn interval_product(init: &str, inv: &str) -> Case {

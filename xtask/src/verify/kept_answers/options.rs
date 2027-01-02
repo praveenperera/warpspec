@@ -8,10 +8,11 @@ use std::process::Command;
 use color_eyre::eyre::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::answer::{self, By, Limit, Run};
+use super::answer::{self, Aspect, By, Limit, Run};
+use super::differences::Differences;
 use super::judge::{Loss, same_verdict};
 use super::record::{Case, CaseId, Flags, Inputs, Mode, Search, Tlc, inputs_naming};
-use super::run::{TIMEOUT, hermetic};
+use super::run::{TIMEOUT, hermetic, without_dir};
 use crate::util::{self, Waited};
 use crate::verify::release_record::Sha256Digest;
 use crate::verify::trace_validate::oracle::Oracle;
@@ -120,7 +121,7 @@ impl List {
     }
 
     /// The mode whose exit codes the command has
-    fn mode(&self) -> Mode {
+    pub fn mode(&self) -> Mode {
         match (&self.ask, self.search()) {
             (Ask::Check { .. }, Search::Continue) => Mode::AutoContinue,
             (Ask::Check { .. } | Ask::Tlc(_), _) => Mode::AutoCold,
@@ -165,11 +166,14 @@ impl List {
         }
         let run = match util::capture(&mut cmd, Some(TIMEOUT))? {
             Waited::TimedOut => Run::CutOff(Limit::Time),
-            Waited::Done(out) => self
-                .read(out.status.code(), &out.stdout, &out.stderr)
-                .unwrap_or_else(|e| Run::NoReport {
-                    detail: format!("{e:#}"),
-                }),
+            Waited::Done(out) => {
+                let [stdout, stderr] =
+                    [&out.stdout, &out.stderr].map(|text| without_dir(text, dir.path()));
+                self.read(out.status.code(), &stdout, &stderr)
+                    .unwrap_or_else(|e| Run::NoReport {
+                        detail: format!("{e:#}"),
+                    })
+            }
         };
         let wrote = (self.args().iter())
             .filter(|name| !inputs.holds(name) && Path::new(name).is_relative())
@@ -231,13 +235,27 @@ impl Row {
         Ok(())
     }
 
-    /// What is wrong with a build's run of this list, if anything
-    pub fn loss(&self, now: &Ran) -> Option<Loss> {
-        let mode = self.list.mode();
-        let tlc = (self.tlc.as_ref()).filter(|tlc| match tlc {
+    fn tlcs_answer(&self) -> Option<&Tlc> {
+        (self.tlc.as_ref()).filter(|tlc| match tlc {
             Tlc::Answered(_) | Tlc::Walks(_) => true,
             Tlc::NoAnswer { .. } | Tlc::NotCaptured(_) => false,
-        });
+        })
+    }
+
+    /// The parts of a build's answer that are not TLC's, where both answered
+    pub fn differences(&self, now: &Ran) -> Option<Vec<Aspect>> {
+        match &now.run {
+            Run::Answered { answer, .. } => {
+                self.tlcs_answer()?.differences(answer, self.list.mode())
+            }
+            Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. } => None,
+        }
+    }
+
+    /// What is wrong with a build's run of this list, if anything
+    pub fn loss(&self, now: &Ran, listed: &Differences) -> Option<Loss> {
+        let mode = self.list.mode();
+        let tlc = self.tlcs_answer();
         match &now.run {
             Run::CutOff(limit) => return Some(Loss::CutOff(*limit)),
             Run::NoReport { detail } => return Some(Loss::NoReport(detail.clone())),
@@ -260,8 +278,13 @@ impl Row {
                     }
                     (None, Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. }) => None,
                 };
+                let before = match &self.was.run {
+                    Run::Answered { answer, .. } => Some(answer),
+                    Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. } => None,
+                };
                 if let Some(Loss::NotTlcs(d) | Loss::NotTheBaselines(d)) = &wrong
                     && !d.is_empty()
+                    && (listed.cover(&self.list.id, mode, d, before, got)).is_none()
                 {
                     return wrong;
                 }

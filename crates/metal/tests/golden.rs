@@ -2,6 +2,7 @@
 //! TLC gives for EWD998_N3_safety.cfg: exact distinct, generated and depth
 #![cfg(target_os = "macos")]
 
+use warpspec_lir::admission::Admitted;
 use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options};
 
@@ -12,7 +13,7 @@ fn golden(n: u32) -> Model {
 #[test]
 fn golden_ewd998_n3_matches_tlc() {
     let opts = Options::fixed(22, 1 << 20);
-    let out = bfs::run(&golden(3), &opts).expect("search");
+    let out = bfs::run(Admitted::check(&golden(3)).unwrap(), &opts).expect("search");
     assert_eq!(out.stop, None);
     assert_eq!(
         (out.totals.distinct, out.totals.gen_all, out.totals.depth),
@@ -21,7 +22,7 @@ fn golden_ewd998_n3_matches_tlc() {
         out.totals
     );
     // the same search again: a fresh table must give the same counts
-    let again = bfs::run(&golden(3), &opts).expect("search");
+    let again = bfs::run(Admitted::check(&golden(3)).unwrap(), &opts).expect("search");
     assert_eq!(again.totals, out.totals);
 }
 
@@ -30,7 +31,7 @@ fn golden_ewd998_n3_matches_tlc() {
 #[test]
 fn golden_ewd998_n3_reports_a_full_table() {
     let opts = Options::fixed(18, 1 << 20);
-    let out = bfs::run(&golden(3), &opts).expect("search");
+    let out = bfs::run(Admitted::check(&golden(3)).unwrap(), &opts).expect("search");
     let stop = out.stop.expect("a stop");
     assert_ne!(stop.err & bfs::ERR_TABLE_FULL, 0, "{stop:?}");
 }
@@ -46,7 +47,7 @@ fn golden_ewd998_n3_grows_its_table_exactly() {
             grow_load,
             ..Options::fixed(18, 1 << 20)
         };
-        let out = bfs::run(&golden(3), &opts).expect("search");
+        let out = bfs::run(Admitted::check(&golden(3)).unwrap(), &opts).expect("search");
         assert_eq!(out.stop, None, "grow_load {grow_load}");
         assert_eq!(
             (out.totals.distinct, out.totals.gen_all, out.totals.depth),
@@ -70,7 +71,7 @@ fn golden_ewd998_n3_grows_its_table_exactly() {
 #[ignore]
 fn golden_ewd998_n4_matches_tlc() {
     let opts = Options::fixed(29, 1 << 25);
-    let out = bfs::run(&golden(4), &opts).expect("search");
+    let out = bfs::run(Admitted::check(&golden(4)).unwrap(), &opts).expect("search");
     eprintln!(
         "N=4: {:?} search {:.3} s gpu {:.3} s compile {:.3} s setup {:.3} s",
         out.totals, out.seconds, out.gpu_s, out.compile_s, out.setup_s

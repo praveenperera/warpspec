@@ -442,6 +442,7 @@ fn check_composition_mode(
                 assert_eq!(got, trace, "{at}");
                 match exit {
                     12 => assert_eq!(v["violation"]["property"], "Inv", "{at}"),
+                    13 => assert_eq!(v["violation"]["property"], "Joined", "{at}"),
                     14 => assert_eq!(v["error"]["kind"], "assert", "{at}"),
                     255 => assert_eq!(v["error"]["kind"], "composed_evaluation", "{at}"),
                     75 => assert_eq!(v["error"]["kind"], "next_evaluation", "{at}"),
@@ -538,15 +539,41 @@ Inv == x = 0 \/ (x = 1 /\ y = 2 /\ z = 2)",
 }
 
 #[test]
-fn declines_effects_and_non_generating_contexts() {
-    for (next, cfg) in [
-        (r"(PrintT(x) /\ A) \cdot B", ""),
-        (r"A \cdot (PrintT(x) /\ B)", ""),
-        (r"ENABLED (A \cdot B) /\ UNCHANGED x", ""),
-        (r"A \cdot B", "ACTION_CONSTRAINT Step"),
-        (r"A \cdot B", "PROPERTY Safe"),
-        (r"A", "PROPERTY Joined"),
-    ] {
+fn a_composition_answers_beside_checks_of_the_outer_step() {
+    let body = |next| {
+        format!(
+            r"VARIABLE x
+Init == x = 0
+A == x' = 1
+B == x' = 0
+Step == x' = x
+Inv == TRUE
+Safe == [][Step]_x
+Joined == [][A \cdot B]_x
+Next == {next}"
+        )
+    };
+    check_composition(
+        &body(r"ENABLED (A \cdot B) /\ UNCHANGED x"),
+        "",
+        0,
+        (2, 1, 1),
+        &[],
+    );
+    check_composition(
+        &body(r"A \cdot B"),
+        "ACTION_CONSTRAINT Step",
+        0,
+        (3, 1, 1),
+        &[],
+    );
+    check_composition(&body(r"A \cdot B"), "PROPERTY Safe", 0, (3, 1, 1), &[]);
+    check_composition(&body("A"), "PROPERTY Joined", 13, (2, 2, 2), &[0, 1]);
+}
+
+#[test]
+fn declines_effects_in_a_composition() {
+    for next in [r"(PrintT(x) /\ A) \cdot B", r"A \cdot (PrintT(x) /\ B)"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
@@ -558,20 +585,13 @@ VARIABLE x
 Init == x = 0
 A == x' = 1
 B == x' = 0
-Step == x' = x
-Safe == [][Step]_x
-Joined == [][A \cdot B]_x
 Next == {next}
 ====
 "
             ),
         )
         .unwrap();
-        std::fs::write(
-            root.join("Refuse.cfg"),
-            format!("INIT Init\nNEXT Next\n{cfg}\n"),
-        )
-        .unwrap();
+        std::fs::write(root.join("Refuse.cfg"), "INIT Init\nNEXT Next\n").unwrap();
         for backend in harness::active_backends(&["jit", "rustc"]) {
             let out = harness::warpspec(&[
                 "check",

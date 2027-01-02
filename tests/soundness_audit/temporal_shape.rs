@@ -889,15 +889,6 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(
-                "OpParamBoxAction",
-                out.status.code(),
-                &v,
-                Decline::Generation("property def_arg capture 0:0 is a deferred Operator"),
-            );
-            continue;
-        }
         assert_eq!(
             out.status.code(),
             Some(13),
@@ -1192,15 +1183,6 @@ fn recursive_temporal_cycles_exit_255_while_terminating_recursion_passes() {
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(
-                "RecTempTerm",
-                out.status.code(),
-                &v,
-                Decline::Generation("state predicate 0 capture 0:0 is a deferred Argument"),
-            );
-            continue;
-        }
         assert_eq!(out.status.code(), Some(0), "RecTempTerm [{backend}]: {v}");
         assert_eq!(v["stats"]["distinct"], 2, "RecTempTerm [{backend}]: {v}");
         assert_eq!(v["stats"]["generated"], 3, "RecTempTerm [{backend}]: {v}");
@@ -1418,15 +1400,6 @@ fn nonstandard_specification_shapes_and_tlcget_distinct_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(
-                "SpecEnabled",
-                out.status.code(),
-                &v,
-                Decline::Generation("an ENABLED outside a predicate over a stored state"),
-            );
-            continue;
-        }
         assert_eq!(out.status.code(), Some(11), "SpecEnabled [{backend}]: {v}");
         assert_eq!(v["result"], "deadlock", "SpecEnabled [{backend}]: {v}");
         let totals = crate::support::stop_totals(&v);
@@ -1619,15 +1592,6 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(
-                "BoxedParamName",
-                out.status.code(),
-                &v,
-                Decline::Generation("invariant p capture 0:0 is a deferred Argument"),
-            );
-            continue;
-        }
         assert_eq!(
             out.status.code(),
             Some(12),

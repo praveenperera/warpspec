@@ -1,5 +1,5 @@
 //! The Cranelift JIT runner: a verified CPU verdict package compiled in this process and searched
-//! by the host's drivers through the model ABI ([`super::native`]), so checking it runs no rustc
+//! by the host's drivers ([`super::native`]), so checking it runs no rustc
 //!
 //! [`JitRun::new`] admits a package and a claim request before compiling anything: only a
 //! verdict package compiled for the CPU, whose states the host's drivers take and the request
@@ -7,38 +7,35 @@
 //! entry points ([`CompiledModel`]), the trace walks ([`TracedModel`], compiled lazily when
 //! needed) and, when the PROPERTIES
 //! need the pass, the liveness atoms ([`LiveModel`]), all against one [`Hosts`], so the
-//! checker's runtime and the model's interned-value arena are the same to each. The table this
-//! module builds only forwards the host's calls to that code; the host searches, and
-//! [`JitRun::search`] returns its [`HostExit`] as the child runner's decoder admits it
-//!
-//! Everything the table points at lives in the [`JitRun`], which outlives the one run the host
-//! installs it for and is freed after it, so no run sees another's code, names or initial states
+//! checker's runtime and the model's interned-value arena are the same to each. The host calls
+//! that code through [`CompiledCode`] and searches, and [`JitRun::search_with`] returns its
+//! [`HostExit`] as the child runner's decoder admits it
 
-use std::any::Any;
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use color_eyre::eyre::eyre;
 use warpspec_abi::FaultKind;
-use warpspec_abi::wire::claim::Request;
+use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
 use warpspec_cranelift::{
-    EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, StateBuf,
+    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, StateBuf,
     TracedModel,
 };
 use warpspec_gen::pipeline::{CompileTarget, CompiledPackage, ModelPurpose};
 use warpspec_host::HostExit;
-use warpspec_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
-use warpspec_host::model_abi::{
-    ABI_VERSION, EmitBuild, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Extras, Fairness,
-    KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions, LivenessCheck,
-    LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable,
-    PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
-    StrRef, SuccessorChunk, TableauNode, U32Slice, ValueVisitor, WriteBytes,
+use warpspec_host::compiled::{
+    CompiledCode, Entry, Fairness, InitOrder, LiveEntry, LivenessCheck, LivenessFacts, ModelArena,
+    ModelFacts, ModelRuntime, PropertyAtom, PrunedFacts, RecoveryFacts, Solution, SuccessorChunk,
+    TableauNode, ValueWriter, conform_alone, intern,
 };
-use warpspec_host::rt::{HOOKS, Hooks};
+use warpspec_host::generated::{
+    self, ArenaUnanswered, NextOverflow, OrderedBuild, OrderedWalk, OverflowAction,
+};
+use warpspec_host::rt::HOOKS;
+use warpspec_host::trace::Kind;
 use warpspec_lir::cpu::{CpuLowered, RuntimeHooks, lower_cpu_module};
 use warpspec_lir::interp;
 use warpspec_lir::ir::{ArenaFn, InitStop, VisitOp};
@@ -102,23 +99,17 @@ impl From<NativeError> for JitError {
 pub(crate) struct CachedInputs<'a> {
     pub(crate) name: &'a str,
     pub(crate) startup_id: warpspec_abi::wire::claim::StartupId,
-    pub(crate) artifact_id: warpspec_abi::wire::claim::ArtifactId,
     pub(crate) meta: &'a ModelMeta,
     pub(crate) layout: &'a Layout,
-    pub(crate) intern: Option<&'a warpspec_lir::ir::Intern>,
-    pub(crate) init_stop: Option<&'a InitStop>,
-    pub(crate) unkeyed_init: &'a [warpspec_abi::wire::claim::UnkeyedInit],
     pub(crate) checks_liveness: bool,
 }
 
 /// A verified CPU package compiled for one claim request, ready for the host to search
 pub struct JitRun {
-    tables: Tables,
-    /// Reference-counted so moving `JitRun` never invalidates the raw `ctx` pointer held by `tables.vt`
+    facts: Arc<ModelFacts>,
     model: Arc<JitModel>,
     request: Request,
-    /// What the package checks, which the request was admitted against
-    deadlock: bool,
+    /// Whether the package checks temporal properties, which the request was admitted against
     liveness: bool,
 }
 
@@ -167,12 +158,11 @@ impl JitRun {
             package.layout().clone(),
             image(),
         )?);
-        let tables = Tables::new(&model, &meta)?;
+        let facts = Arc::new(facts(&model, &meta)?);
         Ok(Self {
-            tables,
+            facts,
             model,
             request: request.clone(),
-            deadlock: checks.deadlock,
             liveness: checks.liveness,
         })
     }
@@ -197,8 +187,10 @@ impl JitRun {
             liveness: cached.checks_liveness,
         };
         Admission::check(checks, request).map_err(JitError::Refused)?;
-        let encoding = warpspec_abi::wire::claim::Encoding::Packed {
-            artifact: cached.artifact_id,
+        let artifact_id = ArtifactId::from_hex(artifact.model.module_digest())
+            .map_err(|_| JitError::Refused(Refusal::Request("startup or decoder")))?;
+        let encoding = Encoding::Packed {
+            artifact: artifact_id,
         };
         if request.startup != cached.startup_id
             || request.model.as_str() != cached.name
@@ -211,17 +203,13 @@ impl JitRun {
             artifact,
             cached.meta,
             cached.layout.clone(),
-            cached.intern.cloned(),
-            cached.init_stop.cloned(),
-            cached.unkeyed_init.to_vec(),
             lazy_module,
         )?);
-        let tables = Tables::new(&model, cached.meta)?;
+        let facts = Arc::new(facts(&model, cached.meta)?);
         Ok(Self {
-            tables,
+            facts,
             model,
             request: request.clone(),
-            deadlock: checks.deadlock,
             liveness: checks.liveness,
         })
     }
@@ -261,24 +249,12 @@ impl JitRun {
 
     /// Search with this run's explicit storage policy
     pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, JitError> {
-        let extras = self.extras();
-        // SAFETY: the table and everything it points at live in `self`, which outlives the
-        // call, and its callbacks keep the ABI's contract over the model's own states
-        let admitted = unsafe {
-            Admitted::new(
-                &self.tables.vt,
-                Checks {
-                    name: &self.tables.name,
-                    words: self.model.words,
-                    deadlock: self.deadlock,
-                    liveness: self.liveness,
-                },
-                // the checkpoint uses the verified artifact identity in the request
-                ModelCode::Library(0),
-                extras,
-                &self.request,
-            )
-        }
+        let admitted = Admitted::new(
+            Arc::clone(&self.facts),
+            Arc::clone(&self.model) as Arc<dyn CompiledCode>,
+            self.liveness,
+            &self.request,
+        )
         .map_err(JitError::Refused)?;
         let result = admitted.search_with(storage);
         // only replace an error or damaged search result so a valid row-0 violation from the
@@ -301,47 +277,22 @@ impl JitRun {
         Ok(result?)
     }
 
-    /// Match a log on this admitted model while the host owns its table
+    /// Match a log on this admitted model
     pub fn conform(
         &self,
         log: warpspec_host::conform::Match<'_>,
     ) -> color_eyre::Result<serde_json::Value> {
-        use warpspec_host::model_abi::{Width, conform_alone};
-        let width = Width::of(self.model.words).map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-        // SAFETY: self owns the table and all callbacks for the scoped installation
-        let result = unsafe {
-            conform_alone(
-                &self.tables.vt,
-                width,
-                ModelCode::Library(0),
-                self.extras(),
-                log,
-            )
-        };
+        let result = conform_alone(
+            Arc::clone(&self.facts),
+            Arc::clone(&self.model) as Arc<dyn CompiledCode>,
+            log,
+        );
         if result.is_err()
             && let Some(err) = self.model.traced_error()
         {
             return Err(JitError::Compile(err).into());
         }
         result
-    }
-
-    /// What the host knows of the model beside its table
-    fn extras(&self) -> Extras {
-        let live = self.model.live.as_ref();
-        Extras {
-            stream: Some(stream_successors),
-            init_generation: match &self.model.init_stop {
-                Some(InitStop::Generation { fault, .. }) => Some(*fault),
-                _ => None,
-            },
-            unkeyed_init: self.model.unkeyed_init.clone(),
-            init_error: self.tables.view_init_error,
-            inv_one_code: self.tables.inv_one_code,
-            dense_key_bits: self.tables.dense_key_bits,
-            live_init: live.and_then(LiveModel::init_entry),
-            live_atom_fault: live.and_then(LiveModel::atom_fault_entry),
-        }
     }
 }
 
@@ -424,8 +375,8 @@ impl LoadedCode {
     }
 }
 
-/// What the callbacks reach through the table's context: the compiled code, all of it against
-/// one [`Hosts`], with what decodes the model's states
+/// What a run reaches: the compiled code, all of it against the same runtime and arena, with
+/// what decodes the model's states
 struct JitModel {
     words: usize,
     entry: EntryPoints,
@@ -434,8 +385,6 @@ struct JitModel {
     /// Verified module retained for lazy trace compilation, row-0 ordered interpretation,
     /// and lazy pruned-state decoder construction
     module: ModuleSource,
-    /// Whether the model calls the checker's runtime (`meta.runtime`)
-    has_runtime: bool,
     /// Compiled lazily on demand when trace walks, overflow diagnostics, or repeated ordered
     /// walks need native code
     traced: OnceLock<Result<TracedModel, warpspec_cranelift::Error>>,
@@ -444,16 +393,18 @@ struct JitModel {
     built_traced: Mutex<Option<warpspec_cranelift::TracedImage>>,
     /// Whether a lazily compiled `TracedImage` should be retained for cache persistence
     capture_traced: AtomicBool,
-    /// Number of `traced_ordered` calls seen so far; the first call interprets the ordered walk
+    /// Number of ordered walks seen so far; the first call interprets the ordered walk
     /// directly when pure and bounded, avoiding Cranelift trace compilation on passing runs
     ordered_calls: AtomicUsize,
     live: Option<LiveModel>,
     layout: Layout,
-    init: Vec<u64>,
     /// Where Init's evaluation stops after its states, as the module records it
     init_stop: Option<InitStop>,
     unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
-    hosts: Hosts,
+    /// The checker's runtime, for a model that calls it
+    runtime: Option<Runtime>,
+    /// The model's interned-value arena, for a model that has one
+    arena: Option<RunArena>,
     /// The decoders of the states CONSTRAINT or ACTION_CONSTRAINT prunes, built lazily
     pruned: OnceLock<Result<Decoder, String>>,
 }
@@ -546,7 +497,6 @@ impl JitModel {
             entry: code.model.entry_points(),
             _compiled: code.model,
             module: ModuleSource::Ready(m.clone()),
-            has_runtime: m.meta.runtime,
             traced: code
                 .traced
                 .map_or_else(OnceLock::new, |t| OnceLock::from(Ok(t))),
@@ -555,10 +505,10 @@ impl JitModel {
             ordered_calls: AtomicUsize::new(0),
             live: code.live,
             layout,
-            init: meta.init.clone(),
             init_stop: m.meta.init_stop.clone(),
             unkeyed_init: m.meta.unkeyed_init.clone(),
-            hosts,
+            runtime: hosts.runtime,
+            arena: hosts.arena.map(RunArena),
             pruned: OnceLock::new(),
         })
     }
@@ -567,23 +517,21 @@ impl JitModel {
         artifact: warpspec_cranelift::wscode::Artifact,
         meta: &ModelMeta,
         layout: Layout,
-        intern: Option<warpspec_lir::ir::Intern>,
-        init_stop: Option<InitStop>,
-        unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
         lazy_module: impl FnOnce() -> Result<VerifiedModule, String> + Send + 'static,
     ) -> Result<Self, JitError> {
         let hosts = artifact.model.hosts(meta.runtime.is_some().then(runtime));
+        let recorded = artifact.model.meta();
         if (layout.uses_intern() && hosts.arena.is_none())
-            || (hosts.arena.is_some() != intern.is_some())
-            || (intern.is_some()
-                && artifact.model.meta().layout
+            || (hosts.arena.is_some()
+                && recorded.layout
                     != Some(warpspec_lir::ir::LayoutId::for_model(
                         &layout,
-                        intern.as_ref(),
+                        artifact.model.intern(),
                     )))
         {
             return Err(JitError::Refused(Refusal::Request("arena layout")));
         }
+        let (init_stop, unkeyed_init) = (recorded.init_stop.clone(), recorded.unkeyed_init.clone());
         let code = LoadedCode::of_image(artifact, meta, &hosts)?;
         Ok(Self {
             words: meta.words,
@@ -593,7 +541,6 @@ impl JitModel {
                 compile: Mutex::new(Some(Box::new(lazy_module))),
                 cell: OnceLock::new(),
             },
-            has_runtime: meta.runtime.is_some(),
             traced: code
                 .traced
                 .map_or_else(OnceLock::new, |t| OnceLock::from(Ok(t))),
@@ -602,10 +549,10 @@ impl JitModel {
             ordered_calls: AtomicUsize::new(0),
             live: code.live,
             layout,
-            init: meta.init.clone(),
             init_stop,
             unkeyed_init,
-            hosts,
+            runtime: hosts.runtime,
+            arena: hosts.arena.map(RunArena),
             pruned: OnceLock::new(),
         })
     }
@@ -621,11 +568,13 @@ impl JitModel {
                         reason: reason.to_owned(),
                     })?;
                 on_big_stack("traced-compile", || {
-                    let image = warpspec_cranelift::TracedImage::compile(
-                        module,
-                        self.hosts.runtime.is_some(),
-                    )?;
-                    let model = image.load_in(&self.hosts)?;
+                    let hosts = Hosts {
+                        runtime: self.runtime,
+                        arena: self.arena.as_ref().map(|a| a.0.clone()),
+                    };
+                    let image =
+                        warpspec_cranelift::TracedImage::compile(module, hosts.runtime.is_some())?;
+                    let model = image.load_in(&hosts)?;
                     if self.capture_traced.load(Ordering::Relaxed)
                         && let Ok(mut slot) = self.built_traced.lock()
                     {
@@ -656,29 +605,25 @@ impl JitModel {
             .as_ref()
     }
 
-    fn arena(&self) -> Option<&warpspec_cranelift::Arena> {
-        self.hosts.arena.as_deref()
+    fn run_arena(&self) -> Option<&Arena> {
+        self.arena.as_ref().map(|a| &*a.0)
     }
 
     /// Runs `TraceWalk::Ordered` once through the LIR interpreter for a pure, bounded,
     /// non-arena row so a passing parallel BFS check never compiles `TracedModel`. Skips models
     /// with an interned-value arena or runtime effects (buffering builds past TLC's stopping
     /// point could permanently taint `arena.unanswered()` or run extra runtime effects), buffers
-    /// builds before calling `emit`, and falls back to compiled `TracedModel` on any limit or
+    /// builds before calling `visit`, and falls back to compiled `TracedModel` on any limit or
     /// failure
-    ///
-    /// # Safety
-    /// `emit` and `user` must follow the model ABI's `traced_ordered` contract
-    unsafe fn interpret_ordered(
+    fn interpret_ordered(
         &self,
         st: &[u64],
-        emit: EmitBuild,
-        user: *mut c_void,
+        visit: &mut dyn FnMut(OrderedBuild<'_, [u64]>) -> bool,
     ) -> Option<u32> {
         const MAX_INTERP_BUILDS: usize = 1024;
         const INTERP_ORDERED_FUEL: u64 = 1_000_000;
 
-        if self.arena().is_some() || self.has_runtime {
+        if self.run_arena().is_some() || self.runtime.is_some() {
             return None;
         }
 
@@ -777,22 +722,14 @@ impl JitModel {
         let mut counted = 0u32;
         for build in &builds {
             counted = counted.saturating_add(build.copies);
-            let (outcome, code, site) = build.outcome.operands();
-            // SAFETY: the ABI's emit contract: cursor and state outlive the call
-            let stop = unsafe {
-                emit(
-                    user,
-                    build.slot,
-                    build.copies,
-                    outcome,
-                    code,
-                    site,
-                    build.cursor.as_ptr(),
-                    build.cursor.len(),
-                    build.state.as_ptr(),
-                )
-            };
-            if stop != 0 {
+            let stop = visit(OrderedBuild {
+                slot: build.slot,
+                copies: build.copies,
+                cursor: &build.cursor,
+                outcome: build.outcome,
+                state: &build.state,
+            });
+            if stop {
                 return Some(counted);
             }
         }
@@ -801,239 +738,88 @@ impl JitModel {
     }
 }
 
-/// The table and everything it points at, owned here so it is freed with the run
-struct Tables {
-    vt: ModelVTable,
-    name: String,
-    view_init_error: bool,
-    inv_one_code: bool,
-    dense_key_bits: u32,
-    /// The allocations the table's pointers point into
-    _hold: Hold,
+/// What the host reads of the model beside its code
+fn facts(model: &JitModel, meta: &ModelMeta) -> Result<ModelFacts, JitError> {
+    let words = model.layout.words();
+    if words != meta.words {
+        return Err(JitError::Compile(warpspec_cranelift::Error {
+            item: "module".into(),
+            reason: format!("a {words}-word state layout for {}-word states", meta.words),
+        }));
+    }
+    let pruned = match meta.checks.verdict() {
+        Ok(warpspec_lir::PrunedChecks::Lowered(codes)) => PrunedFacts::Checked {
+            init_codes: codes.init.clone(),
+        },
+        Ok(warpspec_lir::PrunedChecks::NotNeeded) => PrunedFacts::NotNeeded,
+        // a verdict image holds every check, so its metadata names none missing
+        Err(_) => {
+            return Err(JitError::Lowering(Blocker::construct(
+                "Cranelift",
+                "the module left out a check TLC makes",
+            )));
+        }
+    };
+    let liveness = match &meta.liveness {
+        Some(Liveness::Lowered(t)) => Some(liveness_facts(t)),
+        Some(Liveness::Unsupported(_)) | None => None,
+    };
+    let init_stop = model.init_stop.as_ref().map(|stop| match stop {
+        InitStop::View => generated::InitStop::View,
+        InitStop::Eval(why) => generated::InitStop::Eval(intern(why)),
+        InitStop::Constraint(why) => generated::InitStop::Constraint(intern(why)),
+        InitStop::Generation { fault, message } => generated::InitStop::Generation {
+            message: intern(message),
+            fault: *fault,
+        },
+    });
+    Ok(ModelFacts {
+        name: meta.name.clone(),
+        words,
+        check_deadlock: meta.check_deadlock,
+        symmetry: meta.symmetry,
+        view: meta.view,
+        init: meta.init.clone(),
+        init_generated: meta.init_generated,
+        init_order: InitOrder::Placed(meta.init_at.clone()),
+        init_stop,
+        unkeyed_init: model.unkeyed_init.clone(),
+        var_names: model.layout.var_names().map(str::to_owned).collect(),
+        slot_names: model.layout.slot_names().to_vec(),
+        actions: Some(meta.tlc_action_ids.clone()),
+        traces_copies: true,
+        invariant_names: meta.invariant_names.clone(),
+        inv_one_code: meta.inv_one_code,
+        dense_key_bits: meta.dense_key_bits,
+        pruned,
+        runtime: meta.runtime.as_ref().map(|rt| ModelRuntime {
+            one_worker: rt.one_worker,
+            prints: rt.prints,
+            recovery: rt.recovery.as_ref().map(|r| RecoveryFacts {
+                seeds: r.seeds,
+                init_reads: r.init_reads,
+                through: r.through.clone(),
+            }),
+        }),
+        liveness,
+    })
 }
 
-impl Tables {
-    fn new(model: &Arc<JitModel>, meta: &ModelMeta) -> Result<Self, JitError> {
-        let mut h = Hold::default();
-        let liveness = match &meta.liveness {
-            Some(Liveness::Lowered(t)) => Some(t),
-            _ => None,
-        };
-        let live_tables = liveness.map_or(std::ptr::null(), |t| h.liveness(t));
-        let (var_names, n_vars) = h.names(model.layout.var_names());
-        let (slot_names, n_slots) = h.names(model.layout.slot_names().iter().map(String::as_str));
-        let (invariant_names, n_invariants) =
-            h.names(meta.invariant_names.iter().map(String::as_str));
-        let name = h.str(&meta.name);
-        let abi_meta = h.one(ModelAbiMeta {
-            words: meta.words,
-            name,
-            check_deadlock: meta.check_deadlock,
-            has_symmetry: meta.symmetry,
-            has_view: meta.view,
-            init_generated: meta.init_generated,
-            var_names,
-            n_vars,
-            slot_names,
-            n_slots,
-            invariant_names,
-            n_invariants,
-            liveness: live_tables,
-        });
-        let live = model.live.as_ref();
-        let live_tableau = live.and_then(LiveModel::tableau_entry);
-        if meta.view
-            && liveness.is_some_and(|t| !t.tableau_atoms.is_empty())
-            && live_tableau.is_none()
-        {
-            return Err(JitError::Compile(warpspec_cranelift::Error {
-                item: "live".into(),
-                reason: "the model checks liveness under its VIEW and its atoms do not test the tableaux's alone".into(),
-            }));
-        }
-        let m = model.layout.words();
-        if m != meta.words {
-            return Err(JitError::Compile(warpspec_cranelift::Error {
-                item: "module".into(),
-                reason: format!("a {m}-word state layout for {}-word states", meta.words),
-            }));
-        }
-        let pruned = match &meta.pruned {
-            warpspec_lir::meta::Pruned::Checked(codes) => {
-                let init_codes = h.u32s(&codes.init);
-                h.one(ModelPruned {
-                    init_codes,
-                    traced: Some(traced_pruned),
-                    decode_var: Some(decode_pruned_var),
-                    decode_init_var: Some(decode_init_pruned_var),
-                })
-            }
-            warpspec_lir::meta::Pruned::None => std::ptr::null(),
-            // the lowering refuses it, as a verdict search over it would pass a pruned violation
-            warpspec_lir::meta::Pruned::Skipped => {
-                return Err(JitError::Lowering(Blocker::construct(
-                    "Cranelift",
-                    "the module skips the checks TLC makes on pruned states",
-                )));
-            }
-        };
-        let runtime = match &meta.runtime {
-            Some(rt) => {
-                let recovery_through = h.u32s(rt.recovery.as_ref().map_or(&[], |r| &r.through));
-                h.one(ModelRuntime {
-                    install: Some(rt_install),
-                    start: Some(rt_start),
-                    one_worker: rt.one_worker,
-                    prints: rt.prints,
-                    recovery_known: rt.recovery.is_some(),
-                    seeds: rt.recovery.as_ref().map_or(0, |r| r.seeds),
-                    init_reads: rt.recovery.as_ref().is_some_and(|r| r.init_reads),
-                    recovery_through,
-                })
-            }
-            None => std::ptr::null(),
-        };
-        let intern = if model.arena().is_some() {
-            h.one(ModelIntern {
-                export: Some(intern_export),
-                install: Some(intern_install),
-                unanswered: Some(intern_unanswered),
+/// The liveness pass's tables as the host reads them
+fn liveness_facts(t: &LiveMeta) -> LivenessFacts {
+    let props = |ps: &[(String, u32)]| {
+        ps.iter()
+            .map(|(property, atom)| PropertyAtom {
+                property: property.clone(),
+                atom: *atom,
             })
-        } else {
-            std::ptr::null()
-        };
-        let live_solutions = match liveness {
-            Some(t) => {
-                let solutions: Vec<LiveSolutionAbi> = t
-                    .solutions
-                    .iter()
-                    .map(|s| {
-                        let nodes: Vec<U32Slice> = s.nodes.iter().map(|n| h.u32s(n)).collect();
-                        let (nodes, n_nodes) = h.slice(nodes);
-                        LiveSolutionAbi {
-                            action: h.u32s(&s.action),
-                            state: h.u32s(&s.state),
-                            init_nodes: s.init_nodes,
-                            nodes,
-                            n_nodes,
-                        }
-                    })
-                    .collect();
-                let (solutions, n_solutions) = h.slice(solutions);
-                h.one(LiveSolutions {
-                    solutions,
-                    n_solutions,
-                })
-            }
-            None => std::ptr::null(),
-        };
-        // a VIEW's error on Init reaches the host beside the table ([`Extras::init_error`])
-        let (init_error, init_constraint_error) = match &model.init_stop {
-            Some(InitStop::Eval(why) | InitStop::Generation { message: why, .. }) => {
-                (h.str(why), h.str(""))
-            }
-            Some(InitStop::Constraint(why)) => (h.str(""), h.str(why)),
-            Some(InitStop::View) | None => (h.str(""), h.str("")),
-        };
-        let entry = model.entry;
-        let vt = ModelVTable {
-            abi_version: ABI_VERSION,
-            meta: abi_meta,
-            ctx: Arc::as_ptr(model).cast_mut().cast(),
-            init: Some(init),
-            successors: Some(successors),
-            traced_successors: Some(traced_successors),
-            // the compiled code takes the table's context first and ignores it, so the table
-            // points at it with no call in between
-            invariants_hold: Some(entry.invariants_hold),
-            decode_var: Some(decode_var),
-            fingerprint: Some(entry.fingerprint),
-            canonicalize: None,
-            live_state: live.map(|l| l.entry_points().0),
-            live_step: live.map(|l| l.entry_points().1),
-            overflow_slot: Some(overflow_slot),
-            runtime,
-            pruned,
-            invariant_failed: entry.invariant_failed,
-            intern,
-            overflow_fault: Some(overflow_fault),
-            action_fault: live.and_then(LiveModel::step_fault_entry),
-            init_error,
-            successors_batch: None,
-            overflow_site: Some(overflow_site),
-            // under a VIEW only: the host tests the tableaux's atoms alone on each successor
-            live_tableau: if meta.view { live_tableau } else { None },
-            init_at: h.u32s(&meta.init_at),
-            live_solutions,
-            decode_overflow_var: Some(decode_overflow_var),
-            overflow_next: Some(overflow_next),
-            init_constraint_error,
-            live_safety_sinks: h.u32s(liveness.map_or(&[], |t| &t.safety_sinks)),
-            fingerprint_hi: entry.fingerprint_hi,
-            tlc_action_ids: h.u32s(&meta.tlc_action_ids),
-            traced_ordered: Some(traced_ordered),
-        };
-        Ok(Self {
-            vt,
-            name: meta.name.clone(),
-            view_init_error: meta.view_init_error,
-            inv_one_code: meta.inv_one_code,
-            dense_key_bits: meta.dense_key_bits,
-            _hold: h,
-        })
-    }
-}
-
-/// Allocations a table points into: each lives behind an `Arc` so moving the holder never
-/// retags or invalidates the raw pointers stored in `ModelVTable`
-#[derive(Default)]
-struct Hold(Vec<Arc<dyn Any>>);
-
-impl Hold {
-    /// `v`, kept; its pointer and length
-    fn slice<T: 'static>(&mut self, v: Vec<T>) -> (*const T, usize) {
-        let a: Arc<[T]> = Arc::from(v);
-        let out = (Arc::as_ptr(&a).cast::<T>(), a.len());
-        self.0.push(Arc::new(a));
-        out
-    }
-
-    /// `v`, kept; its pointer
-    fn one<T: 'static>(&mut self, v: T) -> *const T {
-        let a: Arc<T> = Arc::new(v);
-        let p = Arc::as_ptr(&a);
-        self.0.push(a);
-        p
-    }
-
-    fn str(&mut self, s: &str) -> StrRef {
-        let (ptr, len) = self.slice(s.as_bytes().to_vec());
-        StrRef { ptr, len }
-    }
-
-    fn u32s(&mut self, xs: &[u32]) -> U32Slice {
-        let (ptr, len) = self.slice(xs.to_vec());
-        U32Slice { ptr, len }
-    }
-
-    fn names<'a>(&mut self, names: impl Iterator<Item = &'a str>) -> (*const StrRef, usize) {
-        let refs: Vec<StrRef> = names.map(|n| self.str(n)).collect();
-        self.slice(refs)
-    }
-
-    /// The liveness pass's tables as the model ABI reads them
-    fn liveness(&mut self, l: &LiveMeta) -> *const LivenessTables {
-        let props = |h: &mut Self, ps: &[(String, u32)]| {
-            let v: Vec<PropertyAtom> = ps
-                .iter()
-                .map(|(p, atom)| PropertyAtom {
-                    property: h.str(p),
-                    atom: *atom,
-                })
-                .collect();
-            h.slice(v)
-        };
-        let fairness: Vec<Fairness> = l
+            .collect()
+    };
+    LivenessFacts {
+        state_atoms: t.state_atoms,
+        step_atoms: t.step_atoms,
+        atom_names: t.atom_names.clone(),
+        fairness: t
             .fair
             .iter()
             .map(|f| Fairness {
@@ -1041,141 +827,83 @@ impl Hold {
                 enabled_atom: f.enabled,
                 step_atom: f.step,
             })
-            .collect();
-        let (fairness, n_fairness) = self.slice(fairness);
-        let checks: Vec<LivenessCheck> = l
+            .collect(),
+        init: props(&t.init),
+        action: props(&t.action),
+        checks: t
             .checks
             .iter()
-            .map(|c| {
-                let nodes: Vec<TableauNode> = c
+            .map(|c| LivenessCheck {
+                property: c.property.clone(),
+                nodes: c
                     .nodes
                     .iter()
                     .map(|n| TableauNode {
                         initial: n.init,
-                        literals: self.u32s(&n.lits),
-                        successors: self.u32s(&n.succ),
+                        literals: n.lits.clone(),
+                        successors: n.succ.clone(),
                     })
-                    .collect();
-                let (nodes, n_nodes) = self.slice(nodes);
-                let accepting: Vec<U32Slice> = c.accept.iter().map(|a| self.u32s(a)).collect();
-                let (accepting, n_accepting) = self.slice(accepting);
-                LivenessCheck {
-                    property: self.str(&c.property),
-                    nodes,
-                    n_nodes,
-                    accepting,
-                    n_accepting,
-                }
+                    .collect(),
+                accepting: c.accept.clone(),
             })
-            .collect();
-        let (checks, n_checks) = self.slice(checks);
-        let (atom_names, _) = self.names(l.atom_names.iter().map(String::as_str));
-        let (init, n_init) = props(self, &l.init);
-        let (action, n_action) = props(self, &l.action);
-        let (tableau_atoms, n_tableau_atoms) = self.slice(l.tableau_atoms.clone());
-        self.one(LivenessTables {
-            n_state_atoms: l.state_atoms as usize,
-            n_step_atoms: l.step_atoms as usize,
-            atom_names,
-            fairness,
-            n_fairness,
-            init,
-            n_init,
-            action,
-            n_action,
-            checks,
-            n_checks,
-            tableau_atoms,
-            n_tableau_atoms,
-        })
+            .collect(),
+        solutions: t
+            .solutions
+            .iter()
+            .map(|s| Solution {
+                action: s.action.clone(),
+                state: s.state.clone(),
+                init_nodes: s.init_nodes,
+                nodes: s.nodes.clone(),
+            })
+            .collect(),
+        tableau_atoms: Some(t.tableau_atoms.clone()),
+        safety_sinks: t.safety_sinks.clone(),
     }
 }
 
 /// The host's runtime functions, which the compiled code calls by address, each typed as the
 /// signature `warpspec_lir::ir::HostFn::sig` gives it
 fn runtime() -> Runtime {
-    let h: &Hooks = &HOOKS;
     Runtime::from(RuntimeHooks {
-        level: h.level,
-        reg_has: h.reg_has,
-        reg_get: h.reg_get,
-        reg_set: h.reg_set,
-        pr_begin: h.pr_begin,
-        pr_text: h.pr_text,
-        pr_int: h.pr_int,
-        pr_next: h.pr_next,
-        pr_end: h.pr_end,
-        expand_begin: h.expand_begin,
+        level: HOOKS.level,
+        reg_has: HOOKS.reg_has,
+        reg_get: HOOKS.reg_get,
+        reg_set: HOOKS.reg_set,
+        pr_begin: HOOKS.pr_begin,
+        pr_text: HOOKS.pr_text,
+        pr_int: HOOKS.pr_int,
+        pr_next: HOOKS.pr_next,
+        pr_end: HOOKS.pr_end,
+        expand_begin: HOOKS.expand_begin,
         draw: warpspec_host::rt::draw,
     })
 }
 
-fn model<'a>(ctx: *mut c_void) -> &'a JitModel {
-    // SAFETY: `ctx` is the `Arc<JitModel>` address the table was built with, which outlives the run
-    unsafe { &*ctx.cast::<JitModel>() }
-}
+/// The run's arena as the host's checkpoints reach it
+struct RunArena(Arc<Arena>);
 
-/// The `words` words at `s`
-///
-/// # Safety
-/// `s` must point at a state of the model, as the ABI's callbacks are passed
-unsafe fn state<'a>(m: &JitModel, s: *const u64) -> &'a [u64] {
-    // SAFETY: the caller's contract
-    unsafe { std::slice::from_raw_parts(s, m.words) }
-}
+impl ModelArena for RunArena {
+    fn export(&self) -> Result<Vec<u8>, ArenaUnanswered> {
+        self.0
+            .checkpoint()
+            .map(|saved| saved.to_bytes())
+            .map_err(|why| ArenaUnanswered::from_checkpoint(&why))
+    }
 
-/// The model's arena, which the ABI asks for only when the table has `intern`
-fn arena_of<'a>(ctx: *mut c_void) -> &'a warpspec_cranelift::Arena {
-    model(ctx)
-        .arena()
-        .expect("the table has intern only with an arena")
-}
+    fn install(&self, bytes: &[u8]) -> Result<(), String> {
+        self.0.install(bytes).map_err(|why| why.to_string())
+    }
 
-unsafe extern "C" fn intern_export(ctx: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32 {
-    let Ok(saved) = arena_of(ctx).checkpoint() else {
-        return 1;
-    };
-    let bytes = saved.to_bytes();
-    // SAFETY: the ABI's export contract; `bytes` outlives the call
-    unsafe { write(user, bytes.as_ptr(), bytes.len()) };
-    0
-}
-
-unsafe extern "C" fn intern_unanswered(
-    ctx: *mut c_void,
-    write: WriteBytes,
-    user: *mut c_void,
-) -> u32 {
-    let Some(why) = arena_of(ctx).unanswered() else {
-        return 0;
-    };
-    let status = match why {
-        warpspec_intern::Unanswered::Declined(_) | warpspec_intern::Unanswered::Stopped(_) => 1,
-        warpspec_intern::Unanswered::InvalidHandle(_) => 2,
-    };
-    let why = why.to_string();
-    // SAFETY: the ABI's unanswered contract; `why` outlives the call
-    unsafe { write(user, why.as_ptr(), why.len()) };
-    status
-}
-
-unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32 {
-    let bytes = if len == 0 {
-        &[][..]
-    } else {
-        // SAFETY: the ABI's install contract: `len` readable bytes
-        unsafe { std::slice::from_raw_parts(bytes, len) }
-    };
-    match arena_of(ctx).install(bytes) {
-        Ok(()) => 0,
-        Err(_) => 1,
+    fn unanswered(&self) -> Option<ArenaUnanswered> {
+        self.0.unanswered().map(ArenaUnanswered::from_intern)
     }
 }
 
 warpspec_intern::arena_reader!(arena_val, Val, '_, str::to_owned);
 
 /// The search's arena, as a pruned state's decoders reach it
-struct JitArena<'a>(&'a warpspec_cranelift::Arena);
+struct JitArena<'a>(&'a Arena);
 
 impl ArenaHost for JitArena<'_> {
     fn call(&self, f: ArenaFn, args: &[interp::Value]) -> Result<interp::Value, String> {
@@ -1188,7 +916,7 @@ impl ArenaHost for JitArena<'_> {
     }
 }
 
-/// The visitor calls that decode `val`, in the order [`visit`] makes them
+/// The visitor calls that decode `val`, depth first
 fn val_ops(val: &Val, out: &mut Vec<VisitOp>) {
     match val {
         Val::Int(i) => out.push(VisitOp::Int(*i)),
@@ -1197,15 +925,15 @@ fn val_ops(val: &Val, out: &mut Vec<VisitOp>) {
         Val::Model(s) => out.push(VisitOp::ModelValue(s.clone())),
         Val::Set(xs) | Val::Seq(xs) => {
             out.push(VisitOp::Open(if matches!(val, Val::Set(_)) {
-                KIND_SET
+                warpspec_abi::KIND_SET
             } else {
-                KIND_SEQ
+                warpspec_abi::KIND_SEQ
             }));
             xs.iter().for_each(|x| val_ops(x, out));
             out.push(VisitOp::Close);
         }
         Val::Rec(fs) => {
-            out.push(VisitOp::Open(KIND_REC));
+            out.push(VisitOp::Open(warpspec_abi::KIND_REC));
             for (n, x) in fs {
                 out.push(VisitOp::Field(n.clone()));
                 val_ops(x, out);
@@ -1213,7 +941,7 @@ fn val_ops(val: &Val, out: &mut Vec<VisitOp>) {
             out.push(VisitOp::Close);
         }
         Val::Fun(ps) => {
-            out.push(VisitOp::Open(KIND_FUN));
+            out.push(VisitOp::Open(warpspec_abi::KIND_FUN));
             for (k, x) in ps {
                 val_ops(k, out);
                 val_ops(x, out);
@@ -1223,23 +951,23 @@ fn val_ops(val: &Val, out: &mut Vec<VisitOp>) {
     }
 }
 
-/// The code was compiled against the host's own runtime, so there is nothing to install
-unsafe extern "C" fn rt_install(_ctx: *mut c_void, _runtime: *const Hooks) {}
-
-unsafe extern "C" fn rt_start(ctx: *mut c_void) {
-    if let Some(start) = model(ctx).entry.rt_start {
-        // SAFETY: the compiled `rt_start` takes nothing and calls only the runtime
-        unsafe { start() };
+/// Writes a decoder's visitor calls to the host's value
+fn write_ops(ops: &[VisitOp], out: &mut ValueWriter) -> color_eyre::Result<()> {
+    for op in ops {
+        match op {
+            VisitOp::Int(i) => out.int(*i),
+            VisitOp::Bool(b) => out.boolean(*b),
+            VisitOp::String(s) => out.string(s),
+            VisitOp::ModelValue(s) => out.model_value(s),
+            VisitOp::Open(code) => out.open(
+                Kind::from_code(*code)
+                    .ok_or_else(|| eyre!("a decoder opened a value of unknown kind {code}"))?,
+            ),
+            VisitOp::Field(s) => out.field(s),
+            VisitOp::Close => out.close(),
+        }
     }
-}
-
-unsafe extern "C" fn init(ctx: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
-    let m = model(ctx);
-    for s in m.init.chunks_exact(m.words) {
-        // SAFETY: the ABI's emit contract; `s` is one aligned state
-        unsafe { emit(user, s.as_ptr()) };
-    }
-    0
+    Ok(())
 }
 
 thread_local! {
@@ -1256,390 +984,240 @@ fn prepare_buf(buf: &mut Option<StateBuf>, words: usize) -> &mut StateBuf {
     buf.get_or_insert_with(|| StateBuf::new(words))
 }
 
-unsafe extern "C" fn successors(
-    ctx: *mut c_void,
-    s: *const u64,
-    emit: EmitSuccessor,
-    user: *mut c_void,
-) -> u32 {
-    let words = model(ctx).words;
-    // SAFETY: the ABI passes a state and a callback that copies its inputs during emit
-    unsafe {
-        stream_successors(ctx, s, &mut |chunk| match chunk {
-            SuccessorChunk::Kept(states) => {
-                for state in states.chunks_exact(words) {
-                    emit(user, SUCC_KEPT, state.as_ptr());
+/// The build a walk found failing, as the host names it: a cut is a value the encoding cannot
+/// hold, whatever error a later build raises
+fn failed_build(found: &FirstFailure) -> OverflowAction {
+    let (slot, fault, site) = match *found {
+        FirstFailure::Overflow {
+            slot, fault, site, ..
+        } => (slot, fault, (site != warpspec_abi::NO_SITE).then_some(site)),
+        FirstFailure::Pruned { slot } => (
+            slot,
+            FaultKind::EncodingLimit,
+            Some(warpspec_abi::TRUNCATED_SITE),
+        ),
+    };
+    OverflowAction::Slot {
+        slot,
+        fault: fault.cause().into(),
+        site,
+        stage: fault.stage().into(),
+    }
+}
+
+impl JitModel {
+    /// The compiled trace walks, or why they did not compile
+    fn walks(&self) -> color_eyre::Result<&TracedModel> {
+        self.traced()
+            .map_err(|e| eyre!("compile the trace walks: {e}"))
+    }
+
+    /// The first build of `s` that fails, in Next's order and a family's copy by copy
+    fn failure(&self, s: &[u64], truncated: bool) -> color_eyre::Result<Option<FirstFailure>> {
+        let pruned = truncated.then_some(warpspec_abi::PRUNED_TRUNCATED);
+        Ok(self.walks()?.first_failure(s, pruned))
+    }
+}
+
+// SAFETY: `entry`'s functions are code this model keeps loaded, compiled from its verified
+// module to read whole states of `words` words and to write a word per 64 atoms; the code
+// shares only the arena and the host's runtime, whose operations are synchronized, and keeps
+// no other state
+unsafe impl CompiledCode for JitModel {
+    fn entry(&self) -> Entry {
+        Entry {
+            invariants_hold: self.entry.invariants_hold,
+            invariant_failed: self.entry.invariant_failed,
+            fingerprint: self.entry.fingerprint,
+            fingerprint_hi: self.entry.fingerprint_hi,
+            liveness: self.live.as_ref().map(|live| {
+                let (state, step) = live.entry_points();
+                LiveEntry {
+                    state,
+                    step,
+                    init: live.init_entry(),
+                    tableau: live.tableau_entry(),
+                    step_fault: live.step_fault_entry(),
+                    atom_fault: live.atom_fault_entry(),
                 }
-            }
-            SuccessorChunk::Overflow => emit(user, SUCC_OVERFLOW, std::ptr::null()),
-            SuccessorChunk::Constrained => emit(user, SUCC_CONSTRAINED, std::ptr::null()),
-            SuccessorChunk::Pruned(code) => emit(user, SUCC_PRUNED, &u64::from(code)),
+            }),
+        }
+    }
+
+    fn successors(&self, s: &[u64], deliver: &mut dyn FnMut(SuccessorChunk<'_>)) {
+        assert_eq!(s.len(), self.words, "a state of another width");
+        BUF.with_borrow_mut(|buf| {
+            let buf = prepare_buf(buf, self.words);
+            let mut each = |event: Forwarded<'_>| {
+                deliver(match event {
+                    Forwarded::State(states) => SuccessorChunk::Kept(states),
+                    Forwarded::Overflow => SuccessorChunk::Overflow,
+                    Forwarded::Constrained => SuccessorChunk::Constrained,
+                    Forwarded::Pruned(code) => SuccessorChunk::Pruned(code),
+                })
+            };
+            // SAFETY: `s` is one state outside the buffer, and compiled code keeps the sink
+            // contract
+            unsafe {
+                buf.forward_chunks(&mut each, |sink| {
+                    (self.entry.successors)(s.as_ptr(), sink);
+                })
+            };
         });
     }
-    0
-}
 
-unsafe fn stream_successors(
-    ctx: *mut c_void,
-    s: *const u64,
-    deliver: &mut dyn FnMut(SuccessorChunk<'_>),
-) {
-    let m = model(ctx);
-    BUF.with_borrow_mut(|buf| {
-        let buf = prepare_buf(buf, m.words);
-        let mut each = |event: Forwarded<'_>| {
-            deliver(match event {
-                Forwarded::State(states) => SuccessorChunk::Kept(states),
-                Forwarded::Overflow => SuccessorChunk::Overflow,
-                Forwarded::Constrained => SuccessorChunk::Constrained,
-                Forwarded::Pruned(code) => SuccessorChunk::Pruned(code),
-            })
-        };
-        // SAFETY: s is one state outside the buffer and compiled code keeps the sink contract
-        unsafe {
-            buf.forward_chunks(&mut each, |sink| {
-                (m.entry.successors)(s, sink);
-            })
-        };
-    });
-}
-
-unsafe extern "C" fn traced_successors(
-    ctx: *mut c_void,
-    s: *const u64,
-    emit: EmitTraced,
-    user: *mut c_void,
-) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        return 1;
-    };
-    traced.traced_successors(st, &mut |slot, t| {
-        // SAFETY: the ABI's emit contract
-        unsafe { emit(user, slot, t.as_ptr()) }
-    });
-    0
-}
-
-/// The ordered walk over one state: every enabled build, in Next's order, handed to the host
-/// as the shared walk reports it, until the host stops it
-unsafe extern "C" fn traced_ordered(
-    ctx: *mut c_void,
-    s: *const u64,
-    emit: EmitBuild,
-    user: *mut c_void,
-) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    if m.traced.get().is_none()
-        && m.ordered_calls.fetch_add(1, Ordering::Relaxed) == 0
-        && let Some(count) = unsafe { m.interpret_ordered(st, emit, user) }
-    {
-        return count;
+    fn traced_successors(
+        &self,
+        s: &[u64],
+        visit: &mut dyn FnMut(u32, &[u64]),
+    ) -> color_eyre::Result<()> {
+        self.walks()?.traced_successors(s, visit);
+        Ok(())
     }
-    let Ok(traced) = m.traced() else {
-        // mark the walk malformed rather than returning 0 (which the host reads as a deadlock)
-        // or unwinding across FFI
-        // SAFETY: the ABI's emit contract; `s` points at a live state and invalid slot, zero
-        // copies and invalid outcome cause the host to report `OrderedWalk::Malformed`
-        unsafe { emit(user, u32::MAX, 0, u32::MAX, 0, 0, std::ptr::null(), 0, s) };
-        return u32::MAX;
-    };
-    traced.walk(TraceWalk::Ordered, st, &mut |ev| {
-        let WalkEvent::Build {
-            slot,
-            copies,
-            outcome,
-            cursor,
-            state,
-        } = ev
-        else {
-            // the ordered walk reports builds alone; the host refuses a walk that stops early
-            // with fewer copies than it counted
-            return ControlFlow::Break(());
+
+    fn ordered_builds(
+        &self,
+        s: &[u64],
+        visit: &mut dyn FnMut(OrderedBuild<'_, [u64]>) -> bool,
+    ) -> OrderedWalk {
+        if self.traced.get().is_none()
+            && self.ordered_calls.fetch_add(1, Ordering::Relaxed) == 0
+            && let Some(copies) = self.interpret_ordered(s, visit)
+        {
+            return OrderedWalk::Walked(copies);
+        }
+        // the search reads the row's walk alone as damaged, and drops the damage with a row past
+        // the one it stops at; [`JitModel::traced_error`] says why it did not compile
+        let Ok(walks) = self.traced() else {
+            return OrderedWalk::Malformed;
         };
-        let (outcome, code, site) = outcome.operands();
-        // SAFETY: the ABI's emit contract: the cursor and the state outlive the call
-        let stop = unsafe {
-            emit(
-                user,
+        let mut malformed = false;
+        let copies = walks.walk(TraceWalk::Ordered, s, &mut |ev| {
+            let WalkEvent::Build {
                 slot,
                 copies,
                 outcome,
-                code,
-                site,
-                cursor.as_ptr(),
-                cursor.len(),
-                state.as_ptr(),
-            )
-        };
-        if stop == 0 {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    })
-}
-
-/// The first build, in Next's order and a family's copy by copy, whose action from `st`
-/// overflows or raises an error, or whose pruned successor has a sequence its slot cut short,
-/// which the CPU search, checking pruned states, counts as an overflow too; with its slot,
-/// what stopped it and the site its failed check names
-fn first_overflow(traced: &TracedModel, st: &[u64]) -> Option<(u32, FaultKind, u64)> {
-    Some(match traced.first_failure(st, Some(PRUNED_TRUNCATED))? {
-        FirstFailure::Overflow {
-            slot, fault, site, ..
-        } => (slot, fault, site),
-        // a cut is a value the encoding cannot hold, whatever error a later build raises
-        FirstFailure::Pruned { slot } => (slot, FaultKind::EncodingLimit, TRUNCATED_SITE),
-    })
-}
-
-unsafe extern "C" fn overflow_slot(ctx: *mut c_void, s: *const u64) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        // out-of-range slot makes the host fault instead of degrading to an unnamed overflow
-        return u32::MAX;
-    };
-    first_overflow(traced, st).map_or(0, |(k, ..)| k + 1)
-}
-
-unsafe extern "C" fn overflow_fault(ctx: *mut c_void, s: *const u64) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        return 0;
-    };
-    first_overflow(traced, st).map_or(0, |(_, fault, _)| fault.to_code())
-}
-
-unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        return 0;
-    };
-    // the model's NO_SITE names none, as 0 does here
-    first_overflow(traced, st)
-        .and_then(|(_, _, site)| site.checked_add(1))
-        .unwrap_or(0)
-}
-
-unsafe extern "C" fn overflow_next(ctx: *mut c_void, s: *const u64, slot_out: *mut u32) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state and a writable slot_out
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        // nonzero code with out-of-range slot makes the host fault instead of assuming Next had
-        // no failure
-        // SAFETY: the ABI's overflow_next contract
-        unsafe { *slot_out = u32::MAX };
-        return 1;
-    };
-    match traced.first_failure_skipping(st, Some(PRUNED_TRUNCATED), FAULT_PRUNING) {
-        Some(FirstFailure::Overflow {
-            slot, fault, site, ..
-        }) => {
-            // SAFETY: the ABI's overflow_next contract
-            unsafe { *slot_out = slot };
-            warpspec_abi::fault::NextFault::from_build(fault.to_code(), Some(site)).code()
-        }
-        Some(FirstFailure::Pruned { slot }) => {
-            // SAFETY: the ABI's overflow_next contract
-            unsafe { *slot_out = slot };
-            Fault::Overflow.code()
-        }
-        None => 0,
-    }
-}
-
-unsafe extern "C" fn traced_pruned(
-    ctx: *mut c_void,
-    s: *const u64,
-    emit: EmitPruned,
-    user: *mut c_void,
-) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        return 1;
-    };
-    traced.traced_pruned(st, &mut |slot, code, it| {
-        // SAFETY: the ABI's emit contract
-        unsafe { emit(user, slot, code, it.as_ptr(), it.len()) }
-    });
-    0
-}
-
-/// Hands a decoder's visitor calls to the ABI's visitor
-///
-/// # Safety
-/// `v`'s callbacks must accept `user`
-unsafe fn visit_ops(ops: &[VisitOp], v: &ValueVisitor, user: *mut c_void) {
-    for op in ops {
-        // SAFETY: the caller's contract
-        unsafe {
-            match op {
-                VisitOp::Int(i) => (v.int)(user, *i),
-                VisitOp::Bool(b) => (v.boolean)(user, *b),
-                VisitOp::String(s) => (v.string)(user, str_ref(s)),
-                VisitOp::ModelValue(s) => (v.model_value)(user, str_ref(s)),
-                VisitOp::Open(k) => (v.open)(user, *k),
-                VisitOp::Field(s) => (v.field)(user, str_ref(s)),
-                VisitOp::Close => (v.close)(user),
+                cursor,
+                state,
+            } = ev
+            else {
+                // the ordered walk reports builds alone
+                malformed = true;
+                return ControlFlow::Break(());
+            };
+            let build = OrderedBuild {
+                slot,
+                copies,
+                cursor,
+                outcome,
+                state,
+            };
+            if visit(build) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-        }
-    }
-}
-
-/// Decodes variable `var` of the successor `slot` builds from `st` with its cursor at `it`
-///
-/// # Safety
-/// As [`visit_ops`]
-unsafe fn decode_successor(
-    m: &JitModel,
-    st: &[u64],
-    slot: u32,
-    it: &[u64],
-    var: usize,
-    v: &ValueVisitor,
-    user: *mut c_void,
-) -> u32 {
-    let Ok(decoder) = m.pruned() else {
-        return 1;
-    };
-    let arena = m.arena().map(JitArena);
-    let host = arena.as_ref().map(|a| a as &dyn ArenaHost);
-    match decoder.successor_var_in(st, slot, it, var, host) {
-        Ok(ops) => {
-            // SAFETY: the caller's contract
-            unsafe { visit_ops(&ops, v, user) };
-            0
-        }
-        Err(_) => 1,
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the model ABI's callback signature"
-)]
-unsafe extern "C" fn decode_pruned_var(
-    ctx: *mut c_void,
-    s: *const u64,
-    slot: u32,
-    it: *const u64,
-    it_len: usize,
-    var: usize,
-    v: *const ValueVisitor,
-    user: *mut c_void,
-) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state, `it_len` cursor words and a valid visitor
-    unsafe {
-        let it = if it_len == 0 {
-            &[][..]
+        });
+        if malformed {
+            OrderedWalk::Malformed
         } else {
-            std::slice::from_raw_parts(it, it_len)
-        };
-        decode_successor(m, state(m, s), slot, it, var, &*v, user)
-    }
-}
-
-unsafe extern "C" fn decode_overflow_var(
-    ctx: *mut c_void,
-    s: *const u64,
-    var: usize,
-    v: *const ValueVisitor,
-    user: *mut c_void,
-) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state
-    let st = unsafe { state(m, s) };
-    let Ok(traced) = m.traced() else {
-        return 1;
-    };
-    // the build `overflow_slot` names, which `overflow_fault` flags FAULT_PRUNING when its
-    // check ran on the successor Next built
-    let Some(FirstFailure::Overflow {
-        slot, fault, it, ..
-    }) = traced.first_failure(st, Some(PRUNED_TRUNCATED))
-    else {
-        return 1;
-    };
-    if !fault.is_pruning() {
-        return 1;
-    }
-    // SAFETY: the ABI passes a valid visitor
-    unsafe { decode_successor(m, st, slot, &it, var, &*v, user) }
-}
-
-unsafe extern "C" fn decode_init_pruned_var(
-    ctx: *mut c_void,
-    j: usize,
-    var: usize,
-    v: *const ValueVisitor,
-    user: *mut c_void,
-) -> u32 {
-    let Ok(decoder) = model(ctx).pruned() else {
-        return 1;
-    };
-    // a variable the generator could not print visits nothing, as its Rust decoder does
-    // SAFETY: the ABI passes a valid visitor
-    unsafe { visit_ops(decoder.init_var(j, var), &*v, user) };
-    0
-}
-
-unsafe extern "C" fn decode_var(
-    ctx: *mut c_void,
-    s: *const u64,
-    var: usize,
-    v: *const ValueVisitor,
-    user: *mut c_void,
-) -> u32 {
-    let m = model(ctx);
-    // SAFETY: the ABI passes one state and a valid visitor
-    let (st, v) = unsafe { (state(m, s), &*v) };
-    let decoded = match m.arena() {
-        Some(a) => m
-            .layout
-            .try_decode_var_with(st, var, &|x| arena_val(a.get(), x).ok()),
-        None => m.layout.try_decode_var(st, var),
-    };
-    match decoded {
-        Ok(val) => {
-            // SAFETY: the visitor's callbacks take what the ABI says
-            unsafe { visit(&val, v, user) };
-            0
+            OrderedWalk::Walked(copies)
         }
-        Err(_) => 1,
     }
-}
 
-fn str_ref(s: &str) -> StrRef {
-    StrRef {
-        ptr: s.as_ptr(),
-        len: s.len(),
+    fn traced_pruned(
+        &self,
+        s: &[u64],
+        visit: &mut dyn FnMut(u32, u32, &[u64]),
+    ) -> color_eyre::Result<()> {
+        self.walks()?.traced_pruned(s, visit);
+        Ok(())
     }
-}
 
-/// Visits `val` depth first, as the ABI's `decode_var` does
-///
-/// # Safety
-/// `v`'s callbacks must accept `user`
-unsafe fn visit(val: &Val, v: &ValueVisitor, user: *mut c_void) {
-    let mut ops = Vec::new();
-    val_ops(val, &mut ops);
-    // SAFETY: the caller's contract
-    unsafe { visit_ops(&ops, v, user) }
+    fn first_failure(&self, s: &[u64], truncated: bool) -> color_eyre::Result<OverflowAction> {
+        self.failure(s, truncated)?
+            .as_ref()
+            .map(failed_build)
+            .ok_or_else(|| eyre!("the trace walks met no failed build"))
+    }
+
+    fn first_next_failure(&self, s: &[u64]) -> color_eyre::Result<NextOverflow> {
+        let found = self.walks()?.first_failure_skipping(
+            s,
+            Some(warpspec_abi::PRUNED_TRUNCATED),
+            warpspec_abi::FAULT_PRUNING,
+        );
+        Ok(found.as_ref().map_or(NextOverflow::None, |found| {
+            NextOverflow::Action(failed_build(found))
+        }))
+    }
+
+    fn decode_var(&self, s: &[u64], var: usize, out: &mut ValueWriter) -> color_eyre::Result<()> {
+        let decoded = match self.run_arena() {
+            Some(a) => self
+                .layout
+                .try_decode_var_with(s, var, &|x| arena_val(a.get(), x).ok()),
+            None => self.layout.try_decode_var(s, var),
+        };
+        let mut ops = Vec::new();
+        val_ops(&decoded.map_err(|e| eyre!("{e}"))?, &mut ops);
+        write_ops(&ops, out)
+    }
+
+    fn decode_pruned_var(
+        &self,
+        s: &[u64],
+        slot: u32,
+        it: &[u64],
+        var: usize,
+        out: &mut ValueWriter,
+    ) -> color_eyre::Result<()> {
+        let decoder = self.pruned().map_err(|why| eyre!("{why}"))?;
+        let arena = self.run_arena().map(JitArena);
+        let host = arena.as_ref().map(|a| a as &dyn ArenaHost);
+        let ops = decoder
+            .successor_var_in(s, slot, it, var, host)
+            .map_err(|why| eyre!("{why}"))?;
+        write_ops(&ops, out)
+    }
+
+    fn decode_init_pruned_var(
+        &self,
+        j: usize,
+        var: usize,
+        out: &mut ValueWriter,
+    ) -> color_eyre::Result<()> {
+        // a variable the generator could not print writes nothing, as its Rust decoder does
+        let decoder = self.pruned().map_err(|why| eyre!("{why}"))?;
+        write_ops(decoder.init_var(j, var), out)
+    }
+
+    fn decode_failed_var(
+        &self,
+        s: &[u64],
+        var: usize,
+        out: &mut ValueWriter,
+    ) -> color_eyre::Result<()> {
+        match self.failure(s, true)? {
+            Some(FirstFailure::Overflow {
+                slot, fault, it, ..
+            }) if fault.is_pruning() => self.decode_pruned_var(s, slot, &it, var, out),
+            Some(FirstFailure::Overflow { .. } | FirstFailure::Pruned { .. }) | None => Err(eyre!(
+                "no CONSTRAINT or ACTION_CONSTRAINT stopped the build"
+            )),
+        }
+    }
+
+    fn arena(&self) -> Option<&dyn ModelArena> {
+        self.arena.as_ref().map(|a| a as &dyn ModelArena)
+    }
+
+    fn start_runtime(&self) {
+        if let Some(start) = self.entry.rt_start {
+            // SAFETY: the compiled `rt_start` takes nothing and calls only the runtime
+            unsafe { start() };
+        }
+    }
 }
 
 #[cfg(test)]

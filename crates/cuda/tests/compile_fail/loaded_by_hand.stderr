@@ -1,0 +1,10 @@
+error[E0624]: method `load_module` is private
+ --> tests/compile_fail/loaded_by_hand.rs:4:17
+  |
+4 |     let _ = dev.load_module(image);
+  |                 ^^^^^^^^^^^ private method
+  |
+ ::: src/driver/module.rs
+  |
+  |     pub(crate) fn load_module(&self, image: Image) -> Result<Module, DriverError> {
+  |     ----------------------------------------------------------------------------- private method defined here

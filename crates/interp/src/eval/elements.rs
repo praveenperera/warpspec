@@ -7,7 +7,7 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::filter::LazyFilterEntry;
-use crate::eval::members::{Members, Walked, value_is_empty};
+use crate::eval::members::{Members, Unions, Walked, value_is_empty};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazyFilterId, LazySet, Value};
 
 /// A walk of a set in the order, and with the predicate runs, of TLC's `ValueEnumeration`
@@ -125,11 +125,11 @@ impl<'p> Elements<'p> {
     pub(crate) fn open(m: &Machine<'p>, set: &Value, fresh_unions: bool) -> Walked<Self> {
         let budget = m.budget();
         let whole = || {
-            Members::walk_in(set, budget, fresh_unions, Some(m))
+            Members::walk_in(set, budget, Unions::built(fresh_unions), Some(m))
                 .map(|members| Self::Members { members, at: 0 })
         };
         let Value::Lazy(l) = set else { return whole() };
-        if l.converted() || !value::any_lazy_filter(set, &mut |_| true) {
+        if l.converted() || !Self::on_demand(set) {
             return whole();
         }
         match &**l {
@@ -179,6 +179,16 @@ impl<'p> Elements<'p> {
             }
             _ => whole(),
         }
+    }
+
+    /// Whether a walk of `set` has to meet its members one at a time: it runs a filter's
+    /// predicate, or narrows a set whose own walk fails past the members it gives first
+    pub(super) fn on_demand(set: &Value) -> bool {
+        value::any_lazy_filter(set, &mut |_| true)
+            || matches!(set, Value::Lazy(l) if matches!(
+                &**l,
+                Lazy::Diff(walked, _) | Lazy::Cap(walked, _) if warpspec_tlc_value::contains_failed_filter(walked)
+            ))
     }
 
     fn none() -> Self {

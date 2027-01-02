@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use warpspec_lir::gpu::{Blocker, step_rule_source};
 use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
-use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady};
+use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady, program_head};
 use warpspec_store::cset;
 
 pub use compile::{
@@ -30,7 +30,7 @@ pub use warpspec_cachefile::CacheDir;
 pub use warpspec_gpu::sim::StepRule;
 pub use warpspec_lir::meta::{ModelMeta, Stop};
 
-/// Types and helpers every model sees, after `#define WS_W <words>`; `WS_HOST` builds it for
+/// Types and helpers every model sees, after [`program_head`]; `WS_HOST` builds it for
 /// a host C++ compiler instead of NVRTC
 pub const PRELUDE: &str = include_str!("../cu/prelude.cuh");
 /// The BFS kernels, compiled after the model
@@ -48,7 +48,7 @@ pub enum Program {
     Simulate(StepRule),
 }
 
-/// Wrap CUDA C++ model source with its word-count macros, prelude and the search kernels for
+/// Wrap CUDA C++ model source with its word count, constants, prelude and the search kernels for
 /// raw NVRTC compilation checks outside verdict execution
 pub fn format_program_source(words: usize, ordered_seed: bool, cu: &str) -> String {
     wrap(words, ordered_seed, cu, "", KERNELS)
@@ -57,7 +57,8 @@ pub fn format_program_source(words: usize, ordered_seed: bool, cu: &str) -> Stri
 /// `rule` holds what the kernels read after the model
 fn wrap(words: usize, ordered_seed: bool, cu: &str, rule: &str, kernels: &str) -> String {
     format!(
-        "#define WS_W {words}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{cu}\n{rule}{kernels}",
+        "{}#define WS_ORDERED_SEED {}\n{PRELUDE}\n{cu}\n{rule}{kernels}",
+        program_head(words, Dialect::Cuda),
         u8::from(ordered_seed),
     )
 }

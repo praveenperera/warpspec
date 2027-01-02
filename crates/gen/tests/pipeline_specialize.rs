@@ -18,7 +18,7 @@ use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
-    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
+    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Slots, Sort, StateSchema,
     VarRepr, Width,
 };
 use warpspec_interp::{
@@ -173,9 +173,6 @@ fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>, view: Option<StateSchema
         schema: schema(names, vars),
         view,
         has_symmetry: false,
-        has_constraints: false,
-        has_action_constraints: false,
-        has_pruned_checks: false,
         has_liveness: false,
     }
 }
@@ -588,8 +585,8 @@ fn interp_search(m: &Module) -> Found {
         .enumerate()
         .map(|(i, s)| (place(i), Ok(*s)))
         .chain(
-            m.meta
-                .init_pruned
+            (m.meta.checks.pruned_codes())
+                .map_or(&[][..], |codes| &codes.init)
                 .iter()
                 .enumerate()
                 .map(|(j, &code)| (place(kept.len() + j), Err(code))),
@@ -1022,7 +1019,7 @@ fn functions_records_tuples_sets_and_model_values_count_as_tlc() {
                     },
                     VarRepr::Function {
                         keys: ints(tree, 1..=3),
-                        range: Box::new(int(0, 2)),
+                        range: Slots::alike(int(0, 2)),
                     },
                 ),
                 (
@@ -1206,7 +1203,8 @@ fn a_part_that_would_span_two_words_starts_the_next() {
                     // 40-bit elements: one word each, so their stride is no element's width
                     VarRepr::Seq {
                         max_len: 3,
-                        elem: Box::new(int(0, 40)),
+                        fixed: false,
+                        elem: Slots::alike(int(0, 40)),
                         word_bits: Width::new(40),
                     },
                 ),
@@ -1422,7 +1420,13 @@ fn except_with_a_model_value_key_preserves_the_constructor() {
         ),
         (0, 0, 0)
     );
-    assert_eq!(record.core.as_ref().map(|c| c.fault_labels.len()), Ok(1));
+    // the second is of the comparison UNCHANGED makes of a value held whole
+    let labels = [
+        "Attempted to access record by a non-string argument",
+        "Eq { reflexive: false } of values TLC fails on",
+    ];
+    let faults = record.core.as_ref().map(|c| c.fault_labels.as_slice());
+    assert_eq!(faults, Ok(labels.map(String::from).as_slice()));
     assert!(matches!(record.compiled, Some(Err(Declined::Feature))));
 }
 
@@ -1457,7 +1461,7 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     let Some(Ok(CompiledArtifact::Verdict(m))) = &verdict.compiled else {
         panic!("a verdict module");
     };
-    assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
+    assert!(m.meta.checks.pruned_codes().is_some());
     assert!(m.func("pruned").is_some());
     assert_eq!(both(&verdict).stop.as_deref(), Some("pruned 1"));
 
@@ -1465,7 +1469,10 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(p.meta.pruned_checks && !p.meta.pruned_lowered);
+    assert_eq!(
+        p.meta.checks,
+        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Pruned)
+    );
     assert!(p.func("pruned").is_none());
     let cp = CompiledProbe::compile(p).expect("Cranelift compiles the probe");
     let c = bfs::count(&cp);
@@ -1739,6 +1746,66 @@ fn a_failed_view_stops_before_insertion_on_init_and_next() {
     assert_eq!(fault.raised, warpspec_abi::RaisedKind::Module);
 }
 
+const ROTATE: &str = r#"---- MODULE Rotate ----
+EXTENDS Naturals, Sequences
+CONSTANT Last
+VARIABLES q, n
+Init == q = <<1, 2, 3>> /\ n = 0
+Next == /\ n < 3
+        /\ n' = n + 1
+        /\ q' = IF n < 2 THEN <<q[2], q[3], q[1]>> ELSE SubSeq(q \o q, 1, Last)
+Inv == n < 3 \/ Len(q) = Last
+====
+"#;
+
+/// A layout that says every sequence has three elements stores no length. A longer or a shorter
+/// one stops the search, packed in the register or not, and is never read back as three
+#[test]
+fn a_length_no_state_stores_is_checked() {
+    for (bits, form) in [(2, "packed"), (40, "listed")] {
+        for (last, fixed) in [(2, true), (3, true), (4, true), (2, false), (3, false)] {
+            let what = format!("{form} {last} {fixed}");
+            let cfg = format!(
+                "CONSTANT Last = {last}\nINIT Init\nNEXT Next\nINVARIANT Inv\n\
+                 CHECK_DEADLOCK FALSE\n"
+            );
+            let vars = match (bits, fixed) {
+                (2, true) => |_: &Tree| rotated(2, true),
+                (2, false) => |_: &Tree| rotated(2, false),
+                (_, true) => |_: &Tree| rotated(40, true),
+                (_, false) => |_: &Tree| rotated(40, false),
+            };
+            let name = format!("rotate_{form}_{last}_{fixed}");
+            let ran = run(&name, ROTATE, &cfg, vars, ModelPurpose::VerdictReady);
+            let found = both(&ran);
+            if fixed && last != 3 {
+                assert_eq!(found.stop.as_deref(), Some("fault"), "{what}: {found:?}");
+                continue;
+            }
+            let (distinct, generated) = passed(&ran);
+            let want = Found {
+                distinct,
+                generated,
+                stop: None,
+            };
+            assert_eq!(found, want, "{what}");
+        }
+    }
+}
+
+fn rotated(bits: u32, fixed: bool) -> Vec<(Sort, VarRepr)> {
+    let seq = VarRepr::Seq {
+        max_len: 3,
+        fixed,
+        elem: Slots::alike(int(0, bits)),
+        word_bits: Width::new(bits),
+    };
+    vec![
+        (Sort::Seq(Box::new(Sort::Int)), seq),
+        (Sort::Int, int(0, 2)),
+    ]
+}
+
 const QUEUE: &str = r#"---- MODULE Queue ----
 EXTENDS Naturals, Sequences
 VARIABLES q, n
@@ -1768,7 +1835,8 @@ fn queue_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
             Sort::Seq(Box::new(Sort::Int)),
             VarRepr::Seq {
                 max_len: 3,
-                elem: Box::new(int(0, 2)),
+                fixed: false,
+                elem: Slots::alike(int(0, 2)),
                 word_bits: Width::new(2),
             },
         ),
@@ -2046,7 +2114,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
     // two of Init's six states are pruned: generated, never kept, and placed in Init's order
     assert_eq!(m.meta.init_generated, 6);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3]);
-    assert!(m.meta.init_pruned.is_empty());
+    assert!(m.meta.checks.pruned_codes().unwrap().init.is_empty());
     assert_eq!(
         both(&ran),
         Found {
@@ -2069,7 +2137,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
         Verdict::Violated { invariant } if invariant == "Inv"
     ));
     let m = verdict(&ran);
-    assert_eq!(m.meta.init_pruned, vec![1]);
+    assert_eq!(m.meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
     assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
     // the counterexample ends at the pruned x = 5, which the decoder gives
@@ -2350,7 +2418,7 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     },
                     VarRepr::Function {
                         keys,
-                        range: Box::new(VarRepr::Bool),
+                        range: Slots::alike(VarRepr::Bool),
                     },
                 )
             };
@@ -2383,7 +2451,8 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     Sort::Seq(Box::new(Sort::Int)),
                     VarRepr::Seq {
                         max_len: 2,
-                        elem: Box::new(int(0, 1)),
+                        fixed: false,
+                        elem: Slots::alike(int(0, 1)),
                         word_bits: Width::new(1),
                     },
                 ),
@@ -2865,12 +2934,23 @@ fn effects_and_model_values_run_as_tlc() {
 
 #[test]
 fn forms_tlc_answers_by_representation_decline() {
+    let integer: Vars = |_| vec![(Sort::Int, int(0, 1))];
+    let pair: Vars = |_| {
+        let repr = VarRepr::Seq {
+            max_len: 2,
+            fixed: true,
+            elem: Slots::alike(int(0, 1)),
+            word_bits: Width::new(1),
+        };
+        vec![(Sort::Seq(Box::new(Sort::Int)), repr)]
+    };
     let cases = [
         // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
         (
             "PrintSet",
             "VARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x",
             "INIT Init\nNEXT Next\n",
+            integer,
             Declined::Identity,
         ),
         // TLC fails (exit 75) applying a function with an integer domain to a model value,
@@ -2879,16 +2959,17 @@ fn forms_tlc_answers_by_representation_decline() {
             "ExModel",
             "CONSTANT mv\nVARIABLE x\nInit == x = [i \\in 1..2 |-> 0]\nNext == x' = [x EXCEPT ![mv] = 1]",
             "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            pair,
             Declined::Identity,
         ),
     ];
-    for (name, body, cfg, declined) in cases {
+    for (name, body, cfg, vars, declined) in cases {
         let spec = format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\n{body}\n====\n");
         let ran = run(
             &format!("pin_{name}"),
             &spec,
             cfg,
-            |_| vec![(Sort::Int, int(0, 1))],
+            vars,
             ModelPurpose::VerdictReady,
         );
         assert_eq!(ran.core, Err(declined), "{name}");
@@ -3717,7 +3798,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
                         },
                         VarRepr::Function {
                             keys: vec![],
-                            range: Box::new(int(0, 1)),
+                            range: Slots::alike(int(0, 1)),
                         },
                     ),
                     (Sort::Int, int(0, 1)),
@@ -3744,7 +3825,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
                     },
                     VarRepr::Function {
                         keys: vec![],
-                        range: Box::new(int(0, 1)),
+                        range: Slots::alike(int(0, 1)),
                     },
                 ),
                 (Sort::Int, int(0, 1)),
@@ -3828,7 +3909,7 @@ fn a_promoted_property_stays_in_the_compiled_invariants() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(!p.meta.dropped_checks);
+    assert!(p.meta.checks.verdict().is_ok());
     let ran = run(
         "watched_verdict",
         WATCHED,
@@ -3858,9 +3939,12 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(p.meta.dropped_checks);
+    assert!(matches!(
+        p.meta.checks,
+        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Configured(_))
+    ));
     // the metadata a GPU search reads keeps the mark, which its search refuses
-    assert!(ModelMeta::new("Watched", p, None).dropped_checks);
+    assert_eq!(ModelMeta::new("Watched", p, None).checks, p.meta.checks);
     assert_eq!(
         warpspec_lir::verify(p.clone().into_module()).err(),
         Some(warpspec_lir::VerifyError::DroppedChecks)
@@ -3883,38 +3967,32 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
     let large = |set: &str| LARGE_SUBSET.replace("SUBSET (1 .. 17)", set);
-    let (interval, records, product) = (
-        large("1 .. 5000"),
-        large("[a : 1 .. 100, b : 1 .. 100]"),
-        large("(1 .. 100) \\X (1 .. 100)"),
-    );
-    let doubled = LARGE_SUBSET
-        .replace("FiniteSets", "FiniteSets, Sequences")
-        .replace(
-            "VARIABLE x",
-            "VARIABLE x\nRECURSIVE D(_, _)\nD(s, n) == IF n = 0 THEN s ELSE D(s \\o s, n - 1)",
-        )
-        .replace("Cardinality(SUBSET (1 .. 17))", "Len(D(<<1>>, 13))");
+    let doubled = |times: &str| {
+        LARGE_SUBSET
+            .replace("FiniteSets", "FiniteSets, Sequences")
+            .replace(
+                "VARIABLE x",
+                "VARIABLE x\nRECURSIVE D(_, _)\nD(s, n) == IF n = 0 THEN s ELSE D(s \\o s, n - 1)",
+            )
+            .replace(
+                "Cardinality(SUBSET (1 .. 17))",
+                &format!("Len(D(<<1>>, {times}))"),
+            )
+    };
+    let listed = "{s \\in SUBSET (1 .. 17) : Cardinality(s) < 2}";
     for (name, spec, what, size) in [
-        ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
-        ("large_interval", interval.as_str(), "an interval", 5000),
+        ("large_subset", large(listed), "SUBSET of a set", 17),
         (
-            "large_records",
-            records.as_str(),
-            "a set of records",
-            10_000,
+            "large_interval",
+            large("{i \\in 1 .. 5000000 : i < 3}"),
+            "an interval",
+            5_000_000,
         ),
-        ("large_sequence", doubled.as_str(), "a sequence", 8192),
-        (
-            "large_product",
-            product.as_str(),
-            "a product of sets",
-            10_000,
-        ),
+        ("large_sequence", doubled("23"), "a sequence", 1 << 23),
     ] {
         let ran = run(
             name,
-            spec,
+            &spec,
             "INIT Init\nNEXT Next\n",
             |_| vec![(Sort::Int, int(0, 1))],
             ModelPurpose::VerdictReady,
@@ -3925,6 +4003,24 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             Some(Declined::Resource(ResourceStop::TooLarge { what, size })),
             "{name}"
         );
+    }
+    for (name, spec) in [
+        ("counted_subset", LARGE_SUBSET.to_owned()),
+        ("counted_interval", large("1 .. 5000000")),
+        ("sequence", doubled("13")),
+        ("interval", large("1 .. 5000")),
+        ("records", large("[a : 1 .. 100, b : 1 .. 100]")),
+        ("product", large("(1 .. 100) \\X (1 .. 100)")),
+    ] {
+        let ran = run(
+            name,
+            &spec,
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(passed(&ran), (1, 2), "{name}");
+        assert!(ran.core.is_ok(), "{name}: {:?}", ran.core.err());
     }
 }
 

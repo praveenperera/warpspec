@@ -264,19 +264,11 @@ pub struct Seed<'a> {
 impl ModelMeta {
     /// Parse the order and all pruned failures before a backend uses them
     pub fn init_evidence(&self) -> Result<InitEvidence, InitError> {
-        self.parse_init((!self.init_at.is_empty()).then_some(&self.init_at))
-    }
-
-    /// Whether Init generated any state, checked against the order and pruned tables
-    pub fn init_emission(&self) -> Result<InitEmission, InitError> {
-        self.init_evidence()?.emitted(self.init_generated)
-    }
-
-    pub(super) fn parse_init(&self, positions: Option<&[u32]>) -> Result<InitEvidence, InitError> {
+        let positions = (!self.init_at.is_empty()).then_some(self.init_at.as_slice());
         if self.words == 0 || !self.init.len().is_multiple_of(self.words) {
             return Err(InitError::Width);
         }
-        let p = self.pruned.codes();
+        let p = self.checks.pruned_codes();
         let evidence = InitEvidence::parse(
             self.init_states(),
             positions,
@@ -288,9 +280,14 @@ impl ModelMeta {
         Ok(evidence)
     }
 
+    /// Whether Init generated any state, checked against the order and pruned tables
+    pub fn init_emission(&self) -> Result<InitEmission, InitError> {
+        self.init_evidence()?.emitted(self.init_generated)
+    }
+
     /// ABI masks used by this model's invariant and pruned checks
     pub fn check_flags(&self) -> PrunedCodes {
-        let p = self.pruned.codes();
+        let p = self.checks.pruned_codes();
         PrunedCodes {
             property: p.map_or(abi::PRUNED_PROPERTY, |c| c.property),
             truncated: p.map_or(abi::PRUNED_TRUNCATED, |c| c.truncated),

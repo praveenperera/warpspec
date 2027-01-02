@@ -416,7 +416,7 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("Cargo.toml"),
         PathBuf::from("crates/gen/Cargo.toml"),
         PathBuf::from("crates/lir/build.rs"),
-        PathBuf::from("crates/host/src/model_abi.rs"),
+        PathBuf::from("crates/host/src/compiled.rs"),
         PathBuf::from("crates/host/src/rt.rs"),
     ];
     for dir in CODE_BUILD_DIRS {
@@ -427,7 +427,7 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
 
 /// Names the build of everything that decides what a cached `.wscode` file's code means:
 /// the Cranelift backend and the IR it compiles, the arena whose seeded handles the code names
-/// as constants, the zero-rustc JIT's glue and the model ABI it fills, every dependency's version, and the compiler, target and profile, so a file
+/// as constants, the zero-rustc JIT's glue and the host interface it meets, every dependency's version, and the compiler, target and profile, so a file
 /// another build wrote is never loaded. Hashed here so a check never hashes `warpspec` itself
 fn code_build(root: &Path, files: &[PathBuf], out_dir: &Path) {
     let mut files = files.to_vec();

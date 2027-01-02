@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use warpspec_lir::meta::Stop;
 
-use super::super::{base_meta, plain_cfg};
+use super::super::{admit, base_meta, plain_cfg};
 use super::MockBfsModel;
 use crate::abi::{ERR_INVARIANT, ERR_SET_FULL};
 use crate::bfs::run_plain;
@@ -31,7 +31,7 @@ fn a_plain_outcome_reads_as_one_typed_end() {
     let mut meta = base_meta(vec![0, 0], vec!["Safe"]);
     // a third initial state the CONSTRAINT pruned passes every check, so no table lists it
     meta.init_generated = 3;
-    let out = run_plain(&chain(0), &meta, &plain_cfg(64, 64), Instant::now()).unwrap();
+    let out = run_plain(&chain(0), admit(&meta), &plain_cfg(64, 64), Instant::now()).unwrap();
     assert_eq!(
         out.end(&meta).unwrap(),
         PlainEnd::Finished {
@@ -47,7 +47,7 @@ fn a_plain_outcome_reads_as_one_typed_end() {
     );
     assert_eq!(out.totals.gen_all, 3 + 6);
 
-    let out = run_plain(&chain(1), &meta, &plain_cfg(64, 64), Instant::now()).unwrap();
+    let out = run_plain(&chain(1), admit(&meta), &plain_cfg(64, 64), Instant::now()).unwrap();
     match out.end(&meta).unwrap() {
         PlainEnd::Failed { stop, partial } => {
             assert_eq!((stop.err, stop.inv, stop.init), (ERR_INVARIANT, 1, None));
@@ -56,7 +56,7 @@ fn a_plain_outcome_reads_as_one_typed_end() {
         other => panic!("expected a failed check, got {other:?}"),
     }
 
-    let out = run_plain(&chain(0), &meta, &plain_cfg(2, 2), Instant::now()).unwrap();
+    let out = run_plain(&chain(0), admit(&meta), &plain_cfg(2, 2), Instant::now()).unwrap();
     assert!(matches!(
         out.end(&meta).unwrap(),
         PlainEnd::Capacity {
@@ -105,7 +105,7 @@ fn empty_init_and_impossible_stops_are_typed() {
     };
     let pruned_out = run_plain(
         &pruned_model,
-        &pruned_meta,
+        admit(&pruned_meta),
         &plain_cfg(64, 64),
         Instant::now(),
     )

@@ -375,7 +375,7 @@ impl<'p> Machine<'p> {
             Some(refusal) => Err(Fault::eval(format!(
                 "Attempted to {} {}",
                 refusal.attempted(),
-                crate::formats::ppr(&k.to_tla_string(self.budget())?)
+                crate::formats::ppr(&k.argument_text(self.budget())?)
             ))),
             None => Ok(()),
         }

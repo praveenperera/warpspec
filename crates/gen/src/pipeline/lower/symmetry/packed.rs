@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::super::state::Length;
 use super::sorted::same_encoding;
 use super::{CANON, Field, Group, Lowering, ModuleBuilder, Tree, V, u64v, words_ty};
 use warpspec_lir::build::state::{Leaf, read as read_leaf, write as write_leaf};
@@ -154,7 +155,7 @@ enum Movement {
         rename: Option<Rename>,
     },
     Sequence {
-        len: Leaf,
+        len: Length,
         from: Payload,
         to: Payload,
         rename: Option<Rename>,
@@ -280,7 +281,10 @@ impl Movement {
                 let result = match rename {
                     Some(rename) => {
                         let bits = b.share("payload", bits)?;
-                        let len_val = reads.read(b, *len)?;
+                        let len_val = match len {
+                            Length::Stored(leaf) => reads.read(b, *leaf)?,
+                            Length::Fixed(n) => u64v((*n).into()),
+                        };
                         let renamed = b.let_val("renamed", u64v(0))?;
                         // inactive slots must stay zero even if the permutation moves code zero
                         b.for_range_val("pos", u64v(0), len_val, |b, i| {
@@ -508,7 +512,7 @@ impl<'a> Permutation<'a, '_> {
                     if j >= dest.len() || std::mem::replace(&mut seen[j], true) {
                         return None;
                     }
-                    self.add(field, &dest[j])?;
+                    self.add(field, dest.get(j)?)?;
                 }
             }
             (Field::Record(xs), Field::Record(ys))
@@ -524,15 +528,13 @@ impl<'a> Permutation<'a, '_> {
                 }
             }
             (
+                Field::Seq { len, elems: xs },
                 Field::Seq {
-                    len: Some(len),
-                    elems: xs,
-                },
-                Field::Seq {
-                    len: Some(out),
+                    len: out,
                     elems: ys,
                 },
             ) => {
+                let (xs, ys) = (xs.as_slice(), ys.as_slice());
                 if xs.len() != ys.len() || !same_encoding(xs.first()?, ys.first()?) {
                     return None;
                 }
@@ -542,12 +544,17 @@ impl<'a> Permutation<'a, '_> {
                     EnumRename::Identity => None,
                     EnumRename::Table(table) => Some(table),
                 };
-                if *len != *out {
-                    self.moves.push(Movement::Scalar {
-                        from: *len,
-                        to: *out,
-                        rename: None,
-                    });
+                match (*len, *out) {
+                    (Length::Stored(from), Length::Stored(to)) if from != to => {
+                        self.moves.push(Movement::Scalar {
+                            from,
+                            to,
+                            rename: None,
+                        });
+                    }
+                    (Length::Stored(_), Length::Stored(_)) => {}
+                    (Length::Fixed(a), Length::Fixed(b)) if a == b => {}
+                    (Length::Stored(_) | Length::Fixed(_), _) => return None,
                 }
                 if rename.is_some() || from_payload.0 != to_payload.0 {
                     self.moves.push(Movement::Sequence {

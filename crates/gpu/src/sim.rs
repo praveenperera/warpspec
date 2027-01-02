@@ -7,6 +7,8 @@
 
 use std::time::Instant;
 
+use warpspec_lir::admission::{Admitted, Simulate};
+
 use crate::SearchError;
 use crate::abi::{WALK_DONE, WALK_FAILED};
 
@@ -145,7 +147,6 @@ pub trait SimDevice {
     type Error;
 
     fn device_name(&self) -> String;
-    fn n_init(&self) -> u64;
     fn max_chunk(&self) -> u64;
     fn stopped_error(msg: String) -> Self::Error;
 
@@ -244,14 +245,6 @@ pub fn reduce_chunk_rows<E>(
     Ok(None)
 }
 
-/// Refuses a walk from no initial state, which the kernels cannot start.
-pub fn walkable<E>(n_init: u64, err: impl FnOnce(String) -> E) -> Result<(), E> {
-    if n_init == 0 {
-        return Err(err("no initial state to walk from".into()));
-    }
-    Ok(())
-}
-
 /// Adapts the number of dispatches per synchronization to aim for [`TARGET_S`].
 pub fn next_per_sync(took_s: f64, count: u32) -> u32 {
     let each = took_s / f64::from(count.max(1));
@@ -261,10 +254,10 @@ pub fn next_per_sync(took_s: f64, count: u32) -> u32 {
 /// Runs random-walk simulation on `dev` for `opts`.
 pub fn run<D: SimDevice>(
     dev: &D,
+    _: Admitted<'_, Simulate>,
     opts: &SimOptions,
     base_setup_s: f64,
 ) -> Result<SimOutcome, D::Error> {
-    walkable(dev.n_init(), D::stopped_error)?;
     let t_setup = Instant::now();
     let chunk = opts.chunk.clamp(1, dev.max_chunk()).min(opts.traces);
     let mut state = dev.alloc_run(chunk, MAX_PER_SYNC)?;

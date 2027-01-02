@@ -4,15 +4,19 @@ use std::path::Path;
 
 use super::allowed::{ENTRIES, Entry, Flip, Ground};
 use super::answer::{
-    self, Answer, Answering, Aspect, By, Fallback, Limit, Run, of_report, of_tlc, of_tool_run,
+    self, Answer, Answering, Aspect, By, Fallback, Limit, Part, Run, of_report, of_tlc, of_tool_run,
 };
-use super::history::{self, Change, Rows};
-use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Shards, judge};
+use super::differences::Differences;
+use super::history::{self, Change, OpenLoss, Rows};
+use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, judge};
+use super::open_losses::{self, OpenLosses};
 use super::options::{self, Ran};
 use super::record::{
     CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
     sha256,
 };
+use super::reuse::{self, MustRun, Passed, Seconds};
+use super::run::without_dir;
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 use crate::verify::trace_validate::oracle::ToolRun;
@@ -55,8 +59,9 @@ fn by(engine: Answering) -> By {
 /// The engine that answers in `mode` where nothing is wrong
 fn engine_of(mode: Mode) -> Answering {
     match mode.engine() {
-        Engine::Interp | Engine::AutoCold => Answering::Interp,
-        Engine::AutoWarm | Engine::AutoUnprobed | Engine::Jit => Answering::Jit,
+        Engine::Interp => Answering::Interp,
+        Engine::AutoCold if mode.is_race() => Answering::Interp,
+        Engine::AutoCold | Engine::AutoWarm | Engine::AutoUnprobed | Engine::Jit => Answering::Jit,
     }
 }
 
@@ -176,7 +181,11 @@ fn judgement_with(record: &Record, evidence: &Evidence, entries: &[Entry]) -> Ju
         (Scope::Full, Shards::ALL),
         &commit('a'),
         evidence,
-        entries,
+        Reviewed {
+            stops: entries,
+            differences: &Differences::default(),
+            open: &OpenLosses::default(),
+        },
     )
 }
 
@@ -285,16 +294,15 @@ fn a_compiled_answer_the_interpreter_gives_after_a_fallback_is_lost() {
         "LOST Case auto-unprobed: the baseline's compiled model answered, now the interpreter \
          does (unsupported): comparison of mixed value kinds"
     );
-    assert_eq!(
-        in_mode(Mode::AutoWarm, interpreted(None)),
-        [],
-        "the interpreter's probe was first"
-    );
-    assert_eq!(
-        in_mode(Mode::AutoCold, interpreted(Some(fallback))),
-        [],
-        "the baseline's answer was the interpreter's"
-    );
+    let compact = in_mode(Mode::AutoCompact, interpreted(Some(fallback.clone())));
+    assert_eq!(compact.len(), 1, "no probe starts: {compact:?}");
+    for by in [None, Some(fallback)] {
+        assert_eq!(
+            in_mode(Mode::AutoWarm, interpreted(by)),
+            [],
+            "the probe finishes before or after the compiled model stops"
+        );
+    }
 }
 
 /// The judgement of a JIT stop where the baseline gave `was`
@@ -340,6 +348,7 @@ fn only_a_wrong_baseline_verdict_excuses_a_stop() {
                 mode: Mode::Jit,
                 why: Excuse::BaselineWrong,
             }],
+            open: 0,
         }
     );
 }
@@ -353,7 +362,7 @@ fn an_answer_must_be_whole_where_the_baselines_was_not() {
     let run = gave(partial);
     assert_eq!(
         judged(&record, &kept_but(&record, Mode::Jit, run)),
-        jit(Loss::NotTlcs(vec![Aspect::Counts]))
+        jit(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
     );
 }
 
@@ -366,7 +375,11 @@ fn every_violated_property_must_be_named() {
     };
     for (tlc, got, differs) in [
         (&["A", "B"][..], &["A", "B"][..], vec![]),
-        (&["A", "B"], &["A"], vec![Aspect::OtherProperties]),
+        (
+            &["A", "B"],
+            &["A"],
+            vec![Aspect::Part(Part::OtherProperties)],
+        ),
         (&["A", "B"], &["C"], vec![Aspect::Failure]),
         (&["A"], &["A", "B"], vec![Aspect::Failure]),
         (&[], &["A"], vec![]),
@@ -636,15 +649,23 @@ fn a_continued_check_exits_12_where_tlc_passes_over_an_invariant() {
 fn a_changed_part_of_the_answer_is_named() {
     let wrong = |aspect| jit(Loss::NotTlcs(vec![aspect]));
     for (pointer, value, aspect) in [
-        ("/counts/generated", 8.into(), Aspect::Counts),
-        ("/counts/distinct", 4.into(), Aspect::Counts),
-        ("/counts/depth", 2.into(), Aspect::Counts),
+        ("/counts/generated", 8.into(), Aspect::Part(Part::Counts)),
+        ("/counts/distinct", 4.into(), Aspect::Part(Part::Counts)),
+        ("/counts/depth", 2.into(), Aspect::Part(Part::Depth)),
         ("/exit", 13.into(), Aspect::Exit),
         ("/failure/invariant", "Other".into(), Aspect::Failure),
-        ("/trace/1/x", "2".into(), Aspect::Trace),
-        ("/trace", serde_json::json!([{"x": "0"}]), Aspect::Trace),
-        ("/back_to", 1.into(), Aspect::Trace),
-        ("/registers/1/value", "3".into(), Aspect::Registers),
+        ("/trace/1/x", "2".into(), Aspect::Part(Part::Trace)),
+        (
+            "/trace",
+            serde_json::json!([{"x": "0"}]),
+            Aspect::Part(Part::Trace),
+        ),
+        ("/back_to", 1.into(), Aspect::Part(Part::Trace)),
+        (
+            "/registers/1/value",
+            "3".into(),
+            Aspect::Part(Part::Registers),
+        ),
     ] {
         assert_eq!(with_changed(pointer, value), wrong(aspect), "{pointer}");
     }
@@ -662,7 +683,7 @@ fn a_missing_repeated_or_reordered_print_is_a_wrong_answer() {
         changed["trace_prints"] = serde_json::json!([]);
         assert_eq!(
             with_jit(gave(changed)),
-            jit(Loss::NotTlcs(vec![Aspect::Prints])),
+            jit(Loss::NotTlcs(vec![Aspect::Part(Part::Prints)])),
             "{prints}"
         );
     }
@@ -673,7 +694,7 @@ fn a_wrong_print_of_the_rebuilt_trace_has_its_own_name() {
     for repeated in [serde_json::json!([]), serde_json::json!(["\"b\"", "\"b\""])] {
         assert_eq!(
             with_changed("/trace_prints", repeated.clone()),
-            jit(Loss::NotTlcs(vec![Aspect::RepeatedPrints])),
+            jit(Loss::NotTlcs(vec![Aspect::Part(Part::RepeatedPrints)])),
             "{repeated}"
         );
     }
@@ -683,7 +704,7 @@ fn a_wrong_print_of_the_rebuilt_trace_has_its_own_name() {
 fn a_report_names_the_engine_and_why_the_compiled_one_gave_up() {
     let read = |engine: serde_json::Value, attempt: serde_json::Value| {
         let report = serde_json::json!({
-            "tool": "warpspec", "exit_code": 0, "result": "ok", "cpu_backend": engine,
+            "tool": "warpspec", "version": "0.5.0", "exit_code": 0, "result": "ok", "cpu_backend": engine,
             "tier0": attempt, "prints": [], "trace": [],
         });
         of_report(0, &report.to_string(), Search::Deepening).map(|run| match run {
@@ -774,7 +795,7 @@ fn a_refused_option_list_or_a_changed_answer_to_it_fails() {
     fewer["counts"]["distinct"] = 4.into();
     assert_eq!(
         failures(Some(ran(fewer))),
-        why(Loss::NotTlcs(vec![Aspect::Counts]))
+        why(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
     );
     let unwritten = Ran {
         wrote: [].into(),
@@ -792,7 +813,11 @@ fn a_refused_option_list_or_a_changed_answer_to_it_fails() {
         run: refused,
         wrote: [].into(),
     };
-    assert_eq!(never.loss(&stopped), None, "the baseline refused it too");
+    assert_eq!(
+        never.loss(&stopped, &Differences::default()),
+        None,
+        "the baseline refused it too"
+    );
 }
 
 #[test]
@@ -941,6 +966,195 @@ fn message(code: u32, severity: u8, text: &str) -> String {
     format!("@!@!@STARTMSG {code}:{severity} @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
 }
 
+/// A heading of the document, and one entry for the counts in two modes
+fn listing(fields: &str) -> Differences {
+    let text = format!(
+        "[[difference]]\ncase = \"Case\"\npart = \"counts\"\nmodes = [\"jit\", \"jit_dfid\"]\n\
+         reason = \"counts a state twice\"\n{fields}"
+    );
+    Differences::parse(&text, "# Policy\n\n## Totals\n").unwrap()
+}
+
+/// The judgement where the JIT's `pointer` was `before` in the baseline and is `now`
+fn differing(
+    (pointer, before, now): (&str, i32, i32),
+    differences: &Differences,
+    scope: Scope,
+) -> Judgement {
+    let with = |value: i32| {
+        let mut changed = answer();
+        *changed.pointer_mut(pointer).unwrap() = value.into();
+        changed
+    };
+    let mut record = record();
+    *case(&mut record).was.get_mut(Mode::Jit) = was(with(before));
+    let evidence = kept_but(&record, Mode::Jit, gave(with(now)));
+    let reviewed = Reviewed {
+        stops: &[],
+        differences,
+        open: &OpenLosses::default(),
+    };
+    let digest = record.digest().unwrap();
+    let scope = (scope, Shards::ALL);
+    judge(&record, &digest, scope, &commit('a'), &evidence, reviewed)
+}
+
+#[test]
+fn a_difference_from_tlc_passes_only_while_it_is_listed_and_unchanged() {
+    let counts = |before, now| ("/counts/generated", before, now);
+    let lost = |aspect| jit(Loss::NotTlcs(vec![aspect]));
+    let of_counts = Aspect::Part(Part::Counts);
+
+    let unlisted = differing(counts(8, 8), &Differences::default(), Scope::Engines);
+    assert_eq!(unlisted.failures, lost(of_counts));
+    assert_eq!(
+        unlisted.failures[0].to_string(),
+        "WRONG Case jit: not TLC's counts"
+    );
+
+    let listed = differing(counts(8, 8), &listing(""), Scope::Engines);
+    assert_eq!(listed.failures, []);
+    assert_eq!(
+        listed.excused[0].to_string(),
+        "DIFFERS Case jit: counts not TLC's, as listed"
+    );
+
+    let changed = differing(counts(8, 9), &listing(""), Scope::Engines);
+    assert_eq!(changed.failures, lost(of_counts));
+    let other = differing(("/counts/depth", 4, 4), &listing(""), Scope::Engines);
+    assert!(
+        other.failures.contains(&lost(Aspect::Part(Part::Depth))[0]),
+        "{other:?}"
+    );
+
+    let mut verdict = differing(("/exit", 11, 11), &listing(""), Scope::Engines);
+    verdict
+        .failures
+        .retain(|f| matches!(f, Failure::Mode { .. }));
+    assert_eq!(verdict.failures, lost(Aspect::Exit));
+}
+
+#[test]
+fn a_listed_difference_that_is_gone_fails_in_the_modes_that_ran() {
+    let gone = differing(("/counts/generated", 8, 7), &listing(""), Scope::Engines);
+    assert_eq!(
+        gone.failures,
+        [Failure::StaleDifference {
+            case: id("Case"),
+            part: Part::Counts,
+            modes: vec![Mode::Jit],
+        }]
+    );
+    assert_eq!(
+        gone.failures[0].to_string(),
+        "STALE Case: counts is TLC's now in jit; remove that from differences.toml"
+    );
+}
+
+#[test]
+fn a_release_takes_only_differences_the_document_explains() {
+    let counts = ("/counts/generated", 8, 8);
+    let only_jit = |fields: &str| {
+        let text = format!(
+            "[[difference]]\ncase = \"Case\"\npart = \"counts\"\nmodes = [\"jit\"]\n\
+             reason = \"counts a state twice\"\n{fields}"
+        );
+        Differences::parse(&text, "## Totals\n").unwrap()
+    };
+    assert_eq!(differing(counts, &only_jit(""), Scope::Full).failures, []);
+    let undocumented = differing(counts, &only_jit(""), Scope::Release).failures;
+    assert_eq!(
+        undocumented,
+        [Failure::Undocumented {
+            case: id("Case"),
+            part: Part::Counts,
+        }]
+    );
+    assert!(
+        undocumented[0]
+            .to_string()
+            .starts_with("UNDOCUMENTED Case: counts")
+    );
+    let documented = only_jit("documented = \"Totals\"");
+    assert_eq!(differing(counts, &documented, Scope::Release).failures, []);
+}
+
+#[test]
+fn the_list_has_one_reasoned_entry_for_a_part_and_none_for_a_verdict() {
+    let parse = |part: &str, modes: &str, rest: &str| {
+        let one = format!(
+            "[[difference]]\ncase = \"Case\"\npart = \"{part}\"\nmodes = [{modes}]\n{rest}\n"
+        );
+        let read = |text: &str| Differences::parse(text, "## Totals\n").map(|_| ());
+        (read(&one), read(&one.repeat(2)))
+    };
+    let reason = "reason = \"why\"";
+    let (once, twice) = parse("counts", "\"jit\"", reason);
+    assert!(once.is_ok(), "{once:?}");
+    assert_eq!(twice.unwrap_err().to_string(), "Case counts: two entries");
+    for verdict in ["exit", "failure"] {
+        assert!(parse(verdict, "\"jit\"", reason).0.is_err(), "{verdict}");
+    }
+    for (modes, rest, why) in [
+        ("", reason, "Case counts: no mode"),
+        ("\"jit\"", "reason = \" \"", "Case counts: no reason"),
+        (
+            "\"jit\"",
+            "reason = \"why\"\ndocumented = \"Nothing\"",
+            "Case counts: docs/tlc-compatibility.md has no heading \"Nothing\"",
+        ),
+    ] {
+        assert_eq!(parse("counts", modes, rest).0.unwrap_err().to_string(), why);
+    }
+    let unknown = listing("").check(|case| *case == id("Other")).unwrap_err();
+    assert_eq!(
+        unknown.to_string(),
+        "differences.toml: no case or option list Case"
+    );
+}
+
+#[test]
+fn names_initial_states_and_later_prints_are_read_from_both_tools() {
+    let tlc = |exit, severity_one: &str| {
+        let output = started() + &message(2102, 1, severity_one);
+        match of_tlc(exit, &output, Search::Breadth).unwrap() {
+            Tlc::Answered(answer) => serde_json::to_value(answer).unwrap(),
+            other => panic!("no answer: {other:?}"),
+        }
+    };
+    let place = "line 23, col 9 to line 23, col 17 of module Grid";
+    assert_eq!(
+        tlc(12, &format!("Invariant {place} is violated."))["failure"],
+        serde_json::json!({"invariant": place})
+    );
+    let clash = "Attempted to check equality\nWhile working on the initial state:\ns = {0}\n";
+    assert_eq!(tlc(75, clash)["trace"], serde_json::json!([{"s": "{0}"}]));
+
+    let read = |version: &str, prints: &[&str]| {
+        let report = serde_json::json!({
+            "tool": "warpspec", "version": version, "exit_code": 0, "result": "ok",
+            "cpu_backend": "interp", "prints": prints, "trace": [],
+            "postcondition": {"printed": ["2", "3\n4"]},
+            "stats": {"generated": 0, "distinct": 0, "depth": 0},
+        });
+        of_report(0, &report.to_string(), Search::Breadth)
+    };
+    for run in [
+        read("0.4.0", &["1"]).unwrap(),
+        read("0.5.0", &["1", "2", "3\n4"]).unwrap(),
+    ] {
+        let Run::Answered { answer, .. } = run else {
+            panic!("no answer")
+        };
+        assert_eq!(answer.prints, ["1", "2", "3", "4"]);
+        assert_eq!(answer.counts, None, "a search of no state");
+    }
+    assert!(
+        read("0.5.0", &["1"]).is_err(),
+        "a postcondition's prints are lost"
+    );
+}
+
 fn started() -> String {
     message(2219, 0, "SANY finished.")
 }
@@ -975,7 +1189,8 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
     let violated = message(2110, 1, "Invariant Inv is violated.") + &raised;
     assert_eq!(
         failure(read(&violated, Search::Continue)),
-        Some(answer::Failure::Invariant("Inv".to_owned()))
+        error(None),
+        "the search goes on until the error"
     );
     let crash = unexpected("java.lang.NullPointerException");
     for (output, search, said) in [
@@ -1001,6 +1216,308 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
                 exit: 255,
                 message: said.to_owned(),
             }
+        );
+    }
+}
+
+#[test]
+fn an_error_on_an_initial_state_is_no_violation_of_what_tlc_names_after_it() {
+    let violated = message(
+        2108,
+        1,
+        "Property P is violated by the initial state:\nx = 1\n",
+    );
+    let asked = "Attempted to access index 3.\nWhile working on the initial state:\nx = 0\n";
+    let quoted = message(
+        1000,
+        1,
+        &message(2179, 0, "The second argument of \\div is 0."),
+    );
+    for (error, trace) in [
+        (message(2102, 1, asked), serde_json::json!([{"x": "0"}])),
+        (quoted, serde_json::json!([])),
+    ] {
+        let output = started() + &error + &violated;
+        let Tlc::Answered(read) = of_tlc(255, &output, Search::Breadth).unwrap() else {
+            panic!("no answer")
+        };
+        let read = serde_json::to_value(read).unwrap();
+        assert_eq!(
+            read["failure"],
+            serde_json::json!({"error": {"invariant": null}})
+        );
+        assert_eq!(read["trace"], trace);
+    }
+}
+
+#[test]
+fn an_alias_is_read_where_it_fails_and_where_it_formats_the_state() {
+    let traced = |state: &str| {
+        let output = started()
+            + &message(2110, 1, "Invariant Inv is violated.")
+            + &message(2217, 4, &format!("1: <Initial predicate>\n{state}\n"));
+        match of_tlc(12, &output, Search::Breadth).unwrap() {
+            Tlc::Answered(answer) => answer,
+            other => panic!("no answer: {other:?}"),
+        }
+    };
+    let failing = traced(
+        r#"/\ E = "@!@!@STARTMSG 2132:0 @!@!@\nIt is FALSE:\n\"x\"\n@!@!@ENDMSG 2132 @!@!@""#,
+    );
+    let plain = traced(r#"/\ E = "It is FALSE:\n\"x\"""#);
+    assert_eq!(failing, plain);
+    let formatted = traced("x=0y=1");
+    assert_eq!(formatted.differences(&plain, Mode::Interp), []);
+    assert_eq!(
+        plain.differences(&formatted, Mode::Interp),
+        [Aspect::Part(Part::Trace)]
+    );
+}
+
+#[test]
+fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invariant() {
+    let with = |exit: i32| {
+        let mut changed = answer();
+        changed["exit"] = exit.into();
+        changed["failure"] = serde_json::json!({"invariant": "Inv"});
+        serde_json::from_value::<Answer>(changed).unwrap()
+    };
+    let tlc = Tlc::Walks(vec![with(0).verdict()]);
+    assert_eq!(
+        tlc.differences(&with(12), Mode::JitContinue),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        tlc.differences(&with(12), Mode::Jit),
+        Some(vec![Aspect::Exit, Aspect::Failure])
+    );
+}
+
+#[test]
+fn only_the_binary_built_from_the_commit_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
+    std::fs::write(&bin, "a build").unwrap();
+    reuse::save(&bin, commit('a'), &out).unwrap();
+    let saved = |of| reuse::saved(&out, &commit(of)).map_err(|e| e.to_string());
+    assert_eq!(saved('a'), Ok(out.join("warpspec")));
+    assert_eq!(
+        saved('b'),
+        Err(format!(
+            "the build in {} is of {}, not {}",
+            out.display(),
+            commit('a'),
+            commit('b')
+        ))
+    );
+    std::fs::write(out.join("warpspec"), "another build").unwrap();
+    assert_eq!(
+        saved('a'),
+        Err(format!(
+            "{} is not the binary that was built",
+            out.join("warpspec").display()
+        ))
+    );
+}
+
+/// A repository with what `baseline` reads of the verifier, where `file` has been changed
+fn verifier(file: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = "[[package]]\nname = \"xtask\"\n[[package]]\nname = \"warpspec-lir\"\n\
+                [[package]]\nname = \"serde\"\nsource = \"registry\"\n";
+    for (name, text) in [
+        ("xtask/Cargo.lock", lock),
+        ("xtask/src/main.rs", "a"),
+        ("crates/lir/lib.rs", "a"),
+        ("crates/gen/lib.rs", "a"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let changed = if file == Some(name) { "b" } else { "" };
+        std::fs::write(path, format!("{text}{changed}")).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b.c",
+            "commit",
+            "-qm",
+            "a",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status();
+        assert!(status.unwrap().success());
+    }
+    dir
+}
+
+#[test]
+fn the_release_runs_again_once_anything_it_is_held_to_changes() {
+    let passed = |record: &Record, file: Option<&str>| Passed {
+        commit: commit('a'),
+        scope: Scope::Full,
+        shard: "1/4".parse().unwrap(),
+        at: Seconds(1_000),
+        inputs: reuse::Inputs::of(verifier(file).path(), record).unwrap(),
+    };
+    let before = passed(&record(), None);
+    let same = passed(&record(), Some("crates/gen/lib.rs"));
+    assert_eq!(before.stands_for(&same), Ok(()), "only the product changed");
+    let engines = Passed {
+        scope: Scope::Engines,
+        ..same.clone()
+    };
+    assert_eq!(before.stands_for(&engines), Ok(()));
+
+    let changed = |what: &str| Err(MustRun::Changed(vec![what.to_owned()]));
+    let mut row = record();
+    *case(&mut row).was.get_mut(Mode::Jit) = Was::NotCaptured(Limit::Time);
+    let mut spec = record();
+    (case(&mut spec).inputs).insert("Case.tla".to_owned(), sha256(b"another spec"));
+    for record in [row, spec] {
+        assert_eq!(
+            before.stands_for(&passed(&record, None)),
+            changed("the record or a model it names")
+        );
+    }
+    let mut release = record();
+    release.panel.baseline.archive_sha256 = sha256(b"another release");
+    assert_eq!(
+        before.stands_for(&passed(&release, None)),
+        changed("the previous release's archive")
+    );
+    for (file, dir) in [
+        ("xtask/src/main.rs", "xtask"),
+        ("crates/lir/lib.rs", "crates/lir"),
+    ] {
+        assert_eq!(
+            before.stands_for(&passed(&record(), Some(file))),
+            changed(dir)
+        );
+    }
+
+    for (at, want) in [
+        (1_000 + 7 * 86_400 - 1, Ok(())),
+        (1_000 + 7 * 86_400, Err(MustRun::Old)),
+        (999, Err(MustRun::Old)),
+    ] {
+        let now = Passed {
+            at: Seconds(at),
+            ..before.clone()
+        };
+        assert_eq!(before.stands_for(&now), want, "at {at}");
+    }
+    let other = Passed {
+        shard: "2/4".parse().unwrap(),
+        ..before.clone()
+    };
+    for (pass, wanted) in [(&before, &other), (&engines, &before)] {
+        assert_eq!(
+            pass.stands_for(wanted),
+            Err(MustRun::OtherPart {
+                scope: pass.scope,
+                shard: pass.shard
+            })
+        );
+    }
+    let missing = Passed::read(Path::new("/no/such/pass"));
+    assert!(matches!(missing, Err(MustRun::NoPass(_))));
+}
+
+#[test]
+fn a_part_without_cases_is_no_check() {
+    let part = |text: &str| text.parse::<Shards>().unwrap();
+    let record = record();
+    part("1/4").ensure_cases(&record).unwrap();
+    assert_eq!(
+        part("2/4").ensure_cases(&record).unwrap_err().to_string(),
+        "part 2/4 of the record has no case"
+    );
+}
+
+/// Each row, the panel, the lists beside them and the entries in the code agree
+#[test]
+fn check_accepts_the_record_it_ships_with() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let record = super::shipped(root).unwrap().record;
+    assert_eq!(record.rows.len(), record.panel.cases().len());
+}
+
+#[test]
+fn a_continued_search_gives_the_failure_it_exits_for() {
+    let state = |at: u32, x: u32| message(2217, 4, &format!("{at}: <Next>\nx = {x}"));
+    let failed = |code: u32, text: &str, states: String| {
+        message(code, 1, text) + &message(2121, 1, "The behavior up to this point is:") + &states
+    };
+    let output = started()
+        + &failed(2110, "Invariant A is violated.", state(1, 0))
+        + &failed(2110, "Invariant B is violated.", state(1, 0) + &state(2, 1))
+        + &failed(2114, "Deadlock reached.", state(1, 0) + &state(2, 2));
+    let read = |exit| match of_tlc(exit, &output, Search::Continue).unwrap() {
+        Tlc::Answered(answer) => {
+            let answer = serde_json::to_value(answer).unwrap();
+            (answer["failure"].clone(), answer["trace"].clone())
+        }
+        other => panic!("no answer: {other:?}"),
+    };
+    assert_eq!(
+        read(11),
+        (
+            "deadlock".into(),
+            serde_json::json!([{"x": "0"}, {"x": "2"}])
+        )
+    );
+    assert_eq!(
+        read(0),
+        (
+            serde_json::json!({"invariant": "A"}),
+            serde_json::json!([{"x": "0"}])
+        ),
+        "nothing ended the search"
+    );
+}
+
+#[test]
+fn a_continued_search_goes_on_after_an_error_where_it_exits_for_a_deadlock() {
+    let state = |x: u32| message(2217, 4, &format!("1: <Initial predicate>\nx = {x}"));
+    let output = started()
+        + &message(2280, 1, "In evaluation, the identifier x is undefined.")
+        + &state(0)
+        + &message(2114, 1, "Deadlock reached.")
+        + &state(1);
+    let failure = |exit| match of_tlc(exit, &output, Search::Continue).unwrap() {
+        Tlc::Answered(answer) => answer.failure,
+        other => panic!("no answer: {other:?}"),
+    };
+    assert_eq!(failure(11), Some(answer::Failure::Deadlock));
+    assert_eq!(
+        failure(75),
+        Some(answer::Failure::Error { invariant: None })
+    );
+}
+
+#[test]
+fn a_null_dereference_in_tlc_is_no_error_of_the_model() {
+    let output = started()
+        + &message(2105, 1, "Evaluating assumption line 10, col 8 failed.")
+        + &message(
+            2154,
+            0,
+            "Attempted to apply the operator overridden by the Java method\nCannot invoke \"tlc2.tool.IWorker.getLocalValue(int)\" because \"this.workers[i]\" is null",
+        );
+    let read = |exit| of_tlc(exit, &output, Search::Deepening).unwrap();
+    for exit in [10, 255] {
+        assert!(
+            matches!(read(exit), Tlc::NoAnswer { exit: found, .. } if found == exit),
+            "{:?}",
+            read(exit)
         );
     }
 }
@@ -1033,7 +1550,7 @@ fn both_tools_name_a_failed_postcondition_alike() {
             panic!("no answer")
         };
         let report = serde_json::json!({
-            "tool": "warpspec", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
+            "tool": "warpspec", "version": "0.5.0", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
             "violation": {"kind": kind, "property": "Post"}, "prints": [], "trace": [],
         });
         let Run::Answered { answer, .. } =
@@ -1099,7 +1616,11 @@ fn the_engines_scope_judges_its_four_modes_and_names_the_rest() {
             (Scope::Engines, Shards::ALL),
             &commit('a'),
             evidence,
-            &[],
+            Reviewed {
+                stops: &[],
+                differences: &Differences::default(),
+                open: &OpenLosses::default(),
+            },
         )
         .failures
     };
@@ -1156,6 +1677,226 @@ fn a_run_cut_short_is_not_captured_and_never_an_answer_or_a_stop() {
     );
     assert_eq!(
         stops.excused[0].to_string(),
-        "EXCUSED Case jit: stops where the baseline ran out of time"
+        "EXCUSED Case jit: no answer, where the baseline ran out of time"
     );
+}
+
+#[test]
+fn a_search_tlc_did_not_finish_is_not_run_and_one_only_the_baseline_did_not_is() {
+    let mut record = record();
+    *case(&mut record).was.get_mut(Mode::JitContinue) = Was::NotCaptured(Limit::Time);
+    let cut = kept_but(&record, Mode::JitContinue, Run::CutOff(Limit::Time));
+    let verdict = judgement(&record, &cut);
+    assert_eq!(verdict.failures, []);
+    assert_eq!(
+        verdict.excused,
+        [Excused {
+            case: id("Case"),
+            mode: Mode::JitContinue,
+            why: Excuse::NotCaptured(Limit::Time),
+        }]
+    );
+
+    case(&mut record).tlc.r#continue = Tlc::NotCaptured(Limit::Time);
+    *case(&mut record).was.get_mut(Mode::JitContinue) = was(answer());
+    let row = &record.rows[&id("Case")];
+    let left_out: Vec<_> = (Mode::ALL.iter().copied())
+        .filter(|mode| !row.modes(Scope::Full).any(|run| run == *mode))
+        .collect();
+    assert_eq!(left_out, [Mode::AutoContinue, Mode::JitContinue]);
+    let mut evidence = kept(&record);
+    evidence
+        .runs
+        .get_mut(&id("Case"))
+        .unwrap()
+        .remove(&Mode::JitContinue);
+    assert_eq!(judged(&record, &evidence), []);
+}
+
+#[test]
+fn a_recorded_message_does_not_name_the_random_directory_of_its_run() {
+    let said = "no operator F (at /tmp/.tmpAb12/M.tla:6:9), in /tmp/other/M.tla";
+    assert_eq!(
+        without_dir(said, Path::new("/tmp/.tmpAb12")),
+        "no operator F (at M.tla:6:9), in /tmp/other/M.tla"
+    );
+}
+
+/// A list with the JIT's stop on the case
+fn jit_stop_listed() -> OpenLosses {
+    let (text, others) = open_losses::write(with_jit(stop())).unwrap();
+    assert_eq!(others, []);
+    OpenLosses::parse(&text).unwrap()
+}
+
+/// The judgement where the JIT gives `run` and `open` is the list of open losses
+fn with_open(run: Run, open: &OpenLosses, scope: Scope) -> Judgement {
+    let record = record();
+    judge(
+        &record,
+        &record.digest().unwrap(),
+        (scope, Shards::ALL),
+        &commit('a'),
+        &kept_but(&record, Mode::Jit, run),
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open,
+        },
+    )
+}
+
+#[test]
+fn an_open_loss_passes_only_while_the_build_gives_what_the_list_says() {
+    let open = jit_stop_listed();
+    let checked = |run| with_open(run, &open, Scope::Engines);
+    let listed = checked(stop());
+    assert_eq!((listed.failures, listed.open), (vec![], 1));
+
+    let other_stop = Run::Stopped {
+        kind: "encoding_overflow".to_owned(),
+        message: "a value left its room".to_owned(),
+    };
+    let failures = checked(other_stop).failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].to_string(),
+        "STALE Case jit: open-losses.toml says stop generation:unsupported, and the build gives \
+         stop encoding_overflow"
+    );
+
+    let failures = checked(gave(answer())).failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].to_string(),
+        "STALE Case jit: not lost any more; remove it from open-losses.toml"
+    );
+
+    let mut wrong = answer();
+    wrong["counts"]["distinct"] = 4.into();
+    assert_eq!(
+        checked(gave(wrong)).failures,
+        jit(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
+    );
+    assert_eq!(
+        checked(Run::CutOff(Limit::Time)).failures,
+        jit(Loss::CutOff(Limit::Time))
+    );
+}
+
+#[test]
+fn a_loss_the_list_does_not_have_fails() {
+    let record = record();
+    let mut evidence = kept_but(&record, Mode::Jit, stop());
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    runs.insert(Mode::JitCompact, stop());
+    let failures = judge(
+        &record,
+        &record.digest().unwrap(),
+        (Scope::Full, Shards::ALL),
+        &commit('a'),
+        &evidence,
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open: &jit_stop_listed(),
+        },
+    )
+    .failures;
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0]
+            .to_string()
+            .starts_with("LOST Case jit-compact: "),
+        "{}",
+        failures[0]
+    );
+}
+
+#[test]
+fn a_release_accepts_no_open_loss() {
+    let judged = with_open(stop(), &jit_stop_listed(), Scope::Release);
+    let lines: Vec<_> = judged.failures.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        lines,
+        [
+            "LOST Case jit: the baseline answered, now stopped (generation:unsupported): \
+             unsupported effect",
+            "OPEN open-losses.toml: a release keeps every answer, and 1 are lost",
+        ]
+    );
+    let kept = with_open(gave(answer()), &OpenLosses::default(), Scope::Release);
+    assert_eq!(kept.failures, []);
+}
+
+#[test]
+fn only_a_lost_answer_can_be_written_as_an_open_loss() {
+    for wrong in [
+        Loss::NotTlcs(vec![Aspect::Part(Part::Prints)]),
+        Loss::NotTheBaselines(vec![Aspect::Exit]),
+        Loss::TlcsWrongAnswer(TlcBug::ViewLiveness),
+        Loss::CutOff(Limit::Memory),
+        Loss::NoReport("no JSON report".to_owned()),
+    ] {
+        let (text, others) = open_losses::write(jit(wrong.clone())).unwrap();
+        assert_eq!(others, jit(wrong));
+        assert_eq!(OpenLosses::parse(&text).unwrap(), OpenLosses::default());
+    }
+    let entry = |gives: &str| {
+        format!(
+            "[[loss]]\ncase = \"Case\"\nmodes = [\"jit\"]\ngives = {gives:?}\nreason = \"why\"\n"
+        )
+    };
+    assert!(OpenLosses::parse(&entry("stop generation:unsupported")).is_ok());
+    assert!(OpenLosses::parse(&entry("wrong counts")).is_err());
+    let twice = entry("stop a") + &entry("stop b");
+    assert!(
+        OpenLosses::parse(&twice).is_err(),
+        "one answer, two entries"
+    );
+
+    let lost = vec![
+        Failure::Mode {
+            case: id("Case"),
+            mode: Mode::AutoCompact,
+            why: Loss::NoLongerCompiled(Fallback {
+                kind: Some("declined".to_owned()),
+                reason: "\n  an effect\nand more".to_owned(),
+            }),
+        },
+        Failure::Options {
+            list: id("tlc-metadir"),
+            why: Loss::NotWritten(vec!["a.dot".to_owned(), "b.json".to_owned()]),
+        },
+    ];
+    let (text, _) = open_losses::write(lost.clone()).unwrap();
+    assert!(text.contains("gives = \"interpreter declined\"\nreason = \"an effect\""));
+    let mut failures = lost;
+    let taken = OpenLosses::parse(&text)
+        .unwrap()
+        .settle(&mut failures, |_| true);
+    assert_eq!((taken, failures), (2, vec![]));
+}
+
+#[test]
+fn an_open_loss_is_added_only_with_an_entry() {
+    let none = OpenLosses::default();
+    let open = jit_stop_listed();
+    let allow = |mode, reason: &str| OpenLoss {
+        case: id("Case"),
+        modes: [mode].into(),
+        reason: reason.to_owned(),
+    };
+    let added = vec!["ADDED Case jit to open-losses.toml".to_owned()];
+    assert_eq!(history::added(&none, &open, &[]), added);
+    for refused in [allow(Mode::JitCompact, "why"), allow(Mode::Jit, " ")] {
+        assert_eq!(history::added(&none, &open, &[refused]), added);
+    }
+    let allowed = allow(Mode::Jit, "a wrong answer became a stop");
+    assert_eq!(
+        history::added(&none, &open, &[allowed]),
+        Vec::<String>::new()
+    );
+    assert_eq!(history::added(&open, &open, &[]), Vec::<String>::new());
+    assert_eq!(history::added(&open, &none, &[]), Vec::<String>::new());
 }

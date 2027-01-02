@@ -175,6 +175,7 @@ impl<St: Copy> GenSink<St> for Collect<St> {
 
 const INCOMPLETE: &str = "incomplete depth-first action vector";
 const UNPLACED: &str = "the model cannot place every pruned successor in TLC's action order";
+const SAME_NAME: &str = "a check fails on a successor and an error computing another comes after it, both in actions of one name, and the model does not say whether they are one action, whose error TLC meets first";
 const PRINTS: &str = "the interrupted expansion cannot reproduce prints in TLC's action order";
 
 /// The invariant and its classification travel together, including on call-stack replay
@@ -223,9 +224,55 @@ enum Member<St> {
     Pruned(u32),
 }
 
-/// A complete getNextStates vector. Passing pruned copies count but need no check
+/// Which of TLC's actions a build comes from
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Home {
+    Action(u32),
+    /// A slot of a model that lists the names of its slots' actions but not which are one action
+    Slot { slot: u32, name: &'static str },
+}
+
+impl Home {
+    fn of<P: Spec>(slot: u32) -> Option<Self> {
+        let meta = P::meta();
+        if meta.names_builds() {
+            return meta.build_action(slot).map(Self::Action);
+        }
+        Some(Self::Slot { slot, name: meta.slot_names.get(slot as usize)? })
+    }
+
+    /// Where it comes among the others
+    fn rank(self) -> u32 {
+        let (Self::Action(at) | Self::Slot { slot: at, .. }) = self;
+        at
+    }
+
+    /// Whether both are one action, which slots of one name do not tell
+    fn joins(self, other: Self) -> Option<bool> {
+        match (self, other) {
+            (Self::Slot { slot: a, name }, Self::Slot { slot: b, name: same }) if a != b && name == same => None,
+            _ => Some(self == other),
+        }
+    }
+}
+
+/// Whether an [`Action`] has each of TLC's builds of it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extent {
+    Whole,
+    /// Builds after it may be its too
+    Open,
+    /// The build that failed may be its too, so TLC may check none of its states
+    Failing,
+}
+
+/// A complete getNextStates vector, as far as the model tells. Passing pruned copies count but
+/// need no check
 struct Action<St> {
-    id: u32,
+    /// None for passing pruned builds the model does not place, which could be of the action
+    /// before them, the one after or one between
+    home: Option<Home>,
+    extent: Extent,
     generated: u64,
     kept: u64,
     members: Vec<Member<St>>,
@@ -250,21 +297,59 @@ impl<St: Copy> Expansion<St> {
         Self { complete: Vec::new(), failed: None }
     }
 
-    fn action(&mut self, id: u32, copies: u32) -> Result<&mut Action<St>> {
-        if self.complete.last().is_some_and(|a| a.id > id) || copies == 0 {
+    /// The place of the last build whose action the model tells
+    fn last_home(&self) -> Option<Home> {
+        self.complete.iter().rev().find_map(|a| a.home)
+    }
+
+    fn action(&mut self, home: Option<Home>, copies: u32) -> Result<&mut Action<St>> {
+        let last = self.last_home();
+        if home.zip(last).is_some_and(|(home, last)| last.rank() > home.rank()) || copies == 0 {
             return Err(eyre!("invalid depth-first build order"));
         }
-        if self.complete.last().is_none_or(|a| a.id != id) {
-            self.complete.push(Action { id, generated: 0, kept: 0, members: Vec::new() });
+        if home.is_none() || self.complete.last().is_none_or(|a| a.home != home) {
+            self.leave(home, Extent::Open);
+            self.complete.push(Action { home, extent: Extent::Whole, generated: 0, kept: 0, members: Vec::new() });
         }
         let action = self.complete.last_mut().expect("the current action");
         action.generated += u64::from(copies);
         Ok(action)
     }
 
-    fn push(&mut self, id: u32, copies: u32, outcome: BuildOutcome, state: &St) -> Result<()> {
+    /// Marks each action the next build, of `home`, may be of too
+    fn leave(&mut self, home: Option<Home>, extent: Extent) {
+        let Some(last) = self.last_home() else {
+            self.complete.iter_mut().for_each(|a| a.extent = extent);
+            return;
+        };
+        // an unplaced build may be of the last action or of one after it
+        let next = home.unwrap_or(last);
+        let mut trailing = true;
+        for action in self.complete.iter_mut().rev() {
+            let apart = match action.home {
+                Some(own) => {
+                    trailing = false;
+                    own.joins(next) == Some(false)
+                }
+                None => !trailing,
+            };
+            if !apart {
+                action.extent = extent;
+            }
+        }
+    }
+
+    fn fail(&mut self, home: Option<Home>, failed: Failed) {
+        if home.is_some() && self.complete.last().is_some_and(|a| a.home == home) {
+            self.complete.pop();
+        }
+        self.leave(home, Extent::Failing);
+        self.failed = Some(failed);
+    }
+
+    fn push(&mut self, home: Option<Home>, copies: u32, outcome: BuildOutcome, state: &St) -> Result<()> {
         if outcome == BuildOutcome::Intermediate { return Ok(()); }
-        let action = self.action(id, copies)?;
+        let action = self.action(home, copies)?;
         // repeated kept copies have the same fingerprint, so only the first can be new
         let failed = match outcome {
             BuildOutcome::Kept => {
@@ -294,20 +379,9 @@ impl<St: Copy> Expansion<St> {
                 fault: Fault::Overflow, site: Some(warpspec_abi::FORK_SITE), stage: Stage::Next,
             },
         };
-        self.complete.pop();
-        self.failed = Some(failed);
+        self.fail(home, failed);
         Ok(())
     }
-}
-
-/// A slot is its own action only where the model can establish that boundary
-fn action<P: Spec>(slot: u32) -> Option<u32> {
-    let meta = P::meta();
-    if meta.tlc_action_ids.is_empty() {
-        let name = meta.slot_names.get(slot as usize)?;
-        return (meta.slot_names.iter().filter(|n| *n == name).count() == 1).then_some(slot);
-    }
-    meta.tlc_action_ids.get(slot as usize).copied().filter(|&id| id != warpspec_abi::NO_SLOT)
 }
 
 /// The ordered walk includes passing pruned states and continues after a failed
@@ -321,6 +395,9 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
     if P::meta().runtime.is_some_and(|r| r.prints) {
         return Err(Failure::Unsettled(PRINTS));
     }
+    if !P::meta().names_builds() {
+        return unnamed_expansion::<P>(s, level, sink);
+    }
     let was = crate::rt::mute(crate::rt::Mute::All);
     crate::rt::set_thread_level(None);
     crate::rt::set_level(level);
@@ -328,35 +405,18 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
     let mut row = Expansion::new();
     let mut built = 0u64;
     let mut error = None;
-    let mut prefix = sink.out.as_slice();
-    let mut interrupted = None;
+    let mut searched = Prefix::new(sink);
     let walk = P::ordered_builds(s, &mut |b| {
-        let Some(id) = action::<P>(b.slot) else {
+        let Some(home) = Home::of::<P>(b.slot) else {
             error = Some(Failure::Unsettled(INCOMPLETE));
             return true;
         };
         built += u64::from(b.copies);
-        // match the search only through its first interruption. Later builds
-        // belong to the ordered walk alone
-        if interrupted.is_none() {
-            match b.outcome {
-                BuildOutcome::Kept => {
-                    let Some((copies, rest)) = prefix.split_at_checked(b.copies as usize) else {
-                        error = Some(Failure::Unsettled(INCOMPLETE));
-                        return true;
-                    };
-                    if copies.iter().any(|s| s.as_ref() != b.state.as_ref()) {
-                        error = Some(Failure::Unsettled(INCOMPLETE));
-                        return true;
-                    }
-                    prefix = rest;
-                }
-                BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
-                BuildOutcome::Pruned { code } => interrupted = Some(Interruption::Pruned(code)),
-                BuildOutcome::Failed { .. } | BuildOutcome::Fork => interrupted = Some(Interruption::Build),
-            }
+        if !searched.meet(b.copies, b.outcome, b.state) {
+            error = Some(Failure::Unsettled(INCOMPLETE));
+            return true;
         }
-        if let Err(e) = row.push(id, b.copies, b.outcome, b.state) {
+        if let Err(e) = row.push(Some(home), b.copies, b.outcome, b.state) {
             error = Some(Failure::Stop(e));
         }
         error.is_some() || row.failed.is_some()
@@ -368,7 +428,7 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
     }
     match walk {
         OrderedWalk::Walked(n) if n != u32::MAX && u64::from(n) == built => {
-            if !prefix.is_empty() || interrupted != sink.interruption {
+            if !searched.complete() {
                 return Err(Failure::Unsettled(INCOMPLETE));
             }
             return Ok(row);
@@ -379,6 +439,125 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
         OrderedWalk::Missing => {}
         OrderedWalk::Walked(_) | OrderedWalk::Malformed => return Err(eyre!("invalid ordered depth-first walk").into()),
     }
+    named_expansion::<P>(s, level, sink)
+}
+
+/// The part of an ordered walk the search made too: the builds through its first interruption.
+/// Later ones belong to the walk alone
+struct Prefix<'a, St> {
+    sink: &'a Collect<St>,
+    /// The kept states the walk has yet to meet
+    kept: &'a [St],
+    interrupted: Option<Interruption>,
+}
+
+impl<'a, St: AsRef<[u64]>> Prefix<'a, St> {
+    fn new(sink: &'a Collect<St>) -> Self {
+        Self { sink, kept: &sink.out, interrupted: None }
+    }
+
+    /// Whether the search kept the walk's next build too, where it got that far
+    fn meet(&mut self, copies: u32, outcome: BuildOutcome, state: &St) -> bool {
+        if self.interrupted.is_some() {
+            return true;
+        }
+        match outcome {
+            BuildOutcome::Kept => {
+                let Some((same, rest)) = self.kept.split_at_checked(copies as usize) else { return false };
+                if same.iter().any(|s| s.as_ref() != state.as_ref()) {
+                    return false;
+                }
+                self.kept = rest;
+            }
+            BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
+            BuildOutcome::Pruned { code } => self.interrupted = Some(Interruption::Pruned(code)),
+            BuildOutcome::Failed { .. } | BuildOutcome::Fork => self.interrupted = Some(Interruption::Build),
+        }
+        true
+    }
+
+    /// Whether the walk met every build the search did
+    fn complete(&self) -> bool {
+        self.kept.is_empty() && self.interrupted == self.sink.interruption
+    }
+}
+
+/// The expansion of a model whose ordered walk names no slot. Its other walks name the slots of
+/// the kept builds, of the pruned ones that fail a check and of the one that raises. A pruned
+/// build that passes has the action of the builds around it where those agree
+fn unnamed_expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Expansion<P::St>, Failure<P::St>> {
+    let incomplete = || Failure::Unsettled(INCOMPLETE);
+    let slots = trace::expansion_slots::<P>(s, level).ok_or_else(incomplete)?;
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    crate::rt::set_level(level);
+    crate::rt::expand_begin();
+    let mut builds = Vec::new();
+    let mut built = 0u64;
+    let walk = P::ordered_builds(s, &mut |b| {
+        built += u64::from(b.copies);
+        builds.push((b.copies, b.outcome, *b.state));
+        false
+    });
+    crate::rt::mute(was);
+    crate::rt::set_thread_level(Some(level));
+    if !matches!(walk, OrderedWalk::Walked(n) if u64::from(n) == built) {
+        return Err(eyre!("invalid ordered depth-first walk").into());
+    }
+    let mut searched = Prefix::new(sink);
+    let (mut kept, mut pruned) = (slots.kept.iter(), slots.pruned.iter());
+    let mut homes = Vec::with_capacity(builds.len());
+    for &(copies, outcome, ref state) in &builds {
+        if !searched.meet(copies, outcome, state) {
+            return Err(incomplete());
+        }
+        let slot = match outcome {
+            BuildOutcome::Kept => {
+                let &(slot, _) = kept.next().filter(|(_, t)| t.as_ref() == state.as_ref()).ok_or_else(incomplete)?;
+                Some(slot)
+            }
+            BuildOutcome::Pruned { code: 0 } | BuildOutcome::Intermediate => None,
+            BuildOutcome::Pruned { code } => {
+                let &(slot, _) = pruned.next().filter(|(_, c)| *c == code).ok_or_else(incomplete)?;
+                Some(slot)
+            }
+            BuildOutcome::Failed { .. } | BuildOutcome::Fork => match slots.overflow {
+                Some(OverflowAction::Slot { slot, .. }) => Some(slot),
+                Some(OverflowAction::Unnamed) | None => None,
+            },
+        };
+        homes.push(slot.map(|slot| Home::of::<P>(slot).ok_or_else(incomplete)).transpose()?);
+    }
+    if !searched.complete() {
+        return Err(incomplete());
+    }
+    place(&mut homes, Home::of::<P>(0), P::meta().slot_names.len().checked_sub(1).and_then(|last| Home::of::<P>(last as u32)));
+    let mut row = Expansion::new();
+    for (&(copies, outcome, ref state), &home) in builds.iter().zip(&homes) {
+        row.push(home, copies, outcome, state)?;
+        if row.failed.is_some() {
+            break;
+        }
+    }
+    Ok(row)
+}
+
+/// Gives each build of `homes` without an action the one it must have, as builds come in the
+/// order of their actions, from `first` to `last`
+fn place(homes: &mut [Option<Home>], first: Option<Home>, last: Option<Home>) {
+    let mut before = first;
+    for at in 0..homes.len() {
+        if homes[at].is_none() {
+            let after = homes[at..].iter().find_map(|home| *home).or(last);
+            if before == after {
+                homes[at] = before;
+            }
+        }
+        before = homes[at].or(before);
+    }
+}
+
+/// The expansion as the walks that name each kept build's slot tell it
+fn named_expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Expansion<P::St>, Failure<P::St>> {
     let slots = trace::expansion_slots::<P>(s, level);
     crate::rt::set_thread_level(Some(level));
     from_slots::<P>(sink, slots.ok_or(Failure::Unsettled(INCOMPLETE))?)
@@ -388,9 +567,9 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
 /// say whether the search counted a failed build
 fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>) -> Result<Expansion<P::St>, Failure<P::St>> {
     let incomplete = Failure::Unsettled(INCOMPLETE);
-    let id = |slot| action::<P>(slot).ok_or(Failure::Unsettled(INCOMPLETE));
+    let home = |slot| Home::of::<P>(slot).ok_or(Failure::Unsettled(INCOMPLETE));
     let failed = match slots.overflow {
-        Some(a @ OverflowAction::Slot { slot, .. }) => Some((id(slot)?, a.failed().expect("named slot"))),
+        Some(a @ OverflowAction::Slot { slot, .. }) => Some((home(slot)?, a.failed().expect("named slot"))),
         Some(OverflowAction::Unnamed) => return Err(incomplete),
         None => None,
     };
@@ -400,11 +579,11 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>) -> R
     }
     let mut row = Expansion::new();
     for &(slot, ref state) in prefix {
-        let action = id(slot)?;
-        if failed.is_some_and(|(at, _)| action >= at) {
+        let action = home(slot)?;
+        if failed.is_some_and(|(at, _)| action.rank() >= at.rank()) {
             break;
         }
-        row.push(action, 1, BuildOutcome::Kept, state)?;
+        row.push(Some(action), 1, BuildOutcome::Kept, state)?;
     }
     match sink.interruption {
         None if slots.kept.len() == sink.out.len() && failed.is_none() && slots.pruned.is_empty() => {
@@ -420,19 +599,19 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>) -> R
             let Some((at, _)) = failed else { return Err(incomplete) };
             // the failed action contributes nothing, but even one extra copy
             // could be a passing prune from an earlier action
-            if at != 0 && sink.gen_all != prefix.len() as u64 {
+            if at.rank() != 0 && sink.gen_all != prefix.len() as u64 {
                 return Err(Failure::Unsettled(UNPLACED));
             }
         }
         Some(Interruption::Pruned(code)) => {
             let Some(&(slot, first)) = slots.pruned.first() else { return Err(incomplete) };
-            let at = id(slot)?;
+            let at = home(slot)?;
             if first != code || sink.gen_all != prefix.len() as u64 + 1 {
                 return Err(Failure::Unsettled(UNPLACED));
             }
             // a failed build discards the whole action. Otherwise the first
             // pruned callback proves neither multiplicity nor the skipped tail
-            if failed.is_none_or(|(action, _)| action > at) {
+            if failed.is_none_or(|(action, _)| action.rank() > at.rank()) {
                 return Err(Failure::Unsettled(match PrunedCheck::from_code(code) {
                     Some(PrunedCheck::Invariant { .. }) => UNPLACED,
                     _ => INCOMPLETE,
@@ -441,14 +620,32 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>) -> R
         }
         _ => return Err(incomplete),
     }
-    row.failed = failed.map(|(_, f)| f);
+    if let Some((at, failed)) = failed {
+        row.fail(Some(at), failed);
+    }
     Ok(row)
 }
 
 /// What a pass over the complete vectors met, in TLC order
+#[derive(Debug)]
 enum Encounter<St> {
     Checked(Check, Option<St>),
     Build(Failed),
+}
+
+/// Why a failing run leaves counts out. Only a library's model can: one compiled here tells
+/// its actions apart
+const UNCOUNTED: &str = "no counts of the states found: two actions have one name, and the model does not say whether they are one action, whose successors TLC counts together";
+
+/// Which counts of the states found before a failure the model does not tell, as it does not
+/// say which successors are of one action
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Uncounted {
+    Nothing,
+    /// TLC counts each successor of the failed check's action
+    Generated,
+    /// TLC counts and keeps none of the failed build's action
+    Every,
 }
 
 struct Search<P: Spec> {
@@ -459,6 +656,7 @@ struct Search<P: Spec> {
     deadlock: bool,
     marks: Marks<P::Fp>,
     tot: Totals,
+    uncounted: Uncounted,
     /// States found at each depth
     widths: Vec<u64>,
     walk: Traversal<P::St>,
@@ -473,6 +671,7 @@ impl<P: Spec> Search<P> {
             deadlock,
             marks: Marks::default(),
             tot: Totals::default(),
+            uncounted: Uncounted::Nothing,
             widths: Vec::new(),
             walk: Traversal::new(u64::from(max_depth)),
             sink: Collect::new(),
@@ -553,6 +752,11 @@ impl<P: Spec> Search<P> {
                     }
                 };
                 if code != 0 {
+                    match action.extent {
+                        Extent::Whole => {}
+                        Extent::Open => self.uncounted = Uncounted::Generated,
+                        Extent::Failing => return Err(Failure::Unsettled(SAME_NAME)),
+                    }
                     return Ok(Some(Encounter::Checked(Check::decode::<P>(code)?, state)));
                 }
             }
@@ -565,6 +769,9 @@ impl<P: Spec> Search<P> {
             || (P::meta().view && failed.site.is_none())
         {
             return Err(Failure::Unsettled(INCOMPLETE));
+        }
+        for action in row.complete.iter().filter(|a| a.extent == Extent::Failing) {
+            self.uncounted = if action.members.is_empty() { self.uncounted.max(Uncounted::Generated) } else { Uncounted::Every };
         }
         Ok(Some(Encounter::Build(failed)))
     }
@@ -683,18 +890,34 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     crate::rt::set_thread_level(Some(0));
     let run = search.run();
     let secs = start.elapsed().as_secs_f64();
-    let (mut tot, widths) = (search.tot, search.widths);
+    let (mut tot, widths, uncounted) = (search.tot, search.widths, search.uncounted);
     tot.depth = widths.len() as u64;
     tot.widest = widths.iter().copied().max().unwrap_or(0);
     let counted = |complete: bool, iterations: Option<u32>| {
         let mut out = summary::<P>("cpu-dfid", &tot, secs, json!({"threads": 1, "inline": inline, "iterations": iterations, "widths": widths}));
         out["dfid"] = json!({"max_depth": max_depth, "complete": complete, "deadlock": deadlock});
+        let untold: &[&str] = match uncounted {
+            Uncounted::Nothing => &[],
+            Uncounted::Generated => &["generated_all", "generated_in_model", "generated_per_s"],
+            Uncounted::Every => &["generated_all", "generated_in_model", "generated_per_s", "distinct", "distinct_per_s", "depth", "widest_level"],
+        };
+        for &count in untold {
+            out[count] = Value::Null;
+        }
+        if uncounted == Uncounted::Every {
+            out["extra"]["widths"] = Value::Null;
+        }
         out
     };
     match run {
         Ok((complete, iterations)) => Ok(counted(complete, Some(iterations))),
         // TLC counts the states its depth-first search found before the failure too
-        Err(f) => Err(stop::<P>(f, trace, || counted(false, None))),
+        Err(f) => {
+            if uncounted != Uncounted::Nothing {
+                eprintln!("{UNCOUNTED}{}", crate::CHECK_THE_SPEC);
+            }
+            Err(stop::<P>(f, trace, || counted(false, None)))
+        }
     }
 }
 
@@ -898,6 +1121,81 @@ mod tests {
     const PROPERTY: u32 = warpspec_abi::PRUNED_PROPERTY | 1;
 
     #[test]
+    fn an_unnamed_build_takes_the_action_the_builds_around_it_share() {
+        let at = |id: Option<u32>| id.map(Home::Action);
+        let placed = |ids: &[Option<u32>], first, last| {
+            let mut homes: Vec<_> = ids.iter().copied().map(at).collect();
+            place(&mut homes, at(first), at(last));
+            homes.into_iter().map(|home| home.map(Home::rank)).collect::<Vec<_>>()
+        };
+        let (a, b, c) = (Some(0), Some(1), Some(2));
+        assert_eq!(placed(&[None, a, None, a], a, c), [a; 4]);
+        assert_eq!(placed(&[b, None, None, b, c, None], a, c), [b, b, b, b, c, c]);
+        // before action 1 comes action 0 too, and after it action 2
+        assert_eq!(placed(&[None, b], a, c), [None, b]);
+        assert_eq!(placed(&[a, b, None], a, c), [a, b, None]);
+        assert_eq!(placed(&[a, None, c, None], a, c), [a, None, c, c]);
+        assert_eq!(placed(&[None, None], a, a), [a, a]);
+        assert_eq!(placed(&[None], None, None), [None]);
+    }
+
+    /// The first failure or stop of a pass, or why it cannot tell which that is
+    type Met = Result<Option<Encounter<[u64; 2]>>, &'static str>;
+
+    /// What a pass over `builds` meets, each in a slot or none of a model that names its slots'
+    /// actions, and which counts it cannot tell
+    fn met_by_name(builds: &[(Option<u32>, Event)]) -> (Met, Uncounted) {
+        let mut row = Expansion::new();
+        for (n, &(slot, event)) in (1..).zip(builds) {
+            let home = slot.map(|slot| Home::Slot { slot, name: ["Next", "Next", "Other"][slot as usize] });
+            let (outcome, code) = match event {
+                Kept(code) => (BuildOutcome::Kept, code),
+                Pruned(code) => (BuildOutcome::Pruned { code }, 0),
+                Event::Fault(fault, stage, site) => (BuildOutcome::Failed { fault: fault.code() | stage.flag(), site }, 0),
+            };
+            row.push(home, 1, outcome, &[n, u64::from(code)]).unwrap();
+        }
+        let mut search = Search::<Script>::new(false, 2, true);
+        let met = search.pass(&row, None).map_err(|failure| match failure {
+            Failure::Unsettled(why) => why,
+            failure => panic!("{failure:?}"),
+        });
+        (met, search.uncounted)
+    }
+
+    #[test]
+    fn slots_of_one_name_hide_only_what_their_actions_decide() {
+        let (first, second, other) = (Some(0), Some(1), Some(2));
+        let checked = |builds: &[_], uncounted| {
+            let (met, untold) = met_by_name(builds);
+            assert!(matches!(met, Ok(Some(Encounter::Checked(Check { code: 1, .. }, _)))), "{met:?}");
+            assert_eq!(untold, uncounted);
+        };
+        // TLC counts the later slot's successor if it is of the same action
+        checked(&[(first, Kept(1)), (second, Kept(0))], Uncounted::Generated);
+        checked(&[(first, Kept(1)), (None, Pruned(0)), (other, Kept(0))], Uncounted::Generated);
+        checked(&[(first, Kept(0)), (second, Kept(1))], Uncounted::Nothing);
+        checked(&[(first, Kept(1)), (other, Kept(0))], Uncounted::Nothing);
+        checked(&[(first, Kept(0)), (None, Pruned(0)), (other, Kept(1))], Uncounted::Nothing);
+        checked(&[(first, Kept(1)), (other, BOOM)], Uncounted::Nothing);
+        // the error comes first only if it is in the failed check's action
+        for builds in [&[(first, Kept(1)), (second, BOOM)][..], &[(first, Kept(1)), (None, BOOM)]] {
+            let (met, _) = met_by_name(builds);
+            assert!(matches!(met, Err(SAME_NAME)), "{met:?}");
+        }
+        for (builds, uncounted) in [
+            (&[(first, Kept(0)), (second, BOOM)][..], Uncounted::Every),
+            (&[(first, Kept(0)), (None, Pruned(0)), (other, BOOM)], Uncounted::Generated),
+            (&[(first, Kept(0)), (other, BOOM)], Uncounted::Nothing),
+            (&[(first, Kept(0)), (first, BOOM)], Uncounted::Nothing),
+        ] {
+            let (met, untold) = met_by_name(builds);
+            assert!(matches!(met, Ok(Some(Encounter::Build(_)))), "{met:?}");
+            assert_eq!(untold, uncounted);
+        }
+    }
+
+    #[test]
     fn interrupted_printing_search_cannot_use_a_muted_walk() {
         let _runtime = crate::rt::test_support::runtime_alone();
         for first in [Pruned(PROPERTY), Pruned(1), Kept(1), BOOM] {
@@ -996,7 +1294,7 @@ mod tests {
         let row = from_slots::<Script>(&prefix, slots()).unwrap();
         assert_eq!(row.complete.len(), 1);
         assert_eq!(row.complete[0].generated, 1);
-        assert_eq!(row.failed.unwrap().fault, Fault::Assert);
+        assert!(matches!(row.failed, Some(Failed { fault: Fault::Assert, .. })));
     }
 
     #[test]
@@ -1013,8 +1311,8 @@ mod tests {
 
         // the ordered event supplies both copies even though search stopped at the first
         let mut row = Expansion::new();
-        row.push(0, 1, BuildOutcome::Kept, &[1, 0]).unwrap();
-        row.push(2, 2, BuildOutcome::Pruned { code: 1 }, &[2, 0]).unwrap();
+        row.push(Some(Home::Action(0)), 1, BuildOutcome::Kept, &[1, 0]).unwrap();
+        row.push(Some(Home::Action(2)), 2, BuildOutcome::Pruned { code: 1 }, &[2, 0]).unwrap();
         let mut search = Search::<Script>::new(false, 2, true);
         assert!(matches!(search.pass(&row, None), Ok(Some(Encounter::Checked(Check { code: 1, .. }, None)))));
         assert_eq!((search.tot.gen_all, search.tot.gen_in), (3, 1));

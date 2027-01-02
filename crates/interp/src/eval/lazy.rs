@@ -358,11 +358,11 @@ impl<'p> Machine<'p> {
         };
         match &e.kind {
             _ if builds_with_source(e) => self.built_at(e),
+            ExprKind::FuncCons(..) => ValueSource::Function,
             ExprKind::Builtin(BuiltinId::Java(JavaNative::FromCbor), _) => ValueSource::Decoded,
             // a cfg constant, a definition SpecProcessor computed at startup, or the result
             // of a module's Java method
             ExprKind::Const(_)
-            | ExprKind::FuncCons(..)
             | ExprKind::Builtin(
                 BuiltinId::ColonGt
                 | BuiltinId::Range
@@ -483,14 +483,10 @@ impl<'p> Machine<'p> {
         match (self.source_of(member), sources) {
             (ValueSource::Unknown, MemberSources::All(source)) => *source,
             (ValueSource::Unknown, MemberSources::Listed(listed)) => {
-                let mut same = listed
-                    .iter()
-                    .filter(|(v, _)| value::same(v, member, self.budget()));
-                match (same.next(), same.next()) {
-                    (Some((_, source)), None) => *source,
-                    // the sort kept one of several equal members
-                    _ => ValueSource::Unknown,
-                }
+                // the sort keeps the first of several equal members
+                (listed.iter())
+                    .find(|(v, _)| value::same(v, member, self.budget()))
+                    .map_or(ValueSource::Unknown, |(_, source)| *source)
             }
             (known, _) => known,
         }
@@ -601,6 +597,29 @@ impl<'p> Machine<'p> {
         None
     }
 
+    /// The source an error comparing the function `f`, which holds none, with `other` leaves
+    /// through. TLC asks each key in order, then each value, so a part that is no scalar may be
+    /// what refused, through its own source
+    fn refused_within(&self, f: &Value, other: &Value) -> ValueSource {
+        let (Some((keys, values)), Some((others, theirs))) = (graph(f), graph(other)) else {
+            return ValueSource::Unsourced;
+        };
+        if keys.len() != others.len() {
+            return ValueSource::Unsourced;
+        }
+        let asked = (keys.iter().zip(&others)).chain(values.iter().zip(&theirs));
+        for (x, y) in asked {
+            match value::eq(x, y, self.budget()) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) if is_scalar(x) => break,
+                Err(_) if matches!(x, Value::Fun(..)) => return self.refused_within(x, y),
+                Err(_) => return ValueSource::Unknown,
+            }
+        }
+        ValueSource::Unsourced
+    }
+
     /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
     /// leaves through. A function TLC builds holds no source. One on an interval refuses a key of
     /// another kind itself, and any other looks its key `k` up by asking each key of its domain in
@@ -662,11 +681,45 @@ impl<'p> Machine<'p> {
     }
 
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
-    /// tells of it, else what the expression does ([`Self::built_by`])
+    /// tells of it, else what the expression does ([`Self::built_by`]). A scalar tells of none,
+    /// but `{} \cup v` gives `v` back and its own source to it, and nothing says whether an
+    /// `IF` or a `CASE` chose such a union
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
         match self.source_of(v) {
             ValueSource::Unknown => self.built_by(e, env, cx),
+            known if is_scalar(v) => match self.built_by(e, env, cx) {
+                built @ ValueSource::Built(_) => built,
+                ValueSource::Unknown if self.may_choose_union(e, env, cx) => ValueSource::Unknown,
+                ValueSource::Unsourced
+                | ValueSource::Function
+                | ValueSource::Decoded
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown => known,
+            },
             known => known,
+        }
+    }
+
+    /// Whether `e` passes on the value of an `IF` or a `CASE` one branch of which is a `\cup`
+    fn may_choose_union(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> bool {
+        let Ok(Origin { e, env, cx }) = self.origin(e, env, cx) else {
+            return true;
+        };
+        let union = |branch: &'p Expr| match self.origin(branch, &env, &cx) {
+            Ok(at) => {
+                matches!(at.e.kind, ExprKind::Builtin(BuiltinId::Union, _))
+                    || self.may_choose_union(at.e, &at.env, &at.cx)
+            }
+            Err(ChainTooLong) => true,
+        };
+        match &e.kind {
+            ExprKind::If(_, yes, no) => union(yes) || union(no),
+            ExprKind::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| x)
+                .chain(other.as_deref())
+                .any(union),
+            _ => false,
         }
     }
 
@@ -688,6 +741,7 @@ impl<'p> Machine<'p> {
         match source {
             ValueSource::Built(_) => SetSource::Expression,
             ValueSource::Unsourced
+            | ValueSource::Function
             | ValueSource::Decoded
             | ValueSource::Closure(_)
             | ValueSource::Unknown => SetSource::None,
@@ -729,7 +783,21 @@ impl<'p> Machine<'p> {
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
                 self.receiver(a, x, env, cx)
             }
-            _ => self.between(self.receiver(a, x, env, cx), self.receiver(b, y, env, cx)),
+            _ => {
+                let (asked, other) = (self.receiver(a, x, env, cx), self.receiver(b, y, env, cx));
+                match (asked, x) {
+                    // the function asks the other value for its graph alone, which only one TLC
+                    // has yet to compute may refuse
+                    (ValueSource::Function, _) | (ValueSource::Unknown, Value::Fun(..)) => {
+                        let asked = self.refused_within(x, y);
+                        match y {
+                            Value::LazyFun(_) => self.between(asked, other),
+                            _ => asked,
+                        }
+                    }
+                    _ => self.between(asked, other),
+                }
+            }
         }
     }
 
@@ -799,12 +867,30 @@ fn builds_with_source(e: &Expr) -> bool {
     )
 }
 
+/// The keys of the function, tuple or record `v` in TLC's order, and the value at each
+fn graph(v: &Value) -> Option<(Vec<Value>, Vec<Value>)> {
+    match v {
+        Value::Fun(kv, _) => Some(kv.iter().cloned().unzip()),
+        Value::Seq(xs, _) => Some(((1..).map(Value::Int).zip(xs.iter().cloned())).unzip()),
+        Value::Rec(fs, _) => Some(
+            (fs.iter().cloned())
+                .map(|(n, x)| (Value::Str(n), x))
+                .unzip(),
+        ),
+        _ => None,
+    }
+}
+
 /// Whether evaluating `e` again in one state gives the same value with no effect
 fn evaluates_again(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Var(_) => true,
         ExprKind::Tuple(xs) | ExprKind::SetEnum(xs) => xs.iter().all(evaluates_again),
         ExprKind::Record(fields) => fields.iter().all(|(_, x)| evaluates_again(x)),
+        ExprKind::FuncCons(binds, value) => {
+            binds.iter().all(|b| evaluates_again(&b.set)) && evaluates_again(value)
+        }
+        ExprKind::Builtin(BuiltinId::Range, bounds) => bounds.iter().all(evaluates_again),
         _ => false,
     }
 }

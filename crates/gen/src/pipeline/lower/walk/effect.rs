@@ -315,7 +315,7 @@ impl Ctx<'_> {
                 let first = b.let_val("first", StagedVal::bool(true))?;
                 let tok = out.tok.clone();
                 carry(|held| {
-                    mask::each(b, &bits, None, &x, &mut |b, at| {
+                    mask::each(b, &bits, &mask::Way::Up, &x, &mut |b, at| {
                         b.if_then(first.get().eq(StagedVal::bool(false))?, |b| {
                             Printer::once(b, &tok, ", ")
                         })?;
@@ -410,7 +410,7 @@ impl Ctx<'_> {
             // a function on 1..n prints as a sequence and one on names as a record, which
             // the key mask alone does not tell apart
             Rep::Handle => self.l.no_effect("a print of an arena value"),
-            Rep::Fun(..) => self.l.no_effect("a print of a function"),
+            Rep::Fun(..) | Rep::Graph(..) => self.l.no_effect("a print of a function"),
         }
     }
 }

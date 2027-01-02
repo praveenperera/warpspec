@@ -4,7 +4,7 @@ use super::R;
 use super::dialect::Dialect;
 use super::exits::{BlockResult, BreakScope, LabelFrame, needs_exit_flag};
 use super::expr::staged;
-use super::guard::{Guard, TRAP};
+use super::guard::{Guard, TRAP, trap_stmt};
 use super::module::Emitter;
 use crate::build::{block_diverges, reachable_stmts};
 use crate::ir::{Arm, Block, Expr, ExprKind, Func, Int, Label, Module, SinkCall, Stmt, Ty};
@@ -62,8 +62,7 @@ impl<'a> FnEmitter<'a> {
     /// Traps where control cannot go on, as it would fall off a function, a switch or a block
     /// that owes a value
     fn trap(&mut self) -> R<()> {
-        self.e.trapping.insert(self.f.name.clone());
-        self.line(&self.d.trap());
+        self.line(&trap_stmt());
         self.return_nothing()
     }
 
@@ -80,26 +79,24 @@ impl<'a> FnEmitter<'a> {
     /// A call of the checked helper `g`
     pub(super) fn guarded(&mut self, g: Guard, args: &[&str]) -> String {
         self.e.guards.insert(g);
-        self.e.trapping.insert(self.f.name.clone());
-        g.call(self.d, args)
+        g.call(args)
     }
 
-    /// The condition for another turn of a loop, `c` or none: after a trap in MSL nothing it
+    /// The condition for another turn of a loop, `c` or none: after a trap nothing it
     /// tests can be trusted to end it
-    fn turn(&self, c: Option<&str>) -> String {
-        match (self.d, c) {
-            (Dialect::Msl, None) => format!("{TRAP} == 0u"),
-            (Dialect::Msl, Some(c)) => format!("{TRAP} == 0u && ({c})"),
-            (Dialect::Cuda, c) => c.unwrap_or("true").into(),
+    fn turn(c: Option<&str>) -> String {
+        match c {
+            None => format!("{TRAP} == 0u"),
+            Some(c) => format!("{TRAP} == 0u && ({c})"),
         }
     }
 
-    /// A call of the sink that gives nothing back. In MSL a trap before it suppresses it
+    /// A call of the sink that gives nothing back. A trap before it suppresses it
     fn sink_stmt(&mut self, s: &SinkCall) -> R<()> {
         let arg = match s {
             SinkCall::Emit(x) | SinkCall::Pruned(x) => {
                 let local = matches!(x.kind, ExprKind::Local(_));
-                Some(self.expr_maybe_temp(x, self.d == Dialect::Msl && !local)?)
+                Some(self.expr_maybe_temp(x, !local)?)
             }
             _ => None,
         };
@@ -116,10 +113,7 @@ impl<'a> FnEmitter<'a> {
             }
         };
         let call = format!("{SINK}.{method}({})", arg.unwrap_or_default());
-        self.line(&match self.d {
-            Dialect::Msl => format!("if ({TRAP} == 0u) {{ {call}; }}"),
-            Dialect::Cuda => format!("{call};"),
-        });
+        self.line(&format!("if ({TRAP} == 0u) {{ {call}; }}"));
         Ok(())
     }
 
@@ -294,12 +288,12 @@ impl<'a> FnEmitter<'a> {
                     None
                 };
                 let (turn, guard) = match cond {
-                    Some(c) if staged(c) => (self.turn(None), Some(c)),
+                    Some(c) if staged(c) => (Self::turn(None), Some(c)),
                     Some(c) => {
                         let code = self.expr(c)?;
-                        (self.turn(Some(&code)), None)
+                        (Self::turn(Some(&code)), None)
                     }
-                    None => (self.turn(None), None),
+                    None => (Self::turn(None), None),
                 };
                 self.line(&format!("while ({turn}) {{"));
                 self.ind += 1;
@@ -314,7 +308,7 @@ impl<'a> FnEmitter<'a> {
                 self.block(body)?;
                 self.ind -= 1;
                 self.line("}");
-                if cond.is_none() && self.d == Dialect::Msl {
+                if cond.is_none() {
                     self.line(&format!("if ({TRAP} != 0u) {{"));
                     self.ind += 1;
                     self.return_nothing()?;

@@ -17,23 +17,12 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{ActionFail, KeepCallStack, OrderedStep, OrderedStop, StepConfig, with_keep_call_stack};
-use crate::fairstep::{self, At, Desc, Flags, LiveModel, Need, Rec, Sweep, Tally, ctl};
+use crate::fairstep::{At, Desc, Flags, LiveModel, Need, Rec, Sweep, Tally, ctl};
 use crate::generated::{
     AtomAt, Fault, GenSink, LiveCheck, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
-
-// Compile-time lock between the `shared/fair.rs` error bits and `warpspec-abi`
-const _: () = {
-    assert!(fairstep::ERR_INVARIANT == warpspec_abi::ERR_INVARIANT);
-    assert!(fairstep::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
-    assert!(fairstep::ERR_TABLE_FULL == warpspec_abi::ERR_TABLE_FULL);
-    assert!(fairstep::ERR_DEADLOCK == warpspec_abi::ERR_DEADLOCK);
-    assert!(fairstep::ERR_STATES_FULL == warpspec_abi::ERR_STATES_FULL);
-    assert!(fairstep::ERR_EDGES_FULL == warpspec_abi::ERR_EDGES_FULL);
-    assert!((fairstep::Need::Disabled(0).code() >> 32) == warpspec_abi::NEED_DISABLED);
-};
 
 /// Where the coloring pass runs its steps
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]

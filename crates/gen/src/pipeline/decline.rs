@@ -23,16 +23,12 @@ pub enum DeclineRule {
     UnsupportedSyntax,
     /// An action-level operator appears in an unsupported entry position such as Init
     UnsupportedActionEntry,
-    /// Action composition is combined with action constraints or `[][A]_v` properties
-    ActionCompositionWithOuterChecks,
     /// A temporal property reached compilation without a startup liveness plan
     MissingLivenessPlan,
     /// A SYMMETRY group is invalid or its permutation image table exceeds the compiled limit
     SymmetryUnsupported,
     /// Interned state storage combined with a SYMMETRY over typed or non-model values
     SymmetryTypedModelIntern,
-    /// A function register domain exceeds the 64-entry single-word key mask
-    FunctionDomainLimit,
     /// A lowered temporary, universe, or runtime table exceeds a static lowering capacity limit
     LoweringCapacityLimit,
     /// A function domain sort has no register key representation on the selected target
@@ -51,8 +47,6 @@ pub enum DeclineRule {
     ValuelessVariable,
     /// The VIEW holds a function whose domain changes across states
     ViewOfChangingDomain,
-    /// A large set of initial states has a filter that needs more than bounded scalar work
-    LargeInitialFilter,
     /// An operand has values of different shapes where the operation needs one
     VaryingShape,
     /// An operand must be known while compiling and is known only at run time
@@ -81,11 +75,9 @@ impl DeclineRule {
         Self::DeferredCapture,
         Self::UnsupportedSyntax,
         Self::UnsupportedActionEntry,
-        Self::ActionCompositionWithOuterChecks,
         Self::MissingLivenessPlan,
         Self::SymmetryUnsupported,
         Self::SymmetryTypedModelIntern,
-        Self::FunctionDomainLimit,
         Self::LoweringCapacityLimit,
         Self::UnsupportedFunctionDomainSort,
         Self::GpuTargetRefusal,
@@ -95,7 +87,6 @@ impl DeclineRule {
         Self::IncompatibleRegisterForm,
         Self::ValuelessVariable,
         Self::ViewOfChangingDomain,
-        Self::LargeInitialFilter,
         Self::VaryingShape,
         Self::RuntimeOperand,
         Self::LazyValue,
@@ -115,11 +106,9 @@ impl DeclineRule {
             Self::DeferredCapture => "deferred-capture",
             Self::UnsupportedSyntax => "unsupported-syntax",
             Self::UnsupportedActionEntry => "unsupported-action-entry",
-            Self::ActionCompositionWithOuterChecks => "action-composition-with-outer-checks",
             Self::MissingLivenessPlan => "missing-liveness-plan",
             Self::SymmetryUnsupported => "symmetry-unsupported",
             Self::SymmetryTypedModelIntern => "symmetry-typed-model-intern",
-            Self::FunctionDomainLimit => "function-domain-limit",
             Self::LoweringCapacityLimit => "lowering-capacity-limit",
             Self::UnsupportedFunctionDomainSort => "unsupported-function-domain-sort",
             Self::GpuTargetRefusal => "gpu-target-refusal",
@@ -129,7 +118,6 @@ impl DeclineRule {
             Self::IncompatibleRegisterForm => "incompatible-register-form",
             Self::ValuelessVariable => "valueless-variable",
             Self::ViewOfChangingDomain => "view-of-changing-domain",
-            Self::LargeInitialFilter => "large-initial-filter",
             Self::VaryingShape => "varying-shape",
             Self::RuntimeOperand => "runtime-operand",
             Self::LazyValue => "lazy-value",
@@ -150,13 +138,9 @@ impl DeclineRule {
             Self::DeferredCapture => "a captured binding is deferred",
             Self::UnsupportedSyntax => "a TLA+ construct not lowered by the compiled pipeline",
             Self::UnsupportedActionEntry => "an unsupported action entry",
-            Self::ActionCompositionWithOuterChecks => {
-                "action composition with checks on the outer step"
-            }
             Self::MissingLivenessPlan => "a temporal property without a startup liveness plan",
             Self::SymmetryUnsupported => "an unsupported SYMMETRY group or image table",
             Self::SymmetryTypedModelIntern => "SYMMETRY over typed or non-model values",
-            Self::FunctionDomainLimit => "a function over more than 64 values of one kind",
             Self::LoweringCapacityLimit => "a lowered temporary or table exceeds static capacity",
             Self::UnsupportedFunctionDomainSort => "a function on an unsupported domain sort",
             Self::GpuTargetRefusal => "a GPU target refused the lowered module",
@@ -166,7 +150,6 @@ impl DeclineRule {
             Self::IncompatibleRegisterForm => "incompatible or unrepresentable register form",
             Self::ValuelessVariable => "a variable no generated state gives a value",
             Self::ViewOfChangingDomain => "a VIEW of a function whose domain changes",
-            Self::LargeInitialFilter => "a large initial filter the compiler does not run",
             Self::VaryingShape => "a value whose shape varies across states",
             Self::RuntimeOperand => "an operand known only at run time",
             Self::LazyValue => "a lazy set or function whose TLC form matters",

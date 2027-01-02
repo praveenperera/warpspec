@@ -5,21 +5,32 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_value::canon::Node;
 
-use super::super::entries::{Evaluated, Repeats};
+use super::super::entries::{Evaluated, HeldAs, Repeats};
 use super::super::env::{Bound, Env};
+use super::super::operand::Reads;
+use super::super::value::Demand;
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
-use super::sequence::is_sequence;
-use crate::pipeline::analysis::{
-    FoldMethod, FuncKind, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval,
-};
+use crate::pipeline::analysis::{FoldMethod, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreVal, Domain, EffectPhase, End, FoldPlan, FoldSource, IterPlan, Sort,
     Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
-/// Most times the body of a fold is specialized to settle what its accumulator holds
+/// Most times the body of a fold widens what its accumulator holds. The last of them is still
+/// checked to hold what the body gives back
 const FOLD_ROUNDS: usize = 8;
+
+/// The rounds before an accumulator that still grows is bounded only by its register
+fn exact_rounds(source: &FoldSource) -> usize {
+    match source {
+        FoldSource::Members(_) | FoldSource::Backward(_) | FoldSource::Copies { .. } => {
+            FOLD_ROUNDS - 2
+        }
+        // what a count first reaches once it is open, such as its end, grows others after it
+        FoldSource::While { .. } => 2,
+    }
+}
 
 /// A resolved binary operator with its lexical frame, not the caller's
 struct FoldBody<'a> {
@@ -34,22 +45,10 @@ struct FoldBody<'a> {
 }
 
 /// What every value of a fold's accumulator is
-pub(super) struct Held {
+struct Held {
     sort: Sort,
     shape: ShapeId,
-    repeats: Repeats,
-    reduces: bool,
-    func: FuncKind,
-}
-
-impl Held {
-    /// The accumulator `value` as a step reads it
-    pub(super) fn entries(&self, value: CoreVal) -> Evaluated {
-        self.repeats
-            .of(value)
-            .reducible(self.reduces)
-            .held_as(self.func)
-    }
+    kept: HeldAs,
 }
 
 impl<'a> Spec<'a> {
@@ -66,13 +65,18 @@ impl<'a> Spec<'a> {
         let [op, rest @ ..] = args else {
             return unsupported(DeclineRule::UnprovenOperation, "a fold without an operator");
         };
+        let Some((_, source, _)) = method.operands(rest) else {
+            return unsupported(DeclineRule::UnprovenOperation, "invalid fold arity");
+        };
         let values = rest
             .iter()
-            .map(|a| self.operand(a, env, st))
+            .map(|a| {
+                let lists = method == FoldMethod::Set && std::ptr::eq(a, source);
+                let demand = if lists { Demand::Listed } else { Demand::Value };
+                self.operand_by(a, env, st, demand)
+            })
             .collect::<R<Vec<_>>>()?;
-        let (Some((base, input, keys)), Some((_, source, _))) =
-            (method.operands(&values), method.operands(rest))
-        else {
+        let Some((base, input, keys)) = method.operands(&values) else {
             return unsupported(DeclineRule::UnprovenOperation, "invalid fold arity");
         };
         let (seed, input, keys) = (&base.value, &input.value, keys.map(|k| &k.value));
@@ -87,32 +91,20 @@ impl<'a> Spec<'a> {
         }
         let shape = sorts::of(input);
         let varies = shape == Sort::Dynamic && matches!(input, CoreVal::Dynamic(..));
-        if varies && method != FoldMethod::Set {
-            // the methods refuse a value of another kind than they walk before any step
-            let sequence = matches!(
-                method,
-                FoldMethod::Left
-                    | FoldMethod::Right
-                    | FoldMethod::LeftDomain
-                    | FoldMethod::RightDomain
-            );
-            let op = match sequence {
-                true => ArenaOp::Len,
-                false => ArenaOp::ModuleDomain,
-            };
-            self.on_arena(op, [input.clone()], id)?;
-        } else if matches!(
+        // the methods refuse a value of another kind than they walk before any step
+        let sequence = matches!(
             method,
             FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
-        ) && !is_sequence(&shape)
-        {
-            return self.fail(
-                FaultCause::ModuleError,
-                "Expected a sequence as the fold argument".into(),
-                id,
-            );
-        }
-        if method != FoldMethod::Set && !varies && !shape.is_function() {
+        );
+        let length = match sequence {
+            true => Some(self.sequence_len(input, Reads::Tuple, "A fold", id)?),
+            false => None,
+        };
+        if length.is_some() || method == FoldMethod::Set {
+            // tested above, and below where it is listed
+        } else if varies {
+            self.on_arena(ArenaOp::ModuleDomain, [input.clone()], id)?;
+        } else if !shape.is_function() {
             let name = if method == FoldMethod::Bag {
                 "FoldBag"
             } else if method == FoldMethod::OnSet {
@@ -218,9 +210,8 @@ impl<'a> Spec<'a> {
         });
         self.fold_steps(base.clone(), plan, id, |s, acc| {
             let mut k = key.clone();
-            if method.reverse() {
-                let len = s.length(input, id)?;
-                let offset = s.arith(CoreBinOp::Sub, len, k, id)?;
+            if let (true, Some(len)) = (method.reverse(), &length) {
+                let offset = s.arith(CoreBinOp::Sub, len.clone(), k, id)?;
                 k = s.arith(CoreBinOp::Add, offset, CoreVal::Static(s.tree.int(1)), id)?;
             }
             if method == FoldMethod::Bag {
@@ -357,56 +348,65 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let folded = self.fold_steps(seed.into(), source, id, |s, acc| {
+        self.fold_loop_as(sorts::of(&seed), seed, source, id, f)
+    }
+
+    /// [`Spec::fold_loop`] of an accumulator that starts out in the sort `sort`, which covers
+    /// the seed
+    pub(in crate::pipeline::specialize) fn fold_loop_as(
+        &mut self,
+        sort: Sort,
+        seed: CoreVal,
+        source: FoldSource,
+        id: Option<ExprId>,
+        f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let folded = self.fold_steps_as(sort, seed.into(), source, id, |s, acc| {
             f(s, acc.value).map(Evaluated::from)
         })?;
         Ok(folded.value)
     }
 
-    /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
-    /// accumulators, and on ones that may repeat more entries, until it gives back no more than
-    /// it took
-    fn fold_steps(
+    pub(in crate::pipeline::specialize) fn fold_steps(
         &mut self,
         seed: Evaluated,
         source: FoldSource,
         id: Option<ExprId>,
         f: impl Fn(&mut Self, Evaluated) -> R<Evaluated>,
     ) -> R<Evaluated> {
+        self.fold_steps_as(sorts::of(&seed.value), seed, source, id, f)
+    }
+
+    /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
+    /// accumulators, and on ones that may repeat more entries, until it gives back no more than
+    /// it took
+    fn fold_steps_as(
+        &mut self,
+        sort: Sort,
+        seed: Evaluated,
+        source: FoldSource,
+        id: Option<ExprId>,
+        f: impl Fn(&mut Self, Evaluated) -> R<Evaluated>,
+    ) -> R<Evaluated> {
         let mut held = Held {
-            repeats: seed.repeats(),
-            reduces: seed.reduces,
-            func: seed.func,
-            sort: sorts::of(&seed.value),
+            sort,
             shape: self.shape(&seed.value),
+            kept: HeldAs::of(&seed),
         };
         let mut round = 0;
-        while round < FOLD_ROUNDS {
+        loop {
             let next = self.trial(|s| {
                 let acc =
                     CoreVal::Dynamic(s.temp(held.sort.clone(), held.shape), held.sort.clone());
-                let v = s.looped(|s| f(s, held.entries(acc)))?;
-                Ok((
-                    s.shape(&v.value),
-                    sorts::of(&v.value),
-                    v.repeats(),
-                    v.reduces,
-                    v.func,
-                ))
+                let v = s.looped(|s| f(s, held.kept.entries(acc)))?;
+                Ok((s.shape(&v.value), sorts::of(&v.value), HeldAs::of(&v)))
             });
-            let (shape, given, repeats, reduces, func): (ShapeId, Sort, Repeats, bool, FuncKind) =
-                match next {
-                    Ok(next) => next,
-                    // a body that always fails gives the accumulator nothing
-                    Err(Halt::Fails(_)) => (
-                        Shapes::BOTTOM,
-                        Sort::Bottom,
-                        Repeats::None,
-                        true,
-                        FuncKind::NotFunction,
-                    ),
-                    Err(h) => return Err(h),
-                };
+            let (shape, given, kept) = match next {
+                Ok(next) => next,
+                // a body that always fails gives the accumulator nothing
+                Err(Halt::Fails(_)) => (Shapes::BOTTOM, Sort::Bottom, HeldAs::FAILS),
+                Err(h) => return Err(h),
+            };
             let wider = sorts::join(&held.sort, &given);
             if sorts::has_dynamic(&wider) && !self.has_arena() {
                 return unsupported(
@@ -416,25 +416,27 @@ impl<'a> Spec<'a> {
             }
             let joined = self.shapes.join(held.shape, shape);
             let grown = joined != held.shape || wider != held.sort;
-            let func = held.func.join(func);
-            if !grown && repeats <= held.repeats && reduces >= held.reduces && func == held.func {
+            let kept = held.kept.join(kept);
+            if !grown && kept == held.kept {
                 return self.settled_fold(seed.value, held, source, f);
             }
-            held.repeats = held.repeats.max(repeats);
-            held.reduces &= reduces;
-            held.func = func;
+            held.kept = kept;
             if !grown {
                 continue;
             }
+            if round == FOLD_ROUNDS {
+                return super::super::too_large("a fold's accumulator", None, id);
+            }
             held.sort = wider;
-            // an accumulator that keeps growing is bounded only by its register
-            held.shape = match round + 2 < FOLD_ROUNDS {
+            held.shape = match round < exact_rounds(&source) {
                 true => joined,
                 false => self.shapes.widen(held.shape, joined, &[]),
             };
             round += 1;
+            if round == FOLD_ROUNDS {
+                held.shape = self.shapes.unending(held.shape);
+            }
         }
-        super::super::too_large("a fold's accumulator", None, id)
     }
 
     fn settled_fold(
@@ -451,10 +453,8 @@ impl<'a> Spec<'a> {
         let mut kept = true;
         let body = self.looped(|s| {
             s.block(|s| {
-                let v = f(s, held.entries(value.clone()))?;
-                kept = v.repeats() <= held.repeats
-                    && v.reduces >= held.reduces
-                    && held.func.join(v.func) == held.func;
+                let v = f(s, held.kept.entries(value.clone()))?;
+                kept = held.kept.join(HeldAs::of(&v)) == held.kept;
                 Ok(s.convert(v.value, &sort, None))
             })
         })?;
@@ -471,6 +471,6 @@ impl<'a> Spec<'a> {
             plan: FoldPlan::Value { sort, seed, source },
             body,
         });
-        Ok(held.entries(value))
+        Ok(held.kept.entries(value))
     }
 }

@@ -1,8 +1,8 @@
 //! The CUDA liveness pass on the checked-in liveness models in model/gen, its PTX run on
 //! warpspec-ptx's host simulator with no GPU: the host driver (`warpspec_cuda::live::run`)
 //! against the CPU pass's verdicts (host/src/liveness.rs), as metal/tests/live.rs checks the
-//! Metal pass, with the safety search's counts from `warpspec_lir::interp`. On a machine with
-//! an NVIDIA GPU, the same models also run on device 0
+//! Metal pass, with the safety search's counts from `warpspec_lir::interp`. An
+//! ignored test runs the same models on device 0
 
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
@@ -16,6 +16,7 @@ use warpspec_cuda::live::{self, Arg, Device, LiveError, Options, Verdict};
 use warpspec_cuda::search::Totals;
 use warpspec_cuda::{Model, ModelMeta};
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::Admitted;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::Int;
 use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, InitItem, Liveness};
@@ -271,7 +272,8 @@ fn check_on_with<D: Device>(
         deadlock,
         device: 0,
     };
-    let out = live::run(dev, model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let out = live::run(dev, Admitted::check(model.meta()).unwrap(), &opts)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
     eprintln!("{name}: {:?} {:?}", out.totals, out.verdict);
     // a run that reached the checks recorded what the safety search counted
     if matches!(out.verdict, Verdict::Holds | Verdict::Temporal { .. }) {
@@ -478,18 +480,13 @@ fn initial_properties_fail_in_init_order() {
     assert_eq!(check("init_prop_order").verdict, p);
 }
 
-/// The same models on device 0, when this machine has an NVIDIA GPU and driver; the
-/// simulator runs them everywhere else
+/// The same models on device 0
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn live_models_on_the_gpu() {
-    let probe = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0));
-    let dev = match probe {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("skipped: no CUDA device ({e})");
-            return;
-        }
-    };
+    let dev = warpspec_cuda::driver::Driver::load()
+        .and_then(|d| d.device(0))
+        .unwrap_or_else(|e| panic!("{e}"));
     let arch = dev.arch();
     drop(dev);
     for (name, want) in [
@@ -503,7 +500,8 @@ fn live_models_on_the_gpu() {
         let model = lowered(name, &src);
         let k = live::compile_direct_live(&model, &arch, None)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let gpu = live::Cuda::open(&k, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let gpu = live::Cuda::open(Admitted::check(&k).unwrap(), 0)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         let (pre, edges) = safety(model.meta(), &src);
         let opts = Options {
             states: pre.distinct,
@@ -693,7 +691,8 @@ fn init_order_and_initial_properties_match_tlc() {
             deadlock: model.meta().check_deadlock,
             device: 0,
         };
-        live::run(&sim, &model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"))
+        live::run(&sim, Admitted::check(model.meta()).unwrap(), &opts)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
     };
 
     // PropOrder: P's false initial predicate beats Q's later erroring initial predicate, and

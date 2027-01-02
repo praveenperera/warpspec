@@ -8,8 +8,8 @@
  *
  * Version 12 numbers each effect by the place in Init's order of the state after it, here 0
  * for both. -DABI_V11 stamps the table version 11, whose effect numbers say nothing of Init's
- * order: the second write is numbered 1, past x = 0's place, and a runner does every effect
- * before the first check. It has no ordered walk either, which the breadth-first search needs */
+ * order: the second write is numbered 1, past x = 0's place, so nothing tells a breadth-first
+ * search whether TLC does it before it checks x = 0 */
 #include "model_abi.h"
 
 static const ws_runtime *rt;

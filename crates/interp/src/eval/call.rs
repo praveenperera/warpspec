@@ -284,6 +284,7 @@ impl<'p> Machine<'p> {
                                 formatted,
                             ),
                             ValueSource::Unsourced
+                            | ValueSource::Function
                             | ValueSource::Decoded
                             | ValueSource::Closure(_) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use warpspec_lir::ir::Module;
-use warpspec_lir::{Dialect, GpuModule, Probe, ProbeModule, emit, verify_probe};
+use warpspec_lir::{Dialect, GpuModule, Probe, ProbeModule, emit, program_head, verify_probe};
 
 /// `m` verified as a probe, which every emitter takes
 pub fn probe(m: &Module) -> ProbeModule {
@@ -83,14 +83,14 @@ pub fn host_source(m: &Module, d: Dialect) -> String {
                     .map(|l| format!("{l}\n"))
                     .collect();
             format!(
-                "#include <cstdio>\n#include \"{}\"\n#define WS_W {}\n{prelude}\n",
+                "#include <cstdio>\n#include \"{}\"\n{}{prelude}\n",
                 host_dir.join("msl_shim.h").display(),
-                m.meta.words
+                program_head(m.meta.words as usize, d)
             )
         }
         Dialect::Cuda => format!(
-            "#include <cstdio>\n#define WS_W {}\n#include \"{}\"\n",
-            m.meta.words,
+            "#include <cstdio>\n{}#include \"{}\"\n",
+            program_head(m.meta.words as usize, d),
             host_dir.join("cuda_prelude.h").display()
         ),
     };

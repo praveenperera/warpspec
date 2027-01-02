@@ -108,7 +108,14 @@ impl<'m> Tr<'_, 'm> {
     pub(super) fn wide_binary(&mut self, op: BinOp, i: Int, x: Wide, y: Wide) -> R<Wide> {
         let b = &mut *self.b;
         if let Some(division) = Division::of_binary(op, i) {
-            return Ok(wide::divide(b, &mut self.data.helpers, division, x, y));
+            return Ok(wide::divide(
+                b,
+                &mut self.data.helpers,
+                division,
+                x,
+                y,
+                self.trap,
+            ));
         }
         Ok(match op {
             BinOp::Add => wide::add(b, x, y),
@@ -296,7 +303,7 @@ impl<'m> Tr<'_, 'm> {
         }
     }
 
-    /// Traps where `test` holds of `x` by `y`, of type `int`
+    /// Goes to the trap label where `test` holds of `x` by `y`, of type `int`
     fn trap_on(&mut self, int: Int, test: TrapTest, x: Reg, y: Reg) {
         let mut equals = |r, v| self.b.setp(Cmp::Eq, it(int), r, reg_bits(int, v));
         let dividend = test.dividend.map(|dividend| equals(x, dividend));
@@ -305,7 +312,7 @@ impl<'m> Tr<'_, 'm> {
             Some(dividend) => self.b.plogic(PLogic::And, dividend, divisor),
             None => divisor,
         };
-        self.b.push(Inst::TrapIf { p });
+        self.b.branch(p, true, self.trap);
     }
 
     pub(super) fn intrinsic(&mut self, k: Intrinsic, args: &'m [Expr]) -> R<Val> {
@@ -411,7 +418,14 @@ impl<'m> Tr<'_, 'm> {
         let b = &mut *self.b;
         if let Some(division) = Division::of_intrinsic(k, i) {
             let helpers = &mut self.data.helpers;
-            return Ok(Val::W(wide::divide(b, helpers, division, x, y2()?)));
+            return Ok(Val::W(wide::divide(
+                b,
+                helpers,
+                division,
+                x,
+                y2()?,
+                self.trap,
+            )));
         }
         Ok(match k {
             Intrinsic::WrappingShl

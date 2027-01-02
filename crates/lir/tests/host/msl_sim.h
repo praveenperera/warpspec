@@ -39,11 +39,11 @@ int main() {
         State s;
         Walk w = ws_sim_seed(seed, id);
         s = ws_load(init + ws_below(w.rng, n_init) * WS_W);
-        while (w.status == SIM_RUNNING && w.steps < WS_SIM_DEPTH) {
+        while (w.status == WS_WALK_RUNNING && w.steps < WS_SIM_DEPTH) {
             w.status = ws_sim_step(s, w, WS_SIM_DEADLOCK);
         }
         generated += w.generated;
-        if (w.status == SIM_FAILED) {
+        if (w.status == WS_WALK_FAILED) {
             printf("{\"completed\":%llu,\"steps\":%llu,\"generated\":%llu,\"max_depth\":%llu,\"failing\":%llu,"
                    "\"failing_steps\":%llu,\"err\":%u,\"code\":%u}\n",
                    completed, steps, generated, max_depth, id, (unsigned long long)w.steps, w.err, w.code);

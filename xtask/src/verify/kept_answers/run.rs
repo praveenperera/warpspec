@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::Result;
 
 use super::answer::{self, Limit, Run};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
 use crate::util::{self, Waited};
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
-/// One run's limit
-pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
+/// One run's limit. What an unbounded search, as after `-continue`, would use in full
+pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
 const TLC_INT_OVERFLOW: &str = "Overflow when computing";
@@ -26,10 +26,17 @@ const DFID_DEPTH: &str = "8";
 const WALKS: &str = "30";
 const WALK_DEPTH: &str = "8";
 /// The seeds of what TLC draws at random. WarpSpec, which draws otherwise, runs the first
-const SEEDS: [&str; 3] = ["7", "8", "9"];
+const SEEDS: [&str; 16] = [
+    "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22",
+];
 
 /// TLC's answers to the case, which `inputs` holds
 pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
+    let oracle = &if inputs.use_proofs() {
+        oracle.clone()
+    } else {
+        oracle.clone().without_library()
+    };
     let run = |search: Search, flags: &[&str]| {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
@@ -38,20 +45,36 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             .collect();
         let spec = dir.path().join(format!("{}.tla", case.module()?));
         let cfg = dir.path().join(format!("{}.cfg", case.cfg));
-        let ran = oracle.tool_run(&spec, &cfg, &flags)?;
-        if let ToolRun::Exited { stdout, .. } = &ran {
-            ensure!(
-                case.flags.tlc_ints || !stdout.contains(TLC_INT_OVERFLOW),
-                "TLC's 32-bit integers overflow, so it decides only a case with tlc_ints"
-            );
+        let ran = match oracle.tool_run(&spec, &cfg, &flags)? {
+            ToolRun::Exited { exit, stdout } => ToolRun::Exited {
+                exit,
+                stdout: (oracle.directory().into_iter())
+                    .chain([dir.path()])
+                    .fold(stdout, |text, dir| without_dir(&text, dir)),
+            },
+            cut_off @ (ToolRun::TimedOut | ToolRun::Killed) => cut_off,
+        };
+        if let ToolRun::Exited { exit, stdout } = &ran
+            && !case.flags.tlc_ints
+            && let Some(message) = stdout.lines().find(|l| l.contains(TLC_INT_OVERFLOW))
+        {
+            return Ok(Tlc::NoAnswer {
+                exit: *exit,
+                message: message.to_owned(),
+            });
         }
         answer::of_tool_run(ran, search)
     };
     let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
-        let answers = SEEDS
-            .iter()
-            .map(|seed| run(search, &[&["-seed", seed], flags].concat()))
-            .collect::<Result<Vec<_>>>()?;
+        let mut answers = Vec::new();
+        for seed in SEEDS {
+            let answer = run(search, &[&["-seed", seed], flags].concat())?;
+            // the search has no answer then, whatever the other seeds give
+            if let Tlc::NotCaptured(_) = answer {
+                return Ok(answer);
+            }
+            answers.push(answer);
+        }
         Ok(Tlc::of_walks(answers))
     };
     let walks = |search: Search, flag: &str| {
@@ -65,13 +88,31 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             run(search, &[&["-seed", "0"], flags].concat())
         }
     };
+    // TLC draws the order it deepens in, which changes nothing unless a failure ends the search
+    let deepening = match searched(Search::Deepening, &["-dfid", DFID_DEPTH])? {
+        Tlc::Answered(answer) if answer.failure.is_some() => {
+            seeded(Search::Deepening, &["-dfid", DFID_DEPTH])?
+        }
+        all => all,
+    };
     Ok(PerSearch {
         breadth: searched(Search::Breadth, &[])?,
         r#continue: searched(Search::Continue, &["-continue"])?,
-        deepening: searched(Search::Deepening, &["-dfid", DFID_DEPTH])?,
+        deepening,
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
     })
+}
+
+/// `output` with the files in `dir`, whose name is random, named from it
+pub(super) fn without_dir(output: &str, dir: &Path) -> String {
+    output.replace(&format!("{}/", dir.display()), "")
+}
+
+/// Makes Linux end this process's runs, the largest first, before anything else on the machine
+pub(super) fn end_first_when_memory_runs_out() {
+    // elsewhere there is no such file, and a run is ended at its time limit
+    let _ = fs::write("/proc/self/oom_score_adj", "1000");
 }
 
 /// Makes `cmd` run in `dir`, without a GPU or the caller's WarpSpec settings
@@ -120,7 +161,7 @@ impl Warpspec {
             Waited::Done(out) => out,
         };
         let read = match out.status.code() {
-            Some(exit) => answer::of_report(exit, &out.stdout, mode.search()),
+            Some(exit) => answer::of_report(exit, &without_dir(&out.stdout, dir), mode.search()),
             None if out.status.signal() == Some(OOM_KILL) => Ok(Run::CutOff(Limit::Memory)),
             None => Err(color_eyre::eyre::eyre!("ended by a signal: {}", out.status)),
         };
@@ -139,14 +180,20 @@ impl Warpspec {
             .arg(format!("{}.tla", case.module()?))
             .arg(format!("{}.cfg", case.cfg))
             .args(["--cpu", "--json"]);
-        cmd.args(["--threads", if way == Way::Table { "4" } else { "1" }]);
         let Flags {
             tlc_ints,
             slots,
             int_bits,
             set_cap,
             no_auto_widen,
+            one_worker,
         } = case.flags;
+        let threads = if way == Way::Table && !one_worker {
+            "4"
+        } else {
+            "1"
+        };
+        cmd.args(["--threads", threads]);
         if tlc_ints {
             cmd.arg("--tlc-ints");
         }

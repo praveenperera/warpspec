@@ -112,6 +112,46 @@ fn typed_refusals_use_the_reported_reason_and_require_a_matching_stop() {
     rejected(&limited, Change::Lost);
 }
 
+/// `--build-only` reports a limit as a refusal, and only a search reports it as capacity
+#[test]
+fn a_resource_limit_is_one_cause_in_both_forced_reports() {
+    let limit = json!({"outcome":"limit","reason":"resource_limit","state":null});
+    let mut built = refusal(true);
+    built["compile"] = limit.clone();
+    let mut run = refusal(false);
+    run["compile"] = limit;
+    let mut auto = automatic();
+    auto["cpu_backend"] = json!("interp");
+    auto["compile"] = Value::Null;
+    auto["tier0"] = json!({"outcome":"fallback","fallback_kind":"declined"});
+    let both = |run: &Value| Receipts::parse(&process(&built), &process(run), &process(&auto));
+    assert!(both(&run).is_err());
+    run["error"] = json!({"kind":"capacity","message":"9841 members are too large"});
+    let receipts = both(&run).unwrap();
+    assert_eq!(receipts.completion(), &Completion::Fallback(Cause::Limit));
+    assert!(receipts.is_conclusive());
+}
+
+#[test]
+fn a_gap_is_a_timeout_or_a_refusal_and_never_a_fault() {
+    let mut fault = refusal(false);
+    fault["error"] = json!({"kind":"runner","reason":"fault","message":"x"});
+    for (capture, gap) in [
+        (Capture::TimedOut, Some(Gap::Timeout)),
+        (process(&refusal(false)), Some(Gap::Refusal)),
+        (process(&fault), None),
+        (process(&automatic()), None),
+        (
+            Capture::Faulted {
+                detail: "signal".into(),
+            },
+            None,
+        ),
+    ] {
+        assert_eq!(Gap::of(&capture), gap, "{capture:?}");
+    }
+}
+
 #[test]
 fn a_runner_stop_with_only_a_class_is_a_loss_and_not_missing_evidence() {
     for (class, error) in [
@@ -585,6 +625,7 @@ fn the_cold_default_keeps_the_race_the_diagnostic_run_turns_off() {
         cfg: Path::new("/m/M.cfg"),
         limit: Duration::from_secs(1),
         flags: &["--continue"],
+        folder: None,
     };
     let tier0 = |mode| {
         probe

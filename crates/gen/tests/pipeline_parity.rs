@@ -213,7 +213,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewUnlikeInOneBranch",
-            Answer::DeclinesUncounted(End::InitError, Decline::Interned),
+            Answer::DeclinesUncounted(End::InitError, Decline::Feature),
             "VIEW Sometimes",
         ),
         (
@@ -401,7 +401,7 @@ Next == x < 3 /\ (Inc \cdot Inc)"
         ),
         "CHECK_DEADLOCK FALSE PROPERTY Prop",
     )
-    .declines(End::Pass, (3, 5, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 5, 3));
 }
 
 #[test]
@@ -840,7 +840,7 @@ Init == x = 0 /\ s = {}
 Next == x' = 1 /\ s' = {1, TRUE}",
         "CONSTANTS s1 = s1 s2 = s2\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE",
     )
-    .declines(End::NextError, (1, 2, 1), Decline::Identity);
+    .declines(End::NextError, (1, 2, 1), Decline::Feature);
     for (spec, answer, cfg) in [
         (
             "SymBounds",
@@ -905,13 +905,21 @@ Next == UNCHANGED x"
         ),
         &format!("CONSTANTS b_1 = b_1 u = u\n{three}"),
     )
-    .stops(End::InitError, Some((0, 1, 1)), None);
+    .stops(
+        End::InitError,
+        Some((0, 1, 1)),
+        Some(TrapReason::OutsideUniverse),
+    );
     case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).stops(
         End::InitError,
         Some((0, 1, 1)),
-        None,
+        Some(TrapReason::OutsideUniverse),
     );
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(End::Refused, None, None);
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(
+        End::Refused,
+        None,
+        Some(TrapReason::OutsideUniverse),
+    );
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
@@ -1246,12 +1254,12 @@ fn a_filter_over_subsets() {
         ),
         (
             "SubsetAssert",
-            Answer::Declines(End::InitError, (2, 2, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (2, 2, 1)),
             "Assert(e # 2, \"e = 2\")",
         ),
         (
             "SubsetInt",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (1, 1, 1)),
             "e",
         ),
     ] {
@@ -1371,7 +1379,7 @@ fn regression_specs() {
         ),
         (
             "SparseBitsetUnion",
-            Answer::Stops(End::Pass, (301, 301, 301), None),
+            Answer::Compiles(End::Pass, (301, 301, 301)),
         ),
         (
             "SparseNatField",
@@ -1687,7 +1695,7 @@ Inv == x = 1",
         .compiled
         .expect("startup gives snapshot")
         .expect("compiles with arena sink");
-    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(model.lir().meta.init_at, vec![1, 0]);
     assert_eq!(
         model.found().stop,
@@ -1799,8 +1807,7 @@ Inv == x \subseteq x",
     .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
-/// Always-raising TLC evaluation errors in invariants compile, while non-boolean invariants
-/// decline cleanly so replay never sees an unclaimed NotBoolean error
+/// Invariants TLC always fails to evaluate compile, those whose value is no Boolean among them
 #[test]
 fn raising_and_non_boolean_invariants_match_tlc() {
     case(
@@ -1822,7 +1829,7 @@ Next == x' = 1 - x
 Inv == x + 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    .compiles(invariant_error("Inv"), (1, 1, 1));
     case(
         "NonBooleanInvConditional",
         r"EXTENDS Integers
@@ -1832,11 +1839,7 @@ Next == x' = 1 - x
 Inv == IF x = 0 THEN TRUE ELSE 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .gives(Answer::Stops(
-        invariant_error("Inv"),
-        (2, 2, 2),
-        Some(TrapReason::Unsupported),
-    ));
+    .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
 /// Non-empty tuples stored in sequence-sorted temporaries prove Head/Tail total without
@@ -2418,10 +2421,7 @@ Inv == n < 2"
 
 #[test]
 fn product_key_receivers() {
-    use warpspec_gen::pipeline::{
-        self, CompileRequest, CompileTarget, DeclineReason, lower::LowerError,
-    };
-    let symmetry = case(
+    let product = case(
         "ProductSymmetry",
         r#"EXTENDS TLC, Naturals
 CONSTANTS a,b
@@ -2433,19 +2433,12 @@ Sym == Permutations({a,b})
 TypeOK == f \in [Keys -> BOOLEAN]"#,
         "CONSTANTS a=a b=b\nSYMMETRY Sym\nINVARIANT TypeOK",
     );
-    let model = symmetry.compiles(End::Pass, (3, 7, 3));
+    let model = product.compiles(End::Pass, (3, 7, 3));
     assert_eq!(model.lir().meta.words, 1);
     assert!(
         matches!(&model.package.plan().schema.vars[0].repr, VarRepr::Function { keys, .. } if keys.len() == 8)
     );
-    symmetry.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
-        assert!(matches!(
-            pipeline::compile(input, Default::default()),
-            Err(LowerError::Declined(
-                DeclineReason::UnsupportedFeature { .. }
-            ))
-        ));
-    });
+    product.answers_on_gpus(End::Pass, (3, 7, 3));
     rustc_agrees(&[&model]);
 
     case(
@@ -2459,4 +2452,37 @@ Safe == [] (f[<<1,1,2>>] \in BOOLEAN)",
         "PROPERTY Safe",
     )
     .compiles(End::Pass, (2, 3, 2));
+}
+
+#[test]
+fn view_adds_no_state_layout_words() {
+    let main = r#"EXTENDS Naturals, Sequences
+VARIABLES x, tag, hist
+Init == x \in 0..2 /\ tag \in {"a", "b"} /\ hist = <<>>
+Next == x < 3 /\ x' = x + 1 /\ UNCHANGED tag /\ hist' = Append(hist, x)
+W == [i \in 0..2 |-> i * 10]
+Plain == x
+Picky == W[x]
+Pair == <<x, {x, 3 - x}, [k |-> tag]>>"#;
+    let base = case("ViewBaseLayout", main, "CHECK_DEADLOCK FALSE")
+        .compile_only()
+        .expect("base compiles");
+    for (view, answer) in [
+        ("Plain", Answer::Compiles(End::Pass, (4, 9, 2))),
+        ("Picky", Answer::Compiles(End::NextError, (3, 9, 1))),
+        ("Pair", Answer::Compiles(End::Pass, (8, 12, 2))),
+    ] {
+        let compiled = case(
+            &format!("ViewLayout{view}"),
+            main,
+            &format!("CHECK_DEADLOCK FALSE\nVIEW {view}"),
+        )
+        .gives(answer)
+        .expect("VIEW compiles");
+        assert_eq!(
+            compiled.lir().meta.words,
+            base.lir().meta.words,
+            "{view}: VIEW must not add state layout words"
+        );
+    }
 }

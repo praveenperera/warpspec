@@ -20,9 +20,12 @@ use super::super::stop::{LR, bug, carry};
 use super::super::symmetry;
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
-use super::{Ctx, Ending, Lowering, u64v};
+use super::{Course, Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
-use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
+use crate::pipeline::core_ir::{
+    Action, CoreExpr, CoreVal, Def, Generated, Judge, MANY, Stmt, TempId,
+};
+use crate::pipeline::schema::ROW_SITE;
 use crate::pipeline::types::Sort;
 
 /// A slot has exactly one consumer. Measurement always has a meter,
@@ -174,6 +177,77 @@ pub(super) type Then<'k, 'm> =
 impl<'m> Ctx<'m> {
     /// Lowers the action region `a`
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
+        let Role::Slot(Delivery::Build(cursor)) = &self.role else {
+            return self.whole_action(b, a);
+        };
+        if !self.interns_successor(a) {
+            return self.whole_action(b, a);
+        }
+        // a build walks from the start of its row, and only the successor it is for is kept
+        let (at, want) = (cursor.at.clone(), cursor.want.get());
+        let passed = at.get().lt(want)?;
+        let (past, mut here) = (self.clone(), self.clone());
+        carry(|k| {
+            b.if_else(
+                passed,
+                |b| {
+                    k.hold(past.charge(b, true, TypedVal::lit(1u64)))?;
+                    b.assign_local(&at, at.get().wrapping_add(u64v(1))?)
+                },
+                |b| k.hold(here.whole_action(b, a)),
+            )
+        })
+    }
+
+    /// Whether `a` does nothing but make one successor whose values are interned. No step of it
+    /// is one TLC can fail at: only the encoding or the arena can stop there
+    fn interns_successor(&self, a: &Action) -> bool {
+        let mut interned = false;
+        let mut rest = a;
+        while let Action::Do(stmts, next) = rest {
+            for s in stmts {
+                let Stmt::Let {
+                    def: Def::Expr(expr),
+                    ..
+                } = s
+                else {
+                    return false;
+                };
+                match expr {
+                    CoreExpr::Convert { .. } => interned = true,
+                    CoreExpr::Val(_)
+                    | CoreExpr::ReadVar(_)
+                    | CoreExpr::MakeSeq(_)
+                    | CoreExpr::MakeRecord(_) => {}
+                    CoreExpr::ReadPrime(_)
+                    | CoreExpr::Unary(..)
+                    | CoreExpr::Binary(..)
+                    | CoreExpr::Select { .. }
+                    | CoreExpr::Set(_)
+                    | CoreExpr::First(_)
+                    | CoreExpr::Except { .. }
+                    | CoreExpr::Put { .. }
+                    | CoreExpr::Insert { .. }
+                    | CoreExpr::Arena { .. } => return false,
+                }
+            }
+            rest = next;
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep,
+        }) = rest
+        else {
+            return false;
+        };
+        interned
+            || (state.iter().zip(self.l.var_reps)).any(|(v, rep)| {
+                *rep == Rep::Handle
+                    && matches!(v, CoreVal::Dynamic(_, sort) if *sort != Sort::Dynamic)
+            })
+    }
+
+    fn whole_action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
             Action::Disabled => Ok(()),
             Action::Raise(site) => self.fail(b, Some(*site)),
@@ -221,8 +295,8 @@ impl<'m> Ctx<'m> {
                     None
                 };
                 match self.tagged_domain(b, plan, guard)? {
-                    Some(domain) => self.nest(b, &[domain], None, &step),
-                    None => self.plan(b, &plan.bounds, None, &step),
+                    Some(domain) => self.nest(b, &[domain], Course::Whole, &step),
+                    None => self.plan(b, &plan.bounds, Course::Whole, &step),
                 }
             }
             Action::Found => match &self.found {
@@ -274,6 +348,11 @@ impl<'m> Ctx<'m> {
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
         }
+        // every store below replaces only the bits of its part, so one copy of the whole state
+        // settles each variable that stays as it was
+        if self.l.parts.keeps_any(state) {
+            b.assign_local(t, self.state()?.get())?;
+        }
         for (i, ((v, field), rep)) in state
             .iter()
             .zip(self.l.fields)
@@ -311,7 +390,8 @@ impl<'m> Ctx<'m> {
     ) -> LR<()> {
         let val = self.operand_in(b, v, part.1)?;
         let x = b.let_val(&format!("x{}", at.0.index()), val)?;
-        let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_fail(b, fits, None);
+        let misfit =
+            |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_store(b, fits, at.0);
         (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
     }
 
@@ -335,8 +415,9 @@ impl<'m> Ctx<'m> {
         Ok(())
     }
 
-    /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
-    /// was, whose bits need no check, or with some entries replaced, which alone are checked
+    /// Writes what changed of variable `i` in the successor `t`, a copy of the state, where the
+    /// temporary `v` is that variable as it was, whose bits need no check, or with some entries
+    /// replaced, which alone are checked
     pub(super) fn updated(
         &self,
         b: &mut BlockBuilder<'_, '_>,
@@ -348,10 +429,7 @@ impl<'m> Ctx<'m> {
             Some(Part::Read {
                 var,
                 side: Side::Current,
-            }) if var.index() == i => {
-                self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
-                Ok(true)
-            }
+            }) if var.index() == i => Ok(true),
             Some(Part::Update {
                 var,
                 base,
@@ -361,7 +439,6 @@ impl<'m> Ctx<'m> {
                 if let Some((keys, _)) = self.l.vars().fixed(*var, key) {
                     // every preceding update in this chain replaced this same entry. Its
                     // RHS ran at the original statement, but only the final value must fit
-                    self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
                     self.selected(b, key, keys, |b, k| {
                         let Some(entry) = self.l.vars().entry(*var, k) else {
                             return bug("missing fixed entry");
@@ -374,7 +451,7 @@ impl<'m> Ctx<'m> {
                             };
                             let x = self.operand_in(b, value, cell.rep)?;
                             let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.guard_fail(b, fits, None)?;
+                            self.guard_store(b, fits, *var)?;
                             return cell.field.store(b, &t.place(), x, cell.rep, self.u());
                         }
                         self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
@@ -427,13 +504,11 @@ impl<'m> Ctx<'m> {
         if let Delivery::Measure(meter) = self.delivery()?.0 {
             return Ok(b.ret(meter.measured(Measurement::Full))?);
         }
-        self.fail_kind(
-            b,
-            FaultKind::new(
-                FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
-                FaultStage::Next,
-            ),
-        )
+        let kind = FaultKind::new(
+            FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
+            FaultStage::Next,
+        );
+        self.fail_at(b, kind, ROW_SITE)
     }
 
     pub(super) fn charge(

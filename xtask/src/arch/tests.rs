@@ -264,6 +264,22 @@ impl Fixture {
             pub fn read(p: &str) -> String { eprintln!("reading {p}"); fs::read_to_string(p).unwrap() }
             "#,
         );
+        f.write(
+            "crates/metal/src/runtime.rs",
+            "impl Gpu { pub fn compile_cached(&self) {} }\n",
+        );
+        f.write(
+            "crates/cuda/src/compile.rs",
+            "pub fn load(d: &Device) { d.load_module(); }\n",
+        );
+        f.write(
+            "crates/cuda/src/live.rs",
+            "pub fn open(d: &Device) { d.load_module(); }\n",
+        );
+        f.write(
+            "crates/cuda/src/driver/module.rs",
+            "impl Device { pub(crate) fn load_module(&self) {} }\n",
+        );
         f.write("crates/interp/src/load.rs", "mod modules;\nmod options;\n");
         f.write("crates/interp/src/load/options.rs", "pub struct Options;\n");
         f.write(
@@ -305,7 +321,7 @@ impl Fixture {
         );
         f.write(
             "src/runner/native.rs",
-            "pub fn search(r: &R) -> E { model_abi::claim_alone(r) }\n",
+            "pub fn search(r: &R) -> E { compiled::claim_alone(r) }\n",
         );
         f.write(
             "src/runner/jit.rs",
@@ -2414,6 +2430,8 @@ fn bystander(scope: Scope) -> &'static str {
         Scope::Crate("crates/interp") => "crates/interp/src/check.rs",
         Scope::Crate(".") => "src/interp.rs",
         Scope::Crate("xtask") => "xtask/src/bench.rs",
+        Scope::Crate("crates/cuda") => "crates/cuda/src/run.rs",
+        Scope::Crate("crates/metal") => "crates/metal/src/run.rs",
         Scope::Crate(other) => panic!("no bystander file in {other}"),
     }
 }
@@ -2522,7 +2540,7 @@ fn single_owner_cases_the_assessment_names_fail() {
         (
             "cpu-claim-search",
             "src/dispatch.rs",
-            "pub fn s(r: &R) -> E { warpspec_host::model_abi::claim_alone(r) }",
+            "pub fn s(r: &R) -> E { warpspec_host::compiled::claim_alone(r) }",
         ),
         (
             "cpu-successors",
@@ -3080,6 +3098,12 @@ fn pre_refactor_checkout_breaks_the_expected_rules() {
         },
         RuleKind::SingleOwner { job: "print-order" },
         RuleKind::SingleOwner { job: "host-access" },
+        RuleKind::SingleOwner {
+            job: "metal-kernel-load",
+        },
+        RuleKind::SingleOwner {
+            job: "cuda-kernel-load",
+        },
         RuleKind::SingleOwner {
             job: "active-level",
         },

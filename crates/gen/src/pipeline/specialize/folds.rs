@@ -72,9 +72,11 @@ impl Captured {
             Source::MemberOf(set) if is_closed(set.expr) => {
                 Self::MemberOf(set.expr.id(), slot.idx, v.value)
             }
-            Source::MemberOf(_) | Source::Unknown | Source::Startup | Source::PartOf(..) => {
-                Self::Bound(frame.id()?, slot.idx)
-            }
+            Source::MemberOf(_)
+            | Source::ValueOf(_)
+            | Source::Unknown
+            | Source::Startup
+            | Source::PartOf(..) => Self::Bound(frame.id()?, slot.idx),
         })
     }
 }
@@ -180,7 +182,7 @@ fn is_scalar(v: &CoreVal) -> bool {
     match v {
         CoreVal::Static(v) => match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,
-            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
+            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
         },
         CoreVal::Dynamic(_, sort) => match sort {
             Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Symbol => true,
@@ -198,7 +200,7 @@ fn is_scalar(v: &CoreVal) -> bool {
 
 /// The slots `e` reads past the `depth` frames opened around it, as the frames outside them
 /// number them
-fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
+pub(super) fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
     let mut read = |slot: &LocalSlot| {
         if let Some(outside) = slot.depth.checked_sub(depth) {
             let slot = LocalSlot {
@@ -249,6 +251,13 @@ fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
         }
         _ => e.each_child(&mut |child| free_slots(child, depth, out)),
     }
+}
+
+/// Whether `e` reads `slot`, as the frames around it number the slots
+pub(super) fn reads_slot(e: &Expr, slot: LocalSlot) -> bool {
+    let mut slots = Vec::new();
+    free_slots(e, 0, &mut slots);
+    slots.contains(&slot)
 }
 
 fn is_closed(e: &Expr) -> bool {

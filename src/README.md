@@ -62,7 +62,8 @@ A compiler that declines the spec leaves one more choice, `AfterDecline`. `FallB
 gives the interpreter the search. `Stop` ends the check. `CheckInitialOnly` is for
 checks that may not use the interpreter to search: it still checks the initial states
 where the decline leaves their verdict open, such as an invariant that builds a set
-past `--max-set-size`. A failure there is the answer. The report leaves `cpu_backend`
+past `--max-set-size`. A forced backend whose run trapped as unsupported or unsettled
+before it expanded a state gets the same check. A failure there is the answer. The report leaves `cpu_backend`
 null, since no search ran, and a note says the interpreter checked the initial states.
 
 `--gpu` and `--build-only` never reach the interpreter either. Each hand-over holds a

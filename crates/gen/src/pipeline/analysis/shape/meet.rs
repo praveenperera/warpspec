@@ -60,10 +60,12 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 Shape::Fun {
                     keys: ka,
                     range: ra,
+                    own: oa,
                 },
                 Shape::Fun {
                     keys: kb,
                     range: rb,
+                    own: ob,
                 },
             ) => {
                 if ka != kb && (ka.len() != kb.len() || !ka.iter().all(|k| kb.contains(k))) {
@@ -73,7 +75,15 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 if range == Self::BOTTOM && !ka.is_empty() {
                     return Self::BOTTOM;
                 }
-                self.add(Shape::Fun { keys: ka, range })
+                let own = match ka == kb {
+                    true => self.paired((ra, oa), (rb, ob), Self::meet),
+                    false => None,
+                };
+                if own.as_ref().is_some_and(|own| own.contains(&Self::BOTTOM)) {
+                    return Self::BOTTOM;
+                }
+                let met = self.ranged(ka, range, own);
+                self.add(met)
             }
             (
                 Shape::Map {
@@ -97,6 +107,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 Shape::Fun {
                     keys: ka,
                     range: ra,
+                    own,
                 },
                 Shape::Map {
                     keys: kb,
@@ -111,6 +122,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 Shape::Fun {
                     keys: ka,
                     range: ra,
+                    own,
                 },
             ) => {
                 if !ka.iter().all(|k| kb.contains(k)) {
@@ -120,7 +132,12 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 if range == Self::BOTTOM && !ka.is_empty() {
                     return Self::BOTTOM;
                 }
-                self.add(Shape::Fun { keys: ka, range })
+                let own = self.paired((ra, own), (rb, None), Self::meet);
+                if own.as_ref().is_some_and(|own| own.contains(&Self::BOTTOM)) {
+                    return Self::BOTTOM;
+                }
+                let met = self.ranged(ka, range, own);
+                self.add(met)
             }
             (Shape::Seq { elem: ea, len: la }, Shape::Seq { elem: eb, len: lb }) => {
                 let elem = self.meet(ea, eb);

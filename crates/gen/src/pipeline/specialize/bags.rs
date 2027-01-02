@@ -60,6 +60,7 @@ impl<'a> Spec<'a> {
                     "bag arithmetic with incomparable keys",
                 );
             };
+            let models = self.op(self.tree.set(models.to_vec()), id)?;
             for domain in [&l, &r] {
                 let safe = self.on_arena_or_trap(
                     ArenaOp::SubsetEq,

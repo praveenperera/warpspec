@@ -1,0 +1,3 @@
+# The answers of the previous release that are lost today. `cargo xtask verify kept-answers
+# open-losses` writes this file from the evidence of `check`. It may only shrink: a pull request
+# adds no entry, and an entry whose answer is back must go. A release accepts none

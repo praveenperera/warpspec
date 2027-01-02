@@ -31,6 +31,9 @@
 //! loses its states where A is enabled and the rest is decomposed again
 
 use warpspec_abi::check_order::PrunedCheck;
+use warpspec_abi::kernel::{
+    MAX_PROBE, NEED_ACCEPT, NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN,
+};
 
 /// Relaxed atomic operations on raw pointers
 pub trait At {
@@ -51,21 +54,9 @@ pub trait At {
     unsafe fn cas64(p: *mut u64, old: u64, new: u64) -> u64;
 }
 
-/// A state broke an invariant
-pub const ERR_INVARIANT: u64 = 1;
-/// A value left the range its encoding holds, or a slot cut a sequence short
-pub const ERR_ENCODING: u64 = 4;
-/// The fingerprint table filled up
-pub const ERR_TABLE_FULL: u64 = 8;
-/// A state has no successor and deadlock is checked
-pub const ERR_DEADLOCK: u64 = 16;
-/// More states than the state buffer holds
-pub const ERR_STATES_FULL: u64 = 64;
-/// More edges than the edge buffers hold
-pub const ERR_EDGES_FULL: u64 = 128;
-
-/// A probe sequence this long means the table is effectively full
-const MAX_PROBE: u32 = 1 << 16;
+pub use warpspec_abi::kernel::{
+    ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING, ERR_INVARIANT, ERR_STATES_FULL, ERR_TABLE_FULL,
+};
 /// Marks an edge reference that is already a state id rather than a table slot
 const ID_REF: u64 = 1 << 63;
 
@@ -135,22 +126,22 @@ pub enum Need {
 impl Need {
     pub const fn code(self) -> u64 {
         let (kind, x) = match self {
-            Need::Accept(i) => (0, i),
-            Need::Disabled(j) => (1, j),
-            Need::Taken(j) => (2, j),
-            Need::AnyEdge => (3, 0),
-            Need::Cell(v) => (4, v),
+            Need::Accept(i) => (NEED_ACCEPT, i),
+            Need::Disabled(j) => (NEED_DISABLED, j),
+            Need::Taken(j) => (NEED_TAKEN, j),
+            Need::AnyEdge => (NEED_ANY_EDGE, 0),
+            Need::Cell(v) => (NEED_CELL, v),
         };
-        (kind << 32) | x as u64
+        ((kind as u64) << 32) | x as u64| x as u64
     }
 
     pub const fn of(code: u64) -> Need {
         let x = code as u32;
-        match code >> 32 {
-            0 => Need::Accept(x),
-            1 => Need::Disabled(x),
-            2 => Need::Taken(x),
-            3 => Need::AnyEdge,
+        match (code >> 32) as u32 {
+            NEED_ACCEPT => Need::Accept(x),
+            NEED_DISABLED => Need::Disabled(x),
+            NEED_TAKEN => Need::Taken(x),
+            NEED_ANY_EDGE => Need::AnyEdge,
             _ => Need::Cell(x),
         }
     }

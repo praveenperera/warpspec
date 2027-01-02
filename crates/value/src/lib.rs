@@ -2,13 +2,13 @@
 //! `warpspec-intern` (and so every runner) and the boundary from TLC's object model share
 //!
 //! A canonical value is an immutable mathematical value in one normalized form, built only
-//! through checked constructors, so a value proves its own representation valid and a
-//! comparison proves its operands interchangeable. This crate has no dependencies.
+//! through checked constructors, so a value proves its own representation valid. This crate
+//! has no dependencies.
 //!
 //! - [`canon`]: canonical values in any [`canon::Store`], their sorts ([`canon::Sort`]), the
 //!   checked collections every compound value is built from ([`canon::CheckedSet`],
-//!   [`canon::CheckedGraph`], [`canon::CheckedFields`]), comparison of proven-comparable
-//!   operands ([`canon::ComparablePair`]), TLC's operators and printing, and owned values
+//!   [`canon::CheckedGraph`], [`canon::CheckedFields`]), the one comparison of two values as
+//!   TLC makes it ([`canon::compare`]), TLC's operators and printing, and owned values
 //!   ([`canon::CanonValue`]) over an immutable table of ranked names ([`canon::NameTable`])
 //! - [`error`]: evaluation fault taxonomy (`Fault`), its typed TLC exception classes
 //!   (`FaultClass`, `TlcException`), and the split of a failure by who owns the answer

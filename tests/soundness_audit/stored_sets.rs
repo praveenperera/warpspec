@@ -100,14 +100,9 @@ Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
         ),
     ];
     for (name, body) in cases {
-        check_all_modes_declined(
-            dir.path(),
-            name,
-            &module(name, body),
-            CFG,
-            MIXED,
-            Answer::passed((2, 2, 2)),
-        );
+        check_every_mode(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_answer(at, code, v, &Answer::passed((2, 2, 2)));
+        });
     }
 }
 
@@ -148,7 +143,9 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
             json!({"v": "1", "f": "{{2}}"}),
         ];
         let want = Answer::violated("Inv", (2, 2, 2), &trace);
-        check_all_modes_declined(dir.path(), name, &tla, cfg, MIXED, want);
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_answer(at, code, v, &want);
+        });
     }
 }
 
@@ -173,11 +170,13 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
     ] {
         let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
         let want = Answer::passed(want);
-        let v = check_all_modes_declined(dir.path(), name, &tla, &cfg, MIXED, want);
-        assert!(
-            !v["notes"].to_string().contains("held as handles"),
-            "{name}: {v}"
-        );
+        check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
+            assert_answer(at, code, v, &want);
+            assert!(
+                !v["notes"].to_string().contains("held as handles"),
+                "{at}: {v}"
+            );
+        });
     }
 }
 
@@ -923,18 +922,28 @@ fn a_listed_write_joins_the_lazy_set_it_replaces() {
         json!({"v": "0", "f": "[a |-> {{}}]"}),
         json!({"v": "1", "f": "[a |-> {{2}}]"}),
     ];
-    check_all_modes_declined(
+    let violated = Answer::violated("Inv", (2, 2, 2), &trace);
+    check_every_mode(
         dir.path(),
         name,
         &module(name, &body),
         CFG,
-        MIXED,
-        Answer::violated("Inv", (2, 2, 2), &trace),
+        |at, code, v| {
+            assert_answer(at, code, v, &violated);
+        },
     );
     let name = "NestedListedOverDiffHolds";
     let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\in f.a ELSE TRUE");
     let passed = Answer::passed((2, 2, 2));
-    check_all_modes_declined(dir.path(), name, &module(name, &body), CFG, MIXED, passed);
+    check_every_mode(
+        dir.path(),
+        name,
+        &module(name, &body),
+        CFG,
+        |at, code, v| {
+            assert_answer(at, code, v, &passed);
+        },
+    );
     let name = "NestedListedOverSubset";
     let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
@@ -951,13 +960,11 @@ Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
        /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
-    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        if !tier0_on(at) {
-            return assert_declined(at, code, v, MIXED);
-        }
-        // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
-        // 3 generated
-        let trace = ["0", "1"].map(|v| json!({"v": v, "f": "[a |-> {<<3>>}]"}));
-        assert_answer(at, code, v, &Answer::violated("Inv", (3, 3, 2), &trace));
+    // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of 3
+    // generated
+    let trace = ["0", "1"].map(|v| json!({"v": v, "f": "[a |-> {<<3>>}]"}));
+    let violated = Answer::violated("Inv", (3, 3, 2), &trace);
+    check_every_mode(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_answer(at, code, v, &violated);
     });
 }

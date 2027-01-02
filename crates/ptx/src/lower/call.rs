@@ -3,7 +3,7 @@
 use warpspec_lir::analysis::CallMode;
 use warpspec_lir::ir::{Arg, Expr, Func, Pass, SinkCall, TraceEvent};
 
-use crate::isa::{Class, Reg};
+use crate::isa::{Class, Cmp, It, Reg};
 use crate::lower::place::Loc;
 use crate::lower::sink::{Output, TraceArgs};
 use crate::lower::value::{Val, pack, unpack, word_count};
@@ -68,7 +68,10 @@ impl<'m> Tr<'_, 'm> {
             let name = self.data.register(f);
             let rets = self
                 .b
-                .call_n(&name, &vec![Class::B64; word_count(&f.ret)], words);
+                .call_n(&name, &vec![Class::B64; word_count(&f.ret) + 1], words);
+            let trapped = rets[rets.len() - 1];
+            let trapped = self.b.setp(Cmp::Ne, It::U64, trapped, 0);
+            self.b.branch(trapped, true, self.trap);
             return unpack(self.b, &f.ret, &mut rets.into_iter());
         }
         let ret = self.b.label();

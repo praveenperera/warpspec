@@ -1,0 +1,269 @@
+{
+  "case": {
+    "id": "StopNextErrSymViewLive",
+    "spec": "results/kept-answers/specs/stops/Stops.tla",
+    "cfg": "StopNextErrSymViewLive"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "StopNextErrSymViewLive.cfg": "9d2af93f1d214bbbd1aa3bc5535b9eb210c7048abbf6c82055f896149b9dbba2",
+    "Stops.tla": "302bb72f2eaf61c0faddbef61cea9228aca97d45fa1c1122e875aa3b8f5f17a9"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 22,
+          "distinct": 7,
+          "depth": 4
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "k": "0",
+            "n": "0",
+            "x": "a"
+          },
+          {
+            "k": "0",
+            "n": "1",
+            "x": "a"
+          },
+          {
+            "k": "0",
+            "n": "2",
+            "x": "a"
+          },
+          {
+            "k": "0",
+            "n": "3",
+            "x": "a"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 22,
+          "distinct": 7,
+          "depth": 4
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "k": "0",
+            "n": "0",
+            "x": "a"
+          },
+          {
+            "k": "0",
+            "n": "1",
+            "x": "a"
+          },
+          {
+            "k": "0",
+            "n": "2",
+            "x": "a"
+          },
+          {
+            "k": "0",
+            "n": "3",
+            "x": "a"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: liveness: temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --unsafe-symmetry-liveness to check TLC's VIEW+SYMMETRY graph, or --skip-liveness"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "VIEW View together with SYMMETRY Perms and temporal PROPERTIES is not supported in compiled mode"
+      }
+    }
+  }
+}

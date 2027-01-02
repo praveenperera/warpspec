@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 20, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 21, for C99 (crates/host/src/model_abi is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -36,9 +36,16 @@
  * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. Version 18
  * adds tlc_action_ids for trace recovery. Version 19 separates the runtime operations of Init
  * and Next from those of checks. Version 20 appends unanswered to ws_model_intern. Version 21
- * appends traced_ordered, the ordered trace walk the runner's claim search takes each build's
- * evidence from. A runner reads all twenty-one versions, but refuses an intern table from a
- * version before 20.
+ * appends traced_ordered, the ordered trace walk, which names the action behind each build.
+ *
+ * A runner reads versions 1 to 17, which releases had, and 21; no release had 18 to 20, so it
+ * refuses them. What an older table does not say stays unknown: a run that depends on it stops
+ * with the reason and gives no verdict. A table without `pruned`, whose CONSTRAINT or
+ * ACTION_CONSTRAINT prunes a state that invariants or properties would check, does not say
+ * whether those checks were made. A version 7 to 17 table with `intern` cannot say whether an
+ * error its code raised is TLC's or an arena operation left unanswered. Before version 3 nothing
+ * says which successors come before WS_SUCC_OVERFLOW, and before version 12 nothing says which
+ * initial states come before an effect of runtime.start or before an initial state that fails.
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -55,7 +62,10 @@
 #define WS_SUCC_OVERFLOW 2u    /* a value left the encoding or raised an error; stops the run, and
                                   names no slot: its trace names overflow_slot's action, if any */
 #define WS_SUCC_PRUNED 3u      /* version 5: a pruned successor failed a check TLC still makes; `state`
-                                  points at one word holding the code, and it is no successor */
+                                  points at one word holding the code, and it is no successor.
+                                  It comes right after its successor's WS_SUCC_CONSTRAINED, or after
+                                  a run of them, the last one's code first; without
+                                  traced_ordered, a run with one anywhere else gives no verdict */
 
 /* version 15: beside an evaluation error (2) in an overflow_fault or action_fault code: a standard module's
    operator raised it, such as \div by zero or Tail(<<>>), as TLC's EvalException with the
@@ -309,7 +319,8 @@ typedef struct {
     uint32_t (*overflow_slot)(void *ctx, const uint64_t *state);
     /* version 4: for a model that calls the checker's runtime, else NULL */
     const ws_model_runtime *runtime;
-    /* version 5: for a model that checks pruned states, else NULL */
+    /* version 5: for a model that checks pruned states, else NULL. Without it a run that prunes
+       a state some invariant or property would check gives no verdict */
     const ws_model_pruned *pruned;
     /* version 6, optional: the invariants_hold code of the invariant at the 1-based index k
        into invariant_names alone, 0 when it holds */
@@ -383,7 +394,8 @@ typedef struct {
     /* version 21, optional: the ordered walk over state, which emits every enabled build in the
        order successors makes them until emit returns nonzero; returns the copies it counted
        through the last build it emitted, saturating at UINT32_MAX. The runner checks each build
-       from inside emit. Without it the runner refuses the safety search */
+       from inside emit. Without it, or without tlc_action_ids, the runner walks successors, whose
+       events name no action, and names the action of a trace's steps by traced_successors */
     uint32_t (*traced_ordered)(void *ctx, const uint64_t *state, ws_emit_build emit, void *user);
 } ws_model_vtable;
 

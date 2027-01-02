@@ -76,6 +76,61 @@ fn a_key_of_mixed_kinds_raises_no_comparison_error() {
     }
 }
 
+/// A map of model values that takes a value from a tuple of several lengths changes the form it
+/// is held in, and back, at each step. A key the map lacks stays absent and no value moves
+///
+/// TLC: 24 distinct states, 37 generated, depth 6, no error; with the last invariant, its
+/// counterexample has 5 states
+#[test]
+fn a_map_keeps_its_keys_and_values_as_its_form_changes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str| {
+        format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+CONSTANTS NIL, x, y
+VARIABLES f, args
+Init == f = (<<1, 1>> :> NIL) /\ args = NIL
+Ask == /\ args = NIL /\ UNCHANGED f
+       /\ \/ \E v \in {{x, y}} : args' = <<1, v>>
+          \/ args' = <<1>>
+Put == /\ args # NIL /\ args' = NIL
+       /\ f' = IF args \in {{1}} \X {{x, y}}
+               THEN [f EXCEPT ![args[1], 1] = args[2]]
+               ELSE f @@ (<<2, 2>> :> NIL)
+Next == Ask \/ Put
+Inv == /\ <<1, 1>> \in DOMAIN f /\ f[1, 1] \in {{x, y, NIL}}
+       /\ <<2, 2>> \in DOMAIN f => f[2, 2] = NIL
+Apart == ~(<<2, 2>> \in DOMAIN f /\ f[1, 1] = y)
+===="
+        )
+    };
+    let cfg = "CONSTANTS NIL = NIL\n x = x\n y = y\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(
+        dir.path(),
+        "MapForm",
+        &spec("MapForm"),
+        &format!("{cfg}INVARIANT Inv\n"),
+        |at, code, v| assert_answer(at, code, v, &Answer::passed((24, 37, 6))),
+    );
+    check_all_modes(
+        dir.path(),
+        "MapFormApart",
+        &spec("MapFormApart"),
+        &format!("{cfg}INVARIANTS Inv Apart\n"),
+        |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            let states = trace(v);
+            assert_eq!(states.len(), 5, "{at}: {v}");
+            assert_eq!(
+                states[4],
+                json!({"args": "NIL", "f": [[[1, 1], "y"], [[2, 2], "NIL"]]}),
+                "{at}: {v}"
+            );
+        },
+    );
+}
+
 /// TLC builds `f @@ g` by comparing each key of g with f's keys, so a Boolean key meeting
 /// an integer one stops it (exit 75) on the first state that builds it, whether or not the
 /// result is applied, while a merge it never evaluates raises nothing

@@ -16,6 +16,7 @@ mod replaced;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod words;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -130,7 +131,7 @@ fn check(
         };
         let mut found = problems(&old, &now, &renamed);
         found.extend(tables::problems(&tables::at(root, was.sha)?, &tables));
-        found.retain(|problem| !replaced.excuses(problem));
+        found.retain(|problem| !replaced.excuses(problem, &old));
         println!(
             "{} tests in {} ({}), {} now, {} not kept",
             old.tests.len(),

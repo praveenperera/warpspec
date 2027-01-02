@@ -14,17 +14,47 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` use model ABI version 21, and versions 1 to 17 still load. Some answers hang on a fact an older library leaves out. The run then names the fact and gives no verdict, or leaves out the counts, where 0.4.0 answered. `warpspec check` on the spec itself gives the full answer. These are the cases:
+  - Before version 3, computing a successor fails. The library does not say which successors come first.
+  - Before version 12, a breadth-first search checks initial states and Init prints or writes registers. The library does not say which state each print follows. A simulation still answers.
+  - Before version 12, an initial state fails a check and the `CONSTRAINT` discards others. The library does not say which came first.
+  - A library without the `pruned` table discards a state that an invariant or property would check. Nothing says the check was made.
+  - Versions 7 to 17 with an `intern` table: the library's code raises an error. Nothing says the error is TLC's.
+  - Versions 5 to 17: the library reports the failure of a discarded successor apart from that successor. Nothing says which checks come before it.
+  - Before version 21, the model prints and a safety check fails. TLC prints again as it rebuilds the trace, and the library does not say what.
+  - Before version 21, the model prints and a `gen-cpu-dfid` check fails. The library does not say in which order TLC prints.
+  - Before version 21, a `gen-cpu-dfid` check fails and two actions have one name. The library does not say whether they are one action for TLC. The run leaves out the counts that depend on it, and gives no verdict where the verdict depends on it.
 
 ### Compiler and backends
 
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
+- On CUDA, generated code that fails while a kernel runs no longer ends the launch with a driver error. The search keeps what it did before the failure and stops with the reason, as on Metal.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
-- The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
+- Sets of more than 4,096 members that the compiler knows, such as `{k * k : k \in 1..100000}` or a filter over `1..3000000`, compile in `Init`, `Next` and invariants, with `--compact`, `--spill`, `--slots` and `--checkpoint` too. They are walked in TLC's order from a constant table instead of being written out member by member. A filter, `\cap` or `\` over a listed set tests every member before it uses one, as TLC does.
+- A definition that names another in both arms of an `IF` no longer stops the compiler with `unsettled` after about 14 levels.
+- The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,194,304 entries. Under an address-space limit (`ulimit -v`) it stops sooner, at one entry for each KiB of the limit. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
 - More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
-- The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
+- Every compiled backend, on a CPU or a GPU, runs models that store functions whose domain changes between states, such as bags that gain and lose messages, and functions on tuples. `SetToBag`, `BagToSet` and `EmptyBag` compile.
+- The CPU compilers store functions with a fixed domain of up to 4,096 keys. A function over a set that changes can have as many possible keys. Checks with `--cpu-backend jit`, `--compact` or `--spill` no longer stop at a function of more than 64 keys.
+- A compiled state packs each value into the first word with room for it, and gives each element of a fixed-length sequence or function its own width, where that makes the state smaller. `[i \in 1..2700 |-> i]` needed 540 words at one width for all and was refused.
+- A compiled set of integers from a closed range of up to 4,096 takes one bit for each integer where that is less than its members would take. A set or sequence of no known size gets room for the values Init gives. `x = 1..3000` needed 601 words and was refused.
+- A set of no known size that grows past 64 members during a compiled search is kept whole outside the state, and the search starts again. `x' = 1..(Cardinality(x) * 2 + 1)` had room for 64 members and stopped.
+- Sets, functions and sequences of more than 4,096 parts compile. `\E y \in 1..10000 : P`, `CHOOSE`, filters and functions over such a constant set run as one loop instead of code for each member.
+- A compiled sequence or interval whose length only the state tells, such as `[i \in 1..n |-> i]` or `1..n`, has room for the largest `n` the checker proves. It no longer stops at 64 or 256 elements.
+- A compiled `\E` or `\A` over a product or a record set walks its parts instead of building the set first. It no longer stops where the parts could together have more than 4,096 members.
+- A compiled `Cardinality` of an interval, a power set, a function set, a product or a record set multiplies the sizes of its parts, as TLC does, and lists no member. A test of each member, as in `{E \in SUBSET S : \A e \in E : P}`, narrows `S` before the compiler lists its subsets.
+- A compiled model looks a record with a sequence up in a set that holds records of more than one shape, whatever the sequence's length. Such a lookup was declined, or stopped the run with an unsupported construct.
+- Sequences, sets and functions with hundreds of slots compile in a fraction of the time and no longer pass the limit on a model's size. A loop over a table of their places reads and writes them.
+- Compiled models copy the variables an action leaves alone once per successor instead of one by one, and the JIT moves large values as bytes. Models with many variables or large sets generate less code and compile faster.
+- A sequence or set with room for many alike elements is checked and compared by loops, not by code for each slot.
+- The compiler knows how TLC holds a set chosen from a `SUBSET`, the elements `SelectSeq` keeps and the integers `Bitwise` operators give, so it no longer stops at membership tests and unions of them.
+- The compiler writes the work after an `IF` or `CASE` once where the branches assign the same variables, evaluates a definition once on a path that reads it again, and compiles the body of a long function on a fixed range or set of keys once for all of them. Recursion over data read from the state is unfolded as far as the data can go. Recursion on arguments known when the model is compiled, or on one of a few integers the state decides, is evaluated up to 4,096 calls deep. An operator that calls itself only as its last act runs as a loop of up to 1,048,576 calls. `LeastCircularSubstring`, `BufferedRandomAccessFile` and both `SDP_Verification` models compile within the limit.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
-- These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
+- These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, action composition (`\cdot`) without effects, in `ENABLED`, fairness, properties and action constraints too, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
+- A `\A` in an action walks its contexts in TLC's order where the set is known only at run time, such as one a variable holds. A false test no longer hides an error TLC meets first, and such a `\A` can assign variables.
+- Operators accept a value whose kind only the run decides. A function over `1..n` is a sequence to `Len`, `Head`, `Tail`, `SubSeq`, `Append`, `\o`, folds, `Seq(S)` and `\X`. A record can be read or updated at a key the state chooses, and a set of functions can range over a set the state chooses. An operand of the wrong kind gives TLC's error where TLC evaluates it, and an invariant that is no Boolean exits 75 or 76 as in TLC.
+- An action passed to another definition as an argument, or through the operator of an `INSTANCE`, compiles whatever it assigns.
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.
 - A `SYMMETRY` of more than 40,320 permutations, such as `Permutations(A) \cup Permutations(B)` over 6 and 5 model values, is checked on every engine, the interpreter included, and in every storage mode where no value of a state relates model values of two sets permuted apart. Otherwise the check stops with exit 1 and gives the number of permutations.
 - `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
@@ -32,11 +62,19 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
+- Set operations on a constant the cfg binds to a model value, such as `V \cup S`, `S \ V` and `{e \in V : P}`, compile. They stay unlisted as in TLC, so `a \in S \cup V` is TRUE, and listing one or asking it for a member exits 75.
+- A forced backend that stops on an operation it cannot follow before expanding a state has the interpreter check the initial states first, and reports a failure there.
+
+- The compiled CPU backends compare values of different kinds as TLC does. `{FALSE, 1}` or `{<<1>>, [a |-> 1]}` raises TLC's error where TLC sorts the set, and nowhere else: `{} = ({FALSE, x} \X {})` is TRUE and `x \in {x, FALSE}` finds `x`. `--cpu-backend jit`, `--compact` and `--spill` stopped on such specs.
+- A successor or a `VIEW` that holds a set TLC cannot sort stops the check with TLC's error and totals, also where the `VIEW` leaves the set out.
+- `EXCEPT` on a member of a set in the state compiles, as in `{[m EXCEPT !.seen = TRUE] : m \in msgs}`.
 
 ### Interpreter
 
+- The interpreter sorts the keys of a function as TLC does, so `TLCEval([k \in {<<0>>, [a |-> 0, b |-> 0]} |-> 5])` raises TLC's error.
 - Models with temporal properties share their search among the interpreter's workers, including the second search under `SYMMETRY`. Counts, errors, effects and traces are those of one worker.
 - Members of a lazy filter are tested one at a time as TLC's walk reaches them, so `Print`, `TLCSet` and errors in a predicate come in TLC's order. The check stops if a filter whose predicate has an effect is read again after it was listed.
+- `{e \in V : P}`, `\cup`, `\cap`, `\` and `UNION` over an operand that is no set stay unlisted until TLC lists them or asks for a member, and then exit 75.
 - `x \in {p \in S : P}` where `S` is itself a filter, `\`, `\cap` or `UNION` of listed sets runs `P` on every member, as TLC does. An error on another member no longer goes unreported.
 - The interpreter checks a parameterized `INSTANCE` of a module that declares variables, such as `I(y) == INSTANCE M WITH x <- y`, and computes `Any`.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
@@ -49,7 +87,14 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 - A cfg set with more entries than `-maxSetSize` allows, or a declared constant's cfg set whose members TLC cannot compare, exits 255 at startup, as in TLC. Repeats written in a cfg set or an `INSTANCE ... WITH` count toward the limit wherever TLC keeps them. The size error comes before any later cfg error and every error in the spec, including a syntax error.
 - With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict.
+- `UNCHANGED v` in the second action of a composition (`\cdot`) leaves `v` unassigned where the first did, as TLC does in Next.
 - `UNCHANGED` across substitutions, such as `UNCHANGED I!vars` with `I == INSTANCE L WITH v <- x`, follows TLC's evaluation order, inside `ENABLED` too.
+- An `ENABLED`, `WF` or `SF` stated in a module that a parameterized instance copies, such as `P(x)!CanGo` for `P(k) == INSTANCE D WITH c <- k, d <- k`, now gives TLC's answer. 0.4.0 refused it. It primes the module's own variables rather than the argument, through nested instances, operator arguments and `LET` operators too. The same holds for fairness a `SPECIFICATION` takes from an instance that substitutes its variables implicitly.
+- In an instantiated module, a fair action that passes the module's variables to an operator stating its own `ENABLED`, such as `SF_c(Two(c, d) /\ c' \in 0..1)` with `Two(v, w) == ENABLED (v' = 1 /\ w' = 2)`, is read in a step as TLC reads it. 0.4.0 could pass such a property, which TLC reports as violated.
+- A conjunct of the `SPECIFICATION` such as `~E` with `E == LET S == x' = 1 IN ~ENABLED S` exits 151, as in TLC, which cannot handle a conjunct whose `LET` defines an action. Where the `LET` defines a temporal formula, the conjunct no longer prunes initial states. 0.4.0 took both for initial predicates.
+- In an instantiated module, a guard of `Next` such as `LET S == c' = 1 /\ d' = 2 IN ENABLED S` now reads `S` as TLC does, priming the module's own variables. An invariant still reads the substituted ones, also as TLC does. 0.4.0 read both the same way and could miss or add states.
+- A `PROPERTY` that unfolds a parameterized instance's property to another definition, as `P(x)!T` with `T == U`, is checked and named as through an instance without parameters, also where the instance takes an operator that the definition reads in an `ENABLED`.
+- A violated `Always(P)` with `Always(F(_)) == [](F(x))` is reported as `Always`, as TLC names it. The interpreter reported the parameter, `F`.
 - `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state.
 - Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`.
 - An error raised while TLC builds a function, such as `[i \in {1, 2} |-> 1 \div 0]`, exits 75, and `<`, `<=`, `>` and `>=` on an operand that is no integer, such as `x < TRUE`, exit 255 on every backend.
