@@ -978,6 +978,54 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
     verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
+/// The predicate prints through an operator it calls. TLC 2026.11.28 tests each member after the
+/// rest of the step ran for the member before. The interpreter does not hold such a test back
+#[test]
+fn a_lazy_filter_prints_through_an_operator() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterCallsPrint",
+        &spec_tlc(
+            "FilterCallsPrint",
+            "x",
+            r#"Test(t) == PrintT(<<"test", t>>)
+Init == x = <<1,1>>
+Next == x = <<1,1>> /\ x' \in {t \in (1..2) \X (1..1) : Test(t)} /\ PrintT(<<"rest", x'>>)"#,
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in crate::gen_error_class::EVERY_BACKEND {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        if backend == "interp" {
+            assert_declined(
+                backend,
+                code,
+                &v,
+                Decline::Runner("PrintT in the predicate of a filter TLC keeps lazy"),
+            );
+            continue;
+        }
+        assert_answer(backend, code, &v, &Answer::passed((3, 2, 2)));
+        let lines = v["prints"]
+            .as_array()
+            .expect("prints")
+            .iter()
+            .map(|line| line.as_str().expect("a line"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                r#"<<"test", <<1, 1>>>>"#,
+                r#"<<"rest", <<1, 1>>>>"#,
+                r#"<<"test", <<2, 1>>>>"#,
+                r#"<<"rest", <<2, 1>>>>"#,
+            ],
+            "{backend}"
+        );
+    }
+}
+
 #[test]
 fn a_lazy_filter_stops_at_the_first_witness() {
     let dir = tempfile::tempdir().expect("a temp dir");
