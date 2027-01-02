@@ -409,23 +409,33 @@ impl Value {
         log.try_order(|| self.deep_normalize(b.with_mutable_order().with_order_log(log)))
     }
 
-    /// Render a normalized copy without publishing changes to the original function order
+    /// Renders the copy TLC prints, `deepCopy()` then `deepNormalize()`. A tuple, record or
+    /// function is a new object there, so its own order stays as it was. A set is the same
+    /// object, so what it holds stays normalized, for every holder
     pub fn with_print_copy<T>(
         &self,
         b: Budget<'_>,
         render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
     ) -> R<T> {
-        let log = OrderLog::default();
         let copy_b = if self.has_shared_mutable_order() {
-            b.with_order_log(&log)
+            b
         } else {
-            b.with_mutable_order().with_order_log(&log)
+            b.with_mutable_order()
         };
-        log.isolated(|| {
-            let copy = self.copy_for(CopyMode::Print, copy_b)?;
-            copy.deep_normalize(copy_b)?;
-            render(&copy, copy_b)
-        })
+        let copy = self.copy_for(CopyMode::Print, copy_b)?;
+        copy.deep_normalize(copy_b)?;
+        render(&copy, copy_b)
+    }
+
+    /// Compares through a normalized copy where TLC compares nothing, so every order the
+    /// copy or `compare` settles is undone
+    pub fn with_undone_copy<T>(
+        &self,
+        b: Budget<'_>,
+        compare: impl FnOnce(&Self, Budget<'_>) -> R<T>,
+    ) -> R<T> {
+        let log = OrderLog::default();
+        log.isolated(|| self.with_print_copy(b.with_order_log(&log), compare))
     }
 
     /// Read stored entries without publishing the conversion to the search.

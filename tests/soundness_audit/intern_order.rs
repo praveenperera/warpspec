@@ -1224,6 +1224,49 @@ fn a_result_record_beside_a_sorted_one_is_refused() {
     }
 }
 
+/// `Print` and `PrintT` print `deepCopy()` of the value after `deepNormalize()`.
+/// `SetEnumValue.deepCopy` gives the set itself, so the print sorts the records it holds for
+/// good, while a tuple's record is copied first. TLC 2026.11.28 (`-workers 1`)
+#[test]
+fn a_printed_set_leaves_its_records_sorted() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let show = "PrintT(ToString(r))";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let written = r#""[aa |-> 1, cc |-> 2]""#;
+    let sorted = r#""[cc |-> 2, aa |-> 1]""#;
+    let plain = "[cc |-> 2, aa |-> 1]";
+    let (tuple, set) = (format!("<<{plain}>>"), format!("{{{plain}}}"));
+    let body = format!(
+        "LET r == [aa |-> i, cc |-> 2] IN PrintT(<<r>>) /\\ {show} /\\ PrintT({{r}}) /\\ {show}"
+    );
+    for (name, assume, inv) in [
+        ("PrintsSetAtStart", body.as_str(), "TRUE"),
+        ("PrintsSetInState", "TRUE", body.as_str()),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC
+Seed == [cc |-> 0, aa |-> 0]
+ASSUME \\A i \\in {{1}} : {assume}
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \\A i \\in {{x + 1}} : {inv}
+====
+"
+        );
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if forced_run(at) && name == "PrintsSetInState" {
+                Decline::Effects.assert(at, code, v);
+                return;
+            }
+            assert_eq!(code, Some(0), "{at}: {v}");
+            let want = [tuple.as_str(), written, &set, sorted];
+            assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
+        });
+    }
+}
+
 /// `TLCEval` converts a record with `toFcnRcd()`, which sorts the record itself, so one whose
 /// argument reads a bound name prints in TLC's order of the fields from then on, as one that
 /// TLC computes once does. TLC 2026.11.28 (`-workers 1`)

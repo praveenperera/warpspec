@@ -79,9 +79,10 @@ Use one interner and evaluation budget for all values in a check.
 Use `Value::normalize_constant` before caching a definition. If a nested
 comparison fails, this restores the order of all entries already visited.
 
-Use `Value::with_print_copy` to print or compare a normalized copy. Comparisons
-can change the order seen inside the call, and the caller sees the original
-order when it ends: `OrderLog::isolated` in `src/order.rs` undoes each
+Use `Value::with_print_copy` to print as TLC does. TLC copies a tuple, record or
+function, whose own order stays as it was, and prints a set as it is, which
+leaves what the set holds normalized. Use `Value::with_undone_copy` for a
+comparison TLC does not make: `OrderLog::isolated` in `src/order.rs` undoes each
 normalization made inside. An `EXCEPT` update takes `Order::copied`, the current
 order with a normalization state of its own.
 
