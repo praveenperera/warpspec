@@ -201,6 +201,17 @@ impl<'p> Machine<'p> {
     /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
+        if let Some((tlc_args, tenv)) = self.unwrap_tlc_get(e, env, cx)? {
+            let key = self.tlc_get_key(tlc_args, &tenv, cx)?;
+            if let Value::Str(s) = &key
+                && s.as_str() == "config"
+            {
+                return self.config_domain();
+            }
+            self.admit_tlc_get(&key)?;
+            let v = self.tlc_get(key, cx)?;
+            return v.domain(self.budget());
+        }
         let mode = if self.lazy.keep.get() {
             FunctionTarget::KeepLazy
         } else {

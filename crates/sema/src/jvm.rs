@@ -119,6 +119,11 @@ impl JvmProperties {
         self.given.get(name).map(String::as_str)
     }
 
+    /// Which default property profile applies (`Native` vs `Java`)
+    pub fn profile(&self) -> JvmProfile {
+        self.profile
+    }
+
     /// The properties in name order
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))

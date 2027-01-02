@@ -236,6 +236,25 @@ pub enum StateAdmission {
     RandomWalk,
 }
 
+/// Which random-walk mode TLC runs under (`-simulate` vs `-generate`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WalkKind {
+    Simulate,
+    Generate,
+}
+
+/// Random-walk settings that `TLCGet("config")` exposes during simulation or generation
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WalkOptions {
+    pub kind: WalkKind,
+    /// TLC's `-simulate num` multiplied by workers (signed total narrowed to `i32` on read)
+    pub traces: i64,
+    /// TLC's `-depth` bound (`>= i32::MAX` reported as `-1`)
+    pub depth: u64,
+    /// Simulation seed (`-seed N` when given, or the run's chosen seed)
+    pub seed: Option<u64>,
+}
+
 /// The checker options the run was loaded with, as TLC's command line gives them
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckerOptions {
@@ -250,12 +269,14 @@ pub struct CheckerOptions {
     pub workers: u32,
     /// TLC's `-fp`, none where the run picks the polynomial
     pub fp: Option<u8>,
-    /// TLC's `-seed`
+    /// TLC's `-seed`, none where the run picks it at random
     pub seed: Option<u64>,
     /// Whether the check reports deadlocks
     pub check_deadlock: bool,
     /// TLC's `-maxSetSize`
     pub max_set_size: u64,
+    /// Random-walk parameters when checking under `--simulate` or `--generate`
+    pub walk: Option<WalkOptions>,
 }
 
 /// One immutable projection of a single startup. Only a shared view is exposed: even the

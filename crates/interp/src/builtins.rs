@@ -75,6 +75,11 @@ impl<'p> Machine<'p> {
         if let BuiltinId::Java(op) = bi {
             return self.java_call(op, args, env, cx, Taken::Whole);
         }
+        if bi == BuiltinId::TlcGet {
+            let key = self.tlc_get_key(args, env, cx)?;
+            self.admit_tlc_get(&key)?;
+            return self.tlc_get(key, cx);
+        }
         self.admit_builtin(bi, args, env, cx)?;
         let ev = |i: usize| self.eval(&args[i], env, cx);
         // TLC evaluates Java method arguments left to right before checking their types

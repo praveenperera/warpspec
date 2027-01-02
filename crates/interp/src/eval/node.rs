@@ -417,6 +417,37 @@ impl<'p> Machine<'p> {
             ExprKind::Except(f, ups) => self.eval_except(f, ups, env, cx),
             ExprKind::App(f, args) => {
                 let _lazy = self.enter_lazy();
+                if args.len() == 1
+                    && let Some((tlc_args, tenv)) = self.unwrap_tlc_get(f, env, cx)?
+                {
+                    let key = self.tlc_get_key(tlc_args, &tenv, cx)?;
+                    if let Value::Str(s) = &key
+                        && s.as_str() == "config"
+                    {
+                        if self.before_checker() {
+                            return Err(Fault::Method("TLCGet(config) was undefined.".into()));
+                        }
+                        let field_val = self.eval(&args[0], env, cx)?;
+                        return match field_val {
+                            Value::Str(field) => self.config_field(field.as_str()),
+                            other => Err(Fault::eval(format!(
+                                "Attempted to apply TLCGet(\"config\") to non-field key {other}"
+                            ))),
+                        };
+                    }
+                    self.admit_tlc_get(&key)?;
+                    let fv = self.tlc_get(key, cx)?;
+                    return match self.apply_callable(
+                        Callable::Val(fv, crate::diagnostic::ValueSource::Unknown),
+                        args,
+                        env,
+                        cx,
+                        None,
+                    )? {
+                        Callable::Val(v, _) => Ok(v),
+                        Callable::Lambda { .. } => unreachable!("result mode is None"),
+                    };
+                }
                 let target = self.eval_target(f, env, cx)?;
                 match self.apply_callable(target, args, env, cx, None)? {
                     Callable::Val(v, _) => Ok(v),
@@ -425,31 +456,45 @@ impl<'p> Machine<'p> {
             }
             ExprKind::Field(r, a) => {
                 let a = self.prog.atom(*a);
-                if let Some(key) = self.direct_tlc_get_key(r, env) {
-                    let direct = match key {
-                        "config" => Some(self.config_field(a.as_str())),
-                        "stats" if self.context().finalizer_slots().is_some() => {
-                            Some(self.stats_field(a.as_str()))
+                let rv = if let Some((tlc_args, tenv)) = self.unwrap_tlc_get(r, env, cx)? {
+                    let key = self.tlc_get_key(tlc_args, &tenv, cx)?;
+                    if let Value::Str(s) = &key {
+                        match s.as_str() {
+                            "config" => return self.config_field(a.as_str()),
+                            "stats" if self.context().finalizer_slots().is_some() => {
+                                if let Effects::Deferred(at) = self.effects() {
+                                    return Err(Fault::unsupported(format!(
+                                        "TlcGet in {}",
+                                        at.site()
+                                    )));
+                                }
+                                return self.stats_field(a.as_str());
+                            }
+                            "spec" => {
+                                if let Effects::Deferred(at) = self.effects() {
+                                    return Err(Fault::unsupported(format!(
+                                        "TlcGet in {}",
+                                        at.site()
+                                    )));
+                                }
+                                return self.spec_field(a.as_str());
+                            }
+                            _ => {}
                         }
-                        "spec" => Some(self.spec_field(a.as_str())),
-                        _ => None,
-                    };
-                    if let Some(res) = direct {
-                        if let Effects::Deferred(at) = self.effects() {
-                            return Err(Fault::unsupported(format!("TlcGet in {}", at.site())));
+                    }
+                    self.admit_tlc_get(&key)?;
+                    self.tlc_get(key, cx)?
+                } else {
+                    match &r.kind {
+                        // one field of a record the Java builds, whose order it then never shows
+                        ExprKind::Builtin(BuiltinId::Java(op), args)
+                            if op.gives_result_record()
+                                && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
+                        {
+                            self.java_call(*op, args, env, cx, crate::java::Taken::OneField)?
                         }
-                        return res;
+                        _ => self.eval(r, env, cx)?,
                     }
-                }
-                let rv = match &r.kind {
-                    // one field of a record the Java builds, whose order it then never shows
-                    ExprKind::Builtin(BuiltinId::Java(op), args)
-                        if op.gives_result_record()
-                            && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
-                    {
-                        self.java_call(*op, args, env, cx, crate::java::Taken::OneField)?
-                    }
-                    _ => self.eval(r, env, cx)?,
                 };
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
@@ -581,26 +626,24 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through nullary `LET`,
-    /// thunk, or argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
-    /// fields without materializing unmodeled fields like wall-clock duration
-    fn direct_tlc_get_key(&self, mut e: &'p Expr, env: &Env<'p>) -> Option<&'static str> {
+    /// Unwraps a direct `TLCGet(...)` expression through nullary `LET`, thunk, argument, or
+    /// non-recursive operator wrapper bindings so `TLCGet("config").mode`,
+    /// `TLCGet("con" \o "fig").mode`, `ReadMode(k) == TLCGet(k).mode`, `Read(k) == TLCGet(k)`,
+    /// and `LET s == TLCGet("stats") IN s.diameter` resolve fields without materializing the
+    /// whole unmodeled record
+    pub(crate) fn unwrap_tlc_get(
+        &self,
+        mut e: &'p Expr,
+        env: &Env<'p>,
+        _cx: &Ctx,
+    ) -> R<Option<(&'p [Expr], Env<'p>)>> {
         let mut cur = env.clone();
         for _ in 0..8 {
             match &e.kind {
                 ExprKind::Builtin(BuiltinId::TlcGet, args) => {
-                    if let [arg] = args.as_slice()
-                        && let Some(Value::Str(s)) = self.prog.literal_value(arg)
-                    {
-                        return match s.as_str() {
-                            "config" => Some("config"),
-                            "stats" => Some("stats"),
-                            "spec" => Some("spec"),
-                            _ => None,
-                        };
-                    }
-                    return None;
+                    return Ok(Some((args.as_slice(), cur)));
                 }
+                ExprKind::Label(inner) => e = inner,
                 ExprKind::Local(s) => {
                     let (b, frame) = lookup(&cur, *s);
                     match b {
@@ -612,13 +655,32 @@ impl<'p> Machine<'p> {
                             e = &d.body;
                             cur = Some(frame.clone());
                         }
-                        _ => return None,
+                        _ => return Ok(None),
                     }
                 }
-                _ => return None,
+                ExprKind::Let(defs, body) => {
+                    cur = let_frame(defs, &cur, LetFrom::Expression);
+                    e = body;
+                }
+                ExprKind::Call(op, args) => {
+                    let def = &self.prog.hir.ops[*op];
+                    if def.recursive
+                        || def.params.len() != args.len()
+                        || !expr_targets_tlc_get(&def.body, &self.prog.hir.ops, 4)
+                    {
+                        return Ok(None);
+                    }
+                    let bindings: Vec<Binding<'p>> = args
+                        .iter()
+                        .map(|a| Binding::Arg(a, cur.clone(), crate::eval::Memo::default()))
+                        .collect();
+                    cur = push(&None, bindings);
+                    e = &def.body;
+                }
+                _ => return Ok(None),
             }
         }
-        None
+        Ok(None)
     }
 
     /// TLC's evaluation error `m` at `e`, which it shows where `m` names an undefined identifier
@@ -641,5 +703,22 @@ impl<'p> Machine<'p> {
             Ok(false)
         })?;
         Ok(found)
+    }
+}
+
+fn expr_targets_tlc_get(
+    e: &Expr,
+    ops: &warpspec_sema::hir::Ops,
+    depth: usize,
+) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(BuiltinId::TlcGet, _) => true,
+        ExprKind::Label(inner) => expr_targets_tlc_get(inner, ops, depth),
+        ExprKind::Let(_, body) => expr_targets_tlc_get(body, ops, depth),
+        ExprKind::Call(op, _) if depth > 0 => {
+            let def = &ops[*op];
+            !def.recursive && expr_targets_tlc_get(&def.body, ops, depth - 1)
+        }
+        _ => false,
     }
 }

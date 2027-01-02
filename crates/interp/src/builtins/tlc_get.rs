@@ -4,9 +4,14 @@
 use std::fmt::{Debug, Display};
 
 use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
-use warpspec_sema::JvmPropertyError;
 use warpspec_sema::builtin::GetKey;
 use warpspec_sema::hir::Expr;
+use warpspec_sema::run_constants::{
+    RunConstantError, RunConstantKey, RunConstantValue, RunConstants, classify_tlc_get_key,
+};
+use warpspec_sema::startup::{
+    CheckerOptions, ExpansionPolicy, StateAdmission, WalkKind as SemaWalkKind, WalkOptions,
+};
 
 use crate::WalkKind;
 use crate::check::POSSIBLE_REGISTER;
@@ -52,14 +57,82 @@ fn without_totals(read: impl Display, role: FinalizerRole, why: impl Debug) -> F
 impl<'p> Machine<'p> {
     /// The key of a `TLCGet`. `EvaluatingValue` wraps the errors `Tool.eval` raises inside
     /// `TLCGetEval`, as it does not for `TLCSet`
-    pub(super) fn tlc_get_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    pub(crate) fn tlc_get_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         self.eval(&args[0], env, cx).map_err(Fault::wrapped)
+    }
+
+    pub(crate) fn admit_tlc_get(&self, key: &Value) -> R<()> {
+        if let Value::Str(s) = key
+            && classify_tlc_get_key(s.as_str()) == Some(RunConstantKey::JvmProperty)
+        {
+            return Ok(());
+        }
+        match self.effects() {
+            Effects::Run => Ok(()),
+            Effects::Deferred(Deferral::FixedRegisters)
+                if matches!(Register::of(key), Some(Register::Index(_))) =>
+            {
+                Ok(())
+            }
+            Effects::Deferred(Deferral::FixedRegisters) => Err(Fault::unsupported(
+                "TLCGet of a non-numeric key in compiled witness verification",
+            )),
+            Effects::Deferred(at) => Err(Fault::unsupported(format!("TlcGet in {}", at.site()))),
+        }
+    }
+
+    fn checker_options(&self) -> CheckerOptions {
+        CheckerOptions {
+            admission: if self.prog.simulate_mode {
+                StateAdmission::RandomWalk
+            } else {
+                StateAdmission::Fingerprint
+            },
+            expansion: if self.prog.continue_search.is_some() {
+                ExpansionPolicy::Continue
+            } else {
+                ExpansionPolicy::StopOnViolation
+            },
+            integers: self.prog.integers,
+            after_assigned: self.prog.after_assigned,
+            workers: self.prog.tlc_workers,
+            fp: self.prog.fp,
+            seed: self.prog.seed,
+            check_deadlock: self.prog.check_deadlock,
+            max_set_size: self.prog.max_set_size,
+            walk: self.search.walk.get().map(|w| WalkOptions {
+                kind: match w.kind {
+                    WalkKind::Simulate => SemaWalkKind::Simulate,
+                    WalkKind::Generate => SemaWalkKind::Generate,
+                },
+                traces: w.traces,
+                depth: w.depth,
+                seed: self.prog.simulation_seed,
+            }),
+        }
+    }
+
+    fn value_from_run_constant(&self, res: Result<RunConstantValue, RunConstantError>) -> R<Value> {
+        match res {
+            Ok(RunConstantValue::Bool(b)) => Ok(Value::Bool(b)),
+            Ok(RunConstantValue::Int(n)) => Ok(Value::Int(n)),
+            Ok(RunConstantValue::Str(s)) => Ok(Value::Str(self.prog.interner.atom(&s))),
+            Ok(RunConstantValue::StrSet(xs)) => {
+                let items: Vec<Value> = xs
+                    .into_iter()
+                    .map(|s| Value::Str(self.prog.interner.atom(&s)))
+                    .collect();
+                Value::set(items, self.budget(), false)
+            }
+            Err(RunConstantError::Eval(msg)) => Err(Fault::eval(msg)),
+            Err(RunConstantError::Unsupported(why)) => Err(Fault::unsupported(why)),
+        }
     }
 
     /// What `TLCGet(key)` reads. TLC raises both errors from its TLCGetEval override, which
     /// reach it as a runtime exception (exit 75 in Next) rather than a module EvalException: an
     /// argument that is no string or nonnegative integer, and a register never set
-    pub(super) fn tlc_get(&self, key: Value, cx: &Ctx) -> R<Value> {
+    pub(crate) fn tlc_get(&self, key: Value, cx: &Ctx) -> R<Value> {
         let counter = |n: u64, read: &dyn Display| {
             self.prog
                 .integers
@@ -67,6 +140,12 @@ impl<'p> Machine<'p> {
                 .map(Value::Int)
         };
         match key {
+            Value::Str(s) if classify_tlc_get_key(s.as_str()) == Some(RunConstantKey::JvmProperty) => {
+                let cfg = self.checker_options();
+                self.value_from_run_constant(
+                    RunConstants::new(&self.prog.jvm, &cfg).resolve_jvm_property(s.as_str()),
+                )
+            }
             // a partial witness cannot reconstruct counters or worker context
             ref key
                 if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
@@ -123,13 +202,6 @@ impl<'p> Machine<'p> {
                 match (s.as_str(), self.context().finalizer_slots()) {
                     ("all:named", Some((_, role))) => self.all_named(role),
                     _ => Err(Fault::unsupported(format!("TLCGet({})", Value::Str(s)))),
-                }
-            }
-            Value::Str(s) if s.as_str().starts_with("-D") => {
-                match self.prog.jvm.get_tlc(s.as_str()) {
-                    Ok(v) => Ok(Value::Str(self.prog.interner.atom(&v))),
-                    Err(JvmPropertyError::EmptyKey) => Err(Fault::eval("key can't be empty")),
-                    Err(JvmPropertyError::Unsupported(why)) => Err(Fault::unsupported(why)),
                 }
             }
             // DFIDModelChecker inherits AbstractChecker's counter sentinels, even in ASSUME
@@ -206,91 +278,37 @@ impl<'p> Machine<'p> {
 
     /// Whether TLC has yet to make its checker or simulator: SpecProcessor is still computing the
     /// constant definitions, or splitting a PROPERTY or Next
-    pub(super) fn before_checker(&self) -> bool {
+    pub(crate) fn before_checker(&self) -> bool {
         self.startup.at.get().is_some() || self.startup.splitting.get()
     }
 
-    /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
-    /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
-    /// command line gives them, as TLC picks them at random otherwise. TLC's installation
-    /// directory, any other field and the record as a whole are refused, as tier 0 does not
-    /// know every field's value
+    /// Field `name` of `TLCGet("config")`, read through the single run-constant owner
     pub(crate) fn config_field(&self, name: &str) -> R<Value> {
-        self.admit_run_record("config")?;
-        self.startup.observed_run_config.set(true);
-        let i = &self.prog.interner;
-        // TLC reports its seed and polynomial as the Java longs they are
-        let long = |v: i64| Value::Str(i.atom(&v.to_string()));
-        let unknown = |what: &str, option: &str| {
-            Fault::unsupported(format!(
-                "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
-            ))
-        };
-        if self.prog.simulate_mode {
-            match name {
-                "mode"
-                    if self
-                        .search
-                        .walk
-                        .get()
-                        .is_some_and(|w| w.kind == WalkKind::Generate) =>
-                {
-                    Ok(Value::Str(i.atom("generate")))
-                }
-                "mode" => Ok(Value::Str(i.atom("simulate"))),
-                "depth" if let Some(w) = self.search.walk.get() => {
-                    // TLC's Simulator reports Integer.MAX_VALUE (unbounded depth) as -1
-                    let depth = if w.depth >= i32::MAX as u64 {
-                        -1
-                    } else {
-                        narrow_stat_u64(w.depth)
-                    };
-                    Ok(Value::Int(depth))
-                }
-                "traces" if let Some(w) = self.search.walk.get() => {
-                    Ok(Value::Int(i64::from(w.traces as i32)))
-                }
-                "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-                "worker" => Ok(Value::Int(self.prog.tlc_workers.into())),
-                "seed" => self
-                    .prog
-                    .simulation_seed
-                    .map(|s| long(s as i64))
-                    .ok_or_else(|| unknown("seed", "-seed N")),
-                "sched" => Ok(Value::Str(i.atom("random"))),
-                // Simulator.<init> initializes aril = 0L before createConfig(), formatted as a
-                // StringValue
-                "aril" => Ok(long(0)),
-                "depth" | "traces" | "install" => Err(Fault::unsupported(format!(
-                    "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
-                ))),
-                _ => Err(no_field(name, "config")),
-            }
-        } else {
-            // TLC's AbstractChecker.createConfig() builds a 6-field record: mode, deadlock,
-            // worker, seed, fingerprint, install. Any other field (such as "sched") is absent
-            // in BFS mode and raises a nonexistent-field evaluation error.
-            match name {
-                "mode" => Ok(Value::Str(i.atom("bfs"))),
-                "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-                "worker" => Ok(Value::Int(self.prog.tlc_workers.into())),
-                "seed" => self
-                    .prog
-                    .seed
-                    .map(|s| long(s as i64))
-                    .ok_or_else(|| unknown("seed", "-seed N")),
-                "fingerprint" => self
-                    .prog
-                    .fp
-                    .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
-                    .map(|&p| long(p))
-                    .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
-                "install" => Err(Fault::unsupported(
-                    "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report",
-                )),
-                _ => Err(no_field(name, "config")),
-            }
+        if self.before_checker() {
+            return Err(undefined_get("config"));
         }
+        self.startup.observed_run_config.set(true);
+        let cfg = self.checker_options();
+        self.value_from_run_constant(
+            RunConstants::new(&self.prog.jvm, &cfg)
+                .resolve_config_field(name)
+                .map(|(_, v)| v),
+        )
+    }
+
+    /// `DOMAIN TLCGet("config")`, read through the single run-constant owner
+    pub(crate) fn config_domain(&self) -> R<Value> {
+        if self.before_checker() {
+            return Err(undefined_get("config"));
+        }
+        self.startup.observed_run_config.set(true);
+        let cfg = self.checker_options();
+        let fields = RunConstants::new(&self.prog.jvm, &cfg).config_domain();
+        let items: Vec<Value> = fields
+            .iter()
+            .map(|&name| Value::Str(self.prog.interner.atom(name)))
+            .collect();
+        Value::set(items, self.budget(), false)
     }
 
     /// Converts a list of [`SpecEntry`] items into TLC's set of records

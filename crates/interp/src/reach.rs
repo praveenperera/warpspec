@@ -106,10 +106,10 @@ pub(crate) fn roots_reach<'p>(
 
 /// Whether a search can observe the TLC runtime, including through a property.
 pub(crate) fn observes_runtime(m: &Machine<'_>) -> bool {
-    roots_reach(
+    warpspec_sema::run_constants::roots_observe_runtime(
+        &m.prog.hir.names,
         m.prog.hir.ops.defs(),
         searched_exprs(m),
-        |e| matches!(e.kind, ExprKind::Builtin(b, _) if b.impure()),
     )
 }
 
