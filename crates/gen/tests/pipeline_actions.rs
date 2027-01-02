@@ -260,9 +260,9 @@ Range == \A k \in {1,3} : [](x <= k)",
 
 #[test]
 fn unrepresentable_action_captures_decline_before_the_initial_solve() {
-    // solving Init would instead decline the register read as an unsupported effect
+    // solving Init would instead decline the random draw as an unsupported effect
     let snap = frozen(
-        r"Init == x = TLCGet(1)
+        r"Init == x = RandomElement({0, 1})
 Step(s) == x' = 0
 Next == Step(1) \/ Step(Nat)",
         "",
@@ -281,7 +281,7 @@ Next == Step(1) \/ Step(Nat)",
         );
     }
     let snap = frozen(
-        r"Init == x = TLCGet(1)
+        r"Init == x = RandomElement({0, 1})
 Inc(n) == n + 1
 Use(F(_)) == x' = F(0)
 Next == Use(Inc)",

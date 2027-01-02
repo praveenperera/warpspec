@@ -1013,13 +1013,8 @@ Changes == [][x' # x]_x",
     let cases = [
         ("InternLive", Answer::Compiles(End::Pass, (4, 5, 4))),
         (
-            // `Next` reads the level, which the compiled search does not keep
             "LiveInitPropOrder",
-            Answer::Declines(
-                End::PropertyViolated("First".into()),
-                (1, 1, 1),
-                Decline::Effect,
-            ),
+            Answer::Compiles(End::PropertyViolated("First".into()), (1, 1, 1)),
         ),
         (
             "LiveSquareOrder",
@@ -1728,7 +1723,7 @@ Init == x = 0
 Next == (x = 0 /\ SetViaLet(1) /\ x' = 1) \/ (x = 1 /\ x' = TLCGet(1))",
         "CHECK_DEADLOCK FALSE",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Effect);
+    .compiles(End::Pass, (2, 3, 2));
 }
 
 /// Negative divisors use floor division for `\div` and never form inverted spans for `%`
