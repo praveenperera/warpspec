@@ -1009,3 +1009,261 @@ Inv == x = 0 \/ IsFiniteSet(x = 1)"#,
         want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// An applied call gives the entry at the key alone, whatever returns the function: a
+    /// definition, one inside another, a LET operator, an operator argument or a lambda
+    applied_calls, agrees;
+    from_a_definition => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == [i \in s |-> 1 \div (1 - i)]
+Inv == F(d)[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    through_a_second_definition => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == [i \in s |-> 1 \div (1 - i)]
+G(s, t) == F(s \cup t)
+Inv == G(d, {0, 2})[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    from_a_let_operator => Case {
+        body: r#"VARIABLES v
+Init == v \in 0..1
+Next == UNCHANGED v
+Inv == LET H(s, k) == [i \in s |-> v \div (k - i)]
+           J(k) == H({0, 1}, k) IN J(1)[0] = v"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    from_an_operator_argument => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == [i \in s |-> 1 \div (1 - i)]
+Ap(G(_)) == G(d)[0]
+Inv == Ap(F) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    from_a_lambda_argument => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+Ap(G(_)) == G(d)[0]
+Inv == Ap(LAMBDA s : [i \in s |-> 1 \div (1 - i)]) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    handed_to_an_operator => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == [i \in s |-> 1 \div (1 - i)]
+H(g) == g[0]
+Inv == H(F(d)) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    at_the_entry_that_fails => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == [i \in s |-> 1 \div (1 - i)]
+Inv == F(d)[1] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"d":"{0}"}"#]),
+    },
+    outside_the_domain => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == [i \in s |-> 1 \div (1 - i)]
+Inv == F(d)[2] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"d":"{0}"}"#]),
+    },
+    at_a_computed_key => Case {
+        body: r#"VARIABLES s, i
+F(S) == [k \in S |-> 10 \div k]
+Init == s = {0, 1, 2} /\ i \in {1, 2}
+Next == UNCHANGED <<s, i>>
+Inv == F(s \cup {7})[i] = 10 \div i"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC chooses the arm of an applied IF or CASE before it reads the key, and the arm's function
+    /// stays unbuilt
+    applied_choices, agrees;
+    an_if => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+Inv == (IF 1 \in d THEN [i \in d |-> 1 \div (1 - i)] ELSE [i \in d |-> 1])[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    inside_a_definition => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == IF 1 \in s THEN [i \in s |-> 1 \div (1 - i)] ELSE [i \in s |-> 1]
+Inv == F(d)[1] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"d":"{0}"}"#]),
+    },
+    beside_a_tuple => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == IF 1 \in s THEN [i \in s |-> 1 \div (1 - i)] ELSE <<4, 5>>
+Inv == F(d)[IF 1 \in d THEN 0 ELSE 2] \in {1, 5}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    nested => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}, {0, 2}}
+Next == UNCHANGED d
+F(s) == IF 1 \in s THEN [i \in s |-> 1 \div (1 - i)] ELSE IF 2 \in s THEN [i \in s |-> 1 \div (2 - i)] ELSE [a |-> 5]
+Inv == F(d)[IF d = {0} THEN "a" ELSE 0] \in {1, 0, 5}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 6, 1)),
+    },
+    before_a_failing_key => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == IF 1 \in s THEN [i \in s |-> 1 \div (1 - i)] ELSE [i \in s |-> 1]
+Inv == F(d)[1 \div 0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[]),
+    },
+    named_by_let => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+Inv == LET g == IF 1 \in d THEN [i \in d |-> 1 \div (1 - i)] ELSE [i \in d |-> 1] IN g[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    a_case => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == CASE 1 \in s -> [i \in s |-> 1 \div (1 - i)] [] OTHER -> [i \in s |-> 1]
+Inv == F(d)[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    under_a_view => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+V == d
+F(s) == IF 1 \in s THEN [i \in s |-> 1 \div (1 - i)] ELSE [i \in s |-> 1]
+Inv == F(d)[0] = 1"#,
+        cfg: "VIEW V\nINVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    on_a_test_that_is_no_boolean => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == IF 5 THEN [i \in s |-> 1 \div (1 - i)] ELSE [i \in s |-> 1]
+Inv == F(d)[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"d":"{0}"}"#]),
+    },
+    of_functions_of_functions => Case {
+        body: r#"VARIABLES d
+Init == d \in {{0}, {0, 1}}
+Next == UNCHANGED d
+F(s) == IF 1 \in s THEN [i \in s |-> [j \in s |-> j \div (1 - i)]] ELSE [i \in s |-> [j \in s |-> 0]]
+Inv == F(d)[0][0] = 0"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC fails on an applied value that is no function before it reads the key
+    applied_non_functions, agrees;
+    a_model_value => Case {
+        body: r#"CONSTANT m
+VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+F(s) == IF s = 1 THEN m ELSE <<5>>
+Inv == F(d)[1] = 5"#,
+        cfg: "CONSTANT m = m\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    a_string => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+F(s) == IF s = 1 THEN "abc" ELSE <<5>>
+Inv == F(d)[1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    a_set => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+F(s) == IF s = 1 THEN {1, 2} ELSE <<5>>
+Inv == F(d)[1] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    before_a_failing_key => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d = 0 \/ d[1 \div 0] = 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    a_typed_model_value => Case {
+        body: r#"CONSTANT m_a
+VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d = 0 \/ m_a[d] = 5"#,
+        cfg: "CONSTANT m_a = m_a\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    in_an_assignment => Case {
+        body: "VARIABLES d
+Init == d = 1
+Next == d' = d[1]",
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"d":"1"}"#]),
+    },
+    in_a_guard => Case {
+        body: r#"VARIABLES d
+Init == d = 1
+Next == d[1] /\ d' = 2"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"d":"1"}"#]),
+    },
+    no_arm_of_a_case => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+F(s) == CASE s = 0 -> [i \in {0, 1} |-> 1 \div (1 - i)] [] s = 7 -> <<1>>
+Inv == F(d)[0] = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+}

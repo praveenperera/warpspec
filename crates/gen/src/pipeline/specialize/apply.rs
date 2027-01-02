@@ -75,6 +75,41 @@ impl<'a> Constructor<'a> {
     }
 }
 
+/// What an applied expression stands for while TLC holds it unbuilt
+pub(super) enum Receiver<'a> {
+    One(Constructor<'a>),
+    /// The arm of an `IF` or `CASE` that TLC takes
+    Chosen(Choice<'a>),
+    /// Any other expression, in the names it is written in, which TLC evaluates to a function
+    Other(&'a Expr, Env<'a>),
+}
+
+/// The arms of the `IF` or `CASE` written at `at`, tested in turn
+pub(super) struct Choice<'a> {
+    pub at: &'a Expr,
+    pub env: Env<'a>,
+    pub arms: Vec<(&'a Expr, Receiver<'a>)>,
+    /// What TLC takes where no test holds
+    pub rest: Option<Box<Receiver<'a>>>,
+}
+
+impl Receiver<'_> {
+    /// The same, which a name's first use evaluated and TLC keeps
+    fn kept(self) -> Self {
+        match self {
+            Self::One(c) => Self::One(Constructor { anew: false, ..c }),
+            Self::Chosen(c) => Self::Chosen(Choice {
+                arms: (c.arms.into_iter())
+                    .map(|(test, arm)| (test, arm.kept()))
+                    .collect(),
+                rest: c.rest.map(|rest| Box::new(rest.kept())),
+                ..c
+            }),
+            Self::Other(..) => self,
+        }
+    }
+}
+
 /// The one body an application enters
 pub(super) struct Entry<'a> {
     pub body: &'a Expr,
@@ -104,52 +139,65 @@ enum Argument {
 impl<'a> Spec<'a> {
     /// The constructor `f` stands for, where it is one TLC holds unbuilt
     pub(super) fn constructor(&mut self, f: &'a Expr, env: &Env<'a>) -> Option<Constructor<'a>> {
-        self.constructor_at(f, env, None, 32)
+        match self.receiver(f, env)? {
+            Receiver::One(c) => Some(c),
+            Receiver::Chosen(_) | Receiver::Other(..) => None,
+        }
     }
 
-    fn constructor_at(
+    /// What the applied `f` stands for, where TLC holds it unbuilt
+    pub(super) fn receiver(&mut self, f: &'a Expr, env: &Env<'a>) -> Option<Receiver<'a>> {
+        self.receiver_at(f, env, None, 32)
+    }
+
+    fn receiver_at(
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
         plan: Option<RecursionPlan>,
         depth: u32,
-    ) -> Option<Constructor<'a>> {
+    ) -> Option<Receiver<'a>> {
         let next = depth.checked_sub(1)?;
         if let ExprKind::FuncCons(binds, body) = &f.kind {
-            return Some(Constructor {
+            return Some(Receiver::One(Constructor {
                 binds,
                 body,
                 env: env.clone(),
                 anew: true,
                 plan,
                 recursive: self.facts.recursion.recursive_function(f.id()),
-            });
+            }));
+        }
+        // the plan of a recursive definition bounds the calls of one body, not of an arm
+        if plan.is_none() && self.target == FunctionTarget::KeepLazy {
+            if let ExprKind::If(test, yes, no) = &f.kind {
+                return self.choice((f, vec![(&**test, &**yes)], Some(&**no)), env, next);
+            }
+            if let ExprKind::Case(arms, other) = &f.kind {
+                let tests = arms.iter().map(|(test, e)| (test, e)).collect();
+                return self.choice((f, tests, other.as_deref()), env, next);
+            }
         }
         if let ExprKind::Label(x) = &f.kind {
-            return self.constructor_at(x, env, plan, next);
+            return self.receiver_at(x, env, plan, next);
         }
         if let ExprKind::Let(g, body) = &f.kind {
             let inner = self.let_env(g, env);
-            return self.constructor_at(body, &inner, plan, next);
+            return self.receiver_at(body, &inner, plan, next);
         }
         if let ExprKind::Local(slot) = &f.kind {
             let shared = match lookup(env, *slot)? {
-                (Bound::Lazy(scoped), _) => {
-                    self.constructor_at(scoped.expr, &scoped.env, None, next)
-                }
+                (Bound::Lazy(scoped), _) => self.receiver_at(scoped.expr, &scoped.env, None, next),
                 (Bound::Let(def), at)
                     if def.params.is_empty() && !self.facts.effects.at(def.body.id()).any() =>
                 {
                     let plan = self.facts.recursion.local(def);
-                    self.constructor_at(&def.body, &at, plan, next)
+                    self.receiver_at(&def.body, &at, plan, next)
                 }
                 (Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
             }?;
             // TLC keeps what a name's first use evaluated
-            return Some(Constructor {
-                anew: false,
-                ..shared
-            });
+            return Some(shared.kept());
         }
         if let ExprKind::CallLocal(slot, args) = &f.kind {
             let callee = match lookup(env, *slot)? {
@@ -164,22 +212,49 @@ impl<'a> Spec<'a> {
                 || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
         {
             let def = &self.input.program.ops[*op];
-            let c = self.returned(&Callable::Global(*op), args, env, next)?;
             // TLC evaluates a constant once, at startup
-            let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
-            return Some(Constructor { anew, ..c });
+            let fresh = !args.is_empty() || (!def.constant && !def.startup_reads_state);
+            let made = self.returned(&Callable::Global(*op), args, env, next)?;
+            return Some(if fresh { made } else { made.kept() });
         }
         None
     }
 
-    /// The constructor that calling `callee` returns unbuilt
+    /// The `IF` or `CASE` at `at`, where TLC holds the function of an arm unbuilt
+    fn choice(
+        &mut self,
+        (at, tests, rest): (&'a Expr, Vec<(&'a Expr, &'a Expr)>, Option<&'a Expr>),
+        env: &Env<'a>,
+        depth: u32,
+    ) -> Option<Receiver<'a>> {
+        let mut unbuilt = false;
+        let mut arm = |e: &'a Expr| match self.receiver_at(e, env, None, depth) {
+            Some(receiver) => {
+                unbuilt = true;
+                receiver
+            }
+            None => Receiver::Other(e, env.clone()),
+        };
+        let arms = tests.into_iter().map(|(test, e)| (test, arm(e))).collect();
+        let rest = rest.map(|e| Box::new(arm(e)));
+        unbuilt.then(|| {
+            Receiver::Chosen(Choice {
+                at,
+                env: env.clone(),
+                arms,
+                rest,
+            })
+        })
+    }
+
+    /// What calling `callee` returns unbuilt
     fn returned(
         &mut self,
         callee: &Callable<'a>,
         args: &'a [Expr],
         env: &Env<'a>,
         depth: u32,
-    ) -> Option<Constructor<'a>> {
+    ) -> Option<Receiver<'a>> {
         let (effects, wraps) = match callee {
             Callable::Global(op) => {
                 let def = &self.input.program.ops[*op];
@@ -196,7 +271,7 @@ impl<'a> Spec<'a> {
         }
         let plan = self.recursion_plan(callee);
         let (body, outer) = self.call_frame(callee, args, env).ok()?;
-        self.constructor_at(body, &outer, plan, depth)
+        self.receiver_at(body, &outer, plan, depth)
     }
 
     /// The entry of `c` at `args`, written in `env`: TLC's domains first, then the key, then

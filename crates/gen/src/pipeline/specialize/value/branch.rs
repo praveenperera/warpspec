@@ -353,6 +353,15 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// TLC's error for the `CASE` at `e` with no test that holds
+    pub(super) fn no_case<T>(&mut self, e: &Expr) -> R<T> {
+        self.fail(
+            FaultCause::EvalError,
+            "Attempted to evaluate a CASE with no conditions true".into(),
+            Some(e.id()),
+        )
+    }
+
     pub(super) fn case(
         &mut self,
         arms: &'a [(Expr, Expr)],
@@ -365,11 +374,7 @@ impl<'a> Spec<'a> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
                 Some(o) => self.evaluated(o, env, st, d),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to evaluate a CASE with no conditions true".into(),
-                    Some(e.id()),
-                ),
+                None => self.no_case(e),
             };
         };
         let c = self.truth(p, env, st, "a CASE guard")?;

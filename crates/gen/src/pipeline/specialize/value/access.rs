@@ -5,7 +5,7 @@ use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Name};
 use warpspec_value::canon::{Node, OpError, ops};
 
-use super::super::apply::Constructor as Lambda;
+use super::super::apply::{Choice, Constructor as Lambda, Receiver};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Callable, Env};
 use super::super::operand::Reads;
@@ -68,16 +68,62 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let target = Entry::Value.function_target();
-        match self.with_target(target, |s| s.selected_constructor(f, env, st))? {
-            Some(c) => {
-                let entry = self.entry(c, target, args, env, st, id)?;
-                self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
+        let receiver = self.with_target(target, |s| Ok(s.receiver(f, env)))?;
+        let receiver = receiver.unwrap_or_else(|| Receiver::Other(f, env.clone()));
+        self.received(receiver, args, env, st, d, id)
+    }
+
+    fn received(
+        &mut self,
+        f: Receiver<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let target = Entry::Value.function_target();
+        let constructor = match f {
+            Receiver::One(c) => c,
+            Receiver::Chosen(c) => return self.chosen(c, args, env, st, d, id),
+            Receiver::Other(f, outer) => {
+                match self.with_target(target, |s| s.selected_constructor(f, &outer, st))? {
+                    Some(c) => c,
+                    None => {
+                        let applied = self.applied((f, &outer), (args, env), st, id)?;
+                        return self.demanded(applied.into(), d, id);
+                    }
+                }
             }
-            None => {
-                let applied = self.applied(f, args, env, st, id)?;
-                self.demanded(applied.into(), d, id)
-            }
+        };
+        let entry = self.entry(constructor, target, args, env, st, id)?;
+        self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
+    }
+
+    /// The function an `IF` or `CASE` chooses applied to `args`. TLC chooses it before it
+    /// evaluates the key
+    fn chosen(
+        &mut self,
+        mut c: Choice<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        if c.arms.is_empty() {
+            return match c.rest {
+                Some(rest) => self.received(*rest, args, env, st, d, id),
+                None => self.no_case(c.at),
+            };
         }
+        let (test, arm) = c.arms.remove(0);
+        let test = self.truth(test, &c.env, st, "a condition")?;
+        self.conditional_value(
+            test,
+            |s| s.received(arm, args, env, st, d, id),
+            |s| s.chosen(c, args, env, st, d, id),
+        )
     }
 
     pub(super) fn field(
@@ -323,28 +369,32 @@ impl<'a> Spec<'a> {
     /// `f[args]` for a function TLC has built
     pub(super) fn applied(
         &mut self,
-        f: &'a Expr,
-        args: &'a [Expr],
-        env: &Env<'a>,
+        (f, outer): (&'a Expr, &Env<'a>),
+        (args, env): (&'a [Expr], &Env<'a>),
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some((items, at)) = selection(f, args) {
             return self.with_target(Entry::Value.function_target(), |s| {
                 for e in &items[..at] {
-                    s.discarded(e, env, st)?;
+                    s.discarded(e, outer, st)?;
                 }
-                let selected = s.value(items[at], env, st)?;
+                let selected = s.value(items[at], outer, st)?;
                 for e in &items[at + 1..] {
-                    s.discarded(e, env, st)?;
+                    s.discarded(e, outer, st)?;
                 }
                 Ok(selected)
             });
         }
-        let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, env, st))?;
+        let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, outer, st))?;
         let fs = sorts::of(&fv);
         if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
-            return unsupported("an application of a value whose sort is no function");
+            if fs == Sort::Bottom {
+                return self.no_value("an application", id);
+            }
+            // TLC fails before it evaluates the key
+            let label = "A value that is no function was applied as one".to_owned();
+            return self.fail(FaultCause::EvalError, label, id);
         }
         let k = self.key(args, env, st, id)?.value;
         if matches!(fs, Sort::Function { .. } | Sort::Dynamic) {
@@ -358,8 +408,8 @@ impl<'a> Spec<'a> {
             };
             if wide
                 && !self.with_target(Entry::Value.function_target(), |s| {
-                    Ok(s.func_kind(st, f, env).is_built()
-                        || s.form_scope(st).takes_whole_key(s.input, f, env))
+                    Ok(s.func_kind(st, f, outer).is_built()
+                        || s.form_scope(st).takes_whole_key(s.input, f, outer))
                 })?
             {
                 return unsupported("a tuple key that may exceed the arity of a lazy function");
