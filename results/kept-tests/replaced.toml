@@ -1008,7 +1008,7 @@ reason = "No CI job has what it needs, and without that it passed unrun. docs/re
 [[replaced]]
 test = "warpspec/check::compact_and_spill_on_cuda_check_invariants_only_on_new_orbits"
 change = "not_run"
-protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_eligible_on_a_gpu"]
 reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device"
 
 [[replaced]]
@@ -2284,10 +2284,10 @@ reason = "A renamed test checks the same: a lookup passes colliding keys and sto
 test = "warpspec-host/lib::generated::tests::fixed_table_full_stops_breaks_outer_loop_for_symmetry_and_view"
 change = "deleted"
 protected_by = [
-    "warpspec/soundness_audit::full_table::full_stops_halts_level_cleanly_under_symmetry_view_and_runtime",
-    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+    "warpspec/soundness_audit::full_table::a_level_past_the_slots_ends_under_symmetry_view_and_runtime",
+    "warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level",
 ]
-reason = "Other tests fill a fixed table under SYMMETRY and under VIEW and require the stop before a later deadlock, on one worker and on four"
+reason = "Under SYMMETRY and VIEW a level past the slots now ends with TLC's answer, never a later deadlock, and a level without a failure stops on the full table, on one worker and on four"
 
 [[replaced]]
 test = "warpspec-host/lib::generated::tests::single_worker_pending_grow_violation_outranks_later_deadlock"
@@ -2295,7 +2295,7 @@ change = "deleted"
 protected_by = [
     "warpspec/soundness_audit::stop_cause::an_invariant_met_before_a_deadlock_in_one_level_wins",
     "warpspec/soundness_audit::table_growth_order::table_growth_preserves_tlc_order_for_continue_failures",
-    "warpspec/soundness_audit::full_table::full_stops_halts_level_cleanly_under_symmetry_view_and_runtime",
+    "warpspec/soundness_audit::full_table::a_level_past_the_slots_ends_under_symmetry_view_and_runtime",
     "warpspec-host/auto::violations_past_the_spill_point_match_the_fixed_table",
     "warpspec-host/lib::search::tests::every_model_answers_the_same_on_any_workers_table_and_span",
 ]
@@ -2324,7 +2324,7 @@ protected_by = [
     "warpspec-host/lib::search::span::tests::sudden_high_fanout_grows_claims_and_settles_without_suspect_fallback",
     "warpspec-host/spill::forced_spills_keep_tlc_counts",
     "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
-    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+    "warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level",
 ]
 reason = "Other tests give one state more successors than the search reserved room for, and require the same counts in memory and on disk"
 
@@ -2335,7 +2335,7 @@ protected_by = [
     "warpspec-host/auto::violations_past_the_spill_point_match_the_fixed_table",
     "warpspec-host/lib::search::span::tests::high_fanout_early_stop_matches_serial_order",
     "warpspec-host/stops::an_invariant_failed_before_the_table_fills_is_the_answer",
-    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+    "warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level",
 ]
 reason = "Other tests require a violation among the many successors of one state to be found in one-worker order, in memory and on disk"
 
@@ -2938,7 +2938,7 @@ reason = "The overflow still names its action and shows the state before it, on 
 [[replaced]]
 test = "warpspec/tlc_ints::without_the_flag_the_encoding_overflows_first"
 change = "deleted"
-protected_by = ["warpspec/eval_errors::an_encoding_overflow_names_the_limit_a_value_passed"]
+protected_by = ["warpspec/eval_errors::an_encoding_overflow_stops_only_a_forced_compiled_check"]
 reason = "A count past the default room still stops the JIT as an encoding overflow, and the default check now finishes it"
 
 [[replaced]]
@@ -2985,9 +2985,9 @@ test = "warpspec/widen::a_narrow_integer_widens_to_tlcs_counts"
 change = "deleted"
 protected_by = [
     "warpspec/widen::a_proved_width_is_selected_before_search",
-    "warpspec/widen::locked_layout_names_the_first_field_before_search",
+    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
 ]
-reason = "The counter's width is now proved before the search, so the same counts need no second one; a fixed narrow width still stops and names it"
+reason = "The counter's width is now proved before the search, so the same counts need no second one, and a narrower limit does not take its room"
 
 [[replaced]]
 test = "warpspec/widen::a_trim_past_the_widest_carrier_stops_rather_than_prunes"
