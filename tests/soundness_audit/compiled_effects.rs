@@ -347,6 +347,75 @@ fn a_killed_search_loses_and_repeats_no_line() {
     );
 }
 
+/// Init prints each state before its checks, and the one that fails ends the check. TLC
+/// 2026.12.27 exits 12 after these four lines and runs nothing again, as the trace is that state
+#[test]
+fn a_failing_initial_state_prints_no_line_of_a_later_one() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FailingInit",
+        "---- MODULE FailingInit ----\nEXTENDS Integers, TLC\nVARIABLE s\n\
+         Init == s \\in 1..3 /\\ PrintT(<<\"init\", s>>)\n\
+         Next == s' = s + 1 /\\ s < 6 /\\ PrintT(<<\"next\", s>>)\n\
+         Inv == PrintT(<<\"inv\", s>>) /\\ s # 2\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
+    let compact = ["--cpu-backend", "jit", "--compact", "1024"];
+    for args in [
+        &["--cpu-backend", "interp"][..],
+        &["--cpu-backend", AUTO_COLD],
+        &["--cpu-backend", "jit", "--threads", "1"],
+        &["--cpu-backend", "jit", "--threads", "8"],
+        &["--cpu-backend", "rustc"],
+        &compact,
+    ] {
+        let (code, v) = report(&mut tier0(&arguments(&files, args)));
+        Answer::initial(12, &["s = 2"])
+            .prints(&[
+                "<<\"init\", 1>>",
+                "<<\"inv\", 1>>",
+                "<<\"init\", 2>>",
+                "<<\"inv\", 2>>",
+            ])
+            .assert(&format!("{args:?}"), code, &v);
+    }
+}
+
+/// The sequence outgrows its slots after several printed steps. A compiled search asked for by
+/// name stops and shows none of its lines, and the default check shows each once, from the
+/// interpreter. TLC 2026.12.27 gives 91 distinct and generated states, depth 91 and these lines
+#[test]
+fn a_search_that_leaves_its_encoding_drops_its_lines() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "Overflow",
+        "---- MODULE Overflow ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLES n, q\n\
+         Init == n = 0 /\\ q = <<>>\n\
+         Next == n < 90 /\\ PrintT(<<\"step\", n>>) /\\ n' = n + 1 /\\ q' = q \\o <<n % 2, 0, 1>>\n\
+         Inv == n < 100\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
+    let lines: Vec<String> = (0..90).map(|n| format!("<<\"step\", {n}>>")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    for backend in ["interp", AUTO_COLD] {
+        let (code, v) = report(&mut tier0(&arguments(&files, &["--cpu-backend", backend])));
+        Answer::new(0, (91, 91, 91))
+            .prints(&lines)
+            .assert(backend, code, &v);
+    }
+    let (code, v) = report(&mut warpspec(&arguments(&files, &["--cpu-backend", "jit"])));
+    assert_eq!(
+        (code, v["result"].as_str()),
+        (Some(1), Some("stopped")),
+        "{v}"
+    );
+    assert_eq!(v["prints"], value!([]), "{v}");
+}
+
 /// A check stopped by a signal without a checkpoint gives no part of an answer
 #[cfg(unix)]
 #[test]
