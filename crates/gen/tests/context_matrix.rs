@@ -2049,11 +2049,6 @@ fn extra_context_variants_scoping_matrix() {
 fn extra_context_variants_control_view_matrix() {
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[];
     const EXPECTED_STOPPED: &[&str] = &[
-        "QuantCommaForall_AndReachedError",
-        "QuantCommaForall_DivByZero",
-        "QuantCommaForall_FnApplyOutOfDomain",
-        "QuantCommaForall_HeadEmpty",
-        "QuantCommaForall_SubseteqWrongType",
         "QuantNested_AndReachedError",
         "QuantNested_DivByZero",
         "QuantNested_FnApplyOutOfDomain",
@@ -2322,9 +2317,6 @@ fn bag_queries_in_every_context() {
             "bag_queries",
             &[],
             &[
-                "QuantCommaForall_BagCardinalityWrongType",
-                "QuantCommaForall_BagInWrongType",
-                "QuantCommaForall_CopiesInWrongType",
                 "QuantNested_BagCardinalityWrongType",
                 "QuantNested_BagInWrongType",
                 "QuantNested_CopiesInWrongType",

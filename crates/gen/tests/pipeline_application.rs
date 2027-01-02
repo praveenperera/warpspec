@@ -1,6 +1,7 @@
 //! How operators and functions are applied, from real startup snapshots through specialization
 
 use std::sync::Arc;
+use warpspec_abi::FaultCause;
 use warpspec_gen::pipeline::core_ir::{
     Action, CoreVal, Generated, Judge, VerifiedCore, verify_core,
 };
@@ -68,6 +69,19 @@ fn generates(input: &CompilerInput<'_>, action: &Action, n: i32) {
             judge: Judge::Keep,
         })
     );
+}
+
+/// Whether the first action does nothing but raise an error of a standard module
+fn raises(core: &VerifiedCore<'_, '_>) -> bool {
+    let program = core.program();
+    let mut action = &program.next[0].body;
+    if let Action::Do(_, end) = action {
+        action = end;
+    }
+    let Action::Raise(site) = action else {
+        return false;
+    };
+    (program.sites.iter()).any(|s| s.id == *site && s.fault().cause() == FaultCause::ModuleError)
 }
 
 #[test]
@@ -160,7 +174,7 @@ Next == x' = F[2]"#,
 
 #[test]
 fn java_checks_literal_operators_only_when_the_method_uses_them() {
-    for (test, compiles) in [
+    for (test, gives_boolean) in [
         ("Op", false),
         ("LAMBDA a : 1", false),
         ("LAMBDA a : a = 1", true),
@@ -170,10 +184,16 @@ fn java_checks_literal_operators_only_when_the_method_uses_them() {
             AfterAssigned::Test,
         );
         let input = snap.compiler_input(REQUEST).unwrap();
-        assert_eq!(compiled(&input).is_ok(), compiles, "{test}");
+        let core = compiled(&input).unwrap();
+        assert_eq!(raises(&core), !gives_boolean, "{test}");
     }
     // SortSeq casts its operator before it looks at the sequence, SelectSeq only at a member
-    declines("Init == x = 1\nNext == x' = Len(SortSeq(<<>>, LAMBDA a,b : 1))");
+    let snap = frozen(
+        "Init == x = 1\nNext == x' = Len(SortSeq(<<>>, LAMBDA a,b : 1))",
+        AfterAssigned::Test,
+    );
+    let input = snap.compiler_input(REQUEST).unwrap();
+    assert!(raises(&compiled(&input).unwrap()));
     accepts("Op(a) == 1\nInit == x = 0\nNext == x' = Len(SelectSeq(<<>>, Op))");
 }
 
@@ -233,16 +253,10 @@ fn java_operands_are_checked_where_the_method_calls_them() {
             AfterAssigned::Test,
         );
         let input = snap.compiler_input(REQUEST).unwrap();
-        let specialized = compiled(&input);
+        let core = compiled(&input).unwrap();
         match result {
-            Some(n) => {
-                let core = specialized.unwrap();
-                generates(&input, &core.program().next[0].body, n);
-            }
-            None => assert!(matches!(
-                specialized,
-                Err(DeclineReason::UnsupportedFeature { .. })
-            )),
+            Some(n) => generates(&input, &core.program().next[0].body, n),
+            None => assert!(raises(&core)),
         }
     }
 }
@@ -267,7 +281,9 @@ fn java_operands_at_one_forwarding_site_are_checked_for_each_caller() {
     };
     let test = "LAMBDA a : a = 1";
     accepts(&caller("<<>>, Op", &format!("<<1>>, {test}")));
-    declines(&caller("<<>>, Op", "<<1>>, Op"));
+    let snap = frozen(&caller("<<>>, Op", "<<1>>, Op"), AfterAssigned::Test);
+    let input = snap.compiler_input(REQUEST).unwrap();
+    assert!(raises(&compiled(&input).unwrap()));
 }
 
 #[test]
