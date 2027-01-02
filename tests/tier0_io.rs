@@ -86,6 +86,40 @@ Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
 }
 
 #[test]
+fn a_record_read_from_json_sizes_init_and_is_written_back() {
+    let spec = r#"---- MODULE ReadWrite ----
+EXTENDS Naturals, Json, CSV
+VARIABLE x
+In == JsonDeserialize("in.json")
+ASSUME In = [n |-> 2, xs |-> <<1, 2>>]
+ASSUME /\ JsonSerialize("out.json", <<In.n, In.xs>>)
+       /\ JsonDeserialize("out.json") = <<2, <<1, 2>>>>
+ASSUME CSVWrite("%1$s#%2$s", <<In.n, {3}>>, "out.csv")
+Init == x \in 1 .. In.n
+Next == x' = x
+Inv == TRUE
+====
+"#;
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("ReadWrite.tla"), spec).unwrap();
+        std::fs::write(
+            d.join("ReadWrite.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("in.json"), r#"{"n": 2, "xs": [1, 2]}"#).unwrap();
+        let out = check(d, "ReadWrite", &[], &["--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 4, 1), "{backend}: {v}");
+        assert_eq!(read(d, "out.json"), "[2,[1,2]]", "{backend}");
+        assert_eq!(read(d, "out.csv"), "2#{3}\n", "{backend}");
+    }
+}
+
+#[test]
 fn formatting_must_succeed_before_writing_or_starting_a_process() {
     // TLC raises an evaluation error from Init and an assumption error at startup; startup
     // runs on the interpreter machine for every backend, and the JIT alone stops at a write

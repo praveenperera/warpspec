@@ -7044,6 +7044,116 @@ fn refuses_two_dumps_into_one_file() {
     );
 }
 
+/// TLCEval and ToString under -maxSetSize 11: TLC keeps an interval or an enumeration of 12
+/// members as it is written, and lists a filter or an image, which is one member too many
+#[test]
+fn tlc_eval_and_to_string_refuse_sets_past_the_configured_bound() {
+    let written = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}";
+    let filter = r"{n \in 1..12 : n > 0}";
+    let image = r"{n * 2 : n \in 1..12}";
+    let mut cases = vec![
+        ("TLCEval(1..12) = 1..12".to_owned(), true),
+        (r#"ToString(1..12) = "1..12""#.to_owned(), true),
+        ("TLCEval(<<1..12>>) = <<1..12>>".to_owned(), true),
+        (r#"ToString(<<1..12>>) = "<<1..12>>""#.to_owned(), true),
+        (format!("TLCEval({written}) = 1..12"), true),
+        (format!("TLCEval(<<{written}>>) = <<1..12>>"), true),
+    ];
+    for set in [filter, image] {
+        for op in ["TLCEval", "ToString"] {
+            cases.push((format!("{op}({set}) = {op}({set})"), false));
+            cases.push((format!("{op}(<<{set}>>) = {op}(<<{set}>>)"), false));
+        }
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for (i, (assume, passes)) in cases.iter().enumerate() {
+        let name = format!("Bound{i}");
+        std::fs::write(
+            dir.path().join(format!("{name}.tla")),
+            format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nASSUME {assume}\n====\n"),
+        )
+        .expect("write the spec");
+        std::fs::write(dir.path().join(format!("{name}.cfg")), "").expect("write the cfg");
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &["-workers", "1", "-maxSetSize", "11", &name],
+            );
+            let text = stdout(&out);
+            let want = if *passes { 0 } else { 10 };
+            assert_eq!(
+                out.status.code(),
+                Some(want),
+                "{assume} ({backend}): {text}"
+            );
+            assert_eq!(
+                text.contains("Attempted to construct a set with too many elements (>11)."),
+                !passes,
+                "{assume} ({backend}): {text}"
+            );
+        }
+    }
+}
+
+/// The JIT decodes sets of integers, records, records of unlike fields and sets from the keys
+/// it packs, so the states it dumps are the ones the interpreter holds as values. TLC dumps
+/// the same states
+#[test]
+fn sparse_states_dump_alike_on_every_cpu_backend() {
+    for (spec, states) in [
+        ("SparseSet", 18_810),
+        ("SparseInts", 11_396),
+        ("SparseNested", 350),
+        ("SparseMem", 2_292),
+    ] {
+        let dumped = |backend: &str| {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let file = dir.path().join("states");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[
+                    "-workers",
+                    "1",
+                    "-dump",
+                    file.to_str().expect("a UTF-8 path"),
+                    &format!("specs/regress/{spec}"),
+                ],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{spec} {backend}: {}",
+                stdout(&out)
+            );
+            let text = std::fs::read_to_string(file.with_extension("dump")).expect("the dump");
+            let mut bodies: Vec<String> = text
+                .split("\n\n")
+                .filter_map(|state| state.trim().split_once('\n'))
+                .map(|(header, body)| {
+                    assert!(header.starts_with("State "), "{spec} {backend}: {header}");
+                    body.to_owned()
+                })
+                .collect();
+            bodies.sort_unstable();
+            bodies
+        };
+        let held = dumped("interp");
+        assert_eq!(held.len(), states, "{spec}");
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            assert!(dumped(backend) == held, "{spec} {backend}");
+        }
+        if spec == "SparseMem" {
+            assert!(
+                held.iter()
+                    .any(|s| s.contains("/\\ ss = {{1}}\n/\\ cur = {2}\n/\\ msgs = {[a |-> 1]}")),
+                "{held:?}"
+            );
+        }
+    }
+}
+
 /// TLC's warning for a SYMMETRY with temporal PROPERTIES, word for word
 const SYMMETRY_WARNING: &str = "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.";
 

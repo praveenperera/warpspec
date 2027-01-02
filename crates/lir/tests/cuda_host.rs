@@ -290,6 +290,8 @@ fn cuda_searches_to_tlc_counts_on_the_host() {
         ("ewd998big_n2", (16354, 83308, 35)),
         ("lm_c6", (724274, 2729079, 61)),
         ("ewd998_n3", (1520618, 11238019, 59)),
+        ("lm_n4c3", (955798, 7302151, 33)),
+        ("pc_r2", (1321761, 16959159, 28)),
     ] {
         let got = cuda_search(name).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got, line(d, g, depth, "none", 0), "{name}");
@@ -386,6 +388,22 @@ fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
         assert_eq!(
             ["completed", "steps", "max_depth", "generated"].map(|k| v[k].as_u64()),
             [200, 6000, 30, 6000].map(Some),
+            "{v}"
+        );
+    }
+
+    // no behavior of EWD998 fails, and many end before the depth limit
+    for (generate, states, steps) in [(false, 12_888, 9_688), (true, 25_945, 23_548)] {
+        let (v, meta) = walk("ewd998_n3", generate, 500, 100, 1);
+        assert_eq!(v["failing"], serde_json::Value::Null, "{v}");
+        assert_eq!(
+            ["completed", "steps", "max_depth"].map(|k| v[k].as_u64()),
+            [500, steps, 100].map(Some),
+            "{v}"
+        );
+        assert_eq!(
+            v["generated"].as_u64().unwrap() + meta.init_generated,
+            states,
             "{v}"
         );
     }

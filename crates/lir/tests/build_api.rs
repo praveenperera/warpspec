@@ -18,9 +18,11 @@ use std::process::Command;
 
 use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Table, Ty};
+use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Liveness, Pass, Table, Ty};
 use warpspec_lir::opt::optimize;
-use warpspec_lir::{Dialect, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe};
+use warpspec_lir::{
+    Dialect, GpuModule, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe,
+};
 
 #[path = "support/build_harness.rs"]
 mod harness;
@@ -2134,6 +2136,248 @@ fn main() {{
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Names that mean something in one of the emitted languages, a switch on the smallest `i32`,
+/// a comparison whose right side writes the left, and a liveness hook that calls another give
+/// one value in the interpreter, in Rust and in both shader languages
+#[cfg(unix)]
+#[test]
+fn clashing_names_and_evaluation_order_agree_in_every_language() {
+    let u64_ty = Ty::Int(Int::U64);
+    let state_ty = Ty::Array(Box::new(u64_ty.clone()), 1);
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb.add_abi_model_consts().unwrap();
+    for (name, v) in [
+        ("FAIL", 1000),
+        ("ws_sink", 3),
+        ("ws_v", 5),
+        ("p", 7),
+        ("j", 11),
+    ] {
+        mb.add_u64_const(name, v).unwrap();
+    }
+    mb.func("mixed", u64_ty.clone(), false, |fb| {
+        let x = fb.param_typed::<u64>("static_cast", Pass::Value)?;
+        let mut b = fb.body();
+        let local = b.let_typed::<u64>("m_FAIL", x.get() + TypedVal::lit(10u64))?;
+        let mut sum = local.get();
+        for name in ["FAIL", "ws_sink", "ws_v", "p", "j"] {
+            sum = sum + b.const_typed::<u64>(name)?;
+        }
+        let key = b.let_typed::<i32>(
+            "key",
+            x.get()
+                .eq(TypedVal::lit(0u64))
+                .select(TypedVal::lit(i32::MIN), TypedVal::lit(0i32)),
+        )?;
+        let arm = b.let_typed::<u64>("arm", TypedVal::lit(0u64))?;
+        b.switch(key.get(), |sw| {
+            sw.arm(&[i128::from(i32::MIN)], |a| {
+                a.assign_typed(&arm, TypedVal::lit(100_000u64))
+            })?;
+            sw.default(|a| a.assign_typed(&arm, TypedVal::lit(200_000u64)))
+        })?;
+        let one = |v| StagedVal::array(Ty::Int(Int::U64), vec![StagedVal::u64(v)]);
+        let left = b.let_val("left", one(1)?)?;
+        let right = b.expr_block(Ty::Array(Box::new(Ty::Int(Int::U64)), 1), |eb, lbl| {
+            eb.assign(left.place(), one(2)?)?;
+            eb.exit_val(lbl, one(2)?)
+        })?;
+        let same = b.let_val("same", left.get().eq(right)?)?;
+        let same = TypedVal::<bool>::from_val(same.get())?;
+        let written = TypedVal::<u64>::from_val(left.get().index(StagedVal::u64(0))?)?;
+        b.ret(
+            sum + arm.get()
+                + same.select(TypedVal::lit(1_000_000u64), TypedVal::lit(0u64))
+                + written * TypedVal::lit(10_000_000u64),
+        )
+    })
+    .unwrap();
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("fingerprint", u64_ty.clone(), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let b = fb.body();
+        let x = s.get().index(StagedVal::u64(0))?;
+        let mixed = b.call("mixed", vec![StagedArg::value(x)])?;
+        let mut b = b;
+        b.ret(mixed)
+    })
+    .unwrap();
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        "atom_names".into(),
+        Table::List(vec![Table::Str("odd".into()), Table::Str("never".into())]),
+    );
+    for name in ["fair", "init", "action", "checks", "solutions"] {
+        tables.insert(name.into(), Table::List(vec![]));
+    }
+    mb.build_live(1, 1, tables, |lb| {
+        lb.func("live_init", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let out = fb.param("out", state_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+            b.assign(
+                out.place().index(StagedVal::u64(0))?,
+                x % TypedVal::lit(2u64),
+            )?;
+            b.ret(TypedVal::lit(0u32))
+        })?;
+        lb.func("live_state", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+            let out = fb.param("out", state_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            let code = b.call(
+                "live_init",
+                vec![StagedArg::local_ref(&s), StagedArg::local_ref(&out)],
+            )?;
+            b.ret(code)
+        })?;
+        lb.func("live_step", Ty::Int(Int::U32), |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+            let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+            let _out = fb.param("out", state_ty.clone(), Pass::RefMut)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+    })
+    .unwrap();
+    let m = mb.finish().unwrap();
+
+    let want = [20_101_036u64, 20_201_037, 20_201_038, 20_201_039];
+    for module in [m.clone(), optimize(&m)] {
+        let it = Interp::new(&module).unwrap();
+        for (x, want) in want.iter().enumerate() {
+            let state = Value::Array(vec![Value::Int(Int::U64, x as i128)]);
+            assert_eq!(
+                it.call("fingerprint", &mut [state], None).unwrap(),
+                Value::Int(Int::U64, i128::from(*want)),
+                "{x}"
+            );
+        }
+    }
+
+    let dir = scratch("clashing-names");
+    let emitted = emit_rust_with(
+        &harness::probe(&m),
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .unwrap();
+    let source = format!(
+        "#![allow(dead_code, unused_variables, non_upper_case_globals)]\nmod m {{\n{}\n}}\nfn main() {{\n    for x in 0u64..4 {{\n        println!(\"{{}}\", m::fingerprint(&[x]));\n    }}\n}}\n",
+        emitted.code
+    );
+    let path = dir.join("names.rs");
+    std::fs::write(&path, source).unwrap();
+    let ran = compile_and_run_rust(&path, &dir.join("names"));
+    assert_eq!(
+        ran.lines().collect::<Vec<_>>(),
+        want.map(|v| v.to_string()),
+        "Rust"
+    );
+
+    for (d, key) in [
+        (Dialect::Cuda, "ulong key = fingerprint(s);"),
+        (
+            Dialect::Msl,
+            "ulong key = 0; if (!fingerprint(s, key)) return 1;",
+        ),
+    ] {
+        let key = if d == Dialect::Cuda {
+            key.replace("ulong", "unsigned long long")
+        } else {
+            key.into()
+        };
+        let source = format!(
+            "{}\nint main() {{\n    for (unsigned x = 0; x < 4; x++) {{\n        State s{{}}; s[0] = x; {key}\n        State odd{{}}; if (live_state(s, false, odd) != 0u) return 2;\n        printf(\"%llu %llu\\n\", (unsigned long long)key, (unsigned long long)odd[0]);\n    }}\n}}\n",
+            harness::host_source(&m, d)
+        );
+        let lines = harness::compile_and_run_cpp(&dir, &format!("names-{d:?}"), &source);
+        let want: Vec<String> = want
+            .iter()
+            .enumerate()
+            .map(|(x, v)| format!("{v} {}", x % 2))
+            .collect();
+        assert_eq!(lines, want, "{d:?}");
+    }
+
+    // what the kernels and the host would read differently is refused before any code is
+    // written: an invariant check only liveness has, a flag that disagrees with the module, a
+    // state of another width and a symmetry without its function
+    let mut only_live = m.clone();
+    let at = only_live
+        .funcs
+        .iter()
+        .position(|f| f.name == "invariants_hold")
+        .unwrap();
+    let hook = only_live.funcs.remove(at);
+    let Liveness::Lowered(live) = &mut only_live.live else {
+        panic!("the module has liveness")
+    };
+    live.funcs.push(hook);
+    let refused = match verify_probe(only_live) {
+        Err(_) => true,
+        Ok(m) => {
+            Interp::new(&m).is_err()
+                && GpuModule::try_from(m).is_ok_and(|m| emit(&m, Dialect::Cuda).is_err())
+        }
+    };
+    assert!(refused, "a live function stood in for the safety check");
+
+    let mut flag = m.clone();
+    let deadlock = flag
+        .consts
+        .iter_mut()
+        .find(|c| c.name == "CHECK_DEADLOCK")
+        .expect("the flag's constant");
+    deadlock.value = ConstVal::Bool(true);
+    assert!(verify_probe(flag).map_or(true, |m| {
+        emit_rust_with(&m, &RustOptions::default()).is_err()
+    }));
+
+    let mut orbit = m.clone();
+    orbit.meta.symmetry = true;
+    assert!(verify_probe(orbit).map_or(true, |m| {
+        emit_rust_with(&m, &RustOptions::default()).is_err()
+    }));
+
+    let mut wide = ModuleBuilder::new();
+    wide.set_init(1, vec![0], 1);
+    let two = Ty::Array(Box::new(Ty::Int(Int::U64)), 2);
+    let built = wide
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let t = b.let_val(
+                "t",
+                StagedVal::array(
+                    Ty::Int(Int::U64),
+                    vec![StagedVal::u64(0), StagedVal::u64(0)],
+                )?,
+            )?;
+            assert_eq!(t.get().ty(), &two);
+            b.sink_emit(t.get())?;
+            b.ret(TypedVal::lit(0u32))
+        })
+        .map_err(|_| ())
+        .and_then(|_| wide.finish().map_err(|_| ()))
+        .and_then(|m| verify_probe(m).map_err(|_| ()));
+    assert!(built.is_err(), "a two-word successor of a one-word state");
 }
 
 #[test]

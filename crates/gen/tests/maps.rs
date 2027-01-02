@@ -195,7 +195,8 @@ fn merges_compare_the_keys_tlc_compares() {
     .compiles(End::Pass, (600, 1200, 1));
     merged(
         "EmptyMerge",
-        r"DOMAIN (<<>> @@ m) = DOMAIN m /\ DOMAIN (m @@ <<>>) = DOMAIN m",
+        r"/\ DOMAIN (<<>> @@ m) = DOMAIN m /\ DOMAIN (m @@ <<>>) = DOMAIN m
+       /\ (<<>> @@ m) = (m @@ <<>>)",
     )
     .compiles(End::Pass, (13200, 40200, 6));
 }
