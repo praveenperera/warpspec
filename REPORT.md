@@ -9,24 +9,67 @@ Second session, continuing `0082eb865`..`c9d3f3b6` (the first session's work; it
 Clone, push, Rust 1.100.1, TLC (built from `faafd1753`, Ant 1.10.15, Java 21), CommunityModules and the v0.4.0 binary all work. 60 GB free on the disk.
 `cargo check --locked -p warpspec --tests` took 55.5 s cold in the first session.
 
-## State
-Pushed on `cloud/close-seams`: `59676d47d`, `83fb49959`, `3923fc729`, `5dd6de663`, `8a959af25`.
+## What changed (on `cloud/close-seams`)
+| Commit | Rule |
+|---|---|
+| `59676d47d` | A part of a value is named by its place in what holds it. Makes `c9d3f3b6` build |
+| `83fb49959` | Merge of `cloud/default-losses-b` up to `91f62232`, whose `5e91914d` restores v0.4.0's rule that a proven bound keeps its room under `--no-auto-widen` |
+| `3923fc729` | `internal_failures_cannot_enter_the_retry_policy`: the test's stop carried number 1 while its table lists no sites. It carries `NO_SITE` now, and a new assertion says that an unknown number is a fault |
+| `5dd6de663` | The value of an `IF` is named by what either arm makes (`Append` under `IF` was named by its variable, v0.4.0 names `Append`) |
+| `8a959af25` | More cases in `trap_reasons` and `warpspec-gen` |
+| `7d45e48e1`, `fee4afb15` | Which limit a value is past is told in one function per kind of stored part, not at every store (see "Code size") |
+| `bbed3d3b1` | The fixture has a value with two limits, read by every backend |
+| `Document who names...` | `docs/architecture.md`, `docs/cli.md` |
 
-- The code of `c9d3f3b6` builds. All seven named cases give v0.4.0's kind and name (forced `jit`, `--seq-words 1 --no-auto-widen`).
-- Merged `cloud/default-losses-b` up to `91f62232`: its `5e91914d` restores v0.4.0's rule that a proven bound keeps its room under `--no-auto-widen`.
-- `internal_failures_cannot_enter_the_retry_policy`: its stop carried number 1 while its table lists no sites. Fixed in the test, with a new assertion.
-- `Append` under `IF` named the variable, v0.4.0 names `Append`: fixed.
+## The seven cases
+Forced `jit`, `--seq-words 1 --no-auto-widen`, tier 0 off. Kind and name equal v0.4.0 in all seven. Limits may differ, since the layouts do.
 
-## Found and being fixed now
-`lm_n4c3` (`MC_n4_c3`) did not compile in the fixtures of `cranelift`, `lir`: "expansion needs 250001 nodes". The tests that say which limit a value is past
-were written out at every store, about 2 to 3 % of a model's code. Without them it needs 245025. They move into one function per kind of stored part.
+| Case | v0.4.0 | this branch |
+|---|---|---|
+| SeqAppend | `seq_len` `Append` | same |
+| SeqAppendTwo | `seq_len` `q` | same |
+| SeqConcat | `seq_len` `\o` | same |
+| SeqInRec | `seq_len` `r` | same |
+| SeqFun | `seq_len` `Append` | same |
+| SetGrow | `value` `s` | same |
+| SeqBig | `int` `n` | same, with an `n` no fact bounds. With the old body `n` has a proven bound, which now has room, so the stop is the sequence's: kept as `SeqOfBounded` |
+
+Other names that differ from v0.4.0, accepted because both are true of the same stop: `\o` under `IF` names `\o` (`Append`); an `IF` of `Append` and `\o` names
+the variable (`Append`); a set that outgrows its cap is `set_cap` (`value`, `seq_len` or `int` of a part); a VIEW's value names `VIEW` (the variable it reads).
+
+## Code size
+`lm_n4c3` (`MC_n4_c3`) did not compile in the fixtures of `cranelift` and `lir`: "expansion needs 250001 nodes", limit 250000. The tests that tell a value's limits
+apart were written out at every store. Nodes: 245025 without them, over 250000 with them, 245751 with the shared functions.
+
+## Site number in every backend
+`crates/ptx/fixtures/NumberedMisfit.tla` is the one fixture. Its readers: the JIT (`crates/cranelift/tests/traced.rs`), the LIR interpreter and the emitted MSL and
+CUDA C++ compiled for the host (`crates/lir/tests/diff_fuzz/traces.rs`), the PTX text on the simulator (`crates/ptx/src/tests/trace_sim.rs`), and the packed list
+`ptxas.rs` and `migrated_packed.rs` read. All four variables' stops have TLC-side meaning only as "no answer", so what is compared is number, name and kind.
+
+To run on real hardware: on a Mac `cargo test -p warpspec-metal`; on NVIDIA `cargo test -p warpspec-ptx --test ptxas --test migrated_packed`,
+`cargo test -p warpspec-cuda --test nvrtc --test live` and root `cuda_matrix`, each without `WARPSPEC_NO_GPU`.
+
+## How to merge with `cloud/jit-representation` (tried at `74d736470`, not pushed)
+It compiles and runs. With it a check that may widen does so, and the name only shows in a stop that stands. Its `tests/widen.rs` was run on the merge: 21 tests passed,
+none failed but the one below, and the rest (`rustc` rows) were stopped for time.
+- **Number.** Drop its `site_of`, `guard_store` and the lookup of a number in `Guesses::at`. `Widening::search_again` asks `model.places().misfit(site)` for
+  `stored`, the variable's index, and takes that variable's `Guess`. Without a number or a `stored` it takes `guesses.all()`, as its design does.
+- **`ROW_SITE`** stays, only in `batch_stop`, beside `l.unsited`.
+- **`schema::repr::admit`, `EncodingLimit`, `LimitSource`, `locks_capacity`** go: a proven bound always keeps its room now.
+- **`guard_fail(.., None)`** in its `graph.rs`, `coerce.rs`, `construct.rs`, `unary.rs` become `At::Room(Room::Forms)`, or `Room::Members(size)` for a set.
+- **`state/room.rs`**: `Check::Keys` holds the key table and places, tested with `u.present(k).is(..)`; `Check::Elements` gets `fixed` from `Length::Fixed`; `Slots` instead of slices.
+- **`walk/made.rs`**: `CoreExpr::Put` holds `base` (`Step::Same`) and `value` (`Step::Entry`) and is "a function".
+- **`src/report/draft.rs`**: keep this branch's cause; `Widened::stopped_on` is then unused.
+- **Tests.** `SeqFun` names `f`: with a width for each slot the elements of one slot are constant and take no bits, and v0.4.0 too names the variable then. Widen the spec
+  (`\E i, v \in 1..2 : .. Append(@, v)`) rather than the rule. `an_open_bound_has_the_room_of_its_own_flag` must use `may_widen`, and expect TLC's answer without `--no-auto-widen`.
+  In `tier0.rs` the kind under `--no-auto-widen` is `encoding`, not `declined`.
 
 ## Checks so far
-| Suite (at `5dd6de663`, debug) | Result |
-|---|---|
-| `trap_reasons` | 7 passed |
-| `warpspec-gen --lib` (at `8a959af25`) | 89 passed |
-| gen `corpus_coverage`, `layout_register_forms`, `perf_fast_symmetry`, `perf_small_shapes` | 10, 5, 4, 16 passed |
-| lir | `diff_fuzz`, `rust_emit`, `opt`, `lower`: `lm_n4c3` fails as above (10 more in `diff_fuzz` lacked the clang sanitizer runtime, now installed). The rest pass |
-| cranelift | `models`: `lm_n4c3`. The rest pass |
-| ptx `ptxas`, `migrated_packed` | pass |
+| Suite (debug) | Commit | Result |
+|---|---|---|
+| `trap_reasons` | `5dd6de663` | 7 passed |
+| `warpspec-gen --lib` | `7d45e48e1` | 89 passed |
+| gen, lir, metal, cuda, ptx, cranelift | `fee4afb15` | running |
+| cranelift `compile_fail` | base `7e32ce302` and here | fails on both: the expected compiler text is of another rustc |
+
+Installed for `diff_fuzz`: `libclang-rt-18-dev` (the sanitizer runtime).
