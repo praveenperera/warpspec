@@ -1189,12 +1189,14 @@ class RustcComparison(unittest.TestCase):
                           for check in ci.slice_checks(set(), ci_slice.Slice((part,)))]
             return [args[args.index("--") + 1:] if "--" in args else () for args in given]
 
-        names = ["alias::one", "alias::one_on_rustc"]
-        for variable, selected in (("", names[:1]), ("1", names)):
+        names = ["alias::cases_on_rustc::one", "alias::one", "alias::one_on_rustc"]
+        for variable, selected in (("", names[1:2]), ("1", names)):
             with patch.dict(os.environ, {ci.TEST_RUSTC: variable}):
                 self.assertEqual(ci.select_audit(names, {"alias"}, None), selected)
 
         gated = "#[test]\nfn one_on_rustc() {}\n"
+        self.assertEqual(arguments("", "backend_tests!(cases_on_rustc, \"rustc\");\n")[:2],
+                         [("--skip", "_on_rustc")] * 2)
         left_out = ("--skip", "_on_rustc")
         self.assertEqual(arguments("", gated),
                          [left_out, left_out, ("--exact", "one_on_jit"), left_out])

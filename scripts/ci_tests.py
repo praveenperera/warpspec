@@ -161,8 +161,8 @@ SHARDED_PARTS = {
     "rustc-cross_product": ("cross_product", RUSTC_SHARDS["rustc-cross_product"]),
 }
 
-# How the name of a test ends that runs only the rustc backend. With TEST_RUSTC off it would pass
-# and check nothing, so a job without it leaves the test out
+# What the name of a test, or of its module, ends in that runs only the rustc backend. With
+# TEST_RUSTC off it would check nothing, so a job without it leaves the test out
 ONLY_RUSTC = "_on_rustc"
 # cross_product names a test for each backend, and its rustc cells took 10 of the suite's 13
 # minutes. The job that compares them leaves out the cells of the others. Its tests named for no
@@ -1187,7 +1187,7 @@ def check_shard_args(extra: list[str]) -> None:
 def compared(names: list[str]) -> list[str]:
     """The tests among `names` that check something with TEST_RUSTC as it is"""
     on = os.environ.get(TEST_RUSTC) == "1"
-    return [name for name in names if on or not name.endswith(ONLY_RUSTC)]
+    return [name for name in names if on or ONLY_RUSTC not in name]
 
 
 def left_out(suites: Iterable[str]) -> list[str]:
