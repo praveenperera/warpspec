@@ -36,6 +36,9 @@ mod curated;
 #[path = "../../lir/tests/diff_fuzz/random.rs"]
 mod random;
 
+#[path = "../../gen/tests/support/each.rs"]
+mod each;
+
 /// `m` as the GPU emitters take it
 fn gpu<P: Purpose>(m: &Verified<P>) -> GpuModule<P> {
     GpuModule::try_from(m.clone()).expect("a GPU module")

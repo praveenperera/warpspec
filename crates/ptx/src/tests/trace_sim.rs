@@ -3,6 +3,7 @@
 //! interpreter runs them, and the simulation kernels (`ws_sim_*`) against the CPU's walks,
 //! the interpreter stepping cu/sim.cuh's generator, and its fixed seeded counts
 
+use super::each::each;
 use super::*;
 use crate::trace::{NO_SITE, TRUNCATED_SITE};
 use warpspec_abi::trace_recovery::TraceSlots;
@@ -2052,44 +2053,58 @@ fn simulation_walks_the_cpu_s_behaviors() {
     }
 }
 
+/// Compares the simulation of `m` by the kernels with the interpreter's under both rules, and
+/// gives the end of each run
+fn simulated(name: &str, m: &Module) -> Vec<u64> {
+    // few traces and steps keep the simulated launches short, over every compiled model
+    let (traces, depth, seed) = (30, 12, 3);
+    let it = interp(m);
+    let mut ends = Vec::new();
+    for rule in [by_action(m), StepRule::Successor] {
+        let p = sim_ptx(m, rule);
+        for dl in [false, true] {
+            let want = interp_run(m, &it, rule, traces, depth, seed, dl);
+            assert_eq!(
+                ptx_run(m, &p, traces, depth, seed, dl, 16),
+                want,
+                "{name} {rule:?} {dl}"
+            );
+            ends.push(want.1.map_or(0, |(_, e)| u64::from(e.err)));
+            if let Some((id, e)) = want.1 {
+                let (got, states) = ptx_replay(m, &p, seed, id, depth, dl);
+                assert_eq!(got, e, "{name} {rule:?}: the replay of {id}");
+                let path = interp_walk(m, &it, rule, seed, id, depth, dl).1;
+                assert_eq!(states, path, "{name} {rule:?}: the path of {id}");
+            }
+        }
+    }
+    ends
+}
+
 /// The kernels walk the interpreter's behaviors under both rules, pruned failures and builds
 /// they cannot judge included
 #[test]
 fn simulation_matches_the_interpreter() {
-    let mut runs = 0;
-    let mut ends = std::collections::BTreeSet::new();
-    // few traces and steps keep the simulated launches short, over every compiled model
-    let (traces, depth, seed) = (30, 12, 3);
     // the host starts no walk where the CONSTRAINT prunes every initial state
-    let walked = packed::compiled_models()
+    let walked: Vec<_> = packed::compiled_models()
         .iter()
-        .filter(|(_, m, _)| !m.meta.init.is_empty());
-    for (name, m, _) in walked {
-        let it = interp(m);
-        for rule in [by_action(m), StepRule::Successor] {
-            let p = sim_ptx(m, rule);
-            for dl in [false, true] {
-                let want = interp_run(m, &it, rule, traces, depth, seed, dl);
-                assert_eq!(
-                    ptx_run(m, &p, traces, depth, seed, dl, 16),
-                    want,
-                    "{name} {rule:?} {dl}"
-                );
-                ends.insert(want.1.map_or(0, |(_, e)| u64::from(e.err)));
-                if let Some((id, e)) = want.1 {
-                    let (got, states) = ptx_replay(m, &p, seed, id, depth, dl);
-                    assert_eq!(got, e, "{name} {rule:?}: the replay of {id}");
-                    let path = interp_walk(m, &it, rule, seed, id, depth, dl).1;
-                    assert_eq!(states, path, "{name} {rule:?}: the path of {id}");
-                }
-                runs += 1;
-            }
+        .filter(|(_, m, _)| !m.meta.init.is_empty())
+        .collect();
+    let (mut ends, mut wrong) = (Vec::new(), Vec::new());
+    for ((name, ..), found) in walked
+        .iter()
+        .zip(each(&walked, |(name, m, _)| simulated(name, m)))
+    {
+        match found {
+            Ok(found) => ends.extend(found),
+            Err(why) => wrong.push(format!("{name}: {why}")),
         }
     }
-    assert!(runs >= 80, "{runs} runs");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(ends.len() >= 80, "{} runs", ends.len());
     assert_eq!(
-        ends.into_iter().collect::<Vec<_>>(),
-        [0, ERR_INVARIANT, ERR_ENCODING, ERR_DEADLOCK]
+        std::collections::BTreeSet::from_iter(ends),
+        [0, ERR_INVARIANT, ERR_ENCODING, ERR_DEADLOCK].into()
     );
 
     let m = model("trace_diehard");
