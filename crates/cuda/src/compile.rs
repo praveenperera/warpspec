@@ -188,6 +188,8 @@ mod tests {
     use warpspec_lir::gpu::{Blocker, IntegerLimit};
     use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
+    const CONSTANTS: &str = "#define WS_ST_ERR 3u\n";
+
     #[test]
     fn a_ptx_only_cache_hit_depends_on_the_compilation_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -217,6 +219,7 @@ mod tests {
                 "M",
                 "module",
                 GENERATOR_CONTRACT_HASH,
+                CONSTANTS,
             );
             assert!(write_program(&cache, &key, None, Some(ptx)));
             let ((code, text), status) = producer
@@ -246,7 +249,7 @@ mod tests {
             source: "model",
         };
         let key = |producer: Producer<'_>, arch, program, abi| {
-            producer.key(arch, program, "M", "module", abi)
+            producer.key(arch, program, "M", "module", abi, CONSTANTS)
         };
         let current = |producer| key(producer, "sm_120", Program::Search, GENERATOR_CONTRACT_HASH);
         let ptx = direct((13, 2));
@@ -285,6 +288,54 @@ mod tests {
             assert!(read_program(&cache, &other).is_none());
         }
         assert_ne!(current(nvrtc("13.2")), current(nvrtc("13.1")));
+    }
+
+    /// Kernels compiled with one value of a constant are never served to a host built with
+    /// another, whichever compiler made them
+    #[test]
+    fn every_kernel_constant_is_part_of_the_cache_key() {
+        use warpspec_abi::kernel::{KernelConst, KernelValue, SHARED, cuda};
+        use warpspec_lir::{define_constants, kernel_constants};
+
+        let table: Vec<KernelConst> = SHARED.iter().chain(cuda::CONSTANTS).copied().collect();
+        let render = |table: &[KernelConst]| define_constants(table, Dialect::Cuda);
+        let built = render(&table);
+        assert_eq!(built, kernel_constants(Dialect::Cuda));
+        let keys = |constants: &str| {
+            let nvrtc = Producer::Nvrtc {
+                version: "13.2",
+                options: &[],
+                source: "model",
+            };
+            let search = [Producer::Direct { driver: None }, nvrtc].map(|producer| {
+                producer.key(
+                    "sm_120",
+                    Program::Search,
+                    "M",
+                    "module",
+                    GENERATOR_CONTRACT_HASH,
+                    constants,
+                )
+            });
+            (
+                search,
+                crate::live::live_key("sm_120", "1", "{}", "module", constants),
+            )
+        };
+        let (search, live) = keys(&built);
+        assert_eq!(keys(&built), (search.clone(), live.clone()));
+        for i in 0..table.len() {
+            let mut changed = table.clone();
+            changed[i].value = match changed[i].value {
+                KernelValue::U32(v) => KernelValue::U32(v ^ 1),
+                KernelValue::U64(v) => KernelValue::U64(v ^ 1),
+            };
+            let (other, other_live) = keys(&render(&changed));
+            for (key, other) in search.iter().zip(&other) {
+                assert_ne!(key, other, "{}", table[i].name);
+            }
+            assert_ne!(live, other_live, "{}", table[i].name);
+        }
     }
 
     #[test]

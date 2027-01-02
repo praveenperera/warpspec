@@ -136,7 +136,7 @@ mod cxx {
 
     use warpspec_lir::build::{BuildResult, ModuleBuilder, StagedLocal, StagedVal as V};
     use warpspec_lir::ir::{BinOp, Expr, ExprKind, Liveness, Pass, Stmt, Ty};
-    use warpspec_lir::{Dialect, emit};
+    use warpspec_lir::{Dialect, emit, program_head};
 
     use super::*;
 
@@ -176,8 +176,8 @@ mod cxx {
         let code = emit(&harness::gpu(m), Dialect::Cuda).expect("CUDA C++");
         let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cuda/cu/prelude.cuh");
         format!(
-            "#include <cstdio>\n#include <csignal>\n#include <sys/wait.h>\n#include <unistd.h>\n#define WS_HOST\n#define WS_W {}\n#include \"{}\"\n{code}\n",
-            m.meta.words,
+            "#include <cstdio>\n#include <csignal>\n#include <sys/wait.h>\n#include <unistd.h>\n#define WS_HOST\n{}#include \"{}\"\n{code}\n",
+            program_head(m.meta.words as usize, Dialect::Cuda),
             prelude.display()
         )
     }
@@ -354,19 +354,19 @@ int main() {
             "
 int main() {
     const uint k = 18u;
-    std::vector<atomic_uint> table(2ul << k), stats(8), len(1), cands(1);
+    std::vector<atomic_uint> table(2ul << k), stats(WS_ST_WORDS), len(1), cands(1);
     std::vector<ulong> cur{0ul}, next(4), cand(4), cand_fp(4), cand_key(4), fp(2);
-    std::vector<uint> ctl(8), code(2);
+    std::vector<uint> ctl(WS_CTL_WORDS), code(2);
     Args a{1ul, 4ul, k, 0u, 0u, 0u};
     ws_seed(cur.data(), next.data(), len.data(), table.data(), stats.data(), a, 0u);
-    printf(\"seed err=%u added=%u held=%d\\n\", stats[ST_ERR].v, stats[ST_ADDED].v, ws_contains(table.data(), k, COLLIDING));
-    ctl[CTL_N] = 1u;
+    printf(\"seed err=%u added=%u held=%d\\n\", stats[WS_ST_ERR].v, stats[WS_ST_ADDED].v, ws_contains(table.data(), k, COLLIDING));
+    ctl[WS_CTL_N] = 1u;
     ws_expand(cur.data(), next.data(), len.data(), table.data(), stats.data(), a, ctl.data(), 0u);
-    printf(\"expand err=%u added=%u\\n\", stats[ST_ERR].v, stats[ST_ADDED].v);
-    stats.assign(8, atomic_uint{0u});
+    printf(\"expand err=%u added=%u\\n\", stats[WS_ST_ERR].v, stats[WS_ST_ADDED].v);
+    stats.assign(WS_ST_WORDS, atomic_uint{0u});
     SymExpandArgs sym{0ul, 1ul, 4ul, k, 0u};
     ws_expand_sym(cur.data(), cand.data(), cand_fp.data(), cand_key.data(), cands.data(), table.data(), stats.data(), sym, 0u);
-    printf(\"ordered err=%u candidates=%u\\n\", stats[ST_ERR].v, cands[0].v);
+    printf(\"ordered err=%u candidates=%u\\n\", stats[WS_ST_ERR].v, cands[0].v);
     std::vector<ulong> init{0ul, 1ul};
     for (uint tid = 0; tid < 2; tid++) {
         ws_init_eval(init.data(), fp.data(), code.data(), 2ul, tid);
@@ -398,15 +398,15 @@ int main() {
 int main() {
     std::vector<ulong> cur{0ul}, cand{1ul, 0ul}, miss(4), miss_fp(4), cand_fp(4), cand_key(4);
     std::vector<uint> cand_len{1u};
-    std::vector<atomic_uint> miss_len(1), stats(8), cands(1);
+    std::vector<atomic_uint> miss_len(1), stats(WS_ST_WORDS), cands(1);
     CGeo g{16ul, 52u, 60u, 8u, 0u};
     std::vector<ulong> set(16 * 8);
     ws_cfilter(cand.data(), cand_len.data(), miss.data(), miss_fp.data(), miss_len.data(), set.data(), g, stats.data(), 0u);
-    printf(\"filter err=%u misses=%u\\n\", stats[ST_ERR].v, miss_len[0].v);
-    stats.assign(8, atomic_uint{0u});
+    printf(\"filter err=%u misses=%u\\n\", stats[WS_ST_ERR].v, miss_len[0].v);
+    stats.assign(WS_ST_WORDS, atomic_uint{0u});
     CSymExpandArgs a{1ul, 4ul, 0u, 0u};
     ws_cexpand_sym(cur.data(), cand.data(), cand_fp.data(), cand_key.data(), cands.data(), set.data(), g, stats.data(), a, 0u);
-    printf(\"ordered err=%u candidates=%u\\n\", stats[ST_ERR].v, cands[0].v);
+    printf(\"ordered err=%u candidates=%u\\n\", stats[WS_ST_ERR].v, cands[0].v);
     return 0;
 }
 ",
@@ -429,19 +429,19 @@ int main() {
             "
 int main() {
     const uint k = 18u;
-    std::vector<atomic_uint> table(2ul << k), ctl(14);
+    std::vector<atomic_uint> table(2ul << k), ctl(WS_R_WORDS);
     std::vector<uint> ids(1ul << k), src(8), dst(8), act(1), init_err(6);
     std::vector<ulong> states{0ul, 1ul, 0ul, 0ul}, sbits(4 * LIVE_SW), ebits(8 * LIVE_EW);
     RecArgs a{0u, 1u, k, 4u, 4u, 0u, 0u};
-    ctl[R_STATES].v = 1u;
+    ctl[WS_R_STATES].v = 1u;
     lv_seed(table.data(), ids.data(), states.data(), sbits.data(), src.data(), dst.data(), ebits.data(), ctl.data(), a, act.data(), init_err.data(), 0u);
-    printf(\"seed err=%u\\n\", ctl[R_ERR].v);
+    printf(\"seed err=%u\\n\", ctl[WS_R_ERR].v);
     lv_expand(table.data(), ids.data(), states.data(), sbits.data(), src.data(), dst.data(), ebits.data(), ctl.data(), a, act.data(), 0u);
-    printf(\"expand err=%u states=%u edges=%u\\n\", ctl[R_ERR].v, ctl[R_STATES].v, ctl[R_EDGES].v);
-    ctl[R_ERR].v = 0u;
+    printf(\"expand err=%u states=%u edges=%u\\n\", ctl[WS_R_ERR].v, ctl[WS_R_STATES].v, ctl[WS_R_EDGES].v);
+    ctl[WS_R_ERR].v = 0u;
     a.n = 2u;
     lv_seed(table.data(), ids.data(), states.data(), sbits.data(), src.data(), dst.data(), ebits.data(), ctl.data(), a, act.data(), init_err.data(), 1u);
-    printf(\"init err=%u code=%u\\n\", ctl[R_ERR].v, init_err[5]);
+    printf(\"init err=%u code=%u\\n\", ctl[WS_R_ERR].v, init_err[5]);
     return 0;
 }
 ",

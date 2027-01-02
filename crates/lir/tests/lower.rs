@@ -12,7 +12,7 @@ use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module};
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{CheckCoverage, ChecksRefusal};
-use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
+use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit, program_head};
 
 /// `m` as the GPU emitters take it
 fn on_gpu<P: Purpose>(m: &Verified<P>) -> Result<GpuModule<P>, String> {
@@ -171,8 +171,9 @@ fn host_run(name: &str, words: u64, msl: &str, main_src: &str) -> String {
         .collect();
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let tu = format!(
-        "#include <cstdio>\n#include \"{shim}\"\n#define WS_W {words}\n{prelude}\n{msl}\n{main_src}",
+        "#include <cstdio>\n#include \"{shim}\"\n{defs}{prelude}\n{msl}\n{main_src}",
         shim = host.join("msl_shim.h").display(),
+        defs = program_head(words as usize, Dialect::Msl),
     );
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("host-msl-{name}"));
     std::fs::create_dir_all(&dir).unwrap();

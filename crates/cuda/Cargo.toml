@@ -16,6 +16,7 @@ eyre = "0.6"
 libloading = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+warpspec-abi = { workspace = true }
 warpspec-cachefile = { workspace = true }
 warpspec-gpu = { workspace = true }
 warpspec-lir = { workspace = true }

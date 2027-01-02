@@ -7,7 +7,8 @@ mod device;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, eyre};
+use warpspec_abi::kernel::metal::{R_STATES, R_WORDS};
 use warpspec_gpu::abi::P_WORDS;
 use warpspec_gpu::distinct_init;
 use warpspec_gpu::error::LiveError;
@@ -21,16 +22,6 @@ use device::{FLAGS, MetalLive, ProdArgs, RecArgs, bytes, kernel_name};
 
 pub use warpspec_gpu::abi::{ERR_EDGES_FULL, ERR_STATES_FULL};
 pub use warpspec_gpu::live::{ProductWalk, Verdict};
-
-/// The recording's control words (msl/live.metal `R_*`)
-const R_STATES: usize = 0;
-const R_EDGES: usize = 1;
-const R_GEN_ALL: usize = 2;
-const R_GEN_IN: usize = 4;
-const R_ERR: usize = 6;
-const R_INV: usize = 7;
-const R_ACT_MIN: usize = 8;
-const R_WORDS: usize = 16;
 
 /// The recording's sizes, from a safety search of the same model
 #[derive(Clone, Copy, Debug)]

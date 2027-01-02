@@ -1,10 +1,11 @@
 //! Strongly connected components by coloring, with trimming of the cells no cycle passes
 
+use warpspec_abi::kernel::{P_ACTIVE, P_NODES};
+
 use crate::isa::{Atom, Body, Class, Cmp, Inst, It, Op2, Src};
 use crate::kernels::{mov, update};
 use crate::live::product::{Edge, Pp, Prod, Row};
 use crate::live::words::{and, atom, eq32, if_else, ld32, ne32, or, st32, when};
-use crate::live::{P_ACTIVE, P_NODES};
 
 impl Prod<'_> {
     pub(super) fn lab_init(&self, b: &mut Body, p: &Pp, row: &Row) {

@@ -15,7 +15,7 @@ use warpspec_lir::admission::{Admitted, Compact, KernelMode, Search};
 use crate::Stop;
 use crate::compile::Kernels;
 use crate::driver::{Device, Driver, DriverError, Function};
-pub(crate) use kernels::{Commit, Gpu, Level, SymTable};
+pub(crate) use kernels::{Commit, Gpu, Level, SymTable, read_set_stats, read_stats};
 use plain::{plain, summarize};
 
 pub use warpspec_gpu::abi::{
@@ -222,20 +222,12 @@ pub(crate) fn finish(
 #[cfg(test)]
 mod tests {
     use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks};
-    use warpspec_ptx::abi::{CTL_WORDS, STOP_DONE, STOP_PAUSE};
 
     use super::*;
     use crate::compile::test_support::unloaded;
     use crate::{Model, ModelMeta, Program, StepRule};
-    use warpspec_gpu::abi::{
-        ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
-    };
     use warpspec_lir::admission::{Live, Mode, Refusal, Simulate, Trace};
     use warpspec_lir::meta::{ChecksRefusal, ViewMode};
-    use warpspec_ptx::abi::{
-        CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, FLAG_CSET, FLAG_DEADLOCK,
-        FLAG_DEFER_INV,
-    };
 
     fn metadata() -> ModelMeta {
         ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None)
@@ -364,55 +356,5 @@ mod tests {
                 None,
             ]
         );
-    }
-
-    /// bfs.cuh and warpspec-ptx's kernels share the control words' layout and flags
-    #[test]
-    fn the_nvrtc_kernels_share_the_control_words() {
-        for (name, v) in [
-            ("WS_CTL_N", CTL_N as u64),
-            ("WS_CTL_STOPPED", CTL_STOPPED as u64),
-            ("WS_CTL_DEPTH", CTL_DEPTH as u64),
-            ("WS_CTL_WIDEST", CTL_WIDEST as u64),
-            ("WS_CTL_SNAP", CTL_SNAP as u64),
-        ] {
-            assert!(
-                crate::KERNELS.contains(&format!("#define {name} {v}\n")),
-                "{name}"
-            );
-        }
-        for (name, v) in [
-            ("WS_STOP_DONE", STOP_DONE),
-            ("WS_STOP_PAUSE", STOP_PAUSE),
-            ("WS_FLAG_DEADLOCK", FLAG_DEADLOCK),
-            ("WS_FLAG_DEFER_INV", FLAG_DEFER_INV),
-            ("WS_FLAG_CSET", FLAG_CSET),
-            ("WS_ERR_INVARIANT", ERR_INVARIANT),
-            ("WS_ERR_FRONTIER_FULL", ERR_FRONTIER_FULL),
-            ("WS_ERR_ENCODING", ERR_ENCODING),
-            ("WS_ERR_TABLE_FULL", ERR_TABLE_FULL),
-            ("WS_ERR_DEADLOCK", ERR_DEADLOCK),
-            ("WS_ERR_SET_FULL", ERR_SET_FULL),
-        ] {
-            assert!(
-                crate::KERNELS.contains(&format!("#define {name} {v}ull\n")),
-                "{name}"
-            );
-        }
-        assert!(!crate::KERNELS.contains("&& CHECK_DEADLOCK"));
-        assert_eq!(CTL_WORDS, CTL_SNAP + 2);
-    }
-
-    /// A kernel that read a key itself could miss what `ws_key` says of a state without one
-    #[test]
-    fn kernels_read_keys_through_ws_key() {
-        let calls = |s: &str| {
-            s.lines()
-                .map(|l| l.split("//").next().unwrap_or_default())
-                .filter(|l| l.contains("fingerprint("))
-                .count()
-        };
-        assert_eq!(calls(crate::KERNELS), 1);
-        assert_eq!(calls(crate::SIM_KERNELS), 0);
     }
 }

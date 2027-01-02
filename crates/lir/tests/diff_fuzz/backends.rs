@@ -10,7 +10,9 @@ use std::process::Command;
 
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Module};
-use warpspec_lir::{Dialect, GpuModule, ProbeModule, RustOptions, emit, emit_rust_with};
+use warpspec_lir::{
+    Dialect, GpuModule, ProbeModule, RustOptions, emit, emit_rust_with, program_head,
+};
 
 use crate::case::{Case, PRELUDE, Ret, rust_name};
 
@@ -312,12 +314,14 @@ pub fn c_head(d: Dialect, words: u64) -> String {
                     .map(|l| format!("{l}\n"))
                     .collect();
             format!(
-                "#include <cstdio>\n#include \"{}\"\n#define WS_W {words}\n{prelude}\n",
-                host_dir().join("msl_shim.h").display()
+                "#include <cstdio>\n#include \"{}\"\n{}{prelude}\n",
+                host_dir().join("msl_shim.h").display(),
+                program_head(words as usize, d)
             )
         }
         Dialect::Cuda => format!(
-            "#include <cstdio>\n#define WS_W {words}\n#include \"{}\"\n",
+            "#include <cstdio>\n{}#include \"{}\"\n",
+            program_head(words as usize, d),
             host_dir().join("cuda_prelude.h").display()
         ),
     }

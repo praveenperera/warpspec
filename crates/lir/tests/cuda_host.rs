@@ -1,5 +1,5 @@
 //! The CUDA dialect's host oracle: the CUDA C++ NVRTC compiles (cuda/src/lib.rs `source()`:
-//! `#define WS_W`, cuda/cu/prelude.cuh and the model), with `#define WS_HOST` first and the
+//! `program_head`, cuda/cu/prelude.cuh and the model), with `#define WS_HOST` first and the
 //! host BFS of tests/host/bfs.h in place of cuda/cu/bfs.cuh, built with the host's C++
 //! compiler and searched on the CPU. It must reach TLC's counts and match the MSL host
 //! result on every GPU-eligible model small enough for the catalog sweep.
@@ -19,7 +19,7 @@ use warpspec_gen::pipeline::DeclineReason;
 use warpspec_interp::{NextCause, Verdict};
 use warpspec_lir::gpu::{EntryPoint, PrunedCoverage, step_rule_source};
 use warpspec_lir::{CheckCoverage, MissingChecks};
-use warpspec_lir::{Dialect, ModelMeta};
+use warpspec_lir::{Dialect, ModelMeta, program_head};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -60,8 +60,8 @@ fn driver(meta: &ModelMeta) -> String {
 /// The CUDA translation unit: NVRTC's source for the model, built for the host
 fn cuda_tu(code: &str, meta: &ModelMeta) -> String {
     format!(
-        "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n{driver}",
-        words = meta.words,
+        "#define WS_HOST\n{defs}#include \"{prelude}\"\n{code}\n{driver}",
+        defs = program_head(meta.words, Dialect::Cuda),
         prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
         driver = driver(meta),
     )
@@ -100,7 +100,8 @@ fn sim_tu(
     let (head, driver) = match d {
         Dialect::Cuda => (
             format!(
-                "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n{rule}#include \"{sim}\"\n",
+                "#define WS_HOST\n{defs}#include \"{prelude}\"\n{code}\n{rule}#include \"{sim}\"\n",
+                defs = program_head(meta.words, Dialect::Cuda),
                 prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
                 code = low.code(),
                 sim = root().join("crates/cuda/cu/sim.cuh").display(),
@@ -152,9 +153,9 @@ fn msl_head(code: &str, meta: &ModelMeta) -> String {
         .map(|l| format!("{l}\n"))
         .collect();
     format!(
-        "#include <cstdio>\n#include \"{shim}\"\n#define WS_W {words}\n{prelude}\n{code}\n",
+        "#include <cstdio>\n#include \"{shim}\"\n{defs}{prelude}\n{code}\n",
         shim = host_dir().join("msl_shim.h").display(),
-        words = meta.words,
+        defs = program_head(meta.words, Dialect::Msl),
     )
 }
 
@@ -621,8 +622,8 @@ int main() {
             .join(", ");
         let head = match d {
             Dialect::Cuda => format!(
-                "#define WS_HOST\n#define WS_W {}\n#include \"{}\"\n{}\n",
-                meta.words,
+                "#define WS_HOST\n{}#include \"{}\"\n{}\n",
+                program_head(meta.words, Dialect::Cuda),
                 root().join("crates/cuda/cu/prelude.cuh").display(),
                 run.code()
             ),

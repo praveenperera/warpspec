@@ -35,9 +35,11 @@ mod exits;
 mod expr;
 mod function;
 mod guard;
+mod head;
 mod module;
 
 pub use dialect::Dialect;
+pub use head::{define_constants, kernel_constants, program_head};
 
 use crate::gpu::{self, Blocker, Capabilities, IntegerLimit, PrunedCoverage, Reducer};
 use crate::meta::{CheckCoverage, MissingChecks, ModelMeta, PrunedChecks};

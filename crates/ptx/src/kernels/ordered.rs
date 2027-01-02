@@ -1,6 +1,9 @@
 //! The search under SYMMETRY or VIEW, which keeps the state one worker would reach first:
 //! `ws_seed` in Init's order, `ws_expand_sym` and `ws_sym_commit`
 
+use warpspec_abi::SATURATED;
+use warpspec_abi::kernel::cuda::{FLAG_CSET, FLAG_DEADLOCK, FLAG_DEFER_INV, ST_ERR};
+
 use crate::isa::{Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op2, Reg, Space, Src};
 use crate::kernels::cset::cset_has;
 use crate::kernels::frame::{
@@ -11,7 +14,7 @@ use crate::kernels::key::Key;
 use crate::kernels::model::{invariant_code, state_val};
 use crate::kernels::table::{contains, insert, publish_full};
 use crate::kernels::tally::Failures;
-use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels, abi};
+use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels};
 use crate::lower::{DataSet, PrunedCodes, R, Sink, Val, translate};
 
 /// Sink for deterministic SYMMETRY/VIEW span expansion (`ws_expand_sym`): probes the read-only
@@ -61,7 +64,7 @@ impl Sink for SymSink {
         b.place(emit_cand);
         let my_ord = b.copy(self.ord);
         let inc = b.op2(Op2::Add, It::U32, self.ord, 1);
-        let sat = b.setp(Cmp::Lt, It::U32, self.ord, 0xffff_ffffu64);
+        let sat = b.setp(Cmp::Lt, It::U32, self.ord, u64::from(SATURATED));
         b.push(Inst::Selp {
             t: It::U32,
             d: self.ord,
@@ -152,9 +155,9 @@ impl Kernels<'_, '_> {
         mov(&mut b, visited, vg);
         b.place(got_vis);
 
-        let dl = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEADLOCK);
+        let dl = b.op2(Op2::And, It::U64, flags, FLAG_DEADLOCK);
         let check = b.setp(Cmp::Ne, It::U64, dl, 0);
-        let cs = b.op2(Op2::And, It::U64, flags, abi::FLAG_CSET);
+        let cs = b.op2(Op2::And, It::U64, flags, FLAG_CSET);
         let use_cset = b.setp(Cmp::Ne, It::U64, cs, 0);
         let sink = SymSink {
             visited,
@@ -226,8 +229,8 @@ impl Kernels<'_, '_> {
         mov(&mut b, table, tg);
         b.place(got_tab);
 
-        let err_word = b.op2(Op2::Add, It::U64, stats, 24);
-        let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEFER_INV);
+        let err_word = b.op2(Op2::Add, It::U64, stats, ST_ERR.offset());
+        let d = b.op2(Op2::And, It::U64, flags, FLAG_DEFER_INV);
         let defer = b.setp(Cmp::Ne, It::U64, d, 0);
         let added = b.imm(Class::B64, 0);
         let fail = Failures::new(&mut b);

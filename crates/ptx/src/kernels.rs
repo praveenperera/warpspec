@@ -24,7 +24,7 @@
 //! invariant code], all only ever touched atomically
 //!
 //! The level kernels loop over their states grid-stride, so a launch of any grid covers the
-//! level, and take the level's size from the control words ([`abi`]) when the host passes
+//! level, and take the level's size from the control words (`CTL_*`) when the host passes
 //! them, which lets it queue many levels with no round trip between them; the deadlock check
 //! is a runtime flag, so `--no-deadlock` reuses the cached kernels
 //!
@@ -46,7 +46,7 @@ mod cset;
 mod frame;
 mod key;
 mod level;
-mod model;
+pub(crate) mod model;
 mod ordered;
 mod table;
 mod tally;
@@ -62,48 +62,13 @@ pub(crate) use frame::{
 };
 pub(crate) use key::Key;
 pub(crate) use level::BfsSink;
-pub(crate) use model::{FINGERPRINT_FN, INVARIANTS_FN, entry_points, invariant_code, state_val};
+pub(crate) use model::{entry_points, invariant_code, state_val};
 pub(crate) use table::{MAX_PROBE, poll_full, publish_full, slot_of};
 pub(crate) use tally::Tally;
 
-pub(crate) const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
-pub(crate) const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
-/// The error bit an encoding overflow sets, from `warpspec-abi`
-pub(crate) const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
-pub(crate) const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
-pub(crate) const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
-pub(crate) const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
-
-/// The words and flags the batched search's kernels share with the host, as cu/bfs.cuh
-/// defines them too
-pub mod abi {
-    /// The control words a level kernel reads its size from and `ws_step` writes between
-    /// levels: the states in the level, whether the search stopped ([`STOP_DONE`]) or paused
-    /// for the host to grow a buffer ([`STOP_PAUSE`]), the depth and widest level so far, and
-    /// the generated counters (stats words 0 and 1) as they stood before the level
-    pub const CTL_N: usize = 0;
-    pub const CTL_STOPPED: usize = 1;
-    pub const CTL_DEPTH: usize = 2;
-    pub const CTL_WIDEST: usize = 3;
-    pub const CTL_SNAP: usize = 4;
-    pub const CTL_WORDS: usize = 6;
-    pub const STOP_DONE: u64 = 1;
-    pub const STOP_PAUSE: u64 = 2;
-    /// The level kernels' flags: report a state with no successor as a deadlock
-    pub const FLAG_DEADLOCK: u64 = 1;
-    /// Leave a new state's invariants to `ws_check`, which the compact and spill searches
-    /// run once the visited set has dropped the states it holds: under a SYMMETRY a state
-    /// whose orbit was visited may break an invariant the visited member holds, and TLC never
-    /// checks it
-    pub const FLAG_DEFER_INV: u64 = 2;
-    /// Visited pointer in `ws_expand_sym` is a compact set (`nb` buckets) rather than an FpTable
-    pub const FLAG_CSET: u64 = 4;
-    /// The plain search's table is a dense bitmap of `cap` words indexed by a one-word state
-    /// itself: the host sets it only for a model whose fingerprint is a bijection of that word,
-    /// so a bit stands for exactly the state a fingerprint would. A model of more words ignores
-    /// it
-    pub const FLAG_DENSE: u64 = 8;
-}
+pub(crate) use warpspec_abi::kernel::{
+    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
+};
 
 /// Optimize the verified walks and slot functions together for every search kernel
 pub(crate) fn module<P: Purpose>(model: &GpuModule<P>, target: Target) -> R<Ptx> {

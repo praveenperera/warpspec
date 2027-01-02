@@ -1,20 +1,18 @@
 //! The recording: the kernels that search the state graph and store its states, edges and atom
 //! bits
 
+use warpspec_abi::kernel::cuda::{FLAG_DEADLOCK, R_ACT_MIN, R_EDGES, R_ERR, R_STATES};
+use warpspec_abi::kernel::{ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL};
 use warpspec_lir::meta::LiveMeta;
 
 use crate::isa::{Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op2, Reg, Space, Src};
-use crate::kernels::abi::FLAG_DEADLOCK;
 use crate::kernels::{
     BfsSink, ERR_INVARIANT, ERR_TABLE_FULL, Kernels, Key, MAX_PROBE, Tally, entry, entry_addr,
     func, invariant_code, mov, params, poll_full, publish_full, ret_with, slot_of, state_val,
     store_state, tid, update,
 };
 use crate::live::words::{at32, atom, bit, eq32, if_else, min_max, ne32, st32_plain, unless, when};
-use crate::live::{
-    ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL, EXPAND, FULL, R_ACT_MIN, R_EDGES, R_ERR, R_STATES,
-    REC_PARAMS, REC_PTRS, RESOLVE, RESOLVE_PARAMS, SEED,
-};
+use crate::live::{EXPAND, FULL, REC_PARAMS, REC_PTRS, RESOLVE, RESOLVE_PARAMS, SEED};
 use crate::lower::{DataSet, R, Sink, Val, translate, translate_out};
 
 const INSERT_FN: &str = "lv_insert";
@@ -229,7 +227,7 @@ impl Rec<'_, '_> {
         let erred = ne32(b, code, 0);
         when(b, erred, |b| {
             let c = b.cvt(It::U64, It::U32, code);
-            min_max(b, ctl, R_ACT_MIN + 2, c);
+            min_max(b, ctl, R_ACT_MIN.after(2), c);
         });
         if !self.live.action.is_empty() {
             when(b, real, |b| {
@@ -287,7 +285,7 @@ impl Rec<'_, '_> {
         ];
         let (cur, t) = (&p[12..12 + w], &p[12 + w..]);
         let key = Key::of(b, t);
-        let err_word = b.op2(Op2::Add, It::U64, ctl, 8 * R_ERR as u64);
+        let err_word = b.op2(Op2::Add, It::U64, ctl, R_ERR.offset());
         let Inserted { kind, slot } = insert(b, table, cap, key, err_word);
         let full = b.setp(Cmp::Eq, It::U64, kind, INSERT_FULL);
         when(b, full, |b| ret_with(b, ret, ERR_TABLE_FULL << 8));
@@ -296,7 +294,7 @@ impl Rec<'_, '_> {
         let new = b.imm(Class::B64, 0);
         let is_new = b.setp(Cmp::Eq, It::U64, kind, INSERT_ADDED);
         when(b, is_new, |b| {
-            let id = atom(b, Atom::Add, Class::B64, ctl, 8 * R_STATES as u64, 1u64);
+            let id = atom(b, Atom::Add, Class::B64, ctl, R_STATES.offset(), 1u64);
             let over = b.setp(Cmp::Ge, It::U64, id, cap_states);
             when(b, over, |b| ret_with(b, ret, ERR_STATES_FULL << 8));
             mov(b, new, 1u64);
@@ -320,7 +318,7 @@ impl Rec<'_, '_> {
             let erred = ne32(b, ec, 0);
             when(b, erred, |b| {
                 let c = b.cvt(It::U64, It::U32, ec);
-                min_max(b, ctl, R_ACT_MIN + 4, c);
+                min_max(b, ctl, R_ACT_MIN.after(4), c);
             });
         });
         let pack = |b: &mut Body, err: Reg| {
@@ -330,7 +328,7 @@ impl Rec<'_, '_> {
             let v = b.op2(Op2::Or, It::U64, hi, e);
             b.op2(Op2::Or, It::U64, v, new)
         };
-        let e = atom(b, Atom::Add, Class::B64, ctl, 8 * R_EDGES as u64, 1u64);
+        let e = atom(b, Atom::Add, Class::B64, ctl, R_EDGES.offset(), 1u64);
         let over = b.setp(Cmp::Ge, It::U64, e, cap_edges);
         when(b, over, |b| {
             let full = b.op2(Op2::Or, It::U64, err, ERR_EDGES_FULL);
@@ -376,7 +374,7 @@ impl Rec<'_, '_> {
             .map(|j| b.ld(Space::Global, Mt::U64, a, 8 * j as i64))
             .collect();
         let key = Key::of(&mut b, &s);
-        let err_word = b.op2(Op2::Add, It::U64, ctl, 8 * R_ERR as u64);
+        let err_word = b.op2(Op2::Add, It::U64, ctl, R_ERR.offset());
         let Inserted { kind, slot } = insert(&mut b, table, cap, key, err_word);
         let full = b.setp(Cmp::Eq, It::U64, kind, INSERT_FULL);
         let seen = b.setp(Cmp::Eq, It::U64, kind, INSERT_PRESENT);
@@ -450,7 +448,7 @@ impl Rec<'_, '_> {
         b.push(Inst::LdRelaxed {
             d: e3,
             a: ctl,
-            off: 8 * R_ERR as i64,
+            off: R_ERR.offset() as i64,
         });
         let full = b.op2(Op2::And, It::U64, e3, FULL);
         let stop = b.setp(Cmp::Ne, It::U64, full, 0);

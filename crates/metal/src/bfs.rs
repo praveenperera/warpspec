@@ -16,7 +16,7 @@ use warpspec_lir::meta::InitError;
 
 use crate::runtime::{AllocError, ArchiveUse, CompileError, Gpu};
 use crate::{Model, Stop};
-pub(crate) use args::{Args, CTL_N, CTL_WORDS, STATS_WORDS, bytes_of, read_stats};
+pub(crate) use args::{Args, bytes_of, read_stats};
 use device::MetalBfs;
 
 pub use crate::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2};
@@ -300,11 +300,13 @@ pub(crate) fn search_error(e: eyre::Report) -> SearchError {
 #[cfg(test)]
 mod tests {
     use eyre::eyre;
-    use warpspec_gpu::bfs::BfsDevice;
+    use warpspec_abi::kernel::metal::{CTL_WORDS, DEPTH_OVERFLOW, ST_ERR, ST_WORDS};
+    use warpspec_abi::kernel::{CTL_DEPTH, CTL_N, CTL_STOPPED};
+    use warpspec_gpu::bfs::{BfsDevice, BfsStats};
 
     use super::*;
     use crate::ModelMeta;
-    use crate::bfs::args::{CTL_DEPTH, CTL_STOPPED, Stats, StepArgs};
+    use crate::bfs::args::StepArgs;
     use crate::runtime::{Arg, Library};
     use crate::test_support::admit;
     use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_TABLE_FULL};
@@ -370,7 +372,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
         let lib = gpu.compile(&stepper().source()).unwrap();
         let step = gpu.kernel(&lib, "ws_step").unwrap();
         let next = gpu.buffer(4, "next").unwrap();
-        let stats = gpu.buffer(STATS_WORDS * 4, "stats").unwrap();
+        let stats = gpu.buffer(ST_WORDS * 4, "stats").unwrap();
         let ctl = gpu.buffer(CTL_WORDS * 4, "control").unwrap();
         let grid = gpu.buffer(12, "grid").unwrap();
         let args = StepArgs {
@@ -379,7 +381,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
             group: 1,
             pad: 0,
         };
-        for depth in [u32::MAX - 1, u32::MAX] {
+        for depth in [DEPTH_OVERFLOW - 1, DEPTH_OVERFLOW] {
             // SAFETY: each buffer is idle and holds the indicated number of words
             unsafe {
                 next.slice_mut::<u32>(1)[0] = 1;
@@ -405,26 +407,26 @@ bool fingerprint(thread const State& st, thread ulong& key) {
             // SAFETY: finish completed all writes to the control and grid buffers
             unsafe {
                 let control = ctl.slice::<u32>(CTL_WORDS);
-                assert_eq!(control[CTL_DEPTH], u32::MAX);
+                assert_eq!(control[CTL_DEPTH], DEPTH_OVERFLOW);
                 assert_ne!(control[CTL_STOPPED], 0);
                 assert_eq!(grid.slice::<u32>(3)[0], 0);
             }
         }
     }
 
-    fn expand_after(gpu: &Gpu, lib: &crate::runtime::Library, err: u32) -> (Stats, u32, usize) {
+    fn expand_after(gpu: &Gpu, lib: &crate::runtime::Library, err: u32) -> (BfsStats, u32, usize) {
         let k = MIN_SLOTS_LOG2;
         let kernel = gpu.kernel(lib, "ws_expand").expect("ws_expand");
         let cur = gpu.buffer(16, "cur").expect("cur");
         let next = gpu.buffer(16, "next").expect("next");
         let next_len = gpu.buffer(4, "next length").expect("next length");
         let table = gpu.buffer(8 << k, "table").expect("table");
-        let stats = gpu.buffer(STATS_WORDS * 4, "stats").expect("stats");
+        let stats = gpu.buffer(ST_WORDS * 4, "stats").expect("stats");
         let ctl = gpu.buffer(CTL_WORDS * 4, "ctl").expect("ctl");
         // SAFETY: nothing is queued, and each slice fits its buffer
         unsafe {
             cur.slice_mut::<u64>(2).copy_from_slice(&[5, 0]);
-            stats.slice_mut::<u32>(STATS_WORDS)[6] = err;
+            stats.slice_mut::<u32>(ST_WORDS)[ST_ERR] = err;
             ctl.slice_mut::<u32>(CTL_WORDS)[CTL_N] = 2;
         }
         let args = Args {

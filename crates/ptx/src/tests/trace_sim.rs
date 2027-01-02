@@ -4,10 +4,10 @@
 //! the interpreter stepping cu/sim.cuh's generator, and its fixed seeded counts
 
 use super::*;
-use crate::trace::{NO_SITE, TRUNCATED_SITE};
 use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_abi::walk::{MAX_DEVICE_RETRIES, Rng, StepRule, visiting_order};
 use warpspec_abi::{BuildOutcome, TracedBuild, pack_build};
+use warpspec_abi::{NO_SITE, TRUNCATED_SITE};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_lir::{VerifiedModule, VerifyError};
 
@@ -56,7 +56,7 @@ fn pruned_checks_fold_into_the_search() {
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
         let want = interp_search(&m, &it, 400, dl);
-        let got = ptx_search(&m, &p, 400, u64::from(dl) * abi::FLAG_DEADLOCK, u64::MAX);
+        let got = ptx_search(&m, &p, 400, u64::from(dl) * FLAG_DEADLOCK, u64::MAX);
         assert_eq!(got, want, "{name}");
         compared += 1;
     }

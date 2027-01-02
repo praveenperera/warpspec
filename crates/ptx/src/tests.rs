@@ -18,13 +18,18 @@ use warpspec_lir::{GpuModule, ProbeModule, Purpose, VerdictReady, Verified, veri
 
 use crate::Target;
 use crate::isa::{Body, Class, Function, Inst, It, Kind, Module as Ptx, Reg, Src};
+use crate::kernels::model::{FINGERPRINT_FN, INVARIANTS_FN};
 use crate::kernels::{
-    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, abi,
+    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL,
 };
 use crate::lower::layout::reg_bits;
 use crate::lower::{DataSet, ModuleCx, Val, translate};
 use crate::test_support::{Machine, Stop};
 use crate::wide;
+use warpspec_abi::kernel::cuda::{CTL_WORDS, FLAG_DEADLOCK, FLAG_DEFER_INV, FLAG_DENSE};
+use warpspec_abi::kernel::{
+    CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, STOP_DONE, STOP_PAUSE,
+};
 
 // shared with warpspec-lir's differential tests, which use only part of each
 #[allow(dead_code)]
@@ -369,7 +374,7 @@ fn entry_points_match_the_interpreter() {
                 ptx_outcome(
                     &p,
                     m.meta.words,
-                    u64::from(m.meta.check_deadlock) * abi::FLAG_DEADLOCK,
+                    u64::from(m.meta.check_deadlock) * FLAG_DEADLOCK,
                     &s,
                 ),
             );
@@ -548,7 +553,7 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
     let init = &m.meta.init;
     let n_init = init.len() as u64 / w;
     mc.mem.write_words(cur, init);
-    let defer = abi::FLAG_DEFER_INV;
+    let defer = FLAG_DEFER_INV;
     let level = [
         cur, n_init, cand, cand_len, frontier, table, slots, stats, 0, defer,
     ];
@@ -599,7 +604,7 @@ fn searches_match_the_interpreter() {
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
         let want = interp_search(&m, &it, LIMIT, dl);
-        let got = ptx_search(&m, &p, LIMIT, u64::from(dl) * abi::FLAG_DEADLOCK, u64::MAX);
+        let got = ptx_search(&m, &p, LIMIT, u64::from(dl) * FLAG_DEADLOCK, u64::MAX);
         if want != got {
             let at = want.iter().zip(&got).position(|(a, b)| a != b);
             failed.push(format!(
@@ -706,7 +711,7 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
             continue;
         }
         let p = ptx(&m);
-        let flags = (u64::from(dl) * abi::FLAG_DEADLOCK) | abi::FLAG_DENSE;
+        let flags = (u64::from(dl) * FLAG_DEADLOCK) | FLAG_DENSE;
         let words = (1u64 << bits).div_ceil(64);
         let (got, bitmap) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, words);
         if want != got {
@@ -790,7 +795,7 @@ fn ptx_batched_search(
     let mut mc = Machine::new(p);
     let front = [mc.mem.buffer(frontier * w), mc.mem.buffer(frontier * w)];
     let (next_len, stats) = (mc.mem.buffer(1), mc.mem.buffer(5));
-    let ctl = mc.mem.buffer(abi::CTL_WORDS as u64);
+    let ctl = mc.mem.buffer(CTL_WORDS as u64);
     let mut slots = start_slots;
     let mut table = mc.mem.buffer(slots);
     let init = &m.meta.init;
@@ -815,17 +820,17 @@ fn ptx_batched_search(
             sim(mc.launch("ws_step", &step, 1)).expect("the step runs");
             level += 1;
         }
-        let c = mc.mem.words(ctl, abi::CTL_WORDS as u64);
-        if c[abi::CTL_STOPPED] == 0 {
+        let c = mc.mem.words(ctl, CTL_WORDS as u64);
+        if c[CTL_STOPPED] == 0 {
             continue;
         }
         let st = mc.mem.words(stats, 5);
-        let paused = c[abi::CTL_STOPPED] == abi::STOP_PAUSE;
+        let paused = c[CTL_STOPPED] == STOP_PAUSE;
         let refill = st[3] == ERR_TABLE_FULL;
         if !(paused || refill) {
             assert_eq!(st[3], 0, "a clean search stopped on an error");
             let st: [u64; 5] = st.try_into().expect("5 words");
-            return ((st, c[abi::CTL_DEPTH], c[abi::CTL_WIDEST]), grows);
+            return ((st, c[CTL_DEPTH], c[CTL_WIDEST]), grows);
         }
         let grown = mc.mem.buffer(2 * slots);
         let moved = mc.mem.buffer(4);
@@ -835,12 +840,12 @@ fn ptx_batched_search(
         (table, slots) = (grown, 2 * slots);
         grows += 1;
         if refill {
-            let snap = &c[abi::CTL_SNAP..abi::CTL_SNAP + 2];
+            let snap = &c[CTL_SNAP..CTL_SNAP + 2];
             mc.mem.write_words(stats, snap);
             mc.mem.write_words(stats + 24, &[0]);
         }
-        mc.mem.write_words(ctl + 8 * abi::CTL_STOPPED as u64, &[0]);
-        level = c[abi::CTL_DEPTH];
+        mc.mem.write_words(ctl + 8 * CTL_STOPPED as u64, &[0]);
+        level = c[CTL_DEPTH];
     }
 }
 
@@ -881,7 +886,7 @@ fn deadlock_is_a_runtime_flag_and_levels_loop_grid_stride() {
         let p = ptx(&m);
         for deadlock in [false, true] {
             let want = interp_search(&m, &it, LIMIT, deadlock);
-            let flags = if deadlock { abi::FLAG_DEADLOCK } else { 0 };
+            let flags = if deadlock { FLAG_DEADLOCK } else { 0 };
             // three threads take a level's states in another order than one at a time, and
             // under SYMMETRY the order picks which member of an orbit a level keeps
             let sorted = |ls: Vec<Option<Level>>| {
@@ -962,10 +967,10 @@ fn idle_warps_skip_the_stats_atomics() {
     let mut mc = Machine::new(&p);
     let (cur, next) = (mc.mem.buffer(frontier * w), mc.mem.buffer(frontier * w));
     let (next_len, stats, table) = (mc.mem.buffer(1), mc.mem.buffer(5), mc.mem.buffer(1 << 10));
-    let ctl = mc.mem.buffer(abi::CTL_WORDS as u64);
+    let ctl = mc.mem.buffer(CTL_WORDS as u64);
     mc.mem.write_words(cur, &m.meta.init[..w as usize]);
-    let mut c = vec![0; abi::CTL_WORDS];
-    (c[abi::CTL_STOPPED], c[abi::CTL_N]) = (abi::STOP_DONE, 1);
+    let mut c = vec![0; CTL_WORDS];
+    (c[CTL_STOPPED], c[CTL_N]) = (STOP_DONE, 1);
     mc.mem.write_words(ctl, &c);
     let args = |kernel_ctl| {
         [
@@ -1655,7 +1660,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     assert_eq!(failed.get(), 1);
     mc.mem.zero(table, CAP);
     mc.mem.zero(next_len, 1);
-    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, 0, FLAG_DEFER_INV);
     assert_eq!(st, [0, 1, 1, 0, 0], "{name}: deferred");
     assert_eq!(
         failed.get(),
@@ -1666,11 +1671,11 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     // 300 probes find the hole, unless the error bits say the table filled
     let hole_idx = (start + 300) % CAP;
     fill(&mut mc, Some(hole_idx));
-    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, 0, FLAG_DEFER_INV);
     assert_eq!(st, [0, 1, 1, 0, 0], "{name}: the hole");
     fill(&mut mc, Some(hole_idx));
     publish_during_fp.set(true);
-    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, 0, FLAG_DEFER_INV);
     publish_during_fp.set(false);
     assert_eq!(st, [0, 1, 0, ERR_TABLE_FULL, 0], "{name}: the poll");
     assert_eq!(
@@ -1679,7 +1684,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
         "{name}: poll stopped before the hole"
     );
     fill(&mut mc, None);
-    let st = seed_one(&mut mc, ERR_INVARIANT, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, ERR_INVARIANT, FLAG_DEFER_INV);
     assert_eq!(
         st,
         [0, 1, 0, ERR_INVARIANT | ERR_TABLE_FULL, 0],
@@ -2037,7 +2042,7 @@ fn nested_range_step_matches_the_interpreter() {
     let p = crate::live::module(&m, Target::new(89).unwrap()).unwrap();
     let mut mc = Machine::new(&p);
     let bits = mc.mem.buffer(1);
-    let ctl = mc.mem.buffer(crate::live::R_WORDS as u64);
+    let ctl = mc.mem.buffer(warpspec_abi::kernel::cuda::R_WORDS as u64);
     for (s, t) in [(0, 1), (1, 0)] {
         let mut args = [state(&[s]), state(&[t]), Value::Bool(true), state(&[0])];
         assert_eq!(
@@ -2046,7 +2051,7 @@ fn nested_range_step_matches_the_interpreter() {
         );
         assert_eq!(args[3], state(&[1]));
         mc.mem.zero(bits, 1);
-        mc.mem.zero(ctl, crate::live::R_WORDS as u64);
+        mc.mem.zero(ctl, warpspec_abi::kernel::cuda::R_WORDS as u64);
         assert_eq!(mc.call("lv_step", &[bits, ctl, 0, 1, s, t]), Ok(None));
         assert_eq!(mc.mem.words(bits, 1), [1]);
     }

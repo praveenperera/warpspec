@@ -22,7 +22,9 @@ use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Ty};
 use warpspec_lir::meta::LiveMeta;
 use warpspec_lir::opt::optimize;
 use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
-use warpspec_lir::{Dialect, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe};
+use warpspec_lir::{
+    Dialect, RustOptions, VerifyError, emit, emit_rust_with, program_head, verify, verify_probe,
+};
 
 #[path = "support/build_harness.rs"]
 mod harness;
@@ -882,7 +884,8 @@ fn main() {{
         let c_code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{c_code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{c_code}\nint main() {{\n",
+            program_head(1, Dialect::Cuda),
             host_dir.join("cuda_prelude.h").display()
         );
         for &(a, b) in &arith_inputs {
@@ -2067,7 +2070,7 @@ fn main() {{
             .collect();
         let msl = emit(&harness::gpu(&m), Dialect::Msl).unwrap();
         let tu = format!(
-            "#include <cstdio>\n#include \"{shim}\"\n#define WS_W 1\n{prelude}\n{msl}\n\
+            "#include <cstdio>\n#include \"{shim}\"\n{defs}{prelude}\n{msl}\n\
              int main() {{\n\
                  uint ws_trap = 0u;\n\
                  for (ulong x = 0; x < 10; x++) {{\n\
@@ -2078,6 +2081,7 @@ fn main() {{
                  return 0;\n\
              }}\n",
             shim = host.join("msl_shim.h").display(),
+            defs = program_head(1, Dialect::Msl),
         );
         let cpp = dir.join("nested.cpp");
         let bin = dir.join("nested_msl");

@@ -3,13 +3,17 @@
 use std::time::Instant;
 
 use serde_json::json;
-use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
+use warpspec_abi::kernel::cuda::{SET_WORDS, ST_WORDS};
+use warpspec_gpu::SearchError;
+use warpspec_gpu::bfs::BfsStats;
+use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, SetStats, run_device_compact};
 use warpspec_gpu::launch::buffer_words;
-use warpspec_gpu::{SearchError, init_pruned_stats};
 use warpspec_lir::admission::{Admitted, Compact};
 
 use crate::driver::Buffer;
-use crate::search::kernels::{Commit, Gpu, Level, Ranked, SymTable};
+use crate::search::kernels::{
+    Commit, Gpu, Level, Ranked, SymTable, read_set_stats, read_stats, seed_stats,
+};
 use crate::search::{Options, R, Searched, drv_err};
 use crate::{ModelMeta, cset};
 
@@ -56,8 +60,8 @@ impl<'g> CudaCompact<'g> {
             next: gpu.alloc(frontier, w)?,
             cand_len: gpu.alloc(1, 1)?,
             next_len: gpu.alloc(1, 1)?,
-            stats: gpu.alloc(5, 1)?,
-            fstats: gpu.alloc(4, 1)?,
+            stats: gpu.alloc(1, ST_WORDS)?,
+            fstats: gpu.alloc(1, SET_WORDS)?,
             slots,
             frontier,
             cands,
@@ -99,9 +103,7 @@ impl CompactDevice for CudaCompact<'_> {
 
     fn seed_init(&mut self, meta: &ModelMeta) -> R<()> {
         self.cur.upload(&meta.init).map_err(drv_err)?;
-        self.stats
-            .upload_at(3, &init_pruned_stats(meta)?)
-            .map_err(drv_err)
+        seed_stats(&mut self.stats, meta)
     }
 
     fn expand(&mut self, seed: bool, n: u64) -> R<()> {
@@ -120,7 +122,7 @@ impl CompactDevice for CudaCompact<'_> {
 
     fn read_expand_header(&self) -> R<(u64, u64)> {
         let n_cand = self.cand_len.download_prefix(1).map_err(drv_err)?[0];
-        let err = self.stats.download_prefix(5).map_err(drv_err)?[3];
+        let err = read_stats(&self.stats).map_err(drv_err)?.err;
         Ok((n_cand, err))
     }
 
@@ -146,20 +148,17 @@ impl CompactDevice for CudaCompact<'_> {
         self.gpu.check(&self.next, n_next, &self.stats)
     }
 
-    fn read_stats_pair(&self) -> R<([u64; 5], [u64; 4])> {
-        let st = self.stats.download_prefix(5).map_err(drv_err)?;
-        let f = self.fstats.download_prefix(4).map_err(drv_err)?;
+    fn read_stats(&self) -> R<(BfsStats, SetStats)> {
         Ok((
-            [st[0], st[1], st[2], st[3], st[4]],
-            [f[0], f[1], f[2], f[3]],
+            read_stats(&self.stats).map_err(drv_err)?,
+            read_set_stats(&self.fstats).map_err(drv_err)?,
         ))
     }
 
-    fn vinsert(&mut self, n_next: u64) -> R<[u64; 4]> {
+    fn vinsert(&mut self, n_next: u64) -> R<SetStats> {
         self.gpu
             .vinsert(&self.next, n_next, &self.set, self.nb, &self.fstats)?;
-        let f = self.fstats.download_prefix(4).map_err(drv_err)?;
-        Ok([f[0], f[1], f[2], f[3]])
+        read_set_stats(&self.fstats).map_err(drv_err)
     }
 
     fn zero_table(&mut self) -> R<()> {

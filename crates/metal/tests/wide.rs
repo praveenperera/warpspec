@@ -12,7 +12,7 @@ use warpspec_lir::{
 
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::{Dialect, GpuModule, Probe, emit, verify_probe};
+use warpspec_lir::{Dialect, GpuModule, Probe, emit, program_head, verify_probe};
 use warpspec_metal::PRELUDE;
 use warpspec_metal::runtime::{Arg, Gpu};
 
@@ -257,8 +257,8 @@ fn wide_integers_match_rustc_and_the_interpreter_on_the_gpu() {
     assert_eq!(m.widest_int(), 128);
     let code = emit(&m, Dialect::Msl).unwrap_or_else(|b| panic!("MSL takes them: {b}"));
     let program = format!(
-        "#define WS_W {}\n{PRELUDE}\n{code}\n{}",
-        m.meta.words,
+        "{}{PRELUDE}\n{code}\n{}",
+        program_head(m.meta.words as usize, Dialect::Msl),
         kernel()
     );
 

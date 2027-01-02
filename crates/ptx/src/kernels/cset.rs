@@ -1,6 +1,8 @@
 //! The compact visited set of store/src/cset.rs: its layout, `ws_cset_has` and `ws_cset_add`,
 //! and the kernels over it, `ws_filter` and `ws_vinsert`
 
+use warpspec_abi::kernel::{self, CSET_MAX_D, CSET_MIX_1, CSET_MIX_2, CSET_PER_WORD, CSET_WIDE_NB};
+
 use crate::isa::{
     Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op1, Op2, PLogic, Reg, Space, Src,
 };
@@ -16,21 +18,16 @@ const CSET_HAS_FN: &str = "ws_cset_has";
 
 const CSET_ADD_FN: &str = "ws_cset_add";
 
-// the compact visited set, store/src/cset.rs
-const CSET_WORDS: u64 = 8;
+const CSET_WORDS: u64 = kernel::CSET_WORDS as u64;
 
-const CSET_MAX_D: u64 = 7;
+const CSET_COUNT_SHIFT: u64 = kernel::CSET_COUNT_SHIFT as u64;
 
-const CSET_COUNT_SHIFT: u64 = 56;
+const CSET_WIDE_BITS: u64 = kernel::CSET_WIDE_BITS as u64;
 
-const CSET_WIDE_BITS: u64 = 40;
+const CSET_ENTRY_BITS: u64 = kernel::CSET_ENTRY_BITS as u64;
 
-const CSET_WIDE_NB: u64 = 1 << 28;
-
-const CSET_ENTRY_BITS: u64 = 7 * 64 + CSET_COUNT_SHIFT;
-
-/// Most entries that start in one word: every layout's entries are at least WIDE_BITS wide
-const CSET_PER_WORD: u64 = 2;
+/// Where a bucket's last word is, which holds its count
+const CSET_LAST: i64 = 8 * (kernel::CSET_WORDS as i64 - 1);
 
 /// `bits` low bits set, all 64 for 64 or more
 pub(super) fn mask(b: &mut Body, bits: Reg) -> Reg {
@@ -56,10 +53,10 @@ fn geo(b: &mut Body, nb: Reg) -> (Reg, Reg, Reg) {
 fn cset_mix(b: &mut Body, x: Reg) -> Reg {
     let s = b.op2(Op2::Shr, It::U64, x, 33);
     let x = b.op2(Op2::Xor, It::U64, x, s);
-    let x = b.op2(Op2::Mul, It::U64, x, 0xff51_afd7_ed55_8ccd);
+    let x = b.op2(Op2::Mul, It::U64, x, CSET_MIX_1);
     let s = b.op2(Op2::Shr, It::U64, x, 33);
     let x = b.op2(Op2::Xor, It::U64, x, s);
-    let x = b.op2(Op2::Mul, It::U64, x, 0xc4ce_b9fe_1a85_ec53);
+    let x = b.op2(Op2::Mul, It::U64, x, CSET_MIX_2);
     let s = b.op2(Op2::Shr, It::U64, x, 33);
     b.op2(Op2::Xor, It::U64, x, s)
 }
@@ -210,7 +207,7 @@ impl Kernels<'_, '_> {
             let words: Vec<Reg> = (0..CSET_WORDS)
                 .map(|k| b.ld(Space::Global, Mt::U64, at, 8 * k as i64))
                 .collect();
-            let n = b.op2(Op2::Shr, It::U64, words[7], CSET_COUNT_SHIFT);
+            let n = b.op2(Op2::Shr, It::U64, words[words.len() - 1], CSET_COUNT_SHIFT);
             let n = b.cvt(It::U32, It::U64, n);
             let upto = b.op2(Op2::Min, It::U32, n, per);
             let want = cset_entry(b, rem, c, d);
@@ -247,7 +244,7 @@ impl Kernels<'_, '_> {
             b.push(Inst::LdRelaxed {
                 d: w7,
                 a: at,
-                off: 56,
+                off: CSET_LAST,
             });
             let n = b.op2(Op2::Shr, It::U64, w7, CSET_COUNT_SHIFT);
             b.cvt(It::U32, It::U64, n)
@@ -274,7 +271,7 @@ impl Kernels<'_, '_> {
             b.push(Inst::LdRelaxed {
                 d: cur,
                 a: bucket,
-                off: 56,
+                off: CSET_LAST,
             });
             let (retry, claimed, no_room) = (b.label(), b.label(), b.label());
             b.place(retry);
@@ -288,7 +285,7 @@ impl Kernels<'_, '_> {
                 op: Atom::Cas,
                 d: seen,
                 a: bucket,
-                off: 56,
+                off: CSET_LAST,
                 b: Src::Reg(cur),
                 c: Some(Src::Reg(bumped)),
             });

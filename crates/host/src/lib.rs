@@ -17,6 +17,10 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
+use warpspec_abi::kernel::{
+    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
+    MAX_PROBE,
+};
 use warpspec_store::cset;
 // the arena the generated models whose states hold handles name, compiled into each runner
 use warpspec_intern as _;
@@ -217,15 +221,7 @@ fn check_model<M: Registry>(model: &generated::GenArgs) -> Result<()> {
     Ok(())
 }
 
-const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
-const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
-const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
-const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
-const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
-/// The compact visited set had no free entry for a new state
-const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 const TAG: u64 = 1 << 63;
-const MAX_PROBE: u32 = 1 << 16;
 
 /// Typed runner stop error carrying a [`warpspec_abi::StopReason`] alongside its exact human
 /// message (so stderr remains unchanged while `run_cli` emits structured JSON on stdout).

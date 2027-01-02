@@ -8,6 +8,9 @@ use std::fmt;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
+use warpspec_abi::kernel::cuda::{
+    FLAG_DEADLOCK, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS,
+};
 use warpspec_cachefile::CacheDir;
 use warpspec_gpu::ChecksRefusal;
 use warpspec_gpu::abi::{NONE, P_FOUND, P_WORDS};
@@ -18,11 +21,8 @@ use warpspec_gpu::live::{
 use warpspec_lir::admission::{self, Admitted, Live, Mode};
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::meta::{Check, LiveMeta};
-use warpspec_lir::{GpuModule, VerdictReady};
-use warpspec_ptx::live::{
-    self as abi, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS,
-    Sweep as PtxSweep,
-};
+use warpspec_lir::{Dialect, GpuModule, VerdictReady, kernel_constants};
+use warpspec_ptx::live::{self as abi, Sweep as PtxSweep};
 
 pub use warpspec_gpu::LiveError;
 pub use warpspec_gpu::live::Verdict;
@@ -245,25 +245,13 @@ fn compile_direct_live_parts(
     let ir_digest = warpspec_lir::wire::module_digest(lir).map_err(refuse)?;
     let words = meta.words.to_string();
     let tables = serde_json::to_string(live).expect("liveness tables serialize");
-    let key = {
-        let mut h = Sha256::new();
-        for part in [
-            "warpspec-ptx-live-ir",
-            warpspec_ptx::SOURCES,
-            arch,
-            &words,
-            &tables,
-            &ir_digest,
-        ] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
-        let d = h.finalize();
-        d.iter()
-            .take(10)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
+    let key = live_key(
+        arch,
+        &words,
+        &tables,
+        &ir_digest,
+        &kernel_constants(Dialect::Cuda),
+    );
     let header = live_header(&key);
     let kernels = |ptx: String, cached: bool, cache_written: bool| LiveKernels {
         model: model.clone(),
@@ -285,6 +273,34 @@ fn compile_direct_live_parts(
     );
     let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
     Ok(kernels(ptx, false, cache_written))
+}
+
+/// The key the kernels are cached under: everything that decides their PTX
+pub(crate) fn live_key(
+    arch: &str,
+    words: &str,
+    tables: &str,
+    ir_digest: &str,
+    constants: &str,
+) -> String {
+    let mut h = Sha256::new();
+    for part in [
+        "warpspec-ptx-live-ir",
+        warpspec_ptx::SOURCES,
+        constants,
+        arch,
+        words,
+        tables,
+        ir_digest,
+    ] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize()
+        .iter()
+        .take(10)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Every kernel of the liveness module for the tables `live`, with the number of parameters
@@ -589,7 +605,8 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 
     fn reset_act_mins(&mut self) -> R<()> {
         let pairs = [u64::MAX, 0, u64::MAX, 0, u64::MAX, 0];
-        self.dev.upload(&mut self.ctl, R_ACT_MIN as u64, &pairs)
+        self.dev
+            .upload(&mut self.ctl, R_ACT_MIN.at() as u64, &pairs)
     }
 
     fn seed(&mut self, n_init: u64) -> R<()> {
@@ -597,7 +614,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
     }
 
     fn expand(&mut self, lo: u64, n: u64, deadlock: bool) -> R<()> {
-        let flags = if deadlock { abi::FLAG_DEADLOCK } else { 0 };
+        let flags = if deadlock { FLAG_DEADLOCK } else { 0 };
         self.rec(abi::EXPAND, lo, n, Arg::U64(flags))
     }
 
@@ -618,7 +635,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
     }
 
     fn read_rec_ctl(&self) -> R<RecCtl> {
-        let c = self.dev.download(&self.ctl, 0, R_WORDS as u64)?;
+        let c = &self.dev.download(&self.ctl, 0, R_WORDS as u64)?[..];
         Ok(RecCtl {
             states: c[R_STATES],
             edges: c[R_EDGES],
@@ -627,9 +644,9 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
             err: c[R_ERR],
             inv_key: c[R_INV] as u32,
             act_minmax: [
-                (c[R_ACT_MIN], c[R_ACT_MIN + 1]),
-                (c[R_ACT_MIN + 2], c[R_ACT_MIN + 3]),
-                (c[R_ACT_MIN + 4], c[R_ACT_MIN + 5]),
+                (c[R_ACT_MIN], c[R_ACT_MIN.after(1)]),
+                (c[R_ACT_MIN.after(2)], c[R_ACT_MIN.after(3)]),
+                (c[R_ACT_MIN.after(4)], c[R_ACT_MIN.after(5)]),
             ],
         })
     }
@@ -835,7 +852,7 @@ pub fn run<D: Device>(dev: &D, admitted: Admitted<'_, Live>, opts: &Options) -> 
     }
     let flat: Vec<u64> = init.concat();
     dev.upload(&mut adapter.states, 0, &flat)?;
-    dev.upload(&mut adapter.ctl, R_STATES as u64, &[n_init])?;
+    dev.upload(&mut adapter.ctl, R_STATES.at() as u64, &[n_init])?;
     let setup_s = t_setup.elapsed().as_secs_f64();
 
     let out = run_shared(

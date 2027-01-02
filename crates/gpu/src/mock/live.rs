@@ -207,7 +207,7 @@ impl LiveDevice for MockLiveModel {
         let cells = self.states.len() * chk.nodes.len();
         self.k = chk.nodes.len() as u32;
         self.n_acc = chk.accept.len() as u32;
-        self.fw = flag_words(self.n_acc, self.live.fair.len() as u32);
+        self.fw = flag_words(chk.accept.len(), self.live.fair.len())?;
         self.chk = Some(chk.clone());
         self.reach = vec![0; cells];
         self.par = vec![0; cells];

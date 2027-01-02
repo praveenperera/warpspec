@@ -27,7 +27,7 @@
 //! warpspec-lir writes once for every backend) and differ only in the sink their events go to.
 //! A pruned successor's invariants are never computed: the walk's `pruned` gives its code
 
-use warpspec_abi::TracedBuild;
+use warpspec_abi::{NO_SITE, TRUNCATED_SITE, TracedBuild};
 use warpspec_lir::traced::TraceWalk;
 
 use crate::isa::{Body, Class, Cmp, Function, Inst, It, Mt, Op2, PLogic, Reg, Space, Src};
@@ -36,11 +36,6 @@ use crate::kernels::{
     store_state, tid, update,
 };
 use crate::lower::{DataSet, Output, PrunedCodes, R, TraceArgs, TraceSink, Val, translate_out};
-
-/// The overflow sites the count kernel names beside the generator's own, from `warpspec-abi`:
-/// no overflow, and a sequence a pruned successor cut short
-pub(crate) const NO_SITE: u64 = warpspec_abi::NO_SITE;
-pub(crate) const TRUNCATED_SITE: u64 = warpspec_abi::TRUNCATED_SITE;
 
 /// `acc += add` on u32s, held at `u32::MAX` once the sum passes it
 fn saturating_add(b: &mut Body, acc: Reg, add: impl Into<Src>) {

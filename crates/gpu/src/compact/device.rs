@@ -8,7 +8,8 @@ use warpspec_lir::admission::{Admitted, Compact};
 use warpspec_lir::meta::{ModelMeta, Stop};
 use warpspec_store::cset;
 
-use crate::abi::{ERR_SET_FULL, inv_code, span_full};
+use crate::abi::{ERR_SET_FULL, span_full};
+use crate::bfs::BfsStats;
 use crate::{Progress, Totals, level_stop};
 
 /// Configuration for [`run_device_compact`].
@@ -64,6 +65,16 @@ pub struct DeviceCompactOutcome {
     pub extra: Value,
 }
 
+/// What the compact set's kernels have counted over the run
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetStats {
+    /// States that found no entry
+    pub lost: u64,
+    /// States `filter` found new
+    pub added: u64,
+    pub err: u64,
+}
+
 /// Backend operations for [`run_device_compact`] (all frontiers resident in GPU VRAM).
 pub trait CompactDevice {
     type Error: From<warpspec_lir::meta::InitError>;
@@ -95,11 +106,11 @@ pub trait CompactDevice {
     /// Launch deferred invariant check `ws_check` on `next[..n_next]`.
     fn check(&mut self, n_next: u64) -> Result<(), Self::Error>;
 
-    /// Read full `[gen_all, gen_in, added, err, inv_key]` from `stats` and `[lost, _, distinct, err]` from `fstats`.
-    fn read_stats_pair(&self) -> Result<([u64; 5], [u64; 4]), Self::Error>;
+    /// Read the counters of `expand` and `check`, and those of the compact set.
+    fn read_stats(&self) -> Result<(BfsStats, SetStats), Self::Error>;
 
-    /// Insert `next[..n_next]` into the compact set and return `fstats` `[lost, _, distinct, err]`.
-    fn vinsert(&mut self, n_next: u64) -> Result<[u64; 4], Self::Error>;
+    /// Insert `next[..n_next]` into the compact set and return its counters.
+    fn vinsert(&mut self, n_next: u64) -> Result<SetStats, Self::Error>;
 
     /// Zero the per-level deduplication table.
     fn zero_table(&mut self) -> Result<(), Self::Error>;
@@ -203,16 +214,16 @@ pub fn run_device_compact<D: CompactDevice>(
             n_next
         };
 
-        let (st, f) = dev.read_stats_pair()?;
-        let reported = expand_err | st[3] | f[3];
+        let (st, f) = dev.read_stats()?;
+        let reported = expand_err | st.err | f.err;
         let err = cfg.level_errors(full, reported, n_next, sym_overflowed);
         if err != 0 {
-            let inv = if sym_overflowed { 0 } else { inv_code(st[4]) };
+            let inv = if sym_overflowed { 0 } else { st.inv };
             let stop = level_stop(meta, tot.depth, Stop::new(err, inv), |init| {
                 dev.eval_init(init)
             })?;
-            tot.gen_all = st[0].saturating_add(meta.init_generated);
-            tot.gen_in = st[1];
+            tot.gen_all = st.gen_all.saturating_add(meta.init_generated);
+            tot.gen_in = st.gen_in;
             tot.distinct = distinct;
             let extra = report(&tot);
             return Ok(DeviceCompactOutcome {
@@ -226,14 +237,14 @@ pub fn run_device_compact<D: CompactDevice>(
             });
         }
         let f = dev.vinsert(n_next)?;
-        if f[3] & ERR_SET_FULL != 0 {
-            // In non-symmetry mode f[2] tracks cumulative distinct states across filter calls;
+        if f.err & ERR_SET_FULL != 0 {
+            // In non-symmetry mode `f.added` tracks cumulative distinct states across filter calls;
             // in symmetry mode we track `distinct` directly on the host.
-            let lost = f[0];
+            let lost = f.lost;
             let held = if meta.symmetry {
                 distinct + n_next - lost
             } else {
-                f[2] - lost
+                f.added - lost
             };
             let cap = g.nb * g.per as u64;
             return Err(D::capacity_limit_error(
@@ -250,7 +261,7 @@ pub fn run_device_compact<D: CompactDevice>(
         distinct = if meta.symmetry {
             distinct + n_next
         } else {
-            f[2]
+            f.added
         };
 
         // The level table only deduplicates within a level (unused past depth 0 under SYMMETRY).
@@ -271,9 +282,9 @@ pub fn run_device_compact<D: CompactDevice>(
             tot.init = n_next;
         }
         if n_next == 0 {
-            let (st, _) = dev.read_stats_pair()?;
-            tot.gen_all = st[0].saturating_add(meta.init_generated);
-            tot.gen_in = st[1];
+            let (st, _) = dev.read_stats()?;
+            tot.gen_all = st.gen_all.saturating_add(meta.init_generated);
+            tot.gen_in = st.gen_in;
             tot.distinct = distinct;
             break;
         }
@@ -282,7 +293,7 @@ pub fn run_device_compact<D: CompactDevice>(
         if let Some(p) = cfg.progress {
             p(
                 tot.depth,
-                st[0].saturating_add(meta.init_generated),
+                st.gen_all.saturating_add(meta.init_generated),
                 distinct,
                 n_next,
             );

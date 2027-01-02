@@ -25,7 +25,7 @@ mod walk;
 pub mod wire;
 
 pub use analysis::Division;
-pub use c::{Dialect, emit};
+pub use c::{Dialect, define_constants, emit, kernel_constants, program_head};
 pub use coverage::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;

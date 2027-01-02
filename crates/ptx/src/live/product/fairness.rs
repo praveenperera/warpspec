@@ -1,12 +1,13 @@
 //! Which components a fair accepting behavior can stay in
 
+use warpspec_abi::kernel::{F_ACCEPT, F_CYCLIC, F_DISCARD, P_ACTIVE, P_AGAIN, P_FOUND};
+
 use crate::isa::{Atom, Body, Class, It, Op2, Reg};
 use crate::kernels::mov;
 use crate::live::product::{Edge, Pp, Prod, Row};
 use crate::live::words::{
     and, atom, bit, eq32, flag, if_else, ld32, ne32, or, set_flag, st32, unless, when, words_at,
 };
-use crate::live::{F_ACCEPT, F_CYCLIC, F_DISCARD, P_ACTIVE, P_AGAIN, P_FOUND};
 
 impl Prod<'_> {
     pub(super) fn flags_cell(&self, b: &mut Body, p: &Pp, row: &Row) {

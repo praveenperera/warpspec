@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use warpspec_abi::kernel::cuda::WALK_WORDS;
 use warpspec_gpu::abi::WALK_RUNNING;
 use warpspec_gpu::sim::{SimDevice, StepResult, Walker, run as run_sim};
 use warpspec_lir::admission::{Admitted, Simulate};
@@ -18,9 +19,7 @@ use crate::search::{R, SearchError, drv_err};
 
 use warpspec_gpu::launch::{BLOCK, grid};
 
-/// Words of cu/sim.cuh's `WsWalk`
-const WALK_WORDS: usize = 6;
-
+/// Reads [`WALK_WORDS`] words, cu/sim.cuh's `WsWalk`
 fn walk_of(w: &[u64]) -> Walk {
     Walk {
         rng: w[0],
@@ -327,24 +326,5 @@ impl Walker for Simulator<'_> {
 
     fn replay(&mut self, o: &Options, id: u64, depth: u64) -> R<(Vec<Vec<u64>>, Walk)> {
         Self::replay(self, o, id, depth)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sim_kernels_match_abi_error_bits() {
-        for (name, v) in [
-            ("WS_SIM_ERR_INVARIANT", ERR_INVARIANT),
-            ("WS_SIM_ERR_ENCODING", ERR_ENCODING),
-            ("WS_SIM_ERR_DEADLOCK", ERR_DEADLOCK),
-        ] {
-            assert!(
-                crate::SIM_KERNELS.contains(&format!("#define {name} {v}u\n")),
-                "{name}"
-            );
-        }
     }
 }

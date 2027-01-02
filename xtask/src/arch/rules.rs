@@ -860,6 +860,7 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
     (
         "warpspec-cuda",
         &[
+            "warpspec-abi",
             "warpspec-cachefile",
             "warpspec-gpu",
             "warpspec-lir",
@@ -935,7 +936,7 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
             "warpspec-value",
         ],
     ),
-    ("warpspec-store", &[]),
+    ("warpspec-store", &["warpspec-abi"]),
     ("warpspec-syntax", &[]),
     ("warpspec-tableau", &["warpspec-sema"]),
     (

@@ -1,6 +1,8 @@
 //! The exact visited set: the open-addressing table of fingerprints, the dense bitmap of
 //! one-word states, and `ws_rehash`
 
+use warpspec_abi::kernel;
+
 use crate::isa::{Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op2, Reg, Space, Src};
 use crate::kernels::frame::{
     entry, entry_addr, flush, kernel_params, next_index, skip_idle_warp, stride_loop, update,
@@ -9,7 +11,7 @@ use crate::kernels::key::Key;
 use crate::kernels::{ERR_TABLE_FULL, Kernels};
 
 /// A probe sequence this long means the table is effectively full
-pub(crate) const MAX_PROBE: u64 = 1 << 16;
+pub(crate) const MAX_PROBE: u64 = kernel::MAX_PROBE as u64;
 
 /// Probes the table at `table` of `cap` slots for `key` as bfs.cuh's ws_insert, going to
 /// `present` when it holds `key`, `added` when this call put it there and `full` when the
@@ -143,8 +145,8 @@ pub(super) fn contains(b: &mut Body, table: Reg, cap: Reg, key: Key, present: u3
     b.goto(top);
 }
 
-/// Goes to `full` once the error bits at `err_word` say the table is full, reading them every
-/// 256 probes: near full every probe walks most of the window, so a thread stops with the
+/// Goes to `full` once the error bits at `err_word` say the table is full, reading them as
+/// `POLL_MASK` spaces them: near full every probe walks most of the window, so a thread stops with the
 /// rest, and short probes never reach the load
 pub(crate) fn poll_full(b: &mut Body, probes: Reg, err_word: Reg, full: u32) {
     let probe = b.label();
@@ -153,8 +155,8 @@ pub(crate) fn poll_full(b: &mut Body, probes: Reg, err_word: Reg, full: u32) {
     } else {
         It::U64
     };
-    let k = b.op2(Op2::And, t, probes, 255);
-    let due = b.setp(Cmp::Eq, t, k, 255);
+    let k = b.op2(Op2::And, t, probes, u64::from(kernel::POLL_MASK));
+    let due = b.setp(Cmp::Eq, t, k, u64::from(kernel::POLL_MASK));
     b.branch(due, false, probe);
     let e = b.reg(Class::B64);
     b.push(Inst::LdRelaxed {

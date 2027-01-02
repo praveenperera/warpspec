@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use warpspec_cachefile::CacheDir;
 use warpspec_lir::gpu::Blocker;
+use warpspec_lir::{Dialect, kernel_constants};
 use warpspec_ptx::Target;
 use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
@@ -78,6 +79,7 @@ pub(super) fn direct(
         &meta.name,
         &ir_digest,
         GENERATOR_CONTRACT_HASH,
+        &kernel_constants(Dialect::Cuda),
     );
     let ((cubin, ptx), cache) = producer.cached(cache, &key, arch, || {
         let ptx = match program {

@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use eyre::{Result, bail};
 use serde_json::json;
-use warpspec_gpu::abi::{ERR_SET_FULL, ERR_TABLE_FULL, inv_code};
+use warpspec_abi::kernel::cuda::{SET_WORDS, ST_WORDS};
+use warpspec_gpu::abi::{ERR_SET_FULL, ERR_TABLE_FULL};
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use warpspec_lir::admission::{Admitted, Compact};
 use warpspec_store::spill::{Config, Faults, Misses, decode};
@@ -14,7 +15,7 @@ use crate::cset;
 use crate::driver::Buffer;
 use crate::search::{
     Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable, Totals,
-    drv_err, finish,
+    drv_err, finish, read_set_stats, read_stats,
 };
 use crate::{ModelMeta, Stop};
 
@@ -124,15 +125,15 @@ impl SpillDevice for CudaSpill<'_> {
                 &self.stats,
             )?;
         }
-        let st = self.stats.download_prefix(5)?;
+        let st = read_stats(&self.stats)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];
         let mut span = SpanExpand {
             n_cand,
-            gen_all: st[0],
-            gen_in: st[1],
-            added: st[2],
-            err: st[3],
-            inv: inv_code(st[4]),
+            gen_all: st.gen_all,
+            gen_in: st.gen_in,
+            added: st.added,
+            err: st.err,
+            inv: st.inv,
             misses_collected: false,
         };
         // Plain spans are filtered separately, after deciding whether to split.
@@ -145,7 +146,7 @@ impl SpillDevice for CudaSpill<'_> {
             span.added = 0;
         }
         span.misses_collected = n_cand <= self.cands
-            && st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0;
+            && st.err & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0;
         if !span.misses_collected || n_cand == 0 {
             return Ok(span);
         }
@@ -210,7 +211,7 @@ impl SpillDevice for CudaSpill<'_> {
             &self.fstats,
         )?;
         let n_miss = self.miss_len.download_prefix(1)?[0];
-        self.check(self.fstats.download_prefix(4)?[3])?;
+        self.check(read_set_stats(&self.fstats)?.err)?;
         self.gpu.fingerprints(&self.miss, n_miss, &self.fps)?;
         let (at, k) = (out.words.len(), n_miss as usize);
         out.words.resize(at + k * w, 0);
@@ -227,10 +228,10 @@ impl SpillDevice for CudaSpill<'_> {
         self.stats.zero()?;
         self.gpu
             .check(&self.cur, (words.len() / w) as u64, &self.stats)?;
-        let st = self.stats.download_prefix(5)?;
+        let st = read_stats(&self.stats)?;
         Ok(Faults {
-            err: st[3],
-            inv: inv_code(st[4]),
+            err: st.err,
+            inv: st.inv,
         })
     }
 
@@ -244,9 +245,9 @@ impl SpillDevice for CudaSpill<'_> {
         self.fstats.zero()?;
         self.gpu
             .vinsert(&self.cur, n, &self.set, self.g.nb, &self.fstats)?;
-        let f = self.fstats.download_prefix(4)?;
-        self.check(f[3] & !ERR_SET_FULL)?;
-        Ok(f[0])
+        let f = read_set_stats(&self.fstats)?;
+        self.check(f.err & !ERR_SET_FULL)?;
+        Ok(f.lost)
     }
 
     fn flush_hot_buckets(
@@ -325,8 +326,8 @@ pub(crate) fn run(
         fps: gpu.alloc(cands, 1)?,
         cand_len: gpu.alloc(1, 1)?,
         miss_len: gpu.alloc(1, 1)?,
-        stats: gpu.alloc(5, 1)?,
-        fstats: gpu.alloc(4, 1)?,
+        stats: gpu.alloc(1, ST_WORDS)?,
+        fstats: gpu.alloc(1, SET_WORDS)?,
         slots,
         frontier,
         cands,

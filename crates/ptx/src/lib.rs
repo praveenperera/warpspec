@@ -36,7 +36,6 @@ mod tests;
 
 use std::fmt;
 
-pub use kernels::abi;
 use warpspec_abi::walk::StepRule;
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::{GpuModule, Probe, Purpose, VerdictReady};

@@ -25,7 +25,7 @@ use warpspec_lir::build::{
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, Int, Module, Pass, Ty};
 use warpspec_lir::opt::optimize;
-use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with};
+use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with, program_head};
 
 const PRIME: u64 = 0x0000_0100_0000_01b3;
 const MIXK: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -446,7 +446,8 @@ fn wide_carrier_ops_match_a_native_reference_across_backends() {
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n",
+            program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         for &(seed, s) in &inputs {
@@ -1272,7 +1273,8 @@ fn main() {{
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n",
+            program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         let i32_lit = |x: i32| {
@@ -1587,7 +1589,8 @@ fn main() {{
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n",
+            program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         for k in ORDER_KS {

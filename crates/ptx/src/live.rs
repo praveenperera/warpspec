@@ -36,6 +36,7 @@ mod product;
 mod record;
 mod words;
 
+use warpspec_abi::kernel::{ERR_EDGES_FULL, ERR_STATES_FULL};
 use warpspec_lir::ir::{self, Int, Module, Pass, Ty};
 use warpspec_lir::meta::LiveMeta;
 
@@ -46,80 +47,7 @@ use crate::lower::{DataSet, ModuleCx, PrunedCodes, R};
 use product::Prod;
 use record::{Rec, insert_fn, resolve};
 
-pub use crate::kernels::abi::FLAG_DEADLOCK;
-
-/// The recording's control words, u64s: generated, generated in the model, unused, error
-/// bits, the most of `u32::MAX - failed invariant code`, then the next state id and the real
-/// edges so far
-pub const R_GEN_ALL: usize = 0;
-pub const R_GEN_IN: usize = 1;
-pub const R_ERR: usize = 3;
-pub const R_INV: usize = 4;
-pub const R_STATES: usize = 5;
-pub const R_EDGES: usize = 6;
-/// The least and greatest `[][A]_v` failure key of a level, then of a step atom error, then of
-/// a state atom error, each pair (min, max): the host resets the mins to `u64::MAX` and the
-/// maxes to 0 before each level
-pub const R_ACT_MIN: usize = 7;
-/// Control words the recording's buffer holds
-pub const R_WORDS: usize = 16;
-
-/// More states than the recording holds
-pub const ERR_STATES_FULL: u64 = warpspec_abi::ERR_STATES_FULL;
-/// More edges than the recording holds
-pub const ERR_EDGES_FULL: u64 = warpspec_abi::ERR_EDGES_FULL;
-/// Two of Init's distinct states share a fingerprint
-pub const ERR_INIT: u64 = warpspec_abi::ERR_INIT;
 const FULL: u64 = ERR_TABLE_FULL | ERR_STATES_FULL | ERR_EDGES_FULL;
-
-/// The product's control words, u32s: set by a sweep that changed something, the least root
-/// of a fair accepting component (`u32::MAX` for none), set by a verdict that pruned a
-/// component, set while cells remain to decompose, reachable cells, the lasso's component
-/// root, a seek's start cell, the lasso's start cell, and a seek's hit: claimed, its cell and
-/// the cell before it
-pub const P_CHANGED: usize = 0;
-pub const P_FOUND: usize = 1;
-pub const P_AGAIN: usize = 2;
-pub const P_ACTIVE: usize = 3;
-pub const P_NODES: usize = 4;
-pub const P_ROOT: usize = 5;
-pub const P_CUR: usize = 6;
-pub const P_START: usize = 7;
-pub const P_HIT: usize = 8;
-pub const P_HIT_V: usize = 9;
-pub const P_HIT_U: usize = 10;
-/// u32 control words the product's buffer holds
-pub const P_WORDS: usize = 16;
-/// A seek hit's `from` saying the seek's start already met its need
-pub const HERE: u32 = u32::MAX;
-
-/// Component flag bits, read at roots: the component has an internal edge, the verdict to
-/// discard it, acceptance set i met at `F_ACCEPT + i`, then four bits per fairness constraint
-/// ([`fair_bit`])
-pub const F_CYCLIC: u32 = 0;
-pub const F_DISCARD: u32 = 1;
-pub const F_ACCEPT: u32 = 2;
-
-/// What a seek looks for (the `p_need` parameter): a cell in acceptance set x, a cell where
-/// constraint x's A is disabled, an edge that is constraint x's `<<A>>_v` step, any edge, or
-/// cell x
-pub const NEED_ACCEPT: u64 = 0;
-pub const NEED_DISABLED: u64 = warpspec_abi::NEED_DISABLED;
-pub const NEED_TAKEN: u64 = 2;
-pub const NEED_ANY_EDGE: u64 = 3;
-pub const NEED_CELL: u64 = 4;
-
-/// The flag bit of fairness constraint j: `which` 0 for a state where A is enabled, 1 for one
-/// where it is disabled, 2 for an internal `<<A>>_v` edge, 3 for the verdict to prune its
-/// enabled states
-pub fn fair_bit(n_acc: u32, j: u32, which: u32) -> u32 {
-    F_ACCEPT + n_acc + 4 * j + which
-}
-
-/// u32 words of component flags per cell, for a tableau of `n_acc` acceptance sets
-pub fn flag_words(n_acc: u32, n_fair: u32) -> u32 {
-    (2 + n_acc + 4 * n_fair).div_ceil(32)
-}
 
 /// The kernel that seeds Init's states, the kernel that expands one level, and the one that
 /// resolves real edges' target slots into ids
@@ -305,7 +233,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
         resolve(),
     ];
     for (c, chk) in live.checks.iter().enumerate() {
-        let p = Prod::new(c, chk, live);
+        let p = Prod::new(c, chk, live)?;
         funcs.extend(Sweep::ALL.iter().map(|&s| p.sweep(s)));
     }
     let mut all = data.functions(&cx)?;

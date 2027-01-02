@@ -33,7 +33,8 @@ Init's evidence, the widths a device can run and the cfg's VIEW. The launches in
 | A failure kept across a retry of an ordered level | `Failures` in `crates/gpu/src/bfs/ordered.rs` |
 | Whether a stop is a capacity or a failure to replay | `LevelStop` in `crates/gpu/src/lib.rs` |
 | The first failing initial state, in Init's order | `resolve_init_stop` in `crates/gpu/src/lib.rs` |
-| Error bits, and which capacity outranks which | `crates/gpu/src/abi.rs`, from `warpspec-abi` |
+| Error bits, control words, limits and other constants the kernels share with the host | `crates/abi/src/kernel.rs` |
+| Which capacity outranks which | `crates/gpu/src/abi.rs` |
 | Launch grids and checked buffer sizes | `crates/gpu/src/launch.rs` |
 | When the table is a dense bitmap | `crates/gpu/src/dense.rs` |
 | A candidate or frontier count past its buffer | `span_full` in `crates/gpu/src/abi.rs` |
@@ -75,9 +76,6 @@ inserted or taken for a repeat, on any backend.
 3. The tests are `crates/gpu/src/mock/bfs/keys.rs` here,
    `crates/lir/tests/trap_parity.rs` for Metal and CUDA C++, and
    `crates/ptx/src/tests/trap_parity.rs` for PTX.
-   `kernels_read_keys_through_the_prelude` in `crates/metal/src/lib.rs` and
-   `kernels_read_keys_through_ws_key` in `crates/cuda/src/search.rs` fail when a
-   kernel asks the model for a key itself.
 
 ## Tests
 
