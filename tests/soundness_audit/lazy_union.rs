@@ -314,11 +314,13 @@ fn unshared_unions_preserve_operand_order_and_multiplicity() {
         let pair = [json!({"x":"<<0, 0>>","s":"{<<5, 5>>}"})];
         let (why, answer) = match name {
             "CupVarBesideBuilt" => (Some(Decline::SetOrder), Answer::passed((3, 4, 2))),
-            "FcnUnion" | "RecurUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
-            "FunctionWitness" | "RecursiveWitness" => (
+            "FcnUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
+            "RecurUnion" => (None, Answer::passed((2, 3, 2))),
+            "FunctionWitness" => (
                 Some(UNBUILT),
                 Answer::invariant_error(75, "Inv", (1, 1, 1), &single),
             ),
+            "RecursiveWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &single)),
             "NestedWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &pair)),
             "EnCupLazyUnknown" => (None, Answer::passed((1, 2, 1))),
             _ => unreachable!(),
@@ -1010,14 +1012,7 @@ fn a_lazy_filter_stops_at_the_first_witness() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a lazy set whose member test fails as it enumerates",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]
@@ -1088,12 +1083,7 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
             &spec(&name, "x", &defs.join("\n")),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::SetOrder),
-            Answer::passed((2, 2, 2)),
-        );
+        verify(&tla, &cfg, None, Answer::passed((2, 2, 2)));
     }
 
     // `y = 0` is not syntactically constant, so shape analysis walks both arms of all 28 IFs
@@ -1115,7 +1105,7 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
         &spec(name, "x, y", &defs.join("\n")),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(&tla, &cfg, Some(UNBUILT), Answer::passed((1, 2, 1)));
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 /// `UNION` follows `UnionValue.union`: a `SetEnumValue` of `SetEnumValue`s (or empty `{}`)

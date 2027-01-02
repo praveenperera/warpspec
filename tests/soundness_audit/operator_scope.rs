@@ -19,7 +19,7 @@ fn assert_all_backends(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)]
                 let (d, g, _) = counts(&v);
                 assert_eq!((d, g), (distinct, generated), "{at}: {v}");
             }
-            Verdict::Error(exit) => {
+            Verdict::Error(exit) | Verdict::ErrorTrace(exit, ..) => {
                 assert_eq!(code, Some(exit), "{at}: {v}");
                 assert_eq!(v["violation"], serde_json::Value::Null, "{at}: {v}");
             }

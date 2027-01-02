@@ -145,7 +145,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         match self.value(s, env, st)? {
             CoreVal::Static(c) => {
                 if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {

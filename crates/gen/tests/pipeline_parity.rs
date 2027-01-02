@@ -1246,12 +1246,12 @@ fn a_filter_over_subsets() {
         ),
         (
             "SubsetAssert",
-            Answer::Declines(End::InitError, (2, 2, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (2, 2, 1)),
             "Assert(e # 2, \"e = 2\")",
         ),
         (
             "SubsetInt",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (1, 1, 1)),
             "e",
         ),
     ] {
