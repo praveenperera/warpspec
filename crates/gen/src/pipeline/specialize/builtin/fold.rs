@@ -6,6 +6,7 @@ use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, HeldAs, Repeats};
 use super::super::env::{Bound, Env};
+use super::super::value::SEQ_ROOM;
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
 use super::sequence::is_sequence;
 use crate::pipeline::analysis::{FoldMethod, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval};
@@ -415,6 +416,12 @@ impl<'a> Spec<'a> {
         f: impl Fn(&mut Self, Evaluated) -> R<Evaluated>,
     ) -> R<Evaluated> {
         let sort = held.sort.clone();
+        // its calls may grow a sequence whose length nothing bounds
+        if let FoldSource::While { .. } = source
+            && self.shapes.holds_open_run(held.shape)
+        {
+            self.joined = self.joined.max(SEQ_ROOM);
+        }
         let seed = self.convert(seed, &sort, None);
         let acc = self.temp(sort.clone(), held.shape);
         let value = CoreVal::Dynamic(acc, sort.clone());

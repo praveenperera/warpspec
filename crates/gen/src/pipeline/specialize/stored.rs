@@ -48,7 +48,8 @@ pub(crate) struct Registers {
     /// Every integer some set may hold, where the stored forms list them
     pub set_integers: Option<BTreeSet<i32>>,
     /// The most elements a `\o` of the program gives, among those the stored forms bound by no
-    /// more than the sequences built at run time have room for
+    /// more than the sequences built at run time have room for, and all that room where a loop
+    /// over the calls of a recursion may hold one of no known length
     pub joined: u32,
 }
 

@@ -469,6 +469,14 @@ K(n, r) == IF n <= 0 THEN r ELSE K(n - 1, [r EXCEPT !.a = (@ + r.b) % 9, !.b = (
             "K(300 + x, [a |-> 0, b |-> x]).a",
         )
         .compiles(End::Pass, (7, 7, 7));
+        // the test on its length ends its growth
+        stepped(
+            "Refilled",
+            r"RECURSIVE R(_, _)
+R(n, s) == IF n <= 0 THEN s ELSE R(n - 1, IF Len(s) > 2 THEN <<>> ELSE Append(s, n % 4))",
+            "Len(R(300 * x + 2, <<>>))",
+        )
+        .compiles(End::Pass, (7, 7, 7));
         // each call writes the record again, so few of them are unfolded before the loop
         stepped(
             "Rebuilt",

@@ -266,6 +266,21 @@ impl<'t, C: Claim> Shapes<'t, C> {
         }
     }
 
+    /// Whether a value of `id` is or holds a sequence of no known most length
+    pub fn holds_open_run(&self, id: ShapeId<C>) -> bool {
+        match self.get(id) {
+            Shape::Bottom | Shape::Value(_) | Shape::Atoms(_) | Shape::Int(_) | Shape::Dynamic => {
+                false
+            }
+            Shape::Seq { elem, len } => len.is_none() || self.holds_open_run(*elem),
+            Shape::Set { elem, .. } => self.holds_open_run(*elem),
+            Shape::Tuple(parts) => parts.iter().any(|part| self.holds_open_run(*part)),
+            Shape::Records(rows) => (rows.iter().flat_map(|row| row.0.iter()))
+                .any(|(_, part)| self.holds_open_run(*part)),
+            Shape::Fun { range, .. } | Shape::Map { range, .. } => self.holds_open_run(*range),
+        }
+    }
+
     /// The Boolean every value of `id` is, if one
     pub fn truth(&self, id: ShapeId<C>) -> Option<bool> {
         match self.known(id)?.node() {
