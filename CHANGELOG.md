@@ -6,6 +6,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 ### Upgrading from 0.4.0
 
+- The rustc CPU backend is removed. `--cpu-backend rustc`, `WARPSPEC_CPU_BACKEND=rustc` and `WARPSPEC_CPU_BACKEND=rust` exit 1 before any work in `check`, `tlc` and `conform`. Use `jit`, `interp` or `auto`. See [Removed](#removed).
 - `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts.
 - A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
@@ -15,18 +16,25 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
 
+### Removed
+
+- **The rustc CPU backend.** A CPU check runs on the Cranelift JIT or the interpreter, and no check needs cargo or a Rust toolchain. `--cpu-backend auto` chooses as before. `--build-only` keeps the JIT's code; it no longer builds a standalone runner.
+- `warpspec gen --target rust` still writes a model's Rust.
+- `warpspec doctor` no longer reports the embedded runtime, cargo or rustc, in text or in `--json`.
+- Rustc runners and build directories that 0.4.0 left in the cache count toward the default 128 MiB limit, and the next trim removes them before any compiled image. `cache clean --models --target` removes them now.
+
 ### Compiler and backends
 
-- The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
+- The Cranelift JIT, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
-- The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
+- The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` check stops with exit 1.
 - More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
-- The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
+- The JIT runs models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
 - These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.
-- `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
+- `--cpu-backend jit` checks models whose startup draws a random value, such as `C == RandomElement(1..3)`. It keeps the value startup drew, as the interpreter does.
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.
 - Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
@@ -74,7 +82,6 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `check --json` gives `tier0.fallback_kind` when the interpreter answers in place of the compiled pipeline: `declined`, `unsupported`, `unsettled`, `encoding` or `limit`. An `encoding` fallback can also name its trap in `tier0.fallback_trap`.
 - JSON reports include `error.reason` to identify why a check stopped, and `invariants_before_stop` for violations a `--continue` check found before it stopped. `threads` gives how many threads the interpreter searched on. A stopped report never presents a partial search as a result.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without a retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
-- A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.
 - `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name, and reports the worker's level separately from graph depth. An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780.
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused.
 - Long searches show progress with several threads and with redirected output. On Unix, SIGTERM reports partial counts when possible and exits without a verdict.
@@ -82,7 +89,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A spec, cfg or imported module can be a named pipe or another input that can be read only once. `check`, `check --gpu-report`, `gen` and `warpspec tlc` read each file once, where they waited forever for a second copy.
 - A source edited during a check, or a `_TLCTrace.tla`, `_Possible.tla` or Java override class added, no longer leaves tier 0 or the code cache with an answer for other files, even if the change is undone before the check ends.
 - `warpspec tlc -tool -simulate` prints the messages about the initial states before the first progress message on every backend.
-- `warpspec tlc --cpu-backend jit` and `rustc` stop with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
+- `warpspec tlc --cpu-backend jit` stops with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
 - When an evaluation error stops `Init`, `-dump` keeps the initial states accepted before the error, as TLC does.
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
 - Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.

@@ -4,7 +4,7 @@
 
 To compare WarpSpec with TLC on a suite of models, use [`cargo xtask verify-conformance --suite tlc-test-model`](../xtask/README.md#conformance-suites). It compares checker results, including traces and printed output. Use `--backend` for that command and `--cpu-backend` for log matching.
 
-`warpspec conform` reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. With `--cpu-backend auto`, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
+`warpspec conform` reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. With `--cpu-backend auto`, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
 
 If compilation exceeds a limit you set with `--max-temps` or `--max-code-mb`, the command stops with exit 1 even under `auto`. These limits do not apply to `interp`.
 
@@ -33,7 +33,7 @@ warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 | `--no-auto-widen` | off | Refuse a compiled layout that needs more integer, sequence or sparse-set room than the layout budgets allow |
 | `--max-temps N` | `4000000` | Stop with exit 1 if compiling the model needs more than `N` temporaries. Without this flag, `auto` uses the interpreter above the default. `0` removes the limit. Ignored by `interp` |
 | `--max-code-mb MB` | none | Stop with exit 1 if the generated Rust exceeds `MB` MiB. `0` removes the limit. Ignored by `interp` |
-| `--cpu-backend <auto\|jit\|rustc\|interp>` | `WARPSPEC_CPU_BACKEND` or `auto` | Select the CPU engine. An explicit flag overrides the environment |
+| `--cpu-backend <auto\|jit\|interp>` | `WARPSPEC_CPU_BACKEND` or `auto` | Select the CPU engine. An explicit flag overrides the environment |
 | `--lib DIR` | none | Add a module search directory. Repeat for more directories |
 | `--cache-dir DIR` | `WARPSPEC_CACHE_DIR` or the OS cache directory | Set the compiled model cache directory |
 | `--cache-max SIZE` | `WARPSPEC_CACHE_MAX` or `128M` | Limit the managed cache size, e.g. `2G`, `0` or `unlimited` |
@@ -130,7 +130,7 @@ A mismatch requires a complete search for matching states. If automatic selectio
 |---|---|
 | `verdict` | `conforms`, `init_mismatch`, `transition_mismatch`, `violation` or `error` |
 | `exit_code` | The exit code above |
-| `spec`, `cfg`, `log`, `cpu_backend` | Input paths and the selected engine (`jit`, `rustc` or `interp`). The engine can be `null` on an early error |
+| `spec`, `cfg`, `log`, `cpu_backend` | Input paths and the selected engine (`jit` or `interp`). The engine can be `null` on an early error |
 | `observations`, `matched` | Observations in the log and observations matched (the failing one included for a violation) |
 | `hidden`, `stutter` | Hidden step limit and whether stuttering is allowed |
 | `explored` | Generated successor copies, including pruned copies, counted once |

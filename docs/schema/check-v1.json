@@ -35,7 +35,7 @@
     },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],
-      "description": "What ran a CPU check: jit, rustc or the interpreter (interp). The value c is retained for schema v1 compatibility with pre-v0.3 reports."
+      "description": "What ran a CPU check: jit or the interpreter (interp). The values c and rustc are retained for schema v1 compatibility with the reports of releases before 0.3.0 and 0.5.0."
     },
     "threads": { "type": ["integer", "null"], "minimum": 1, "description": "The CPU threads that searched. The interpreter searches on one, whatever --threads asks, where a spec needs TLC's order on one worker" },
     "workers_ran": { "type": "integer", "minimum": 1, "description": "Most workers that took work in the same search batch, or one for serial execution. Absent when not measured" },

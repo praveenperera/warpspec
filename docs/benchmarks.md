@@ -40,7 +40,7 @@ The generator was written without looking at PaxosCommit. On RM = 3, GPU search 
 
 ### Apple silicon (Metal)
 
-On an Apple M4 Pro Mac mini, the Metal backend searches the same generated models, lowered to MSL and compiled in-process (0.05 to 0.3 s, against 1.4 to 2.9 s of `rustc` for the rustc CPU runner, which `--cpu-backend rustc` selects; automatic CPU selection can also compile in-process with Cranelift). Times are medians of 7 runs of search time, except PaxosCommit RM = 3 (median search of repeated runs with `--slots 2^31 --frontier 160000000`). The CPU column is the rustc-built CPU checker on the same Mac with 14 threads. Every row matches TLC's distinct, generated and depth exactly.
+On an Apple M4 Pro Mac mini, the Metal backend searches the same generated models, lowered to MSL and compiled in-process (0.05 to 0.3 s, against 1.4 to 2.9 s of `rustc` for the rustc CPU runner these runs used, which 0.5.0 removed; CPU checks compile in-process with Cranelift). Times are medians of 7 runs of search time, except PaxosCommit RM = 3 (median search of repeated runs with `--slots 2^31 --frontier 160000000`). The CPU column is the rustc-built CPU checker on the same Mac with 14 threads. Every row matches TLC's distinct, generated and depth exactly.
 
 | Model | Distinct states | Generated | Depth | CPU (M4 Pro) | Metal (M4 Pro) |
 |---|---:|---:|---:|---:|---:|
@@ -230,7 +230,7 @@ Call-by-need staging, word-parallel bitset lowering and runtime family loops cut
 
 ### `warpspec check --cpu` compile time
 
-These times are for the rustc CPU runner, which `--cpu-backend rustc` selects. Use `--cpu-backend jit` to compile in-process with Cranelift.
+These times are for the rustc CPU runner, which `--cpu-backend rustc` selected before 0.5.0 removed it. CPU checks now compile in-process with Cranelift.
 
 Building the drivers once as the `warpspec_host` library with incremental release builds reduced compile time for new and edited specs. The table compares builds before and after that change, with inlining experiments disabled. Each entry is the median of four end-to-end runs on a 24-core machine under other load, with a warm shared Cargo target directory. The edit runs used `--no-cache` to regenerate the model and rebuild the runner. The cached runs reused a runner and, after the change, skipped generation. State counts matched and search times stayed within run-to-run variation.
 

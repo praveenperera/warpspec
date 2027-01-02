@@ -68,8 +68,11 @@ Classify every TLC difference before changing code or test expectations:
 ## Backend parity
 
 - A soundness fix in one engine or storage mode lands in every sibling, with a test on
-  each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
-  runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
+  each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the emitted Rust
+  the rustc reference runs, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
+- rustc is a reference for tests, never a CPU backend. `crates/reference` builds the
+  unpublished `warpspec-reference`, which runs the product's own modules over a model rustc
+  compiled. Nothing the product ships may depend on it, and `src/` may not run cargo or rustc.
 - Keep the packed build results in `crates/gen/src/pipeline/lower/walk.rs`, the fault codes
   in `crates/gen/src/pipeline/lower/walk/fail.rs`, and the `build`, `fault` and invariant
   functions in `crates/gen/src/pipeline/lower/entry.rs` consistent with the shared trace
@@ -111,7 +114,7 @@ Classify every TLC difference before changing code or test expectations:
 ## Tests
 
 - Keep `tests/soundness_audit.rs` (one module per bug class) green, including
-  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include a cold default check with tier 0
+  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the rustc reference and a cold default check with tier 0
   on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC

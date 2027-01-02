@@ -165,7 +165,7 @@ Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[works
 Two xtasks check this before a tag:
 
 - `cargo xtask package-check` (run by CI) checks that each published crate has a description, license and repository, pins its internal dependencies exactly, packages under crates.io's 10 MiB limit, and reads no file outside itself.
-- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with the rustc runner that install builds, comparing the verdict and counts with TLC's.
+- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with it on the JIT, comparing the verdict and counts with TLC's.
 
 ## Publishing
 

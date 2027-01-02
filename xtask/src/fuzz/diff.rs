@@ -50,8 +50,8 @@ use serde_json::json;
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
 use super::oracle::{
-    CpuBackend, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered,
-    Walk, Warpspec, WsMode,
+    CpuBackend, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered, Walk, Warpspec,
+    WsMode,
 };
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;

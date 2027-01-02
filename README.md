@@ -50,7 +50,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla
 ```
 
-The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
+The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
 
 For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. The [install script](scripts/install.sh) installs the [agent skill](skills/warpspec/SKILL.md) when you pass `--skill-dir DIR`.
 
@@ -133,7 +133,7 @@ WarpSpec prints a function with a nonempty domain as a record when every key is 
 
 `PrintT(CounterExample)` orders action fields by when TLC first encountered their names. For example, `name` usually precedes `location`. If the spec introduces `location` first, that field prints first. When a check ended in an evaluation error, the record also has `console |-> FALSE`, as in TLC. The interpreter stops on the `CounterExample` of a temporal property's loop. If `Init` fails before it assigns every variable, a check with a `POSTCONDITION` or `_POSSIBLE` stops without a verdict, because TLC evaluates them over the partial state.
 
-The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. JSON trace dumps keep the original keys, including spaces and empty names. Aliases and postconditions keep the field order from the trace, even for names first read during search. If a field name makes the printed record ambiguous, replay stops with exit 1. A cold default check can run this model in the interpreter. JIT, rustc, and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records. Empty JSON objects are unsupported. Compiled checks stop if they cannot determine the order of strings created during search.
+The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. JSON trace dumps keep the original keys, including spaces and empty names. Aliases and postconditions keep the field order from the trace, even for names first read during search. If a field name makes the printed record ambiguous, replay stops with exit 1. A cold default check can run this model in the interpreter. JIT and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records. Empty JSON objects are unsupported. Compiled checks stop if they cannot determine the order of strings created during search.
 
 The interpreter accepts functions on `1..n` as sequences. For example, `Tail([i \in 1..2 |-> i])[1]` returns `2`. Like TLC, `DOMAIN` keeps a function lazy inside an application target. JSON trace dumps preserve TLC’s record field order.
 

@@ -12,7 +12,7 @@ FuzzTLA, Maven, and the JDK it builds with are dev-time oracles. `cargo xtask fu
 cargo xtask fuzz setup
 
 # the warpspec binaries the adapter runs
-CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
+CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p warpspec-reference
 
 # a pbt corpus that runs TLC, Apalache and warpspec on every entry
 cargo xtask fuzz init --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 --max-entries 6000 --seed 1
@@ -35,7 +35,7 @@ cargo xtask fuzz extract --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 6a93c60e ~/.c
 - `checkers = ["tlc", "apalache", "generic"]`.
 - `apalache = false` in the generic table, because warpspec reads neither the `Apalache` nor the `Variants` module. FuzzTLA then generates no folds or variants for any checker.
 - `label` in `[generator] ignore`, unless `--labels` is passed. Labels with parameters (`l(p) :: e`), which FuzzTLA generates inside quantifiers and actions, were 10 of the 17 refusals in a 20-entry trial run, when warpspec's generator still parsed with `tla-mc`. It now parses them as SANY does, so `--labels` puts them back in the comparison.
-- A warpspec limit per check (`--warpspec-timeout`, default 240 s) below FuzzTLA's own limit for the generic stage, and a memory scope of 8 GB per invocation, because each check builds a runner with rustc.
+- A warpspec limit per check (`--warpspec-timeout`, default 240 s) below FuzzTLA's own limit for the generic stage, and a memory scope of 8 GB per invocation.
 - `--archive <corpus>-warpspec-checked` for the adapter (see below).
 
 ## The adapter
@@ -153,7 +153,7 @@ The aggregate fails when any of these holds:
 FuzzTLA draws from TLA+ at large, so most of what it generates is either something warpspec refuses or plain integers and sets. It rarely reaches the features warpspec added since, and it never runs warpspec's other search modes. `cargo xtask fuzz diff` covers both. It has its own generator (`xtask/src/fuzz/spec.rs`), and it compares TLC with warpspec in every mode a spec can run in. It needs no FuzzTLA, Maven or Apalache: only `java`, a `tla2tools.jar` and a release warpspec.
 
 ```sh
-CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
+CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p warpspec-reference
 
 # 500 specs, 8 at a time; exits 1 when any check disagrees or a mandatory check
 # compares too few specs
@@ -229,14 +229,14 @@ For `community-io` and `statement-cache`, each run starts with a separate copy o
 
 ### The checks
 
-Each check uses pinned TLC (`faafd17`) as its reference. Checks that need the same TLC search share its result. Worker and storage checks do not use another WarpSpec run as the reference.
+Each check uses pinned TLC (`faafd17`) as its reference. The checks on `rustc` run `warpspec-reference`, the [development-only checker](architecture.md#the-rustc-reference) that compiles the model with rustc, from beside the `warpspec` under test; it must be built from this checkout. Checks that need the same TLC search share its result. Worker and storage checks do not use another WarpSpec run as the reference.
 
 Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including cold automatic selection. The compatibility CLI already uses TLC integers. The separate `default-ints` check runs the interpreter without `--tlc-ints`, using checked signed 64-bit arithmetic. If TLC reports an out-of-range literal or arithmetic overflow, this check records `no_reference` instead of comparing the wider result with the 32-bit error. The other checks still compare that error. Random campaigns include both integer modes. Use `--checks interp,default-ints` to compare them on any template.
 
 | Check | Reference | warpspec | Compared |
 |---|---|---|---|
-| `bfs` | TLC, `-workers 1` | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the state sequence and the invariant |
-| `threads`, `threads-jit`, `threads-interp` | TLC, `-workers 1` | `--threads 4` with `--cpu-backend rustc`, `jit` or `interp` | same as `bfs` |
+| `bfs` | TLC, `-workers 1` | `warpspec-reference`, `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the state sequence and the invariant |
+| `threads`, `threads-jit`, `threads-interp` | TLC, `-workers 1` | `--threads 4` with `warpspec-reference`, `--cpu-backend jit` or `interp` | same as `bfs` |
 | `compact` | TLC, `-workers 1` | `--compact 2^14` | same as `bfs` |
 | `spill` | TLC, `-workers 1` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | same as `bfs` |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
@@ -315,9 +315,9 @@ These defaults account for models a backend cannot check. An explicit `--min-cov
 
 | Template | Check | Minimum coverage |
 |---|---|---|
-| `lazy-function` | All checks requiring JIT or rustc | 15% |
-| `module-overrides` | All checks requiring JIT or rustc | 20% |
-| `runtime-class-set`, `mixed-failures` | All checks requiring JIT or rustc | 25% |
+| `lazy-function` | All checks requiring JIT or the rustc reference | 15% |
+| `module-overrides` | All checks requiring JIT or the rustc reference | 20% |
+| `runtime-class-set`, `mixed-failures` | All checks requiring JIT or the rustc reference | 25% |
 | `mixed-failures` | `continue-tlc` | 25% |
 | `subseq` | `dfid` | 35% |
 | `set-quantifier` | `dfid` | 15% |

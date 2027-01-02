@@ -213,9 +213,8 @@ pub const RETIRED_MODULES: &[RetiredModule] = &[
     RetiredModule {
         crate_dir: ".",
         module: "zero_rustc",
-        owner: "compiled CPU models run through src/runner, in process by the JIT or as a \
-                standalone rustc runner, and settle through the host's claim search and the \
-                reference machine",
+        owner: "compiled CPU models run through src/runner, in process by the JIT, and settle \
+                through the host's claim search and the reference machine",
     },
     RetiredModule {
         crate_dir: "crates/interp",
@@ -506,13 +505,6 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         owners: &["crates/host/src/storage.rs"],
         patterns: &[Pattern::Struct("ResolvedStorage")],
         why: "storage.rs alone resolves a search's keys, capacities and memory budget",
-    },
-    SingleOwner {
-        job: "artifact-lease",
-        scope: Scope::Crate("."),
-        owners: &["src/cache/lease.rs"],
-        patterns: &[Pattern::Struct("ArtifactLease")],
-        why: "one lease type keeps a cached artifact from eviction while a check runs it",
     },
     SingleOwner {
         job: "fallback-policy",
@@ -822,7 +814,6 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
             "warpspec-pcal",
             "warpspec-store",
             "warpspec-syntax",
-            "warpspec-tableau",
             "warpspec-trace",
             "warpspec-value",
         ],
@@ -902,6 +893,29 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
     ("warpspec-modules", &["warpspec-syntax"]),
     ("warpspec-pcal", &[]),
     ("warpspec-ptx", &["warpspec-abi", "warpspec-lir"]),
+    // compiles the product's modules, so it has the product's edges; nothing may depend on it
+    (
+        "warpspec-reference",
+        &[
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gen",
+            "warpspec-gpu",
+            "warpspec-host",
+            "warpspec-intern",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-metal",
+            "warpspec-modules",
+            "warpspec-pcal",
+            "warpspec-store",
+            "warpspec-syntax",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+    ),
     (
         "warpspec-sema",
         &[
