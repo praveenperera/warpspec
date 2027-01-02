@@ -136,9 +136,7 @@ impl<'a> Spec<'a> {
             | SetVal::Union(_)
             | SetVal::Intersect(..)
             | SetVal::Difference(..)
-            | SetVal::Filter { .. } => {
-                unsupported("walking a set TLC keeps lazily inside another")
-            }
+            | SetVal::Filter { .. } => unsupported("walking a set TLC keeps lazily inside another"),
             SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Sequences(_) => {
                 unsupported("walking an infinite set")
             }
