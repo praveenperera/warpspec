@@ -777,3 +777,48 @@ fn a_union_of_functions_fails_as_their_equality_does() {
         moves(one, "1..3", &inv);
     }
 }
+
+/// TLC builds a function it kept unbuilt to compare or update it, and the values that gives may
+/// hold a source though the function does not. TLC then counts every state
+#[test]
+fn a_value_an_unbuilt_function_gives_may_hold_a_source() {
+    for inv in [
+        r"[i \in SUBSET {1} |-> <<1>>] = [i \in SUBSET {1} |-> 5]",
+        r"[i \in {1} \X {1} |-> <<1>>] # [i \in {1} \X {1} |-> 5]",
+        r"<<[i \in {1} |-> <<1>>]>>[1] = [i \in {1} |-> 5]",
+        r#"[[i \in Nat |-> <<1>>] EXCEPT ![1]["a"] = 1] = 5"#,
+        r"[[i \in SUBSET {1} |-> <<1>>] EXCEPT ![{}].a = 5] = 5",
+    ] {
+        moves(inv, "1..2", inv);
+    }
+    // nothing in these can hold one
+    for inv in [
+        r#"[i \in SUBSET {1} |-> 1] = [i \in SUBSET {1} |-> "a"]"#,
+        r#"[[i \in Nat |-> i] EXCEPT ![1]["a"] = 1] = 5"#,
+    ] {
+        stays(inv, "1..2", inv, (1, 1));
+    }
+}
+
+/// `\cup` with an empty set gives its other operand a source, a number or a shared function too,
+/// and that operand keeps it inside a later comparison
+#[test]
+fn a_part_a_union_returned_keeps_its_source() {
+    for inv in [
+        r#"({} \cup 1) = 1 /\ UNION {{1}, {"a"}} = {}"#,
+        r#"({} \cup 1) = 1 /\ [i \in {1} |-> 1] = [i \in {1} |-> "a"]"#,
+        r"LET f == [i \in {1} |-> 1] IN ({} \cup f) = f /\ UNION {{f}, {5}} = {}",
+    ] {
+        moves(inv, "1..2", inv);
+    }
+}
+
+/// Following an update of an unbuilt function runs its entry no second time, which would repeat
+/// what the entry does
+#[test]
+fn an_update_of_an_unbuilt_function_runs_its_entry_once() {
+    let inv = r"/\ TLCSet(1, 0)
+       /\ [[i \in Nat |-> TLCSet(1, TLCGet(1) + 1)] EXCEPT ![0] = 3][0] = 3
+       /\ IF TLCGet(1) = 1 THEN Tail(<<0, 1>>) = 5 ELSE <<1>> = 5";
+    stays("one run", "1..2", inv, (1, 1));
+}

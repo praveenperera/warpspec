@@ -1091,6 +1091,36 @@ impl Machine<'_> {
         !adopted.is_empty() && adopted.contains(v)
     }
 
+    /// Whether a part of `v` may hold such a source, as `v` itself does in [`Self::adopted`]
+    pub(crate) fn adopted_within(&self, v: &Value) -> bool {
+        if self.calls.adopted.borrow().is_empty() {
+            return false;
+        }
+        let part = |x: &Value| self.adopted(x) || self.adopted_within(x);
+        match v {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(part),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| part(x)),
+            Value::Fun(kv, _) => kv.iter().any(|(k, x)| part(k) || part(x)),
+            Value::Lazy(_) => match warpspec_tlc_value::set_enum_items(v) {
+                Some(xs) => xs.iter().any(part),
+                None => true,
+            },
+            Value::Misread(m) => m.readings().into_iter().any(part),
+            Value::LazyFun(_) => true,
+        }
+    }
+
+    /// [`ValueSource::of`] for a value whose parts may have been adopted
+    pub(crate) fn with_parts(&self, source: ValueSource, v: &Value) -> ValueSource {
+        match source.of(v) {
+            ValueSource::Unsourced if source == ValueSource::Parts && self.adopted_within(v) => {
+                ValueSource::Unknown
+            }
+            known => known,
+        }
+    }
+
     /// The source of `v` as far as the value alone tells: no evaluator gives one to a scalar, to
     /// a function, though its parts may hold one, or to a filter or a function TLC keeps lazy,
     /// which `CallStackTool` copies without its source
@@ -1452,7 +1482,12 @@ impl Machine<'_> {
             return;
         }
         if matches!(v, Value::LazyFun(_)) {
-            self.raised_on(self.source_of(v), &[], fault);
+            // an error no value of the path placed may have left through one that holds a source
+            let source = match self.calls.failure.borrow().is_some() {
+                true => self.source_of(v),
+                false => ValueSource::Unknown,
+            };
+            self.raised_on(source, &[], fault);
             return;
         }
         match self.calls.failure.borrow().as_ref() {
@@ -1475,6 +1510,29 @@ impl Machine<'_> {
                 | ValueSource::Unknown => ValueSource::Unknown,
             };
             self.raised_on(through, &[], fault);
+        }
+    }
+
+    /// Notes that `fault` left selecting the key `k` of `at`, a value an unbuilt function gave as
+    /// `EXCEPT` walked its path. One that is unbuilt itself notes its own
+    pub(crate) fn raised_inside_closure(&self, at: &Value, k: &Value, fault: &Fault) {
+        if self.calls.pass.get().is_none() || self.calls.failure.borrow().is_some() {
+            return;
+        }
+        match at {
+            Value::LazyFun(_) => {}
+            // `Value.select` refuses it with no handler of its own
+            at if !at.is_fcn() => self.raised_on(ValueSource::Unsourced, &[at], fault),
+            at if is_built_function(at) => {
+                let unknown = |_: &Value| ValueSource::Unknown;
+                self.raised_by_lookup(
+                    (at, k),
+                    (self.source_of(at), &Made::Unknown),
+                    unknown,
+                    fault,
+                );
+            }
+            _ => self.raised_on(ValueSource::Unknown, &[], fault),
         }
     }
 
@@ -1541,14 +1599,50 @@ impl Machine<'_> {
     /// at `operand`. A lazy closure lists itself with no handler between, so an error it raised
     /// listing its own members meets none, whatever the operand holds
     pub(crate) fn between(&self, receiver: ValueSource, operand: ValueSource) -> ValueSource {
-        let own = match (receiver, self.calls.failure.borrow().as_ref()) {
+        match self.listing_failed(receiver) {
+            true => receiver,
+            false => (self.past_listing(receiver)).with_operand(self.past_listing(operand)),
+        }
+    }
+
+    /// Whether the error now held is one the lazy closure at `source` raised listing itself
+    pub(crate) fn listing_failed(&self, source: ValueSource) -> bool {
+        match (source, self.calls.failure.borrow().as_ref()) {
             (ValueSource::Closure(id), Some(held)) => held.doubt == Some(Doubt::Closure(id)),
             _ => false,
-        };
-        match own {
-            true => receiver,
-            false => receiver.with_operand(operand),
         }
+    }
+
+    /// `source` once a lazy closure there is listed without an error. The values it listed then
+    /// stand in its place, and any of them that holds a source wraps what it raises
+    fn past_listing(&self, source: ValueSource) -> ValueSource {
+        match source {
+            ValueSource::Closure(id)
+                if !self.listing_failed(source) && !self.lists_no_source(id) =>
+            {
+                ValueSource::Unknown
+            }
+            known => known,
+        }
+    }
+
+    /// Whether nothing the lazy closure `id` lists can hold a source
+    fn lists_no_source(&self, id: Handle) -> bool {
+        match id {
+            Handle::Function(id) => self
+                .built_graph(id)
+                .is_some_and(|graph| parts_hold_no_source(&graph) && !self.adopted_within(&graph)),
+            Handle::Filter(id) => {
+                let set = self.filter_set(id);
+                !set.is_set() || members_hold_no_source(&set) && !self.adopted_members(&set)
+            }
+        }
+    }
+
+    /// Whether a member `set` holds may have been adopted. A set that lists its members anew
+    /// holds none
+    pub(crate) fn adopted_members(&self, set: &Value) -> bool {
+        warpspec_tlc_value::set_enum_items(set).is_some() && self.adopted_within(set)
     }
 
     /// Runs `call`, which a value's own code makes back into the evaluator (`LazyEval`). An

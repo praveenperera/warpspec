@@ -323,23 +323,38 @@ impl<'p> Machine<'p> {
                 self.raised_by_update((&v, &keys), (own, &made), key_source, fault)
             })?;
             // TLC gives back the value it was to update where it does not hold the key
-            anew |= self.in_diagnostic() && self.holds_path(&v, &keys);
+            if self.in_diagnostic() {
+                match self.updates(&v, &updated, &keys) {
+                    Some(made) => anew |= made,
+                    None => {
+                        self.adopt(&updated);
+                        anew = true;
+                    }
+                }
+            }
             v = updated;
         }
         self.note_made(e.id(), anew);
         Ok(v)
     }
 
-    /// Whether `v` holds a part at the path `keys`, where the value alone tells
-    fn holds_path(&self, v: &Value, keys: &[Value]) -> bool {
+    /// Whether updating `v` at the path `keys` made `updated`, rather than giving `v` back, none
+    /// where only running an unbuilt function again would tell
+    fn updates(&self, v: &Value, updated: &Value, keys: &[Value]) -> Option<bool> {
+        if let (Value::LazyFun(from), Value::LazyFun(to)) = (v, updated) {
+            return Some(from.0 != to.0);
+        }
         let mut at = v.clone();
-        keys.iter().all(|k| match at.apply(k, self.budget()) {
-            Ok(Some(next)) => {
-                at = next;
-                true
+        for k in keys {
+            if matches!(at, Value::LazyFun(_)) {
+                return None;
             }
-            Ok(None) | Err(_) => false,
-        })
+            match at.apply(k, self.budget()) {
+                Ok(Some(next)) => at = next,
+                Ok(None) | Err(_) => return Some(false),
+            }
+        }
+        Some(true)
     }
 
     fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
@@ -348,8 +363,13 @@ impl<'p> Machine<'p> {
         }
         if matches!(v, Value::LazyFun(_)) {
             let mut cur = v.clone();
-            for k in keys {
-                let Some(next) = self.select_for_except(&cur, k)? else {
+            for (depth, k) in keys.iter().enumerate() {
+                let next = self.select_for_except(&cur, k).inspect_err(|f| {
+                    if depth > 0 {
+                        self.raised_inside_closure(&cur, k, f);
+                    }
+                })?;
+                let Some(next) = next else {
                     return Ok(v.clone());
                 };
                 cur = next;
@@ -631,8 +651,14 @@ impl<'p> Machine<'p> {
         // selection reaches the bound only for an unconverted lambda. Unlike a speculative
         // listing this is the actual membership test, including its error on a model value
         let member = |part: &Value, at: usize| {
-            let bound = (&entry.binds[at], &entry.sets[at]);
-            self.in_bound(part, bound, &entry.env, &entry.ctx.as_ctx())
+            let (bind, set, cx) = (&entry.binds[at], &entry.sets[at], entry.ctx.as_ctx());
+            self.in_bound(part, (bind, set), &entry.env, &cx)
+                .inspect_err(|f| {
+                    // the bound wraps what its members raise, and an update adds no other handler
+                    if set.is_set() && matches!(access, LazyAccess::Select) {
+                        self.raised_on(self.receiver(&bind.set, set, &entry.env, &cx), &[part], f);
+                    }
+                })
         };
         let mut inner = entry.env.clone();
         let materialized;
@@ -716,7 +742,8 @@ impl<'p> Machine<'p> {
         if let Some(graph) = pending.graph() {
             return match access {
                 LazyAccess::Select => Ok(self
-                    .select_for_except(graph, k)?
+                    .select_for_except(graph, k)
+                    .inspect_err(|f| self.raised_inside_closure(graph, k, f))?
                     .map_or(Selected::Outside(0), Selected::Value)),
                 LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Selected::Value),
             };

@@ -219,3 +219,13 @@ fn a_closure_over_no_set_raises_with_no_source() {
         (1, 3),
     );
 }
+
+/// The values of a function TLC kept unbuilt, and a number `\cup` returned, may hold a source.
+/// Checks counted to the failing state where TLC counts every state
+#[test]
+fn a_part_that_may_hold_a_source_is_refused() {
+    let unbuilt = r"[i \in SUBSET {1} |-> <<1>>] = [i \in SUBSET {1} |-> 5]";
+    moves("an unbuilt function", "1..2", unbuilt);
+    let shared = r#"({} \cup 1) = 1 /\ UNION {{1}, {"a"}} = {}"#;
+    moves("a shared number", "1..2", shared);
+}
