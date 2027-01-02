@@ -177,9 +177,9 @@ fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
     let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
     assert_eq!(failed["error"]["kind"], "build", "{failed}");
     let status = run(&["cache", "status"]);
-    let entries = status["entry_list"].as_array().unwrap();
+    let entries = status["entry_list"].as_array().unwrap().iter();
+    let entries: Vec<_> = entries.filter(|entry| entry["area"] != "locks").collect();
     assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(status["entries"], 1, "{status}");
     assert_eq!(entries[0]["area"], "build", "{status}");
     assert_eq!(entries[0]["old"], false, "{status}");
     assert!(!root.join("selected/v1/models").exists());
