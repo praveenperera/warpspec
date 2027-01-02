@@ -1501,13 +1501,15 @@ class JobShards(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], [tests] * 2)
         self.assertEqual(sorted(n for call in run.call_args_list for n in call.args[1]), names)
 
-    def test_the_rustc_cells_and_the_rest_of_cross_product_are_two_jobs(self):
+    def test_the_rustc_job_leaves_out_only_the_cells_of_other_backends(self):
         source = (ci.ROOT / "tests/cross_product.rs").read_text()
         cells = re.findall(r'^    (\w+): &\w+, (?:"(\w+)"|AUTO_COLD);$', source, re.M)
         self.assertEqual(len(cells), 12)
         self.assertEqual({name for name, _ in cells if name.endswith(ci.RUSTC_CELL)},
                          {name for name, backend in cells if backend == "rustc"})
-        names = [*(name for name, _ in cells), "a_new_test"]
+        others = re.findall(r"^ *#\[test\]\n *fn (\w+)\(", source, re.M)
+        self.assertIn("four_workers_keep_the_recorded_first_failure", others)
+        names = [*(name for name, _ in cells), *others, "a_new_test"]
         tests = binary("cross_product", names)
         ran = {}
         with patch.object(ci, "listed", return_value=tests), patch.dict(os.environ), \
@@ -1517,8 +1519,10 @@ class JobShards(unittest.TestCase):
                 ran[part] = run.call_args.args[1]
         self.assertCountEqual(ran["rustc-cross_product"],
                               ["interned_on_rustc", "nullable_on_rustc", "packed_on_rustc",
-                               "sparse_on_rustc"])
-        self.assertEqual(sorted(ran["cross_product"] + ran["rustc-cross_product"]), sorted(names))
+                               "sparse_on_rustc", *others, "a_new_test"])
+        self.assertCountEqual(ran["cross_product"],
+                              [*(name for name, backend in cells if backend != "rustc"),
+                               *others, "a_new_test"])
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/3"], ["4/3"], ["1/6"], ["1/3", "--", "filter"],
