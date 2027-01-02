@@ -1,7 +1,7 @@
-READY: 737e3e2e8fd59fa02fb6dade63152cf737161d2d
+READY: 60384a363aa28c21263dfc74e02a23ae272f3338
 Mode:       1 "permissionMode":"auto"
 
-This tip can be merged now. It closes three of the six rules and one wrong answer that default checks gave. Work goes on with R10, the 32-bit `IsFiniteSet` cases and R22.
+This tip can be merged now. It closes four of the six rules, part of a fifth, and one wrong answer that default checks gave. Work goes on with the rest of R10 and the 32-bit `IsFiniteSet` cases.
 
 ## What it closes
 
@@ -12,6 +12,8 @@ This tip can be merged now. It closes three of the six rules and one wrong answe
 | Answer specs whose Next has no action | R20: all 4 rows, every storage option, `--simulate`, `--skip-liveness` |
 | Walk \A in an action in TLC's order | R67: `SearchOrder`, and the wrong answer below |
 | Assign where no path to an equation has | A loss found beside R67: `(c => x' = 1) /\ x' = 2` stopped forced `jit`; v0.4.0 answered |
+| Compare and test sets of standard modules | R22: all 3 rows, and comparisons of `Nat`, `Int`, `STRING`, `Seq(S)`, `Any` with each other and with other values |
+| Test a record once against a union of sets; Write out only a listed record's own shape | R10: `SymShapes`, `SymShapeSet`. The accepted stop in `tests/check.rs` is gone. No limit was raised |
 
 **Wrong answer, in the base and in default checks.** `\A i \in S : IF i = 3 THEN <<TRUE>>[i] ELSE i # 2` in an action, with `S = {1, 2, 3}` known only at run time: TLC takes member 1, then 3, and exits 75. The compiled loop went 1, 2, stopped at the false member and reported "No error". `jit` and `auto` were both wrong; v0.4.0 was right. Compiled loops now walk in TLC's order. Where that order is not known, they test every member and stop on an error.
 
@@ -22,9 +24,9 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | Rule | Agree on every mode | Still stop on `jit`, `--compact`, `--spill` |
 | --- | --- | --- |
 | R09 | DyadicMsgs, LcpSeq, SetToSeqStrings, CcOk, CcBad, Components, Dyadic | SortSeqRuntime, Effects, ViewSnapshot |
-| R10 | none | all 6, in work |
+| R10 | SymShapes, SymShapeSet (`jit` only so far) | EmptyDomainOrderCycle, SubsetBaseCheck, ViewEvalErrorNat: answered by `cloud/union-lazy-operands`, left to it. EmptyFactors: in work |
 | R20 | all 4 | none |
-| R22 | none | all 3, in work |
+| R22 | all 3 (AnyToString: `jit`, `interp`, `auto` so far) | none |
 | R38 | none | both, answered by `cloud/enabled-in-instances` |
 | R67 | SearchOrder | none |
 
@@ -47,8 +49,13 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | `tests/java_operators` (13), `tests/powers` (4), `tests/universal_actions` (4) | pass |
 | `warpspec-gen --lib` | 85 pass |
 | `soundness_audit startup_checks` | 14 pass, 1 fails: `a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, prints on forced `jit`. Being run on the base to see whether it is older |
+| 30 comparisons and memberships of module sets against TLC | 29 agree; `\E s \in {Nat, Int} : s = Nat` stops |
+| Nine unions and nine specs of records with 4 to 65 shapes, also in functions and tuples, under `SYMMETRY` and `VIEW` | agree |
+| `tests/module_sets` (3), `tests/unions` (3) | pass |
+| `tests/tlc` (126), `soundness_audit successor_order` (18), `warpspec-sema`, `warpspec-tlc-value` | pass, at earlier commits of this branch |
+| `soundness_audit membership_eval` (16) | 4 pass, the rest is running |
 | `cargo fmt --check` | pass |
-| Running now | `tests/tlc`, `tests/schema`, parts of `tests/check`, `warpspec-tlc-value`, `warpspec-sema`, `soundness_audit` `successor_order` and `assigned`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
+| Running now | the symmetry tests of `tests/check`, `warpspec-gen --lib` at this tip, `soundness_audit` `membership_eval` and `assigned`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
 | Not run yet | clippy, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, compile time and memory against the base |
 
 ## For the merge
@@ -56,12 +63,15 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 - `src/dispatch/plan.rs` conflicts slightly with `close-seams` and `one-owner`: `interpreter_route` now returns the route together with the permission to interpret.
 - `crates/gen/src/pipeline/analysis/infer/step.rs` conflicts with `jit-composition`. Here `act` returns `Next` (shapes, and the variables only some paths assigned); there it returns `End`. Use `Next` as the type of `End::next`.
 - `forall_loop` moved from `specialize/action.rs` to the new `specialize/universal.rs`. `known-sets` and `jit-representation` edit other parts of `action.rs`.
-- New tests: `tests/java_operators.rs`, `tests/powers.rs`, `tests/universal_actions.rs`, one test in `soundness_audit/successor_order.rs` and one in `startup_checks.rs`. `results/release-inventory.json` needs them and new shard counts. It was not edited.
+- `crates/gen/src/pipeline/specialize/value/compare.rs`: `equal` starts with a test for module sets, and `Comparison`, `ModuleSet`, `SetForm::Any`, `SetVal::Any` are new. A trial merge with `jit-representation` conflicts only in `CHANGELOG.md` and `docs/architecture.md`.
+- New tests: `tests/module_sets.rs`, `tests/unions.rs`, `tests/java_operators.rs`, `tests/powers.rs`, `tests/universal_actions.rs`, one test in `soundness_audit/successor_order.rs` and one in `startup_checks.rs`. `results/release-inventory.json` needs them and new shard counts. It was not edited.
 - `xtask/src/sentinel.rs:518` does not compile on Rust 1.100.1 in the base. Other branches fix it.
 
 ## Still missing
 
-- R10, R22 and the 32-bit `IsFiniteSet` cases.
+- R10: `EmptyFactors`. Of the 32-bit `IsFiniteSet` cases, the first two are answered by `cloud/union-lazy-operands`; the other two are open on both branches.
+- `ToString` of a value whose text startup does not know (`ToString(x + 1000)`) still stops `jit`; v0.4.0 answered for scalars.
+- Found beside these rules, v0.4.0 answered, `jit` stops: `m' \in {q \in U : P(q)}` with `U` a union of record sets (`cloud/known-sets` answers it when `U` is written in place), and `m' \in U` where `U` is a constant definition of such a union ("a constant definition whose set may repeat members", the shared-constants work). Both are common patterns.
 - Open items of R09: the three rows above; `HalfBad` (TLC's ClassCastException for a non-integer field of a dyadic record); `LcpKinds` (`jit` stops on set order).
 - A variable no path assigns (`Next == (IF y > 1 THEN TRUE ELSE x' = 1) /\ y' = y`) still stops forced `jit`; TLC and v0.4.0 exit 75. Also named in the reports of `default-losses-b` and `graph-recording-c`. Not in this brief's rules.
 - A later member of `\A` that assigns what the first did not is refused by `jit`.
