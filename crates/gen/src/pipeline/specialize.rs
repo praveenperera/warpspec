@@ -46,6 +46,7 @@ mod outcome;
 mod product;
 mod roots;
 mod sets;
+mod shown;
 mod sites;
 pub(crate) mod sorts;
 mod steps;

@@ -486,7 +486,6 @@ impl<'a> Forms<'a, '_> {
                     self.intersection_sources(a, b, frames, next).all(of)
                 }
                 (BuiltinId::SetMinus, [a, _]) => of(a),
-                (BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet, _) => true,
                 _ => self.settled(e, frames, next),
             },
             _ => self.settled(e, frames, next),

@@ -14,7 +14,6 @@ pub(super) mod effects;
 mod fold;
 mod injective;
 mod sequence;
-mod shown;
 mod union;
 
 use sequence::is_sequence;

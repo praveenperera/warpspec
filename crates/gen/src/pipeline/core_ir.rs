@@ -573,7 +573,7 @@ fn init_stmts(
             }
             Stmt::Effect { effect, .. } => emit(match effect {
                 Effect::WriteRegister { key, value: v } => InitAction::WriteRegister {
-                    key: key.clone(),
+                    key: *key,
                     value: value(p, v)?,
                 },
                 Effect::Print { label, value: v } => InitAction::Print {

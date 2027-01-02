@@ -10,8 +10,8 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Literal, Name};
 use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 
-use super::super::env::{Callable, Env};
-use super::super::{Halt, Mode, R, Spec, St, sorts, unsupported};
+use super::env::{Callable, Env};
+use super::{Halt, Mode, R, Spec, St, sorts, unsupported};
 use crate::pipeline::analysis::{ProvenShape, Shape, kept};
 use crate::pipeline::core_ir::{CoreVal, Shown, ShownPart, Sort};
 use crate::pipeline::types::DeclineReason;
