@@ -310,6 +310,8 @@ enum Asked {
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set), regardless of
     /// tuples or functions inside
     EnumSets,
+    /// [`Asked::EnumSets`] of each member of the value where it is a set, however TLC holds that set
+    EnumMembers,
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
@@ -330,6 +332,7 @@ pub(crate) struct VarForms<T = Holders> {
     listed: T,
     records: T,
     enum_sets: T,
+    enum_members: T,
     non_interval: T,
 }
 
@@ -348,6 +351,7 @@ impl<T> VarForms<T> {
             listed: f(Asked::Listed),
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
+            enum_members: f(Asked::EnumMembers),
             non_interval: f(Asked::NonInterval),
         }
     }
@@ -366,6 +370,7 @@ impl<T> VarForms<T> {
             Asked::Listed => &self.listed,
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
+            Asked::EnumMembers => &self.enum_members,
             Asked::NonInterval => &self.non_interval,
         }
     }

@@ -141,15 +141,20 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         let Some(frame) = at else {
             return Origin::Unknown;
         };
-        match &frame.from {
+        let held = match frame.slots.get(slot.idx as usize) {
+            Some(Bound::Val(v)) => Some(sorts::of(&v.value)),
+            Some(Bound::Lazy(_) | Bound::Op(_) | Bound::Let(_)) | None => None,
+        };
+        match (&frame.from, held) {
             // even a set-free value selected by EXCEPT can have a form-sensitive domain
-            Source::PartOf(update, outer) => Origin::PartOf(*update, outer.clone()),
-            _ if matches!(frame.slots.get(slot.idx as usize), Some(Bound::Val(v)) if !holds_set(&sorts::of(&v.value))) => {
-                Origin::Settled
-            }
-            Source::Startup => Origin::Settled,
-            Source::MemberOf(scoped) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
-            Source::Unknown => Origin::Unknown,
+            (Source::PartOf(update, outer), _) => Origin::PartOf(*update, outer.clone()),
+            (_, Some(s)) if !holds_set(&s) => match functionless(&s) {
+                true => Origin::Functionless,
+                false => Origin::Settled,
+            },
+            (Source::Startup, _) => Origin::Settled,
+            (Source::MemberOf(scoped), _) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            (Source::Unknown, _) => Origin::Unknown,
         }
     }
 }

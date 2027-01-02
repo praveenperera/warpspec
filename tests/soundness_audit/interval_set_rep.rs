@@ -1427,14 +1427,8 @@ Prune == x # 0
             write,
         ),
         ("Init", "Exit", "", Exit, exit_register),
-        ("Init", "Guarded", "", Assert, exit_register),
-        (
-            "Init",
-            "Skip",
-            "INVARIANT Unreached",
-            Complete,
-            exit_register,
-        ),
+        ("Init", "Guarded", "", Assert, Some(REACHED_EXIT)),
+        ("Init", "Skip", "INVARIANT Unreached", Complete, None),
     ] {
         let cfg = format!("INIT {init}\nNEXT {next}\n{rest}\n");
         let (spec, conf) = write_spec(dir.path(), "Effects", tla, &cfg);
@@ -1583,7 +1577,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
             let at = format!("{invs} {extra:?} on {backend}: {v}");
             assert_eq!(std::fs::read(&csv).unwrap(), b"1\n", "{at}");
             std::fs::remove_file(&csv).unwrap();
-            if forces_compiled(backend) {
+            if forces_compiled(backend) && invs != "NoQuit Late" {
                 assert_declined(&at, out.status.code(), &v, REACHED_EXIT);
                 for field in [
                     "compiled_bfs",

@@ -416,9 +416,39 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if matches!(&key, CoreVal::Static(k) if static_str(k).as_deref() == Some("exit")) {
+            return self.request_exit(&key, value, id);
+        }
         let reg = self.register(RegisterOp::Set, &key, id)?;
         self.write_register(reg, value, st.mode)?;
         Ok(self.bool(true))
+    }
+
+    /// `TLCSet("exit", value)`, which stops TLC where `value` is `TRUE` and does nothing for any
+    /// other. A step that asks to stop traps
+    fn request_exit(&mut self, key: &CoreVal, value: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let asks = match sorts::of(&value) {
+            Sort::Bool => value,
+            Sort::Dynamic | Sort::Bottom => self.bool(true),
+            Sort::Int
+            | Sort::Str
+            | Sort::Symbol
+            | Sort::Model
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. } => self.bool(false),
+        };
+        self.cond(
+            asks,
+            |s| {
+                s.register(RegisterOp::Set, key, id)?;
+                Ok(s.bool(true))
+            },
+            |s| Ok(s.bool(true)),
+        )
     }
 
     /// Counts one more state or step in `"s:_possible"` where `predicate`, the cfg's `_POSSIBLE`

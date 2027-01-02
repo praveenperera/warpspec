@@ -119,7 +119,8 @@ impl Iterations {
             bound: self.walk.bound().try_into().expect("a nonzero request bound"),
             counts: self.counts,
             initial: self.initial,
-            depth: self.walk.iteration() + u64::from(!self.walk.exhausted()),
+            // initial states a constraint prunes are a level
+            depth: (self.walk.iteration() + u64::from(!self.walk.exhausted())).max(u64::from(self.initial.size > 0)),
             completion: if self.walk.exhausted() { Completion::Exhausted } else { Completion::BoundReached },
         }
     }

@@ -337,16 +337,9 @@ fn begin<P: Spec>(
     seen.tally = Tally { roots: seen.states.len() as u64, kept: roots.kept(), widest: seen.states.len() as u64 };
     let prefix = InitPrefix { emitted: meta.init_generated, inserted: seen.states.len() as u64 };
     // check the finished prefix only after any earlier failure has won. Continued
-    // history replay starts at depth one even for zero emissions, while a finished
-    // DFID claim requires depth zero whenever there are no distinct states
-    match (mode, prefix) {
-        (CheckMode::Continue, InitPrefix { emitted: 0, .. }) => {
-            return Ok(refusal("continued replay of an empty Init", Progress::BeforeInit));
-        }
-        (CheckMode::Dfid, InitPrefix { emitted: 1.., inserted: 0 }) => {
-            return Ok(refusal("depth-first replay of an entirely pruned Init", Progress::Unavailable));
-        }
-        _ => {}
+    // history replay starts at depth one even for zero emissions
+    if let (CheckMode::Continue, InitPrefix { emitted: 0, .. }) = (mode, prefix) {
+        return Ok(refusal("continued replay of an empty Init", Progress::BeforeInit));
     }
     // only a claim that lists its rows lists the roots before them
     let history = History { roots: if route.lists_rows() { roots.into_candidates::<P>()? } else { vec![] }, rows: vec![] };

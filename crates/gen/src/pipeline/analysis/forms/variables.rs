@@ -229,6 +229,7 @@ impl<'a> Scan<'a, '_> {
                 Asked::FewRepeats,
                 Asked::EmptyReduced,
                 Asked::EnumSets,
+                Asked::EnumMembers,
                 Asked::NonInterval,
                 Asked::Listed,
                 Asked::Records,
@@ -306,6 +307,7 @@ impl<'a> Scan<'a, '_> {
             Asked::Listed => &mut all.listed,
             Asked::Records => &mut all.records,
             Asked::EnumSets => &mut all.enum_sets,
+            Asked::EnumMembers => &mut all.enum_members,
             Asked::NonInterval => &mut all.non_interval,
         };
         vars.iter().for_each(|v| held.vars[v.index()] = false);

@@ -482,17 +482,8 @@ fn a_powerset_loop_over_scattered_members_walks_tlcs_order() {
     let want: Vec<&str> = want.iter().map(String::as_str).collect();
     for backend in EVERY_BACKEND {
         let (code, v) = check("PowersetWalkOrder", "PowersetWalkOrder", backend);
-        if forced(backend) {
-            crate::evaluation_order::assert_declined(
-                backend,
-                code,
-                &v,
-                crate::evaluation_order::Decline::SetOrder,
-            );
-        } else {
-            let answer = Answer::new(0, (3, 66, 3)).prints(&want);
-            answer.assert(backend, code, &v);
-        }
+        let answer = Answer::new(0, (3, 66, 3)).prints(&want);
+        answer.assert(backend, code, &v);
     }
 }
 
