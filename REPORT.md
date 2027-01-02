@@ -1,7 +1,13 @@
 WORKING
 Mode: 1 auto
 
-**State of this session.** It continues at `d9eaee6dbd0962b26ac02f21e6383fa25866ac71`. Order of work: the three failing `warpspec-gen` tests and the six random models that stop first, then a push with a `GREEN:` line here, then the rest. The clone, the toolchain (rustc 1.100.1), TLC (built from tlaplus `faafd17`), the CommunityModules jar and the v0.4.0 binary all work. Free disk 60 GB. `cargo check --locked -p warpspec --tests` took 60 s. Whether the push works: this commit. No `GREEN` commit yet. Two other sessions build on this branch; `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places.
+**State of this session.** Work in progress is at `b8d8318`, "Ask each set a choice gives if it is finite" on `cloud/union-lazy-operands`. It is **not** the `GREEN` commit: its full `warpspec-gen` suite is running now. Done so far, on top of `d9eaee6d`:
+
+- `a239914` Charge what a loose walk of a set lists: settles the three failing `warpspec-gen` tests (each run once alone: pass; the run of the whole suite is not finished).
+- `e336211` Ask each branch and part whether it is finite: the six random models that stopped first (s40/r170, s45/r223, s46/r124, s46/r191, s45/r285, s47/r078) now answer as TLC on `auto`, `jit` and `interp`. Seed 47 (300 models): 299 same, 1 stop that both old builds also stop on, 0 wrong.
+- `b8d8318` Ask each set a choice gives if it is finite: `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`. It also corrects a wrong answer: `IsFiniteSet(Seq(V))` passed on `auto` and `jit` where TLC fails.
+
+`Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. Inside `sets/finite.rs` the private helpers changed; `finite_lazy` takes one more argument, the `IsFiniteSet` expression.
 
 Everything below is the earlier session's report, not yet checked again.
 
