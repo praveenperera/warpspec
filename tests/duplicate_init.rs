@@ -166,7 +166,7 @@ fn recorded(value: i64) -> Registers {
             initial: Vec::new(),
             search: Some(Default::default()),
         },
-        rows: Vec::new(),
+        rows: Default::default(),
     })
 }
 

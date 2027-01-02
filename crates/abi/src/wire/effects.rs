@@ -37,8 +37,20 @@ pub struct ProposedEffects {
     /// The value the search left in each numbered register it knows, in ascending order
     pub registers: Vec<(i64, i64)>,
     pub prints: ProposedPrints,
-    /// What each row of the claim's path started from, none for a claim of no path
-    pub rows: Vec<RowInputs>,
+    pub rows: PathRows,
+}
+
+/// What the rows of the claim's path started from
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum PathRows {
+    /// The search does not say, or its claim has no path
+    #[default]
+    Unsaid,
+    /// The registers Init left: no row calls TLC's runtime operators
+    Alike,
+    /// Each row, in order
+    Each(Vec<RowInputs>),
 }
 
 /// What TLC's one worker had done before it expanded a row, as far as the row can tell. A

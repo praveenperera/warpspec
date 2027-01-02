@@ -38,8 +38,16 @@ pub(crate) struct SearchedEffects {
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
     /// What it printed, which accepting its claim prints
     pub prints: ProposedPrints,
-    /// What each row of the claim's path started from, none where the search did not say
-    pub rows: Vec<ClaimedRow>,
+    pub rows: ClaimedRows,
+}
+
+/// What the rows of the claim's path started from ([`warpspec_abi::wire::PathRows`])
+#[derive(Default)]
+pub(crate) enum ClaimedRows {
+    #[default]
+    Unsaid,
+    Alike,
+    Each(Vec<ClaimedRow>),
 }
 
 /// The registers a row of the claimed search started from
@@ -529,17 +537,18 @@ impl WireReplay {
         let mut pending = self.pending.borrow_mut();
         let rows = pending.as_mut().map(|l| std::mem::take(&mut l.done.rows));
         match rows {
-            Some(rows) if !rows.is_empty() => {
+            Some(ClaimedRows::Each(rows)) => {
                 check(rows.len() == len, || WitnessMismatch::ClaimedRowCount {
                     expected: len,
                     actual: rows.len(),
                 })?;
                 Ok(Some(rows))
             }
-            Some(_) | None if written => Err(Fault::unsupported(
+            Some(ClaimedRows::Alike) => Ok(None),
+            Some(ClaimedRows::Unsaid) | None if written => Err(Fault::unsupported(
                 "a counterexample through states that read TLC registers other states wrote",
             )),
-            Some(_) | None => Ok(None),
+            Some(ClaimedRows::Unsaid) | None => Ok(None),
         }
     }
 

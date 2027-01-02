@@ -421,7 +421,10 @@ impl fmt::Display for WitnessMismatch {
                 write!(f, "discovery state missing from supplied seen set")
             }
             Self::Print { claimed, actual } => {
-                write!(f, "the claim prints {claimed:?} where the run prints {actual:?}")
+                write!(
+                    f,
+                    "the claim prints {claimed:?} where the run prints {actual:?}"
+                )
             }
             Self::UnmadePrints { count } => {
                 write!(f, "the claim prints {count} lines the run does not come to")

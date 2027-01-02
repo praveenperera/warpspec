@@ -97,7 +97,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::{ProposedEffects, ProposedPrints, claim};
+use warpspec_abi::wire::{PathRows, ProposedEffects, ProposedPrints, claim};
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
@@ -108,9 +108,9 @@ use warpspec_value::canon::{CanonValue, MadeStrings};
 use crate::capability::{RunGrant, host_of};
 use crate::check::PrintLog;
 use crate::check::{
-    BoundEvidence, ClaimedRow, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput,
-    SearchedEffects, SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay,
-    after_startup, conclude, settle_result, stop,
+    BoundEvidence, ClaimedRow, ClaimedRows, Ending, Finalizing, Found, Limits, Lookups, Report,
+    SearchInput, SearchedEffects, SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry,
+    Verdict, WireReplay, after_startup, conclude, settle_result, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -1389,13 +1389,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             all
         };
         let startup = self.m.registers.values.borrow().clone();
-        let rows = rows
-            .into_iter()
-            .map(|row| ClaimedRow {
-                registers: over(&startup, row.registers),
-                earlier: row.earlier,
-            })
-            .collect();
+        let rows = match rows {
+            PathRows::Unsaid => ClaimedRows::Unsaid,
+            PathRows::Alike => ClaimedRows::Alike,
+            PathRows::Each(rows) => ClaimedRows::Each(
+                rows.into_iter()
+                    .map(|row| ClaimedRow {
+                        registers: over(&startup, row.registers),
+                        earlier: row.earlier,
+                    })
+                    .collect(),
+            ),
+        };
         let registers = registers.map(|startup| over(&startup, written));
         let impure = crate::par::search_uses_impure(&self.m);
         if !impure && !prints.is_empty() {

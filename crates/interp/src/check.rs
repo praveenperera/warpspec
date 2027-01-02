@@ -52,11 +52,12 @@ pub(crate) use stop::{after_startup, settle_result, stop, stop_without_verdict};
 pub(crate) use symmetry::{Permutations, check_view_symmetry_order, min_orbit, permutations};
 pub(crate) use verdict::CheckRaised;
 pub(crate) use witness::claim::{
-    BoundEvidence, ClaimedRow, Lookups, MatchedClaim, SearchedEffects, SeenInput, WireReplay,
+    BoundEvidence, ClaimedRow, ClaimedRows, Lookups, MatchedClaim, SearchedEffects, SeenInput,
+    WireReplay,
 };
 pub(crate) use witness::cursor::Cursor;
-pub(crate) use witness::{WitnessMismatch, mismatch};
 pub(crate) use witness::words::{StateWords, replay_matches};
+pub(crate) use witness::{WitnessMismatch, mismatch};
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
 pub(crate) fn run<'p, F: FnMut(Progress)>(

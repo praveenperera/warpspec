@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use color_eyre::eyre::Result;
 use warpspec_abi::CHECK_EFFECT;
-use warpspec_abi::wire::{PrintedValues as Line, ProposedEffects, ProposedPrints, RowInputs, SearchPrints};
+use warpspec_abi::wire::{PathRows, PrintedValues as Line, ProposedEffects, ProposedPrints, RowInputs, SearchPrints};
 
 use ahead::{Ahead, Use};
 pub(crate) use used::Used;
@@ -283,7 +283,8 @@ impl Owner {
     }
 
     fn proposed(self) -> ProposedEffects {
-        let Self { registers, lines: mut initial, initial: end, levels, path: rows, .. } = self;
+        let Self { registers, lines: mut initial, initial: end, levels, path, .. } = self;
+        let rows = if path.is_empty() { PathRows::Unsaid } else { PathRows::Each(path) };
         let search = end.map(|end| SearchPrints {
             lines: initial.split_off(end),
             levels: levels.into_iter().map(|(depth, at)| (depth, (at - end) as u64)).collect(),
@@ -1550,7 +1551,7 @@ mod tests {
         assert_eq!(finish().unwrap(), ProposedEffects {
             registers: vec![(1, 77)],
             prints: initial(vec![vec!["4".into(), "5".into()]]),
-            rows: Vec::new(),
+            rows: PathRows::Unsaid,
         });
         begin();
         assert_eq!(draw(1, 10), u32::MAX);
@@ -1785,7 +1786,7 @@ mod tests {
                 assert_eq!(run.join().unwrap(), ProposedEffects {
                     registers: vec![(3, depth)],
                     prints: initial(vec![vec![depth.to_string()]]),
-                    rows: Vec::new(),
+                    rows: PathRows::Unsaid,
                 });
             }
         });

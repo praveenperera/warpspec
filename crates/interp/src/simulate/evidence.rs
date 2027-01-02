@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::walk::{start_behaviors, walk};
 use super::{SimOptions, SimStats, WalkPlan, WalkResult, Walked, mean, rate};
-use crate::check::{Pruner, SearchedEffects, Stop, Verdict, mismatch, replay_matches};
+use crate::check::{ClaimedRows, Pruner, SearchedEffects, Stop, Verdict, mismatch, replay_matches};
 use crate::error::R;
 use crate::eval::{Machine, Register, Stage};
 use crate::startup::Started;
@@ -156,9 +156,10 @@ impl Evidence {
             }
             _ => return Err(invalid()),
         };
-        let registers = match (std::mem::take(&mut done.rows).pop(), &end) {
-            (Some(_), Claimed::Init(_)) => return Err(invalid()),
-            (row, _) => row.map(|row| row.registers),
+        let registers = match (std::mem::take(&mut done.rows), &end) {
+            (ClaimedRows::Each(_), Claimed::Init(_)) => return Err(invalid()),
+            (ClaimedRows::Each(mut rows), _) => rows.pop().map(|row| row.registers),
+            (ClaimedRows::Unsaid | ClaimedRows::Alike, _) => None,
         };
         let state = decode(&initial.state)?;
         let mut transition = |step: &claim::Step| {

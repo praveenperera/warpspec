@@ -49,7 +49,7 @@ pub(super) fn steps(input: &CompilerInput<'_>) -> Vec<i64> {
 pub(in crate::pipeline::analysis) struct Searched {
     /// Every state the search generates
     pub(super) states: ShapeId,
-    /// The states seen before widening
+    /// The states seen before widening, and those whose successors the search generates
     pub(super) exact: ShapeId,
     /// How each variable's shape in `states` was arrived at, by [`VarId`](warpspec_sema::hir::VarId)
     pub(super) proofs: Vec<BoundProof>,
@@ -110,7 +110,9 @@ impl<'a> Infer<'a, '_> {
         }
         Searched {
             states: all,
-            exact,
+            // a checked bound sizes the side of an integer nothing else bounds, as the value
+            // of a TLC register
+            exact: self.cover_states(exact, kept),
             proofs,
         }
     }

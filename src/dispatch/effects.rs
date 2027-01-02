@@ -20,7 +20,7 @@ use warpspec_abi::effect_gate::{
     PendingWrite, ProcessPermit, RunEnding, RunHandle, SearchAuthority, SpeculativeRun,
     StartupHandle, StartupOutcome, WorldWritePermit,
 };
-use warpspec_abi::wire::ProposedEffects;
+use warpspec_abi::wire::{PathRows, ProposedEffects};
 use warpspec_host::Registers;
 use warpspec_interp::{
     CommandRunner, CompiledRegisters, CompilerInput, EffectObserver, HeldUpdate, HeldWrite,
@@ -38,7 +38,10 @@ warpspec_abi::effect_io!();
 /// What a compiled search proposes to have printed and set
 pub(super) fn proposed(registers: Registers, engine: Engine) -> Result<ProposedEffects, Stop> {
     match registers {
-        Registers::Unchanged {} => Ok(ProposedEffects::default()),
+        Registers::Unchanged {} => Ok(ProposedEffects {
+            rows: PathRows::Alike,
+            ..ProposedEffects::default()
+        }),
         Registers::Recorded(effects) => Ok(effects),
         Registers::Unavailable {} => Err(Stop::Fault(format!(
             "the {} runner answered without its registers",
