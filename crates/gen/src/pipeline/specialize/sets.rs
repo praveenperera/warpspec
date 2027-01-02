@@ -661,7 +661,6 @@ impl<'a> Spec<'a> {
                     if !matches!(sorts::of(&val), Sort::Set(_) | Sort::Dynamic | Sort::Bottom) {
                         return Ok(SetVal::Value(val));
                     }
-                    if std::env::var_os("WSDBG").is_some() { eprintln!("OPAQUE {class:?} sort {:?} {:.400}", sorts::of(&val), format!("{:?}", expr.kind)); }
                     return Ok(SetVal::Opaque);
                 }
                 let known = self.computed_val(st, expr, &env, &val);
