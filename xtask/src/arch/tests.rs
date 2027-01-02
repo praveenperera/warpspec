@@ -159,6 +159,15 @@ impl Fixture {
         // the owners of each single-owner job, doing it, and other files asking only
         // whether there is anything to do
         f.write(
+            "crates/sema/src/symmetry.rs",
+            r#"
+            pub struct SymmetryGroup<T>(Vec<T>);
+            pub struct GroupOrder(Vec<u32>);
+            pub enum FactorSupport { None, Coupled }
+            pub enum SymmetryError { TimedOut }
+            "#,
+        );
+        f.write(
             "crates/tlc-value/src/lib.rs",
             "pub mod order;\npub mod list;\n",
         );
@@ -1998,6 +2007,11 @@ fn single_owner_cases_the_assessment_names_fail() {
             "cpu-slot-walk",
             "src/runner/jit.rs",
             "pub fn n(r: u32) -> u32 { r >> COUNT_SHIFT }",
+        ),
+        (
+            "symmetry-group",
+            "crates/interp/src/check.rs",
+            "pub enum FactorSupport { Apart, Related }",
         ),
     ];
     for &(job, file, code) in cases {
