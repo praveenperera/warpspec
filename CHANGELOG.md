@@ -30,6 +30,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.
 - Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
+- Specs that call `Print`, `PrintT`, `TLCGet` or `TLCSet` while they search run on the JIT and the rustc runner with `--compact`, `--spill`, `--checkpoint`, `--dfid`, `--continue`, `--simulate` and `--generate`, and under temporal properties. Lines come in TLC's order, including those TLC prints when it evaluates a step again for a trace, a deadlock or an `ALIAS`. The rows that print or set a register are searched on one worker and the rest on all. A check that falls back to another engine, starts again or is interrupted shows no line twice.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
 
 ### Interpreter
