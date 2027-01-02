@@ -339,10 +339,7 @@ impl<'a> Spec<'a> {
             | Mode::View
             | Mode::Step
             | Mode::Atom
-            | Mode::Edge => Ok(self.fixed(v).unwrap_or_else(|| {
-                let sort = self.var_sort(v);
-                self.bind(CoreExpr::ReadVar(v), sort)
-            })),
+            | Mode::Edge => Ok(self.fixed(v).unwrap_or_else(|| self.read_state(v, st.mode))),
         }
     }
 

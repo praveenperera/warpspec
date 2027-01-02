@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use env::Env;
-use warpspec_sema::hir::Expr;
+use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
 use warpspec_value::canon::Node;
 
@@ -12,7 +12,7 @@ use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
     Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
-    StateValue, StepAtom, action_raises,
+    StateValue, StepAtom, action_raises, holds_unsorted,
 };
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
@@ -325,7 +325,7 @@ impl<'a> Spec<'a> {
         };
         let block = self
             .raising(Raising::Fingerprint, |s| {
-                s.block(|s| s.value(e, &None, &st))
+                s.block(|s| s.view_key(e, &None, &st))
             })
             .map_err(refused)?;
         if super::super::core_ir::block_needs_runtime(&block) {
@@ -336,6 +336,28 @@ impl<'a> Spec<'a> {
             .into());
         }
         Ok(Some(block))
+    }
+
+    /// The value of the VIEW `e`, sorted as TLC sorts it to fingerprint the state. TLC sorted the
+    /// state before, and a set the VIEW builds has members that compare, so only a constant can
+    /// hold one it fails to sort
+    fn view_key(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        if let Some((within, at)) = self.unwrap_set_tracked(st, e, env)
+            && let ExprKind::If(c, a, b) = &within.kind
+        {
+            let c = self.truth(c, &at, st, "an IF condition")?;
+            return self.cond(c, |s| s.view_key(a, &at, st), |s| s.view_key(b, &at, st));
+        }
+        self.open();
+        let key = self.value(e, env, st);
+        let stmts = self.close();
+        let unsorted = holds_unsorted(&stmts, key.as_ref().ok());
+        stmts.into_iter().for_each(|stmt| self.b.push(stmt));
+        let key = key?;
+        if unsorted {
+            self.sort_whole(&key)?;
+        }
+        Ok(key)
     }
 
     /// Runs `f` in a scope of its own, giving the block of what it wrote and how it ended

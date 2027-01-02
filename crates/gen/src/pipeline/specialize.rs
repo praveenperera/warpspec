@@ -311,6 +311,8 @@ pub(crate) struct Spec<'a> {
     /// The only members each temporary may have, in TLC's order, where a filter with an answer
     /// known for every member left [`MAX_NARROWED`] or fewer of a mask's
     narrowed: HashMap<TempId, Rc<[CanonValue]>>,
+    /// The temporaries that hold a value of a fingerprinted state, whose sets TLC has sorted
+    fingerprinted: HashSet<TempId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
     /// Unprimed source while specializing a right operand.
@@ -412,6 +414,7 @@ impl<'a> Spec<'a> {
             shapes: Shapes::new(&input.startup.tree),
             vars: Vec::new(),
             held: HashMap::new(),
+            fingerprinted: HashSet::new(),
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
             intermediate: None,

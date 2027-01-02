@@ -7,7 +7,7 @@ use warpspec_lir::ir::{Int, Pass};
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
-use super::super::core_ir::{CoreProgram, invariant_needs_runtime};
+use super::super::core_ir::{CoreProgram, End, invariant_needs_runtime};
 use super::super::types::{DeclineReason, LayoutPlan};
 use super::entry::invariants_fn;
 use super::rep::Universes;
@@ -48,6 +48,8 @@ pub(in crate::pipeline) fn view_key<'m>(
     let alternatives = if schema.uses_intern {
         match view_values {
             Some(values) if !values.is_empty() && !input.request.target().is_gpu() => Some(values),
+            // no state has a key to hold
+            _ if matches!(body.end, End::Raise(_)) => None,
             _ => return Err(DeclineReason::InternedHandle { variable: None }.into()),
         }
     } else {

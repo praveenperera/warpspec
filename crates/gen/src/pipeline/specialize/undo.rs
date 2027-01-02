@@ -15,6 +15,7 @@ pub(super) struct Changes {
     pub(super) registers: Vec<(StartupRegister, Option<RegisterValue>)>,
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
+    pub(super) fingerprinted: Vec<TempId>,
     pub(super) branches: Vec<ExprId>,
 }
 
@@ -25,6 +26,7 @@ pub(super) struct SpecMark {
     registers: usize,
     held: usize,
     narrowed: usize,
+    fingerprinted: usize,
     branches: usize,
     joined: u32,
     init_reads: bool,
@@ -115,6 +117,7 @@ impl<'a> Spec<'a> {
             registers: log.registers.len(),
             held: log.held.len(),
             narrowed: log.narrowed.len(),
+            fingerprinted: log.fingerprinted.len(),
             branches: log.branches.len(),
             joined: self.joined,
             init_reads: self.init_reads,
@@ -153,6 +156,9 @@ impl<'a> Spec<'a> {
         }
         for t in log.narrowed.drain(mark.narrowed..) {
             self.narrowed.remove(&t);
+        }
+        for t in log.fingerprinted.drain(mark.fingerprinted..) {
+            self.fingerprinted.remove(&t);
         }
         for id in log.branches.drain(mark.branches..) {
             self.branching.remove(&id);

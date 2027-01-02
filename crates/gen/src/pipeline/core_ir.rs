@@ -1422,6 +1422,45 @@ pub(super) fn stmts_need_runtime(stmts: &[Stmt]) -> bool {
     found
 }
 
+/// Whether a constant in `stmts`, or the `result` after them, holds a set TLC fails to sort
+pub(super) fn holds_unsorted(stmts: &[Stmt], result: Option<&CoreVal>) -> bool {
+    #[derive(Default)]
+    struct Unsorted(bool);
+    impl Unsorted {
+        fn constant(&mut self, v: &CanonValue) {
+            self.0 |= v.sort().holds_unsorted();
+        }
+    }
+    impl<'a> Visit<'a> for Unsorted {
+        fn seen(&mut self, event: Seen<'a>) {
+            match event {
+                Seen::State(_, CoreVal::Static(v))
+                | Seen::Coerce(CoreVal::Static(v), _)
+                | Seen::Key(v)
+                | Seen::Val(CoreVal::Static(v), _) => self.constant(v),
+                Seen::Let(..)
+                | Seen::Producer(..)
+                | Seen::State(_, CoreVal::Dynamic(..))
+                | Seen::Coerce(CoreVal::Dynamic(..), _)
+                | Seen::Val(CoreVal::Dynamic(..), _) => {}
+            }
+        }
+
+        fn image(&mut self, graph: &'a [(CanonValue, CanonValue)]) {
+            for (k, v) in graph {
+                self.constant(k);
+                self.constant(v);
+            }
+        }
+    }
+    let mut found = Unsorted::default();
+    found.stmts(stmts);
+    if let Some(v) = result {
+        found.read(v);
+    }
+    found.0
+}
+
 /// Whether evaluating a state check needs the checker's runtime
 pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
     block_needs_runtime(&inv.body)

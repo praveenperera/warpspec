@@ -8,11 +8,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, VarId};
 use warpspec_value::canon::{self, CanonValue, Node, OpError, Told, Tree, ops};
 
 use super::value::comparable;
-use super::{Spec, sorts};
+use super::{Mode, Spec, sorts};
 use crate::pipeline::analysis::{
     BitCall, MAX_SET_BITS, ProvenShape, ProvenShapes, RecursionPlan, Row, Shape, Span, joined,
 };
@@ -282,7 +283,8 @@ fn always_compares(shapes: &ProvenShapes<'_>, a: ProvenShape, b: ProvenShape) ->
 /// Whether no value of `a` is or holds a set TLC fails to sort
 fn always_sorts(shapes: &ProvenShapes<'_>, a: ProvenShape) -> bool {
     match shapes.get(a) {
-        Shape::Bottom | Shape::Int(_) | Shape::Atoms(_) => true,
+        Shape::Bottom | Shape::Int(_) => true,
+        Shape::Atoms(vs) => vs.iter().all(|v| shapes.tree.eq(v, v) == Ok(true)),
         Shape::Value(v) => shapes.tree.eq(v, v) == Ok(true),
         Shape::Set { elem, .. } => always_compares(shapes, *elem, *elem),
         Shape::Seq { elem, .. } => always_sorts(shapes, *elem),
@@ -292,6 +294,29 @@ fn always_sorts(shapes: &ProvenShapes<'_>, a: ProvenShape) -> bool {
             .all(|row| row.0.iter().all(|(_, x)| always_sorts(shapes, *x))),
         Shape::Fun { range, .. } | Shape::Map { range, .. } => always_sorts(shapes, *range),
         Shape::Dynamic => false,
+    }
+}
+
+/// Whether every value of `a` is or holds a set TLC fails to sort
+fn never_sorts(shapes: &ProvenShapes<'_>, a: ProvenShape) -> bool {
+    let fails = |v: &CanonValue| {
+        let sorting = canon::eq(shapes.tree, v, v);
+        matches!(sorting.map_err(Into::into), Err(OpError::Tlc(_)))
+    };
+    match shapes.get(a) {
+        Shape::Value(v) => fails(v),
+        Shape::Atoms(vs) => vs.iter().all(fails),
+        Shape::Tuple(xs) => xs.iter().any(|x| never_sorts(shapes, *x)),
+        Shape::Records(rows) => rows
+            .iter()
+            .all(|row| row.0.iter().any(|(_, x)| never_sorts(shapes, *x))),
+        Shape::Fun { keys, range } => !keys.is_empty() && never_sorts(shapes, *range),
+        Shape::Bottom
+        | Shape::Int(_)
+        | Shape::Set { .. }
+        | Shape::Seq { .. }
+        | Shape::Map { .. }
+        | Shape::Dynamic => false,
     }
 }
 
@@ -597,6 +622,11 @@ impl Spec<'_> {
         self.capacity(shape)
     }
 
+    /// Whether the set `v` has one member at most, which TLC can walk in one order only
+    pub(super) fn one_at_most(&mut self, v: &CoreVal) -> bool {
+        self.most(v).is_some_and(|n| n <= 1)
+    }
+
     /// The integers `v` may be
     pub(super) fn range_of(&mut self, v: &CoreVal) -> Span {
         let shape = self.shape(v);
@@ -614,14 +644,65 @@ impl Spec<'_> {
         Told::new(self.tree, self.functions)
     }
 
+    /// The value of `v` in the state the walk starts from, in `mode`
+    pub(super) fn read_state(&mut self, v: VarId, mode: Mode) -> CoreVal {
+        let sort = self.var_sort(v);
+        let value = self.bind(CoreExpr::ReadVar(v), sort);
+        if let CoreVal::Dynamic(t, _) = value
+            && self.reads_fingerprinted(mode)
+            && self.fingerprinted.insert(t)
+            && let Some(log) = &mut self.changes
+        {
+            log.fingerprinted.push(t);
+        }
+        value
+    }
+
     /// Whether `v` is and holds no set TLC fails to sort
     pub(super) fn always_sorted(&mut self, v: &CoreVal) -> bool {
         let sort = sorts::of(v);
         if comparable(&sort, &sort, self.types) {
             return true;
         }
+        if matches!(v, CoreVal::Dynamic(t, _) if self.fingerprinted.contains(t)) {
+            return true;
+        }
         let v = self.shape(v);
         always_sorts(&self.shapes, v)
+    }
+
+    /// Sorts every set in `v` as TLC does, raising its error for one it cannot
+    pub(super) fn sort_whole(&mut self, v: &CoreVal) -> super::R<()> {
+        if self.always_sorted(v) {
+            return Ok(());
+        }
+        let shape = self.shape(v);
+        if never_sorts(&self.shapes, shape) {
+            let why = "a set of members TLC cannot compare".into();
+            return self.fail(FaultCause::EvalError, why, None);
+        }
+        self.whole_eq([v.clone(), v.clone()], None).map(drop)
+    }
+
+    /// Whether `v` is a set, of whatever members
+    pub(super) fn always_a_set(&mut self, v: &CoreVal) -> bool {
+        let set = |v: &CanonValue| matches!(v.node(), Node::Set(_) | Node::Unsorted(_));
+        if matches!(sorts::of(v), Sort::Set(_)) {
+            return true;
+        }
+        let v = self.shape(v);
+        match self.shapes.get(v) {
+            Shape::Bottom | Shape::Set { .. } => true,
+            Shape::Value(v) => set(v),
+            Shape::Atoms(vs) => vs.iter().all(set),
+            Shape::Int(_)
+            | Shape::Seq { .. }
+            | Shape::Tuple(_)
+            | Shape::Records(_)
+            | Shape::Fun { .. }
+            | Shape::Map { .. }
+            | Shape::Dynamic => false,
+        }
     }
 
     /// TLC's equality of two values, one of them held whole

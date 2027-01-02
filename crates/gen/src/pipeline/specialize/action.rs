@@ -1341,10 +1341,9 @@ impl<'a> Spec<'a> {
                         .clone(),
                 ),
                 Part::Variable(v) => {
-                    let sort = self.var_sort(*v);
                     let now = match self.fixed.get(v) {
                         Some(x) => CoreVal::Static(x.clone()),
-                        None => self.bind(CoreExpr::ReadVar(*v), sort),
+                        None => self.read_state(*v, st.mode),
                     };
                     (*v, now)
                 }
@@ -1480,8 +1479,9 @@ impl<'a> Spec<'a> {
     /// The candidate `state`, which every constraint lets through. TLC sorts the sets in it
     /// before it looks the state up, and stops at one it cannot sort
     fn kept(&mut self, state: &[CoreVal]) -> R<Judge> {
-        let unsorted: Vec<_> = (state.iter().cloned())
+        let unsorted: Vec<_> = (state.iter())
             .filter(|v| !self.always_sorted(v))
+            .cloned()
             .collect();
         if unsorted.is_empty() {
             return Ok(Judge::Keep);
@@ -1491,9 +1491,7 @@ impl<'a> Spec<'a> {
         }
         let before = std::mem::replace(&mut self.stage, FaultStage::Constraint);
         self.open();
-        let sorts = unsorted
-            .into_iter()
-            .try_for_each(|v| self.whole_eq([v.clone(), v], None).map(drop));
+        let sorts = unsorted.into_iter().try_for_each(|v| self.sort_whole(&v));
         let r = match sorts {
             Ok(()) => Ok(()),
             Err(h) => Err(self.closed(h)),
