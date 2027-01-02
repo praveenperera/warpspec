@@ -77,7 +77,7 @@ impl Model {
             ),
         ];
         let mut out = Vec::new();
-        for engine in ENGINES {
+        for engine in crate::harness::active_backends(&ENGINES) {
             for (mode, flags) in modes {
                 if mode != "exact" && (exact_only || engine == "interp") {
                     continue;
@@ -307,7 +307,7 @@ Perms == Permutations(S1) \cup Permutations(S2) \cup Permutations(S3)",
         assert_eq!(code, Some(0), "{engine}: {v}");
         assert_eq!(v["result"], "ok", "{engine}: {v}");
     }
-    for engine in ["jit", "rustc"] {
+    for engine in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&spec, &cfg, engine, &flags);
         assert_eq!(code, Some(1), "{engine}: {v}");
         assert_eq!(v["result"], "stopped", "{engine}: {v}");
@@ -404,7 +404,7 @@ Inv == /\ Cardinality(s \cap S1) = 1 => a1 \in s
             "0",
         ],
     ];
-    for engine in ["jit", "rustc"] {
+    for engine in crate::harness::active_backends(&["jit", "rustc"]) {
         for storage in stored {
             let _ = std::fs::remove_dir_all(&spill);
             let mut args = vec!["check", arg(&spec), arg(&cfg), "--cpu", "--json"];
