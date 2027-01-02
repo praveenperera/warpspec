@@ -740,3 +740,40 @@ fn a_constructor_over_no_set_fails_where_it_is_applied_or_built() {
     let unused = r"{} \cap [i \in x |-> i] = {}";
     passes("a constructor nothing asks", "1..3", unused, (3, 6));
 }
+
+/// `UNION` asks the members of its sets whether they are equal, as `=` asks its operands: a
+/// function adds no source to an error, and a tuple it holds adds its own
+#[test]
+fn a_union_of_functions_fails_as_their_equality_does() {
+    let text = r#"[i \in {1} |-> "a"]"#;
+    for (name, inv) in [
+        (
+            "in two sets",
+            format!(r"UNION {{{{[i \in {{1}} |-> 1]}}, {{{text}}}}} = {{}}"),
+        ),
+        (
+            "in one set",
+            format!(r"UNION {{{{[i \in {{1}} |-> 1], {text}}}}} = {{}}"),
+        ),
+        (
+            "reading the state",
+            format!(r"UNION {{{{[i \in {{1}} |-> x]}}, {{{text}}}}} = {{}}"),
+        ),
+        (
+            "on keys",
+            r#"UNION {{[i \in {1} |-> 1]}, {[i \in {"b"} |-> 1]}} = {}"#.to_owned(),
+        ),
+    ] {
+        stays(name, "1..3", &inv, (1, 1));
+    }
+    // TLC goes on past these and counts every state
+    for (one, other) in [("<<1>>", r#"<<"a">>"#), ("{1}", r#"{"a"}"#)] {
+        let function = |value| format!(r"[i \in {{1}} |-> {value}]");
+        let inv = format!(
+            "UNION {{{{{}}}, {{{}}}}} = {{}}",
+            function(one),
+            function(other)
+        );
+        moves(one, "1..3", &inv);
+    }
+}

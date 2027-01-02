@@ -3071,43 +3071,43 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
         "INIT Init NEXT Next INVARIANT Inv",
     );
     placed_failure(&spec, "2147:1", (2, 1, 1));
-    for (body, generated) in [
-        // it stops there on a tuple SpecProcessor computed at startup, whose source the
-        // interpreter does not track
-        (members(r"x \in S"), 1),
-        // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
-        // EXCEPT fails, where the interpreter does not place the failure
-        (
-            "VARIABLE x\nS == [<<1>> EXCEPT ![\"a\"] = 2]\nInit == x \\in {0, 1}\nNext == x' = x\nInv == S = 1"
-                .to_owned(),
-            2,
+    // SpecProcessor fails to compute the definition, so the pass builds the tuple whose EXCEPT fails
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nS == [<<1>> EXCEPT ![\"a\"] = 2]\nInit == x \\in {0, 1}\nNext == x' = x\nInv == S = 1",
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
+    // it stops there on a tuple SpecProcessor computed at startup, whose source the interpreter
+    // does not track
+    let spec = fixture(
+        dir.path(),
+        &members(r"x \in S"),
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
+             whose source the interpreter does not track"
         ),
-    ] {
-        let spec = fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
-        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains(
-                "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
-                 whose source the interpreter does not track"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("2102:1"), "{text}");
-        assert!(!text.contains("states generated"), "{text}");
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        assert!(report["stats"].is_null(), "{report}");
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
-                .output()
-                .unwrap();
-            let expected = String::from_utf8(oracle.stdout).unwrap();
-            assert_eq!(oracle.status.code(), Some(75), "{expected}");
-            assert_totals(&expected, generated, 1, 1, 1);
-        }
+        "{text}"
+    );
+    assert!(!text.contains("2102:1"), "{text}");
+    assert!(!text.contains("states generated"), "{text}");
+    let report = json_check(&spec, 1);
+    assert_eq!(report["result"], "stopped", "{report}");
+    assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+    assert!(report["stats"].is_null(), "{report}");
+    if jar.is_file() {
+        let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+            .output()
+            .unwrap();
+        let expected = String::from_utf8(oracle.stdout).unwrap();
+        assert_eq!(oracle.status.code(), Some(75), "{expected}");
+        assert_totals(&expected, 1, 1, 1, 1);
     }
     // with no initial state after the failure, TLC's count is the same either way
     let spec = fixture(

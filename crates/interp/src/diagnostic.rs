@@ -384,8 +384,11 @@ pub(crate) fn members_hold_no_source(set: &Value) -> bool {
         ),
         _ => false,
     };
+    // as written, whether or not it is normalized
+    if let Some(xs) = warpspec_tlc_value::set_enum_items(set) {
+        return xs.iter().all(parts_hold_no_source);
+    }
     match set {
-        Value::Set(xs) => xs.iter().all(parts_hold_no_source),
         Value::Lazy(l) => match &**l {
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
             Lazy::Subset(base) => scalars(base),

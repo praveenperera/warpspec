@@ -80,6 +80,13 @@ pub(super) enum Callable<'p> {
     },
 }
 
+/// A side of an equality TLC asks, with what is known of its source and of its parts
+struct Compared {
+    v: Value,
+    own: ValueSource,
+    made: Made,
+}
+
 impl<'p> Machine<'p> {
     /// A cache miss must leave the predicate to the action walker: evaluating
     /// it here could test a variable that the predicate is meant to assign
@@ -568,12 +575,8 @@ impl<'p> Machine<'p> {
             })
             .flatten();
         if let Some(written) = written {
-            let written = written.concat();
-            return self
-                .refused_equality(&written)
-                .map_or(ValueSource::Unknown, |[asked, new]| {
-                    self.between(asked, new)
-                });
+            let written: Vec<Compared> = written.into_iter().flatten().collect();
+            return self.refused_equality(&written);
         }
         let unsourced = |x: &Value| self.source_of(x) == ValueSource::Unsourced;
         let scalars = (warpspec_tlc_value::set_enum_items(v).into_iter())
@@ -607,12 +610,7 @@ impl<'p> Machine<'p> {
 
     /// The members of the enumeration `set` in the order it writes them, each with its source,
     /// none where evaluating them again could have an effect
-    fn written_members(
-        &self,
-        set: &'p Expr,
-        env: &Env<'p>,
-        cx: &Ctx,
-    ) -> Option<Vec<(Value, ValueSource)>> {
+    fn written_members(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> Option<Vec<Compared>> {
         let at = self.origin(set, env, cx).ok()?;
         let ExprKind::SetEnum(items) = &at.e.kind else {
             return None;
@@ -627,33 +625,26 @@ impl<'p> Machine<'p> {
             let v = self
                 .off_stack(|| self.eval(from.e, &from.env, &from.cx))
                 .ok()?;
-            let source = self.receiver(from.e, &v, &from.env, &from.cx);
-            Some((v, source))
+            Some(Compared {
+                own: self.own_source(from.e, &v, &from.env, &from.cx),
+                made: self.made(from.e, &from.env, &from.cx),
+                v,
+            })
         });
         listed.collect()
     }
 
-    /// The sources of the first two `members` whose equality fails, as TLC compares each with
-    /// every one kept before it: the one asked, and the one it is compared with
-    fn refused_equality(&self, members: &[(Value, ValueSource)]) -> Option<[ValueSource; 2]> {
-        let mut kept: Vec<&(Value, ValueSource)> = Vec::new();
+    /// The source the error of the first two `members` whose equality fails leaves through, as TLC
+    /// compares each with every one kept before it
+    fn refused_equality(&self, members: &[Compared]) -> ValueSource {
+        let mut kept: Vec<&Compared> = Vec::new();
         for new in members {
             let mut held = false;
             for asked in &kept {
-                match value::eq(&asked.0, &new.0, self.budget()) {
+                match value::eq(&asked.v, &new.v, self.budget()) {
                     Ok(equal) => held = equal,
-                    Err(_)
-                        if is_scalar(&asked.0)
-                            || asked.1 == ValueSource::Parts
-                                && self.equality_meets_no_source(
-                                    &asked.0,
-                                    &new.0,
-                                    &Made::Unknown,
-                                ) =>
-                    {
-                        return Some([ValueSource::Unsourced; 2]);
-                    }
-                    Err(_) => return Some([asked.1, self.asked(new.1, &new.0)]),
+                    Err(_) if is_scalar(&asked.v) => return ValueSource::Unsourced,
+                    Err(_) => return self.compares(asked, new),
                 }
                 if held {
                     break;
@@ -663,7 +654,18 @@ impl<'p> Machine<'p> {
                 kept.push(new);
             }
         }
-        None
+        ValueSource::Unknown
+    }
+
+    /// The source an error of `x.equals(y)` leaves through, where `x` is no scalar
+    fn compares(&self, x: &Compared, y: &Compared) -> ValueSource {
+        if matches!(x.own, ValueSource::Parts | ValueSource::Unsourced)
+            && self.equality_meets_no_source(&x.v, &y.v, &x.made)
+        {
+            return ValueSource::Unsourced;
+        }
+        let asked = self.asked(y.own.of(&y.v), &y.v);
+        self.between(x.own.of(&x.v), asked)
     }
 
     /// The source of `key`, a key of the function `f` builds in `env` and `cx`, as far as the set
@@ -808,16 +810,13 @@ impl<'p> Machine<'p> {
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
                 self.receiver(a, x, env, cx)
             }
-            _ if matches!(
-                self.own_source(a, x, env, cx),
-                ValueSource::Parts | ValueSource::Unsourced
-            ) && self.equality_meets_no_source(x, y, &self.made(a, env, cx)) =>
-            {
-                ValueSource::Unsourced
-            }
             _ => {
-                let asked = self.asked(self.receiver(b, y, env, cx), y);
-                self.between(self.receiver(a, x, env, cx), asked)
+                let side = |e: &'p Expr, v: &Value| Compared {
+                    own: self.own_source(e, v, env, cx),
+                    made: self.made(e, env, cx),
+                    v: v.clone(),
+                };
+                self.compares(&side(a, x), &side(b, y))
             }
         }
     }
