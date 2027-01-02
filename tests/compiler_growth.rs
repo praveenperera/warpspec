@@ -241,3 +241,88 @@ fn only_automatic_selection_recovers_from_expansion_limit() {
         }
     }
 }
+
+#[test]
+fn a_liveness_step_over_reused_definitions_grows_with_their_number() {
+    let reusedstep = |depth: usize| {
+        let mut body = String::from(
+            "EXTENDS Naturals\nVARIABLES f, k\nInit == f = [i \\in 1..2 |-> 0] /\\ k = 1\nA0 == f[k]\n",
+        );
+        for i in 1..=depth {
+            let p = i - 1;
+            body += &format!(
+                "A{i} == IF f[1] = {} THEN A{p} + A{p} ELSE A{p} + 1\n",
+                i % 2
+            );
+        }
+        body += &format!(
+            "Next == \\/ k' = 1 /\\ f' = [f EXCEPT ![1] = A{depth} % 2]\n        \\/ k' = 2 /\\ f' = [f EXCEPT ![2] = A{depth} % 2]\nSpec == Init /\\ [][Next]_<<f, k>>\nStep == k' \\in 1..2 /\\ A{depth} >= 0\nProp == [][Step]_<<f, k>>\n"
+        );
+        body
+    };
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let staged = |depth: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("Main.tla");
+        let cfg_path = spec.with_extension("cfg");
+        let body = reusedstep(depth);
+        std::fs::write(&spec, format!("---- MODULE Main ----\n{body}====\n")).unwrap();
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        for engine in ["interp", "auto", "jit"] {
+            let out = capped::limited(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("check")
+                .arg(&spec)
+                .arg(&cfg_path)
+                .args([
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    engine,
+                    "--no-cache",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "depth {depth} {engine}: {report}"
+            );
+            assert_eq!(report["result"], "ok", "depth {depth} {engine}: {report}");
+            assert_eq!(
+                report["stats"]["distinct"], 2,
+                "depth {depth} {engine}: {report}"
+            );
+            assert_eq!(
+                report["stats"]["generated"], 5,
+                "depth {depth} {engine}: {report}"
+            );
+            assert_eq!(
+                report["stats"]["depth"], 2,
+                "depth {depth} {engine}: {report}"
+            );
+        }
+
+        let snap = startup(
+            &spec,
+            &cfg_path,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("depth {depth}: expected a search")
+                };
+                Ok(ready.snapshot().unwrap().clone())
+            },
+        )
+        .unwrap();
+        let input = snap.compiler_input(VERDICT).unwrap();
+        let package = lower(core(&input)).unwrap();
+        let (exprs, stmts) = node_counts(package.lir().unwrap());
+        exprs + stmts
+    };
+    let (small, large) = (staged(6), staged(10));
+    assert!(small > 0 && large < 2 * small, "{small} -> {large}");
+}
