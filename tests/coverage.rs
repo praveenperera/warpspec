@@ -45,9 +45,20 @@ fn rows(report: &Value) -> BTreeMap<String, String> {
     .collect()
 }
 
-/// The checks a forced JIT stops before an answer on, without `--coverage` too: a successor
-/// that leaves a variable unassigned. The automatic choice answers them on the interpreter
-const JIT_REFUSES: [&str; 2] = ["loose", "looselive"];
+/// The checks a forced JIT stops before an answer on, without `--coverage` too, with the reason
+/// it gives: a successor that leaves a variable unassigned or has no fingerprint, and a
+/// register read. The automatic choice answers them on the interpreter
+const JIT_REFUSES: [(&str, &str); 9] = [
+    ("loose", "unsupported"),
+    ("looselive", "unsupported"),
+    ("regInv", "unsupported"),
+    ("regStep", "unsupported"),
+    ("regView", "unsupported"),
+    ("regNext", "unsupported"),
+    ("endless", "unsupported"),
+    ("mixed", "unsettled"),
+    ("mixedLive", "unsettled"),
+];
 
 /// What `engine` gets wrong of TLC's answer `want`
 fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
@@ -62,9 +73,12 @@ fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
     args.extend(["--coverage", "--dump-states", list.to_str().unwrap()]);
     args.extend(engine);
     let out = run(&args);
-    if engine.contains(&"jit") && JIT_REFUSES.contains(&text("name").as_str()) {
+    let refused = JIT_REFUSES.iter().find(|(name, _)| *name == text("name"));
+    if engine.contains(&"jit")
+        && let Some((_, reason)) = refused
+    {
         let report = json(&out);
-        let stopped = report["result"] == "stopped" && report["error"]["reason"] == "unsupported";
+        let stopped = report["result"] == "stopped" && report["error"]["reason"] == *reason;
         return (!stopped || out.status.code() != Some(1))
             .then(|| format!("an answer a forced JIT used to refuse: {report}"));
     }
@@ -131,6 +145,37 @@ fn a_failure_counts_what_tlc_generates_again() {
 #[test]
 fn a_raising_check_counts_the_successor_it_raised_on() {
     agree("CoverRaise.tla");
+}
+
+/// A failure whose Init, Next or VIEW reads a register, or whose successor has no fingerprint,
+/// keeps its answer where its recovery is counted
+#[test]
+fn a_count_keeps_the_answer_of_what_it_walks_again() {
+    agree("CoverRecount.tla");
+}
+
+/// TLC builds the successor a VIEW raised on again after the path, to print it, so its action
+/// prints once more, and once in the error's replay (TLC 2026.11.28, `-workers 1`)
+#[test]
+fn a_rebuilt_successor_prints_again() {
+    let path = [r#"<<"A", 0>>"#, r#"<<"A", 1>>"#, r#"<<"A", 2>>"#];
+    let prints = [&path[..], &path[..], &path[2..]].concat();
+    for coverage in [&[][..], &["--coverage"]] {
+        for engine in [&["--cpu-backend", "interp"][..], &["--cpu"]] {
+            let spec = "tests/specs/CoverPrints.tla";
+            let args = [&["check", spec, "--json"], engine, coverage].concat();
+            let out = run(&args);
+            let report = json(&out);
+            assert_eq!(out.status.code(), Some(255), "{args:?}: {report}");
+            assert_eq!(report["prints"], serde_json::json!(prints), "{args:?}");
+            assert_eq!(counts(&report), (3, 4, 3), "{args:?}");
+            if !coverage.is_empty() {
+                let tlc = [("Init", "2:2"), ("A", "2:7"), ("B", "0:0")];
+                let tlc = tlc.map(|(name, row)| (name.to_owned(), row.to_owned()));
+                assert_eq!(rows(&report), BTreeMap::from(tlc), "{args:?}");
+            }
+        }
+    }
 }
 
 /// TLC steps its graph over the states a SYMMETRY or a VIEW keeps

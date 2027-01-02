@@ -269,8 +269,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Some(newest) => newest.level,
                 None => return Ok(()),
             };
-            let states = self.nodes.as_slice().iter().map(|node| &*node.state);
-            graph.walked(self.m, plan, states, level, root)?;
+            let states = self.nodes.as_slice();
+            graph.walked(self.m, plan, states, |node| &node.state, level, root)?;
         }
         Ok(())
     }

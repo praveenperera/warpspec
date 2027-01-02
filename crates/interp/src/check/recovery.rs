@@ -174,6 +174,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | Failure::ActionPropertyError { at, .. } => self.path(at),
         };
         let parent = expanded(path.len().saturating_sub(1));
+        let mut unprinted = None;
         let failure = match f {
             Failure::Deadlock(_) => TraceFailure::Deadlock(expanded(path.len())),
             Failure::Liveness { .. } => TraceFailure::EvalError(EvalErrorSite::Expansion(
@@ -195,6 +196,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         &path,
                         TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from)),
                         None,
+                        None,
                         failure_end(f),
                     );
                 }
@@ -205,12 +207,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             path.len(),
                         ))),
                         Some((values, label)),
+                        None,
                         failure_end(f),
                     );
                 }
-                if let Some(to) = &b.unprinted {
-                    self.regenerate_step(&path, to)?;
-                }
+                unprinted = b.unprinted.as_ref();
                 TraceFailure::EvalError(EvalErrorSite::Expansion(expanded(path.len()), deadlock))
             }
             Failure::Invariant(_, _, Breach::False) => {
@@ -230,7 +231,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Failure::Property(..) if path.len() == 1 => TraceFailure::InitialProperty,
             Failure::Property(..) => TraceFailure::ActionProperty(parent),
         };
-        self.recover_path(&path, failure, None, failure_end(f))
+        self.recover_path(&path, failure, None, unprinted, failure_end(f))
     }
 
     /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
@@ -249,6 +250,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         path: &[Step],
         failure: TraceFailure,
         partial: Option<(&[Option<Value>], &Label)>,
+        unprinted: Option<&List<Value>>,
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
         let finalizing = self
@@ -408,6 +410,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
             RecoveryPasses::Twice(_) => display_pass()?.0,
         };
+        if let Some(to) = unprinted {
+            self.rebuild_unprinted(path, to)?;
+        }
         let effects = if writes + made.1 == m.registers.writes.get()
             && prints.index() + made.0 == m.output.prints.len()
         {

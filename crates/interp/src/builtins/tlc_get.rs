@@ -215,7 +215,7 @@ impl<'p> Machine<'p> {
             return Err(undefined_get(key));
         }
         match self.effects() {
-            Effects::Run => Ok(()),
+            Effects::Run | Effects::Deferred(Deferral::Recount) => Ok(()),
             Effects::Deferred(at) => Err(Fault::unsupported(format!(
                 "TLCGet(\"{key}\") in {}",
                 at.site()

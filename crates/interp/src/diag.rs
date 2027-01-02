@@ -487,11 +487,12 @@ impl Graph {
     /// Brings TLC's walk over the states by number up to the `found` ones the search has, the
     /// newest at `level` and initial where `root`. It has taken the search's own steps, and
     /// where not `root` the search is done with a whole state
-    pub(crate) fn walked<'p, 's>(
+    pub(crate) fn walked<'p, S>(
         &mut self,
         m: &Machine<'p>,
         plan: &Plan<'p>,
-        states: impl ExactSizeIterator<Item = &'s [Value]>,
+        states: &[S],
+        state: impl Fn(&S) -> &[Value],
         level: u64,
         root: bool,
     ) -> R<()> {
@@ -503,8 +504,8 @@ impl Graph {
         else {
             return Ok(());
         };
-        for state in states.skip(walk.found()) {
-            walk.state(m, plan, state, level, root)?;
+        for new in states.get(walk.found()..).unwrap_or_default() {
+            walk.state(m, plan, state(new), level, root)?;
         }
         match root {
             true => Ok(()),

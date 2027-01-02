@@ -2,15 +2,18 @@
 //! walked for what it generates alone
 
 use warpspec_abi::finalization::LassoClose;
+use warpspec_abi::trace_recovery::WorkerObservers;
 use warpspec_sema::hir::Expr;
 
-use crate::action::{Sink, Succ, action_states, enumerate_init};
+use crate::action::{NextFault, Sink, Succ, action_states, enumerate_init, generation_result};
 use crate::check::failure::recovery;
+use crate::check::recovery::path::{HeldComparison, compare_held_state};
 use crate::check::recovery::{Step, recovered_fault};
 use crate::check::search::Search;
 use crate::check::witness::Evidence;
 use crate::early::Known;
 use crate::error::R;
+use crate::eval::Deferral;
 use crate::eval::Machine;
 use crate::finalize::LassoStates;
 use crate::fingerprint::kept_tuple;
@@ -52,22 +55,26 @@ impl<E: Evidence> Search<'_, '_, E> {
 }
 
 impl<E: Evidence> Search<'_, '_, E> {
-    /// Counts the step from the end of `path` to its successor `to`, which TLC finds again by
-    /// equality
-    pub(in crate::check) fn regenerate_step(&self, path: &[Step], to: &List<Value>) -> R<()> {
+    /// Takes the step from the end of `path` to its successor `to` again, as TLC does after the
+    /// path to print a state it then cannot (`Tool.getState`): with what Next prints and writes,
+    /// every action through the one that gives a state equal to `to`, or all where none does
+    /// because its values compare with nothing
+    pub(in crate::check) fn rebuild_unprinted(&self, path: &[Step], to: &List<Value>) -> R<()> {
         let m = self.m;
-        if !m.prog.coverage {
+        if !m.prog.coverage && m.prog.observe_counterexample == WorkerObservers::None {
             return Ok(());
         }
         let states: Vec<_> = path.iter().map(|step| step.0.clone()).collect();
-        let kept = kept_tuple(to, m.budget())?;
-        let mut same = |t: &List<Value>| Ok(kept_tuple(t, m.budget())? == kept);
-        let found = m.unobserved(|| step(m, &states, &mut same));
+        let mut same = |t: &List<Value>| {
+            // TLC compares once the action has finished, so this must be pure
+            let _deferred = m.defer(Deferral::Verification);
+            let held = m.fast_tool(|| compare_held_state(to, t, m.budget()))?;
+            Ok(held == HeldComparison::Equal)
+        };
+        let taken = step(m, &states, &mut same);
         *m.search.trace_prefix.borrow_mut() = None;
-        match found? {
-            true => Ok(()),
-            false => Err(recovery("a successor Next does not give again")),
-        }
+        // an error of its own ends the step as it ends TLC's
+        taken.map(drop)
     }
 }
 
@@ -115,7 +122,8 @@ fn walk<'p>(
                 _ => kept_tuple(t, m.budget())? == kept,
             })
         };
-        if !step(m, &states[..from], &mut same)? {
+        let taken = step(m, &states[..from], &mut same);
+        if !taken?.map_err(|f| recovered_fault(f.fault))? {
             return Err(recovery(
                 "a step of a temporal counterexample Next does not give again",
             ));
@@ -130,9 +138,9 @@ fn step(
     m: &Machine<'_>,
     trace: &[List<Value>],
     same: &mut dyn FnMut(&List<Value>) -> R<bool>,
-) -> R<bool> {
+) -> R<Result<bool, NextFault>> {
     let Some(from) = trace.last() else {
-        return Ok(false);
+        return Ok(Ok(false));
     };
     let actions = m
         .next_actions()
@@ -156,12 +164,15 @@ fn step(
             Ok(true)
         };
         buf.fill(None);
-        action_states(m, from, &mut buf, index, &mut Sink::new(&mut emit))
-            .map_err(|f| recovered_fault(f.fault))?;
+        let taken = action_states(m, from, &mut buf, index, &mut Sink::new(&mut emit));
+        if let Err(f) = taken {
+            rebuilt.raised(f.split);
+            return generation_result(Err(f));
+        }
         rebuilt.ended();
         if found {
             break;
         }
     }
-    Ok(found)
+    Ok(Ok(found))
 }

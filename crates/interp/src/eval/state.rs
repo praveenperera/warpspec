@@ -288,7 +288,7 @@ impl<'p> Machine<'p> {
         let registers = self.registers.values.borrow().clone();
         let rng = self.rng_state();
         let out = {
-            let _deferred = self.defer_as(Deferral::Liveness);
+            let _deferred = self.defer_as(Deferral::Recount);
             f()
         };
         self.set_rng_state(rng);
