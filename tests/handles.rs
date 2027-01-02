@@ -132,7 +132,7 @@ fn nested_state_replays_across_engines_and_requires_the_saved_arena() {
         check("jit", &resume, false, 1);
         fs::write(&arena, bytes).unwrap();
         let mut wrong = meta;
-        wrong["identity"]["claim"]["artifact"][0] = Json::Null;
+        wrong["checkpoint"]["identity"]["artifact"] = Json::Null;
         fs::write(manifest, serde_json::to_vec(&wrong).unwrap()).unwrap();
         check("jit", &resume, false, 1);
     }

@@ -1001,15 +1001,27 @@ mod tests {
             let quoted = format!("\"{name}\": ");
             keep.lines().find(|l| l.trim_start().starts_with(&quoted)).unwrap_or_else(|| panic!("{name}")).to_owned() + "\n"
         };
+        // a line cut from the end of an object leaves a comma before the brace
+        let closed = |text: String| {
+            let mut lines: Vec<&str> = text.lines().collect();
+            for i in 1..lines.len() {
+                if lines[i].trim_start().starts_with('}') {
+                    lines[i - 1] = lines[i - 1].trim_end_matches(',');
+                }
+            }
+            lines.join("\n")
+        };
         let mut edits = vec![
             (keep.replacen("\"identity\": {", "\"identity\": { \"extra\": 1,", 1), "unknown field `extra`"),
             (keep.replacen("\"totals\": {", "\"totals\": { \"extra\": 1,", 1), "unknown field `extra`"),
             (keep.replacen("\"deadlock\": true", "\"deadlock\": false", 1), "do not match its checksum"),
-            (keep.replacen("\"version\": 3", "\"version\": 2", 1), "checkpoint format version 2 is not this build's 3"),
+            (keep.replacen("\"version\": 3", "\"version\": 2", 1), "an older WarpSpec release saved this checkpoint (format version 2, this release reads 3)"),
         ];
         for name in ["artifact", "model", "state_words", "deadlock", "fingerprint_bits", "byte_order", "init", "generated_all"] {
-            edits.push((keep.replacen(&line(name), "", 1), "missing field"));
-            edits.push((keep.replacen(&line(name), &line(name).repeat(2), 1), "duplicate field"));
+            let line = line(name);
+            edits.push((closed(keep.replacen(&line, "", 1)), "missing field"));
+            let again = format!("{},\n{line}", line.trim_end().trim_end_matches(','));
+            edits.push((keep.replacen(&line, &again, 1), "duplicate field"));
         }
         for (text, want) in edits {
             assert_ne!(text, keep, "{want}");

@@ -14004,31 +14004,44 @@ fn copy_checkpoint(from: &Path, to: &Path) {
     }
 }
 
-/// Checkpoints saved by the retired pre-LIR emitter (master 6c8d40c5) are refused cleanly
-/// by their format version instead of corruptly resumed; current checkpoints resume
-/// across every CPU backend (`checkpoints_resume_under_every_cpu_backend`)
+/// Checkpoints of the v0.4.0 format are refused by their version, before their contents are
+/// compared, and left as they were: format 1, and format 2, which v0.4.0 (commit 67b6b00dc)
+/// wrote under `--fp128`. Current checkpoints resume across every CPU backend
+/// (`checkpoints_resume_under_every_cpu_backend`)
 #[test]
 fn a_checkpoint_master_saved_is_refused() {
     let dir = fresh_dir("checkpoint-master");
     std::fs::create_dir_all(&dir).expect("dir");
-    let cases = [
-        ("RecoverLine", "c48517939f1742c6"),
-        ("GapLine", "b7f478664f091d22"),
+    let cases: [(&str, &str, &str, u64, &[&str]); 3] = [
+        ("RecoverLine", "RecoverLine", "c48517939f1742c6", 1, &[]),
+        ("GapLine", "GapLine", "b7f478664f091d22", 1, &[]),
+        (
+            "GapLineFp128",
+            "GapLine",
+            "248fc082b9767601",
+            2,
+            &["--fp128"],
+        ),
     ];
-    for (name, hash) in cases {
+    for (name, model, hash, version, flags) in cases {
         let saved = repo().join("tests/specs/master-checkpoint").join(name);
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
                 .expect("manifest json");
         assert_eq!(manifest["identity"]["source_hash"], hash, "{name}");
+        assert_eq!(manifest["version"], version, "{name}");
         let (spec, cfg) = (
-            format!("tests/specs/{name}.tla"),
-            format!("tests/specs/{name}.cfg"),
+            format!("tests/specs/{model}.tla"),
+            format!("tests/specs/{model}.cfg"),
         );
-        for backend in ["jit", "rustc"] {
+        let reason = format!(
+            "an older WarpSpec release saved this checkpoint (format version {version}, this \
+             release reads 3); finish the run with that release, or start the check again"
+        );
+        for backend in ["auto", "jit", "rustc"] {
             let copy = dir.join(format!("{name}-{backend}"));
             copy_checkpoint(&saved, &copy);
-            let out = run(&[
+            let mut args = vec![
                 "check",
                 &spec,
                 &cfg,
@@ -14042,18 +14055,28 @@ fn a_checkpoint_master_saved_is_refused() {
                 "--recover",
                 copy.to_str().expect("utf-8 path"),
                 "--json",
-            ]);
+            ];
+            args.extend(flags);
+            let out = run(&args);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(1), "{name} {backend}: {v}");
             assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
             assert_eq!(v["error"]["kind"], "runner", "{name} {backend}: {v}");
             assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("checkpoint format version 1")),
+                (v["error"]["message"].as_str()).is_some_and(|m| m.contains(&reason)),
                 "{name} {backend}: {v}"
             );
             assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+            for file in [
+                "manifest.json",
+                &format!("{}/frontier.bin", manifest["data"].as_str().expect("data")),
+            ] {
+                let read = |at: &Path| std::fs::read(at.join(file)).expect(file);
+                assert!(
+                    read(&saved) == read(&copy),
+                    "{name} {backend} changed {file}"
+                );
+            }
         }
     }
 }
@@ -14238,9 +14261,8 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
         assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("checkpoint format version 1")),
+            v["error"]["message"].as_str().is_some_and(|m| m
+                .contains("an older WarpSpec release saved this checkpoint (format version 1,")),
             "{backend}: {v}"
         );
         assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
