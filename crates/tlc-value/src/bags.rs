@@ -1,7 +1,7 @@
 //! TLC Bags and BagsExt operations on function snapshots
 use crate::{
     Budget, Dom, Normalization, RecordForm, Value, check_diagnostic, eq, fun_sorted,
-    module_argument, tlc_enumerable,
+    module_argument,
 };
 use warpspec_sema::overrides::JavaOverride as Id;
 use warpspec_value::{Fault, R};
@@ -20,26 +20,22 @@ fn graph(op: &str, v: &Value, b: Budget<'_>) -> R<Graph> {
 
 // both conversions precede the first argument check in the Java methods
 fn operands(
-    op: Method,
+    op: Id,
     left: &Value,
     right: &Value,
     b: Budget<'_>,
 ) -> R<(Graph, Graph, Normalization)> {
     let lhs = left.to_fcn_rcd(b)?;
     let rhs = right.fcn_entries(b)?;
-    let invalid = |pos, v: &Value| {
-        if matches!(op, Method::BagDiff) {
-            argument(pos, "(-)", "bag", v, b)
-        } else {
-            let call = row(Id::SubBagEq);
-            let check = call.checks().next().expect("both operands have one check");
-            rejected(call, check.fails, v, b)
-        }
+    let invalid = |operand: usize, v: &Value| {
+        let call = row(op);
+        let check = call.checks().find(|check| check.operand == operand);
+        rejected(call, check.expect("a check of each operand").fails, v, b)
     };
-    let lhs = lhs.ok_or_else(|| invalid(Position::First, left))?;
+    let lhs = lhs.ok_or_else(|| invalid(0, left))?;
     Ok((
         lhs.snapshot(b)?.expect("converted function has a graph"),
-        rhs.ok_or_else(|| invalid(Position::Second, right))?,
+        rhs.ok_or_else(|| invalid(1, right))?,
         lhs.normalization(),
     ))
 }
@@ -111,6 +107,7 @@ pub fn is_a_bag(v: &Value, b: Budget<'_>) -> R<bool> {
 
 /// BagCardinality validates each count immediately before adding it
 pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
+    check_values(Id::BagCardinality, &[v], b)?;
     let mut total = 0i64;
     for (_, count) in graph("BagCardinality", v, b)? {
         b.tick()?;
@@ -233,7 +230,7 @@ fn refuse_uncertain_clash(lhs: &Graph, rhs: &Graph, b: Budget<'_>) -> R<()> {
 
 /// BagDiff retains positive differences in the left operand's order
 pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
-    let (lhs, rhs, order) = operands(Method::BagDiff, left, right, b)?;
+    let (lhs, rhs, order) = operands(Id::BagDiff, left, right, b)?;
     if uncertain_order(right, &rhs) {
         refuse_uncertain_clash(&lhs, &rhs, b)?;
     }
@@ -254,7 +251,7 @@ pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
 
 /// SqSubseteq stops at the first positive Java int difference, including absent keys
 pub fn sq_subseteq(left: &Value, right: &Value, b: Budget<'_>) -> R<bool> {
-    let (lhs, rhs, _) = operands(Method::SqSubseteq, left, right, b)?;
+    let (lhs, rhs, _) = operands(Id::SubBagEq, left, right, b)?;
     let uncertain_left = uncertain_order(left, &lhs);
     if uncertain_left && (has_uncast_count(&lhs) || has_uncast_count(&rhs)) {
         return Err(Fault::unsupported(
@@ -273,16 +270,10 @@ pub fn sq_subseteq(left: &Value, right: &Value, b: Budget<'_>) -> R<bool> {
     Ok(true)
 }
 
-fn listed(op: &str, s: &Value, b: Budget<'_>) -> R<crate::Items<Value>> {
-    if !tlc_enumerable(s) {
-        return Err(module_argument(op, "a finite enumerable set", s, b));
-    }
-    s.members(b)
-}
-
 /// BagUnion normalizes the outer set and returns a singleton's member verbatim
 pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
-    let xs = listed("BagUnion", set, b)?;
+    check_values(Id::BagUnion, &[set], b)?;
+    let xs = set.members(b)?;
     let Some((first, rest)) = xs.split_first() else {
         return Ok(empty_bag());
     };

@@ -1,6 +1,6 @@
 //! Pure standard operators with caller-supplied TLA+ operator arguments
 use crate::diagnostic::{Method, Position, argument};
-use crate::java_call::{check_values, rejected};
+use crate::java_call::{check_values, refused, rejected};
 use crate::vect::ValueVec;
 use crate::{Budget, Dom, Lazy, Value, eq, fun_sorted, member};
 use warpspec_sema::overrides::JavaOverride as Id;
@@ -232,13 +232,7 @@ fn override_entries(
 /// FiniteSets checks Enumerable before it calls size
 pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     if !crate::tlc_enumerable(v) {
-        let value = crate::formats::ppr(
-            &v.argument_text(b)
-                .map_err(|f| Method::Cardinality.wrap(f))?,
-        );
-        return Err(Fault::module(format!(
-            "Attempted to compute cardinality of the value\n{value}"
-        )));
+        return Err(refused(Id::Cardinality, v, b));
     }
     // MethodValue reports an exception from size() at the call site, without
     // the set's source chain that would make TLC replay further initial states

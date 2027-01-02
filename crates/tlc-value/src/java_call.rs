@@ -6,7 +6,7 @@ use warpspec_sema::overrides::call::{Check, Fails, JavaCall, Wants};
 use warpspec_value::{Fault, R};
 
 use crate::diagnostic::class_name;
-use crate::{Budget, RecordForm, Value, is_unlisted, tlc_enumerable};
+use crate::{Budget, RecordForm, Value, finite_val, is_unlisted, tlc_enumerable};
 
 /// The row of a method whose operands the table states
 pub(crate) fn row(id: JavaOverride) -> &'static JavaCall {
@@ -15,12 +15,13 @@ pub(crate) fn row(id: JavaOverride) -> &'static JavaCall {
 
 /// TLC's error for `v`, an operand of `call` that fails a check as `fails` says
 pub fn rejected(call: &JavaCall, fails: Fails, v: &Value, b: Budget<'_>) -> Fault {
-    let printed = match fails {
-        Fails::Argument { .. } | Fails::Applied { .. } => match v.argument_text(b) {
+    let printed = if fails.prints() {
+        match v.argument_text(b) {
             Ok(text) => crate::formats::ppr(&text),
             Err(fault) => return wrapped(call, fault),
-        },
-        Fails::Null(_) | Fails::Cast { .. } => String::new(),
+        }
+    } else {
+        String::new()
     };
     failed(call, fails, class_name(v), &printed)
 }
@@ -34,7 +35,9 @@ pub fn failed(call: &JavaCall, fails: Fails, class: &str, printed: &str) -> Faul
         call.exception(&message)
     };
     match fails {
-        Fails::Argument { .. } | Fails::Applied { .. } | Fails::Null(_) => Fault::module(message),
+        Fails::Argument { .. } | Fails::Applied { .. } | Fails::Computed(_) | Fails::Null(_) => {
+            Fault::module(message)
+        }
         Fails::Cast { .. } => Fault::eval(message),
     }
 }
@@ -61,18 +64,27 @@ pub fn checked(call: &JavaCall, check: Check, v: &Value, b: Budget<'_>) -> R<()>
 /// Whether the value `v` is what a method wants
 fn meets(wants: Wants, v: &Value, b: Budget<'_>) -> R<bool> {
     let listed = |v: &Value| match v {
-        Value::Lazy(l) if tlc_enumerable(v) && is_unlisted(l) => Err(Fault::unsupported(format!(
-            "a Java method listing the non-enumerable set {v}"
-        ))),
+        // one with a part that cannot be listed passes, and fails as it is
+        Value::Lazy(l) if tlc_enumerable(v) && is_unlisted(l) => v.members(b).map(|_| true),
         v => Ok(tlc_enumerable(v)),
     };
     Ok(match wants {
         Wants::Sequence => v.tuple_items(b)?.is_some(),
         Wants::Tuple => matches!(v, Value::Seq(..)),
-        Wants::Set | Wants::Enumerable => listed(v)?,
+        Wants::Set => listed(v)?,
+        Wants::Enumerable => tlc_enumerable(v),
         Wants::NonemptySet => listed(v)? && !v.members(b)?.is_empty(),
+        Wants::FiniteSet => tlc_enumerable(v) && finite_val(v, b)?,
         Wants::Function => v.is_fcn(),
         Wants::Integer => matches!(v, Value::Int(_)),
+        Wants::Natural => matches!(v, Value::Int(0..)),
+        Wants::Text => matches!(v, Value::Str(_)),
+        Wants::CounterExample if !v.is_fcn() => false,
+        Wants::CounterExample => {
+            return Err(Fault::unsupported(
+                "whether a value is the one `CounterExample` gives",
+            ));
+        }
         Wants::Record => matches!(v, Value::Rec(_, RecordForm::Record)),
         Wants::Fields => fields(v, b)?.is_some(),
         Wants::SetField(name) => match fields(v, b)? {
@@ -88,6 +100,16 @@ fn meets(wants: Wants, v: &Value, b: Budget<'_>) -> R<bool> {
             ));
         }
     })
+}
+
+/// TLC's error for `v`, the only operand of `id`, which fails the method's check
+pub fn refused(id: JavaOverride, v: &Value, b: Budget<'_>) -> Fault {
+    let call = row(id);
+    let check = call
+        .checks()
+        .next()
+        .expect("a method that checks its operand");
+    rejected(call, check.fails, v, b)
 }
 
 /// Checks the operands of `id`, a method that takes only values, in the method's order

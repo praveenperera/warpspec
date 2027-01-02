@@ -50,9 +50,11 @@ mod values;
 use warpspec_sema::hir::{Expr, ExprKind, JavaNative};
 use warpspec_sema::overrides::EnvironmentInit;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
+use warpspec_sema::overrides::call::JavaCall;
+use warpspec_tlc_value::java_call::check_values;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Ctx, Env, Machine, lookup};
+use crate::eval::{Binding, Ctx, Deferral, Effects, Env, Machine, lookup};
 use crate::value::{Budget, Interner, Value};
 
 use admission::Admitted;
@@ -130,6 +132,24 @@ fn short_name(op: JavaNative) -> &'static str {
 }
 
 impl<'p> Machine<'p> {
+    /// Raises the error TLC meets in the operands of `op` before its method does anything,
+    /// where a witness repeats a search
+    fn rejected_first(&self, op: JavaNative, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<()> {
+        let repeats = Effects::Deferred(Deferral::Verification);
+        let fixed = Effects::Deferred(Deferral::FixedRegisters);
+        let effects = self.effects();
+        if (effects != repeats && effects != fixed)
+            || op.id().has_fallback()
+            || op.id().call().is_none_or(JavaCall::takes_operator)
+        {
+            return Ok(());
+        }
+        let vals = (args.iter())
+            .map(|arg| self.eval(arg, env, cx))
+            .collect::<R<Vec<_>>>()?;
+        check_values(op.id(), &vals.iter().collect::<Vec<_>>(), self.budget()).map(drop)
+    }
+
     /// The value of Java operator `op` applied to `args`, of which the caller takes what
     /// `taken` says. Refuses an operator that may not run here before evaluating any argument,
     /// then evaluates them as TLC's Java takes them and hands them to the owner of `op`'s
@@ -142,7 +162,13 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         taken: Taken,
     ) -> R<Value> {
-        let admitted = self.admit(op)?;
+        let admitted = match self.admit(op) {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                self.rejected_first(op, args, env, cx)?;
+                return Err(refusal);
+            }
+        };
         // the names' order is fixed at load, so this refuses before any effect
         if taken == Taken::Whole && op.gives_result_record() {
             self.result_order(op)?;

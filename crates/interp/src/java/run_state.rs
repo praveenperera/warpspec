@@ -2,6 +2,8 @@
 //! model values, the fingerprint function and the counterexample
 
 use warpspec_sema::hir::JavaNative;
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_tlc_value::java_call::refused;
 use warpspec_tlc_value::{RecordForm, tlc_ext::ValueFp64};
 
 use super::Call;
@@ -32,10 +34,9 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Model(m.clone()))
             }
-            (JavaNative::TlcModelValue, [v]) => Err(Value::module_fault(
-                v,
-                format!("TLCModelValue of a non-string {v}"),
-            )),
+            (JavaNative::TlcModelValue, [v]) => {
+                Err(refused(JavaOverride::TlcModelValue, v, call.budget))
+            }
             // a key that names no register, a negative index included, gives the default
             (JavaNative::TlcGetOrDefault, [k, default]) => {
                 let Some(r) = Register::of(k) else {

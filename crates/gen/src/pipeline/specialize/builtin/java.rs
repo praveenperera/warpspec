@@ -10,6 +10,7 @@ use warpspec_value::canon::{CanonValue, OpError};
 
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
+use super::super::sets::{INFINITE, UNLISTED, Unheld};
 use super::super::value::{SEQ_ROOM, all_static};
 use super::super::{MAX_UNROLL, R, Spec, St, sorts, unsupported};
 use super::is_sequence;
@@ -31,12 +32,15 @@ pub(in crate::pipeline::specialize) struct Operator<'a> {
 pub(in crate::pipeline::specialize) enum Operand<'a> {
     Value(&'a Expr, Evaluated),
     Operator(Operator<'a>),
+    /// What no compiled value holds, its parts evaluated
+    Unheld(Unheld),
 }
 
 impl<'a> Operand<'a> {
     fn value(&self) -> R<&CoreVal> {
         match self {
             Self::Value(_, v) => Ok(&v.value),
+            Self::Unheld(_) => unsupported(INFINITE),
             Self::Operator(_) => unsupported("an operator where a Java method takes a value"),
         }
     }
@@ -44,7 +48,9 @@ impl<'a> Operand<'a> {
     pub(in crate::pipeline::specialize) fn operator(&self) -> R<&Operator<'a>> {
         match self {
             Self::Operator(op) => Ok(op),
-            Self::Value(..) => unsupported("a value where a Java method takes an operator"),
+            Self::Value(..) | Self::Unheld(_) => {
+                unsupported("a value where a Java method takes an operator")
+            }
         }
     }
 }
@@ -243,6 +249,10 @@ impl<'a> Spec<'a> {
                     outer,
                     literal,
                 })
+            } else if let Some(unheld) = self.unheld(arg, env, st) {
+                // its parts may fail before the method is called
+                self.unheld_parts(arg, env, st)?;
+                Operand::Unheld(unheld)
             } else {
                 Operand::Value(arg, self.operand(arg, env, st)?)
             });
@@ -262,9 +272,72 @@ impl<'a> Spec<'a> {
                     _ => return self.java_fails(check.fails, id),
                 },
                 Operand::Operator(_) => {}
+                Operand::Unheld(unheld) => {
+                    let unheld = *unheld;
+                    self.unheld_checked(check, unheld, id)?;
+                }
             }
         }
         Ok(operands)
+    }
+
+    /// Whether an argument `call` takes a value for is a set no compiled value holds
+    pub(in crate::pipeline::specialize) fn takes_unheld(
+        &self,
+        call: &JavaCall,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+    ) -> bool {
+        (args.iter().zip(call.params))
+            .any(|(arg, param)| !param.takes_operator() && self.unheld(arg, env, st).is_some())
+    }
+
+    /// Makes `check` of what no compiled value holds
+    fn unheld_checked(&mut self, check: Check, set: Unheld, id: Option<ExprId>) -> R<()> {
+        let passes = match check.wants {
+            // the conversion lists the set
+            Wants::Set | Wants::NonemptySet if set.enumerable => {
+                return self.fail(FaultCause::EvalError, UNLISTED.into(), id);
+            }
+            Wants::Enumerable => set.enumerable,
+            Wants::Sequence
+            | Wants::Tuple
+            | Wants::Function
+            | Wants::Record
+            | Wants::Fields
+            | Wants::SetField(_)
+                if set.function =>
+            {
+                return unsupported(INFINITE);
+            }
+            Wants::FiniteSet if set.enumerable && set.prints && !set.infinite => {
+                return unsupported("whether a set TLC cannot list is finite");
+            }
+            Wants::Set
+            | Wants::NonemptySet
+            | Wants::FiniteSet
+            | Wants::Sequence
+            | Wants::Tuple
+            | Wants::Function
+            | Wants::Integer
+            | Wants::Natural
+            | Wants::Text
+            | Wants::CounterExample
+            | Wants::Record
+            | Wants::Fields
+            | Wants::SetField(_) => false,
+            Wants::Operator | Wants::OperatorUnlessEmpty => {
+                return unsupported("a value where a Java method takes an operator");
+            }
+        };
+        if passes {
+            Ok(())
+        } else if check.fails.prints() && !set.prints {
+            self.fail(FaultCause::EvalError, UNLISTED.into(), id)
+        } else {
+            self.java_fails(check.fails, id)
+        }
     }
 
     fn java_fails<T>(&mut self, fails: Fails, id: Option<ExprId>) -> R<T> {
@@ -324,24 +397,22 @@ impl<'a> Spec<'a> {
                 }
                 Ok(v)
             }
-            Wants::Integer => match sort {
-                Sort::Int => Ok(v),
-                Sort::Dynamic if varies && self.has_arena() => {
-                    Ok(self.of_kind(v, Sort::Int, (fails.cause(), fails.label()), id))
-                }
-                Sort::Dynamic => unsupported("an integer operand whose shape varies"),
-                Sort::Bottom
-                | Sort::Bool
-                | Sort::Str
-                | Sort::Model
-                | Sort::Symbol
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. } => self.java_fails(fails, id),
-            },
+            Wants::Integer => self.java_integer(fails, v, varies, id),
+            Wants::Natural => {
+                let v = self.java_integer(fails, v, varies, id)?;
+                let natural = self.compare(CoreBinOp::Ge, v.clone(), self.int(0)?, id)?;
+                self.check(natural, fails.cause(), fails.label(), id)?;
+                Ok(v)
+            }
+            Wants::FiniteSet | Wants::Text | Wants::CounterExample if sort == Sort::Dynamic => {
+                unsupported("a Java operand whose shape varies")
+            }
+            Wants::FiniteSet if matches!(sort, Sort::Set(_)) => Ok(v),
+            Wants::Text if sort == Sort::Str => Ok(v),
+            Wants::CounterExample if sort.is_function() => {
+                unsupported("a record that may be the counterexample")
+            }
+            Wants::FiniteSet | Wants::Text | Wants::CounterExample => self.java_fails(fails, id),
             Wants::Record => match sort {
                 Sort::Record(_) | Sort::Variants(_) => Ok(v),
                 Sort::Dynamic => unsupported("a record operand whose shape varies"),
@@ -384,6 +455,34 @@ impl<'a> Spec<'a> {
             Wants::Operator | Wants::OperatorUnlessEmpty => {
                 unsupported("a value where a Java method takes an operator")
             }
+        }
+    }
+
+    /// The operand `v` as an integer, or the error of a check that wants one
+    fn java_integer(
+        &mut self,
+        fails: Fails,
+        v: CoreVal,
+        varies: bool,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match sorts::of(&v) {
+            Sort::Int => Ok(v),
+            Sort::Dynamic if varies && self.has_arena() => {
+                Ok(self.of_kind(v, Sort::Int, (fails.cause(), fails.label()), id))
+            }
+            Sort::Dynamic => unsupported("an integer operand whose shape varies"),
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Str
+            | Sort::Model
+            | Sort::Symbol
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. } => self.java_fails(fails, id),
         }
     }
 

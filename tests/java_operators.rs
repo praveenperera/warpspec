@@ -509,11 +509,7 @@ fn to_string_of_a_scalar() {
             (r#"ToString(x + 1000) # "1002""#, 12, (4, 4, 3)),
             (r#"ToString(x - 7) \notin {"-6", "-4"}"#, 12, (2, 2, 2)),
             (r#"<<ToString(x = 1)>> # <<"TRUE">>"#, 12, (2, 2, 2)),
-            (
-                r#"ToString(ToString(x + 500)) # "\"502\"""#,
-                12,
-                (4, 4, 3),
-            ),
+            (r#"ToString(ToString(x + 500)) # "\"502\"""#, 12, (4, 4, 3)),
             (r#"(ToString(x + 500) :> x) # ("501" :> 1)"#, 12, (2, 2, 2)),
             (
                 r#"ToString(x + 98) \o "" # "100" /\ Len(ToString(x + 98)) < 4"#,
@@ -527,6 +523,31 @@ fn to_string_of_a_scalar() {
             ),
             (r#"ToString(x) = ToString(x + 1000 - 1000)"#, 0, (7, 15, 3)),
             (r#"ToString(1000 \div (1 - x)) # "a""#, 255, (3, 2, 2)),
+        ],
+    );
+}
+
+/// TLC builds such a set and fails where a method lists or prints it
+#[test]
+fn a_set_tlc_cannot_list_is_rejected_as_an_operand() {
+    check(
+        "SequencesExt",
+        &[
+            (r"x = 0 \/ Len(SetToSeq(UNION {Nat})) = x", 75, (3, 2, 2)),
+            (r"x = 0 \/ SetToSeq(Nat \cup Nat) # s", 75, (3, 2, 2)),
+            (r"x = 0 \/ SetToSeq(Nat) # s", 255, (3, 2, 2)),
+            (r"x = 0 \/ Cardinality(UNION {Nat}) = x", 75, (3, 2, 2)),
+            (r"x = 0 \/ Cardinality({} \cup Seq(S)) = x", 255, (3, 2, 2)),
+            (
+                r"x = 0 \/ Cardinality(<<x, UNION {Nat}>>) = x",
+                75,
+                (3, 2, 2),
+            ),
+            (
+                r"x = 0 \/ SelectInSeq(Nat, LAMBDA e : TRUE) = x",
+                255,
+                (3, 2, 2),
+            ),
         ],
     );
 }

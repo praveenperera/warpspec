@@ -23,7 +23,7 @@ pub(crate) fn argument(
         Position::First => "first ",
         Position::Second => "second ",
     };
-    match v.to_tla_string(b) {
+    match v.argument_text(b) {
         Ok(s) => Fault::module(format!(
             "The {which}argument of {op} should be a {expected}, but instead it is:\n{}",
             ppr(&s)
@@ -42,7 +42,6 @@ pub(crate) enum Method {
     BagIn,
     CopiesIn,
     IsFiniteSet,
-    Cardinality,
     IsPrefix,
     ChiSquare,
     PointOnLine,
@@ -53,19 +52,14 @@ impl Method {
         const V: &str = "tlc2.value.impl.Value";
         const BOOL: &str = "tlc2.value.IBoolValue";
         let (result, name, arity) = match self {
-            Self::BagDiff => (V, "module.Bags.BagDiff", 2),
-            Self::BagUnion => (V, "module.Bags.BagUnion", 1),
+            Self::BagDiff => return row(Id::BagDiff).signature(),
+            Self::BagUnion => return row(Id::BagUnion).signature(),
             Self::BagOfAll => return row(Id::BagOfAll).signature(),
             Self::SqSubseteq => return row(Id::SubBagEq).signature(),
-            Self::BagCup => (V, "module.Bags.BagCup", 2),
-            Self::BagIn => (BOOL, "module.Bags.BagIn", 2),
-            Self::CopiesIn => ("tlc2.value.impl.IntValue", "module.Bags.CopiesIn", 2),
+            Self::BagCup => return row(Id::BagCup).signature(),
+            Self::BagIn => return row(Id::BagIn).signature(),
+            Self::CopiesIn => return row(Id::CopiesIn).signature(),
             Self::IsFiniteSet => (BOOL, "module.FiniteSets.IsFiniteSet", 1),
-            Self::Cardinality => (
-                "tlc2.value.impl.IntValue",
-                "module.FiniteSets.Cardinality",
-                1,
-            ),
             Self::IsPrefix => (V, "overrides.SequencesExt.isPrefix", 2),
             Self::ChiSquare => (V, "overrides.Statistics.chiSquare", 3),
             Self::PointOnLine => {

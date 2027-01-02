@@ -54,6 +54,7 @@ use crate::pipeline::types::DeclineReason;
 pub(super) use binds::TupleWidth;
 pub(super) use stream::Stream;
 pub(super) use structure::{ranked_fields, unranked};
+pub(super) use unlisted::{INFINITE, UNLISTED, Unheld};
 
 /// The frames a membership shape's sets are specialized in: a LET definition of no arguments
 /// and an argument passed unevaluated are aliases the shape follows; a value is not

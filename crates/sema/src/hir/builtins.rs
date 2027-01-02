@@ -91,6 +91,7 @@ impl BuiltinId {
         Some(match self {
             Self::Java(j) => j.id(),
             Self::BagMethod(check) => check.method(),
+            Self::Cardinality => Id::Cardinality,
             Self::SelectSeq => Id::SelectSeq,
             Self::SortSeq => Id::SortSeq,
             Self::FoldSet => Id::FoldSet,

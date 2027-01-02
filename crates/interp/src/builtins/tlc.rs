@@ -8,7 +8,7 @@ use warpspec_tlc_value::draw::DrawCall;
 use warpspec_tlc_value::order::Order;
 use warpspec_tlc_value::{RecordForm, fun_sorted};
 
-use super::arg_error;
+use super::no_register;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Draws, Env, Machine, Queue, Register, Shared, Stage};
 use crate::value::{self, Dom, Lazy, Value};
@@ -82,9 +82,6 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::TRUE)
             }
-            Value::Int(i) if i < 0 => Err(Fault::module(format!(
-                "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
-            ))),
             // TLC sets the Java system property the key names, which TLCGet("-D...")
             // then reads, process-wide and across workers; the interpreter reads
             // only the properties the command line gives
@@ -118,12 +115,7 @@ impl<'p> Machine<'p> {
                     .set(self.registers.writes.get().wrapping_add(1));
                 Ok(Value::TRUE)
             }
-            v => Err(arg_error(
-                "first",
-                "TLCSet",
-                "nonnegative integer or string",
-                &v,
-            )),
+            v => Err(no_register(&v)),
         }
     }
 

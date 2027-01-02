@@ -30,6 +30,7 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
+use super::sets::INFINITE;
 use super::value::{Demand, all_static, comparable};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
@@ -75,6 +76,10 @@ impl<'a> Spec<'a> {
             return self.fail(FaultCause::EvalError, why.clone(), id);
         }
         if let Some(call) = java_call(b) {
+            if self.takes_unheld(call, args, env, st) {
+                self.java_operands(call, args, env, st, id)?;
+                return unsupported(INFINITE);
+            }
             if let Some(method) = FoldMethod::of(b) {
                 return self
                     .fold((method, call), args, env, st, e.id())
@@ -111,6 +116,10 @@ impl<'a> Spec<'a> {
             return self.permutations(set, env, st, id);
         }
         if arity(b, args) != Some(args.len()) {
+            if let Some(call) = java_call(b) {
+                // TLC rejects some operands before the part that has no plan
+                self.java_operands(call, args, env, st, id)?;
+            }
             return Err(unplanned(b, id));
         }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an

@@ -7,6 +7,7 @@ use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, Repeats};
 use super::super::env::{Bound, Env};
+use super::super::sets::INFINITE;
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
 use super::java::{Operand, Operator};
 use crate::pipeline::analysis::{
@@ -70,6 +71,7 @@ impl<'a> Spec<'a> {
             .map(|operand| match operand {
                 Operand::Value(source, v) => Ok((*source, v)),
                 Operand::Operator(_) => unsupported("a fold with two operators"),
+                Operand::Unheld(_) => unsupported(INFINITE),
             })
             .collect::<R<Vec<_>>>()?;
         let Some((&(_, base), &(source, input), keys)) = method.operands(&values) else {

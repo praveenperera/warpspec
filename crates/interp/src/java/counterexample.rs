@@ -2,6 +2,8 @@
 //! evaluated, and the failure a finalizer reads
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative};
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_tlc_value::java_call::refused;
 
 use crate::action::Label;
 use crate::error::{Fault, R};
@@ -337,9 +339,6 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Value::module_fault(
-            &ce,
-            format!("ToTrace: {ce} is not a TLC CounterExample"),
-        ))
+        Err(refused(JavaOverride::ToTrace, &ce, self.budget()))
     }
 }

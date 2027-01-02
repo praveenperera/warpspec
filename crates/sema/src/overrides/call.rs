@@ -65,9 +65,16 @@ pub enum Wants {
     NonemptySet,
     /// A set with an enumeration
     Enumerable,
+    /// A set with an enumeration that `isFinite` holds of
+    FiniteSet,
     /// A function of any form
     Function,
     Integer,
+    /// An integer that is not negative
+    Natural,
+    Text,
+    /// What `CounterExample` gives, not a record equal to it
+    CounterExample,
     /// A record, not a function with the same graph
     Record,
     /// A record, or a function on strings, which `toRcd` converts
@@ -96,6 +103,8 @@ pub enum Fails {
         operator: &'static str,
         expected: &'static str,
     },
+    /// A message that ends with the value
+    Computed(&'static str),
     /// Java's own exception, which TLC reports with the method
     Null(&'static str),
     /// A cast to this class of TLC's values
@@ -106,7 +115,9 @@ impl Fails {
     /// The class of the error
     pub const fn cause(self) -> FaultCause {
         match self {
-            Self::Argument { .. } | Self::Applied { .. } | Self::Null(_) => FaultCause::ModuleError,
+            Self::Argument { .. } | Self::Applied { .. } | Self::Computed(_) | Self::Null(_) => {
+                FaultCause::ModuleError
+            }
             Self::Cast { .. } => FaultCause::EvalError,
         }
     }
@@ -125,7 +136,7 @@ impl Fails {
             Self::Applied { operator, expected } => {
                 format!("Applying {operator} to a value which is not {expected}")
             }
-            Self::Null(detail) => detail.to_owned(),
+            Self::Computed(text) | Self::Null(text) => text.to_owned(),
             Self::Cast { to } => format!("Cannot cast an argument to tlc2.value.impl.{to}"),
         }
     }
@@ -141,6 +152,7 @@ impl Fails {
             Self::Applied { operator, expected } => format!(
                 "Applying {operator} to the following value,\nwhich is not {expected}:\n{printed}"
             ),
+            Self::Computed(text) => format!("{text}\n{printed}"),
             Self::Null(detail) => detail.to_owned(),
             Self::Cast { to } => {
                 format!("Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.{to}")
@@ -150,7 +162,15 @@ impl Fails {
 
     /// Whether the method raises the error itself, and TLC reports it as it is
     pub const fn raised_by_method(self) -> bool {
-        matches!(self, Self::Argument { .. } | Self::Applied { .. })
+        self.prints()
+    }
+
+    /// Whether the message prints the operand
+    pub const fn prints(self) -> bool {
+        matches!(
+            self,
+            Self::Argument { .. } | Self::Applied { .. } | Self::Computed(_)
+        )
     }
 }
 
@@ -252,11 +272,16 @@ impl JavaCall {
         casts.chain(self.body.iter().copied())
     }
 
+    /// Whether an argument is an operator
+    pub fn takes_operator(&self) -> bool {
+        self.params.iter().any(|param| param.takes_operator())
+    }
+
     /// The operator the method's own errors name
     pub fn operator(&self) -> &'static str {
         let named = self.body.iter().find_map(|check| match check.fails {
             Fails::Argument { operator, .. } | Fails::Applied { operator, .. } => Some(operator),
-            Fails::Null(_) | Fails::Cast { .. } => None,
+            Fails::Computed(_) | Fails::Null(_) | Fails::Cast { .. } => None,
         });
         named.unwrap_or(self.method)
     }
@@ -315,6 +340,9 @@ macro_rules! calls {
 
 const V: &str = "a function with a finite domain";
 
+/// The method reads what `toFcnRcd` gave without asking whether it gave anything
+const NO_BAG: Fails = Fails::Null(r#"Cannot read field "values" because "fcn" is null"#);
+
 calls! {
     SelectSeq => "module.Sequences", "SelectSeq" -> "impl.Value", &[Value, OperatorValue], &[
         argument(0, W::Sequence, "first", "SelectSeq", "a sequence"),
@@ -338,6 +366,46 @@ calls! {
     // the method raises BagToSet's message
     SetToBag => "module.Bags", "SetToBag" -> "impl.Value", &[Value], &[
         applied(0, W::Set, "BagToSet", V),
+    ];
+    BagDiff => "module.Bags", "BagDiff" -> "impl.Value", &[Value, Value], &[
+        argument(0, W::Function, "first", "(-)", "a bag"),
+        argument(1, W::Function, "second", "(-)", "a bag"),
+    ];
+    BagUnion => "module.Bags", "BagUnion" -> "impl.Value", &[Value], &[
+        applied(0, W::Set, "BagUnion", "a finite enumerable set"),
+    ];
+    BagCardinality => "module.Bags", "BagCardinality" -> "impl.IntValue", &[Value], &[
+        applied(0, W::Function, "BagCardinality", V),
+    ];
+    Cardinality => "module.FiniteSets", "Cardinality" -> "impl.IntValue", &[Value], &[
+        Check::new(0, W::Set, Fails::Computed(
+            "Attempted to compute cardinality of the value",
+        )),
+    ];
+    RandomSubset => "module.Randomization", "RandomSubset" -> "impl.Value", &[Value, Value], &[
+        argument(0, W::Integer, "first", "RandomSubset", "a nonnegative integer"),
+        argument(1, W::FiniteSet, "second", "RandomSubset", "a finite set"),
+    ];
+    RandomSetOfSubsets => "module.Randomization", "RandomSetOfSubsets" -> "impl.Value",
+        &[Value, Value, Value], &[
+        argument(0, W::Natural, "first", "RandomSetOfSubsets", "a nonnegative integer"),
+        argument(1, W::Natural, "second", "RandomSetOfSubsets", "a nonnegative integer"),
+        argument(2, W::FiniteSet, "third", "RandomSetOfSubsets", "a finite set"),
+    ];
+    TlcModelValue => "module.TLCExt", "tlcModelValue" -> "impl.Value", &[Value], &[
+        only(W::Text, "ModelValue", "a string"),
+    ];
+    ToTrace => "module.TLCExt", "lassoOrdinal" -> "impl.Value", &[Value], &[
+        only(W::CounterExample, "ToTrace", "a CounterExample"),
+    ];
+    BagIn => "module.Bags", "BagIn" -> "IBoolValue", &[Value, Value], &[
+        Check::new(1, W::Function, NO_BAG),
+    ];
+    CopiesIn => "module.Bags", "CopiesIn" -> "impl.IntValue", &[Value, Value], &[
+        Check::new(1, W::Function, NO_BAG),
+    ];
+    BagCup => "module.Bags", "BagCup" -> "impl.Value", &[Value, Value], &[
+        Check::new(0, W::Function, NO_BAG), Check::new(1, W::Function, NO_BAG),
     ];
     FoldSet => "overrides.FiniteSetsExt", "foldSet" -> "impl.Value",
         &[Operator, Value, Enumerable], &[];

@@ -19,7 +19,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
-- The library operators TLC computes in Java, such as `SetToSeq`, `SortSeq`, `Contains`, `SelectInSeq`, `Quantify`, `LongestCommonPrefix`, `ConnectedComponents`, `BagOfAll` and the folds, compile again. One table gives the order and errors of their operands to every engine. `IsStronglyConnected` now works, and a test or operand of the wrong kind gives TLC's error instead of stopping.
+- The library operators TLC computes in Java, such as `SetToSeq`, `SortSeq`, `Contains`, `SelectInSeq`, `Quantify`, `LongestCommonPrefix`, `ConnectedComponents`, `BagOfAll` and the folds, compile again. One table gives the order and errors of their operands to every engine. `IsStronglyConnected` now works, and a test or operand of the wrong kind gives TLC's error instead of stopping. So does a set TLC cannot list, as in `Cardinality(UNION {Nat})`.
 - `x ^ y` compiles where an operand is known only at run time.
 - A `\A` in an action walks a set known only at run time in TLC's order: the first member, then the last back to the second. Compiled checks could pass where TLC reports an error, because they stopped at a false member TLC reaches later. The first member can now assign variables that the others test.
 - TLC's `Any` compiles again, and so do comparisons of `Nat`, `Int`, `STRING`, `Seq(S)` and `Any` with each other and with other values, also inside tuples, records and sets. They give TLC's answer or error.
@@ -65,6 +65,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state.
 - Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`.
 - An error raised while TLC builds a function, such as `[i \in {1, 2} |-> 1 \div 0]`, exits 75, and `<`, `<=`, `>` and `>=` on an operand that is no integer, such as `x < TRUE`, exit 255 on every backend.
+- `\ominus`, `(+)`, `@@` and `CopiesIn` exit 255, as in TLC, for an operand or count such as `Nat \cup Nat`, which TLC prints but cannot list. They exited 75.
 - When a constraint excludes a successor, a check still reports an assertion failure in an action property (exit 14) or a standard module error such as division by zero (exit 255).
 - Errors inside a filter TLC keeps lazy, such as `F == {k \in Nat : 1 \div y = k}`, keep TLC's exit code and state counts. Where the interpreter cannot tell which apply, the check stops with exit 1.
 - In a step, `x' \subseteq S` with `x'` already assigned fails as TLC's membership test in `SUBSET S` does.

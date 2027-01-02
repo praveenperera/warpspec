@@ -3,7 +3,9 @@
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation};
 use warpspec_sema::hir::JavaNative;
+use warpspec_sema::overrides::JavaOverride;
 use warpspec_tlc_value::draw::DrawCall;
+use warpspec_tlc_value::java_call::check_values;
 
 use super::Call;
 use crate::error::{Fault, R};
@@ -59,21 +61,13 @@ impl<'p> Machine<'p> {
     /// Cartesian products, function sets, record sets, and power sets without enumerating them.
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
+        let call = check_values(JavaOverride::RandomSubset, &[k, s], self.budget())?;
         let Value::Int(k) = k else {
-            return Err(Value::module_fault(
-                k,
-                format!("RandomSubset of {k}, which is no integer"),
-            ));
+            return Err(Fault::unsupported("a draw of no integer count"));
         };
-        self.random_domain(s)?;
         // RandomSubset passes negative integers to the sampler, which throws at runtime
         if *k < 0 {
-            return Err(Fault::eval(format!(
-                "Attempted to apply the operator overridden by the Java method\n\
-                 public static tlc2.value.impl.Value tlc2.module.Randomization.RandomSubset(tlc2.value.impl.Value,tlc2.value.impl.Value),\n\
-                 but it produced the following error:\n\
-                 {k}"
-            )));
+            return Err(Fault::eval(call.exception(&k.to_string())));
         }
         let budget = self.budget();
         let k_usize = *k as usize;
@@ -253,16 +247,10 @@ impl<'p> Machine<'p> {
     fn random_set_of_subsets(&self, k: &Value, n: &Value, s: &Value) -> R<Value> {
         let op = "RandomSetOfSubsets";
         self.check_randomization_allowed(&format!("Randomization!{op}"))?;
-        // TLC checks both type and sign before moving to the next argument
-        let natural = |arg: &Value| match arg {
-            Value::Int(n @ 0..) => Ok(*n),
-            _ => Err(Value::module_fault(
-                arg,
-                format!("{op} expects a natural number, got {arg}"),
-            )),
+        check_values(JavaOverride::RandomSetOfSubsets, &[k, n, s], self.budget())?;
+        let (&Value::Int(k), &Value::Int(n)) = (k, n) else {
+            return Err(Fault::unsupported("a draw of no integer count"));
         };
-        let (k, n) = (natural(k)?, natural(n)?);
-        self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
         if xs.len() < 63 && (k as u128) > (1u128 << xs.len()) {

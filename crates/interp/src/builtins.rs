@@ -59,6 +59,11 @@ fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
     )
 }
 
+/// TLC's error for a `TLCSet` of a key that names no register
+fn no_register(key: &Value) -> Fault {
+    arg_error("first", "TLCSet", "nonnegative integer or string", key)
+}
+
 /// The set TLC holds unlisted as `set`
 fn unlisted(set: Lazy) -> R<Value> {
     Ok(Value::Lazy(LazySet::new(set)))
@@ -234,8 +239,13 @@ impl<'p> Machine<'p> {
             if replay == Replay::ReadRegister {
                 self.tlc_get_key(args, env, cx)?;
             } else {
-                for arg in args {
-                    self.eval(arg, env, cx)?;
+                let vals = (args.iter())
+                    .map(|arg| self.eval(arg, env, cx))
+                    .collect::<R<Vec<_>>>()?;
+                if let (BuiltinId::TlcSet, [key, _]) = (bi, vals.as_slice())
+                    && !matches!(key, Value::Int(0..) | Value::Str(_))
+                {
+                    return Err(no_register(key));
                 }
             }
         }

@@ -273,8 +273,18 @@ impl<'a> Spec<'a> {
         key: CoreVal,
         value: CoreVal,
         st: &St,
-        _id: Option<ExprId>,
+        id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if let CoreVal::Static(k) = &key
+            && static_str(k).is_none()
+            && static_int(&key).is_none_or(|i| i < 0)
+        {
+            return self.fail(
+                FaultCause::ModuleError,
+                "The first argument of TLCSet should be a nonnegative integer".into(),
+                id,
+            );
+        }
         if matches!(
             st.mode,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge | Mode::Post
