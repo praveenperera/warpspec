@@ -19,10 +19,8 @@ use warpspec_abi::{
 use warpspec_cranelift::bfs::{self, Model as BfsModel, Stop as FirstStop};
 use warpspec_cranelift::{Arena, CompiledModel, FirstFailure, Hosts, StateBuf, TracedModel};
 use warpspec_gen::pipeline::control::{CompileControl, ControlledError};
-use warpspec_gen::pipeline::core_ir::verify_core;
-use warpspec_gen::pipeline::lower::{LowerError, lower_raw};
-use warpspec_gen::pipeline::passes::{analyze, finish, specialize};
-use warpspec_gen::pipeline::schema::infer_schema;
+use warpspec_gen::pipeline::lower::LowerError;
+use warpspec_gen::pipeline::passes::{analyze, finish};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
     DeclineReason, EffectGrant, LayoutPlan, TrapReason,
@@ -69,7 +67,6 @@ pub enum Decline {
     Set,
     Startup,
     InitialEvaluation,
-    StateArithmetic,
     Integer,
     Interned,
     DeviceLiveness,
@@ -82,13 +79,12 @@ impl From<&DeclineReason> for Decline {
             DeclineReason::Expansion(_) | DeclineReason::Budget { .. } => Self::Budget,
             DeclineReason::InitialEvaluation => Self::InitialEvaluation,
             DeclineReason::IntegerWidth => Self::Integer,
-            DeclineReason::StateArithmetic => Self::StateArithmetic,
             DeclineReason::IdentitySensitive { .. } => Self::Identity,
             DeclineReason::StartupAdmission { .. } => Self::Startup,
             DeclineReason::UnsupportedEffect { .. } => Self::Effect,
             DeclineReason::UnboundedRecursion { .. } => Self::Recursion,
             DeclineReason::InternedHandle { .. } => Self::Interned,
-            DeclineReason::LayoutLimit { .. } => Self::Layout,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => Self::Layout,
             DeclineReason::ResourceLimit { .. } => Self::Resource,
             DeclineReason::UnboundedSet { .. } => Self::Set,
             DeclineReason::UnsupportedFeature { .. } => Self::Feature,
@@ -290,7 +286,7 @@ impl Case {
         let input = compiler_input(&self.name, &snapshot);
         let facts = analyze(&input, self.compile).expect("an analysis");
         let package = match finish(facts.misguess(seed)) {
-            Ok(package) => package,
+            Ok((package, _)) => package,
             Err(LowerError::Declined(why)) => return Outcome::Declined(Decline::from(&why)),
             Err(other) => return Outcome::Wrong(format!("{other}")),
         };
@@ -499,7 +495,7 @@ impl From<Result<Report, Stop>> for Reference {
 fn totals(r: &Report) -> Option<Counts> {
     let at = match &r.verdict {
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {
@@ -581,25 +577,26 @@ fn compiler_input<'s>(name: &str, snapshot: &'s StartupSnapshot) -> CompilerInpu
         .unwrap_or_else(|e| panic!("{name}: no compiler input: {e}"))
 }
 
+/// Compiles `snapshot` twice, each from an input of its own, which must give one package or one
+/// decline
 fn compile(
     name: &str,
     snapshot: &Arc<StartupSnapshot>,
     options: CompileOptions,
 ) -> Result<Compiled, Decline> {
-    let input = compiler_input(name, snapshot);
-    let declined = |e: LowerError| match e {
-        LowerError::Declined(d) => {
-            eprintln!("{name}: {d}");
-            Decline::from(&d)
+    let first = pipeline::compile(&compiler_input(name, snapshot), options);
+    let again = pipeline::compile_with_raw(&compiler_input(name, snapshot), options);
+    let (package, (again, (raw, layout))) = match (first, again) {
+        (Ok(package), Ok(again)) => (package, again),
+        (first, again) => {
+            let (first, again) = (declined(name, first), declined(name, again));
+            assert_eq!(first, again, "{name}: a second compile of one startup");
+            let why = first.unwrap_or_else(|| panic!("{name}: compiled only once"));
+            return Err(Decline::from(&why));
         }
-        LowerError::Internal(why) => panic!("{name}: a compiler defect: {why}"),
     };
-    let package = pipeline::compile(&input, options).map_err(declined)?;
-    // the same passes without the optimizer, whose output must be the package's
-    let solved = analyze(&input, options).expect("a second analysis");
-    let core = verify_core(specialize(infer_schema(solved).expect("a layout")).expect("Core"))
-        .expect("verified Core");
-    let (CompiledArtifact::Verdict(raw), layout) = lower_raw(&core).expect("raw LIR") else {
+    same_package(name, &package, &again);
+    let CompiledArtifact::Verdict(raw) = raw else {
         panic!("{name}: a verdict request gives a verdict module");
     };
     assert_eq!(&layout, package.layout(), "{name}");
@@ -618,6 +615,46 @@ fn compile(
         snapshot: Arc::clone(snapshot),
         options,
     })
+}
+
+/// Why `compiled` gave no package, if it gave none
+#[track_caller]
+fn declined<T>(name: &str, compiled: Result<T, LowerError>) -> Option<DeclineReason> {
+    match compiled {
+        Ok(_) => None,
+        Err(LowerError::Declined(d)) => {
+            eprintln!("{name}: {d}");
+            Some(d)
+        }
+        Err(LowerError::Internal(why)) => panic!("{name}: a compiler defect: {why}"),
+    }
+}
+
+/// A layout plan to compare with one of another input, whose values equal only values of their
+/// own input's store
+fn written_plan(plan: &LayoutPlan) -> String {
+    format!("{plan:?}")
+}
+
+/// Two compiles of one startup give the same layout, interned seed and code
+#[track_caller]
+pub fn same_package(name: &str, a: &CompiledPackage, b: &CompiledPackage) {
+    assert_eq!(
+        written_plan(a.plan()),
+        written_plan(b.plan()),
+        "{name}: the layout plan"
+    );
+    assert_eq!(a.layout(), b.layout(), "{name}: the state decoder");
+    assert_eq!(a.compiled_strings(), b.compiled_strings(), "{name}");
+    assert_eq!(a.temps(), b.temps(), "{name}");
+    let [a, b] = [a, b].map(|p| p.lir().expect("a verdict module"));
+    assert_eq!(a.intern, b.intern, "{name}: the interned seed");
+    let functions = |m: &VerifiedModule| m.funcs.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(functions(a), functions(b), "{name}: the functions");
+    for (x, y) in a.funcs.iter().zip(&b.funcs) {
+        assert!(x == y, "{name}: the code of {}", x.name);
+    }
+    assert!(**a == **b, "{name}: the module outside its functions");
 }
 
 /// What a model's search found
@@ -1469,8 +1506,8 @@ fn misguessed_from_snapshot(
 ) -> MisguessRun {
     let input = compiler_input(name, snapshot);
     let facts = analyze(&input, options).expect("an analysis");
-    let package = match finish(facts.misguess(seed)) {
-        Ok(package) => package,
+    let (package, (raw, _)) = match finish(facts.misguess(seed)) {
+        Ok(made) => made,
         Err(LowerError::Declined(why)) => {
             return MisguessRun {
                 outcome: Outcome::Declined(Decline::from(&why)),
@@ -1484,27 +1521,10 @@ fn misguessed_from_snapshot(
             };
         }
     };
-    let changed_layout = package.plan() != baseline_plan;
-    let raw = match analyze(&input, options)
-        .map_err(|e| format!("analyze: {e}"))
-        .and_then(|f| infer_schema(f.misguess(seed)).map_err(|e| format!("infer_schema: {e}")))
-        .and_then(|l| specialize(l).map_err(|e| format!("specialize: {e}")))
-        .and_then(|c| verify_core(c).map_err(|e| format!("verify_core: {e}")))
-        .and_then(|c| lower_raw(&c).map_err(|e| format!("lower_raw: {e}")))
-        .and_then(|(artifact, _)| match artifact {
-            CompiledArtifact::Verdict(m) => Ok(m),
-            CompiledArtifact::Probe(_) => Err("lower_raw returned a Probe artifact".into()),
-        }) {
-        Ok(raw) => raw,
-        Err(why) => {
-            return MisguessRun {
-                outcome: Outcome::Wrong(format!(
-                    "{name} (seed={seed}): raw compilation failed after finish() succeeded: {why}"
-                )),
-                changed_layout,
-            };
-        }
+    let CompiledArtifact::Verdict(raw) = raw else {
+        panic!("{name}: a verdict request gives a verdict module");
     };
+    let changed_layout = written_plan(package.plan()) != written_plan(baseline_plan);
     let model = Compiled {
         name: name.into(),
         raw,

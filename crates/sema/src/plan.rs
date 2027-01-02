@@ -17,7 +17,7 @@ pub use fields::ConfigSteps;
 pub use schedule::{
     CheckIndex, ConstantSubstitution, DefinitionRefusal, DefinitionSite, Destination,
     GeneratedModule, ModuleWalk, StartupError, StartupPlan, StartupStep, StartupStorage,
-    SubstituteFailure,
+    SubstituteFailure, Uncounted,
 };
 
 use crate::hir::{ConstId, Expr, Names, OpId, Ops, VarId};

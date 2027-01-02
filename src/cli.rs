@@ -12,8 +12,8 @@ pub(crate) fn run() -> ExitCode {
     match cmd {
         Cmd::Conform(args) => conform::run(*args),
         Cmd::Gen(args) => commands::finish(generate::run(*args)),
-        Cmd::Cache(args) => commands::finish(commands::cache::run(args)),
-        Cmd::Doctor(args) => commands::finish(commands::doctor::run(args)),
+        Cmd::Cache(args) => commands::cache::run(args),
+        Cmd::Doctor(args) => commands::doctor::run(args),
         Cmd::Upgrade(a) => upgrade::run(&a),
         Cmd::Pcal(p) => pcal::run(&p),
         Cmd::Sany(a) => sany::main(&a.args, sany::Search::Warpspec),

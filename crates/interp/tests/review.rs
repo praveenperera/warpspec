@@ -15,7 +15,7 @@ mod effects;
 use warpspec_interp::{
     AfterAssigned, Cancel, ConfigError, ConfigFault, InitCount, InitStep, InitTotals,
     IntegerPolicy, InvariantErrorAt, Limits, NextCause, Options, PossibleRegisters, PropertyKind,
-    Pruner, Replay, Report, SpecError, Stop, Verdict, check,
+    Pruner, Replay, Report, SpecError, StateCheck, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -343,7 +343,7 @@ fn an_init_error_says_whether_init_or_a_state_check_raised_it() {
     // `FingerprintException`, which it counts past, every one of the 3 initial states
     assert_eq!(
         at("InitConstraintListed"),
-        InitStep::State(InitTotals::Replayed(3))
+        InitStep::State(StateCheck::Constraint, InitTotals::Replayed(3))
     );
     // `x \div 0` in an initial state's invariant is a standard module's error, which keeps
     // TLC's totals
@@ -492,22 +492,29 @@ fn a_false_assert_in_next_is_told_apart() {
 }
 
 #[test]
-fn except_at_a_key_of_the_wrong_type_is_refused() {
-    // TLC counts the second state only when its diagnostic pass built the tuple
+fn except_at_a_key_of_the_wrong_type_counts_every_initial_state() {
+    // TLC counts the second state because its diagnostic pass built the tuple
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
     let r = check(
         &dir.join("RuntimeTupleModelKey.tla"),
         &dir.join("RuntimeTupleModelKey.cfg"),
         &Options::default(),
         Limits::default(),
-    );
-    match r {
-        Err(Stop::Unsupported(why)) => assert_eq!(
-            why,
-            "an error checking an initial state, on a value whose source the interpreter does not track, where Init gives more initial states after it and TLC counts them only when its second pass built that value"
-        ),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    )
+    .expect("TLC's error");
+    let Verdict::InvariantError {
+        invariant,
+        message,
+        at: InvariantErrorAt::Initial(InitTotals::Replayed(2)),
+        ..
+    } = &r.verdict
+    else {
+        panic!("{:?}", r.verdict)
+    };
+    assert_eq!(invariant, "Inv");
+    let cause = "Attempted to access tuple at a non integral index: A";
+    assert!(message.to_string().contains(cause), "{message}");
+    assert_eq!(r.stats.distinct, 1);
 }
 
 /// `x \in SUBSET (1..22)` makes each of its 4,194,304 subsets as Init assigns it, so a limit
@@ -737,14 +744,12 @@ fn a_recursive_specification_or_property_is_refused_without_overflow() {
 
 #[test]
 fn a_boxed_property_is_an_invariant_only_one_box_deep() {
-    // TLC prints both a deadlock and a temporal counterexample (exit 11).
-    // the report cannot carry two traces, but without the deadlock it gives the second
-    assert_eq!(
-        run("BoxBox").unwrap_err(),
-        Stop::Unsupported(
-            "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error".into()
-        )
-    );
+    // TLC reports the deadlock, then the temporal violation, and keeps the deadlock's exit 11
+    let r = run("BoxBox").expect("BoxBox");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!(r.messages.also_violated.as_deref(), Some("Prop"));
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 2));
+    assert_eq!(trace_xs(&r), vec![json!(0), json!(1)]);
     let opts = Options {
         no_deadlock: true,
         ..Options::default()
@@ -1757,7 +1762,7 @@ fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() 
             &r.verdict,
             Verdict::InitError {
                 message,
-                at: InitStep::State(InitTotals::SoFar),
+                at: InitStep::State(StateCheck::Fingerprint, InitTotals::SoFar),
             } if message.contains("too many elements (>11)")
         ),
         "StateProductBound: {:?}",
@@ -1937,7 +1942,7 @@ fn a_non_boolean_constraint_on_an_initial_state_stops_with_totals_so_far() {
         matches!(
             &r.verdict,
             Verdict::InitError {
-                at: InitStep::State(InitTotals::SoFar),
+                at: InitStep::State(StateCheck::Constraint, InitTotals::SoFar),
                 ..
             }
         ),
@@ -2534,7 +2539,7 @@ Next == UNCHANGED x
             &r.verdict,
             Verdict::InitError {
                 message,
-                at: InitStep::State(InitTotals::SoFar),
+                at: InitStep::State(StateCheck::Fingerprint, InitTotals::SoFar),
             } if message.contains("Overflow")
         ),
         "{:?}",
@@ -2559,7 +2564,7 @@ Next == UNCHANGED x
         matches!(
             &r.verdict,
             Verdict::InitError {
-                at: InitStep::State(InitTotals::Replayed(3)),
+                at: InitStep::State(StateCheck::Fingerprint, InitTotals::Replayed(3)),
                 ..
             }
         ),
@@ -2593,7 +2598,7 @@ Next == UNCHANGED x
             matches!(
                 &r.verdict,
                 Verdict::InitError {
-                    at: InitStep::State(InitTotals::SoFar),
+                    at: InitStep::State(StateCheck::Fingerprint, InitTotals::SoFar),
                     ..
                 }
             ),
@@ -4206,7 +4211,9 @@ fn ordered_startup_keeps_output_on_mode_refusals() {
     assert_eq!(
         result,
         Err(Stop::Startup {
-            stop: Box::new(Stop::Unsupported("the cfg's _POSSIBLE".into())),
+            stop: Box::new(Stop::UncountedPossible(
+                warpspec_interp::Uncounted::Continue
+            )),
             prints: vec![vec!["\"boot\"".into()]],
             warned: vec![],
         })

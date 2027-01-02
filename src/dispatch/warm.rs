@@ -86,6 +86,7 @@ pub(super) fn try_run(
     let Some(request) = build_request(&warm, &jit.model, walk_plan) else {
         return WarmRun::Fallthrough(Box::new(output));
     };
+    let (init_generated, init_kept) = jit.artifact.model.meta().init_counts();
     let Ok(prepared) =
         Prepared::cached(&jit.model, jit.artifact, jit.code.clone(), &request, || {
             Err("pre-startup warm run requires full startup for trace recovery".into())
@@ -115,7 +116,6 @@ pub(super) fn try_run(
     let Ok(exit) = exit else {
         return fallthrough(output);
     };
-    let elapsed = started.elapsed().as_secs_f64();
     let mut evidence = report::SearchEvidence {
         handles: jit.model.layout.uses_intern(),
         ..Default::default()
@@ -125,6 +125,7 @@ pub(super) fn try_run(
         evidence.liveness = exit.liveness().cloned();
     }
     let (claim, registers, seen_states) = exit.into_parts();
+    let seconds = claim.seconds();
     if !matches!(registers, Registers::Unchanged {}) {
         return fallthrough(output);
     }
@@ -132,14 +133,11 @@ pub(super) fn try_run(
     // stopped report without needing startup, avoiding a 2x re-run of a long search
     if let SearchExit::Stopped(stop) = claim.outcome() {
         if let ClaimStop::Capacity { limit } = &stop.reason {
-            if walk_plan.is_none() && storage.slots.is_some() {
-                output.hint = Some("Increase --slots or use a growing table");
-            }
             output.reached(report::Stage::Search);
             output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-            let stop = output.capacity_stop(*limit);
+            let stop = output.capacity_stop(*limit, &storage);
             return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);
@@ -162,13 +160,13 @@ pub(super) fn try_run(
                 widest_level: 0,
                 workers: None,
                 dispatch: claim.dispatch(),
-                seconds: elapsed,
+                seconds,
             };
             build_report(&warm, stats, None)
         }
         (Some(wp), SearchExit::Simulate(sim_exit), SeenStates::NotTracked {})
             if matches!(sim_exit.end, WalkEnd::Completed)
-                && sim_exit.stats.initial == warm.init_generated
+                && sim_exit.stats.initial == init_generated
                 && jit.model.matches_slots(&claim) =>
         {
             let sim = &wp.options;
@@ -183,28 +181,28 @@ pub(super) fn try_run(
             } else {
                 sim_exit.stats.total_depth as f64 / sim_exit.stats.completed_walks as f64
             };
-            let states_per_s = if elapsed > 0.0 {
-                sim_exit.stats.generated as f64 / elapsed
+            let states_per_s = if seconds > 0.0 {
+                sim_exit.stats.generated as f64 / seconds
             } else {
                 0.0
             };
             let sim_stats = SimStats {
                 temporal_checks: 0,
-                initial: Some((sim_exit.stats.initial, sim_exit.stats.initial)),
+                initial: Some((init_generated, init_kept)),
                 traces_completed: sim_exit.stats.completed_walks,
                 states_generated: sim_exit.stats.generated,
                 max_depth_reached: sim_exit.stats.max_depth_reached,
                 mean_depth,
                 failing_trace: None,
-                seconds: elapsed,
+                seconds,
                 states_per_s,
             };
             let stats = Stats {
                 init: Some(InitCount {
-                    generated: sim_exit.stats.initial,
-                    distinct: sim_exit.stats.initial,
+                    generated: init_generated,
+                    distinct: init_kept,
                 }),
-                seconds: elapsed,
+                seconds,
                 ..Default::default()
             };
             let simulation = Simulation {
@@ -265,6 +263,8 @@ impl<'a> Eligible<'a> {
             race_policy,
             // the plan's storage
             storage: _,
+            // the output holds their notes, and a warm run compiles and probes nothing
+            settings: _,
         } = r;
         let Effects {
             // the lookup refuses a check that bypasses the cache
@@ -278,13 +278,11 @@ impl<'a> Eligible<'a> {
             gpu_report,
             // a pass has no trace
             trace_limit: _,
-            // no check runs with these
-            install_nvrtc: _,
-            gpu_device: _,
+            // sizes a GPU search alone
+            frontier: _,
             // the plan's storage
             fp128: _,
             no_dense_bitmap: _,
-            frontier: _,
             auto_ram: _,
             checkpoint: _,
             checkpoint_interval: _,
@@ -327,7 +325,9 @@ impl<'a> Eligible<'a> {
             seed: _,
             view_trace: _,
             continue_policy: _,
-            simulate_mode: _,
+            walk: _,
+            // `dumps` holds every file
+            outputs: _,
             jvm: _,
             generate_spec_te: _,
             tool_messages: _,
@@ -339,8 +339,10 @@ impl<'a> Eligible<'a> {
             // the backend below is the CPU
             cpu_only: _,
             admits_cpu: _,
-            // `graph` holds every dump
-            draws_graph: _,
+            // `spills_graph` refuses an invalid budget for a temporal check
+            live_spill_ram: _,
+            asks_interpreter: _,
+            gpu: _,
             // a warm run answers before the interpreter could
             barred: _,
             probes: _,
@@ -353,7 +355,6 @@ impl<'a> Eligible<'a> {
             // graph budget for a temporal check once it has the entry
             table: _,
             slots: _,
-            frontier: _,
             workers: _,
             memory: _,
             live_ram: _,
@@ -402,7 +403,7 @@ impl<'a> Eligible<'a> {
             // what the command writes beside its answer is in the options by now
             && *dumps == Dumps::default()
             && !build_only
-            && !gpu_report
+            && gpu_report.is_none()
             && max_code_bytes.is_none()
             && !coverage
             && dump.is_none()
@@ -412,7 +413,7 @@ impl<'a> Eligible<'a> {
             && dfid.is_none()
             && depth.is_none()
             && graph.is_none()
-            && !keeps_graph
+            && keeps_graph.is_none()
             && !checkpoint.active();
         admitted.then_some(Self {
             request: r,

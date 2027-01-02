@@ -15,6 +15,7 @@ use std::rc::Rc;
 pub(crate) use warpspec_sema::builtin::Uses;
 use warpspec_sema::builtin::{GetKey, Replay};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Literal, Names, OpDef, OpId};
+use warpspec_sema::plan::CfgOp;
 
 use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
 use crate::load::Program;
@@ -218,11 +219,6 @@ impl Analysis {
         self.ops[id.index()]
     }
 
-    /// Whether some operator reaches anything but a value
-    pub(crate) fn any_op_impure(&self) -> bool {
-        self.ops.iter().any(|u| !u.is_pure())
-    }
-
     /// What evaluating `e` may do
     pub(crate) fn expr(&self, e: &Expr) -> Uses {
         self.in_scope(e, &None)
@@ -367,6 +363,12 @@ pub(crate) struct ExecutionPlan {
     initial: Uses,
     /// Next, the constraints, fingerprints, invariants and action properties
     pub successors: Uses,
+    /// What `successors` evaluates of the spec's own: a `_POSSIBLE` predicate without the
+    /// operator that counts it
+    own: Uses,
+    /// What counting the `_POSSIBLE` predicates does, which reads one register nothing else of
+    /// the check writes
+    counting: Uses,
     /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness
     pub temporal: Uses,
     /// What trace recovery evaluates again: Init and Next, the constraints that keep their
@@ -400,6 +402,9 @@ pub(crate) enum PlanRefusal {
     /// TLC runs Init, Next and the tableau again to recover a trace the check does not walk
     /// live, and that walk may print, write or see other values
     Recovery,
+    /// After a stop, TLC reports a finite counterexample its liveness step meets as a second
+    /// error, whose trace, ALIAS and POSTCONDITIONs the check does not evaluate
+    SecondReport,
 }
 
 impl std::fmt::Display for PlanRefusal {
@@ -418,6 +423,11 @@ impl std::fmt::Display for PlanRefusal {
             Self::Recovery => {
                 "trace recovery the check does not walk live, where TLC's walk of Init, Next and \
                  the tableau prints, writes or can see other values"
+            }
+            Self::SecondReport => {
+                "a safety-temporal violation the liveness step met after the search stopped, \
+                 which TLC reports as a second error, where recovering its trace or evaluating \
+                 the temporal PROPERTIES, the ALIAS or a POSTCONDITION on it prints or writes"
             }
         })
     }
@@ -441,8 +451,13 @@ impl ExecutionPlan {
                 .iter()
                 .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
         );
-        let successors = all(&mut m.successor_reads())
-            .with(successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
+        let checks = successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env)));
+        let successors = all(&mut m.successor_reads()).with(checks);
+        let predicates = m.tracked_predicates().map(|(_, predicate)| predicate);
+        let own = all(&mut m.deciding_reads().chain(predicates)).with(checks);
+        let counting = m
+            .tracked_predicates()
+            .fold(Uses::NONE, |u, (track, _)| u.with(a.op(track)));
         let temporal = props
             .temporal
             .iter()
@@ -455,6 +470,11 @@ impl ExecutionPlan {
             .successor_reads()
             .chain(&plan.fairness)
             .fold(Registers::default(), |r, e| r.join(a.registers(e)));
+        // what the ALIAS that labels a graph's nodes does with a register is seen row by row
+        let unscoped = match prog.node_alias().and_then(CfgOp::op) {
+            Some(alias) => unscoped.join(a.regs[alias.index()].clone()),
+            None => unscoped,
+        };
         let registers = successor_checks()
             .map(|p| (p.expr, &p.env))
             .chain(props.temporal.iter().map(|t| (t.expr, &t.env)))
@@ -465,6 +485,8 @@ impl ExecutionPlan {
         Self {
             initial,
             successors,
+            own,
+            counting,
             temporal,
             recovery,
             finalizers,
@@ -499,6 +521,7 @@ impl ExecutionPlan {
     fn all_phases(&self) -> Uses {
         self.initial
             .with(self.successors)
+            .with(self.own)
             .with(self.temporal)
             .with(self.recovery)
             .with(self.finalizers)
@@ -515,12 +538,19 @@ impl ExecutionPlan {
     /// TLC expands the state a liveness error was raised on again after it printed the trace
     /// and ran the finalizers, only to rebuild a call stack. What that expansion prints is not
     /// part of the answer, but it can fail where the search's did not, and change TLC's exit,
-    /// where Next or a successor check reads what an evaluation since can change
+    /// where Next or a successor check reads what an evaluation since can change. Counting a
+    /// `_POSSIBLE` predicate again adds to the count it kept, which no evaluation fails on
+    /// unless the spec writes registers itself
     pub(crate) fn diagnostic_expansion(&self) -> Result<(), PlanRefusal> {
         // the diagnostic retry expands the same state at the same level, unlike
         // counterexample recovery. Other reads can change after expansion, trace
         // recovery, the tableau and the finalizers
-        match self.may_differ(self.successors.without(Uses::LEVEL), self.all_phases()) {
+        let own = self.own.without(Uses::LEVEL);
+        let spec = (self.initial)
+            .with(self.own)
+            .with(self.temporal)
+            .with(self.finalizers);
+        match self.may_differ(own, self.all_phases()) || self.may_differ(self.counting, spec) {
             true => Err(PlanRefusal::DiagnosticExpansion),
             false => Ok(()),
         }
@@ -531,6 +561,17 @@ impl ExecutionPlan {
     pub(crate) fn property_naming(&self) -> Result<(), PlanRefusal> {
         match self.temporal.observable() || self.may_differ(self.temporal, self.all_phases()) {
             true => Err(PlanRefusal::PropertyNaming),
+            false => Ok(()),
+        }
+    }
+
+    /// TLC's report of a finite counterexample after a stop recovers its trace, names the
+    /// property and evaluates the ALIAS and the POSTCONDITIONs on it. The first error keeps the
+    /// exit, and an error of the report is dropped, so only its effects can change the answer
+    pub(crate) fn second_report(&self) -> Result<(), PlanRefusal> {
+        self.property_naming()?;
+        match self.recovery.with(self.finalizers).observable() {
+            true => Err(PlanRefusal::SecondReport),
             false => Ok(()),
         }
     }
@@ -554,14 +595,14 @@ mod tests {
     #[test]
     fn only_a_retry_of_the_same_expansion_preserves_the_level() {
         let plan = ExecutionPlan {
-            successors: Uses::LEVEL,
+            own: Uses::LEVEL,
             recovery: Uses::LEVEL,
             ..ExecutionPlan::default()
         };
         assert_eq!(plan.diagnostic_expansion(), Ok(()));
         assert_eq!(plan.unwalked_recovery(), Err(PlanRefusal::Recovery));
         let mixed = ExecutionPlan {
-            successors: Uses::LEVEL.with(Uses::CONTEXT),
+            own: Uses::LEVEL.with(Uses::CONTEXT),
             ..plan
         };
         assert_eq!(
@@ -602,7 +643,7 @@ mod tests {
     #[test]
     fn a_register_read_differs_only_where_some_phase_writes_one() {
         let reads = ExecutionPlan {
-            successors: Uses::READS_REGISTERS,
+            own: Uses::READS_REGISTERS,
             ..ExecutionPlan::default()
         };
         assert_eq!(reads.diagnostic_expansion(), Ok(()));
@@ -616,12 +657,29 @@ mod tests {
         );
         // a successor that writes the register it reads sees its own write on the second
         // expansion
+        let both = Uses::READS_REGISTERS.with(Uses::WRITES_REGISTERS);
         let searched = ExecutionPlan {
-            successors: Uses::READS_REGISTERS.with(Uses::WRITES_REGISTERS),
+            own: both,
             ..ExecutionPlan::default()
         };
         assert_eq!(
             searched.diagnostic_expansion(),
+            Err(PlanRefusal::DiagnosticExpansion)
+        );
+        // counting a `_POSSIBLE` predicate reads only what counting wrote
+        let counted = ExecutionPlan {
+            counting: both,
+            successors: both,
+            recovery: both,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(counted.diagnostic_expansion(), Ok(()));
+        let shared = ExecutionPlan {
+            own: Uses::WRITES_REGISTERS,
+            ..counted
+        };
+        assert_eq!(
+            shared.diagnostic_expansion(),
             Err(PlanRefusal::DiagnosticExpansion)
         );
         let naming = ExecutionPlan {

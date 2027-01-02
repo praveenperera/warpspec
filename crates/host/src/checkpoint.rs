@@ -28,6 +28,7 @@ use warpspec_abi::wire::VisitedIndex;
 
 use crate::Totals;
 use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec, SpecMeta};
+use crate::search::SearchClock;
 use warpspec_store::spill::{as_bytes, as_bytes_mut};
 
 const MANIFEST: &str = "manifest.json";
@@ -446,7 +447,8 @@ pub(crate) struct Session {
     report_dir: NonEmpty,
     interval: Duration,
     last: Instant,
-    started: Instant,
+    /// The search's clock, none before it begins
+    clock: Option<SearchClock>,
     /// What `dir` holds, saved by this run or resumed from. The next save takes the next number,
     /// so it never touches the data of this one
     committed: Option<Committed>,
@@ -922,7 +924,7 @@ impl Session {
             report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
-            started: now,
+            clock: None,
             committed,
             pause_at,
             saves: 0,
@@ -938,8 +940,10 @@ impl Session {
         }))
     }
 
-    /// The checkpoint to resume from, once
-    pub(crate) fn take_resume(&mut self) -> Option<Loaded> {
+    /// The checkpoint to resume from, once, for the search `clock` times, which
+    /// the saves and the report read
+    pub(crate) fn take_resume(&mut self, clock: SearchClock) -> Option<Loaded> {
+        self.clock = Some(clock);
         self.resume.take()
     }
 
@@ -1026,7 +1030,7 @@ impl Session {
             totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
             visited: vec![vis],
             frontier: fr, intern: arena,
-            milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
+            milliseconds: ((self.prior_s + self.clock.map_or(Duration::ZERO, |clock| clock.elapsed()).as_secs_f64()) * 1000.0).round() as u64,
         })?;
         manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
         let next = self.dir.join(format!("{MANIFEST}.tmp"));
@@ -1054,14 +1058,15 @@ impl Session {
         self.committed.map(|c| c.seq).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
-    /// The checkpointing report of a search that ended with its visited set in `index`
-    pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
+    /// The checkpointing report of a search that took `elapsed` and ended with its visited set
+    /// in `index`
+    pub(crate) fn summary(&self, index: VisitedIndex, elapsed: Duration) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
             depth: self.committed.map(|c| c.depth), mode: Some(mode(index).into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
-            seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
+            seconds_total: Some(self.prior_s + elapsed.as_secs_f64()),
         }
     }
 }
@@ -1389,7 +1394,7 @@ mod tests {
 
         write_manifest(&id);
         let mut sess = Session::open::<P>(&args, true, false).expect("open checkpoint").expect("active");
-        let loaded = sess.take_resume().expect("resume");
+        let loaded = sess.take_resume(SearchClock::start::<P>()).expect("resume");
         assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 1));
         drop(sess);
 

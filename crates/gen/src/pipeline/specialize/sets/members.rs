@@ -350,6 +350,7 @@ impl<'a> Spec<'a> {
                 id,
                 "membership in a set whose lazy TLC form the syntax does not tell".into(),
             ),
+            SetVal::Unsettled(set) => self.unsettled(|s| s.member(x, set, x_kind, st, id)),
             SetVal::Doubtful(set) => {
                 let outer = std::mem::replace(&mut self.unlisted, true);
                 let r = self.order_free(false, id, |s| s.member(x, set, x_kind, st, id));
@@ -420,6 +421,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Value(_)
                     | SetVal::Opaque(_)
                     | SetVal::Doubtful(_)
+                    | SetVal::Unsettled(_)
                     | SetVal::Listed(_)
                     | SetVal::Sequences(_)
                     | SetVal::Subset(_)
@@ -532,6 +534,7 @@ impl<'a> Spec<'a> {
                     SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
                     SetVal::Opaque(_)
                     | SetVal::Doubtful(_)
+                    | SetVal::Unsettled(_)
                     | SetVal::Listed(_)
                     | SetVal::Nat
                     | SetVal::Int

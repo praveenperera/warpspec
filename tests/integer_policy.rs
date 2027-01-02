@@ -345,15 +345,7 @@ fn runtime_integer_limits_in_next_and_invariant() {
                 if compat {
                     assert_eq!(v["exit_code"], tlc, "{v}");
                     assert_eq!(v["result"], "error", "{v}");
-                    assert_eq!(
-                        v["error"]["kind"],
-                        if invariant {
-                            "evaluation"
-                        } else {
-                            "int_overflow"
-                        },
-                        "{v}"
-                    );
+                    assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
                     assert_eq!(
                         harness::continued_counts(v),
                         if invariant { (2, 2, 1) } else { (2, 3, 1) },

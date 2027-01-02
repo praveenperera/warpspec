@@ -1,3 +1,10 @@
+#[path = "cache_doctor/doctor.rs"]
+mod doctor;
+#[path = "cache_doctor/status.rs"]
+mod status;
+#[path = "support/cache.rs"]
+mod support;
+
 use serde_json::Value;
 use std::{fs, process::Command};
 
@@ -57,14 +64,18 @@ fn detects_corrupt_images_and_blank_directories() {
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
     let report: Value = serde_json::from_slice(&ok.stdout).unwrap();
     assert_eq!(report["ok"], true);
-    assert_eq!(report["jit"]["available"], true);
+    assert_eq!(report["cpu"]["cranelift"]["ok"], true);
     for removed in ["rust", "runtime"] {
         assert!(report.get(removed).is_none(), "{report}");
     }
     assert!(!root.join("cache").exists());
     let code = dir.path().join("cache/v1/code");
     fs::create_dir_all(&code).unwrap();
-    fs::write(code.join(format!("{}.wscode", "a".repeat(64))), "broken").unwrap();
+    fs::write(
+        code.join(format!("{}.wscode", "a".repeat(64))),
+        support::image(),
+    )
+    .unwrap();
     let bad = doctor();
     assert_eq!(bad.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&bad.stdout).unwrap();
@@ -138,10 +149,14 @@ fn status_counts_legacy_builds_without_claiming_them() {
     };
     let status = run(&["status"]);
     assert_eq!(status["total_bytes"], 6);
-    assert_eq!(
-        status["entries"],
-        serde_json::json!([{"area":"target","path":runner,"old":true,"bytes":6}])
-    );
-    assert_eq!(run(&["clean", "--all"])["removed_entries"], 0);
+    assert_eq!(status["managed_bytes"], 0);
+    let [entry] = status["entry_list"].as_array().unwrap().as_slice() else {
+        panic!("{status}");
+    };
+    // nothing in it says who made it
+    assert_eq!(entry["area"], "other");
+    assert_eq!(entry["path"], runner.to_str().unwrap());
+    assert_eq!(entry["bytes"], 6);
+    assert_eq!(run(&["clean", "--all"])["removed_count"], 0);
     assert_eq!(fs::read(runner.join("target/build")).unwrap(), b"legacy");
 }

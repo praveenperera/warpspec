@@ -8,6 +8,7 @@ use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetDef, LetGroup, LocalSlot, VarId};
 use warpspec_sema::startup::CompilerInput;
 
+use super::super::held::KeptFunctions;
 use super::super::recursion::RecursionPlans;
 use super::class::bound;
 use super::frozen::ConstProps;
@@ -23,6 +24,7 @@ use super::{
 pub(crate) struct FormScope<'v> {
     pub(super) stored: &'v VarForms,
     pub(super) recursion: &'v RecursionPlans,
+    pub(super) kept: &'v KeptFunctions,
     pub(super) target: FunctionTarget,
     pub(super) slots: Slots<'v>,
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
@@ -41,11 +43,13 @@ impl<'v> FormScope<'v> {
     pub(crate) fn new(
         stored: &'v VarForms,
         recursion: &'v RecursionPlans,
+        kept: &'v KeptFunctions,
         target: FunctionTarget,
     ) -> Self {
         Self {
             stored,
             recursion,
+            kept,
             target,
             slots: Slots::Stored,
             fingerprinted: false,
@@ -73,10 +77,13 @@ impl<'v> FormScope<'v> {
         }
     }
 
+    /// Whether a variable, `primed` or not, is read from a state TLC fingerprinted whole
+    pub(super) fn reads_fingerprinted(self, primed: bool) -> bool {
+        self.fingerprinted && !primed && !matches!(self.slots, Slots::Primed(_))
+    }
+
     pub(super) fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
-        if self.fingerprinted
-            && !primed
-            && !matches!(self.slots, Slots::Primed(_))
+        if self.reads_fingerprinted(primed)
             && matches!(
                 asked,
                 Asked::Built | Asked::Graph | Asked::WholeKey | Asked::Unique | Asked::FewRepeats

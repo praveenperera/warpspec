@@ -125,7 +125,7 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(doc_out.status.code(), Some(0), "{doc_out:?}");
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
-    assert_eq!(doc["jit"]["available"], true, "{doc}");
+    assert_eq!(doc["cpu"]["cranelift"]["ok"], true, "{doc}");
 
     // 1. JIT basic safety violation + trace
     let basic = iso.write_spec(

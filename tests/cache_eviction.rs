@@ -1,12 +1,20 @@
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "cache_eviction/limit.rs"]
+mod limit;
+#[path = "cache_eviction/older.rs"]
+mod older;
+#[path = "cache_eviction/ownership.rs"]
+mod ownership;
+#[path = "support/cache.rs"]
+mod support;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, SystemTime},
 };
 use warpspec_cuda::compile::{CUBIN_CACHE_MAGIC, PTX_CACHE_HEADER};
@@ -114,8 +122,8 @@ fn a_leased_runner_outlives_cleanup_and_its_unleased_neighbor_does_not() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = serde_json::from_slice::<Value>(&output.stdout).unwrap();
         (
-            report["removed_entries"].as_u64().unwrap(),
-            report["leased_entries"].as_u64().unwrap(),
+            report["removed_count"].as_u64().unwrap(),
+            report["leased_count"].as_u64().unwrap(),
         )
     };
     let leased = entry("a");
@@ -242,15 +250,19 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
+    let kernels = |status: &Value| {
+        let mut entries = status["entry_list"].as_array().unwrap().clone();
+        entries.retain(|e| e["area"] == "kernels");
+        entries
+    };
     let bytes = (ptx.len() + cubin.len()) as u64;
     let status = run(&["status"], bytes);
-    assert_eq!(status["total_bytes"], bytes * 2);
-    let entries = status["entries"].as_array().unwrap();
+    assert_eq!(status["managed_bytes"], bytes * 2);
+    let entries = kernels(&status);
     assert_eq!(entries.len(), 4);
     for file in &owned {
         assert!(entries.iter().any(|e| entry_path(e) == file.as_path()
             && e["bytes"] == fs::metadata(file).unwrap().len()
-            && e["area"] == "code"
             && e["old"] == false));
     }
     for file in &owned[..2] {
@@ -261,13 +273,13 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
             .set_modified(SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
     }
-    assert_eq!(run(&["clean", "--nvrtc"], bytes)["removed_entries"], 0);
-    assert_eq!(run(&["clean", "--dry-run"], bytes)["removed_entries"], 4);
-    assert_eq!(run(&["prune"], bytes)["removed_bytes"], bytes);
+    assert_eq!(run(&["clean", "--nvrtc"], bytes)["removed_count"], 0);
+    assert_eq!(run(&["clean", "--dry-run"], bytes)["removed_count"], 4);
+    assert_eq!(run(&["prune"], bytes)["freed_bytes"], bytes);
     assert!(owned[..2].iter().all(|p| !p.exists()));
     assert!(owned[2..].iter().all(|p| p.exists()));
-    assert_eq!(run(&["clean", "--code"], bytes)["removed_entries"], 2);
-    assert_eq!(run(&["status"], bytes)["total_bytes"], 0);
+    assert_eq!(run(&["clean", "--code"], bytes)["removed_count"], 2);
+    assert_eq!(run(&["status"], bytes)["managed_bytes"], 0);
     assert!(owned.iter().all(|p| !p.exists()));
     assert!(foreign.iter().all(|p| p.exists()));
 
@@ -292,15 +304,14 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
         legacy_owned.push((cubin_file, old));
     }
     let status = run(&["status"], u64::MAX);
-    let entries = status["entries"].as_array().unwrap();
+    let entries = kernels(&status);
     assert_eq!(entries.len(), 8);
     for (file, old) in &legacy_owned {
         assert!(entries.iter().any(|e| entry_path(e) == file.as_path()
             && e["bytes"] == fs::metadata(file).unwrap().len()
-            && e["area"] == "code"
             && e["old"] == *old));
     }
-    assert_eq!(run(&["clean", "--old"], u64::MAX)["removed_entries"], 4);
+    assert_eq!(run(&["clean", "--old"], u64::MAX)["removed_count"], 4);
     assert!(
         legacy_owned
             .iter()
@@ -313,51 +324,45 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
             .filter(|(_, old)| !*old)
             .all(|(p, _)| p.exists())
     );
-    assert_eq!(run(&["clean", "--code"], u64::MAX)["removed_entries"], 4);
+    assert_eq!(run(&["clean", "--code"], u64::MAX)["removed_count"], 4);
     assert!(legacy_owned.iter().all(|(p, _)| !p.exists()));
     assert!(foreign.iter().all(|p| p.exists()));
 }
 
 #[test]
 fn age_size_and_scope_preserve_unmanaged_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args(["cache", "--cache-dir"])
-            .arg(root)
-            .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let code = root.join("v1/code");
-    fs::create_dir_all(&code).unwrap();
-    let old = code.join(format!("{}.wscode", "a".repeat(64)));
-    let new = code.join(format!("{}.wscode", "b".repeat(64)));
-    let foreign = code.join("notes");
-    for file in [&old, &new, &foreign] {
-        fs::write(file, "1234").unwrap()
-    }
-    fs::File::options()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(172800))
-        .unwrap();
-    assert_eq!(run(&["status"])["total_bytes"], 8);
+    let cache = support::Cache::new();
+    let named = |digit: &str| format!("v1/code/{}.wscode", digit.repeat(64));
+    let old = cache.put(&named("a"), support::image());
+    let new = cache.put(&named("b"), support::image());
+    let size = support::image().len();
+    // the name of an image does not make one, nor does its place
+    let foreign = [
+        cache.put(&named("c"), "1234"),
+        cache.put("v1/code/notes", "1234"),
+    ];
+    let day = Duration::from_secs(86_400);
+    support::age(&old, 2 * day);
+    support::age(&foreign[0], 2 * day);
+    let run = |args: &[&str]| cache.ok(args);
+    assert_eq!(run(&["status"])["managed_bytes"], 2 * size);
+    assert_eq!(run(&["status"])["total_bytes"], 2 * size + 8);
     assert_eq!(
-        run(&["prune", "--max-age", "1", "--dry-run"])["removed_entries"],
+        run(&["prune", "--max-age", "1", "--dry-run"])["removed_count"],
         1
     );
     assert!(old.exists());
-    assert_eq!(run(&["prune", "--max-bytes", "4"])["removed_bytes"], 4);
+    assert_eq!(
+        run(&["prune", "--max-bytes", &size.to_string()])["freed_bytes"],
+        size
+    );
     assert!(!old.exists() && new.exists());
-    assert_eq!(run(&["clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["clean", "--code"])["removed_entries"], 1);
-    assert!(!new.exists() && foreign.exists());
+    assert_eq!(run(&["clean", "--models"])["removed_count"], 0);
+    assert_eq!(run(&["clean", "--code"])["removed_count"], 1);
+    assert!(!new.exists());
+    for file in foreign {
+        assert_eq!(fs::read(file).unwrap(), b"1234");
+    }
 }
 
 #[test]
@@ -428,7 +433,7 @@ fn prune_all_includes_old_and_nvrtc_and_obeys_shared_locks() {
         fs::create_dir_all(root.join(area)).unwrap();
         fs::write(
             root.join(area).join(format!("{}.wscode", "a".repeat(64))),
-            "entry",
+            support::image(),
         )
         .unwrap();
     }
@@ -453,7 +458,7 @@ fn prune_all_includes_old_and_nvrtc_and_obeys_shared_locks() {
     let count = |args: &[&str]| {
         let output = run(args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["removed_entries"]
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["removed_count"]
             .as_u64()
             .unwrap()
     };
@@ -474,7 +479,7 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
     fs::create_dir_all(root.join("v1")).unwrap();
     fs::create_dir_all(&outside).unwrap();
     let entry = outside.join(format!("{}.wscode", "c".repeat(64)));
-    fs::write(&entry, "foreign").unwrap();
+    fs::write(&entry, support::image()).unwrap();
     for area in ["v1/code", "code", "v1/cuda", "v1/ptx"] {
         std::os::unix::fs::symlink(&outside, root.join(area)).unwrap();
     }
@@ -495,13 +500,13 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             report[if args[0] == "status" {
-                "total_bytes"
+                "managed_bytes"
             } else {
-                "removed_entries"
+                "removed_count"
             }],
             0
         );
-        assert_eq!(fs::read(&entry).unwrap(), b"foreign");
+        assert_eq!(fs::read(&entry).unwrap(), support::image());
         assert_eq!(fs::read(&kernel).unwrap(), b"WSCUBIN1\x7fELF");
     }
 }
@@ -512,12 +517,14 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
 fn the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let name = "e".repeat(64);
+    let name = support::build_hash();
     let target = root.join("v1/targets").join(&name);
     fs::create_dir_all(&target).unwrap();
     let marker = format!("warpspec-host-target\n{name}\n");
     fs::write(target.join(".warpspec-target"), &marker).unwrap();
-    fs::File::create(target.join("build"))
+    let deps = target.join("target/release/deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::File::create(deps.join("libserde-1a2b.rlib"))
         .unwrap()
         .set_len(129 << 20)
         .unwrap();
@@ -533,14 +540,14 @@ fn the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image()
     let status = cache(&["status"]);
     let bytes = (129 << 20) + marker.len();
     assert!(
-        status["entries"]
+        status["entry_list"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["area"] == "target" && e["bytes"] == bytes && e["old"] == false)
+            .any(|e| e["area"] == "build" && e["bytes"] == bytes && e["old"] == false)
     );
     let prune = ["prune", "--dry-run", "--target", "--max-bytes", "0"];
-    assert_eq!(cache(&prune)["removed_bytes"], bytes);
+    assert_eq!(cache(&prune)["freed_bytes"], bytes);
     for hit in [false, true] {
         let (exit, report) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
         assert_eq!(exit, Some(0), "{report}");
@@ -816,4 +823,507 @@ fn code_cache_limit_bounds_warm_startup_entries_and_cleans_orphans() {
         remaining_warm.is_empty(),
         "WARPSPEC_CODE_CACHE_MAX trim must evict .wswarm to stay within budget: {remaining_warm:?}"
     );
+}
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// Writes a model that counts through `n` states and returns the path of its module
+fn counter(dir: &Path, name: &str, n: u64) -> String {
+    let tla = dir.join(format!("{name}.tla"));
+    fs::write(
+        &tla,
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % {n}\n====\n"
+        ),
+    )
+    .unwrap();
+    fs::write(tla.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    tla.to_str().unwrap().to_owned()
+}
+
+/// Runs a JIT check that must answer with `n` distinct states and returns its report
+fn counts_to(tla: &str, cache: &Path, n: u64, args: &[&str]) -> Value {
+    let (code, report) = check_cached(tla, cache, &[&["--cpu-backend", "jit"], args].concat());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["cpu_backend"], "jit", "{report}");
+    assert_eq!(report["stats"]["distinct"], n, "{report}");
+    report
+}
+
+/// Runs a cache command that must succeed and returns its report
+fn cache_command(cache: &Path, args: &[&str]) -> Value {
+    let out = harness::warpspec(&["cache", "--json", "--cache-dir"])
+        .arg(cache)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    harness::json(&out)
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    files
+}
+
+fn only_file(dir: &Path) -> PathBuf {
+    match files_in(dir).as_slice() {
+        [file] => file.clone(),
+        files => panic!("{files:?}"),
+    }
+}
+
+fn set_age(path: &Path, age: Duration) -> SystemTime {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+    drop(file);
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// The bytes and modification time of a file the cache must leave alone
+fn content_and_time(path: &Path) -> (Vec<u8>, SystemTime) {
+    (
+        fs::read(path).unwrap(),
+        fs::metadata(path).unwrap().modified().unwrap(),
+    )
+}
+
+const AREAS: [&str; 3] = ["code", "meta", "warm"];
+
+/// A build directory of an older release that also holds a file the program did not write is
+/// left whole by every cleanup and by a check under a limit of 0
+#[test]
+fn a_mixed_legacy_target_is_foreign_to_trim_prune_and_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = counter(dir.path(), "Mixed", 3);
+    for (index, witness) in [
+        "target/release/keep.txt",
+        "target/x86_64-unknown-linux-gnu/release/keep.txt",
+        "target/x86_64-unknown-linux-gnu/release/Limits.tla",
+        "target/x86_64-unknown-linux-gnu/keep.txt",
+        "target/release/deps/Limits.tla",
+        "target/release/build/serde-0123456789abcdef/out/Limits.tla",
+        "target/release/Limits/x",
+        "target/tmp/keep.txt",
+        "target/debug/tla-gpu-host",
+        "target/keep.txt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cache = dir.path().join(format!("cache-{index}"));
+        let runner = cache.join("v1/target/release/tla-gpu-host");
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        fs::write(&runner, "program").unwrap();
+        let path = cache.join("v1").join(witness);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "---- MODULE Limits ----\nBound == 1\n====\n").unwrap();
+
+        for args in [
+            &["prune", "--max-bytes", "0", "--dry-run"][..],
+            &["prune", "--max-bytes", "0"],
+            &["clean", "--target"],
+            &["clean", "--all"],
+        ] {
+            assert_eq!(
+                cache_command(&cache, args)["removed_count"],
+                0,
+                "{witness}: {args:?}"
+            );
+        }
+        counts_to(&tla, &cache, 3, &["--cache-max", "0"]);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "---- MODULE Limits ----\nBound == 1\n====\n",
+            "{witness}"
+        );
+        assert_eq!(fs::read_to_string(&runner).unwrap(), "program", "{witness}");
+    }
+}
+
+#[test]
+fn a_module_in_a_mixed_legacy_target_is_the_one_a_check_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let primary = cache.join("v1/target/x86_64-unknown-linux-gnu/release");
+    let fallback = root.join("fallback");
+    for (path, bound) in [(&primary, 1), (&fallback, 4)] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(
+            path.join("Limits.tla"),
+            format!("---- MODULE Limits ----\nBound == {bound}\n====\n"),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(cache.join("v1/target/release")).unwrap();
+    fs::write(cache.join("v1/target/release/tla-gpu-host"), "program").unwrap();
+    let tla = root.join("MixedLib.tla");
+    fs::write(
+        &tla,
+        "---- MODULE MixedLib ----\nEXTENDS Naturals, Limits\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\nInv == x < Bound\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        tla.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for cap in ["128M", "0"] {
+        let (code, report) = check_cached(
+            tla.to_str().unwrap(),
+            &cache,
+            &[
+                "--cache-max",
+                cap,
+                "--lib",
+                primary.to_str().unwrap(),
+                "--lib",
+                fallback.to_str().unwrap(),
+            ],
+        );
+        // TLC: exit 12, Inv violated by the trace x = 0, x = 1
+        assert_eq!(code, Some(12), "{cap}: {report}");
+        assert_eq!(report["result"], "violation", "{cap}: {report}");
+        assert_eq!(report["violation"]["property"], "Inv", "{cap}: {report}");
+        let trace = report["trace"].as_array().unwrap();
+        let xs: Vec<_> = trace.iter().map(|s| &s["vars"]["x"]).collect();
+        assert_eq!(xs, [0, 1], "{cap}: {report}");
+        assert!(primary.join("Limits.tla").is_file(), "{cap}");
+    }
+}
+
+/// Checks that start together on a model none has cached all build it, and share one entry. A
+/// user's directory at the name of that entry stays as it is, and the checks still answer
+#[test]
+fn concurrent_checks_creating_one_new_model_never_refuse_each_other() {
+    const WORKERS: usize = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let race = |tla: &str, args: &[&str]| -> Vec<(Option<i32>, Value)> {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                harness::warpspec(&["check", tla, "--cpu-backend", "jit", "--json"])
+                    .args(["--cache-max", "unlimited", "--threads", "1", "--cache-dir"])
+                    .arg(&cache)
+                    .args(args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| {
+                let out = worker.wait_with_output().unwrap();
+                (out.status.code(), harness::json(&out))
+            })
+            .collect()
+    };
+    for round in 0..8 {
+        let tla = counter(dir.path(), "Race", 100 + round);
+        for (code, report) in race(&tla, &["--build-only"]) {
+            assert_eq!(code, Some(0), "round {round}: {report}");
+            assert_eq!(report["result"], "built", "round {round}: {report}");
+        }
+    }
+    for area in ["v1/code", "v1/meta"] {
+        assert_eq!(files_in(&cache.join(area)).len(), 8, "{area}");
+    }
+
+    let tla = counter(dir.path(), "Race", 99);
+    let first = counts_to(&tla, &cache, 99, &["--cache-max", "unlimited"]);
+    let image = cache.join(format!(
+        "v1/code/{}.wscode",
+        first["cache"]["key"].as_str().unwrap()
+    ));
+    fs::remove_file(&image).unwrap();
+    fs::create_dir(&image).unwrap();
+    fs::write(image.join("notes.txt"), "mine\n").unwrap();
+    for (code, report) in race(&tla, &[]) {
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(report["stats"]["distinct"], 99, "{report}");
+    }
+    assert_eq!(only_file(&image), image.join("notes.txt"));
+    assert_eq!(
+        fs::read_to_string(image.join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn concurrent_checks_under_tight_cap_all_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    std::thread::scope(|scope| {
+        for n in 5..=10 {
+            let (dir, cache) = (dir.path(), &cache);
+            scope.spawn(move || {
+                let tla = counter(dir, &format!("Conc{n}"), n);
+                counts_to(&tla, cache, n, &["--cache-max", "1"]);
+            });
+        }
+    });
+}
+
+#[test]
+fn no_cache_never_evicts_what_earlier_checks_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let tla = counter(dir.path(), "Bypass", 4);
+    counts_to(&tla, &cache, 4, &[]);
+    let mut kept = AREAS
+        .map(|area| only_file(&cache.join("v1").join(area)))
+        .to_vec();
+    let old = cache.join(format!("v1/code/{}.wscode", "1".repeat(64)));
+    fs::copy(&kept[0], &old).unwrap();
+    set_age(&old, 10 * DAY);
+    kept.push(old);
+    let before: Vec<_> = kept.iter().map(|path| content_and_time(path)).collect();
+
+    let out = harness::warpspec(&["check", &tla, "--cpu-backend", "jit", "--json"])
+        .args(["--no-cache", "--cache-dir"])
+        .arg(&cache)
+        .env("WARPSPEC_CACHE_MAX", "0")
+        .output()
+        .unwrap();
+    let report = harness::json(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["stats"]["distinct"], 4, "{report}");
+    assert!(report["cache"].is_null(), "{report}");
+    let after: Vec<_> = kept.iter().map(|path| content_and_time(path)).collect();
+    assert_eq!(after, before);
+}
+
+/// A check another engine answers neither refreshes the model the cache holds nor trims the
+/// cache to its limit; using that model refreshes it, and storing the next one trims
+#[test]
+fn only_a_check_that_uses_a_compiled_model_refreshes_and_trims_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let held = counter(dir.path(), "Held", 3);
+    counts_to(&held, &cache, 3, &[]);
+    let code = only_file(&cache.join("v1/code"));
+    let used = set_age(&code, 2 * DAY);
+    let stale = cache.join(format!("v1/code/{}.wscode", "1".repeat(64)));
+    let size = |path: &Path| fs::metadata(path).unwrap().len();
+    let one_model: u64 = AREAS
+        .map(|area| size(&only_file(&cache.join("v1").join(area))))
+        .iter()
+        .sum();
+    fs::copy(&code, &stale).unwrap();
+    set_age(&stale, 10 * DAY);
+
+    let next = counter(dir.path(), "Next", 4);
+    for (tla, n) in [(&held, 3), (&next, 4)] {
+        let args = ["--cpu-backend", "interp", "--cache-max", "1"];
+        let (status, report) = check_cached(tla, &cache, &args);
+        assert_eq!(status, Some(0), "{report}");
+        assert_eq!(report["stats"]["distinct"], n, "{report}");
+    }
+    assert_eq!(content_and_time(&code).1, used);
+    assert!(stale.exists());
+
+    // room for both models, and not for the stale one beside them
+    let limit = (2 * one_model + size(&code) / 2).to_string();
+    let limited = ["--cache-max", &limit];
+    let report = counts_to(&held, &cache, 3, &limited);
+    assert_eq!(report["cache"]["hit"], true, "{report}");
+    assert!(content_and_time(&code).1 > used);
+    counts_to(&next, &cache, 4, &limited);
+    assert!(!stale.exists());
+    assert!(code.exists());
+}
+
+/// A check whose cache areas are links answers on its own, and neither reads, touches nor
+/// writes the files they lead to
+#[cfg(unix)]
+#[test]
+fn symlinked_cache_area_directories_never_read_touch_or_mutate_outside_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let warm = dir.path().join("warm");
+    let tla = counter(dir.path(), "SymArea", 4);
+    counts_to(&tla, &warm, 4, &[]);
+    let external = dir.path().join("external");
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(cache.join("v1")).unwrap();
+    let mut outside = Vec::new();
+    for area in AREAS {
+        fs::create_dir_all(external.join(area)).unwrap();
+        let entry = only_file(&warm.join("v1").join(area));
+        let copy = external.join(area).join(entry.file_name().unwrap());
+        fs::copy(&entry, &copy).unwrap();
+        set_age(&copy, 2 * DAY);
+        std::os::unix::fs::symlink(external.join(area), cache.join("v1").join(area)).unwrap();
+        outside.push(copy);
+    }
+    let before: Vec<_> = outside.iter().map(|path| content_and_time(path)).collect();
+    let report = counts_to(&tla, &cache, 4, &[]);
+    assert_ne!(report["cache"]["hit"], true, "{report}");
+    for (area, copy) in AREAS.iter().zip(&outside) {
+        assert_eq!(only_file(&external.join(area)), *copy);
+    }
+    let after: Vec<_> = outside.iter().map(|path| content_and_time(path)).collect();
+    assert_eq!(after, before);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_models_dir_never_deletes_external_lock_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = counter(dir.path(), "SymSweep", 3);
+    for mode in ["clean", "prune", "gen"] {
+        let cache = dir.path().join(format!("cache-{mode}"));
+        let outside = dir.path().join(format!("outside-{mode}"));
+        fs::create_dir_all(cache.join("v1")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let witness = outside.join(format!("{}.lock", "a".repeat(20)));
+        fs::write(&witness, "outside lock\n").unwrap();
+        let link = cache.join("v1/models");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        match mode {
+            "clean" => assert_eq!(
+                cache_command(&cache, &["clean", "--code"])["removed_count"],
+                0
+            ),
+            "prune" => assert_eq!(
+                cache_command(&cache, &["prune", "--max-bytes", "0"])["removed_count"],
+                0
+            ),
+            _ => {
+                let program = dir.path().join("SymSweep.rs");
+                let out = harness::warpspec(&["gen", &tla])
+                    .arg(Path::new(&tla).with_extension("cfg"))
+                    .arg(&program)
+                    .arg("--cache-dir")
+                    .arg(&cache)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(0), "{out:?}");
+                assert!(program.is_file());
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(&witness).unwrap(),
+            "outside lock\n",
+            "{mode}"
+        );
+        assert!(link.is_symlink(), "{mode}");
+    }
+}
+
+/// A link in place of a cached file is never followed: the check answers without that file,
+/// whose bytes and time stay
+#[cfg(unix)]
+#[test]
+fn warm_hits_never_touch_files_outside_the_cache_through_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let tla = counter(dir.path(), "SymHit", 4);
+    counts_to(&tla, &cache, 4, &[]);
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let mut planted = Vec::new();
+    for area in AREAS {
+        let entry = only_file(&cache.join("v1").join(area));
+        let target = outside.join(entry.file_name().unwrap());
+        fs::rename(&entry, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &entry).unwrap();
+        set_age(&target, 2 * DAY);
+        planted.push((content_and_time(&target), target));
+    }
+    let report = counts_to(&tla, &cache, 4, &[]);
+    assert_ne!(report["cache"]["hit"], true, "{report}");
+    for (before, target) in planted {
+        assert_eq!(content_and_time(&target), before, "{}", target.display());
+    }
+}
+
+/// A plain `cache clean` takes every area but the downloaded compiler, which only its own
+/// option or `--all` removes, and `--old` takes only what older releases wrote
+#[test]
+fn clean_keeps_nvrtc_unless_asked() {
+    let plant = |root: &Path| {
+        let code = |area: &str| root.join(area).join(format!("{}.wscode", "a".repeat(64)));
+        let model = |area: &str| root.join(area).join("b".repeat(20));
+        let nvrtc = root.join("nvrtc/12.9.86-linux-x86_64");
+        for path in [code("v1/code"), code("code")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, support::image()).unwrap();
+        }
+        for path in [model("v1/models"), model("models")] {
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join(".warpspec-model"),
+                format!("warpspec-model\n{}\n", "b".repeat(20)),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(&nvrtc).unwrap();
+        fs::write(
+            nvrtc.join(".warpspec-nvrtc"),
+            "warpspec-tree-v1\nnvrtc 12.9.86-linux-x86_64\n",
+        )
+        .unwrap();
+        [
+            code("v1/code"),
+            model("v1/models"),
+            code("code"),
+            model("models"),
+            nvrtc,
+        ]
+    };
+    for (args, left) in [
+        (&[][..], [false, false, false, false, true]),
+        (&["--nvrtc"], [true, true, true, true, false]),
+        (&["--all"], [false; 5]),
+        (&["--old"], [true, true, false, false, true]),
+        (&["--old", "--models"], [true, true, true, false, true]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = plant(dir.path());
+        let report = cache_command(dir.path(), &[&["clean"], args].concat());
+        assert_eq!(entries.each_ref().map(|p| p.exists()), left, "{args:?}");
+        assert_eq!(
+            report["removed_count"],
+            left.iter().filter(|kept| !**kept).count(),
+            "{args:?}"
+        );
+    }
+}
+
+/// A cache the check cannot write costs the next check time and never this one its answer
+#[test]
+fn a_cache_that_cannot_store_the_model_keeps_the_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    for blocked in ["v1/code", "v1/meta", "v1/warm", "."] {
+        let cache = dir.path().join(blocked.replace(['/', '.'], "-"));
+        let file = cache.join(blocked);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        if blocked == "." {
+            fs::write(&cache, "mine").unwrap();
+        } else {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "mine").unwrap();
+        }
+        let (code, report) = check_cached(
+            "tests/specs/ContinueGrid.tla",
+            &cache,
+            &["--cpu-backend", "jit"],
+        );
+        assert_eq!(code, Some(12), "{blocked}: {report}");
+        assert_eq!(report["result"], "violation", "{blocked}: {report}");
+        assert_eq!(
+            report["trace"].as_array().map(Vec::len),
+            Some(3),
+            "{blocked}: {report}"
+        );
+        let file = if blocked == "." { &cache } else { &file };
+        assert_eq!(fs::read_to_string(file).unwrap(), "mine", "{blocked}");
+    }
 }

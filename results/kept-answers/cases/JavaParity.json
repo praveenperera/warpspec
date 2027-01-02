@@ -43,19 +43,9 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 10,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "Evaluating assumption line 10, col 8 to line 10, col 33 of module JavaParity failed."
       }
     },
     "simulate": {

@@ -168,7 +168,7 @@ impl<'a> Parser<'a> {
     pub(super) fn above(&self, column: u32) -> bool {
         self.junctions
             .last()
-            .is_none_or(|junction| junction.column < column)
+            .is_none_or(|junction| self.column_answer(junction.column < column))
     }
 
     pub(super) fn next_above(&self) -> bool {
@@ -179,10 +179,15 @@ impl<'a> Parser<'a> {
         let tok = self.peek();
         match (self.junctions.last(), tok.bullet(self.src)) {
             (Some(junction), Some(bullet)) => {
-                junction.column == tok.begin_col && junction.bullet == bullet
+                self.column_answer(junction.column == tok.begin_col) && junction.bullet == bullet
             }
             _ => false,
         }
+    }
+
+    fn column_answer(&self, answer: bool) -> bool {
+        self.column_answers.borrow_mut().push(answer);
+        answer
     }
 
     /// SANY's `belchDEF`: scans ahead to the next `==` and inserts a DEFBREAK token before

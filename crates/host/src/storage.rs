@@ -2,6 +2,7 @@
 //! spill files
 
 use std::path::{Path, PathBuf};
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_store::memory::{Memory, MemorySnapshot};
 use warpspec_store::spill::Config;
 use crate::liveness::LiveSpill;
@@ -61,8 +62,6 @@ pub struct Storage {
     pub table: Table,
     /// Fixed capacity, per level for compact searches
     pub slots: Option<std::num::NonZeroU64>,
-    /// Maximum discoveries on a single level
-    pub frontier: Option<std::num::NonZeroU64>,
     /// Maximum workers for independent parent expansions
     pub workers: Option<std::num::NonZeroUsize>,
     /// The memory the search may take, and the user's spill directory if there is one
@@ -73,8 +72,8 @@ pub struct Storage {
     /// The directory the command caches in, which takes the files of a search with no `--spill`
     /// (see [`spill_dir`]), under `--no-cache` too. None for the one it caches in by default
     pub cache: Option<PathBuf>,
-    /// Return the whole state graph with a finished search, for a state dump or action coverage
-    pub graph: bool,
+    /// Log the steps of the search, for a state dump or action coverage
+    pub graph: Option<GraphDetail>,
 }
 
 /// How the parts of one search share its memory
@@ -237,7 +236,7 @@ impl Storage {
         let (stores, graph) = match (&self.memory, capacity) {
             (Memory::Automatic, Capacity::Growing) => {
                 let budget = Budget::automatic(memory);
-                let bitmap = self.frontier.is_none().then(|| usize::try_from(budget.states()).unwrap_or(usize::MAX));
+                let bitmap = Some(usize::try_from(budget.states()).unwrap_or(usize::MAX));
                 return Ok(Placement {
                     stores: stores(budget),
                     graph: graph(self.live_ram.unwrap_or(budget.graph)),
@@ -278,7 +277,6 @@ impl Storage {
             Table::Compact(n) => { cmd.arg("--compact").arg(n.get().to_string()); }
         }
         if let Some(n) = self.slots { cmd.arg("--slots").arg(n.to_string()); }
-        if let Some(n) = self.frontier { cmd.arg("--frontier").arg(n.to_string()); }
         if let Some(n) = self.workers { cmd.arg("--workers").arg(n.to_string()); }
         match &self.memory {
             Memory::Automatic => {}
@@ -290,7 +288,7 @@ impl Storage {
         }
         if let Some(ram) = self.live_ram { cmd.arg("--live-spill-ram").arg(ram.to_string()); }
         if let Some(dir) = &self.cache { cmd.arg("--cache-dir").arg(dir); }
-        if self.graph { cmd.arg("--graph"); }
+        if let Some(detail) = self.graph { cmd.arg("--graph").arg(detail.name()); }
     }
 
     pub(crate) fn child(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<ResolvedStorage> {
@@ -314,8 +312,6 @@ impl Storage {
             #[arg(long)]
             slots: Option<NonZeroU64>,
             #[arg(long)]
-            frontier: Option<NonZeroU64>,
-            #[arg(long)]
             workers: Option<NonZeroUsize>,
             #[arg(long)]
             spill: Option<PathBuf>,
@@ -328,7 +324,7 @@ impl Storage {
             #[arg(long)]
             cache_dir: Option<PathBuf>,
             #[arg(long)]
-            graph: bool,
+            graph: Option<GraphDetail>,
         }
         let args = Args::try_parse_from(args)?;
         let table = if let Some(n) = args.compact { Table::Compact(n) }
@@ -340,7 +336,7 @@ impl Storage {
             (None, Some(ram)) => Memory::AutoRam(ram),
             (None, None) => Memory::Automatic,
         };
-        Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
+        Self { checkpoint: args.checkpoint, table, slots: args.slots, workers: args.workers,
             memory, live_ram: args.live_spill_ram, cache: args.cache_dir, graph: args.graph }.admit()
     }
 }
@@ -439,6 +435,8 @@ mod tests {
             assert_eq!(run.state_spill().unwrap().ram, 256);
             assert_eq!(run.lineage_spill().unwrap().ram, 256);
             assert_eq!(run.bitmap_buffers(), Some(256));
+            let ram = |asked| resolved(table, None, Memory::Automatic, asked).live_spill().ram;
+            assert_eq!((ram(None), ram(Some(0)), ram(Some(7))), (768, 0, 7));
         }
         assert_eq!(Budget::total(MemorySnapshot::Available(0)), 0);
         assert_eq!(Budget::total(MemorySnapshot::Unknown), 4 << 30);
@@ -463,8 +461,6 @@ mod tests {
             assert_eq!((index.dir, index.ram), ("disk".into(), 16));
             assert_eq!(spilled.bitmap_buffers(), None);
         }
-        let frontier = Storage { frontier: 4.try_into().ok(), ..Default::default() };
-        assert_eq!(frontier.resolve().unwrap().bitmap_buffers(), None);
     }
 
     #[test]
@@ -482,7 +478,7 @@ mod tests {
             for memory in [Memory::Automatic].into_iter().chain(spills.clone()) {
                 let storage = Storage {
                     checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-                    table, memory, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), live_ram: Some(5), cache: Some("cache files".into()), graph: true,
+                    table, memory, slots: Some(11.try_into().unwrap()), workers: Some(3.try_into().unwrap()), live_ram: Some(5), cache: Some("cache files".into()), graph: Some(GraphDetail::States),
                 };
                 assert_eq!(round_trip(&storage), storage);
             }

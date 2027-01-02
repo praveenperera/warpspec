@@ -69,7 +69,6 @@ fn a_nested_boxed_state_predicate_is_named_as_tlc_names_it() {
 enum Engines {
     All,
     Interpreter,
-    Neither,
 }
 
 /// TLC names each check it pulls out of a PROPERTY by the name `processConfigProps` threads
@@ -79,7 +78,7 @@ enum Engines {
 /// x = y = TRUE at first and x flips each step (TLC 2026.11.28)
 #[test]
 fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
-    use Engines::{All, Interpreter, Neither};
+    use Engines::{All, Interpreter};
     let init = [json!({"x": true, "y": true})];
     let step = [
         json!({"x": true, "y": true}),
@@ -92,9 +91,9 @@ fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
     let forall = at("col 27 to line 7, col 38", "PropNameForall");
     let forall_init = at("col 54 to line 7, col 64", "PropNameForallInit");
     let bag = at("col 10 to line 7, col 60", "PropNameBag");
-    // each with which engines check it: no compiled search takes a check whose name comes from
-    // a call that captured its argument unevaluated, and none takes a library operator TLC may
-    // compute in Java
+    // each with which engines check it. The compiled engines still decline a check whose name
+    // comes from a call that captured its argument unevaluated. The JIT of 0.4.0 answered
+    // `PropNameRelation` and `PropNameBagParam` as TLC does
     let cases = [
         // (x = TRUE) /\ [](x = TRUE)
         ("PropNameInv", All, Tlc::Violated(&inv, &step)),
@@ -132,13 +131,38 @@ fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
         ),
         // (B1 \sqsubseteq B2) /\ [](x = TRUE), whose Bags operator TLC computes in Java
         // rather than unfold
-        ("PropNameBag", Neither, Tlc::InitViolated(&bag, &init)),
+        ("PropNameBag", All, Tlc::InitViolated(&bag, &init)),
+        // [](BagIn(TRUE, [e \in {x} |-> 1]))
+        ("PropNameBagInv", All, Tlc::Violated("Prop", &step)),
+        // G(BagIn, FALSE) /\ [](x = TRUE) with G(F(_, _), a) == F(a, [e \in {x} |-> 1])
+        (
+            "PropNameBagParam",
+            Interpreter,
+            Tlc::InitViolated("G", &init),
+        ),
+        // EmptyBag /\ [](x = TRUE), a method TLC finds no value in
+        (
+            "PropNameBagEmpty",
+            All,
+            Tlc::Config(
+                "The operator EmptyBag, which TLC computes in Java,\ncannot be used as a property",
+            ),
+        ),
+        // IsPartiallyOrdered(R, {1, 2}) /\ [](x = TRUE), whose definition TLC unfolds as no Java
+        // computes it
+        (
+            "PropNameRelation",
+            Interpreter,
+            Tlc::InitViolated(
+                "line 37, col 35 to line 37, col 40 of module Relation",
+                &init,
+            ),
+        ),
     ];
     for (spec, engines, want) in cases {
         let (tier0, compiled) = match engines {
             All => (want, want),
             Interpreter => (want, Tlc::Unsupported),
-            Neither => (Tlc::Refused, Tlc::Refused),
         };
         let expect = Expect {
             tier0,

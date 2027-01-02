@@ -16,7 +16,7 @@ use warpspec_abi::wire::claim::{
     Emission, ExitClaim, Expansion, ExpansionFault, ExpansionStop, Fault, FiniteTemporalStop,
     InitExit, InitFault, InitTail, Initial, InitialCheck, Lasso, LassoStop, Later, Node,
     Occurrence, Passed, Path, PathStep, Predicate, SearchExit, Standing, Step, StopPath,
-    SuccessorCheck, TemporalStatus, Visit,
+    SuccessorCheck, TemporalStatus, ViewTurns, Visit,
 };
 use warpspec_interp::{
     CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, EffectGrant, FinalReport,
@@ -530,6 +530,7 @@ fn stop_path_verifies_finite_temporal_and_lasso_exits() {
                 },
             ],
             close_to: 0,
+            views: None,
             acceptance: Acceptance::Unconditional {},
         },
         status: TemporalStatus::Complete,
@@ -585,6 +586,99 @@ fn stop_path_verifies_finite_temporal_and_lasso_exits() {
         &r.report.verdict,
         Verdict::PropertyViolated { property, .. } if property == "Safe"
     ));
+}
+
+/// A claim under a VIEW gives the states its walk went through and where each turn arrived, and
+/// the interpreter decides whether a later turn goes the same way. `n` counts the turns and the
+/// view hides it, so the one turn claimed repeats for ever, but not where a guard reads `n`. The
+/// turns must be given under a VIEW, and only there, and the arrival must be Next's
+#[test]
+fn a_claimed_walk_of_views_closes_only_where_a_later_turn_repeats() {
+    let run = |guard: &str, view: &str, views: Option<ViewTurns>| {
+        let text = format!(
+            "VARIABLES x, n\nInit == x = 0 /\\ n = 0\nNext == {guard} /\\ x' = 1 - x /\\ n' = n + x\n\
+             V == x\nLive == <>(x = 2)"
+        );
+        let node = |state: [u64; 2]| Node {
+            state: state.to_vec(),
+            tableau: 0,
+            edge: Edge::Real { occurrence: at(0) },
+        };
+        let exit = SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
+            stop: StopPath {
+                root: 0,
+                root_state: vec![0, 0],
+                steps: vec![PathStep {
+                    occurrence: at(0),
+                    state: vec![1, 0],
+                }],
+                last: Expansion {
+                    intermediates: 0,
+                    parent: 1,
+                    visit: Visit::Dequeue,
+                    emissions: vec![Emission {
+                        occurrence: at(0),
+                        candidate: Candidate {
+                            state: vec![0, 1],
+                            admission: Admission::Visited,
+                        },
+                    }],
+                },
+                before: Passed {
+                    level: BfsFrontier {
+                        initial: 1,
+                        generated: 2,
+                        distinct: 2,
+                        width: 1.try_into().unwrap(),
+                        level: 2.try_into().unwrap(),
+                    },
+                    roots: 1,
+                    generated: 2,
+                    distinct: 2,
+                    widest: 1,
+                },
+            },
+            lasso: Lasso {
+                property: Check {
+                    index: 0,
+                    name: "Live".to_owned().try_into().unwrap(),
+                },
+                initial: 0,
+                nodes: vec![node([0, 0]), node([1, 0])],
+                close_to: 0,
+                views,
+                acceptance: Acceptance::Unconditional {},
+            },
+            status: TemporalStatus::Complete,
+        }));
+        confirm(&text, &format!("PROPERTY Live\n{view}"), None, None, exit)
+    };
+    let turns = |arrival: [u64; 2]| {
+        Some(ViewTurns {
+            nodes: 2,
+            arrival: arrival.to_vec(),
+        })
+    };
+    let r = run("TRUE", "VIEW V", turns([0, 1])).expect("a cycle that repeats");
+    assert!(matches!(
+        &r.report.verdict,
+        Verdict::LivenessViolated { property, .. } if property == "Live"
+    ));
+    let refused = run("n < 200", "VIEW V", turns([0, 1])).map(|_| ());
+    assert!(
+        matches!(&refused, Err(Stop::Unsupported(why)) if why.to_string().contains("64 trips")),
+        "{refused:?}"
+    );
+    for (view, views) in [
+        ("VIEW V", None),
+        ("VIEW V", turns([0, 2])),
+        ("VIEW V", turns([1, 0])),
+        ("", turns([0, 1])),
+    ] {
+        let at = format!("{view:?} {views:?}");
+        let stop = run("TRUE", view, views).map(|_| ());
+        assert!(matches!(&stop, Err(Stop::Fault(_))), "{at}: {stop:?}");
+    }
 }
 
 /// An iterative search generates every initial state before it checks the first, so its claim

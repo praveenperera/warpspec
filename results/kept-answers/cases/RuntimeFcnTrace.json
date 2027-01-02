@@ -79,34 +79,14 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "Calm"
-        },
-        "trace": [
-          {
-            "load": "<<0, 0, 0, 0, 0>>",
-            "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2)}",
-            "up": "{1, 2}"
-          },
-          {
-            "load": "<<0, 0, 0, 0, 0>>",
-            "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 5 @@ \"to\" :> 95)}",
-            "up": "{1, 2, 5}"
-          },
-          {
-            "load": "<<2, 4, 0, 0, 10>>",
-            "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 5 @@ \"to\" :> 95)}",
-            "up": "{2, 5}"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Calm"
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -240,75 +220,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Calm"
-          },
-          "trace": [
-            {
-              "load": "<<0, 0, 0, 0, 0>>",
-              "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2)}",
-              "up": "{1, 2}"
-            },
-            {
-              "load": "<<0, 0, 0, 0, 0>>",
-              "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 4 @@ \"to\" :> 96)}",
-              "up": "{1, 2, 4}"
-            },
-            {
-              "load": "<<2, 4, 0, 8, 0>>",
-              "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 4 @@ \"to\" :> 96)}",
-              "up": "{2, 4}"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Calm"
-          },
-          "trace": [
-            {
-              "load": "<<0, 0, 0, 0, 0>>",
-              "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2)}",
-              "up": "{1, 2}"
-            },
-            {
-              "load": "<<0, 0, 0, 0, 0>>",
-              "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 4 @@ \"to\" :> 96)}",
-              "up": "{1, 2, 4}"
-            },
-            {
-              "load": "<<2, 4, 0, 8, 0>>",
-              "msgs": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 4 @@ \"to\" :> 96)}",
-              "up": "{2, 4}"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {

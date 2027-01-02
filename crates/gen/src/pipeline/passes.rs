@@ -3,14 +3,21 @@
 use super::CompiledPackage;
 use super::analysis::PipelineFacts;
 use super::control::{ControlledError, PollState, Polling, Unbounded};
+use super::lower::Raw;
 use super::types::LowerError;
 
 pub use super::analysis::analyze;
 pub use super::lower::lower;
 pub use super::specialize::specialize;
 
-/// The package of `facts`, from every pass after the analysis
-pub fn finish(facts: PipelineFacts<'_, '_>) -> Result<CompiledPackage, LowerError> {
+/// The package of `facts` and the module it was optimized from, from every pass after the
+/// analysis
+pub fn finish(facts: PipelineFacts<'_, '_>) -> Result<(CompiledPackage, Raw), LowerError> {
     let state = PollState::default();
-    super::package(facts, Polling::new(&Unbounded, &state)).map_err(ControlledError::unbounded)
+    super::finished(
+        facts,
+        Polling::new(&Unbounded, &state),
+        super::lower::lower_both,
+    )
+    .map_err(ControlledError::unbounded)
 }

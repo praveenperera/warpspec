@@ -6,6 +6,8 @@ Cranelift JIT, the rustc reference, the LIR interpreter, Metal and CUDA.
 What it cannot compile as TLC behaves it declines with a typed reason, and another engine checks
 the model. It never changes an answer to compile more.
 
+This is a library. `warpspec gen` writes what it compiles to files.
+
 ## Entry points
 
 | Call | Owner | Gives |
@@ -191,6 +193,7 @@ key in [src/cache/key.rs](../../src/cache/key.rs).
 | --- | --- |
 | Counts and verdicts against the interpreter, on every CPU engine | [tests/pipeline_parity.rs](tests/pipeline_parity.rs), [tests/context_matrix.rs](tests/context_matrix.rs) |
 | The same words through the JIT, the GPU trace layout and the rustc reference | [tests/pipeline_values.rs](tests/pipeline_values.rs) |
+| A second compile, and the interpreter after one, read one startup alike | [tests/repeat_compile.rs](tests/repeat_compile.rs) |
 | Faults planted in the LIR are found | [tests/step_parity_planted_faults.rs](tests/step_parity_planted_faults.rs) |
 | Order of checks and actions | [tests/pipeline_actions.rs](tests/pipeline_actions.rs), [tests/pipeline_entries.rs](tests/pipeline_entries.rs) |
 | Init, liveness and SYMMETRY | [tests/pipeline_init.rs](tests/pipeline_init.rs), [tests/pipeline_liveness.rs](tests/pipeline_liveness.rs), [tests/symmetry.rs](tests/symmetry.rs) |

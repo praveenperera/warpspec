@@ -125,10 +125,7 @@ impl<'p> Machine<'p> {
         }
         let reserve = |take: usize| {
             if take as u64 > self.prog.max_set_size {
-                return Err(Fault::eval(format!(
-                    "Attempted to construct a set with too many elements (>{}).",
-                    self.prog.max_set_size
-                )));
+                return Err(Fault::too_many_elements(self.prog.max_set_size));
             }
             Ok(Vec::with_capacity(take))
         };

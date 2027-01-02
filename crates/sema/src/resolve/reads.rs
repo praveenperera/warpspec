@@ -57,6 +57,20 @@ pub fn read_once(body: &Expr, params: &[u32]) -> Vec<bool> {
         .collect()
 }
 
+/// Which of the `slots` names of the frame `depth` frames out `e` reads
+pub fn frame_reads(e: &Expr, depth: u32, slots: usize) -> Vec<bool> {
+    let mut reads = vec![0u8; slots];
+    count_reads(e, depth, false, &mut reads);
+    reads.into_iter().map(|n| n > 0).collect()
+}
+
+/// Whether the new value `x` of an `EXCEPT` update names `@`, which its frame binds
+pub fn names_old_value(x: &Expr) -> bool {
+    let mut reads = [0];
+    count_reads(x, 0, false, &mut reads);
+    reads != [0]
+}
+
 /// Adds to `reads` the reads `e` makes of the parameters of the frame `depth` frames out, two
 /// for each read where `again` (one that may be evaluated more than once)
 fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {

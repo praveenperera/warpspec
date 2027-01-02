@@ -523,6 +523,12 @@ fn dfid_refuses_what_it_cannot_run() {
     };
     usage(&["--dfid", "0"], "2 or more");
     usage(&["--dfid", "3", "--compact", "1024"], "--compact");
+    let (out, v) = dfid(&["tests/specs/Jugs.tla", "--gpu"], 3);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["mode"], "dfid", "{v}");
+    assert_eq!(v["error"]["message"], "--dfid requires a CPU search");
+    assert_eq!(v["error"]["reason"], "unsupported");
+    assert!(v["stats"].is_null(), "{v}");
     usage(&["--dfid=3", "--compact", "1024"], "--compact");
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");
     usage(&["--dfid", "3", "--trace-limit", "100"], "--trace-limit");
@@ -805,7 +811,6 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
                 let storage = Storage {
                     table,
                     slots: matches!(table, Table::Compact(_)).then(|| width.try_into().unwrap()),
-                    frontier: Some(width.try_into().unwrap()),
                     memory,
                     ..Default::default()
                 };
@@ -867,26 +872,19 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             }
         }
         if width == 2 {
-            let one = Some(std::num::NonZeroU64::MIN);
-            for (slots, frontier, limit) in [
-                (one, None, CapacityKind::TableFull),
-                (None, one, CapacityKind::FrontierFull),
-            ] {
-                let storage = Storage {
-                    table: Table::Compact(16.try_into().unwrap()),
-                    slots,
-                    frontier,
-                    ..Default::default()
-                };
-                let stopped = run.search_with(&storage).unwrap();
-                assert!(
-                    matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit })
-                );
-                assert_eq!(
-                    stopped.claim().unverified_totals(),
-                    ClosingTotals::Unavailable
-                );
-            }
+            let storage = Storage {
+                table: Table::Compact(16.try_into().unwrap()),
+                slots: Some(std::num::NonZeroU64::MIN),
+                ..Default::default()
+            };
+            let stopped = run.search_with(&storage).unwrap();
+            assert!(
+                matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit: CapacityKind::TableFull })
+            );
+            assert_eq!(
+                stopped.claim().unverified_totals(),
+                ClosingTotals::Unavailable
+            );
         }
     }
 }

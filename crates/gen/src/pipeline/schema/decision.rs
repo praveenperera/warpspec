@@ -301,7 +301,7 @@ impl StateSchema {
 }
 
 /// Immutable output of the monotone schema and layout pass
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LayoutPlan {
     pub schema: StateSchema,
     pub view: Option<StateSchema>,

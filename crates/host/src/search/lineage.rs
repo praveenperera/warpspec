@@ -1033,6 +1033,7 @@ mod tests {
             nodes: (0..=N).map(|id| (id, 0)).collect(),
             close: N as usize,
             witnesses: vec![],
+            followed: None,
         };
         DEEP_CHAIN_CALLS.with(|c| c.set(0));
         let lasso = lasso_from_lineage::<DeepChain>(&log, &visited, "Live", &cycle).unwrap();

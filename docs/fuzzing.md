@@ -65,7 +65,9 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | `temporal_evaluation`: a constant part of a PROPERTY failed to evaluate as TLC built its tableau, or a temporal PROPERTY's state predicate failed to evaluate on an initial state, and TLC's second pass over Init raised nothing | 75 | `fail` |
 | `invariant_level`: an INVARIANT with primes or temporal operators, refused before any state | 76 | `fail` |
 | `tautology`: PROPERTY temporal formulas that simplify to a tautology, refused before any state | 77 | `fail` |
-| `init_evaluation`: computing the initial states, the cfg's VIEW on one of them, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
+| `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
+| `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
+| `possible_evaluation`: a `_POSSIBLE` predicate failed to evaluate on an initial state | 75 | `fail` |
 | a spec SANY rejects, or a cfg TLC rejects (`error.kind` `spec` or `config`) | 150 or 151 | `fail` |
 | `encoding_overflow`: a successor or invariant value outside the state encoding, a compiled runner encoding-class trap (`capacity`, `outside_universe`, `interval_room`, `recursion_depth`) during forced compiled BFS/DFID search, or a generation stop on an initial value outside the encoding (`initial value N does not fit …`) | 5 | `crash`: never compared |
 | refused: generation error, full table | 1 | `crash`: never compared |

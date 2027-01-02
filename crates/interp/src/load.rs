@@ -43,6 +43,7 @@ mod locals;
 mod locations;
 mod modules;
 mod options;
+mod outputs;
 mod passed_operators;
 mod possible;
 mod program;
@@ -60,11 +61,11 @@ pub use options::{
     AfterAssigned, CycleSearch, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption,
     WorkerChoice,
 };
+pub(crate) use outputs::InputRole;
+pub use outputs::{OutputClash, OutputPath, Outputs, settled};
 pub(crate) use possible::ProgramCheck;
 pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
-pub(crate) use program::{
-    InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
-};
+pub(crate) use program::{InitNode, InitSource, LoadMode, PropPart, SpecConstant, SpecEntry};
 use repeats::{Difference, LoadedNames, Place, Repeat};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
@@ -231,6 +232,8 @@ struct Loader<'a> {
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// The name of the file each of those modules is written in
+    files: HashMap<String, String>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -239,6 +242,16 @@ struct StandardScope {
     /// operators in Java, past a replacement of a standard operator their definitions read,
     /// where the interpreter may evaluate the definition
     library: HashSet<String>,
+    /// The module and name of each operator a local copy of a library module defines beside its
+    /// built-in text, which is the spec's own
+    own: HashSet<(String, String)>,
+}
+
+impl StandardScope {
+    /// Whether the definition `name` of `module` is a library module's
+    fn is_library(&self, module: &str, name: &str) -> bool {
+        self.library.contains(module) && !self.own.iter().any(|(m, own)| m == module && own == name)
+    }
 }
 
 impl<'a> Loader<'a> {
@@ -298,6 +311,7 @@ impl<'a> Loader<'a> {
             replaced_defs: HashMap::new(),
             cfg_overrides,
             parsed: HashMap::new(),
+            files: HashMap::new(),
         };
         let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
             bindings.cfg_use(n)
@@ -513,7 +527,8 @@ impl<'a> Loader<'a> {
     /// Whether definition `id` was written in a standard or library module warpspec bundles,
     /// some of whose operators TLC computes in Java rather than by their definitions
     fn library_def(&self, id: OpId) -> bool {
-        self.standard.library.contains(&self.origins[id.index()].0)
+        let (module, name) = &self.origins[id.index()];
+        self.standard.is_library(module, name)
     }
 
     /// Whether TLC computes definition `id` in Java, so its lookup of the name finds a method
@@ -787,6 +802,7 @@ mod tests {
             &HashSet::new(),
             StandardScope {
                 library: HashSet::new(),
+                own: HashSet::new(),
             },
             Interner::default(),
             crate::IntegerPolicy::Math,
@@ -847,6 +863,7 @@ mod tests {
             &HashSet::new(),
             StandardScope {
                 library: HashSet::from(["PJ".to_string()]),
+                own: HashSet::new(),
             },
             Interner::default(),
             crate::IntegerPolicy::Math,
@@ -972,6 +989,52 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         res
+    }
+
+    /// Startup builds a function before its first reader only where something that runs can tell
+    /// when it was built
+    #[test]
+    fn startup_builds_no_function_that_nothing_reads() {
+        let text = r"---- MODULE M ----
+EXTENDS Naturals, Bags, TLC
+VARIABLE n
+K == {2, 1}
+Kept == [k \in DOMAIN SetToBag(K) |-> k]
+Unread == {[k \in DOMAIN f |-> k] : f \in {<<3>>, <<4>>}}
+Huge == SubBag(SetToBag((1..18) \X (1..20)))
+ReadsKept == {[k \in DOMAIN f |-> k] : f \in {Kept}}
+ReadsUnread == {[k \in DOMAIN f |-> 1] : f \in Unread}
+Named == ToString([k \in DOMAIN <<5, 6>> |-> k])
+Init == n = 0
+Next == n' = (n + 1) % 3
+Inv == Kept[1] = 1 /\ n < 3
+Uses == Unread = {<<1>>}
+====
+";
+        let built = |tag: &str, invariants: &str| -> Vec<String> {
+            let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+            let prog = load_case(tag, &[("M", text)], "M", &cfg).expect("loads");
+            let storage = &prog.plan.startup.storage;
+            [
+                "Kept",
+                "Unread",
+                "Huge",
+                "ReadsKept",
+                "ReadsUnread",
+                "Named",
+            ]
+            .into_iter()
+            .filter(|name| {
+                (prog.hir.ops.iter()).any(|(id, op)| op.name == *name && storage.is_eager(id))
+            })
+            .map(str::to_string)
+            .collect()
+        };
+        assert_eq!(built("build_unread", "Inv"), ["Kept", "ReadsKept", "Named"]);
+        assert_eq!(
+            built("build_read", "Inv Uses"),
+            ["Kept", "Unread", "ReadsKept", "ReadsUnread", "Named"]
+        );
     }
 
     #[test]
@@ -1239,7 +1302,7 @@ mod tests {
         assert!(
             matches!(
                 conform_err,
-                crate::ConformStop::Stop(Stop::Unsupported(ref m)) if m.contains("_POSSIBLE")
+                crate::ConformStop::Stop(Stop::UncountedPossible(crate::Uncounted::Conform))
             ),
             "{conform_err:?}"
         );
@@ -1262,7 +1325,7 @@ mod tests {
         )
         .expect_err("simulate must refuse _POSSIBLE");
         assert!(
-            matches!(sim_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(sim_err, Stop::UncountedPossible(crate::Uncounted::Simulate)),
             "{sim_err:?}"
         );
 
@@ -1273,7 +1336,10 @@ mod tests {
         let cont_err = crate::check(&spec, &cfg, &cont_opts, crate::Limits::default())
             .expect_err("--continue must refuse _POSSIBLE");
         assert!(
-            matches!(cont_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(
+                cont_err,
+                Stop::UncountedPossible(crate::Uncounted::Continue)
+            ),
             "{cont_err:?}"
         );
 

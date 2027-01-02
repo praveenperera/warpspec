@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
-use proc_macro2::TokenStream;
+use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::punctuated::Punctuated;
@@ -353,6 +353,8 @@ pub(super) struct Inventory {
     pub helpers: BTreeMap<TestId, Entry>,
     /// The names of the functions, types, variants, constants and macros outside test code
     pub code: BTreeSet<String>,
+    /// What the command lines accept: the subcommands, options and values `clap` derives
+    pub commands: BTreeSet<String>,
 }
 
 impl Inventory {
@@ -578,6 +580,70 @@ fn code_names(item: &Item) -> Vec<&syn::Ident> {
     }
 }
 
+/// The subcommands, options and values `clap` derives from an item
+fn command_names(item: &Item) -> Vec<String> {
+    let of_fields = |fields: &syn::Fields| -> Vec<String> {
+        let named = |field: &syn::Field| {
+            let name = field.ident.iter().map(ToString::to_string);
+            name.chain(given_names(&field.attrs)).collect::<Vec<_>>()
+        };
+        fields.iter().flat_map(named).collect()
+    };
+    match item {
+        Item::Struct(s) if derives(&s.attrs, &["Parser", "Args"]) => {
+            [given_names(&s.attrs), of_fields(&s.fields)].concat()
+        }
+        Item::Enum(e) if derives(&e.attrs, &["Parser", "Subcommand", "ValueEnum"]) => e
+            .variants
+            .iter()
+            .flat_map(|variant| {
+                let own = vec![variant.ident.to_string()];
+                [own, given_names(&variant.attrs), of_fields(&variant.fields)].concat()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn derives(attrs: &[Attribute], any: &[&str]) -> bool {
+    let derive = attrs.iter().filter(|attr| attr.path().is_ident("derive"));
+    let lists = derive.filter_map(|attr| attr.meta.require_list().ok());
+    lists
+        .filter_map(|list| metas(list).ok())
+        .flatten()
+        .any(|meta| {
+            let last = meta.path().segments.last();
+            last.is_some_and(|last| any.iter().any(|name| last.ident == name))
+        })
+}
+
+/// The names `clap`'s own attributes give, such as `#[arg(long = "old-name")]`
+fn given_names(attrs: &[Attribute]) -> Vec<String> {
+    const CLAP: [&str; 4] = ["arg", "command", "value", "clap"];
+    fn strings(tokens: TokenStream, found: &mut Vec<String>) {
+        for token in tokens {
+            match token {
+                TokenTree::Group(group) => strings(group.stream(), found),
+                TokenTree::Literal(text) => {
+                    found.extend(
+                        syn::parse_str::<syn::LitStr>(&text.to_string()).map(|s| s.value()),
+                    );
+                }
+                TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for attr in attrs {
+        if let Meta::List(list) = &attr.meta
+            && CLAP.iter().any(|name| list.path.is_ident(name))
+        {
+            strings(list.tokens.clone(), &mut found);
+        }
+    }
+    found
+}
+
 fn definitions(items: &[Item], path: &Path, found: &mut Vec<(PathBuf, String, TokenStream)>) {
     for item in items {
         match item {
@@ -787,6 +853,7 @@ impl Walk<'_> {
             if !scope.in_tests {
                 let names = code_names(item).into_iter().map(ToString::to_string);
                 self.inventory.code.extend(names);
+                self.inventory.commands.extend(command_names(item));
             }
             match item {
                 Item::Mod(module) => {

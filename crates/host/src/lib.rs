@@ -889,7 +889,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 4;
+pub const HOST_VERSION: u64 = 5;
 
 /// An invariant raised during a compiled walk. Only replay can establish the error class.
 #[derive(Debug, PartialEq, Eq)]
@@ -930,6 +930,8 @@ pub struct HostExit {
     walk_fault: Option<WalkFault>,
     index: Option<warpspec_abi::wire::VisitedIndex>,
     liveness: Option<warpspec_abi::wire::LivenessStats>,
+    /// The steps taken, where the request asked for the state graph
+    graph: Option<warpspec_abi::wire::graph::GraphLog>,
     /// Search facts admitted by the shared ABI
     claim: warpspec_abi::wire::claim::ExitClaim,
     /// Original register contents
@@ -980,7 +982,6 @@ fn recorded_discoveries(claim: &warpspec_abi::wire::claim::ExitClaim) -> Option<
         SearchExit::Bfs(BfsExit::SafetyTemporalStop(e)) => stopped_path(&e.stop),
         SearchExit::Bfs(BfsExit::Lasso(e)) => rows(&e.history),
         SearchExit::Bfs(BfsExit::LassoStop(e)) => stopped_path(&e.stop),
-        SearchExit::Bfs(BfsExit::Recorded(h)) => rows(h),
         SearchExit::Continue(ContinueExit::Finished {
             counts: FinishedCounts::Recorded(h) | FinishedCounts::Unavailable(h), ..
         }) => rows(h),
@@ -991,7 +992,7 @@ fn recorded_discoveries(claim: &warpspec_abi::wire::claim::ExitClaim) -> Option<
             FatalEvent::SafetyTemporal(e) => rows(&e.history),
             FatalEvent::Lasso(e) => rows(&e.history),
         },
-        SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Paused(_))
+        SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Paused(_) | BfsExit::OrbitsRaised(_))
         | SearchExit::Dfid(DfidExit::Finished { .. })
         | SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Simulate(_) => return None,
     })
@@ -1008,6 +1009,17 @@ impl HostExit {
     pub fn with_liveness(mut self, liveness: Option<warpspec_abi::wire::LivenessStats>) -> Self {
         self.liveness = liveness;
         self
+    }
+
+    /// Attach the steps taken, which only coverage and a state dump read
+    pub fn with_graph(mut self, graph: Option<warpspec_abi::wire::graph::GraphLog>) -> Self {
+        self.graph = graph;
+        self
+    }
+
+    /// Take the steps the search recorded
+    pub fn take_graph(&mut self) -> Option<warpspec_abi::wire::graph::GraphLog> {
+        self.graph.take()
     }
 
     /// What the liveness pass used, when the search recorded a graph for one
@@ -1087,6 +1099,7 @@ impl HostExit {
         Ok(Self {
             index: None,
             liveness: None,
+            graph: None,
             walk_fault: None,
             claim,
             registers,
@@ -1159,6 +1172,7 @@ impl HostExit {
                 SeenStates::Unavailable {} => envelope::SeenStates::Unavailable {},
             },
             arena: self.arena.as_deref(),
+            graph: self.graph.as_ref().map(|g| g.bytes()),
             checkpoint: self.checkpoint.as_ref(),
             walk_fault: self.walk_fault.as_ref().map(|f| envelope::WalkFault {
                 which: &f.which,

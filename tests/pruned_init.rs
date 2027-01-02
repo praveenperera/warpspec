@@ -197,16 +197,10 @@ Inv == x < 4
                 "1",
             ],
         );
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(r["exit_code"], 1, "{r}");
-            assert_eq!(r["error"]["reason"], "unsupported", "{r}");
-            assert!(r["simulation"].is_null(), "{r}");
-        } else {
-            assert_eq!(r["exit_code"], 0, "{r}");
-            assert_eq!(r["simulation"]["init_generated"], 7, "{r}");
-            assert_eq!(r["simulation"]["init"], 5, "{r}");
-            assert_eq!(r["simulation"]["states_generated"], 10, "{r}");
-        }
+        assert_eq!(r["exit_code"], 0, "{r}");
+        assert_eq!(r["simulation"]["init_generated"], 7, "{r}");
+        assert_eq!(r["simulation"]["init"], 5, "{r}");
+        assert_eq!(r["simulation"]["states_generated"], 10, "{r}");
     }
 }
 
@@ -659,7 +653,7 @@ V == <<x, y, {operand}>>
                 assert_eq!(harness::counts(&reference), (20, 23, 12));
             }
             Outcome::InitError => {
-                assert_eq!(reference["error"]["kind"], "init_evaluation");
+                assert_eq!(reference["error"]["kind"], "view_evaluation");
                 assert_eq!(harness::counts(&reference), (0, 1, 1));
                 let trace = reference["trace"].as_array().unwrap();
                 assert_eq!(trace.len(), 1);

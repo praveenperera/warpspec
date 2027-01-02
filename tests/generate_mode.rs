@@ -1779,12 +1779,12 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                         .clone_from(&path.initial.state),
                 }
                 let claim = ExitClaim::new(request, SearchExit::Simulate(walk)).unwrap();
-                ready.accept_walk(
-                    &bound,
-                    &package,
-                    package.lir().unwrap().meta.init_generated,
-                    claim,
-                )
+                let (generated, distinct) = package.lir().unwrap().meta.init_counts();
+                let init = warpspec_interp::InitCount {
+                    generated,
+                    distinct,
+                };
+                ready.accept_walk(&bound, &package, init, claim)
             },
         );
         if matches!(change, Change::None) {

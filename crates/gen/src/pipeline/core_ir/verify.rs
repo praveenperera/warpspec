@@ -1220,6 +1220,11 @@ impl Verifier<'_> {
             }
             Judge::Keep | Judge::Prune => Ok(()),
             Judge::Raise(site) => self.site(*site, r),
+            // it is no constraint's error
+            Judge::Unlisted(site) if r == Region::NextJudge => self.site(*site, Region::NextBody),
+            Judge::Unlisted(_) => Err(CoreVerifyError::Candidate(
+                "an unlisted value outside Next".into(),
+            )),
             Judge::Do(stmts, rest) => {
                 self.stmts(stmts, r)?;
                 self.judge(rest, r)

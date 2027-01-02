@@ -42,6 +42,10 @@ impl Machine<'_> {
             // TLC reads the host once building its tableau, and a read changes nothing a later
             // evaluation sees, so another count of reads gives the same values
             (Reach::Read, Effects::Deferred(Deferral::Liveness)) => {}
+            (
+                Reach::Read | Reach::Registers | Reach::State | Reach::Random,
+                Effects::Deferred(Deferral::Recount),
+            ) => {}
             (_, Effects::Deferred(at)) => return refused(at.site()),
         }
         match reach {

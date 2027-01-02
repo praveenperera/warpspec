@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use color_eyre::eyre::{Result, eyre};
-use crate::generated::{GenSink, OverflowAction, Spec};
+use crate::generated::{BuildOutcome, GenSink, OverflowAction, Spec};
 
 /// How TLC recovers `to` from `from` by its fingerprint, which the sink reads from Next in
 /// the order TLC generates the successors
@@ -226,13 +226,32 @@ fn successor_with<P: Spec>(from: &P::St, fp: P::Fp) -> Option<(u32, P::St)> {
     found
 }
 
+/// Whether a build of `from` fails before one reaches fingerprint `fp`. TLC takes the successors
+/// in this order, so what the failed build stood for may be the step it takes
+fn fails_before<P: Spec>(from: &P::St, fp: P::Fp) -> bool {
+    let mut failed = false;
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    P::ordered_builds(from, &mut |b| match b.outcome {
+        BuildOutcome::Intermediate | BuildOutcome::Pruned { .. } => false,
+        BuildOutcome::Kept => P::fp(b.state) == fp,
+        BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
+            failed = true;
+            true
+        }
+    });
+    crate::rt::mute(was);
+    failed
+}
+
 /// The step of a lasso from the state shown before it, `from`, to graph state `to`, and the
 /// state it shows. Under VIEW the graph has a node per view, standing for every state with
 /// it, so as TLC does the lasso goes from each state shown to the first successor in `to`'s
-/// view, which may not be `to` itself
+/// view, which may not be `to` itself. There is none where an earlier successor leaves the
+/// encoding, as a hidden counter does in the end
 pub(crate) fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
     if P::meta().view {
-        successor_with::<P>(from, P::fp(to))
+        let fp = P::fp(to);
+        successor_with::<P>(from, fp).filter(|_| !fails_before::<P>(from, fp))
     } else {
         slot_between::<P>(from, to).map(|(k, _)| (k, *to))
     }

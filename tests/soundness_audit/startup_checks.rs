@@ -96,8 +96,8 @@ fn a_constant_false_constraint_is_refused_at_startup() {
                             out.status.code(),
                             &v,
                             &format!(
-                                "compact tables, spill budgets and fixed frontiers require a \
-                                 compiled CPU search. Compilation stopped because {NO_ACTIONS}"
+                                "compact tables and spill budgets require a compiled CPU \
+                                 search. Compilation stopped because {NO_ACTIONS}"
                             ),
                             &[],
                         );
@@ -251,7 +251,7 @@ pub(crate) const DEFERRED_ERROR: Answer<'static> = Answer::Error {
 pub(crate) const NO_LAYOUT: &str =
     "unsupported feature: no state the search generates gives variable x a value";
 pub(crate) const JAVA: &str = "a Java method without a proven operand plan";
-pub(crate) const NO_VALUES: Answer<'static> = Answer::ForcedDecline(NO_LAYOUT, &Answer::Ok(0, 0));
+pub(crate) const NO_VALUES: Answer<'static> = Answer::Ok(0, 0);
 
 /// TLC's answer to a check of a model whose one variable is `x` and that prints nothing, as
 /// [`assert_tlc_or_stop`] compares a run with it

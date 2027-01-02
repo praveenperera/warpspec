@@ -10,7 +10,7 @@ use crate::value::{
     self, Atom, Budget, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
 };
 use warpspec_tlc_value::RecordForm;
-use warpspec_tlc_value::order::{self, Order};
+use warpspec_tlc_value::order::{self, Order, Reading};
 
 const TAG_FALSE: u8 = 0;
 const TAG_TRUE: u8 = 1;
@@ -177,7 +177,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
             buf.push(TAG_SEQ);
             buf.push(dom_to_u8(*dom));
             write_compound(buf, xs);
-            for x in xs.iter() {
+            for x in xs.stored() {
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
@@ -185,7 +185,9 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
             buf.push(TAG_REC);
             buf.push(form_to_u8(*form));
             write_compound(buf, fs);
-            for (k, x) in fs.iter() {
+            // the machine that decodes the record holds no other one that shares its names
+            *fresh |= fs.order().shares_names();
+            for (k, x) in fs.stored() {
                 write_atom(buf, k, base_ranked, fresh);
                 encode_value(buf, x, base_ranked, fresh);
             }
@@ -194,10 +196,15 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
             buf.push(TAG_FUN);
             buf.push(dom_to_u8(*dom));
             write_compound(buf, kv);
-            for (k, x) in kv.iter() {
+            for (k, x) in kv.stored() {
                 encode_value(buf, k, base_ranked, fresh);
                 encode_value(buf, x, base_ranked, fresh);
             }
+        }
+        // only the machine that holds the records knows what TLC reads
+        Value::Misread(m) => {
+            *fresh = true;
+            encode_value(buf, m.under(Reading::Own), base_ranked, fresh);
         }
         // Opaque lazy function handles are local to one Machine; mark fresh to fall back
         // to sequential evaluation on the coordinator.
@@ -1234,11 +1241,12 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_filter),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| value_holds_filter(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| value_holds_filter(k) || value_holds_filter(x)),
+        Value::Misread(m) => m.either(value_holds_filter),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().any(value_holds_filter),
+        Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| value_holds_filter(x)),
+        Value::Fun(kv, _) => {
+            (kv.stored().iter()).any(|(k, x)| value_holds_filter(k) || value_holds_filter(x))
+        }
         Value::Lazy(l) => match &**l {
             Lazy::Unreduced(xs, _, origin) => match origin {
                 Origin::Filter(..) => true,
@@ -1597,7 +1605,8 @@ mod tests {
         for op in [
             ArithmeticFault::DivisionByZero,
             ArithmeticFault::InvalidModulo,
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::NegativeExponent,
+            ArithmeticFault::ZeroPower,
         ] {
             let err = TlcError::Arithmetic(op, "failure".into());
             let value = Value::Lazy(LazySet::new(Lazy::FailedFilter(

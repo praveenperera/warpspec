@@ -244,6 +244,27 @@ impl<'p> ActiveCode<'p> {
         self.activity[id.index()]
     }
 
+    /// Whether a check, a finalizer, a substitution or a definition that `shows` picks reads
+    /// each definition, by id. Startup computes a definition none of them reads, and nothing
+    /// else ever sees its value
+    pub(crate) fn read(&self, shows: impl Fn(OpId) -> bool) -> Vec<bool> {
+        let whole: Vec<bool> = (self.activity.iter().enumerate())
+            .map(|(i, activity)| match activity {
+                Activity::Root => true,
+                Activity::Used => shows(OpId::from_index(i)),
+                Activity::Unread => false,
+            })
+            .collect();
+        let bodies =
+            (self.ops.iter().zip(&whole)).filter_map(|(op, whole)| whole.then_some(&op.body));
+        let called = hir::reachable(self.ops, self.checks.iter().copied().chain(bodies), |_| {
+            true
+        });
+        (whole.iter().zip(called))
+            .map(|(whole, called)| *whole || called)
+            .collect()
+    }
+
     /// The checks, then the body of each definition that runs
     pub(crate) fn bodies(&self) -> impl Iterator<Item = &'p Expr> {
         self.readers().map(|(_, body)| body)

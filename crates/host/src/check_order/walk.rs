@@ -111,7 +111,7 @@ fn behavior<P: Spec>(
     let mut cur = P::init()[ordinal as usize];
     let mut path = Path {
         initial: Initial {
-            ordinal,
+            ordinal: u64::from(P::meta().init_replay.place(ordinal as usize)),
             state: cur.as_ref()[..P::words()].to_vec(),
         },
         steps: Vec::new(),

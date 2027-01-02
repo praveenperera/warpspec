@@ -8,7 +8,6 @@ use super::Call;
 use crate::cbor;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Draws, Machine, Register, Shared, Stage};
-use crate::execution::Context;
 use crate::value::{Dom, Value};
 
 impl<'p> Machine<'p> {
@@ -106,7 +105,7 @@ impl<'p> Machine<'p> {
             return Value::fun(Vec::new(), Dom::Listed, budget);
         }
         let workers = self.prog.tlc_workers.max(1);
-        if matches!(&*self.context(), Context::Running) && workers > 1 {
+        if self.context().in_search() && workers > 1 {
             return Err(Fault::unsupported(
                 "_Possible!_Counts during search with multiple workers",
             ));
@@ -172,6 +171,10 @@ impl<'p> Machine<'p> {
                 | Value::Set(_)
                 | Value::Lazy(_)
                 | Value::LazyFun(_) => {}
+                Value::Misread(read) => {
+                    read.look();
+                    return Err(Fault::unsupported(warpspec_tlc_value::order::MISREAD));
+                }
             }
         }
         if totals.is_empty() {

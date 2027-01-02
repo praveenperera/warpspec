@@ -266,7 +266,8 @@ impl Keyed<'_> {
             CacheOutcome::Published
             | CacheOutcome::LostRace
             | CacheOutcome::TooLarge
-            | CacheOutcome::Disabled => false,
+            | CacheOutcome::Disabled
+            | CacheOutcome::NotKept => false,
         };
         Some((artifact, self.image_use(hit)))
     }

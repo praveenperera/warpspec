@@ -16,14 +16,14 @@ use crate::value::{self, Value};
 use crate::check::dfid;
 use crate::check::failure::recovery;
 use crate::check::initial::{InitAtomError, InitialSite};
-use crate::check::judge::{Breach, Checks, InModel, scan_invariants};
+use crate::check::judge::{Breach, Checks, ConstraintError, scan_invariants};
 use crate::check::recovery::render::Head;
 use crate::check::report::{PrintPhase, Trace};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
     CheckError, CheckRaised, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
-    InvariantErrorAt, PropertyKind, StateAttachment, Verdict,
+    InvariantErrorAt, PropertyKind, StateAttachment, StateCheck, Verdict,
 };
 use crate::check::witness::{Evidence, WitnessMismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -79,7 +79,7 @@ fn replayed(raised: CheckRaised, thrown: Option<Thrown>) -> Replayed {
 /// The error that stops the second pass checking an initial state, or that it goes past
 enum Pass2 {
     Unprintable(String),
-    InitError(CheckError, CheckRaised),
+    InitError(StateCheck, CheckError, CheckRaised),
     AtomError {
         atom: String,
         message: CheckError,
@@ -163,13 +163,14 @@ impl SecondPass {
         raised.counts_past()
     }
 
-    /// Raises an error checking whether an initial state is in the model
-    fn init_error(&mut self, m: &Machine<'_>, f: Fault) -> R<bool> {
+    /// Raises the error `check` met deciding whether an initial state is in the model
+    fn init_error(&mut self, m: &Machine<'_>, check: StateCheck, f: Fault) -> R<bool> {
         let Some(raised) = CheckRaised::of(&f) else {
             return Err(f);
         };
         let raised = self.replayed(m, raised);
-        Ok(self.raise(raised, Pass2::InitError(CheckError::raised(f)?, raised)))
+        let stop = Pass2::InitError(check, CheckError::raised(f)?, raised);
+        Ok(self.raise(raised, stop))
     }
 
     /// Stops the pass at the initial state `t`, which fails `check`
@@ -185,7 +186,7 @@ impl SecondPass {
             return Ok(());
         };
         let (replayed_site, replayed_fault) = match stop {
-            Pass2::InitError(message, _) => (InitialSite::Admission, message),
+            Pass2::InitError(check, message, _) => (InitialSite::Admission(*check), message),
             Pass2::InvError { k, message, .. } => (InitialSite::Invariant(*k), message),
             Pass2::InitPropError { k, message, .. } => (InitialSite::Property(*k), message),
             Pass2::Unprintable(_) | Pass2::AtomError { .. } => {
@@ -217,7 +218,7 @@ impl SecondPass {
         let fault = match &self.stop {
             None => return Ok(()),
             Some(
-                Pass2::InitError(message, _)
+                Pass2::InitError(_, message, _)
                 | Pass2::InvError { message, .. }
                 | Pass2::InitPropError { message, .. },
             ) => message,
@@ -256,7 +257,7 @@ impl SecondPass {
         self.past = None;
         match self.stop.as_mut() {
             Some(
-                Pass2::InitError(_, raised)
+                Pass2::InitError(_, _, raised)
                 | Pass2::AtomError { raised, .. }
                 | Pass2::InvError { raised, .. }
                 | Pass2::InitPropError { raised, .. },
@@ -281,10 +282,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if cont.shows_diagnostics() {
                 let trace =
                     self.render(&[(t.clone(), None, pruned, None)], Head::Violated(name))?;
-                self.cont
-                    .as_mut()
-                    .expect("continued replay")
-                    .diagnostic(name.to_owned(), trace);
+                let display = self.show_initial_again(t)?;
+                self.cont.as_mut().expect("continued replay").diagnostic(
+                    name.to_owned(),
+                    trace,
+                    display,
+                );
             }
             Ok(true)
         })
@@ -300,6 +303,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let batch = self.deepens();
         let prior_level = level.len() as u64;
         let m = self.m;
+        if let Some(g) = &mut self.graph {
+            g.init_stopped(self.stats.generated);
+        }
         let mut pass = SecondPass::new(batch, m.output.prints.len());
         m.start_diagnostic(DiagnosticPass::Init);
         let res = self.run_second_pass(&mut pass, &cause, level)?;
@@ -382,13 +388,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if pass.batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(Stage::Init);
-            let built = enumerate_init(
-                m,
-                init,
-                &mut next,
-                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
-                None,
-            );
+            let mut collect = |vars: &[Option<Value>], act: &_| {
+                m.output.regenerated.initial();
+                all.collect(m, vars, act)
+            };
+            let mut sink = Sink::Batch(&mut collect);
+            let built = m
+                .output
+                .regenerated
+                .of_init(true, || enumerate_init(m, init, &mut next, &mut sink, None));
             m.enter_stage(Stage::Search);
             if let Err(f) = built {
                 return Ok(Err(f));
@@ -408,7 +416,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 |t: Succ<'_>, _: &Act, _: &Known| self.second_pass_state(pass, cause, t, level);
             let mut sink = Sink::new(&mut emit);
             m.enter_stage(Stage::Init);
-            let out = enumerate_init(m, init, &mut next, &mut sink, None);
+            let out = m
+                .output
+                .regenerated
+                .of_init(true, || enumerate_init(m, init, &mut next, &mut sink, None));
             m.enter_stage(Stage::Search);
             Ok(out)
         }
@@ -422,6 +433,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: Succ<'_>,
         level: &mut BudgetedVec<u32>,
     ) -> R<bool> {
+        if !pass.batch {
+            self.m.output.regenerated.initial();
+        }
         if let Some(n) = &mut pass.past {
             if pass.batch {
                 return Ok(false);
@@ -468,13 +482,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: &List<Value>,
         level: &mut BudgetedVec<u32>,
     ) -> R<bool> {
-        let kept = match self.in_model(None, St::Full(t), 1, &Known::NONE) {
-            Ok(InModel::Kept) => true,
-            Ok(InModel::Pruned) => false,
-            Ok(InModel::NotBoolean(_, why)) => {
-                return Ok(pass.stop_at(Pass2::InitError(why, CheckRaised::NotBoolean)));
+        let constrained =
+            (self.m).state_constraints_hold(St::Full(t), 1, &Known::NONE, self.checks);
+        let kept = match constrained {
+            Ok(kept) => kept,
+            Err(error) => {
+                let check = self.prog.written_constraints.checks(error.place());
+                return match error {
+                    ConstraintError::NotBoolean(_, why) => {
+                        let raised = CheckRaised::NotBoolean;
+                        Ok(pass.stop_at(Pass2::InitError(check, why, raised)))
+                    }
+                    ConstraintError::Raised(_, f) => pass.init_error(self.m, check, f),
+                };
             }
-            Err(f) => return pass.init_error(self.m, f),
         };
         if kept {
             for v in t.iter() {
@@ -497,10 +518,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         && self.m.unlisted_variable(t, &f)
                     {
                         let raised = CheckRaised::Sourced;
-                        let stop = Pass2::InitError(CheckError::raised(f)?, raised);
+                        let check = self.identity();
+                        let stop = Pass2::InitError(check, CheckError::raised(f)?, raised);
                         return Ok(pass.raise(raised, stop));
                     }
-                    return pass.init_error(self.m, f);
+                    return pass.init_error(self.m, self.identity(), f);
                 }
             };
             self.room(Some(level))?;
@@ -512,25 +534,25 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             if let Admitted::New(id) = admitted {
                 level.push_within_capacity(id);
-                if let Some(g) = &mut self.live {
-                    let _level = self.m.at_level(1);
-                    let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    if let Some((atom, error)) = failed {
-                        let message = CheckError::raised(error.fault().clone())?;
-                        let raised =
-                            CheckRaised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
-                        // an error of unknown source keeps its kind, whose totals are then unknown
-                        let raised = match replayed(raised, self.m.thrown()) {
-                            Replayed::Known(placed) => placed,
-                            Replayed::UnknownSource => raised,
-                        };
-                        let stop = Pass2::AtomError {
-                            atom,
-                            message,
-                            raised,
-                        };
-                        return Ok(pass.raise(raised, stop));
-                    }
+                if let Some(g) = &mut self.graph {
+                    let state = &self.nodes[id as usize].state;
+                    g.initial(self.m, state, pass.generated, level.len() as u64)?;
+                }
+                if let Some((atom, error)) = self.liveness_init(id)? {
+                    let message = CheckError::raised(error.fault().clone())?;
+                    let raised =
+                        CheckRaised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
+                    // an error of unknown source keeps its kind, whose totals are then unknown
+                    let raised = match replayed(raised, self.m.thrown()) {
+                        Replayed::Known(placed) => placed,
+                        Replayed::UnknownSource => raised,
+                    };
+                    let stop = Pass2::AtomError {
+                        atom,
+                        message,
+                        raised,
+                    };
+                    return Ok(pass.raise(raised, stop));
                 }
             }
         }
@@ -602,9 +624,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.stats.queue(0);
         let totals = InitTotals::SoFar;
         let verdict = match site {
-            InitialSite::Admission => Verdict::InitError {
+            InitialSite::Admission(check) => Verdict::InitError {
                 message: fault,
-                at: InitStep::State(totals),
+                at: InitStep::State(check, totals),
             },
             InitialSite::Invariant(k) => Verdict::InvariantError {
                 invariant: self.props.invariants[k].name.clone(),
@@ -723,9 +745,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message: CheckError::Unprintable(message),
                 at: InitStep::Unprintable,
             },
-            Pass2::InitError(message, r) => Verdict::InitError {
+            Pass2::InitError(check, message, r) => Verdict::InitError {
                 message,
-                at: InitStep::State(r.totals(generated, all)),
+                at: InitStep::State(check, r.totals(generated, all)),
             },
             Pass2::AtomError {
                 atom,

@@ -65,30 +65,24 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 76,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": "Inv"
+      "walks": [
+        {
+          "exit": 76,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
           }
         },
-        "trace": [
-          {
-            "x": "0"
-          },
-          {
-            "x": "2"
-          },
-          {
-            "x": "3"
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -302,61 +296,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {
