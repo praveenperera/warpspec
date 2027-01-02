@@ -2,7 +2,7 @@ WORKING
 
 # ENABLED inside a parameterized instance
 
-The selected audit modules (49, 887 tests) are running on a four-core VM and will take a while longer.
+The selected audit modules (49, 887 tests) and root suites are running on a four-core VM. No open failure.
 
 Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a0d`, parent `7e32ce3`). The full test run on that commit is in progress; results are added at the end.
 
