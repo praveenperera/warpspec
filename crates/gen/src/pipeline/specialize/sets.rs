@@ -706,6 +706,11 @@ impl<'a> Spec<'a> {
                 frames: env,
                 class,
             } => {
+                if class.reduces() != Some(true)
+                    && let Some(chosen) = self.chosen_form(expr, &env, st)?
+                {
+                    return Ok(chosen);
+                }
                 let val = self.value(expr, &env, st)?;
                 if class.reduces() != Some(true) {
                     // a proven non-set cannot be a lazy TLC set, so let membership raise
@@ -724,6 +729,35 @@ impl<'a> Spec<'a> {
                 })
             }
         }
+    }
+
+    /// The set an `IF` chooses, each branch in its own form, none where a branch has to run to
+    /// tell it
+    fn chosen_form(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<SetVal<'a>>> {
+        let ExprKind::If(test, yes, no) = &e.kind else {
+            return Ok(None);
+        };
+        if self.facts.effects.at(e.id()).any() {
+            return Ok(None);
+        }
+        let forms = self.probe(|s| {
+            let sites = s.b.sites().len();
+            let mut forms = Vec::with_capacity(2);
+            for set in [yes, no] {
+                match s.set_val(set, env, st) {
+                    Ok(form) => forms.push(form),
+                    Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(Trial::Proof(None)),
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                }
+            }
+            let quiet = s.b.top_stmts().is_empty() && s.b.sites().len() == sites;
+            Ok(Trial::Proof(quiet.then_some(forms)))
+        })?;
+        let Some([yes, no]) = forms.and_then(|forms| <[_; 2]>::try_from(forms).ok()) else {
+            return Ok(None);
+        };
+        let test = self.truth(test, env, st, "an IF condition")?;
+        Ok(Some(SetVal::either(test, || yes, || no)))
     }
 
     /// The sets of a union TLC keeps lazily, `parts` their forms, in the order it tests them in

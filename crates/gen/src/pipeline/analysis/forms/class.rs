@@ -307,7 +307,10 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             // UNION is computed at once only over an enumeration of enumerations
             B::BigUnion => match args {
-                [x] if self.enumerates_sets(x, frames, next) => SetClass::Enumerated.into(),
+                [x] if self.enumerates_sets(x, frames, next) => ValueClass {
+                    class: SetClass::Enumerated,
+                    basis: self.union_basis(x, frames, next),
+                },
                 [x] if self.keeps_union(x, frames, next) => lazy(LazyForm::BigUnion),
                 _ => held(),
             },
@@ -751,6 +754,20 @@ impl<'a, 'v> Forms<'a, 'v> {
                 self.class(body, &inner, next) == SetClass::Enumerated
             }
             _ => self.settled_as(Asked::EnumSets, e, frames, next),
+        }
+    }
+
+    /// What the class of `UNION e` rests on, where `e` enumerates sets TLC enumerates
+    fn union_basis<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> Basis {
+        let Some(next) = self.next(depth) else {
+            return Basis::IfSet;
+        };
+        if let Some((e, frames)) = self.follow(e, frames) {
+            return self.union_basis(e, &frames, next);
+        }
+        match &e.kind {
+            ExprKind::SetEnum(xs) if self.may_keep_union(xs, frames, next) => Basis::IfSet,
+            _ => Basis::Set,
         }
     }
 

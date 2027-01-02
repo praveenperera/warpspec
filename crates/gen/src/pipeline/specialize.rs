@@ -360,6 +360,8 @@ pub(crate) struct Spec<'a> {
     models: Option<CanonValue>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// Whether TLC may not have listed the set a member is being tested against
+    doubted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -435,6 +437,7 @@ impl<'a> Spec<'a> {
             loops: 0,
             depth: 0,
             unlisted: false,
+            doubted: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,

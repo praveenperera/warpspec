@@ -808,3 +808,64 @@ fn a_product_asks_each_factor_whether_it_is_empty_first() {
     let inv = r"(SUBSET V) \X (IF x = 0 THEN {} ELSE {1}) = {}";
     check_model_value("PowersetListedLater", inv, "TRUE", want);
 }
+
+/// A set TLC lists is tested as it is, whatever order the members on the left come in, and the
+/// empty set refuses no kind of member
+#[test]
+fn a_subset_test_against_a_listed_set_does_not_doubt_it() {
+    check_formulas(
+        &[
+            ("OutsideEmpty", r"~(({1,2} \X {1,2}) \subseteq {})"),
+            (
+                "OutsideEmptyCap",
+                r"~(({1,2} \X {1,2}) \subseteq ({a,1} \cap {}))",
+            ),
+        ],
+        &[("PowersetAgainstInteger", r"(SUBSET {1,2}) \subseteq {1}")],
+    );
+}
+
+/// An `IF` between two sets TLC holds in different forms tests a member as the form it chose does
+#[test]
+fn a_member_is_tested_in_the_form_an_if_chose() {
+    check_formulas(
+        &[
+            (
+                "FunctionSets",
+                r"b \notin (IF x = 0 THEN [{a,b} -> {1}] ELSE [V -> BOOLEAN])",
+            ),
+            (
+                "FunctionSetOrUnion",
+                r"~({1,2} \subseteq (IF x = 9 THEN [(1..3) -> BOOLEAN] ELSE ({a,1} \cup W)))",
+            ),
+            ("FoundFirst", r"2 \in (IF x = 9 THEN 1..3 ELSE {2} \cup V)"),
+        ],
+        &[
+            ("AskedLast", r"1 \in (IF x = 9 THEN 1..3 ELSE {2} \cup V)"),
+            ("OneNoSet", r"1 \in (IF x < 9 THEN V ELSE {2} \cup V)"),
+        ],
+    );
+}
+
+/// `DOMAIN` of a function constructor is the set it is written over, so TLC's error for a
+/// `UNION` with a member that is no set comes only once it lists or asks that domain
+#[test]
+fn the_domain_over_a_union_with_no_set_fails_once_asked() {
+    check_formulas(
+        &[(
+            "DomainKept",
+            r"Len(<<DOMAIN [e \in (UNION {S,V}) |-> 1]>>) = 1",
+        )],
+        &[
+            ("DomainMember", r"a \in DOMAIN [e \in (UNION {S,V}) |-> 1]"),
+            (
+                "DomainQuantified",
+                r"\A e \in DOMAIN [e \in (UNION {S,V}) |-> 1] : TRUE",
+            ),
+            (
+                "DomainChosen",
+                r"(CHOOSE e \in DOMAIN [e \in (UNION {S,V}) |-> 1] : TRUE) # 1",
+            ),
+        ],
+    );
+}

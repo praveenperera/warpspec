@@ -504,8 +504,16 @@ impl<'a> Spec<'a> {
         self.charge(1)?;
         match s {
             SetVal::Value(set) => {
-                if self.unlisted {
+                if self.doubted {
                     self.tested(&x, set, id)?;
+                } else if let CoreVal::Static(set) = set
+                    && members(set).is_some_and(|xs| xs.is_empty())
+                {
+                    return Ok(self.bool(false));
+                } else {
+                    let unlisted = self.unlisted;
+                    let member = sorts::elem(&sorts::of(set));
+                    self.compared(&sorts::of(&x), &member, id, |_| unlisted)?;
                 }
                 self.contains(x, set.clone(), id)
             }
@@ -514,7 +522,8 @@ impl<'a> Spec<'a> {
                 "membership in a set whose lazy TLC form the syntax does not tell".into(),
             ),
             SetVal::Doubtful(set) => {
-                let outer = std::mem::replace(&mut self.unlisted, true);
+                let unlisted = std::mem::replace(&mut self.unlisted, true);
+                let doubted = std::mem::replace(&mut self.doubted, true);
                 let r = match &**set {
                     // UnionValue.member tests the sets in the order TLC lists them
                     SetVal::Union(parts) => self.scanned(parts.len(), true, id, |s, i| {
@@ -527,7 +536,7 @@ impl<'a> Spec<'a> {
                         })
                     }
                 };
-                self.unlisted = outer;
+                (self.unlisted, self.doubted) = (unlisted, doubted);
                 r
             }
             SetVal::Sourced(inner) => self.raising(self.raising.source_demoted(), |s| {
