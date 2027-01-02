@@ -223,6 +223,17 @@ fn both(model: &str, search: Search) -> ExitClaim {
     claimed(model, search, false)
 }
 
+/// The encoded exit `bytes` without the one part that differs between two runs of a search: how
+/// long it took, which every claim of a search has
+fn untimed(bytes: &[u8]) -> String {
+    const FIELD: &str = r#"\"nanoseconds\":"#;
+    let text = std::str::from_utf8(bytes).unwrap();
+    let (before, after) = text.split_once(FIELD).expect("the time of the search");
+    let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    assert!(rest.len() < after.len() && !rest.contains(FIELD));
+    format!("{before}{FIELD}{rest}")
+}
+
 /// The claim the library and the runner binary both give for `model`, with temporal checks where
 /// `liveness` says it has some
 fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
@@ -248,7 +259,7 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
         .unwrap();
     assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
     assert!(child.stderr.is_empty());
-    assert_eq!(child.stdout, bytes);
+    assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
     assert_eq!(envelope.as_object().unwrap().len(), 9);
@@ -311,7 +322,7 @@ fn a_named_installed_model_only_answers_its_own_requests() {
         &Default::default(),
     )
     .unwrap();
-    assert_eq!(child.stdout, bytes);
+    assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
