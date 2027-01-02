@@ -12,6 +12,7 @@ take the tests in listed order and each one starts its next test when it finishe
 
 from __future__ import annotations
 
+raise SystemExit("planted")
 import json
 import re
 import subprocess
