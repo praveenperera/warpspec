@@ -309,7 +309,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             self.past_slots = true;
         }
         let id = node_id(index)?;
-        self.stats.admit(self.m, self.checks, node.level)?;
+        let traced = self.searched.is_none().then_some(node.level);
+        self.stats.admit(self.m, self.checks, traced)?;
         self.nodes.push_within_capacity(node);
         Ok(id)
     }
@@ -383,12 +384,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     }
 
     /// The depth TLC reports: 0 when nothing was generated, else the level of the last state
-    /// kept, the deepest in a breadth-first search, and at least 1
+    /// kept, the deepest in a breadth-first search, and at least 1. What only the replay of
+    /// a failing step kept is left out
     pub(super) fn depth(&self) -> u64 {
         if self.stats.generated == 0 {
             return 0;
         }
-        self.nodes.last().map_or(1, |n| n.level.max(1))
+        let searched = self.searched.unwrap_or(self.nodes.len());
+        let last = self.nodes[..searched].last();
+        last.map_or(1, |n| n.level.max(1))
     }
 }
 

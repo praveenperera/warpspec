@@ -59,6 +59,9 @@ pub(super) struct Search<'m, 'p, E> {
     /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
     /// TLC does to the level's end before it stops with `table full`
     pub(super) past_slots: bool,
+    /// How many states the search had kept when it expanded a failing step again. TLC does that
+    /// with a worker of its own, whose states its trace, and so the depth, leaves out
+    pub(super) searched: Option<usize>,
     /// States kept since the memory the process holds was last read
     pub(super) since_measured: u32,
     /// The successor the search could take no fingerprint of, where it stops
@@ -286,6 +289,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         limit: None,
         full: false,
         past_slots: false,
+        searched: None,
         since_measured: 0,
         unprinted: None,
         live,

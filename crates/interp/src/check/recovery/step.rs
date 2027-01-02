@@ -59,6 +59,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         else {
             return Ok((stack, None));
         };
+        self.searched.get_or_insert(self.nodes.len());
         let (met, caught) =
             self.replay_actions(i, s, depth, buf, failure, ReplayCounts::Included)?;
         // only invariant errors carry a separate diagnostic exit in the report

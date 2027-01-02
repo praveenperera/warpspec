@@ -88,6 +88,7 @@ pub(super) fn unreduced_liveness<'p>(
         limit: None,
         full: false,
         past_slots: false,
+        searched: None,
         since_measured: 0,
         unprinted: None,
         live: Some(Recorder::new(plan, Nodes::States, &exec)),

@@ -38,7 +38,13 @@ impl std::ops::Deref for SearchTotals {
 }
 
 impl SearchTotals {
-    pub(in crate::check) fn admit(&mut self, m: &Machine<'_>, checks: Checks, level: u64) -> R<()> {
+    /// Counts a distinct state, kept at level `traced` of the trace, none where it is in no trace
+    pub(in crate::check) fn admit(
+        &mut self,
+        m: &Machine<'_>,
+        checks: Checks,
+        traced: Option<u64>,
+    ) -> R<()> {
         self.0.distinct = self
             .0
             .distinct
@@ -46,9 +52,13 @@ impl SearchTotals {
             .ok_or_else(|| Fault::unsupported("distinct state count overflow"))?;
         if checks == Checks::All {
             m.search.distinct.set(Some(self.0.distinct));
-            m.search
-                .diameter
-                .set(Some(m.search.diameter.get().unwrap_or(1).max(level)));
+            m.search.diameter.set(Some(
+                m.search
+                    .diameter
+                    .get()
+                    .unwrap_or(1)
+                    .max(traced.unwrap_or(1)),
+            ));
         }
         Ok(())
     }
