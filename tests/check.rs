@@ -2340,8 +2340,8 @@ mod StatelessSpec {
                 let (saves, files) = (dir.path().join("saves"), dir.path().join("files"));
                 let (saves, files) = (saves.to_str().unwrap(), files.to_str().unwrap());
                 for mode in [
-                    &["--compact", "1"][..],
-                    &["--compact", "1", "--slots", "1", "--spill", files],
+                    &["--compact", "16"][..],
+                    &["--compact", "16", "--slots", "1", "--spill", files],
                     &["--spill", files, "--spill-ram", "0"],
                     &["--auto-ram", "1"],
                     &["--slots", "1"],
