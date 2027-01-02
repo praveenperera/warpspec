@@ -271,7 +271,15 @@ fn a_plain_check_has_no_simulator_statistics() {
 
 /// Where a model reads the field, its definitions, the cfg lines for it, TLC's exit code and
 /// its generated and distinct states
-const READS: [(&str, &str, &str, i32, Option<(u64, u64)>); 6] = [
+type Read = (
+    &'static str,
+    &'static str,
+    &'static str,
+    i32,
+    Option<(u64, u64)>,
+);
+
+const READS: [Read; 6] = [
     ("an ASSUME", "ASSUME F", "", 10, None),
     (
         "Init",

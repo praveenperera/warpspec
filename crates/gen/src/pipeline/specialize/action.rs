@@ -1517,7 +1517,12 @@ impl<'a> Spec<'a> {
         };
         let judge = match &end {
             Judge::Unlisted(_) => self.checks_read_no_unlisted(&candidate),
-            _ => Ok(()),
+            Judge::Constraint { .. }
+            | Judge::Keep
+            | Judge::Prune
+            | Judge::Raise(_)
+            | Judge::Do(..)
+            | Judge::If { .. } => Ok(()),
         }
         .and_then(|()| self.judge(&cs, &candidate, &end));
         self.phase = before;

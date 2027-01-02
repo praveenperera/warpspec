@@ -8,8 +8,6 @@
 //! ([`Judge::Unlisted`](crate::pipeline::core_ir::Judge::Unlisted)). A path that reads the
 //! variable declines, and an `ENABLED`, which fingerprints nothing, finds its witness
 
-#![deny(clippy::wildcard_enum_match_arm)]
-
 use std::rc::Rc;
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, VarId};
@@ -40,6 +38,9 @@ enum Place {
     /// It is a part of the value
     Part,
 }
+
+/// What to do with the form an expression names, in the environment it is written in
+type Visit<'f, 'a, T> = &'f mut dyn FnMut(&mut Spec<'a>, &'a Expr, &Env<'a>) -> R<Option<T>>;
 
 impl<'a> Spec<'a> {
     /// What TLC fails to list in the value of `rhs`, which a path that takes some arm of an
@@ -112,7 +113,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        f: &mut dyn FnMut(&mut Self, &'a Expr, &Env<'a>) -> R<Option<T>>,
+        f: Visit<'_, 'a, T>,
     ) -> R<Option<T>> {
         let (callee, args) = match &e.kind {
             ExprKind::Label(x) => return self.form_of(x, env, st, f),
