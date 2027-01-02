@@ -335,8 +335,9 @@ impl<'a> Spec<'a> {
             },
             Mode::Candidate | Mode::State => LevelOf::Checked,
             Mode::Post if self.phase == EffectPhase::Step => LevelOf::Checked,
-            // TLC gives an initial state no level until it is made
-            Mode::Init => return self.int(0),
+            // `EvalControl.Init` reads 0, and the `Clear` a module's Java calls an operator under
+            // reads the initial state's own level
+            Mode::Init => return self.int(usize::from(self.in_method)),
             Mode::View
             | Mode::Atom
             | Mode::Edge
