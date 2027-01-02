@@ -134,6 +134,27 @@ pub(super) const ENTRIES: &[Entry] = &[
             ways: &[Way::Plain, Way::Table, Way::Fp128],
         },
     },
+    Entry {
+        case: "ActionConstraintIntOverflow",
+        ground: Ground::IntegerPolicy {
+            stops: &[Way::Plain, Way::Table, Way::Fp128],
+            passes: &[],
+        },
+    },
+    Entry {
+        case: "ConstraintIntOverflow",
+        ground: Ground::IntegerPolicy {
+            stops: &[Way::Plain, Way::Table, Way::Fp128],
+            passes: &[],
+        },
+    },
+    Entry {
+        case: "F22",
+        ground: Ground::IntegerPolicy {
+            stops: EVERY_WAY,
+            passes: &[Way::Dfid, Way::Simulate, Way::Generate],
+        },
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +175,13 @@ pub(super) enum Ground {
     InitErrorTotals { ways: &'static [Way] },
     /// TLC's answer, which the baseline gave too, is a documented bug's. Covers every engine
     TlcBug { bug: TlcBug, ways: &'static [Way] },
+    /// TLC and the baseline gave an error at the end of 32 bits, where the build goes on to the
+    /// end of 64. Covers every engine. The ways of `passes` end at their own bound before that,
+    /// and may find no violation
+    IntegerPolicy {
+        stops: &'static [Way],
+        passes: &'static [Way],
+    },
 }
 
 /// An edit of the module's text that changes TLC's exit code and not what the model means
@@ -175,6 +203,7 @@ impl Entry {
             Ground::InitErrorTotals { ways } | Ground::TlcBug { ways, .. } => {
                 ways.contains(&mode.way())
             }
+            Ground::IntegerPolicy { stops, .. } => stops.contains(&mode.way()),
         };
         covered && case.to_string() == self.case
     }
@@ -187,7 +216,19 @@ impl Entry {
                     && jit.contains(&mode.way())
                     && case.to_string() == self.case
             }
-            Ground::InitErrorTotals { .. } | Ground::TlcBug { .. } => false,
+            Ground::InitErrorTotals { .. }
+            | Ground::TlcBug { .. }
+            | Ground::IntegerPolicy { .. } => false,
+        }
+    }
+
+    /// Whether a run may end at its own bound without a violation, where TLC gave an error
+    pub fn may_pass(&self, mode: Mode) -> bool {
+        match self.ground {
+            Ground::IntegerPolicy { passes, .. } => passes.contains(&mode.way()),
+            Ground::JavaStringOrder { .. }
+            | Ground::InitErrorTotals { .. }
+            | Ground::TlcBug { .. } => false,
         }
     }
 }
@@ -205,6 +246,10 @@ impl Ground {
                 "docs/tlc-compatibility.md",
                 "Stop without an answer because",
             ),
+            Self::IntegerPolicy { .. } => (
+                "docs/tlc-compatibility.md",
+                "A result outside this range stops the check without an answer",
+            ),
         }
     }
 }
@@ -215,6 +260,7 @@ impl fmt::Display for Ground {
             Self::JavaStringOrder { .. } => f.write_str("the order of Java's strings"),
             Self::InitErrorTotals { .. } => f.write_str("totals after an initial state's error"),
             Self::TlcBug { bug, .. } => write!(f, "TLC's {bug} bug"),
+            Self::IntegerPolicy { .. } => f.write_str("the integer policy"),
         }
     }
 }

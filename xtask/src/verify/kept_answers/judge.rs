@@ -393,7 +393,7 @@ impl fmt::Display for Excused {
             }
             Excuse::Allowed(ground) => {
                 let (document, _) = ground.rule();
-                write!(f, "an allowed stop ({ground}; {document})")
+                write!(f, "allowed ({ground}; {document})")
             }
         }
     }
@@ -744,7 +744,16 @@ fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, reviewed: Reviewe
     let Some(entry) = entries.iter().find(|e| e.covers(&row.case.id, mode)) else {
         return found;
     };
+    let past_32_bits = matches!(entry.ground, Ground::IntegerPolicy { .. });
     match found {
+        Finding::Kept if past_32_bits && matches!(row.was.get(mode), Was::Stopped { .. }) => found,
+        Finding::Lost(Loss::NotTheBaselines(_))
+            if entry.may_pass(mode)
+                && run.found_nothing()
+                && holds(entry.ground, row, runs, mode, reviewed.differences) =>
+        {
+            Finding::Excused(Excuse::Allowed(entry.ground))
+        }
         Finding::Kept | Finding::Excused(Excuse::Listed(_)) => Finding::Lost(Loss::StaleEntry),
         Finding::Lost(Loss::Stopped { .. }) | Finding::Excused(_) => {
             if holds(entry.ground, row, runs, mode, reviewed.differences) {
@@ -778,6 +787,9 @@ fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode, differences: &Diffe
             Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => false,
         },
         Ground::TlcBug { bug, .. } => row.case.tlc_bug(mode.search()) == Some(bug),
+        Ground::IntegerPolicy { .. } => {
+            tlc.ended_at_32_bits() && matches!(row.was.get(mode), Was::Answered { .. })
+        }
     }
 }
 

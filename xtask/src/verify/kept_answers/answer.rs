@@ -268,6 +268,18 @@ pub(super) enum Run {
     NoReport { detail: String },
 }
 
+impl Run {
+    /// Whether the run ended without a violation or an error
+    pub fn found_nothing(&self) -> bool {
+        match self {
+            Self::Answered { answer, .. } => {
+                answer.exit == VerdictExit::PASSED && answer.failure.is_none()
+            }
+            Self::Stopped { .. } | Self::CutOff(_) | Self::NoReport { .. } => false,
+        }
+    }
+}
+
 /// What ended a run that had not finished, so that it shows nothing about the model
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

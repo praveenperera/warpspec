@@ -957,6 +957,66 @@ fn a_totals_entry_holds_only_where_the_baselines_totals_were_wrong() {
 }
 
 #[test]
+fn an_integer_policy_entry_allows_a_stop_and_a_bounded_pass_and_nothing_else() {
+    let entry = Entry {
+        case: "Case",
+        ground: Ground::IntegerPolicy {
+            stops: &[Way::Dfid],
+            passes: &[Way::Dfid],
+        },
+    };
+    let mode = Mode::JitDfid;
+    let end_of = |message: &str| {
+        let mut record = record();
+        let row = case(&mut record);
+        row.tlc.deepening = Tlc::NoAnswer {
+            exit: 255,
+            message: message.to_owned(),
+        };
+        *row.was.get_mut(mode) = was(answer());
+        record
+    };
+    let found = |record: &Record, run: Run, entry: Entry| -> Vec<Failure> {
+        let judged = judgement_with(record, &kept_but(record, mode, run), &[entry]);
+        (judged.failures.into_iter())
+            .filter(|f| matches!(f, Failure::Mode { mode: of, .. } if *of == mode))
+            .collect()
+    };
+    let record = end_of("Overflow when computing 2147483647+1");
+    let mut pass = answer();
+    for (part, empty) in [
+        ("exit", 0.into()),
+        ("failure", serde_json::Value::Null),
+        ("trace", serde_json::json!([])),
+        ("back_to", serde_json::Value::Null),
+    ] {
+        pass[part] = empty;
+    }
+    assert_eq!(found(&record, stop(), entry), []);
+    assert_eq!(found(&record, gave(pass.clone()), entry), []);
+
+    let no_pass = Entry {
+        ground: Ground::IntegerPolicy {
+            stops: &[Way::Dfid],
+            passes: &[],
+        },
+        ..entry
+    };
+    assert_ne!(found(&record, gave(pass), no_pass), []);
+    let mut other = answer();
+    other["exit"] = 13.into();
+    assert_ne!(found(&record, gave(other), entry), []);
+    assert_eq!(
+        found(&record, gave(answer()), entry),
+        [lost(mode, Loss::StaleEntry)]
+    );
+    assert_eq!(
+        found(&end_of("a crash"), stop(), entry),
+        [lost(mode, Loss::GroundFails(entry.ground))]
+    );
+}
+
+#[test]
 fn every_entry_names_a_case_its_flip_and_a_documented_rule() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let panel = Panel::load(root).unwrap();

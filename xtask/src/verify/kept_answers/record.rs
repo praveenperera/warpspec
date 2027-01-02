@@ -365,6 +365,16 @@ pub(super) enum Tlc {
     NotCaptured(Limit),
 }
 
+impl Tlc {
+    /// Whether an integer left TLC's 32 bits, which the default check has no such limit for
+    pub fn ended_at_32_bits(&self) -> bool {
+        match self {
+            Self::NoAnswer { message, .. } => message.starts_with("Overflow when computing"),
+            Self::Answered(_) | Self::Walks(_) | Self::NotCaptured(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for Tlc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
