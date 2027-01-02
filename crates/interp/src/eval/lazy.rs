@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
-use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::{RuntimeClass, SetSource};
 
-use crate::diagnostic::{ValueSource, is_scalar};
+use crate::diagnostic::{ValueSource, is_scalar, members_hold_no_source};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
@@ -16,6 +16,7 @@ use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
+use crate::eval::made::Made;
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
@@ -77,6 +78,13 @@ pub(super) enum Callable<'p> {
         state: EntryState,
         walk: ArgumentWalk,
     },
+}
+
+/// A side of an equality TLC asks, with what is known of its source and of its parts
+struct Compared {
+    v: Value,
+    own: ValueSource,
+    made: Made,
 }
 
 impl<'p> Machine<'p> {
@@ -194,6 +202,11 @@ impl<'p> Machine<'p> {
             {
                 Ok(Callable::Val(v, ValueSource::Unsourced))
             }
+            Callable::Val(v @ (Value::Seq(..) | Value::Rec(..)), ValueSource::Unknown)
+                if !self.adopted(&v) && self.made(f, env, cx).unsourced() =>
+            {
+                Ok(Callable::Val(v, ValueSource::Parts))
+            }
             target => Ok(target),
         }
     }
@@ -209,12 +222,33 @@ impl<'p> Machine<'p> {
         match self.eval_lazy_mode(e, env, cx, mode)? {
             Callable::Lambda { sets, .. } => {
                 if sets.len() == 1 {
-                    Ok(sets.into_iter().next().expect("one bound"))
+                    let set = sets.into_iter().next().expect("one bound");
+                    self.adopt(&set);
+                    Ok(set)
                 } else {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
             }
-            Callable::Val(v, _) => v.domain(self.budget()),
+            Callable::Val(v, _) => {
+                let domain = v.domain(self.budget()).inspect_err(|f| {
+                    // `Tool` refuses a value that is no function
+                    if !v.is_fcn() {
+                        self.raised_here(f);
+                    }
+                })?;
+                // TLC hands out the interval or the bound a function was built on itself
+                let shared = v.unbuilt()
+                    || matches!(
+                        v,
+                        Value::LazyFun(_)
+                            | Value::Fun(_, Dom::Interval)
+                            | Value::Seq(_, Dom::Interval)
+                    );
+                if shared {
+                    self.adopt(&domain);
+                }
+                Ok(domain)
+            }
         }
     }
 
@@ -274,7 +308,7 @@ impl<'p> Machine<'p> {
             }
             ExprKind::App(f, args) => {
                 let target = self.eval_target(f, env, cx)?;
-                self.apply_callable(target, args, env, cx, Some(mode))
+                self.apply_callable((f, target), args, env, cx, Some(mode))
             }
             ExprKind::Call(id, args) => self.call_global_lazy(*id, args, env, cx, mode),
             ExprKind::CallLocal(s, args) => {
@@ -333,7 +367,11 @@ impl<'p> Machine<'p> {
             }
             _ => {
                 let v = self.eval_node(e, env, cx)?;
-                Ok(Callable::Val(v, self.built_by(e, env, cx)))
+                let source = match self.built_by(e, env, cx) {
+                    ValueSource::Unknown if self.made(e, env, cx).unsourced() => ValueSource::Parts,
+                    source => source,
+                };
+                Ok(Callable::Val(v, source))
             }
         }
     }
@@ -359,13 +397,13 @@ impl<'p> Machine<'p> {
         match &e.kind {
             _ if builds_with_source(e) => self.built_at(e),
             ExprKind::Builtin(BuiltinId::Java(JavaNative::FromCbor), _) => ValueSource::Decoded,
-            // a cfg constant, a definition SpecProcessor computed at startup, or the result
-            // of a module's Java method
+            // a function keeps no source, but what it holds may
+            ExprKind::FuncCons(..) | ExprKind::Builtin(BuiltinId::ColonGt, _) => ValueSource::Parts,
+            // a cfg constant, or the result of a module's Java method that holds no built value
             ExprKind::Const(_)
-            | ExprKind::FuncCons(..)
             | ExprKind::Builtin(
-                BuiltinId::ColonGt
-                | BuiltinId::Range
+                BuiltinId::Range
+                | BuiltinId::Boolean
                 | BuiltinId::Nat
                 | BuiltinId::IntSet
                 | BuiltinId::Strings
@@ -445,16 +483,15 @@ impl<'p> Machine<'p> {
         let Ok(at) = self.origin(set, env, cx) else {
             return unknown;
         };
+        // TLC makes each member as it lists the set, so only its parts can hold a source
+        if self.member_made(set, env, cx).unsourced() {
+            return MemberSources::All(ValueSource::Parts);
+        }
         match &at.e.kind {
             ExprKind::SetFilter(bind, _) => self.member_sources(&bind.set, &at.env, &at.cx),
             ExprKind::SetMap(body, _) if builds_with_source(body) => {
                 MemberSources::All(self.built_at(body))
             }
-            // these make each member as they list it, outside the evaluator
-            ExprKind::FuncSet(..)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Product(_)
-            | ExprKind::Builtin(BuiltinId::Subset, _) => MemberSources::All(ValueSource::Unsourced),
             ExprKind::SetEnum(items) => {
                 let source = |e| self.built_by(e, &at.env, &at.cx);
                 if let [e, rest @ ..] = &items[..] {
@@ -478,9 +515,23 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// The sources of the keys of a function built on the set `set` in `env` and `cx`. What
+    /// startup computed holds no source at any depth
+    pub(super) fn key_sources(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> MemberSources {
+        match self.built_by(set, env, cx) {
+            ValueSource::Unsourced => MemberSources::All(ValueSource::Unsourced),
+            ValueSource::Built(_)
+            | ValueSource::Parts
+            | ValueSource::Decoded
+            | ValueSource::Closure(_)
+            | ValueSource::Unknown => self.member_sources(set, env, cx),
+        }
+    }
+
     /// The source of `member`, taken from a set whose members have `sources`
     pub(crate) fn member_source(&self, sources: &MemberSources, member: &Value) -> ValueSource {
         match (self.source_of(member), sources) {
+            _ if self.adopted(member) => ValueSource::Unknown,
             (ValueSource::Unknown, MemberSources::All(source)) => *source,
             (ValueSource::Unknown, MemberSources::Listed(listed)) => {
                 let mut same = listed
@@ -524,12 +575,8 @@ impl<'p> Machine<'p> {
             })
             .flatten();
         if let Some(written) = written {
-            let written = written.concat();
-            return self
-                .refused_equality(&written)
-                .map_or(ValueSource::Unknown, |[asked, new]| {
-                    self.between(asked, new)
-                });
+            let written: Vec<Compared> = written.into_iter().flatten().collect();
+            return self.refused_equality(&written);
         }
         let unsourced = |x: &Value| self.source_of(x) == ValueSource::Unsourced;
         let scalars = (warpspec_tlc_value::set_enum_items(v).into_iter())
@@ -537,13 +584,24 @@ impl<'p> Machine<'p> {
             .all(|set| {
                 warpspec_tlc_value::set_enum_items(set).is_some_and(|xs| xs.iter().all(unsourced))
             });
+        let made_unsourced = || {
+            warpspec_tlc_value::set_enum_items(v)
+                .is_some_and(|sets| sets.iter().all(members_hold_no_source))
+        };
         let built_unsourced = !sets.is_empty()
-            && sets.iter().all(|set| {
-                matches!(
-                    self.member_sources(set, &at.env, &at.cx),
-                    MemberSources::All(ValueSource::Unsourced)
-                )
-            });
+            && sets
+                .iter()
+                .all(|set| match self.member_sources(set, &at.env, &at.cx) {
+                    MemberSources::All(ValueSource::Unsourced) => true,
+                    MemberSources::All(ValueSource::Parts) => made_unsourced(),
+                    MemberSources::All(
+                        ValueSource::Built(_)
+                        | ValueSource::Decoded
+                        | ValueSource::Closure(_)
+                        | ValueSource::Unknown,
+                    )
+                    | MemberSources::Listed(_) => false,
+                });
         match scalars || built_unsourced {
             true => ValueSource::Unsourced,
             false => ValueSource::Unknown,
@@ -552,12 +610,7 @@ impl<'p> Machine<'p> {
 
     /// The members of the enumeration `set` in the order it writes them, each with its source,
     /// none where evaluating them again could have an effect
-    fn written_members(
-        &self,
-        set: &'p Expr,
-        env: &Env<'p>,
-        cx: &Ctx,
-    ) -> Option<Vec<(Value, ValueSource)>> {
+    fn written_members(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> Option<Vec<Compared>> {
         let at = self.origin(set, env, cx).ok()?;
         let ExprKind::SetEnum(items) = &at.e.kind else {
             return None;
@@ -572,23 +625,26 @@ impl<'p> Machine<'p> {
             let v = self
                 .off_stack(|| self.eval(from.e, &from.env, &from.cx))
                 .ok()?;
-            let source = self.receiver(from.e, &v, &from.env, &from.cx);
-            Some((v, source))
+            Some(Compared {
+                own: self.own_source(from.e, &v, &from.env, &from.cx),
+                made: self.made(from.e, &from.env, &from.cx),
+                v,
+            })
         });
         listed.collect()
     }
 
-    /// The sources of the first two `members` whose equality fails, as TLC compares each with
-    /// every one kept before it: the one asked, and the one it is compared with
-    fn refused_equality(&self, members: &[(Value, ValueSource)]) -> Option<[ValueSource; 2]> {
-        let mut kept: Vec<&(Value, ValueSource)> = Vec::new();
+    /// The source the error of the first two `members` whose equality fails leaves through, as TLC
+    /// compares each with every one kept before it
+    fn refused_equality(&self, members: &[Compared]) -> ValueSource {
+        let mut kept: Vec<&Compared> = Vec::new();
         for new in members {
             let mut held = false;
             for asked in &kept {
-                match value::eq(&asked.0, &new.0, self.budget()) {
+                match value::eq(&asked.v, &new.v, self.budget()) {
                     Ok(equal) => held = equal,
-                    Err(_) if is_scalar(&asked.0) => return Some([ValueSource::Unsourced; 2]),
-                    Err(_) => return Some([asked.1, new.1]),
+                    Err(_) if is_scalar(&asked.v) => return ValueSource::Unsourced,
+                    Err(_) => return self.compares(asked, new),
                 }
                 if held {
                     break;
@@ -598,75 +654,79 @@ impl<'p> Machine<'p> {
                 kept.push(new);
             }
         }
-        None
+        ValueSource::Unknown
     }
 
-    /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
-    /// leaves through. A function TLC builds holds no source. One on an interval refuses a key of
-    /// another kind itself, and any other looks its key `k` up by asking each key of its domain in
-    /// turn whether it equals `k`, `key.equals(k)`
-    pub(super) fn update_source(
+    /// The source an error of `x.equals(y)` leaves through, where `x` is no scalar
+    fn compares(&self, x: &Compared, y: &Compared) -> ValueSource {
+        if matches!(x.own, ValueSource::Parts | ValueSource::Unsourced)
+            && self.equality_meets_no_source(&x.v, &y.v, &x.made)
+        {
+            return ValueSource::Unsourced;
+        }
+        let asked = self.asked(y.own.of(&y.v), &y.v);
+        self.between(x.own.of(&x.v), asked)
+    }
+
+    /// The source of `key`, a key of the function `f` builds in `env` and `cx`, as far as the set
+    /// it came from tells
+    pub(super) fn key_source(
         &self,
-        (f, v): (&'p Expr, &Value),
-        keys: &[Value],
+        f: &'p Expr,
+        key: &Value,
         env: &Env<'p>,
         cx: &Ctx,
     ) -> ValueSource {
-        let source = self.source_of(v);
-        if !self.in_diagnostic() || self.lazy.built_early.get() {
-            return source;
+        if !self.adopted(key) && self.made(f, env, cx).key().unsourced() {
+            return ValueSource::Parts.of(key);
         }
-        if self.interval_refuses(v, keys) {
-            return ValueSource::Unsourced;
-        }
-        let (Value::Fun(kv, _), [k]) = (v, keys) else {
-            return source;
-        };
-        let fails = |key: &&Value| value::eq(key, k, self.budget()).is_err();
-        let mut failing = kv.iter().map(|(key, _)| key).filter(fails);
-        let (Some(key), None) = (failing.next(), failing.next()) else {
-            return source;
-        };
         let Ok(at) = self.origin(f, env, cx) else {
-            return source;
+            return ValueSource::Unknown;
         };
         match &at.e.kind {
             ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
-                let keys = self.member_sources(&binds[0].set, &at.env, &at.cx);
-                self.member_source(&keys, key)
+                let keys = self.key_sources(&binds[0].set, &at.env, &at.cx);
+                self.member_source(&keys, key).of(key)
             }
-            _ => source,
+            _ => ValueSource::Unknown,
         }
-    }
-
-    /// Whether the path `keys` from `v` leads through functions on intervals alone to one its next
-    /// key is no integer for
-    fn interval_refuses(&self, v: &Value, keys: &[Value]) -> bool {
-        let mut at = v.clone();
-        for k in keys {
-            if !matches!(
-                at,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
-            ) {
-                return false;
-            }
-            if !matches!(k, Value::Int(_)) {
-                return true;
-            }
-            match at.apply(k, self.budget()) {
-                Ok(Some(next)) => at = next,
-                Ok(None) | Err(_) => return false,
-            }
-        }
-        false
     }
 
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
     /// tells of it, else what the expression does ([`Self::built_by`])
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
-        match self.source_of(v) {
-            ValueSource::Unknown => self.built_by(e, env, cx),
-            known => known,
+        self.own_source(e, v, env, cx).of(v)
+    }
+
+    /// [`Self::receiver`], telling a value that holds no source itself from one none of whose
+    /// parts does either
+    pub(super) fn own_source(
+        &self,
+        e: &'p Expr,
+        v: &Value,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> ValueSource {
+        match (self.source_of(v), self.built_by(e, env, cx)) {
+            (closure @ ValueSource::Closure(_), _) => closure,
+            (ValueSource::Unknown, ValueSource::Unknown)
+                if !self.adopted(v) && self.made(e, env, cx).unsourced() =>
+            {
+                ValueSource::Parts
+            }
+            // `\cup` with an empty set gives the operand it returns its own source
+            (
+                ValueSource::Unsourced | ValueSource::Parts | ValueSource::Unknown,
+                built @ ValueSource::Built(_),
+            ) => built,
+            (_, built) if self.adopted(v) => match self.makes_anew(e) {
+                true => built,
+                false => ValueSource::Unknown,
+            },
+            (ValueSource::Unknown, built) => built,
+            // the whole of it was built outside the pass
+            (ValueSource::Parts, built @ (ValueSource::Unsourced | ValueSource::Decoded)) => built,
+            (known, _) => known,
         }
     }
 
@@ -688,6 +748,7 @@ impl<'p> Machine<'p> {
         match source {
             ValueSource::Built(_) => SetSource::Expression,
             ValueSource::Unsourced
+            | ValueSource::Parts
             | ValueSource::Decoded
             | ValueSource::Closure(_)
             | ValueSource::Unknown => SetSource::None,
@@ -713,6 +774,26 @@ impl<'p> Machine<'p> {
         self.eval(e, env, cx).map(|value| (e, value))
     }
 
+    /// Whether each evaluation of `e` makes its value anew, so nothing else shares it. TLC
+    /// keeps the value of a bound name, an argument and a `LET` definition
+    fn makes_anew(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Label(inner) => self.makes_anew(inner),
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.hir.ops[*id];
+                op.params.is_empty()
+                    && !op.rec_fn
+                    && !self.may_keep(*id)
+                    && self.makes_anew(&op.body)
+            }
+            // these may return an operand itself
+            ExprKind::Builtin(BuiltinId::Union | BuiltinId::Domain, _) => false,
+            ExprKind::FuncCons(..)
+            | ExprKind::Builtin(BuiltinId::ColonGt | BuiltinId::Range, _) => true,
+            _ => builds_with_source(e),
+        }
+    }
+
     /// The source an error comparing two operands leaves through. TLC compares through the left
     /// value, `x.equals(y)`, and a scalar there only prints the right one
     pub(super) fn comparison(
@@ -723,13 +804,20 @@ impl<'p> Machine<'p> {
     ) -> ValueSource {
         match x {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
-                ValueSource::Unsourced
+                self.receiver(a, x, env, cx)
             }
             // an infinite set refuses any other value without asking it
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
                 self.receiver(a, x, env, cx)
             }
-            _ => self.between(self.receiver(a, x, env, cx), self.receiver(b, y, env, cx)),
+            _ => {
+                let side = |e: &'p Expr, v: &Value| Compared {
+                    own: self.own_source(e, v, env, cx),
+                    made: self.made(e, env, cx),
+                    v: v.clone(),
+                };
+                self.compares(&side(a, x), &side(b, y))
+            }
         }
     }
 
@@ -751,6 +839,7 @@ impl<'p> Machine<'p> {
                 env,
                 ctx: SnapCtx::from_ctx(state.context(cx)),
                 excepts: Vec::new(),
+                keeps: true,
             })),
         }
     }
@@ -1008,8 +1097,16 @@ impl<'p> Machine<'p> {
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
             for set in &entry.sets {
-                let sz = value::tlc_size(set, budget)
-                    .inspect_err(|f| self.raised_on(self.source_of(set), &[], f))?;
+                let sz = value::tlc_size(set, budget).inspect_err(|f| {
+                    // TLC counts these as sets, and the constructor then refuses to walk them
+                    let source = match set.runtime_class() {
+                        RuntimeClass::Tuple | RuntimeClass::Record | RuntimeClass::FcnRcd => {
+                            ValueSource::Unsourced
+                        }
+                        _ => self.source_of(set),
+                    };
+                    self.raised_on(source, &[], f);
+                })?;
                 total = total.saturating_mul(sz);
                 if total > *self.prog.integers.range().end() as u64 {
                     if self.prog.integers == crate::IntegerPolicy::Math {
@@ -1023,14 +1120,17 @@ impl<'p> Machine<'p> {
                 }
             }
             let cx = entry.ctx.as_ctx();
-            let mut built = self.build_func_cons_eager(
+            let caller = self.lazy.keep.replace(entry.keeps);
+            let built = self.build_func_cons_eager(
                 entry.binds,
                 &entry.sets,
                 entry.body,
                 &entry.env,
                 &cx,
                 FunctionBuild::Force,
-            )?;
+            );
+            self.lazy.keep.set(caller);
+            let mut built = built?;
             for ex in entry.excepts {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }

@@ -4,13 +4,14 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId, VarId};
 use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::{LINEAR_SEARCH_THRESHOLD, RecordForm};
 
 use crate::{
     CheckError,
     error::{Fault, R, TlcError},
-    eval::{Ctx, Handle, Machine, St},
+    eval::{Ctx, Handle, Machine, Made, St},
     load::SpecLoc,
-    value::{Lazy, LazyFilterId, LazyFunId, Origin, Value, tlc_prints},
+    value::{Dom, Lazy, LazyFilterId, LazyFunId, Origin, Value, tlc_prints},
 };
 
 /// A failure together with the frames active when it was raised
@@ -64,7 +65,33 @@ impl ValueSource {
                 Self::Unsourced | Self::Decoded | Self::Closure(_),
                 Self::Built(_) | Self::Unknown,
             )
-            | (Self::Unknown, _) => Self::Unknown,
+            | (Self::Unknown, _)
+            | (Self::Parts, _)
+            | (Self::Unsourced | Self::Decoded | Self::Closure(_), Self::Parts) => Self::Unknown,
+        }
+    }
+
+    /// The source of an error the value raises itself, whatever its parts hold
+    pub(crate) fn itself(self) -> Self {
+        match self {
+            Self::Parts => Self::Unsourced,
+            Self::Built(_) | Self::Unsourced | Self::Decoded | Self::Closure(_) | Self::Unknown => {
+                self
+            }
+        }
+    }
+
+    /// The source for an operation on `v` that asks its parts, which scalars and functions of
+    /// them leave none to hold
+    pub(crate) fn of(self, v: &Value) -> Self {
+        match self {
+            Self::Parts if parts_hold_no_source(v) => Self::Unsourced,
+            Self::Parts
+            | Self::Built(_)
+            | Self::Unsourced
+            | Self::Decoded
+            | Self::Closure(_)
+            | Self::Unknown => self,
         }
     }
 }
@@ -197,15 +224,39 @@ pub(crate) enum ValueSource {
     /// The pass built it at this expression (`Tool.evalAppl` sets its source): the
     /// operation's error is a `FingerprintException` naming the expression
     Built(BuildSite),
-    /// TLC holds it with no source, as a constant computed at startup or a value of the state
-    /// a step leaves: the operation's error is raised where the operation is
+    /// TLC holds it with no source, nor any of its parts, as a constant computed at startup or
+    /// a value of the state a step leaves: the operation's error is raised where the operation is
     Unsourced,
+    /// It holds no source itself, as a function `Tool.evalAppl` builds (`toFcnRcd` makes a new
+    /// value) or a member a set of functions, records or tuples makes as it lists it, but a
+    /// part of it may: an error it raises itself is raised where the operation is, and one a
+    /// part raises may leave through that part's source
+    Parts,
     /// The Java decoder builds the entire graph, including its keys, outside Tool.setSource.
     Decoded,
     /// A filter or function TLC keeps lazy, which `CallStackTool` copies without its source
     Closure(Handle),
     /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
     Unknown,
+}
+
+/// What a diagnostic pass knows of a value it holds
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub(crate) source: ValueSource,
+    pub(crate) made: Made,
+}
+
+impl Held {
+    const UNKNOWN: Self = Self::from(ValueSource::Unknown);
+
+    /// A value from `source` of whose making nothing more is known
+    pub(crate) const fn from(source: ValueSource) -> Self {
+        Self {
+            source,
+            made: Made::Unknown,
+        }
+    }
 }
 
 /// The expression TLC's call-stack tool built a value at. Only [`Machine::built_at`], which knows
@@ -265,11 +316,17 @@ pub(crate) struct CallStack {
     held: RefCell<Vec<bool>>,
     frames: RefCell<Vec<ExprId>>,
     failure: RefCell<Option<Frozen>>,
-    /// The source of each variable's value in the state the pass builds: Init's state, or
-    /// the successor of the step it replays
-    built: RefCell<Vec<ValueSource>>,
+    /// Each variable's value in the state the pass builds: Init's state, or the successor of the
+    /// step it replays
+    built: RefCell<Vec<Held>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
+    /// Values that `\cup` with an empty set or `DOMAIN` returned as its result in this pass,
+    /// which gave each a source
+    adopted: RefCell<HashSet<Value>>,
+    /// Whether each `EXCEPT` or `\o` this pass evaluated made a new value every time, which gets no
+    /// source, or may have given back an operand
+    anew: RefCell<HashMap<ExprId, bool>>,
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
@@ -280,17 +337,67 @@ pub(crate) fn is_scalar(v: &Value) -> bool {
     )
 }
 
-/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records
-/// and sets it builds, but a function it builds never keeps one
-fn holds_no_source(v: &Value) -> bool {
+/// Whether TLC holds `v` as a function it built (`FcnRcdValue`), the one value with parts that
+/// its evaluator gives no source as it builds it ([`Machine::adopt`] owns the exception)
+pub(crate) fn is_built_function(v: &Value) -> bool {
     match v {
+        Value::Fun(..) => true,
+        Value::Seq(_, dom) => *dom != Dom::Tuple,
+        Value::Rec(_, form) => *form == RecordForm::Function,
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Str(_)
+        | Value::Model(_)
+        | Value::Set(_)
+        | Value::Lazy(_)
+        | Value::LazyFun(_) => false,
+    }
+}
+
+/// Whether neither `v` nor any part of it can hold a source: TLC's evaluator gives one to the
+/// tuples, records and sets it builds, and none to a function
+fn holds_no_source(v: &Value) -> bool {
+    is_scalar(v) || is_built_function(v) && parts_hold_no_source(v)
+}
+
+/// Whether no part of `v` can hold a source, whatever `v` itself does
+fn parts_hold_no_source(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(holds_no_source),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| holds_no_source(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
-        Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => {
-            false
-        }
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Lazy(_) | Value::LazyFun(_) => false,
+    }
+}
+
+/// Whether no part of any member of `set` can hold a source, where the set makes each member as
+/// it lists it
+pub(crate) fn members_hold_no_source(set: &Value) -> bool {
+    let scalars = |s: &Value| match s {
+        Value::Set(xs) => xs.iter().all(holds_no_source),
+        Value::Lazy(l) => matches!(
+            **l,
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings
+        ),
+        _ => false,
+    };
+    // as written, whether or not it is normalized
+    if let Some(xs) = warpspec_tlc_value::set_enum_items(set) {
+        return xs.iter().all(parts_hold_no_source);
+    }
+    match set {
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+            Lazy::Subset(base) => scalars(base),
+            Lazy::FunSet(domain, range) => scalars(domain) && scalars(range),
+            Lazy::RecSet(fields) => fields.iter().all(|(_, s)| scalars(s)),
+            Lazy::Product(sets) => sets.iter().all(scalars),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -319,13 +426,13 @@ fn formats_without_source(v: &Value) -> bool {
 /// The sources of `permuted`, the state SYMMETRY puts in place of the `built` one a pass holds:
 /// `permute` makes a new value, with no source, of each it changes. One that is equal may still
 /// be new, as a set of permuted members is
-pub(crate) fn permuted_sources(built: &[Value], permuted: &[Value]) -> Vec<ValueSource> {
+pub(crate) fn permuted_sources(built: &[Value], permuted: &[Value]) -> Vec<Held> {
     built
         .iter()
         .zip(permuted)
         .map(|(old, new)| match old == new {
-            true => ValueSource::Unknown,
-            false => ValueSource::Unsourced,
+            true => Held::UNKNOWN,
+            false => Held::from(ValueSource::Unsourced),
         })
         .collect()
 }
@@ -334,42 +441,43 @@ impl Machine<'_> {
     pub(crate) fn start_diagnostic(&self, pass: DiagnosticPass) {
         self.calls.pass.set(Some(pass));
         self.calls.failure.take();
-        self.calls.gone_on.take();
-        self.calls.built.borrow_mut().clear();
+        self.forget_values();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
         self.calls.pass.set(None);
-        self.calls.gone_on.take();
-        self.calls.built.borrow_mut().clear();
+        self.forget_values();
         self.calls.failure.take().map(|f| f.diagnostic)
     }
 
-    /// Records that the walk building the pass's state assigned variable `var` a value from
-    /// `source`, giving the source it held before, which the walk restores as it backtracks
-    pub(crate) fn hold_source(&self, var: usize, source: ValueSource) -> ValueSource {
+    /// Drops what a pass knew of the values it held
+    fn forget_values(&self) {
+        self.calls.gone_on.take();
+        self.calls.built.borrow_mut().clear();
+        self.calls.adopted.borrow_mut().clear();
+        self.calls.anew.borrow_mut().clear();
+    }
+
+    /// Records that the walk building the pass's state assigned variable `var` the value `held`,
+    /// giving the one it held before, which the walk restores as it backtracks
+    pub(crate) fn hold_source(&self, var: usize, held: Held) -> Held {
         if self.calls.pass.get().is_none() {
-            return ValueSource::Unknown;
+            return Held::UNKNOWN;
         }
         let mut built = self.calls.built.borrow_mut();
         if built.len() <= var {
-            built.resize(var + 1, ValueSource::Unknown);
+            built.resize(var + 1, Held::UNKNOWN);
         }
-        std::mem::replace(&mut built[var], source)
+        std::mem::replace(&mut built[var], held)
     }
 
-    /// The source of each variable of the state the walk has built so far, which its checks
-    /// read once the walk has moved on ([`Self::checking_built`])
-    pub(crate) fn built_sources(&self) -> Vec<ValueSource> {
+    /// Each variable's value in the state the walk has built so far, which its checks read once the walk has moved on ([`Self::checking_built`])
+    pub(crate) fn built_sources(&self) -> Vec<Held> {
         self.calls.built.borrow().clone()
     }
 
     /// Runs `check` over a state the pass built, whose variables hold values from `sources`
-    pub(crate) fn checking_built<T>(
-        &self,
-        sources: Vec<ValueSource>,
-        check: impl FnOnce() -> T,
-    ) -> T {
+    pub(crate) fn checking_built<T>(&self, sources: Vec<Held>, check: impl FnOnce() -> T) -> T {
         let walk = self.calls.built.replace(sources);
         let result = check();
         self.calls.built.replace(walk);
@@ -387,10 +495,35 @@ impl Machine<'_> {
         // predicate, a check of that state, or the inside of a prime
         if primed || matches!(cx.next, St::None) {
             let built = self.calls.built.borrow();
-            built.get(var).copied().unwrap_or(ValueSource::Unknown)
+            built.get(var).map_or(ValueSource::Unknown, |v| v.source)
         } else {
             ValueSource::Unsourced
         }
+    }
+
+    /// What is known of the value of variable `var`, read as in [`Self::var_source`]
+    pub(crate) fn var_made(&self, var: usize, primed: bool, cx: &Ctx<'_>) -> Made {
+        if !primed && !matches!(cx.next, St::None) {
+            return Made::Unknown;
+        }
+        let built = self.calls.built.borrow();
+        built.get(var).map_or(Made::Unknown, |v| v.made.clone())
+    }
+
+    /// Notes whether an evaluation of `e`, an `EXCEPT` or a `\o`, made a new value
+    pub(crate) fn note_made(&self, e: ExprId, anew: bool) {
+        if self.in_diagnostic() {
+            let mut noted = self.calls.anew.borrow_mut();
+            noted
+                .entry(e)
+                .and_modify(|all| *all &= anew)
+                .or_insert(anew);
+        }
+    }
+
+    /// Whether every evaluation of `e` in this pass made a new value ([`Self::note_made`])
+    pub(crate) fn always_made_anew(&self, e: ExprId) -> bool {
+        self.calls.anew.borrow().get(&e).copied().unwrap_or(false)
     }
 
     /// Whether a diagnostic pass is running, where values hold their sources
@@ -490,7 +623,7 @@ impl Machine<'_> {
         if !crate::render::unlisted(self.prog, l) {
             return false;
         }
-        let built = self.calls.built.borrow().get(var).copied();
+        let built = self.calls.built.borrow().get(var).map(|v| v.source);
         let stack = match built {
             Some(ValueSource::Built(site)) => match self.prog.locations.get(&site.expr()) {
                 Some(source) => DiagnosticStack::State {
@@ -501,7 +634,9 @@ impl Machine<'_> {
             Some(ValueSource::Unsourced | ValueSource::Decoded) => {
                 DiagnosticStack::Nested(Vec::new())
             }
-            Some(ValueSource::Closure(_) | ValueSource::Unknown) | None => return false,
+            Some(ValueSource::Parts | ValueSource::Closure(_) | ValueSource::Unknown) | None => {
+                return false;
+            }
         };
         let Ok(fault) = CheckError::raised(fault.clone()) else {
             return false;
@@ -758,20 +893,23 @@ impl Machine<'_> {
         formatted: &[&Value],
     ) {
         if self.calls.pass.get().is_some() {
-            let doubt = self.prints(source.is_some(), formatted);
+            let doubt = self.prints(formatted);
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, source, doubt)));
         }
     }
 
-    /// The doubt over a message that prints `formatted`. An error printing a value inside one
-    /// the pass built (`sourced`) goes through that source too, so only whether it prints matters
-    fn prints(&self, sourced: bool, formatted: &[&Value]) -> Option<Doubt> {
-        let known = formatted
-            .iter()
-            .all(|v| formats_without_source(v) || sourced && tlc_prints(v, self.budget()));
+    /// The doubt over a message that prints `formatted`. An error printing one is raised in place
+    /// of the message's, through the source of whichever value inside it failed
+    fn prints(&self, formatted: &[&Value]) -> Option<Doubt> {
+        let known = formatted.iter().all(|v| self.prints_without_error(v));
         (!known).then_some(Doubt::Message)
+    }
+
+    /// Whether TLC is known to print `v` with no error, which could leave through any part of it
+    fn prints_without_error(&self, v: &Value) -> bool {
+        formats_without_source(v) || tlc_prints(v, self.budget())
     }
 
     /// The error `reason` TLC raises in place of an exception it caught where it is, outside
@@ -779,7 +917,7 @@ impl Machine<'_> {
     pub(crate) fn replaces_caught(&self, formatted: &[&Value], reason: String) -> Fault {
         if self.calls.pass.get().is_some() {
             let fault = CheckError::Raised(TlcError::Eval(reason.clone()));
-            let doubt = self.prints(false, formatted);
+            let doubt = self.prints(formatted);
             let mut failure = self.calls.failure.borrow_mut();
             match failure.as_mut() {
                 Some(held) if held.unwound => {
@@ -818,24 +956,60 @@ impl Machine<'_> {
         }
     }
 
-    /// The source of `v` as far as the value alone tells: a scalar never holds one, and neither
-    /// does a filter or a function TLC keeps lazy, which `CallStackTool` copies without its
-    /// source
+    /// The source of an error listing what `set` holds, for a bound or a `CHOOSE`: a set lists
+    /// itself, and `Tool` refuses any other value
+    pub(crate) fn listing_source(&self, set: &Value) -> ValueSource {
+        match set.is_set() {
+            true => self.source_of(set),
+            false => ValueSource::Unsourced,
+        }
+    }
+
+    /// Notes that an operator whose result TLC gives a source, a `\cup` with an empty set or a
+    /// `DOMAIN`, returned a value it did not make. Every expression `v` reaches, or already
+    /// shares it, meets that source from here on
+    pub(crate) fn adopt(&self, v: &Value) {
+        if self.in_diagnostic() && !self.untraced() {
+            self.calls.adopted.borrow_mut().insert(v.clone());
+        }
+    }
+
+    /// Whether `v` may be a value that holds the source of an operator that returned it
+    /// ([`Self::adopt`]), which an equal value is not told apart from
+    pub(crate) fn adopted(&self, v: &Value) -> bool {
+        let adopted = self.calls.adopted.borrow();
+        !adopted.is_empty() && adopted.contains(v)
+    }
+
+    /// The source of `v` as far as the value alone tells: no evaluator gives one to a scalar, to
+    /// a function, though its parts may hold one, or to a filter or a function TLC keeps lazy,
+    /// which `CallStackTool` copies without its source
     pub(crate) fn source_of(&self, v: &Value) -> ValueSource {
+        match Self::closure_source(v) {
+            Some(closure) => closure,
+            None if self.adopted(v) => ValueSource::Unknown,
+            None if is_scalar(v) => ValueSource::Unsourced,
+            None if is_built_function(v) => ValueSource::Parts,
+            None => ValueSource::Unknown,
+        }
+    }
+
+    /// The source of a filter or a function TLC keeps lazy. Each evaluation that gives one copies
+    /// it, so not even a `\cup` that returned it leaves it a source
+    fn closure_source(v: &Value) -> Option<ValueSource> {
         match v {
-            v if is_scalar(v) => ValueSource::Unsourced,
-            Value::LazyFun(id) => ValueSource::Closure(Handle::Function(*id)),
+            Value::LazyFun(id) => Some(ValueSource::Closure(Handle::Function(*id))),
             Value::Lazy(l) => match &**l {
-                Lazy::Filter(id) => ValueSource::Closure(Handle::Filter(*id)),
+                Lazy::Filter(id) => Some(ValueSource::Closure(Handle::Filter(*id))),
                 Lazy::FailedFilter(_, _, failure) => {
-                    failure.filter().map_or(ValueSource::Unsourced, |id| {
+                    Some(failure.filter().map_or(ValueSource::Unsourced, |id| {
                         ValueSource::Closure(Handle::Filter(id))
-                    })
+                    }))
                 }
-                Lazy::Unreduced(_, _, Origin::Filter(..)) => ValueSource::Unsourced,
-                _ => ValueSource::Unknown,
+                Lazy::Unreduced(_, _, Origin::Filter(..)) => Some(ValueSource::Unsourced),
+                _ => None,
             },
-            _ => ValueSource::Unknown,
+            _ => None,
         }
     }
 
@@ -856,6 +1030,7 @@ impl Machine<'_> {
             }
             (
                 ValueSource::Unsourced
+                | ValueSource::Parts
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown,
@@ -869,14 +1044,15 @@ impl Machine<'_> {
             },
             (ValueSource::Unsourced | ValueSource::Decoded, _) => Receiver::Unsourced,
             (ValueSource::Closure(id), _) => Receiver::Closure(id),
-            (ValueSource::Unknown, _) => Receiver::Unknown,
+            (ValueSource::Parts | ValueSource::Unknown, _) => Receiver::Unknown,
         };
         if self.calls.failure.borrow().is_none() {
             // printing may evaluate, so it runs before the failure is held
-            let doubt = self.prints(matches!(receiver, Receiver::Sourced(_)), formatted);
+            let doubt = self.prints(formatted);
             let built = match source {
                 ValueSource::Built(site) => Some(site.expr()),
                 ValueSource::Unsourced
+                | ValueSource::Parts
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown => None,
@@ -891,6 +1067,361 @@ impl Machine<'_> {
         if let (ValueSource::Built(site), false) = (source, held.unwound) {
             held.top = Some(site.expr());
         }
+    }
+
+    /// Whether TLC can print `v`, and convert it to compare it, with no error that may leave
+    /// through a part of it. It sorts a function's keys to convert it, and only a key raises an
+    /// error there
+    fn converts_without_source(&self, v: &Value) -> bool {
+        self.sorts_without_source(v)
+            && formats_without_source(v)
+            && match v {
+                Value::Set(xs) | Value::Seq(xs, _) => {
+                    xs.iter().all(|x| self.converts_without_source(x))
+                }
+                Value::Rec(fs, _) => fs.iter().all(|(_, x)| self.converts_without_source(x)),
+                Value::Fun(kv, _) => kv.iter().all(|(k, x)| {
+                    self.converts_without_source(k) && self.converts_without_source(x)
+                }),
+                Value::Bool(_)
+                | Value::Int(_)
+                | Value::Str(_)
+                | Value::Model(_)
+                | Value::Lazy(_)
+                | Value::LazyFun(_) => true,
+            }
+    }
+
+    /// Whether no key of `v`, where it is a function, raises an error that may leave through a
+    /// source as TLC sorts its keys
+    fn sorts_without_source(&self, v: &Value) -> bool {
+        match v {
+            Value::Fun(kv, _) => {
+                kv.iter().all(|(k, _)| is_scalar(k)) || v.graph(self.budget()).is_ok()
+            }
+            // converting it evaluates its entries
+            Value::LazyFun(_) => false,
+            _ => true,
+        }
+    }
+
+    /// The source `source` of `v` as the right operand of a comparison, which prints or converts
+    /// it without asking any of its parts more
+    pub(crate) fn asked(&self, source: ValueSource, v: &Value) -> ValueSource {
+        match source {
+            ValueSource::Parts if self.converts_without_source(v) => ValueSource::Unsourced,
+            ValueSource::Parts
+            | ValueSource::Built(_)
+            | ValueSource::Unsourced
+            | ValueSource::Decoded
+            | ValueSource::Closure(_)
+            | ValueSource::Unknown => source,
+        }
+    }
+
+    /// Whether the error `x.equals(y)` raises meets no value on its way out that may hold a
+    /// source, where `x` holds none and `made` tells of its parts. TLC asks each
+    /// part of the left operand about its counterpart, so only the values of `x` around the pair
+    /// that fails have a handler: a function adds none, and a tuple, record or set may. An error
+    /// printing a side could leave through any part of it, so both must print without one
+    pub(crate) fn equality_meets_no_source(&self, x: &Value, y: &Value, made: &Made) -> bool {
+        if !self.prints_without_error(x) || !self.prints_without_error(y) {
+            return false;
+        }
+        let budget = self.budget();
+        match x {
+            Value::Seq(xs, Dom::Tuple) => match y.tuple_items(budget) {
+                Ok(Some(ys)) => {
+                    let parts = (1..).map(|i| made.part(Some(&Value::Int(i))));
+                    xs.len() == ys.len() && self.refused_pair(xs.iter().zip(ys.iter()).zip(parts))
+                }
+                // the tuple refuses a value of any other kind itself, once it has sorted the keys
+                // of a function
+                Ok(None) => self.sorts_without_source(y),
+                Err(_) => false,
+            },
+            Value::Rec(xs, RecordForm::Record) => match y {
+                // the record refuses what it cannot convert to one itself, once it has sorted the
+                // keys of a function
+                Value::Rec(ys, _) => {
+                    let pairs = xs.iter().zip(ys.iter()).map(|((name, p), (_, q))| {
+                        ((p, q), made.part(Some(&Value::Str(name.clone()))))
+                    });
+                    xs.len() == ys.len() && self.refused_pair(pairs)
+                }
+                _ => self.sorts_without_source(y),
+            },
+            // the set refuses a value of any other kind itself, and TLC sorts both sets before
+            // it compares their members in turn
+            Value::Set(xs) => {
+                !y.is_set()
+                    || self.listed_beside(y, xs.len()).is_some_and(|ys| {
+                        let members = std::iter::repeat(made.part(None));
+                        self.refused_pair(xs.iter().zip(ys.iter()).zip(members))
+                    })
+            }
+            Value::Lazy(l) if matches!(**l, Lazy::Unreduced(_, _, Origin::Enum)) => !y.is_set(),
+            _ => self.refused_plain(x, y, made),
+        }
+    }
+
+    /// The `len` members of the set `y` in TLC's order, none where it holds another number of
+    /// them, or listing them could fail or evaluate a predicate
+    fn listed_beside(&self, y: &Value, len: usize) -> Option<crate::value::Items<Value>> {
+        let budget = self.budget();
+        match y {
+            Value::Set(_) => {}
+            Value::Lazy(l) => match &**l {
+                Lazy::Interval(..)
+                | Lazy::Subset(Value::Set(_))
+                | Lazy::Unreduced(_, _, Origin::Enum) => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+        if crate::value::tlc_size(y, budget).ok()? != len as u64 {
+            return None;
+        }
+        y.members(budget).ok()
+    }
+
+    /// [`Self::equality_meets_no_source`] where the first of `pairs` TLC cannot compare fails, each
+    /// with what is known of its left part
+    fn refused_pair<'v>(
+        &self,
+        mut pairs: impl Iterator<Item = ((&'v Value, &'v Value), Made)>,
+    ) -> bool {
+        pairs
+            .find_map(
+                |((p, q), made)| match crate::value::eq(p, q, self.budget()) {
+                    Ok(true) => None,
+                    Ok(false) => Some(false),
+                    Err(_) => Some(self.refused_part(p, q, &made)),
+                },
+            )
+            .unwrap_or(false)
+    }
+
+    /// [`Self::equality_meets_no_source`] for a part `x` of a value, which may hold a source
+    /// unless it is a scalar or a function, or `made` tells that TLC gives it none
+    fn refused_part(&self, x: &Value, y: &Value, made: &Made) -> bool {
+        match made.unsourced() && !self.adopted(x) {
+            true => self.equality_meets_no_source(x, y, made),
+            false => self.refused_plain(x, y, made),
+        }
+    }
+
+    /// [`Self::refused_part`] for a scalar or a function, the values TLC gives no source
+    fn refused_plain(&self, x: &Value, y: &Value, made: &Made) -> bool {
+        if self.adopted(x) {
+            return false;
+        }
+        if is_scalar(x) {
+            return true;
+        }
+        if !is_built_function(x) || x.unbuilt() || y.unbuilt() {
+            return false;
+        }
+        // the function refuses a value of any other kind itself
+        if !y.is_fcn() {
+            return true;
+        }
+        let budget = self.budget();
+        let (Ok(Some(f)), Ok(Some(g))) = (x.graph(budget), y.graph(budget)) else {
+            return self.sorts_without_source(x) && self.sorts_without_source(y);
+        };
+        let on_interval = matches!(
+            y,
+            Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
+        );
+        if on_interval && f.iter().any(|(k, _)| !matches!(k, Value::Int(_))) {
+            // the function tests its keys against the other's interval itself
+            return true;
+        }
+        let keys = (f.iter().zip(&g)).map(|((p, _), (q, _))| ((p, q), made.key()));
+        let values = (f.iter().zip(&g)).map(|((k, p), (_, q))| ((p, q), made.part(Some(k))));
+        self.refused_pair(keys.chain(values))
+    }
+
+    /// Notes that `fault` left looking `k` up in the function `f`, whose source is `own`. It
+    /// refuses a key outside its interval's kind or its domain itself, and any other key is
+    /// refused by a key of `f`, asked in turn whether it equals `k`, whose source `made` or
+    /// `key_source` tells where the value alone does not
+    pub(crate) fn raised_by_lookup(
+        &self,
+        (f, k): (&Value, &Value),
+        (own, made): (ValueSource, &Made),
+        key_source: impl Fn(&Value) -> ValueSource,
+        fault: &Fault,
+    ) {
+        if self.calls.pass.get().is_none() {
+            return;
+        }
+        let own = match own {
+            ValueSource::Built(_) => own,
+            _ if self.adopted(f) => ValueSource::Unknown,
+            _ => own,
+        };
+        match own {
+            ValueSource::Built(_) | ValueSource::Closure(_) | ValueSource::Unknown => {
+                self.raised_on(own, &[f, k], fault);
+                return;
+            }
+            // no part of the function holds one either, and neither does any the key raises
+            ValueSource::Unsourced | ValueSource::Decoded if self.converts_without_source(k) => {
+                self.raised_on(own, &[f, k], fault);
+                return;
+            }
+            ValueSource::Unsourced | ValueSource::Decoded | ValueSource::Parts => {}
+        }
+        // the keys of any other function are all numbers, or all strings
+        let (pairs, scalar) = match f {
+            Value::Fun(kv, _) => (&kv[..], None),
+            Value::Seq(xs, _) => (&[][..], xs.first().map(|_| Value::Int(1))),
+            Value::Rec(fs, _) => (
+                &[][..],
+                fs.first().map(|(name, _)| Value::Str(name.clone())),
+            ),
+            _ => (&[][..], None),
+        };
+        let keys = || pairs.iter().map(|(key, _)| key).chain(&scalar);
+        // a longer domain is searched by comparing, whose order decides which key refuses `k`
+        let in_turn = pairs.len() < LINEAR_SEARCH_THRESHOLD || keys().all(is_scalar);
+        let prints =
+            self.prints_without_error(k) && keys().all(|key| self.prints_without_error(key));
+        if f.unbuilt() || self.lazy.built_early.get() || !prints {
+            self.raised_on(ValueSource::Unknown, &[], fault);
+            return;
+        }
+        let on_interval = matches!(
+            f,
+            Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+        );
+        if on_interval && !matches!(k, Value::Int(_)) {
+            self.raised_on(ValueSource::Unsourced, &[k], fault);
+            return;
+        }
+        let refuses = |key: &&Value| crate::value::eq(key, k, self.budget()).is_err();
+        let refusing: Vec<&Value> = keys().filter(refuses).collect();
+        let compares = |key: &Value| crate::value::cmp(key, k, self.budget()).is_ok();
+        if refusing.is_empty() && (in_turn || keys().all(compares)) {
+            self.raised_on(ValueSource::Unsourced, &[f, k], fault);
+            return;
+        }
+        let converts = self.converts_without_source(k);
+        let known = |key: &&Value| self.refused_part(key, k, &made.key());
+        let unsourced = |key: &Value| key_source(key) == ValueSource::Unsourced;
+        let source = match &refusing[..] {
+            [] => ValueSource::Unknown,
+            asked if in_turn && asked.iter().all(known) => ValueSource::Unsourced,
+            asked if in_turn && converts && asked.iter().all(|key| unsourced(key)) => {
+                ValueSource::Unsourced
+            }
+            _ if converts && keys().all(unsourced) => ValueSource::Unsourced,
+            [key] if in_turn && converts => key_source(key),
+            _ => ValueSource::Unknown,
+        };
+        self.raised_on(source, &[k], fault);
+    }
+
+    /// Notes that `fault` left updating `v`, whose source is `own` and of which `made` tells, at the
+    /// path `keys` (`EXCEPT`), whose top level's keys have the source `key_source` tells. TLC walks the whole
+    /// path first (`Value.select`), each value on it looking up the next key itself with only the
+    /// handler of `v` around that, then evaluates the right side outside every value
+    pub(crate) fn raised_by_update(
+        &self,
+        (v, keys): (&Value, &[Value]),
+        (own, made): (ValueSource, &Made),
+        key_source: impl Fn(&Value) -> ValueSource,
+        fault: &Fault,
+    ) {
+        if self.calls.pass.get().is_none() {
+            return;
+        }
+        if matches!(v, Value::LazyFun(_)) {
+            self.raised_on(self.source_of(v), &[], fault);
+            return;
+        }
+        match self.calls.failure.borrow().as_ref() {
+            // the right side raised it
+            Some(held) if held.unwound => return,
+            Some(_) | None => {}
+        }
+        let sourceless = matches!(
+            own,
+            ValueSource::Unsourced | ValueSource::Decoded | ValueSource::Parts
+        );
+        if !self.raised_on_path((v, keys), (own, made), key_source, fault) || !sourceless {
+            let through = match own {
+                // only the handler of `v` is around the walk, whatever value of the path refused it
+                ValueSource::Built(_) => own,
+                ValueSource::Unsourced
+                | ValueSource::Parts
+                | ValueSource::Decoded
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown => ValueSource::Unknown,
+            };
+            self.raised_on(through, &[], fault);
+        }
+    }
+
+    /// Places `fault`, met walking the path `keys` from `v`, at the value of the path that raised
+    /// it, false where that value may hold a source
+    fn raised_on_path(
+        &self,
+        (v, keys): (&Value, &[Value]),
+        (own, made): (ValueSource, &Made),
+        key_source: impl Fn(&Value) -> ValueSource,
+        fault: &Fault,
+    ) -> bool {
+        if self.calls.failure.borrow().is_some()
+            || !keys.iter().all(|k| self.prints_without_error(k))
+        {
+            return false;
+        }
+        let (mut at, mut made) = (v.clone(), made.clone());
+        for (depth, k) in keys.iter().enumerate() {
+            if !at.is_fcn() {
+                // `Value.select` refuses it with only the handler of `v` around
+                self.raised_on(ValueSource::Unsourced, &[&at], fault);
+                return true;
+            }
+            let record = match &at {
+                Value::Seq(_, Dom::Tuple) | Value::Rec(_, RecordForm::Record) => true,
+                at if is_built_function(at) => false,
+                _ => return false,
+            };
+            if let Ok(Some(next)) = at.apply(k, self.budget()) {
+                at = next;
+                made = made.part(Some(k));
+                continue;
+            }
+            if record {
+                // a tuple or record a set made refuses the key itself, and holds no source
+                // however that set is written
+                let unsourced = match depth {
+                    0 => own == ValueSource::Parts,
+                    _ => made.unsourced() && !self.adopted(&at),
+                };
+                if unsourced {
+                    self.raised_on(ValueSource::Unsourced, &[&at, k], fault);
+                }
+                return unsourced;
+            }
+            let known = |key: &Value| match depth {
+                0 => key_source(key),
+                _ => ValueSource::Unknown,
+            };
+            // the handler of `v` is the caller's, and one further down may be adopted
+            let own = match (depth, own) {
+                (0, ValueSource::Unsourced | ValueSource::Decoded) => own,
+                (0, _) => ValueSource::Parts,
+                _ => self.source_of(&at),
+            };
+            self.raised_by_lookup((&at, k), (own, &made), known, fault);
+            return true;
+        }
+        false
     }
 
     /// The source the error now held leaves through where the value at `receiver` asked the one

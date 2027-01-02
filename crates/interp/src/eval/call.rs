@@ -4,7 +4,7 @@ use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_built_function};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
@@ -239,10 +239,10 @@ impl<'p> Machine<'p> {
         Ok(result)
     }
 
-    /// Applies `target` to `args`, evaluating the body lazily under `result_mode` when `Some`
+    /// Applies `target`, which `f` evaluated to, to `args`, evaluating the body lazily under `result_mode` when `Some`
     pub(super) fn apply_callable(
         &self,
-        target: Callable<'p>,
+        (f, target): (&'p Expr, Callable<'p>),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -264,6 +264,12 @@ impl<'p> Machine<'p> {
                     return Err(Fault::eval(reason));
                 }
                 let k = self.function_key(args, env, cx)?;
+                // evaluating the key can give `fv` a source
+                let source = match source {
+                    ValueSource::Built(_) => source,
+                    _ if self.adopted(&fv) => ValueSource::Unknown,
+                    _ => source,
+                };
                 if let Value::LazyFun(id) = fv {
                     return self
                         .lazy_fun_apply(id, &k, cx.control)
@@ -283,7 +289,9 @@ impl<'p> Machine<'p> {
                                 Some(at.expr()),
                                 formatted,
                             ),
+                            // the tuple or record raises it itself, whatever its parts hold
                             ValueSource::Unsourced
+                            | ValueSource::Parts
                             | ValueSource::Decoded
                             | ValueSource::Closure(_) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
@@ -302,6 +310,17 @@ impl<'p> Machine<'p> {
                             && !k.needs_fingerprint_norm()
                         {
                             self.raised_on(source, &[], fault);
+                        } else if is_built_function(&fv) {
+                            let own = match source {
+                                ValueSource::Built(_) | ValueSource::Unsourced => source,
+                                ValueSource::Parts
+                                | ValueSource::Decoded
+                                | ValueSource::Closure(_)
+                                | ValueSource::Unknown => self.source_of(&fv),
+                            };
+                            let unknown = |_: &Value| ValueSource::Unknown;
+                            let made = self.made(f, env, cx);
+                            self.raised_by_lookup((&fv, &k), (own, &made), unknown, fault);
                         }
                     })
                     .map(|v| {
@@ -332,7 +351,7 @@ impl<'p> Machine<'p> {
             sets: &sets,
             body,
         };
-        let (key, inner) = self.bind_lambda_key(of, &fenv, &key, Applying::Value, || {
+        let (key, inner) = self.bind_lambda_key(of, (&fenv, cx), &key, Applying::Value, || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -626,7 +645,7 @@ impl<'p> Machine<'p> {
                     "an action through a stored unbuilt function without its closure",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+            let Callable::Val(v, _) = self.apply_callable((f, target), args, env, cx, None)? else {
                 unreachable!("a built function returns a value")
             };
             return Ok(ActionApplication::Value(v));
@@ -638,9 +657,10 @@ impl<'p> Machine<'p> {
             sets: &sets,
             body,
         };
-        let (arg, out) = self.bind_lambda_key(of, &fenv, &arg, Applying::Action(f), || {
-            self.build_func_cons(binds, &sets, body, &fenv, cx)
-        })?;
+        let (arg, out) =
+            self.bind_lambda_key(of, (&fenv, cx), &arg, Applying::Action(f), || {
+                self.build_func_cons(binds, &sets, body, &fenv, cx)
+            })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
     }

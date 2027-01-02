@@ -64,10 +64,10 @@ fn unlisted(set: Lazy) -> R<Value> {
 }
 
 impl<'p> Machine<'p> {
-    /// The value of operator `bi` applied to `args`
+    /// The value of `e`, operator `bi` applied to `args`
     pub(crate) fn builtin(
         &self,
-        bi: BuiltinId,
+        (e, bi): (&Expr, BuiltinId),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -97,7 +97,9 @@ impl<'p> Machine<'p> {
             BuiltinId::Gt => arithmetic::compare(both()?, i64::gt),
             BuiltinId::Le => arithmetic::compare(both()?, i64::le),
             BuiltinId::Ge => arithmetic::compare(both()?, i64::ge),
-            BuiltinId::Range => arithmetic::range(both()?),
+            BuiltinId::Range => {
+                arithmetic::range(both()?).inspect_err(|fault| self.raised_here(fault))
+            }
 
             BuiltinId::Nat => unlisted(Lazy::Nat),
             BuiltinId::IntSet => unlisted(Lazy::Int),
@@ -146,8 +148,7 @@ impl<'p> Machine<'p> {
             BuiltinId::AtAt => {
                 let (f, g) = both()?;
                 // MethodValue wraps errors inside CombineFcn, not errors evaluating its arguments
-                stdlib::override_function(&f, &g, self.budget())
-                    .inspect_err(|fault| self.raised_here(fault))
+                stdlib::override_function(&f, &g, self.budget()).map_err(|f| self.leaves_method(f))
             }
 
             // TLC checks that the base is a set only when an operation inspects it
@@ -155,7 +156,11 @@ impl<'p> Machine<'p> {
             BuiltinId::Len => self.sequence_len(&ev(0)?),
             BuiltinId::Concat => {
                 let (a, b) = both()?;
-                self.concat(&a, &b)
+                let joined = self.concat(&a, &b)?;
+                // TLC gives back one side where the other is empty
+                let holds_any = |v: &Value| matches!(v, Value::Seq(xs, _) if !xs.is_empty());
+                self.note_made(e.id(), holds_any(&a) && holds_any(&b));
+                Ok(joined)
             }
             BuiltinId::Append => {
                 let (s, x) = both()?;
@@ -254,6 +259,7 @@ mod tests {
         use warpspec_sema::hir::{ExprKind, Literal};
 
         let int = |n| Expr::new(ExprKind::Lit(Literal::Int(n)));
+        let call = int(0);
         let args = [int(1)];
         let nested = [
             Expr::new(ExprKind::Builtin(BuiltinId::PrintT, vec![int(1)])),
@@ -281,7 +287,7 @@ mod tests {
                 (BuiltinId::Print, nested.as_slice()),
             ] {
                 assert!(matches!(
-                    m.builtin(builtin, args, &None, &Ctx::CONSTANT),
+                    m.builtin((&call, builtin), args, &None, &Ctx::CONSTANT),
                     Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
                 ));
             }

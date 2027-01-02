@@ -166,7 +166,10 @@ pub fn tlc_prints(v: &Value, budget: Budget<'_>) -> bool {
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
             // TLC prints one of these as written where it is too large to list or infinite
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => tlc_prints(s, budget),
+            Lazy::Seq(s) | Lazy::Perms(s) => tlc_prints(s, budget),
+            // `SubsetValue.toString` sizes its base first, which a function answers with its
+            // length, and then lists the set with nothing to catch the failure
+            Lazy::Subset(s) => !s.is_fcn() && tlc_prints(s, budget),
             Lazy::FunSet(s, t) => all(&[s, t]),
             Lazy::RecSet(fs) => fs.iter().all(|(_, s)| tlc_prints(s, budget)),
             Lazy::Product(sets) => sets.iter().all(|s| tlc_prints(s, budget)),

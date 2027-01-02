@@ -211,6 +211,16 @@ fn tlc_prints_normalizes_without_fingerprinting() {
         B
     ));
 
+    // TLC sizes the base of a `SUBSET` by a function's length and then fails to list it
+    let base = |v| lazy(Lazy::Subset(v));
+    let pair = Value::tuple(B.items(vec![Value::Int(1), Value::Int(2)]).unwrap());
+    assert!(!tlc_prints(&base(pair.clone()), B));
+    assert!(!tlc_prints(
+        &Value::tuple(B.items(vec![base(pair)]).unwrap()),
+        B
+    ));
+    assert!(tlc_prints(&base(Value::Int(1)), B));
+
     // checking `tlc_prints` must not mutate the set enumeration's cached sort state
     let nat_int = set_enum(vec![int, nat]);
     let Value::Lazy(l) = &nat_int else {

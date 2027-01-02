@@ -8,7 +8,8 @@ use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::effects::Deferral;
 use crate::eval::elements::Elements;
-use crate::eval::env::{Env, bind_slots, enumeration_slots, push};
+use crate::eval::env::{Env, bind_slots, enumeration_slots, push, push_members};
+use crate::eval::made::Made;
 use crate::eval::state_memo::{MemoKey, StateMemo};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
 
@@ -751,7 +752,11 @@ impl<'p> Machine<'p> {
             Ok(None) => Members::normalized(&set, self.budget()),
             Err(f) => Err(f),
         };
-        let members = members.inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+        let members = members.inspect_err(|f| {
+            // the message prints only a value that is no set
+            let formatted: &[&Value] = if set.is_set() { &[] } else { &[&set] };
+            self.raised_on(self.listing_source(&set), formatted, f)
+        })?;
         if let (Some((memo, key)), Members::Listed(xs)) = (keep, &members) {
             memo.keep_walk(key, xs);
         }
@@ -772,14 +777,15 @@ impl<'p> Machine<'p> {
         let dims = (sets.iter().cloned())
             .map(|set| self.open(Bound::Set { set, keep: None }))
             .collect::<R<Vec<_>>>()?;
-        self.each_member_binding(binds, &dims, env, f)
+        self.each_member_binding(binds, (&dims, &[]), env, f)
     }
 
-    /// [`Machine::each_binding`] over opened bounds
+    /// [`Machine::each_binding`] over opened bounds, whose members `made` tells of in order, if
+    /// anything is known
     pub(super) fn each_member_binding(
         &self,
         binds: &'p [Bind],
-        dims: &[Members],
+        (dims, made): (&[Members], &[Vec<Made>]),
         env: &Env<'p>,
         f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
     ) -> R<bool> {
@@ -791,9 +797,10 @@ impl<'p> Machine<'p> {
         loop {
             budget.tick()?;
             let mut inner = env.clone();
-            for ((b, d), &i) in binds.iter().zip(dims).zip(&at) {
+            for (j, ((b, d), &i)) in binds.iter().zip(dims).zip(&at).enumerate() {
                 let x = d.get(i, budget)?;
-                inner = push(&inner, bind_slots(b, &x)?);
+                let made = made.get(j).map_or(&[][..], Vec::as_slice);
+                inner = push_members(&inner, bind_slots(b, &x)?, made);
             }
             if !f(&inner)? {
                 return Ok(false);

@@ -492,22 +492,29 @@ fn a_false_assert_in_next_is_told_apart() {
 }
 
 #[test]
-fn except_at_a_key_of_the_wrong_type_is_refused() {
-    // TLC counts the second state only when its diagnostic pass built the tuple
+fn except_at_a_key_of_the_wrong_type_counts_every_initial_state() {
+    // TLC counts the second state because its diagnostic pass built the tuple
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
     let r = check(
         &dir.join("RuntimeTupleModelKey.tla"),
         &dir.join("RuntimeTupleModelKey.cfg"),
         &Options::default(),
         Limits::default(),
-    );
-    match r {
-        Err(Stop::Unsupported(why)) => assert_eq!(
-            why,
-            "an error checking an initial state, on a value whose source the interpreter does not track, where Init gives more initial states after it and TLC counts them only when its second pass built that value"
-        ),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    )
+    .expect("TLC's error");
+    let Verdict::InvariantError {
+        invariant,
+        message,
+        at: InvariantErrorAt::Initial(InitTotals::Replayed(2)),
+        ..
+    } = &r.verdict
+    else {
+        panic!("{:?}", r.verdict)
+    };
+    assert_eq!(invariant, "Inv");
+    let cause = "Attempted to access tuple at a non integral index: A";
+    assert!(message.to_string().contains(cause), "{message}");
+    assert_eq!(r.stats.distinct, 1);
 }
 
 /// `x \in SUBSET (1..22)` makes each of its 4,194,304 subsets as Init assigns it, so a limit
