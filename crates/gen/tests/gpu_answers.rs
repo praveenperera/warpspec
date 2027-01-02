@@ -89,6 +89,22 @@ fn a_network_of_functions_with_a_long_search() {
     )]);
 }
 
+/// A shared field whose sets raise an error is compared before a later name that differs, whichever
+/// side has it, and no field is compared past a name that differs
+#[test]
+fn record_sets_that_share_a_field() {
+    let cases = [
+        ("RecordSetsSharedLeft", invariant_error("Left"), (2, 2, 2)),
+        ("RecordSetsSharedRight", invariant_error("Right"), (2, 2, 2)),
+        ("RecordSetsSharedSooner", End::Pass, (2, 3, 2)),
+        ("RecordSetsSharedLater", End::Pass, (2, 3, 2)),
+        ("RecordSetsSharedSame", End::Pass, (2, 3, 2)),
+    ];
+    for (cfg, end, counts) in cases {
+        Case::regress("RecordSetsShared", cfg).compiles(end, counts);
+    }
+}
+
 /// Two functions merged with `@@`, one built by `:>` at a key known only at run time
 #[test]
 fn a_merge_of_functions_on_keys_of_the_moment() {
