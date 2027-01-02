@@ -34,7 +34,7 @@ pub const FAULT_UNKNOWN: u32 = 64;
 /// [`FAULT_OVERFLOW`] with no evaluation flags set). Bit 7 is reserved for [`NextFault::Fork`].
 pub const FAULT_TRAP_SHIFT: u32 = 8;
 
-/// 4-bit mask selecting the [`TrapReason`] field (`1..=9`, with `0` reserved for bare
+/// 4-bit mask selecting the [`TrapReason`] field (`1..=10`, with `0` reserved for bare
 /// [`FaultCause::EncodingLimit`]).
 pub const FAULT_TRAP_MASK: u32 = 0xF << FAULT_TRAP_SHIFT;
 
@@ -283,7 +283,7 @@ impl FaultCause {
     /// `Trap`).
     #[inline]
     pub const fn is_non_tlc_stop(self) -> bool {
-        matches!(self, Self::EncodingLimit | Self::Trap(_))
+        self.raised().is_none()
     }
 
     /// Whether this cause is an encoding or capacity limit (bare `EncodingLimit` or an
@@ -304,13 +304,14 @@ impl FaultCause {
     /// Trace JSON `violation.kind` string.
     #[inline]
     pub const fn violation_kind(self) -> &'static str {
-        match self {
-            Self::EncodingLimit | Self::Trap(_) => ViolationKind::Encoding.as_wire(),
-            Self::EvalError | Self::ModuleError | Self::UndefinedIdent | Self::UnknownError => {
-                ViolationKind::Evaluation.as_wire()
-            }
-            Self::AssertFalse => ViolationKind::Assert.as_wire(),
-        }
+        let kind = match self.raised() {
+            None => ViolationKind::Encoding,
+            Some(RaisedKind::Assert) => ViolationKind::Assert,
+            Some(
+                RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined | RaisedKind::Unknown,
+            ) => ViolationKind::Evaluation,
+        };
+        kind.as_wire()
     }
 }
 
