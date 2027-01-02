@@ -33,10 +33,18 @@ Counts are generated / distinct states. Time is wall time and memory the peak, w
 - **A loss found and closed.** Comparing 40 random models with groups above 40,320 showed seven that v0.4.0's `jit` answered and the first version of this work refused on `jit`, such as a set holding `{x, y}` within `A` and `{x, y}` within `B`. The check of each state above answers them.
 - **Comparing v0.4.0 with TLC.** No wrong answer of v0.4.0 was found in this class. It refused what relates two factors.
 
-## Random comparison (generator not in the branch)
-- 680 models with small groups (440 and 240 by seed group) against TLC: exit code, counts, violated invariant and trace. Three ways of finding the key were forced in turn: sorting, walking factor by factor, and the whole group. All agree with TLC on every model they answer. One reported difference was a line break in TLC's printed function.
-- 40 models with groups of 82,944 or 86,400 against TLC: every answer agrees.
-- 360 more of those against v0.4.0: every model v0.4.0 answered (104) gives the same verdict, counts and trace length on `jit` and `interp`.
+## Random comparison (generators not in the branch)
+| Models | Compared with | Result |
+|---|---|---|
+| 680 with small groups | TLC: exit code, counts, violated invariant, trace | Every answer agrees. Sorting, walking factor by factor and the whole group were each forced in turn on these. One reported difference was a line break in TLC's printed function |
+| 120 more with small groups | TLC and v0.4.0 `jit` | Every answer of both agrees with TLC |
+| 40 with groups of 82,944 or 86,400 | TLC | Every answer agrees |
+| 480 with such groups | v0.4.0 `jit` | No difference in the 135 that v0.4.0 answered, and none that only v0.4.0 answers |
+| 45 with 20 to 90 factors | TLC on the sets the states use | Every answer agrees, and none that only v0.4.0 answers |
+| 149 of the `symmetry` fuzz family, new shapes forced | TLC | 596 comparisons match, 0 mismatch |
+| 12 more in compact and spill storage and with `--continue` | TLC | 43 match, 0 mismatch |
+
+Some models are refused on `jit`, `interp` or both, as they were before this branch.
 
 ## Tests of v0.4.0
 | Test | What became of it |
@@ -51,22 +59,58 @@ An independent read of the whole diff found no wrong verdict, count or trace. It
 - A forced compiled `--simulate` that met a state relating two factors stopped without the group's order. It now gives it. `auto` and `interp` answer there.
 - `P(s) == Permutations(s)` and `UNION {Permutations(S)}` over 12 model values stopped without the count. The refusal now gives it.
 
-## Checks (so far)
+## Largest groups
+| Group | Time and peak memory |
+|---|---|
+| 8,3 | `jit` 0.4 s, 59 MB (v0.4.0 cold: 4.7 s, 717 MB) |
+| 8,8,8 | `jit` 1.4 s, 133 MB (v0.4.0: 32 s, 2080 MB) |
+| 6 sets of 8 | `jit` 3.2 s, 240 MB |
+| 12 sets of 8 | `jit` 8.8 s, 450 MB |
+| 24 sets of 8, the largest accepted | `jit` 31 s, 879 MB, for 25 states. `interp` 30 s, 888 MB |
+| One set of 9 | stops in 0.01 s and names 362880 |
+| 120 model values, two generators | stops in 7 s and 25 MB and names 120! |
+
+Time is mostly in listing the permutations at startup. In `interp` it also grows with the sum of the factors for every state: 8,8 took 19 s, and 8,8,8 did not finish in 45 s.
+
+## Checks
+All on the final commit, or on an earlier one with no later change to what the check covers.
+
 | Check | Result |
 |---|---|
-| `soundness_audit symmetry_factors` | 15 passed; the two failures were mistakes in new test models, fixed, rerun queued |
-| `soundness_audit symmetry_s` (storage, sets, simulation) | 16 passed |
-| `soundness_audit view_symmetry` | 17 passed |
-| `tests/check.rs symmetr` | 5 passed |
-| `tests/symmetry.rs`, `tests/symmetry_generated.rs`, `tests/schema.rs` | 38 passed |
-| `warpspec-abi`, `warpspec-sema`, `warpspec-tlc-value`, all targets | 528 passed |
-| `warpspec-lir`, `warpspec-cranelift` unit tests | 53 passed |
-| GPU crates (`gpu`, `ptx`, `metal`, `cuda`) unit tests | 183 passed |
-| `warpspec-host` unit tests | 247 passed |
-| `warpspec-gen`, all targets | 551 passed, rerun after the last change queued |
+| `cargo fmt --check`: workspace, `xtask`, `crates/host` | clean |
+| clippy `-D warnings`: workspace, all targets | clean |
+| clippy `-D warnings`: `crates/host` | clean, before a change of three lines in a test |
+| clippy `-D warnings`: `xtask`, all targets | clean with the patch named under "Open problems" |
+| `cargo xtask check-arch`, `cargo xtask check-internal-ids` | no violations |
+| `warpspec-abi`, `-sema`, `-tlc-value`, all targets | 528 passed |
 | `warpspec-interp`, all targets | 633 passed, 8 failed: each reads a file of `corpus/`, which this clone does not have |
-| `xtask` clippy and tests | pass with a one-line patch that is not on the branch, see "Open problems" |
-| `xtask fuzz diff`, new symmetry shapes only | 596 comparisons match TLC, 0 mismatch |
+| `warpspec-gen`, all targets | GENRESULT |
+| `warpspec-lir`, `-cranelift` unit tests | 53 passed |
+| `warpspec-gpu`, `-ptx`, `-metal`, `-cuda` unit tests | 183 passed |
+| `warpspec-host` unit tests | 247 passed |
+| `warpspec` unit tests | 193 passed |
+| Root suites: `symmetry`, `symmetry_generated`, `schema`, `varying_maps`, `device_emission` | 61 passed |
+| `tests/check.rs`, filter `symmetr` | 5 passed |
+| 13 more root suites, filters `symmetr`, `packed_symmetry`, `orbit` | 10 passed |
+| `soundness_audit symmetry_factors` | 17 passed |
+| `soundness_audit`, filters `symmetry_s`, `view_symmetry`, `symmetr`, `generator_record`, `intern_order` | 76 passed |
+| `xtask` unit tests | pass with the patch and the Java proxy variables of this container unset |
+| `xtask` integration tests, 7 of the targets | 88 passed |
+
+Each model of `symmetry_factors` that answers stops on the commit before the draft. `OwnPairs` also stops without the check of each state, and `OwnMany` with the 64-factor limit. Taking factors apart where it is wrong gives 4 states instead of 3 for `Mapped` and 9 instead of 8 for `Related`.
+
+## Not run
+- Anything on a GPU, and `ptxas`. The GPU kernels are lowered and checked as LIR, PTX and MSL text only.
+- The 8 `warpspec-interp` tests that need `corpus/`. Fetching it reads another GitHub repository, which this session may not do.
+- The whole `soundness_audit`, as told, and the rest of the root suites.
+- `xtask` tests `fuzz_diff`, `cli`, `bench_cli`, `completion_gate`, `package_check`, `process` and `tlc_bench` were not rerun after the last `xtask` change.
+- The release checks: corpus comparison, `jit-coverage`, the full cross-product, `just pre-push` as one command.
+- TLC on 8,8 and larger, and on groups it cannot list. `OwnMany` (2^70) rests on TLC's answer for the four sets its states use.
 
 ## Open problems
-- The `xtask` tests do not compile with Rust 1.100.1, the stable version here: `xtask/src/sentinel.rs:518` needs `|probe, pass: bool|`. The file is the same as before this branch, so it was left alone. All `xtask` checks here ran on a copy with that patch.
+- **Needs your decision: `xtask/src/sentinel.rs:518`.** The `xtask` tests do not compile with Rust 1.100.1, the stable version here. It needs `|probe, pass: bool|`. This branch did not change that file, so the fix is not on it.
+- **`results/release-inventory.json`** needs its audit lists refreshed on each platform: 17 tests are new, all in `soundness_audit::symmetry_factors`, so the counts and hashes of the shards change. No test was renamed or removed there. The cross-product list is unchanged.
+- **A state that relates two factors of a group above 40,320** stops on every engine, as in v0.4.0. TLC answers, by walking the whole group.
+- **Forced `jit` or `rustc` with `--simulate`** stops on such a state too, though a simulation needs no key. `auto` and `interp` answer. The compiled code is the one a search uses. v0.4.0 also stopped.
+- **26 or more sets of 8** stop after about 20 s at the limit of 1,000,000 members of a set, without the group's order. TLC has the same limit, which `-maxSetSize` raises.
+- **The fuzz tool** downloaded the CommunityModules jar from its public release page when it started. Nothing of this project was sent.
