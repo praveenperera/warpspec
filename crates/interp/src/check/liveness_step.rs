@@ -1,5 +1,6 @@
 //! TLC's liveness step on an expanded state, and the temporal check past a SYMMETRY
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use warpspec_abi::check_order::CycleSearch;
@@ -93,6 +94,7 @@ pub(super) fn unreduced_liveness<'p>(
         cont: None,
         finalizing: None,
         prefix: None,
+        interrupted: Cell::new(None),
         evidence: Live,
         dfid: None,
         row: None,

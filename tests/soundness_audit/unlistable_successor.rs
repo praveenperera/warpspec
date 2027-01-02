@@ -105,8 +105,9 @@ impl<'a> Case<'a> {
                 Want::Passes => (0, 5, None),
                 Want::Unlisted(_) => (75, 5, Some(3)),
                 Want::Uncounted(_) => (75, 4, Some(3)),
-                Want::Violated(exit, _) => (exit, 5, Some(4)),
-                Want::Raises(_) => (75, 5, Some(4)),
+                // TLC prints no row for a state it cannot fingerprint
+                Want::Violated(exit, _) => (exit, 5, Some(3)),
+                Want::Raises(_) => (75, 5, Some(3)),
             };
             assert_eq!(code, Some(exit), "{at}");
             assert_eq!(counts(&v), (generated, 4, 4), "{at}");

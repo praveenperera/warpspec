@@ -1,5 +1,6 @@
 //! The search itself: its state, how far it may go, and how it starts and ends
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
@@ -25,7 +26,7 @@ use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, Unreduced, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
-use crate::check::recovery::{Ending, Finalizing};
+use crate::check::recovery::{Ending, Finalizing, PrintedPrefix};
 use crate::check::report::Trace;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Node, Pool, Seen};
@@ -78,6 +79,8 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) finalizing: Option<Finalizing>,
     /// The path of the safety-temporal violation the search met, for a caller to finalize
     pub(super) prefix: Option<PrefixStates>,
+    /// Where TLC's printing of the trace recovered last ended early
+    pub(super) interrupted: Cell<Option<PrintedPrefix>>,
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
@@ -290,6 +293,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         cont,
         finalizing,
         prefix: None,
+        interrupted: Cell::new(None),
         evidence,
         dfid,
         row: None,

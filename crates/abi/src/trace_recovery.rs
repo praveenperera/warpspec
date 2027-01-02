@@ -1250,6 +1250,8 @@ pub enum StepEvidence {
     FailsLikeTlc(RecoveryFailureKind),
     /// The engine could not tell what TLC meets in the phase
     Undetermined(Uncertainty),
+    /// TLC never comes to the phase, as it stopped printing at a state it cannot fingerprint
+    NotReached,
 }
 
 /// What an engine found TLC meets in one pass of its recovery
@@ -1557,7 +1559,8 @@ const fn read_pass(
                 StepEvidence::NotGathered
                 | StepEvidence::Clean
                 | StepEvidence::FailsLikeTlc(_)
-                | StepEvidence::Undetermined(_) => return Err(Why::PlanDisagreement(phase)),
+                | StepEvidence::Undetermined(_)
+                | StepEvidence::NotReached => return Err(Why::PlanDisagreement(phase)),
             }
         }
         match evidence {
@@ -1573,12 +1576,17 @@ const fn read_pass(
             }
             // evidence for a phase TLC takes rests on a path the engine has, whatever part of
             // it the display was cut to
-            StepEvidence::Clean | StepEvidence::FailsLikeTlc(_) | StepEvidence::Undetermined(_)
+            StepEvidence::Clean
+            | StepEvidence::FailsLikeTlc(_)
+            | StepEvidence::Undetermined(_)
+            | StepEvidence::NotReached
                 if !path.at_hand() =>
             {
                 return Err(Why::PlanDisagreement(phase));
             }
             StepEvidence::Clean => {}
+            // the row that ended the printing ends the pass under every plan
+            StepEvidence::NotReached => return Ok(found),
             StepEvidence::Undetermined(u) => {
                 return Err(if plan.admits_uncertainty(phase, u) {
                     Why::Uncertain(phase, u)
