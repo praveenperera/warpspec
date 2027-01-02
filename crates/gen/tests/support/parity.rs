@@ -41,6 +41,15 @@ use warpspec_sema::hir::IdSpace;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::TlcException;
 
+/// The repository root, whether the including suite is the root package's or this crate's
+pub fn repo_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    match manifest.join("crates").is_dir() {
+        true => manifest.to_path_buf(),
+        false => manifest.join("../.."),
+    }
+}
+
 /// The CPU verdict request every case compiles for, with the checker's runtime granted
 pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
@@ -201,9 +210,7 @@ impl Case {
 
     /// The module `spec` under the cfg `cfg` in `dir`, from the repository root
     pub fn repo(dir: &str, spec: &str, cfg: &str) -> Self {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir);
+        let dir = repo_root().join(dir);
         Self {
             name: cfg.into(),
             spec: dir.join(format!("{spec}.tla")),
