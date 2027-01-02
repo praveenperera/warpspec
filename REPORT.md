@@ -1,17 +1,23 @@
-BLOCKED: waiting for the answer to DESIGN.md
+WORKING
 Mode: 1 "permissionMode":"auto"
 
 # A storage option must not take away an answer
 
-- **Nothing to merge yet.** `cloud/storage-options` is still its starting commit,
-  `7e32ce302792ae7a87953215552dada455f66dd8`. That is why this report has no `READY:` line: it would point
-  integration at an unchanged branch.
-- **Step 1 is finished.** `DESIGN.md` beside this file has the measurements, the design and five questions. The brief
-  asks for an answer before any product code, and none has come. The scheduled message about tonight's integration
-  says it approves nothing, so I do not read it as that answer.
-- **To unblock:** answer the five questions at the end of `DESIGN.md`, or write "go ahead with the defaults". Each
-  question says what I do then.
-- **What is still missing:** all of step 2, so every loss listed in `DESIGN.md` is still open.
+- **The design is approved and step 2 has started.** The owner's changes are in the list below.
+- **The three ordered branches are merged** into `cloud/storage-options`: `simplify/local-reasoning` (`d152f26d5`),
+  `cloud/one-owner` (`53abcfd48`) and `cloud/cli-losses` (`bd59ad712`). The merge builds; its tests are running.
+- **Nothing is READY yet.** Every loss listed in `DESIGN.md` is still open.
+
+## What the owner decided
+
+1. The floor of 64 MiB is only for options that state bytes: `--spill`, `--spill-ram`, `--auto-ram`, and `--compact`
+   with `--spill`. `--compact B` alone counts states, and has the plain check's byte limit.
+2. `WideFan` under `--spill` and `--auto-ram 256M` is an **open loss**. The compiler has to take it back.
+3. `--compact` answers specs that print or write registers.
+4. `--compact` with liveness refuses where the compiler gives no answer, and keeps the answers the compiler gives.
+5. A recovered search starts again from Init only where the reason belongs to the spec. Where it is room, it stops and
+   the checkpoint stays.
+6. Memory limits come first, checkpoints second. The release needs both.
 
 ## What this session did
 
