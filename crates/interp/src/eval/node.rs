@@ -563,7 +563,10 @@ impl<'p> Machine<'p> {
                     St::Partial(p) => match p.split_at_checked(self.prog.hir.vars.len()) {
                         Some((own, apart)) if apart.iter().all(Option::is_none) => St::Partial(own),
                         Some(_) | None => {
-                            return Err(Fault::unsupported("ENABLED outside a state"));
+                            return Err(Fault::unsupported(
+                                "an ENABLED after an action assigned a variable that an \
+                                 instance's ENABLED primes apart",
+                            ));
                         }
                     },
                 };

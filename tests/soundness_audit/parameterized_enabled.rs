@@ -475,7 +475,8 @@ Next == x < 2 /\\ ((x' = x + 1 /\\ {p}!CanGo) \\cdot ({p}!Low /\\ x' = x + 1))"
         let main = format!(
             "{COUNT}{instance}
 Inv == /\\ ENABLED ((x' = 1 /\\ {p}!CanGo) \\cdot (x' = x + 1 /\\ {p}!Low))
-       /\\ ~ENABLED ((x' = 2) \\cdot (x' = x + 1 /\\ {p}!Low))"
+       /\\ ~ENABLED ((x' = 2) \\cdot (x' = x + 1 /\\ {p}!Low))
+       /\\ ENABLED (x' = 1 /\\ {p}!Low') /\\ ~ENABLED (x' = 2 /\\ {p}!Low')"
         );
         let cfg = format!("{STEPS}INVARIANT Inv\n");
         assert_answer(
@@ -518,7 +519,7 @@ After == ENABLED (Step \cdot (CanGo /\ c' = 2 /\ d' = d))";
             (Some(1), &"stopped".into()),
             "{backend}: {v}"
         );
-        assert_eq!(v["error"]["kind"], "unsupported", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
         assert!(
             v["violation"].is_null() && v["stats"].is_null(),
             "{backend}: {v}"
@@ -581,6 +582,354 @@ Next == x < 2 /\\ x' = x + 1 /\\ UNCHANGED {name}\nInv == {p}!Of({name})"
                 JIT,
                 Want::Passes(3, 3, 3),
             );
+        }
+    }
+}
+
+/// TLC's answer to a model of [`stateful_instances_and_scoped_values_answer_as_tlc_does`]
+#[derive(Clone, Copy, Debug)]
+enum FromTlc {
+    /// This exit code, with counts where the search ends
+    Answer(i32),
+    /// Exit 150, with a message SANY's error names too
+    Refused(&'static str),
+}
+
+/// Parameterized instances with variables, substitutions SANY refuses and `X = [M]v` cfg values.
+/// v0.4.0 refused the ones marked `Answer`, except `local`
+#[test]
+fn stateful_instances_and_scoped_values_answer_as_tlc_does() {
+    use FromTlc::{Answer, Refused};
+
+    let behavior = "INIT Init\nNEXT Next\n";
+    let c = (
+        "C",
+        "EXTENDS Naturals\nVARIABLE ctr\nInit == ctr = 0\nInc == ctr < 2 /\\ ctr' = ctr + 1\nFair == WF_ctr(Inc)",
+    );
+    let cases: &[(&str, &[(&str, &str)], &str, FromTlc)] = &[
+        // the parameter stands for C's variable, which C's ENABLED primes as C's own; the
+        // deadlock at 2 comes before the property
+        (
+            "paramvar",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nVARIABLE x\nP(ctr) == INSTANCE C\nInit == x = 0\nNext == P(x)!Inc\nSpec == Init /\\ [][Next]_x\nLive == P(x)!Fair",
+                ),
+                c,
+            ],
+            "SPECIFICATION Spec\nPROPERTY Live\n",
+            Answer(11),
+        ),
+        // a variable stands for a state function, never x'
+        (
+            "primedsub",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE C WITH ctr <- x'\nInit == x = 0\nNext == P(1)!Inc",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Level error in instantiating module 'C'"),
+        ),
+        // TLC primes ctr under C's ENABLED as a variable of its own
+        (
+            "enabled",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nVARIABLE x\nP(k) == INSTANCE C WITH ctr <- k\nInit == x = 0\nNext == P(x)!Inc\nSpec == Init /\\ [][Next]_x\nLive == P(x)!Fair",
+                ),
+                c,
+            ],
+            "SPECIFICATION Spec\nPROPERTY Live\n",
+            Answer(11),
+        ),
+        (
+            "nodef",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
+                ),
+                ("N", "Get == 1"),
+            ],
+            "CONSTANT Nope = [N]v\nINIT Init\nNEXT Next\n",
+            Answer(0),
+        ),
+        (
+            "args",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get(1)\nNext == UNCHANGED x",
+                ),
+                ("N", "Get(a) == a"),
+            ],
+            "CONSTANT Get = [N]v\nINIT Init\nNEXT Next\n",
+            Answer(0),
+        ),
+        // TLC primes C's variables under C's ENABLED as variables of their own, where
+        // substituting both by x' would make CanGo false
+        (
+            "enabledinv",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE D WITH c <- k, d <- k\nInit == x = 0\nNext == UNCHANGED x\nInv == P(x)!CanGo",
+                ),
+                (
+                    "D",
+                    "VARIABLES c, d\nStep == c' = 1 /\\ d' = 2\nCanGo == ENABLED Step",
+                ),
+            ],
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            Answer(0),
+        ),
+        // TLC: semantic error, x' is action-level
+        (
+            "viadef",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nBad == x'\nP(k) == INSTANCE C WITH ctr <- Bad\nInit == x = 0\nNext == x' = 0 /\\ P(1)!Inc",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Level error in instantiating module 'C'"),
+        ),
+        // TLC: semantic error, nothing substitutes C's v
+        (
+            "implicitvar",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE E WITH c <- k\nInit == x = P(1)!Read\nNext == UNCHANGED x",
+                ),
+                ("E", "VARIABLES c, v\nRead == c"),
+            ],
+            behavior,
+            Refused("Substitution missing for symbol v"),
+        ),
+        // TLC: semantic error, the parameter redeclares Main's x
+        (
+            "shadow",
+            &[
+                (
+                    "Main",
+                    "VARIABLES x, y\nP(y) == INSTANCE C WITH ctr <- y\nInit == x = 0 /\\ y = 0\nNext == P(x)!Inc /\\ UNCHANGED y",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Multiply-defined symbol 'y'"),
+        ),
+        // the value replaces A's LOCAL Val and not B's
+        (
+            "local",
+            &[
+                (
+                    "Main",
+                    "EXTENDS A, B\nVARIABLE x\nInit == x = Read\nNext == UNCHANGED x",
+                ),
+                ("A", "LOCAL Val == 0\nRead == Val"),
+                ("B", "Val == 0"),
+            ],
+            "CONSTANT Val = [A]1\nINIT Init\nNEXT Next\n",
+            Answer(0),
+        ),
+        // TLC: semantic errors even though nothing uses P
+        (
+            "unusedlevel",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nBad == x'\nP(k) == INSTANCE C WITH ctr <- Bad\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Level error in instantiating module 'C'"),
+        ),
+        (
+            "implicitlevel",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nctr == x'\nP(k) == INSTANCE C\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Level error in instantiating module 'C'"),
+        ),
+        (
+            "unusedmissing",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE E WITH c <- k\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                ("E", "VARIABLES c, v\nRead == c"),
+            ],
+            behavior,
+            Refused("Substitution missing for symbol v"),
+        ),
+        (
+            "dupparam",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k, k) == INSTANCE C WITH ctr <- k\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Multiply-defined symbol 'k'"),
+        ),
+        (
+            "dupinst",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE C WITH ctr <- k\nP(k, q) == INSTANCE C WITH ctr <- k\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Multiply-defined symbol 'P"),
+        ),
+        (
+            "dupwith",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE C WITH ctr <- 0, ctr <- 1\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Multiple substitutions for symbol 'ctr'"),
+        ),
+        (
+            "badtarget",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nI == INSTANCE C WITH nope <- x, ctr <- x\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Identifier 'nope' is not a legal target of a substitution"),
+        ),
+        (
+            "cdot",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE C WITH ctr <- (TRUE \\cdot TRUE)\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Level error in instantiating module 'C'"),
+        ),
+        (
+            "plainparam",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE C WITH ctr <- k\nP == INSTANCE C WITH ctr <- 0\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Multiply-defined symbol 'P"),
+        ),
+        // TLC rejects N, though Main never uses its instance of it
+        (
+            "nestedmissing",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE N\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                ("N", "INSTANCE C"),
+                c,
+            ],
+            behavior,
+            Refused(
+                "module N at line 2, col 1 to line 2, col 10: Substitution missing for symbol ctr",
+            ),
+        ),
+        (
+            "arity",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nctr(k) == k\nP(k) == INSTANCE C\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                c,
+            ],
+            behavior,
+            Refused("Wrong number of arguments (0) given to operator 'ctr'"),
+        ),
+        // B's INSTANCE sees only B's names, not those of A, which Main also extends
+        (
+            "sibling",
+            &[
+                (
+                    "Main",
+                    "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                ("A", "ctr == 0"),
+                ("B", "I == INSTANCE C"),
+                c,
+            ],
+            behavior,
+            Refused(
+                "module B at line 2, col 1 to line 2, col 15: Substitution missing for symbol ctr",
+            ),
+        ),
+    ];
+    for &(case, files, cfg, want) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (name, body) in files {
+            let text = format!("---- MODULE {name} ----\n{body}\n====\n");
+            std::fs::write(dir.path().join(format!("{name}.tla")), text).expect("write a module");
+        }
+        let tla = dir.path().join("Main.tla");
+        let conf = dir.path().join("Main.cfg");
+        std::fs::write(&conf, cfg).expect("write the cfg");
+        for &backend in JIT {
+            let (code, v) = check(&tla, &conf, backend, &[]);
+            let at = format!("{case} on {backend}: {v}");
+            match want {
+                Answer(0) => {
+                    assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
+                    assert_eq!(counts(&v), (1, 2, 1), "{at}");
+                }
+                Answer(exit) => {
+                    assert_eq!(
+                        (code, &v["result"]),
+                        (Some(exit), &"deadlock".into()),
+                        "{at}"
+                    );
+                    let trace = v["trace"].as_array().expect("a trace");
+                    let held: Vec<&Value> = trace.iter().map(|s| &s["tla"]["x"]).collect();
+                    assert_eq!(held, ["0", "1", "2"], "{at}");
+                }
+                Refused(why) => {
+                    assert_eq!(code, Some(150), "{at}");
+                    assert_eq!(v["error"]["kind"], "spec", "{at}");
+                    let message = v["error"]["message"].as_str().expect("a message");
+                    assert!(message.contains(why), "{at}");
+                }
+            }
         }
     }
 }
