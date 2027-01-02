@@ -626,8 +626,8 @@ decide:
 - Where TLC names no invariant, no property or no totals, any that WarpSpec gives are accepted.
 - TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
   `docs/cli.md` says. That difference alone is not a failure.
-- WarpSpec's integers have 64 bits by default, so a model on which TLC's 32-bit integers
-  overflow is checked with `tlc_ints = true`.
+- WarpSpec's integers have 64 bits by default, so TLC decides a model on which its 32-bit
+  integers overflow only with `tlc_ints = true`. Without it, the previous release's answer counts.
 
 A stop that replaces an answer needs an entry in `xtask/src/verify/kept_answers/allowed.rs`. An
 entry names a case, the engines and the ways to search, never the stop's message, and holds only

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::Result;
 
 use super::answer::{self, Limit, Run};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
@@ -39,11 +39,14 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         let spec = dir.path().join(format!("{}.tla", case.module()?));
         let cfg = dir.path().join(format!("{}.cfg", case.cfg));
         let ran = oracle.tool_run(&spec, &cfg, &flags)?;
-        if let ToolRun::Exited { stdout, .. } = &ran {
-            ensure!(
-                case.flags.tlc_ints || !stdout.contains(TLC_INT_OVERFLOW),
-                "TLC's 32-bit integers overflow, so it decides only a case with tlc_ints"
-            );
+        if let ToolRun::Exited { exit, stdout } = &ran
+            && !case.flags.tlc_ints
+            && let Some(message) = stdout.lines().find(|l| l.contains(TLC_INT_OVERFLOW))
+        {
+            return Ok(Tlc::NoAnswer {
+                exit: *exit,
+                message: message.to_owned(),
+            });
         }
         answer::of_tool_run(ran, search)
     };
