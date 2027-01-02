@@ -2,11 +2,10 @@
 //!
 //! Startup runs as a check's does, since the model is compiled from what it gives, but the
 //! check that follows makes startup's effects itself. So a build makes none of its writes,
-//! runs no process and never shows its prints ([`Withheld`]). A CSV, JSON or CBOR write counts
-//! as made only so compilation can proceed to a ready model. What a later read finds would
-//! depend on a write nobody made, so such a read stops the build rather than guess, and if
-//! startup settles the check or errors after skipping a write, the build refuses rather than
-//! publish a result computed past an unvalidated or skipped write
+//! runs no process and never shows its prints ([`Withheld`]). A CSV, JSON or CBOR write gives
+//! what it gives the check, as the build tries whether its file opens, so a check that startup
+//! settles ends here as it does there. What a later read finds would depend on a write nobody
+//! made, so such a read stops the build rather than guess
 
 use super::{
     CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility,
@@ -14,12 +13,12 @@ use super::{
 };
 use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
-use crate::request::{Backend, Cpu, Mode, Request};
+use crate::request::{Backend, Cpu, CudaBackend, Mode, Request};
 use crate::runner::rustc;
-use std::path::Path as FilePath;
+use std::path::{Path as FilePath, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::CompileOptions;
@@ -32,14 +31,18 @@ use warpspec_interp::{
 #[derive(Debug)]
 struct Withheld {
     startup: Arc<CheckEffects>,
-    /// Whether startup counts on a write the build did not make
-    wrote: AtomicBool,
+    /// The files of the writes the build did not make
+    skipped: Mutex<Vec<PathBuf>>,
     /// Whether startup needed an effect or a read the build cannot give it, so what it found
     /// stands for no check
     asked: AtomicBool,
 }
 
 impl Withheld {
+    fn skipped(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.skipped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn withhold(&self, what: &str) -> Result<(), String> {
         self.asked.store(true, Ordering::Relaxed);
         Err(format!("--build-only {what}"))
@@ -64,13 +67,19 @@ impl EffectObserver for Withheld {
         self.startup.print(startup, output, line)
     }
 
-    fn startup_write(&self, _: &FilePath) -> StartupWrite {
-        self.wrote.store(true, Ordering::Relaxed);
-        StartupWrite::Committed
+    fn startup_write(&self, path: &FilePath) -> StartupWrite {
+        let mut skipped = self.skipped();
+        // a JSON or CBOR write makes the directories its path names, which this one may need
+        let makes = |at: &FilePath| skipped.iter().any(|w| w != at && w.starts_with(at));
+        if path.ancestors().any(|at| makes(at) && !at.exists()) {
+            self.asked.store(true, Ordering::Relaxed);
+        }
+        skipped.push(path.to_owned());
+        StartupWrite::Withheld
     }
 
     fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
-        if event == EffectEvent::Observe(Observation::World) && self.wrote.load(Ordering::Relaxed) {
+        if event == EffectEvent::Observe(Observation::World) && !self.skipped().is_empty() {
             return self.withhold("made no write for this to read");
         }
         self.startup.record(event, startup)
@@ -87,6 +96,13 @@ enum StartupBuild {
     Settled(report::Completion),
     /// Startup produced a ready run and handed it to [`build`]
     Ready(Result<Outcome, Stop>),
+}
+
+/// What the options ask to build for
+enum Target {
+    Cpu(Engine),
+    /// Nothing is built for the GPU, so only an answer startup gives can be reported
+    Gpu(Option<CudaBackend>),
 }
 
 /// What a build came to
@@ -106,23 +122,16 @@ pub(super) fn run(
     store: Option<&Store>,
     mut output: report::Output,
 ) -> ExitCode {
-    let engine = match (&r.mode, r.backend) {
+    let target = match (&r.mode, r.backend) {
         (Mode::Walk(_), _) => {
             return output.stop(Stop::Unsupported(
                 "--build-only builds a search, not --simulate or --generate".into(),
             ));
         }
-        (_, Backend::Gpu { cuda }) => {
-            let stop = eligibility::mode_without_cpu(
-                cuda,
-                "--build-only builds for the CPU, not the GPU",
-                &mut output,
-            );
-            return output.stop(stop);
-        }
+        (_, Backend::Gpu { cuda }) => Target::Gpu(cuda),
         (_, Backend::Cpu(cpu) | Backend::Automatic { cpu, .. }) => match cpu {
-            Cpu::Auto | Cpu::Jit => Engine::Jit,
-            Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Engine::Rustc,
+            Cpu::Auto | Cpu::Jit => Target::Cpu(Engine::Jit),
+            Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Target::Cpu(Engine::Rustc),
             Cpu::Rustc => {
                 return output.stop(Stop::Unsupported(
                     "--build-only --cpu-backend rustc with the cache off, which keeps no runner"
@@ -142,7 +151,7 @@ pub(super) fn run(
     };
     let withheld = Arc::new(Withheld {
         startup: Arc::clone(&effects),
-        wrote: AtomicBool::new(false),
+        skipped: Mutex::new(Vec::new()),
         asked: AtomicBool::new(false),
     });
     r.options.dfid = plan.depth;
@@ -156,13 +165,14 @@ pub(super) fn run(
         StartupOutcome::Settled(done) => Ok(StartupBuild::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
-        StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(build(
-            &ready,
-            engine,
-            r.compile,
-            store,
-            &mut output,
-        ))),
+        StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(match target {
+            Target::Cpu(engine) => build(&ready, engine, r.compile, store, &mut output),
+            Target::Gpu(cuda) => Err(eligibility::mode_without_cpu(
+                cuda,
+                "--build-only builds for the CPU, not the GPU",
+                &mut output,
+            )),
+        })),
     });
     if withheld.asked.load(Ordering::Relaxed) {
         return output.misused(
@@ -170,15 +180,6 @@ pub(super) fn run(
              constants need, such as IOExec's or a write a later read depends on, and a build \
              performs none",
             Some("run `warpspec check` on the spec, which performs them and builds the model"),
-        );
-    }
-    if withheld.wrote.load(Ordering::Relaxed)
-        && matches!(result, Ok(StartupBuild::Settled(_)) | Err(_))
-    {
-        return output.misused(
-            "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
-             write, and a build performs no writes",
-            Some("run `warpspec check` on the spec, which performs its writes and checks the spec"),
         );
     }
     match result {
@@ -224,6 +225,7 @@ fn build(
         Ok(package) => package,
         Err(error) => {
             let reason = lower_decline(error)?;
+            output.record_decline(&reason);
             return Ok(Outcome::Declined(Fallback::new(
                 FallbackKind::from(&reason),
                 reason.to_string(),
