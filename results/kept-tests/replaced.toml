@@ -918,3 +918,9 @@ test = "warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc
 change = { weakened = "1d75a56e9b7851aabb8ac338394573bb5dd6eff9cac458e724a239fdd278b5c2" }
 protected_by = ["warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"]
 reason = "The JIT gives the answer either way. The probe it runs beside stops at the register write, or is outrun before it gets there, and the test requires the typed reason of each"
+
+[[replaced]]
+test = "xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"
+change = { weakened = "6c911f7e98c0b7e60dc08cea119cd2c04da5c1b083307ab418ef52024c0631e6" }
+protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"]
+reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
