@@ -109,8 +109,9 @@ Other tests that went:
 ## Status
 
 - **Done:** all tasks in the brief are committed and pushed, at `5e7762be`.
-- **Now:** the full `check` suite waits for `view_identity`, which builds with rustc, and then runs.
-- **Left:** those two results and the final report.
+- **Now:** the last 59 tests of `check` are running, with a limit of 45 minutes.
+- **Left:** their result and the final report.
+- **Slowed it down:** the rustc runner for `specs/regress/TraceValues.tla` was still compiling after 12 minutes, while the other tests waited for its lock. The Rust that WarpSpec writes for it is the same byte for byte on `7e32ce302`, so this is not new.
 
 ## Checks
 
@@ -133,8 +134,14 @@ All at `5e7762be`, unless a row says otherwise.
 | interp, value, tlc-value, abi, trace, intern and lir crates | passed but for the tests in the next two rows |
 | 8 interp tests in `community`, `parity` and `scoped_corpus` | fail: the example corpus is not on this machine |
 | 9 lir tests in `diff_fuzz` | fail: clang's AddressSanitizer library is not on this machine. My change in that crate is one message |
-| `view_identity`, full `check` | running |
+| `view_identity` | 43 of 45 passed when I stopped it. It builds a rustc runner for each case |
+| `check`, 228 tests | 163 passed, 4 failed and 59 are running. I did not finish `cpu_backends_agree_on_liveness` and `cpu_backends_agree_with_each_other_and_tlc`, which build the slow runner above |
+
+The four failures in `check` are the same on `7e32ce302`:
+
+- `dump_dot_and_coverage_match_tlc` and `interned_corpus_models_check_without_a_rust_toolchain` need the example corpus.
+- `a_model_value_key_on_an_initial_tuple_is_tlcs_error` (0.4.0 and TLC exit 75, now 1) and `random_walks_check_several_temporal_properties` (0.4.0 exits 0, now 1) are losses that `cloud/default-losses-report` lists. I left them to that session.
 
 The new tests, run against the source of `7e32ce302`, fail as they should. The exceptions restore coverage of behavior that was not lost: `error_exits_follow_the_search_mode`, `a_trace_dump_holds_every_value_as_tlcs_json`, `an_overflow_in_an_action_constraint_is_tlcs_error`, `a_temporal_check_under_symmetry_searches_every_state_and_says_so`.
 
-Not run: the unfiltered `soundness_audit` (the brief forbids it), the other root suites, `just pre-push` as one command (its parts ran by hand, without the lir and corpus tests above), anything on a GPU or on macOS, and `crates/host` with `--release`, `chaos` and `perf_worker_liveness`.
+Not run: the unfiltered `soundness_audit` (the brief forbids it), the other root suites, `just pre-push` as one command (its parts ran by hand, without the lir and corpus tests above), anything on a GPU or on macOS, and `crates/host` with `--release`. Its `chaos` and `perf_worker_liveness` tests passed in a debug build.
