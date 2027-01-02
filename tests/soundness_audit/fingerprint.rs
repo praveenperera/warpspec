@@ -164,7 +164,7 @@ Alias == [first |-> x[1]]
 "#;
 
 /// The body of a DOT graph with its nodes numbered in the order it writes them, since TLC
-/// and warpspec fingerprint a state differently
+/// and warpspec fingerprint a state differently, and its rank groups last, as TLC writes them
 fn numbered(text: &str) -> String {
     let (_, body) = text.split_once("color=\"white\";\n").expect(text);
     let body = body.trim_end().strip_suffix("\n}\n}").expect(text);
@@ -178,17 +178,20 @@ fn numbered(text: &str) -> String {
         }
     }
     let node = |id: &str| format!("#{}", nodes.iter().position(|n| *n == id).expect(text));
-    let lines = body.lines().map(|line| {
-        if let Some(group) = line.strip_prefix("{rank = same; ") {
-            let group = group.strip_suffix(";}").expect(text);
-            let group: Vec<String> = group.split(';').map(node).collect();
-            return format!("{{rank = same; {};}}", group.join(";"));
-        }
-        let (head, rest) = line.split_once(" [label=\"").expect(text);
-        let head: Vec<String> = head.split(" -> ").map(node).collect();
-        format!("{} [label=\"{rest}", head.join(" -> "))
-    });
-    lines.collect::<Vec<_>>().join("\n")
+    let (ranks, lines): (Vec<String>, Vec<String>) = body
+        .lines()
+        .map(|line| {
+            if let Some(group) = line.strip_prefix("{rank = same; ") {
+                let group = group.strip_suffix(";}").expect(text);
+                let group: Vec<String> = group.split(';').map(node).collect();
+                return format!("{{rank = same; {};}}", group.join(";"));
+            }
+            let (head, rest) = line.split_once(" [label=\"").expect(text);
+            let head: Vec<String> = head.split(" -> ").map(node).collect();
+            format!("{} [label=\"{rest}", head.join(" -> "))
+        })
+        .partition(|line| line.starts_with('{'));
+    [lines, ranks].concat().join("\n")
 }
 
 /// The graph `--fp128 --dump-dot` writes of [`COLLIDING`] is TLC's on every backend
@@ -203,7 +206,7 @@ fn assert_wide_graph(cfg: &str, counts: (u64, u64, u64), tlc: &str) {
         .filter(|l| l.starts_with('#') && !l.contains(" -> "))
         .count();
     let edges = tlc.lines().filter(|l| l.contains(" -> ")).count();
-    for backend in BACKENDS.iter().chain(["interp"]) {
+    for backend in BACKENDS.iter().copied().chain(["interp"]) {
         let (code, v) = check(&tla, &cfg, backend, &extra);
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");
