@@ -122,8 +122,9 @@ Classify every TLC difference before changing code or test expectations:
   other run that must cover rustc. Go through such a list with `harness::active_backends`,
   `harness::active_rows` for a table with a backend in each row, or a `BackendList` from
   `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
-  in a crate's own tests. A test about the `rustc` runner's build, cache or process may run it
-  every time, and needs an entry with its reason in `RUSTC_TESTS` of
+  in a crate's own tests. A unit test of the command that builds a runner takes its engine from
+  `active_rows` of `tests/support/backends.rs`. A test about the `rustc` runner's build, cache
+  or process may run it every time, and needs an entry with its reason in `RUSTC_TESTS` of
   `xtask/src/arch/rules.rs`. `cargo xtask check-arch` rejects each mistake. A test that only
   runs `rustc` has a name ending in `_on_rustc`, or is in a module with one, and panics without
   the variable, so no job lists it as passed when it checked nothing. Run a suite that has one

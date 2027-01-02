@@ -11,7 +11,7 @@ use super::report::{ArchReport, Found, Location, RuleKind};
 use super::rules::{
     BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
     OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, RUSTC_TESTS, RustcTest,
-    SINGLE_OWNERS, SLOT_FUNCTIONS, Scope, SingleOwner, TEST_HARNESS, TEST_HELPERS, TestHelper,
+    SINGLE_OWNERS, SLOT_FUNCTIONS, Scope, SingleOwner, TEST_GATE, TEST_HELPERS, TestHelper,
 };
 use crate::util;
 
@@ -1473,6 +1473,111 @@ fn a_rustc_exception_covers_its_test_alone_and_goes_with_it() {
 }
 
 #[test]
+fn a_unit_test_builds_a_runner_only_through_the_gate() {
+    let build = "rustc::prepare(&p, &r).unwrap().build(dir)";
+    let arms = format!("match engine {{ Engine::Jit => jit(), Engine::Rustc => {build} }}");
+    let gate = r#"active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| row.0)"#;
+    for (shape, text, clean) in [
+        (
+            "a gated row",
+            format!("fn t() {{ for (_, engine) in {gate} {{ {arms}; }} }}"),
+            true,
+        ),
+        (
+            "a product owner",
+            format!("use warpspec_abi::wire::claim::Stop as ClaimStop; fn prepare() {{ {build} }}"),
+            true,
+        ),
+        (
+            "a model only emitted",
+            "fn t() { rustc::prepare(&p, &r).unwrap().label(); rustc::prepare(&p, &r).is_err(); \
+             matches!(runner::rustc::prepare(&p, &r), Err(_)); }"
+                .to_owned(),
+            true,
+        ),
+        (
+            "a build handed to a helper",
+            "fn t() { run(rustc::prepare(&p, &r).unwrap()); }".to_owned(),
+            false,
+        ),
+        (
+            "a source kept",
+            "fn t() { let source = rustc::prepare(&p, &r).unwrap(); source.build(dir); }"
+                .to_owned(),
+            false,
+        ),
+        (
+            "an ungated row",
+            format!("fn t() {{ for engine in [Engine::Jit, Engine::Rustc] {{ {arms}; }} }}"),
+            false,
+        ),
+        ("a lone build", format!("fn t() {{ {build}; }}"), false),
+        (
+            "a build beside the gated arm",
+            format!("fn t() {{ for (_, engine) in {gate} {{ {arms}; }} {build}; }}"),
+            false,
+        ),
+        (
+            "a second engine past the gate",
+            format!(
+                "fn t() {{ for (_, engine) in {gate} {{ {arms}; }} let engine = Engine::Rustc; {arms}; }}"
+            ),
+            false,
+        ),
+        (
+            "an arm for an engine from elsewhere",
+            format!("fn t(engine: Engine) {{ {arms}; }}"),
+            false,
+        ),
+        (
+            "an import",
+            "use crate::runner::rustc::{prepare, Runner};".to_owned(),
+            false,
+        ),
+        (
+            "a renamed import",
+            "use crate::runner::rustc::prepare as build;".to_owned(),
+            false,
+        ),
+        (
+            "a function kept",
+            "const BUILD: Build = rustc::prepare;".to_owned(),
+            false,
+        ),
+    ] {
+        let f = Fixture::clean();
+        let (path, text) = if shape == "a product owner" {
+            ("src/dispatch.rs", text)
+        } else {
+            (
+                "src/dispatch/tests.rs",
+                format!("#[cfg(test)]\nmod tests {{ {text} }}"),
+            )
+        };
+        f.write(path, &text);
+        let report = f.check(&clean_deps());
+        let want: BTreeSet<_> = (!clean)
+            .then_some(RuleKind::UngatedRustcRun)
+            .into_iter()
+            .collect();
+        assert_eq!(report.kinds(), want, "{shape}: {text}\n{report}");
+    }
+
+    // a suite that includes the runner's source is held to the same
+    let f = Fixture::clean();
+    f.write(
+        "tests/builds.rs",
+        &format!("#[test]\nfn t() {{ {build}; }}"),
+    );
+    let report = f.check(&clean_deps());
+    assert_eq!(
+        report.kinds(),
+        BTreeSet::from([RuleKind::UngatedRustcRun]),
+        "{report}"
+    );
+}
+
+#[test]
 fn backend_lists_the_harness_filters_pass() {
     for text in [
         r#"fn t() { for b in harness::active_backends(&["jit", "rustc"]) { run(b); } }"#,
@@ -1515,7 +1620,7 @@ fn backend_lists_the_harness_filters_pass() {
 
     let f = Fixture::clean();
     f.write(
-        TEST_HARNESS,
+        TEST_GATE,
         r#"fn t() { for b in ["jit", "rustc"] { assert!(known(b)); } }"#,
     );
     let report = f.check(&clean_deps());

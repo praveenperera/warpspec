@@ -10,10 +10,10 @@ use quote::ToTokens;
 
 use super::binaries::{test_fns, test_sources};
 use super::report::{Found, RuleKind};
-use super::rules::{CLI, CPU_ENGINES, RUSTC_GATES, RUSTC_TESTS, TEST_HARNESS};
+use super::rules::{CLI, CPU_ENGINES, RUNNER_BUILDS, RUSTC_GATES, RUSTC_TESTS, TEST_GATE};
 use super::scan::{
     Tok, at_level, brace_at, flatten, group_end, has_ident, ident_at, literal_text, paren_at,
-    parse, path_sep_at, punct_at, rel,
+    parse, path_sep_at, punct_at, rel, rust_files, use_leaves,
 };
 
 pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
@@ -39,7 +39,7 @@ pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
                 );
             }
         }
-        if path == Path::new(TEST_HARNESS) {
+        if path == Path::new(TEST_GATE) {
             continue;
         }
         if path.starts_with("tests") {
@@ -47,7 +47,11 @@ pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
                 .iter()
                 .filter(|t| path == Path::new(t.path))
                 .collect();
-            let lone = lone_rustc_lines(&toks, &about.iter().map(|t| t.test).collect::<Vec<_>>());
+            let names: Vec<_> = about.iter().map(|t| t.test).collect();
+            let mut lone = lone_rustc_lines(&toks, &names);
+            let builds = ungated_builds(&toks, &names);
+            lone.exempted.extend(builds.exempted);
+            report_builds(&path, builds.ungated, found);
             for line in lone.ungated {
                 found.at_path(
                     RuleKind::UngatedRustcRun,
@@ -95,6 +99,41 @@ pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
                     .to_owned(),
             );
         }
+    }
+}
+
+/// Reports each unit test of the command that builds a runner past the gate
+pub(super) fn check_unit_test_builds(root: &Path, found: &mut Found) {
+    // the rules of the single owners read the same files and report one they cannot list or parse
+    let (mut files, mut unreadable) = (Vec::new(), Found::default());
+    let _ = rust_files(&root.join("src"), &mut files);
+    for path in files {
+        let Some((_, file)) = parse(root, &path, &mut unreadable) else {
+            continue;
+        };
+        let mut toks = Vec::new();
+        flatten(file.into_token_stream(), &mut toks, true);
+        let path = rel(root, &path);
+        let own: Vec<_> = RUNNER_BUILDS
+            .iter()
+            .filter(|(file, _)| path == Path::new(file))
+            .map(|&(_, name)| name)
+            .collect();
+        report_builds(&path, ungated_builds(&toks, &own).ungated, found);
+    }
+}
+
+fn report_builds(path: &Path, lines: BTreeSet<usize>, found: &mut Found) {
+    for line in lines {
+        found.at_path(
+            RuleKind::UngatedRustcRun,
+            path,
+            Some(line),
+            "builds a `rustc` runner on every test run; take the engine from \
+             `active_rows([.., (\"rustc\", Engine::Rustc)], ..)` of tests/support/backends.rs and \
+             build in its `Engine::Rustc =>` arm"
+                .to_owned(),
+        );
     }
 }
 
@@ -232,6 +271,93 @@ fn rustc_return_lines(toks: &[Tok]) -> Vec<usize> {
 
 fn is_backend(toks: &[Tok], i: usize, name: &str) -> bool {
     text_at(toks, i).is_some_and(|(text, _)| text == name)
+}
+
+/// Whether the `rustc::prepare` at `i` is asked only for its refusal or the label of its model,
+/// which builds nothing
+fn only_emits(toks: &[Tok], i: usize, opens: &[Option<usize>]) -> bool {
+    let mut end = i + 4;
+    if !paren_at(toks, end) {
+        return false;
+    }
+    loop {
+        end = group_end(toks, end);
+        if !punct_at(toks, end, '.') {
+            break;
+        }
+        match ident_at(toks, end + 1) {
+            Some(("label" | "is_ok" | "is_err" | "unwrap_err", _)) => return true,
+            Some(("unwrap" | "expect", _)) if paren_at(toks, end + 2) => end += 2,
+            _ => return false,
+        }
+    }
+    opens[i].is_some_and(|open| {
+        open >= 2
+            && ident_at(toks, open - 2).is_some_and(|(s, _)| s == "matches")
+            && punct_at(toks, open - 1, '!')
+            && !(open + 1..i).any(|j| punct_at(toks, j, ','))
+    })
+}
+
+/// The places that name `rustc::prepare`, where each runner starts, other than in a function of
+/// `about` or in the arm for an engine that came through the gate
+fn ungated_builds(toks: &[Tok], about: &[&str]) -> Lone {
+    let scan = Scan::new(toks);
+    let opens = enclosing(toks);
+    let fns = test_fns(toks);
+    let engine = |i: usize| {
+        ident_at(toks, i).is_some_and(|(s, _)| s == "Engine")
+            && path_sep_at(toks, i + 1)
+            && ident_at(toks, i + 3).is_some_and(|(s, _)| s == "Rustc")
+    };
+    let arm = |i: usize| engine(i) && punct_at(toks, i + 4, '=') && punct_at(toks, i + 5, '>');
+    // an import would let a call go by another name
+    let mut lone = Lone {
+        ungated: use_leaves(toks)
+            .into_iter()
+            .filter(|leaf| {
+                let from = leaf.path.iter().rev().nth(1);
+                from.is_some_and(|s| s == "rustc")
+                    && leaf.path.last().is_some_and(|s| s == "prepare" || s == "*")
+            })
+            .map(|leaf| leaf.line)
+            .collect(),
+        ..Lone::default()
+    };
+    for i in 0..toks.len() {
+        let Some(("rustc", line)) = ident_at(toks, i) else {
+            continue;
+        };
+        if !(path_sep_at(toks, i + 1) && ident_at(toks, i + 3).is_some_and(|(s, _)| s == "prepare"))
+            || only_emits(toks, i, &opens)
+        {
+            continue;
+        }
+        let within = fns.iter().rev().find(|f| f.at.contains(&i));
+        if let Some(f) = within.filter(|f| about.contains(&f.name)) {
+            lone.exempted.insert(f.name.to_owned());
+            continue;
+        }
+        let gated = within.is_some_and(|f| {
+            let mut values = f.at.clone().filter(|&j| engine(j) && !arm(j)).peekable();
+            let in_arm = f.at.clone().filter(|&j| arm(j)).any(|j| {
+                let value = j + 6;
+                let end = if brace_at(toks, value) {
+                    Some(group_end(toks, value))
+                } else {
+                    at_level(toks, value, |k| {
+                        punct_at(toks, k, ',') || matches!(toks[k], Tok::Close)
+                    })
+                };
+                end.is_some_and(|end| (value..end).contains(&i))
+            });
+            in_arm && values.peek().is_some() && values.all(|j| scan.is_gated(j))
+        });
+        if !gated {
+            lone.ungated.insert(line);
+        }
+    }
+    lone
 }
 
 /// The places that select `rustc` outside a list of backends

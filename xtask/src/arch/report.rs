@@ -81,7 +81,8 @@ pub enum RuleKind {
     OptionalTestBinary(OptionalBinary),
     /// A test of another package builds or starts [`CLI`]
     CliRunOutsidePackage,
-    /// A test runs the `rustc` backend, in a list or alone, past [`TEST_HARNESS`]
+    /// A test runs the `rustc` backend, in a list or alone, or builds its runner, past
+    /// [`TEST_GATE`]
     UngatedRustcRun,
     /// A test returns, and so passes, where `rustc` is left out
     RustcTestReturns,

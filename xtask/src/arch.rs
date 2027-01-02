@@ -91,7 +91,7 @@ use policy::{check_env_owners, check_forbidden_defaults};
 use rayon::prelude::*;
 use reachable::check_reachable;
 use report::{ArchReport, Found};
-use test_runs::check_test_runs;
+use test_runs::{check_test_runs, check_unit_test_builds};
 
 /// Checks the checkout at `root`, whose dependency graph is `deps`, against every rule
 pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
@@ -112,6 +112,7 @@ fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchRep
         |root, _, out| check_reachable(root, out),
         |root, _, out| check_test_binaries(root, out),
         |root, _, out| check_test_runs(root, out),
+        |root, _, out| check_unit_test_builds(root, out),
         |root, _, out| check_capabilities(root, out),
         |root, _, out| check_env_owners(root, out),
         |root, _, out| check_forbidden_defaults(root, out),

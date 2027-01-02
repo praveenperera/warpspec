@@ -326,19 +326,27 @@ pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
 /// The command line's binary and package, which only that package's tests run
 pub const CLI: &str = "warpspec";
 
-/// The harness of the command line's tests, which alone decides when a test runs `rustc`
-pub const TEST_HARNESS: &str = "tests/support/backends.rs";
+/// What alone decides when a test runs `rustc`. The harness of the command line's tests and the
+/// command's unit tests include it
+pub const TEST_GATE: &str = "tests/support/backends.rs";
 
 /// The `--cpu-backend` values that start no `rustc`. A list with one of them and `rustc` is a
 /// list of backends to run
 pub const CPU_ENGINES: &[&str] = &["auto", "cranelift", "interp", "jit"];
 
-/// The calls and types of [`TEST_HARNESS`] that leave `rustc` out of what they hold
+/// The calls and types of [`TEST_GATE`] that leave `rustc` out of what they hold
 pub const RUSTC_GATES: &[&str] = &[
     "active_backends",
     "active_rows",
     "rows_to_run",
     "BackendList",
+];
+
+/// The functions of the command that hand a model to the `rustc` runner, which starts at
+/// `rustc::prepare`. Any other function that does is a test's
+pub const RUNNER_BUILDS: &[(&str, &str)] = &[
+    ("src/conform.rs", "compiled"),
+    ("src/dispatch.rs", "prepare"),
 ];
 
 /// A function of a command line test that runs `rustc` on every test run
@@ -423,6 +431,16 @@ pub const RUSTC_TESTS: &[RustcTest] = &[
         path: "tests/progress.rs",
         test: "the_rustc_runner_reports_through_its_stderr",
         reason: "tests the progress read from a runner",
+    },
+    RustcTest {
+        path: "tests/rustc_package.rs",
+        test: "check",
+        reason: "builds the runner whose claim its tests verify",
+    },
+    RustcTest {
+        path: "tests/rustc_package.rs",
+        test: "ring_runner",
+        reason: "builds the runner whose process its tests stop, limit and resume",
     },
     RustcTest {
         path: "tests/soundness_audit/support.rs",
