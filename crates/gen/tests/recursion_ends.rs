@@ -469,6 +469,14 @@ K(n, r) == IF n <= 0 THEN r ELSE K(n - 1, [r EXCEPT !.a = (@ + r.b) % 9, !.b = (
             "K(300 + x, [a |-> 0, b |-> x]).a",
         )
         .compiles(End::Pass, (7, 7, 7));
+        // each call writes the record again, so few of them are unfolded before the loop
+        stepped(
+            "Rebuilt",
+            r"RECURSIVE R(_, _, _)
+R(n, a, r) == IF n <= 0 THEN r ELSE R(n - (1 + (a % 2)), a % 3, [p |-> r.q, q |-> 1])",
+            "R(100 * x, 1, [p |-> 1, q |-> x]).p",
+        )
+        .compiles(End::Pass, (7, 7, 7));
     });
 }
 

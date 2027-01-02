@@ -11,6 +11,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
+use warpspec_lir::budget::NODE_LIMIT;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
@@ -574,8 +575,9 @@ impl<'a> Spec<'a> {
         tried.is_some_and(|u| levels >= if u.once { MAX_UNFOLD } else { 7 })
     }
 
-    /// Counts a call of the body `id`, and says whether so many were unfolded that a loop is
-    /// tried: what is known at compile time does not end them soon
+    /// Counts a call of the body `id`, and says whether so many were unfolded, or so much was
+    /// written for them, that a loop is tried: what is known at compile time does not end them
+    /// soon
     fn unfolds_many(&mut self, id: ExprId) -> bool {
         match &mut self.unfolded {
             Some(u) if u.body == id => {
@@ -584,7 +586,7 @@ impl<'a> Spec<'a> {
                     true => MAX_UNFOLD,
                     false => 64,
                 };
-                u.calls > many
+                u.calls > many || self.budget.since(u.from) > NODE_LIMIT.get() / 8
             }
             Some(_) | None => false,
         }

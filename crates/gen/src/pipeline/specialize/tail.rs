@@ -11,6 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 
 use super::deep::Call;
@@ -43,6 +44,8 @@ pub(super) struct Unfolded {
     pub once: bool,
     /// How many times the body was entered
     pub calls: u32,
+    /// The work done before the first of them
+    pub from: NodeBudget,
     /// Whether nothing known ends its calls
     pub open: bool,
 }
@@ -94,6 +97,7 @@ impl<'a> Spec<'a> {
             body: call.body.id(),
             once: tail.once,
             calls: 0,
+            from: self.budget,
             open: false,
         };
         let outer = self.unfolded.replace(tried);
