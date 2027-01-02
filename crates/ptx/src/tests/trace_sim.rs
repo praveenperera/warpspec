@@ -1446,7 +1446,7 @@ fn trace_kernels_record_a_pruned_failure_before_a_later_error() {
 /// repeats preserved); from `<<0,0>>`, built `{<<1,1>>, <<5,5>>}` precedes lazy `(5..5) \X (5..5)`
 /// so slot 0 fails `x # <<1,1>>` (code 1) and `<<5,5>>` repeats in slots 1 and 2; from `<<2,2>>`,
 /// slots 3 and 4 both emit `<<2,2>>`. States that pass `x # <<1,1>>` reach `ENABLED (...)` in
-/// `Inv`, which traps with `TrapReason::Unsupported` so the host hands off to the interpreter
+/// `Inv`, which holds without listing its lazy filter
 #[test]
 fn trace_kernels_preserve_lazy_union_repeats_order_and_filter_witness() {
     let m = model("lazy_union");
@@ -1457,39 +1457,31 @@ fn trace_kernels_preserve_lazy_union_repeats_order_and_filter_witness() {
     assert_eq!(m.meta.init, [s0, s2, s0]);
     let it = interp(&m);
     let p = ptx(&m);
-    let enabled_trap =
-        warpspec_abi::INV_OVERFLOW | warpspec_abi::TrapReason::Unsupported.to_inv_bits() | 1;
 
     // <<0,0>> -> slots 0 (<<1,1>>, fails Inv code 1), 1 (<<5,5>>), 2 (<<5,5>> repeat)
     let got0 = ptx_traced(&p, m.meta.words, 1, &[s0]).expect("no trap");
     assert_eq!(Some(&got0), interp_traced(&m, &it, &[s0]).as_ref());
-    assert_eq!(
-        (got0.code, got0.generated, got0.over),
-        (enabled_trap, 3, u32::MAX)
-    );
+    assert_eq!((got0.code, got0.generated, got0.over), (0, 3, u32::MAX));
     assert_eq!(got0.kept.len(), 3);
     let slots0: Vec<(u32, u32)> = got0
         .kept
         .iter()
         .map(|(slot, _, _, code)| (*slot, *code))
         .collect();
-    assert_eq!(slots0, [(0, 1), (1, enabled_trap), (2, enabled_trap)]);
+    assert_eq!(slots0, [(0, 1), (1, 0), (2, 0)]);
     assert_ne!(got0.kept[0].1, got0.kept[1].1);
     assert_eq!(got0.kept[1].1, got0.kept[2].1);
 
     // <<2,2>> -> slots 3 and 4 both emit <<2,2>>
     let got2 = ptx_traced(&p, m.meta.words, 1, &[s2]).expect("no trap");
     assert_eq!(Some(&got2), interp_traced(&m, &it, &[s2]).as_ref());
-    assert_eq!(
-        (got2.code, got2.generated, got2.over),
-        (enabled_trap, 2, u32::MAX)
-    );
+    assert_eq!((got2.code, got2.generated, got2.over), (0, 2, u32::MAX));
     let slots2: Vec<(u32, u64, u32)> = got2
         .kept
         .iter()
         .map(|(slot, st, _, code)| (*slot, st[0], *code))
         .collect();
-    assert_eq!(slots2, [(3, s2, enabled_trap), (4, s2, enabled_trap)]);
+    assert_eq!(slots2, [(3, s2, 0), (4, s2, 0)]);
 }
 
 /// pruned_cup: from x = 0 (word 0), `Left` (slot 0) and `Right` (slot 1) contain the mixed-kind

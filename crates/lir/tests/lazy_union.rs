@@ -5,7 +5,7 @@
 #[path = "support/pipeline_fixtures.rs"]
 pub mod fixtures;
 
-use warpspec_abi::{FaultKind, INV_OVERFLOW, NO_SITE, TrapReason};
+use warpspec_abi::{FaultKind, NO_SITE, TrapReason};
 use warpspec_interp::Verdict;
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
@@ -90,16 +90,14 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
     let it = Interp::new(&m).expect("interpreter");
     let state = |w: u64| Value::Array(vec![Value::int(Int::U64, i128::from(w))]);
 
-    // The interpreter short-circuits the lazy ENABLED filter. The compiled invariant
-    // hands off this operation with the exact Unsupported trap and invariant index.
-    let enabled_trap = INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits() | 1;
+    // `ENABLED` short-circuits its lazy filter, so both states pass Inv
     for init_word in [2u64, 74] {
         let code = it
             .call("invariants_hold", &mut [state(init_word)], None)
             .expect("invariants_hold")
             .bits()
             .expect("u32");
-        assert_eq!(code, u128::from(enabled_trap), "initial state {init_word}");
+        assert_eq!(code, 0, "initial state {init_word}");
     }
 
     // Next from <<0,0>>: built {<<1,1>>, <<5,5>>} precedes lazy (5..5) \X (5..5), so <<1,1>>
@@ -130,11 +128,7 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
         .expect("invariants_hold on <<5,5>>")
         .bits()
         .expect("u32");
-    assert_eq!(
-        ok_code,
-        u128::from(enabled_trap),
-        "successor <<5,5>> reaches ENABLED"
-    );
+    assert_eq!(ok_code, 0, "successor <<5,5>> passes Inv");
 
     // Next from <<2,2>>: {<<2,2>>} \cup ((2..2) \X (2..2)) generates <<2,2>> (word 74) twice
     let mut cap2 = Capture {
