@@ -659,14 +659,18 @@ mod tests {
                     .filter(|v| matches!(v.node(), Node::Set(xs) if xs.len() <= most as usize))
                     .cloned()
                     .collect();
-                assert_eq!(s.count(some), u64::try_from(few.len()).ok(), "{n} {most}");
+                assert_eq!(s.count(some), Some(1 << n), "{n} {most}");
                 assert_eq!(s.list(some, 64), Some(few), "{n} {most}");
             }
         }
         let pairs = s.int(Span::new(1, 4000));
         let pairs = s.set(pairs, Some(2));
-        assert_eq!(s.count(pairs), Some(1 + 4000 + 4000 * 3999 / 2));
         assert_eq!(s.list(pairs, 4096), None);
+        // 9,901 possible sets say nothing of how many a set of them holds
+        let one = s.int(Span::new(1, 9900));
+        let one = s.set(one, Some(1));
+        let many = s.set(one, None);
+        assert_eq!(s.most(many), None);
     }
 
     #[test]

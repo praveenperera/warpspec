@@ -6,6 +6,14 @@ use warpspec_value::canon::{CanonValue, CheckedSet, Node, OpError, ops as canon}
 
 use super::{Claim, Shape, ShapeId, Shapes};
 
+/// Which sets of a shape's members a count of its values takes in
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subsets {
+    Every,
+    /// Those no larger than the shape says
+    OfKnownSize,
+}
+
 impl<'t, C: Claim> Shapes<'t, C> {
     pub fn atoms(&mut self, vs: Vec<CanonValue>) -> ShapeId<C> {
         let mut vs = canonical_values(vs);
@@ -19,8 +27,18 @@ impl<'t, C: Claim> Shapes<'t, C> {
         }
     }
 
-    /// How many values `id` holds, none past what a `u64` counts or where nothing bounds them
+    /// How many values `id` holds at most, none past what a `u64` counts or where nothing bounds
+    /// them. Every set of its members counts, whatever size a set may have
+    ///
+    /// Callers take a set's size from it. The few sets of a known size that many members make are
+    /// still far more than any set of them holds, and a guess serves better
     pub fn count(&self, id: ShapeId<C>) -> Option<u64> {
+        self.counted(id, Subsets::Every)
+    }
+
+    fn counted(&self, id: ShapeId<C>, sets: Subsets) -> Option<u64> {
+        let count = |id: &ShapeId<C>| self.counted(*id, sets);
+        let product = |n: u64, part: &ShapeId<C>| n.checked_mul(count(part)?);
         match self.get(id) {
             Shape::Bottom => Some(0),
             Shape::Value(_) => Some(1),
@@ -29,27 +47,23 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 let (lo, hi) = s.lo.zip(s.hi)?;
                 u64::try_from(hi.checked_sub(lo)?.checked_add(1)?).ok()
             }
-            Shape::Set { elem, card } => subsets(self.count(*elem)?, *card),
-            Shape::Tuple(xs) => self.product(xs.iter().copied()),
+            Shape::Set { elem, card } => {
+                let card = card.filter(|_| sets == Subsets::OfKnownSize);
+                subsets(count(elem)?, card)
+            }
+            Shape::Tuple(xs) => xs.iter().try_fold(1, product),
             Shape::Records(rows) => rows.iter().try_fold(0u64, |n, r| {
-                n.checked_add(self.product(r.0.iter().map(|(_, s)| *s))?)
+                n.checked_add(r.0.iter().map(|(_, s)| s).try_fold(1, product)?)
             }),
-            Shape::Fun { keys, range } => self
-                .count(*range)?
-                .checked_pow(u32::try_from(keys.len()).ok()?),
-            Shape::Map { keys, range } => self
-                .count(*range)?
+            Shape::Fun { keys, range } => {
+                count(range)?.checked_pow(u32::try_from(keys.len()).ok()?)
+            }
+            Shape::Map { keys, range } => count(range)?
                 .checked_add(1)?
                 .checked_pow(u32::try_from(keys.len()).ok()?),
             Shape::Seq { elem, len } if *len == Some(0) || *elem == Self::BOTTOM => Some(1),
             Shape::Seq { .. } | Shape::Dynamic => None,
         }
-    }
-
-    pub(super) fn product(&self, parts: impl Iterator<Item = ShapeId<C>>) -> Option<u64> {
-        parts
-            .into_iter()
-            .try_fold(1u64, |n, p| n.checked_mul(self.count(p)?))
     }
 
     /// The sets of at most `most` of `members`
@@ -74,7 +88,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
 
     /// Every value of `id`, none past `limit` of them
     pub fn list(&self, id: ShapeId<C>, limit: usize) -> Option<Vec<CanonValue>> {
-        if self.count(id)? > limit as u64 {
+        if self.counted(id, Subsets::OfKnownSize)? > limit as u64 {
             return None;
         }
         let rows = |parts: &[ShapeId<C>]| -> Option<Vec<Vec<CanonValue>>> {
