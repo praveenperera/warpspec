@@ -1,7 +1,7 @@
 READY: 86fdde745f17c4b71ffea9c2e12c0023a20e5880
 Mode:       1 permissionMode:auto
 
-Composition `A \cdot B` is lowered as an action like any other on every compiled CPU backend. This tip can be merged now. No test is known to fail on it.
+Composition `A \cdot B` is lowered as an action like any other on every compiled CPU backend. This tip can be merged now. One test is red on it: `soundness_audit` `assigned::the_instances_of_a_forall_after_every_assignment_are_booleans` still expects the old stop, where `jit` and `rustc` now give TLC's answer (0, 2/2, depth 2). The fix to the test is the next push.
 
 ## What it closes
 - **All 15 rows of the brief** match TLC on `jit`, `interp`, `auto`, `--compact` and `--spill` in exit, generated, distinct and trace, and in depth where the search finishes: in `ENABLED`, fairness, temporal checks, nested, and beside an ACTION_CONSTRAINT or action property.
