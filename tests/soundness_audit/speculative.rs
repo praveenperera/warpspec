@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{json, stdout, warpspec};
 use crate::support::{arg, write_spec};
 
@@ -143,6 +143,8 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
                     }
                     if code == 0 && backend == "interp" {
                         assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+                        assert!(v["gpu_ineligible"].is_null(), "{at}: {v}");
+                    } else if code == 0 && forced(backend) {
                         assert!(v["gpu_ineligible"].is_null(), "{at}: {v}");
                     } else if code == 0 && !matches!(route, Route::NoGpu) {
                         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{at}: {v}");
