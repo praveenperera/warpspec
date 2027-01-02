@@ -55,13 +55,13 @@ impl ValueSource {
         match (self, operand) {
             (Self::Built(_), _)
             | (
-                Self::Unsourced | Self::Decoded | Self::Closure(_),
-                Self::Unsourced | Self::Decoded,
+                Self::Unsourced | Self::Function | Self::Decoded | Self::Closure(_),
+                Self::Unsourced | Self::Function | Self::Decoded,
             )
             | (Self::Closure(_), Self::Closure(_)) => self,
-            (Self::Unsourced | Self::Decoded, Self::Closure(_)) => operand,
+            (Self::Unsourced | Self::Function | Self::Decoded, Self::Closure(_)) => operand,
             (
-                Self::Unsourced | Self::Decoded | Self::Closure(_),
+                Self::Unsourced | Self::Function | Self::Decoded | Self::Closure(_),
                 Self::Built(_) | Self::Unknown,
             )
             | (Self::Unknown, _) => Self::Unknown,
@@ -200,6 +200,9 @@ pub(crate) enum ValueSource {
     /// TLC holds it with no source, as a constant computed at startup or a value of the state
     /// a step leaves: the operation's error is raised where the operation is
     Unsourced,
+    /// A function the pass built, which TLC converts to a new value with no source, though its
+    /// keys and values may hold theirs
+    Function,
     /// The Java decoder builds the entire graph, including its keys, outside Tool.setSource.
     Decoded,
     /// A filter or function TLC keeps lazy, which `CallStackTool` copies without its source
@@ -498,7 +501,7 @@ impl Machine<'_> {
                 },
                 None => return false,
             },
-            Some(ValueSource::Unsourced | ValueSource::Decoded) => {
+            Some(ValueSource::Unsourced | ValueSource::Function | ValueSource::Decoded) => {
                 DiagnosticStack::Nested(Vec::new())
             }
             Some(ValueSource::Closure(_) | ValueSource::Unknown) | None => return false,
@@ -856,6 +859,7 @@ impl Machine<'_> {
             }
             (
                 ValueSource::Unsourced
+                | ValueSource::Function
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown,
@@ -867,7 +871,9 @@ impl Machine<'_> {
                 ValueSources::Inherited => Receiver::Unknown,
                 ValueSources::None => Receiver::Unsourced,
             },
-            (ValueSource::Unsourced | ValueSource::Decoded, _) => Receiver::Unsourced,
+            (ValueSource::Unsourced | ValueSource::Function | ValueSource::Decoded, _) => {
+                Receiver::Unsourced
+            }
             (ValueSource::Closure(id), _) => Receiver::Closure(id),
             (ValueSource::Unknown, _) => Receiver::Unknown,
         };
@@ -877,6 +883,7 @@ impl Machine<'_> {
             let built = match source {
                 ValueSource::Built(site) => Some(site.expr()),
                 ValueSource::Unsourced
+                | ValueSource::Function
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown => None,
