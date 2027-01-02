@@ -8,10 +8,10 @@ mod tlc;
 
 use std::path::Path;
 
-use parity::{Case, Decline, End, on_checker_stack, repo_root};
+use parity::{Case, End, on_checker_stack, repo_root};
 use tlc::{run_tlc, write_case};
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, DeclineReason, Sort, VarRepr, compile, lower::LowerError,
+    CompileRequest, CompileTarget, DeclineReason, Sort, compile, lower::LowerError,
 };
 
 #[test]

@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
-use warpspec_gen::pipeline::core_ir::{
-    Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
-};
+use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
 use warpspec_gen::pipeline::lower::init::{
     InitEmission, InitEnd, InitEntry, InitStage, InitStates,
 };
@@ -18,8 +16,8 @@ use warpspec_gen::pipeline::lower::{LowerError, init_states};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, CoreVal, DeclineReason,
-    EffectGrant, VarRepr, compile,
+    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
+    compile,
 };
 use warpspec_interp::{
     CompileDecline, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
