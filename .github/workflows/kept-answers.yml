@@ -1,5 +1,6 @@
 # The previous release and this build on every model of results/kept-answers, against TLC's
-# recorded answers, for pull requests (ci.yml) and releases (release.yml)
+# recorded answers. A caller picks the scope: `engines` for a pull request, `full` at night and for
+# a release
 
 name: Kept answers
 
@@ -9,6 +10,10 @@ permissions:
 on:
   workflow_call:
     inputs:
+      scope:
+        description: engines or full
+        type: string
+        required: true
       runner:
         type: string
         default: '["ubuntu-24.04"]'
@@ -29,6 +34,7 @@ jobs:
     timeout-minutes: 90
     env:
       PART: ${{ matrix.part }}
+      SCOPE: ${{ inputs.scope }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -48,7 +54,7 @@ jobs:
       - name: Build xtask
         run: cargo build --locked --manifest-path xtask/Cargo.toml
       - name: The previous release does what the record says
-        run: xtask/target/debug/xtask verify kept-answers baseline --shard "$PART"
+        run: xtask/target/debug/xtask verify kept-answers baseline --scope "$SCOPE" --shard "$PART"
       - name: This build gives every answer the previous release gave
         if: success() || failure()
-        run: xtask/target/debug/xtask verify kept-answers check --shard "$PART"
+        run: xtask/target/debug/xtask verify kept-answers check --scope "$SCOPE" --shard "$PART"
