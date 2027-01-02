@@ -57,8 +57,6 @@ pub enum Cmd {
     CheckInternalIds(crate::ids::Options),
     /// Check the crate layering, retired modules and legacy compiler mechanisms
     CheckArch,
-    /// Check a git range for deleted tests or weakened test expectations
-    CheckTestRatchet(crate::ratchet::Options),
     /// Collect release evidence or refresh the test inventory
     ReleaseEvidence(crate::verify::release_record::collect::Options),
     /// Check compiler admission, execution, feature combinations and interpreter scaling
@@ -231,6 +229,14 @@ pub enum VerifyCmd {
     /// with warpspec and compare them; writes results/tlc-suite/tlc-suite.tsv and gates on
     /// results/tlc-suite/baseline.tsv
     TlcSuite(TlcSuiteArgs),
+    /// Check that a build still gives every answer the previous release gave, against TLC's
+    /// recorded answers in results/kept-answers
+    #[command(subcommand)]
+    KeptAnswers(crate::verify::kept_answers::Command),
+    /// Fail where a test was deleted, switched off or made to expect less than at the merge
+    /// base or in the previous release (see `xtask/src/verify/kept_tests.rs`)
+    #[command(subcommand)]
+    KeptTests(crate::verify::kept_tests::Command),
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
@@ -773,7 +779,6 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::CheckInternalIds(opts) => return crate::ids::run(&root, opts),
         Cmd::CheckArch => return crate::arch::run(&root),
-        Cmd::CheckTestRatchet(opts) => return crate::ratchet::run(&root, opts),
         Cmd::ReleaseEvidence(opts) => release_record::collect::run(&root, opts)?,
         Cmd::Sentinel(opts) => return crate::sentinel::run(&root, opts),
         Cmd::ContinuousCheck(opts) => return crate::continuous::run(&root, opts),
@@ -972,6 +977,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     update_baseline: a.update_baseline,
                 };
                 return Ok(code(tlc_suite::tlc_suite(&opts)?));
+            }
+            VerifyCmd::KeptAnswers(command) => {
+                return Ok(code(crate::verify::kept_answers::run(&root, command)?));
+            }
+            VerifyCmd::KeptTests(command) => {
+                return Ok(code(crate::verify::kept_tests::run(&root, &command)?));
             }
             VerifyCmd::Traces(a) => {
                 let file = if a.warpspec.is_some() {

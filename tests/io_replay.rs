@@ -6,43 +6,20 @@
 //! with CommunityModules, one worker and `-fp 0`, or a refusal that names what warpspec
 //! cannot reproduce, with nothing after startup done
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+#[path = "support/harness.rs"]
+mod harness;
 
+use std::path::Path;
+
+use harness::{BackendList, json, tier0};
 use serde_json::{Value, json};
 
 /// The CPU backends a check can take: the default, which may hand the search to a compiled
 /// engine or fall back to the interpreter, and each one forced
-const BACKENDS: [&str; 4] = ["auto", "interp", "jit", "rustc"];
-
-fn binary() -> &'static PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let build = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--locked",
-                "--bin",
-                "warpspec",
-                "--message-format=json",
-            ])
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-            .output()
-            .expect("build warpspec");
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        String::from_utf8(build.stdout)
-            .expect("cargo's JSON")
-            .lines()
-            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-            .find_map(|v| v["executable"].as_str().map(PathBuf::from))
-            .expect("the warpspec binary")
-    })
-}
+const BACKENDS: BackendList = BackendList {
+    all: &["auto", "interp", "jit", "rustc"],
+    fast: &["auto", "interp", "jit"],
+};
 
 /// A directory holding `spec` as `Rp.tla` and `cfg` as `Rp.cfg`, after `setup` made its files
 fn workdir(spec: &str, cfg: &str, setup: impl FnOnce(&Path)) -> tempfile::TempDir {
@@ -55,27 +32,20 @@ fn workdir(spec: &str, cfg: &str, setup: impl FnOnce(&Path)) -> tempfile::TempDi
 
 /// The exit code and JSON report of checking the spec in `dir` on `backend`, with no GPU
 fn check(dir: &Path, backend: &str) -> (Option<i32>, Value) {
-    let out = Command::new(binary())
-        .args([
-            "check",
-            "Rp.tla",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--json",
-        ])
-        .env("WARPSPEC_NO_GPU", "1")
-        .current_dir(dir)
-        .output()
-        .expect("run warpspec check");
-    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "{backend}: {e}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    (out.status.code(), v)
+    let out = tier0(&[
+        "check",
+        "Rp.tla",
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ])
+    .env("WARPSPEC_NO_GPU", "1")
+    .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
+    .current_dir(dir)
+    .output()
+    .expect("run warpspec check");
+    (out.status.code(), json(&out))
 }
 
 #[cfg(unix)]

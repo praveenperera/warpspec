@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """Test selection for CI and the soundness audit
 
-The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
+The jobs of `matrix` and `pr-plan` run these parts:
 
   crates             cargo test, doc tests included, for every workspace crate but warpspec
                      and those CRATE_JOBS runs, so a new crate joins it
-  crates-gen         the same for warpspec-gen, which takes as long as the others together
+  crates-gen, crates-lir  the same for warpspec-gen and warpspec-lir, the two slowest crates
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
-  widen, cache_eviction  paired CLI suites, each with its own cache
-  macos-tlc K/2      half of tlc.rs on hosted macOS
+  cache_eviction     cache_eviction and upgrade, each with its own cache
+  macos-cli K/2, windows-cli K/3
+                     what the full batch runs of warpspec on hosted macOS and Windows: the suites in
+                     PLATFORM_CLI, the unit tests and tlc.rs, packed by recorded duration
+  macos-core, windows-core
+                     the part of those a focused plan runs, with the generator's unit tests
+  macos-generator, windows-generator
+                     all tests of warpspec-gen and warpspec-cachefile
   xtask              xtask's tests but the ones that need TLC
-  windows-tlc-smoke  Windows CLI, file and compiled backend checks for pull requests
-  windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
+  rustc-check K/N, rustc-tlc K/N, rustc-cross_product K/N, rustc-cli K/N
+                     the suites that compare with the rustc backend, with that comparison on;
+                     soundness-audit.yml runs them nightly and before a release
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
 A sharded suite is split test by test: its tests, as `--list` names them, are sorted and either
@@ -30,12 +37,13 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py fast-local [--base REF] [--paths PATH ...] [--dry-run] [--force]
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
-  ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
+  ci_tests.py matrix --soundness-only       the audit shards and the rustc comparison
+  ci_tests.py matrix --soundness-only IDS   only the audit shards with these numbers (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
-  ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
   ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
-  ci_tests.py build-linux-bins DIR          builds warpspec and sharded Linux test binaries once
+  ci_tests.py build-linux-bins DIR          builds warpspec and its Linux test binaries once
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
+  ci_tests.py plan windows-cli              lists what each Windows job runs of warpspec
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
   ci_tests.py fast-audit                    runs fixed soundness regressions
@@ -51,7 +59,7 @@ Append --full before any -- separator to allow a large local audit selection.
 
 import argparse
 import hashlib
-import io
+import itertools
 import json
 import math
 import os
@@ -62,18 +70,22 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager, redirect_stdout
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
+from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
+
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
+PLATFORM_SUITES_PATH = ROOT / "scripts" / "ci_platform_suites.json"
 
-# warpspec suites sharded across PR CI jobs, and how many shards each runs in
-# (8 timing-weighted check shards cap every shard at the single longest test, ~19.5 min)
-SHARDED = {"check": 8, "tlc": 3}
+# warpspec suites sharded across PR CI jobs, and how many shards each runs in. With the rustc
+# comparison off, check.rs takes 15 minutes on one thread and tlc.rs 6 on four
+SHARDED = {"check": 3, "tlc": 2, "cross_product": 1}
 
 # Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
@@ -86,25 +98,56 @@ ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
 CLI_SHARDS = 4
 
 # library crates whose tests run in their own job; `crates` runs every other one. One job running
-# them all ran past 60 minutes on hosted runners, 38 of them in warpspec-gen
-CRATE_JOBS = {"crates-gen": ("warpspec-gen",)}
+# them all ran past 60 minutes on hosted runners, 38 of them in warpspec-gen. warpspec-lir's tests
+# build the generator and compile what they emit
+CRATE_JOBS = {"crates-gen": ("warpspec-gen",), "crates-lir": ("warpspec-lir",)}
 
-# Windows splits tlc independently of the Linux cli jobs
-WINDOWS_TLC_SHARDS = 6
+# turns on the runs of the rustc backend beside the others, which cost more than all the rest.
+# The jobs in RUSTC_SHARDS and the soundness audit are the only ones that set it
+TEST_RUSTC = "WARPSPEC_TEST_RUSTC"
+RUSTC_SHARDS = {"rustc-check": 4, "rustc-cli": 4, "rustc-tlc": 1, "rustc-cross_product": 1}
+
+# The macOS and Windows jobs split tlc independently of the Linux ones. Its longest test takes 6
+# minutes on Windows
+WINDOWS_TLC_SHARDS = 3
+MACOS_TLC_SHARDS = 2
+
+# The suites a change that differs by system runs there. The full batch also runs the longer ones,
+# the generator's tests that start the command line, and tlc.rs
+# The times recorded for PLATFORM_GENERATED are estimates until a full batch has run them
+PLATFORM_CORE = ("alias", "cache_doctor", "code_cache", "conform", "dfid", "metamorphic", "progress",
+                 "schema", "seq_errors", "single_binary", "warm_traced_cache")
+PLATFORM_SLOW = ("cache_eviction", "upgrade")
+PLATFORM_GENERATED = ("io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
+PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
+# The jobs they share, each of which builds warpspec: 11 minutes on Windows and 8 on macOS from a
+# cold cache, and as long again for every further job
+PLATFORM_SHARDS = {"macos": 2, "windows": 3}
+PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator")}
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
     "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
-    "macos-tlc": ("tlc", 2),
+    "macos-tlc": ("tlc", MACOS_TLC_SHARDS),
+    "rustc-check": ("check", RUSTC_SHARDS["rustc-check"]),
+    "rustc-tlc": ("tlc", RUSTC_SHARDS["rustc-tlc"]),
+    "rustc-cross_product": ("cross_product", RUSTC_SHARDS["rustc-cross_product"]),
 }
 
-# Linux suites prebuilt once in CI and shared across shards via WARPSPEC_PREBUILT_MANIFEST
-# Prebuilt Linux suites compiled once by build-linux and shared across shards & inventory checks
-PREBUILT_LINUX_SUITES = ("check", "tlc", "soundness_audit", "cross_product")
-PREBUILT_CONSUMER_PARTS = frozenset({"check", "tlc", "soundness_audit", "xtask"})
+# cross_product names a test for each backend, so its rustc cells are a job of their own. They
+# took 10 of the suite's 13 minutes
+RUSTC_CELL = "_on_rustc"
+
+# The parts that build nothing of the workspace themselves: they wait for build-linux and run its
+# binaries, which WARPSPEC_PREBUILT_MANIFEST names. Every suite of warpspec is among them
+PREBUILT_CONSUMER_PARTS = frozenset({"cli", "cache_eviction", "check", "tlc", "soundness_audit",
+                                     "cross_product", "xtask"})
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
 XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
+
+# what `xtask verify kept-tests` reads besides the tests and their manifests
+KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "specs/regress/manifest.json")
 
 # libtest options a shard may pass on, none of which changes which tests run; a filter,
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
@@ -121,7 +164,7 @@ NO_IGNORED = ("soundness_audit", "tlc")
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade"), "widen": ("widen", "cross_product")}
+CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade")}
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
@@ -129,22 +172,6 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # silicon (`cargo test --locked --test metal_matrix -- --ignored --test-threads=1`);
 # device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
-
-# Windows PRs check process exits, stream framing, paths and both compiled CPU backends
-WINDOWS_TLC_SMOKE = {
-    "tlc_and_check_exit_as_tlc_does",
-    "tlc_continue_exits_as_tlc_does",
-    "tool_frames_every_message_as_tlc_does",
-    "tool_writes_nothing_outside_its_frames",
-    "user_file_takes_the_prints",
-    "dumps_are_written_among_the_postconditions",
-    "a_dump_that_cannot_be_written_stops_the_rest",
-    "checks_after_the_run_read_the_disk_and_startup_as_tlc",
-    "the_install_path_is_not_known",
-    "a_cfg_tlc_cannot_read_stops_it_before_sany",
-    "view_prints_the_states_as_tlc_does",
-    "the_config_record_is_the_runs",
-}
 
 # crates whose harnesses leave out the default features, which link the whole front end
 KANI_FLAGS = {"tableau": "--no-default-features"}
@@ -177,6 +204,43 @@ def cargo(*args: str, capture: bool = False, env: dict[str, str] | None = None) 
     result = subprocess.run(command, cwd=ROOT, check=True, env=env, text=True,
                             stdout=subprocess.PIPE if capture else None)
     return result.stdout or ""
+
+
+@contextmanager
+def every_command() -> Iterator[Callable[..., bool]]:
+    """Runs each command it is given even after one fails, then fails with the first error"""
+    errors: list[subprocess.CalledProcessError | SystemExit] = []
+
+    def attempt(*args: object, run: Callable[..., object] | None = None, **options: object) -> bool:
+        try:
+            (run or cargo)(*args, **options)
+        except (subprocess.CalledProcessError, SystemExit) as error:
+            errors.append(error)
+            return False
+        return True
+
+    yield attempt
+    if errors:
+        raise errors[0]
+
+
+def keep_cache() -> None:
+    """Every dependency is built, so let rust-cache save them even if a test fails. It reads this
+    variable when the job ends, and saves nothing for a failed job without it"""
+    if path := os.environ.get("GITHUB_ENV"):
+        with Path(path).open("a") as variables:
+            variables.write("CACHE_ON_FAILURE=true\n")
+
+
+def build_then_test(attempt: Callable[..., bool], *commands: list[str]) -> None:
+    """The `cargo test` commands, each built before the first one runs a test"""
+    def unrun(args: list[str]) -> list[str]:
+        return [*itertools.takewhile(lambda arg: arg != "--", args), "--no-run"]
+
+    if all([attempt(*unrun(command)) for command in commands]):
+        keep_cache()
+    for command in commands:
+        attempt(*command)
 
 
 def test_targets(package, manifest="Cargo.toml"):
@@ -216,7 +280,8 @@ def validate_groups():
     crates = [crate for group in CRATE_JOBS.values() for crate in group]
     if len(set(crates)) != len(crates) or "warpspec" in crates:
         fail(f"CRATE_JOBS must name library crates once each, not {', '.join(crates)}")
-    for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS)]:
+    for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS),
+                     *RUSTC_SHARDS.items()]:
         if n < 1:
             fail(f"{suite} must have at least 1 shard, not {n}")
 
@@ -225,13 +290,18 @@ def validate_workflow(source):
     """Check the job dependencies in ci.yml's single-line needs lists."""
     blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
+    if "GITHUB_EVENT_NAME" in source:
+        fail("a step must follow the scope of the plan: a pull request can run the full batch")
+    for step in re.split(r"^      - ", source, flags=re.M):
+        commands = re.findall(r"^ +(cargo .+)$", step, re.M)
+        tests = [c for c in commands if c.startswith("cargo test ")]
+        if hiding := [c for c in tests if "--no-fail-fast" not in c]:
+            fail(f"a failure must not hide later tests, so add --no-fail-fast: {hiding[0]}")
+        if tests and len(commands) > 1 and "\n          set +e\n" not in step:
+            fail(f"a failure must not hide later commands, so start with `set +e`: {commands[0]}")
     for line in source.splitlines():
         if re.search(r"--(?:skip|ignored)\b", line):
-            if line == "  SKIP_SLOW: --skip real_rustc":
-                continue
-            if line not in jobs.get("macos", "").splitlines() or not re.fullmatch(
-                    r" +cargo test .+ -- --skip metal(?: \$SKIP_SLOW(?: --test-threads=1)?)?", line):
-                fail(f"unexpected test exclusion: {line.strip()}")
+            fail(f"unexpected test exclusion: {line.strip()}")
 
     def needs(job):
         match = re.search(r"^    needs: (.+)$", jobs[job], re.M)
@@ -254,13 +324,17 @@ def validate_workflow(source):
         fail("ci-required must always check every job for success")
     if "ALLOW_FOCUSED_SKIP" in required:
         always_required = sorted(
-            ["preflight", "choose-runner", "quick-gate", "lint", "test-plan", "audit-plan", "soundness"]
+            ["preflight", "choose-runner", "quick-gate", "failed-last", "lint", "test-plan", "audit-plan"]
         )
         for name in always_required:
             if f'"{name}"' not in required:
                 fail(f"ci-required focused PR check must always require {name}")
         if f"length == {len(expected)} and (" not in required:
             fail(f"ci-required focused PR check must verify length == {len(expected)}")
+        for name in expected - set(always_required):
+            flag = re.search(r"needs\.test-plan\.outputs\.(run_\w+) == 'true'", jobs[name])
+            if not flag or f'"{flag[1]}": "{name}"' not in required:
+                fail(f"ci-required must compare {name} with what the plan asked for")
         if 'all(.[]; .result == "success" or .result == "skipped")' not in required:
             fail("ci-required focused PR check must reject failed or cancelled jobs")
 
@@ -296,51 +370,18 @@ def validate_kani(crates: list[str], workflow: str) -> None:
             fail(f"kani.yml must list crates/{crate}/** under both paths filters")
 
 
-def crate_reverse_deps(root: Path) -> dict[str, set[str]]:
-    """Map each crate directory under crates/ to workspace crates that depend on it."""
-    import tomllib
-
-    by_pkg: dict[str, str] = {}
-    raw_deps: dict[str, set[str]] = {}
-    for cargo_toml in sorted((root / "crates").glob("*/Cargo.toml")):
-        crate_dir = cargo_toml.parent.name
-        data = tomllib.loads(cargo_toml.read_text())
-        by_pkg[data["package"]["name"]] = crate_dir
-        deps: set[str] = set()
-        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-            deps.update(data.get(section, {}).keys())
-        for target in data.get("target", {}).values():
-            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-                deps.update(target.get(section, {}).keys())
-        raw_deps[crate_dir] = deps
-    rev: dict[str, set[str]] = {c: set() for c in raw_deps}
-    for crate_dir, deps in raw_deps.items():
-        for dep in deps:
-            if dep in by_pkg:
-                rev[by_pkg[dep]].add(crate_dir)
-    return rev
-
-
 def affected_kani_crates(root: Path, changed: set[str]) -> list[str]:
     """Kani crates directly or transitively affected by `changed` repository paths."""
     all_kani = kani_crates(root)
-    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_tests.py"}
-           for p in changed):
+    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_impact.py",
+                 "scripts/ci_tests.py"} for p in changed):
         return all_kani
-    seeds = {Path(p).parts[1] for p in changed
-             if len(Path(p).parts) >= 2 and Path(p).parts[0] == "crates"}
-    if not seeds:
-        return []
-    rev = crate_reverse_deps(root)
-    reached = set(seeds)
-    stack = list(seeds)
-    while stack:
-        cur = stack.pop()
-        for nxt in rev.get(cur, ()):
-            if nxt not in reached:
-                reached.add(nxt)
-                stack.append(nxt)
-    return [c for c in all_kani if c in reached]
+    workspace = Workspace(root)
+    owners = {owner.name for path in changed if (owner := workspace.owner(path))}
+    reached = owners.union(*(workspace.dependents[name] for name in owners))
+    return [crate for crate in all_kani
+            if any(p.root == f"crates/{crate}/" and p.name in reached
+                   for p in workspace.packages.values())]
 
 
 def kani_matrix(root: Path, base: str | None = None) -> None:
@@ -383,13 +424,17 @@ def validate_test_coverage(root: Path, ci_workflow: str) -> None:
 
 def validate():
     validate_groups()
-    for suite in ("check", "cli", "soundness_audit", "windows-tlc"):
+    for suite in ("check", "cli", "rustc-check", "rustc-cli", "rustc-soundness_audit",
+                  "rustc-tlc", "soundness_audit", "windows-tlc", "macos-cli", "windows-cli"):
         if not load_timings(suite):
             fail(f"missing timings for {suite}")
     validate_audit(ROOT / "tests")
     ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
     validate_workflow(ci_workflow)
     validate_test_coverage(ROOT, ci_workflow)
+    validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
+        (ROOT / ".github/workflows").glob("*.yml"))})
+    validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
@@ -458,88 +503,177 @@ def check_jobs(parts):
         seen.add(key)
 
 
-def matrix(include_soundness=False, soundness_only=False, ids=""):
+def linux_matrix(include_soundness=False, soundness_only=False, ids=""):
     validate_groups()
     parts = []
     if not soundness_only:
-        # each cache key is saved by one job only; the shards and separate CLI suites
-        # restore what the first `cli` shard saves, and the crate jobs what `crates` saves
-        for part in ["crates", *CRATE_JOBS]:
+        # each cache key is saved by one job only: the crate jobs restore what `crates` saves.
+        # Runners take the jobs in this order, so the longest come first
+        for part in [*CRATE_JOBS, "crates"]:
             parts.append({"name": part, "part": part, "shard": "",
                           "cache": "crates", "save": part == "crates"})
         for k in range(1, CLI_SHARDS + 1):
             shard = f"{k}/{CLI_SHARDS}"
             parts.append({"name": f"cli {shard}", "part": "cli", "shard": shard,
-                          "cache": "cli", "save": k == 1})
-        for suite in sorted(CLI_JOBS):
-            parts.append({"name": suite, "part": suite, "shard": "",
-                          "cache": "cli", "save": False})
-        parts.append({"name": "xtask", "part": "xtask", "shard": "",
-                      "cache": "xtask", "save": True})
+                          "cache": "", "save": False})
         for suite, n in SHARDED.items():
             for k in range(1, n + 1):
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
-                              "cache": "cli", "save": False})
+                              "cache": "", "save": False})
+        parts.append({"name": "xtask", "part": "xtask", "shard": "",
+                      "cache": "xtask", "save": True})
+        for suite in sorted(CLI_JOBS):
+            parts.append({"name": suite, "part": suite, "shard": "",
+                          "cache": "", "save": False})
     if include_soundness or soundness_only:
         selected = audit_selection(ids)
-        saved_cli = not soundness_only
         for suite, n in RELEASE_ONLY_SHARDED.items():
             for k in range(1, n + 1):
                 if suite == "soundness_audit" and k not in selected:
                     continue
-                save = not saved_cli
-                saved_cli = True
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
-                              "cache": "cli", "save": save})
+                              "cache": "", "save": False})
+    if soundness_only and not ids.strip():
+        for part, n in RUSTC_SHARDS.items():
+            for k in range(1, n + 1):
+                parts.append({"name": f"{part} {k}/{n}", "part": part, "shard": f"{k}/{n}",
+                              "cache": "", "save": False})
     check_jobs(parts)
+    return parts
+
+
+def matrix(include_soundness=False, soundness_only=False, ids=""):
+    parts = linux_matrix(include_soundness, soundness_only, ids)
     print("matrix=" + json.dumps({"include": parts}, separators=(",", ":")))
 
 
-def windows_matrix(pull_request=False):
+def platform_jobs(system: str) -> list[dict[str, object]]:
+    """The full batch's jobs on hosted macOS or Windows, longest first"""
     validate_groups()
-    parts = [{"name": part, "part": part, "save": part == "core-fast"}
-             for part in ("core-fast", "core-slow")]
-    if pull_request:
-        parts.append({"name": "tlc", "part": "tlc", "save": False})
-    else:
-        for k in range(1, WINDOWS_TLC_SHARDS + 1):
-            shard = f"{k}/{WINDOWS_TLC_SHARDS}"
-            parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
-    check_jobs(parts)
-    print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
+    n = PLATFORM_SHARDS[system]
+    jobs = [{"name": f"cli {k}/{n}", "part": "cli", "shard": f"{k}/{n}", "cache": system, "save": k == 1}
+            for k in range(1, n + 1)]
+    jobs.append({"name": "generator", "part": "generator", "shard": "",
+                 "cache": f"{system}-generator", "save": True})
+    if system == "macos":
+        jobs.append(METAL_JOB)
+    check_jobs(jobs)
+    return jobs
 
 
-MACOS_FULL_MATRIX = [
-    {"part": "metal", "save": False},
-    {"part": "core-fast", "save": True},
-    {"part": "core-slow", "save": False},
-    {"part": "tlc 1/2", "shard": "1/2", "save": False},
-    {"part": "tlc 2/2", "shard": "2/2", "save": False},
-]
-
-GLOBAL_CI_TRIGGERS = {
-    "Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/ci.yml", "scripts/ci_tests.py",
-}
-HOST_TRIGGER_PREFIXES = (
-    "crates/host/", "crates/abi/", "crates/value/", "crates/intern/", "crates/cachefile/", "src/",
-)
-GPU_RATCHET_PREFIXES = (
-    "crates/gen/", "crates/sema/", "crates/syntax/", "crates/value/", "crates/tlc-value/",
-    "crates/abi/", "crates/ptx/", "crates/metal/", "crates/cranelift/", "crates/lir/",
-)
-METAMORPHIC_RATCHET_PREFIXES = (
-    "crates/interp/", "crates/tlc-value/", "crates/value/", "crates/syntax/", "crates/sema/",
-)
-NON_CODE_PREFIXES = ("docs/", "results/", ".github/ISSUE_TEMPLATE/")
+def core_job(system: str) -> dict[str, object]:
+    """The one job a focused plan runs for code that differs by system"""
+    return {"name": "core", "part": "core", "shard": "", "cache": system, "save": True}
 
 
-def _is_non_code_only(paths: set[str]) -> bool:
-    if not paths:
-        return False
-    return all(
-        p.endswith(".md") or p.startswith(NON_CODE_PREFIXES)
-        for p in paths
-    )
+METAL_JOB = {"name": "metal", "part": "metal", "shard": "", "cache": "macos", "save": False}
+
+# the suites whose tests need more than one shard of the package they belong to. A change that only
+# links into warpspec runs the first shard of each, and the full batch runs the rest
+SAMPLED = ("cli", "check", "tlc")
+
+METAL = "warpspec-metal"
+HOST = "warpspec-host"
+
+
+def unplanned_targets() -> set[Target]:
+    """Targets no job in the test matrices holds, each of which runs elsewhere"""
+    return {
+        # audit-plan selects their modules and the soundness job runs them
+        *(Target(CLI, suite) for suite in RELEASE_ONLY_SHARDED),
+        # the GPU queue runs these
+        *(Target(CLI, suite) for suite in GPU_ONLY_SUITES),
+        # fuzztla-nightly.yml and the release record run these
+        *(Target(XTASK, suite) for suite in XTASK_NEEDS_TLC),
+    }
+
+
+def part_targets(workspace: Workspace, part: str, shard: str) -> set[Target]:
+    """The test targets a job of the Linux matrix runs"""
+    def packages(names):
+        return {t for name in names for t in workspace.own_targets(workspace.packages[name])}
+
+    if part == "crates":
+        elsewhere = {CLI, *(crate for group in CRATE_JOBS.values() for crate in group)}
+        return packages(p.name for p in workspace.packages.values()
+                        if p.member and p.name not in elsewhere)
+    if part in CRATE_JOBS:
+        return packages(CRATE_JOBS[part])
+    if part == "xtask":
+        # every job fetches the corpus, and this one covers the tool that does
+        tools = (p.name for p in workspace.packages.values() if p.root.startswith("xtask/"))
+        return packages(tools) - unplanned_targets()
+    if part == "cli":
+        k = parse_shard(part, shard, CLI_SHARDS)
+        suites = cli_shards(sorted(workspace.packages[CLI].suites))[k - 1]
+        return {Target(CLI, s) for s in suites} | ({Target(CLI, None)} if k == 1 else set())
+    if part == "rustc-cli":
+        k = parse_shard(part, shard, RUSTC_SHARDS[part])
+        return {Target(CLI, s) for s in rustc_cli_shards(workspace)[k - 1]}
+    suites = CLI_JOBS.get(part) or (SHARDED_PARTS[part][0],)
+    return {Target(CLI, suite) for suite in suites}
+
+
+def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
+    """The suites outside the sharded ones that compare with the rustc backend"""
+    suites = sorted(target.suite for target in workspace.gated_by(TEST_RUSTC)
+                    if target.package == CLI and target.suite
+                    and target.suite not in {*ALL_SHARDED, *GPU_ONLY_SUITES})
+    return shards(suites, RUSTC_SHARDS["rustc-cli"], load_timings("rustc-cli"))
+
+
+def validate_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
+    """Every suite that can compare with the rustc backend does, on a schedule and at a release"""
+    home = "soundness-audit.yml"
+    audit = workflows[home]
+    if not re.search(rf'^env:\n(?:  .+\n)*  {TEST_RUSTC}: "1"$', audit, re.M):
+        fail(f"{home} must set {TEST_RUSTC} for all its jobs")
+    if "ci_tests.py matrix --soundness-only" not in audit:
+        fail(f"{home} must run the jobs of `matrix --soundness-only`")
+    jobs = linux_matrix(soundness_only=True)
+    expected = {f"{part} {k}/{n}" for part, n in {**RELEASE_ONLY_SHARDED, **RUSTC_SHARDS}.items()
+                for k in range(1, n + 1)}
+    if absent := expected - {f"{job['part']} {job['shard']}" for job in jobs}:
+        fail(f"{home} lacks the jobs {', '.join(sorted(absent))}")
+    covered = {target for job in jobs
+               for target in part_targets(workspace, job["part"], job["shard"])}
+    if missing := workspace.gated_by(TEST_RUSTC) - covered:
+        names = sorted(f"{t.package}/{t.suite or 'unit tests'}" for t in missing)
+        fail(f"no job in {home} compares with the rustc backend in {', '.join(names)}")
+    callers = {name for name, text in workflows.items()
+               if f"uses: ./.github/workflows/{home}" in text}
+    if "release.yml" not in callers:
+        fail(f"release.yml must call {home}")
+    if not any(re.search(r"^  schedule:$", workflows[name], re.M) for name in callers):
+        fail(f"no scheduled workflow calls {home}")
+
+
+def platform_suites(workspace: Workspace, workflow: str, system: str) -> set[str]:
+    """The suites, as package/suite, that the hosted macOS or Windows jobs run in the full batch"""
+    blocks = re.split(r"^  ([\w-]+):$", workflow, flags=re.M)
+    if f'ci_tests.py run "{system}-$PART" $SHARD' not in blocks[blocks.index(system) + 1]:
+        fail(f"ci.yml's {system} job must run its part of `ci_tests.py run`")
+    found = set()
+    for job in platform_jobs(system):
+        # no hosted runner has the GPU the metal job needs
+        if job == METAL_JOB:
+            continue
+        for command in platform_commands(system, str(job["part"]), str(job["shard"])):
+            found |= {f"{package}/{suite}" for package in command.packages
+                      for suite in workspace.packages[package].suites
+                      if not command.targets or suite in command.targets}
+    return found
+
+
+def validate_platforms(workspace: Workspace, workflow: str, recorded: dict[str, list[str]]) -> None:
+    """A suite that ran on macOS or Windows still does, in the package that holds it now"""
+    path = PLATFORM_SUITES_PATH.relative_to(ROOT)
+    for job in ("macos", "windows"):
+        runs = platform_suites(workspace, workflow, job)
+        if lost := sorted(set(recorded[job]) - runs):
+            fail(f"{path} says these ran on {job}, and no job runs them there now: {', '.join(lost)}")
+        if new := sorted(runs - set(recorded[job])):
+            fail(f"add the {job} suites to {path}, so that they stay: {', '.join(new)}")
 
 
 def _split_linux_matrix(linux_parts: list[dict[str, object]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -548,120 +682,93 @@ def _split_linux_matrix(linux_parts: list[dict[str, object]]) -> tuple[list[dict
     return direct, prebuilt
 
 
+@cache
+def workspace_at(root: Path) -> Workspace:
+    """The checkout's packages and sources, read once per process"""
+    return Workspace(root)
+
+
+def combined_claim(workspace: Workspace, changed: set[str]) -> Claim | None:
+    """What all of `changed` reaches together, or None when every job must run"""
+    claims = [workspace.claim(path) for path in sorted(changed)]
+    for found in claims:
+        if isinstance(found, Everything):
+            print(f"full plan: {found.reason}", file=sys.stderr)
+            return None
+    found = [c for c in claims if isinstance(c, Claim)]
+    return Claim(frozenset().union(*(c.whole for c in found)),
+                 frozenset().union(*(c.linked for c in found))) if changed else None
+
+
 def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: bool = False) -> dict[str, object]:
-    """Plan focused PR jobs vs coalesced full-batch jobs on merge_group/master/manual runs."""
+    """The jobs `changed` can fail, or every job for a full batch or a path that reaches them all"""
     validate_groups()
-    if full_batch or include_soundness or not changed:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            matrix(include_soundness=include_soundness)
-            windows_matrix(pull_request=False)
-        lines = dict(line.split("=", 1) for line in buf.getvalue().splitlines() if "=" in line)
-        full_linux = json.loads(lines["matrix"])["include"]
-        direct_parts, prebuilt_parts = _split_linux_matrix(full_linux)
-        return {
-            "matrix": {"include": full_linux},
-            "direct_matrix": {"include": direct_parts},
-            "prebuilt_matrix": {"include": prebuilt_parts},
-            "run_tests": bool(direct_parts),
-            "run_tests_prebuilt": bool(prebuilt_parts),
-            "run_build_linux": True,
-            "run_host": True,
-            "macos_matrix": MACOS_FULL_MATRIX,
-            "run_macos": True,
-            "windows_matrix": json.loads(lines["windows_matrix"]),
-            "run_windows": True,
-            "run_action": True,
-        }
+    workspace = workspace_at(ROOT)
+    claim = None if full_batch or include_soundness else combined_claim(workspace, changed)
+    if claim is None:
+        return plan_jobs("full", linux_matrix(include_soundness=include_soundness),
+                         macos=platform_jobs("macos"), windows=platform_jobs("windows"), host=True, action=True)
+    return focused_plan(workspace, claim, soundness=needs_soundness(workspace, changed, claim))
 
-    if _is_non_code_only(changed):
-        return {
-            "matrix": {"include": []},
-            "direct_matrix": {"include": []},
-            "prebuilt_matrix": {"include": []},
-            "run_tests": False,
-            "run_tests_prebuilt": False,
-            "run_build_linux": True,
-            "run_host": False,
-            "macos_matrix": [],
-            "run_macos": False,
-            "windows_matrix": [],
-            "run_windows": False,
-            "run_action": False,
-        }
 
-    global_hit = any(p in GLOBAL_CI_TRIGGERS for p in changed)
-    touched_xtask = any(p.startswith(("xtask/", "scripts/")) for p in changed)
-    touched_gen = any(p.startswith(("crates/gen/", "crates/ptx/", "crates/metal/",
-                                    "crates/cranelift/", "crates/lir/", "crates/sema/",
-                                    "crates/syntax/")) for p in changed)
-    touched_runtime = any(p.startswith(("crates/interp/", "crates/tlc-value/", "crates/value/",
-                                        "crates/intern/", "crates/trace/", "crates/cachefile/",
-                                        "crates/abi/", "src/", "specs/", "tests/")) for p in changed)
-    touched_metal = any(p.startswith("crates/metal/") for p in changed)
-    touched_host = global_hit or any(p.startswith(HOST_TRIGGER_PREFIXES) for p in changed)
-    touched_action = global_hit or any(p == "action.yml" or p.startswith("skills/") for p in changed)
+def needs_soundness(workspace: Workspace, changed: set[str], claim: Claim) -> bool:
+    """Whether select-audit can pick a module, or a test the release inventory lists can change"""
+    return bool(claim.whole or claim.linked) or any(map(workspace.audited, changed))
 
-    linux_parts: list[dict[str, object]] = []
 
-    def add_linux(name: str, part: str, shard: str = "", cache: str = "cli", save: bool = False) -> None:
-        if any(j["part"] == part and j["shard"] == shard for j in linux_parts):
-            return
-        linux_parts.append({"name": name, "part": part, "shard": shard, "cache": cache, "save": save})
+def focused_plan(workspace: Workspace, claim: Claim, *, soundness: bool = True) -> dict[str, object]:
+    """The jobs that hold a changed test, and those that build against a changed package"""
+    whole, linked = claim.whole, claim.linked
+    touched = {target.package for target in whole if target.suite is None}
 
-    if global_hit or touched_runtime or touched_gen or touched_host:
-        add_linux("crates", "crates", "", "crates", True)
-    if global_hit or touched_gen or touched_runtime:
-        add_linux("crates-gen", "crates-gen", "", "crates", False)
-        add_linux("cli 1/4", "cli", f"1/{CLI_SHARDS}", "cli", True)
-    if global_hit or touched_xtask:
-        add_linux("xtask", "xtask", "", "xtask", True)
+    linux_parts = []
+    covered = unplanned_targets()
+    for job in linux_matrix():
+        targets = part_targets(workspace, job["part"], job["shard"])
+        covered |= targets
+        sampled = job["part"] in SAMPLED and job["shard"].startswith("1/") and CLI in linked
+        links = any(t.package in linked and t.package != CLI for t in targets)
+        if targets & whole or sampled or links:
+            linux_parts.append(job)
+    if stray := {t for t in whole if t.package not in {ACTION, HOST}} - covered:
+        fail(f"no job runs {sorted(f'{t.package}/{t.suite}' for t in stray)}")
 
-    if "tests/check.rs" in changed:
-        n = SHARDED["check"]
-        for k in range(1, n + 1):
-            add_linux(f"check {k}/{n}", "check", f"{k}/{n}", "cli", False)
-    elif global_hit or touched_runtime:
-        add_linux(f"check 1/{SHARDED['check']}", "check", f"1/{SHARDED['check']}", "cli", False)
+    core = {Target(CLI, suite) for suite in PLATFORM_CORE}
+    # a package that picks code by operating system can fail on one of them alone
+    ported = {name for name in touched & workspace.packages.keys()
+              if (name == CLI or CLI in workspace.dependents[name])
+              and workspace.platform_specific(workspace.packages[name])}
+    macos = [METAL_JOB] if any(t.package == METAL for t in whole) else []
+    if ported or core & whole:
+        macos.append(core_job("macos"))
+    return plan_jobs(
+        "focused", linux_parts, macos=macos,
+        windows=[core_job("windows")] if ported - {METAL} or core & whole else [],
+        host=HOST in linked or any(target.package == HOST for target in whole),
+        action=any(target.package == ACTION for target in whole),
+        soundness=soundness)
 
-    if "tests/tlc.rs" in changed:
-        n = SHARDED["tlc"]
-        for k in range(1, n + 1):
-            add_linux(f"tlc {k}/{n}", "tlc", f"{k}/{n}", "cli", False)
-    elif global_hit or any(p == "src/tlc.rs" or p.startswith("src/tlc/") for p in changed):
-        add_linux(f"tlc 1/{SHARDED['tlc']}", "tlc", f"1/{SHARDED['tlc']}", "cli", False)
 
-    for job_name, suites in CLI_JOBS.items():
-        if any(f"tests/{s}.rs" in changed for s in suites):
-            add_linux(job_name, job_name, "", "cli", False)
-
-    if linux_parts:
-        check_jobs(linux_parts)
-
-    macos_parts: list[dict[str, object]] = []
-    if touched_metal:
-        macos_parts.append({"part": "metal", "save": False})
-    if global_hit or touched_runtime or touched_metal:
-        macos_parts.append({"part": "core-fast", "save": True})
-
-    windows_parts: list[dict[str, object]] = []
-    if global_hit or touched_runtime:
-        windows_parts.append({"name": "core-fast", "part": "core-fast", "save": True})
-
-    direct_parts, prebuilt_parts = _split_linux_matrix(linux_parts)
+def plan_jobs(scope: str, linux: list[dict[str, object]], *, macos: list[dict[str, object]],
+              windows: list[dict[str, object]], host: bool, action: bool,
+              soundness: bool = True) -> dict[str, object]:
+    direct, prebuilt = _split_linux_matrix(linux)
     return {
-        "matrix": {"include": linux_parts},
-        "direct_matrix": {"include": direct_parts},
-        "prebuilt_matrix": {"include": prebuilt_parts},
-        "run_tests": bool(direct_parts),
-        "run_tests_prebuilt": bool(prebuilt_parts),
-        "run_build_linux": True,
-        "run_host": touched_host,
-        "macos_matrix": macos_parts,
-        "run_macos": bool(macos_parts),
-        "windows_matrix": windows_parts,
-        "run_windows": bool(windows_parts),
-        "run_action": touched_action,
+        "scope": scope,
+        "matrix": {"include": linux},
+        "direct_matrix": {"include": direct},
+        "prebuilt_matrix": {"include": prebuilt},
+        "macos_matrix": macos,
+        "windows_matrix": windows,
+        "run_tests": bool(direct),
+        "run_tests_prebuilt": bool(prebuilt),
+        # the soundness job runs the tests and lists the inventory of this build too
+        "run_build_linux": bool(prebuilt) or soundness,
+        "run_soundness": soundness,
+        "run_host": host,
+        "run_macos": bool(macos),
+        "run_windows": bool(windows),
+        "run_action": action,
     }
 
 
@@ -673,27 +780,45 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
         except subprocess.CalledProcessError:
             full_batch = True
     plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
-    print("matrix=" + json.dumps(plan_data["matrix"], separators=(",", ":")))
-    print("direct_matrix=" + json.dumps(plan_data["direct_matrix"], separators=(",", ":")))
-    print("prebuilt_matrix=" + json.dumps(plan_data["prebuilt_matrix"], separators=(",", ":")))
-    print("macos_matrix=" + json.dumps(plan_data["macos_matrix"], separators=(",", ":")))
-    print("windows_matrix=" + json.dumps(plan_data["windows_matrix"], separators=(",", ":")))
-    for key in (
-        "run_tests",
-        "run_tests_prebuilt",
-        "run_build_linux",
-        "run_host",
-        "run_macos",
-        "run_windows",
-        "run_action",
-    ):
-        print(f"{key}={'true' if plan_data[key] else 'false'}")
+    for key, value in plan_data.items():
+        text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+        print(f"{key}={text}")
+
+
+def ratchet_checks(claim: Claim | None) -> Iterator[Check]:
+    """The sub-second contract suites of the packages a change builds into, all without a claim"""
+    def built(package: str) -> bool:
+        return claim is None or package in claim.linked or Target(package, None) in claim.whole
+
+    def check(name: str, crate: str, suite: str) -> Check:
+        return Check(name, f"crates/{crate}/tests/{suite}", (
+            "cargo", "test", "--locked", *profile_args(), "-p", f"warpspec-{crate}", "--test", suite))
+
+    if built("warpspec-gen"):
+        yield check("gpu-ratchet", "gen", "gpu_eligibility_ratchet")
+        yield check("refusal-ratchet", "gen", "refusal_neighbors")
+    if built("warpspec-interp"):
+        yield check("metamorphic-ratchet", "interp", "metamorphic_laws")
+
+
+def quick_checks(workspace: Workspace, changed: set[str]) -> Iterator[Check]:
+    """The unit tests of every changed crate, in one build, then the ratchets"""
+    owners = {owner.name: owner for path in changed if not path.endswith(".md")
+              if (owner := workspace.owner(path))}
+    if any(owner.root.startswith("xtask/") for owner in owners.values()):
+        yield Check("xtask-lib", "xtask/", (
+            "cargo", "test", "--locked", *profile_args(), "--manifest-path", "xtask/Cargo.toml", "--lib"))
+    # the host job runs crates/host, which builds outside the workspace
+    libraries = sorted(name for name, owner in owners.items() if owner.member and owner.library)
+    if libraries:
+        yield Check("crate-libs", ", ".join(owners[name].root for name in libraries), (
+            "cargo", "test", "--locked", "--no-fail-fast", *profile_args(),
+            *(arg for name in libraries for arg in ("-p", name)), "--lib"))
+    yield from ratchet_checks(combined_claim(workspace, changed))
 
 
 def quick_pr(base: str | None = None) -> None:
-    """Fast PR front gate: directly affected crate unit tests + sub-second contract ratchets."""
-    import tomllib
-
+    """Fast PR front gate: changed crates' unit tests + sub-second contract ratchets."""
     started = time.monotonic()
     changed: set[str] = set()
     if base:
@@ -701,41 +826,7 @@ def quick_pr(base: str | None = None) -> None:
             changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
         except subprocess.CalledProcessError:
             changed = {"Cargo.toml"}
-
-    checks: list[Check] = []
-    prof = tuple(profile_args())
-
-    if any(p.startswith("xtask/") for p in changed):
-        checks.append(Check("xtask-lib", "xtask/", (
-            "cargo", "test", "--locked", *prof, "--manifest-path", "xtask/Cargo.toml", "--lib",
-        )))
-
-    direct_crates = sorted({
-        Path(p).parts[1] for p in changed
-        if len(Path(p).parts) >= 2 and Path(p).parts[0] == "crates"
-        and (ROOT / "crates" / Path(p).parts[1] / "Cargo.toml").is_file()
-        and Path(p).parts[1] not in {"host", "metal", "cuda"}
-    })
-    for crate_dir in direct_crates[:6]:
-        manifest = ROOT / "crates" / crate_dir / "Cargo.toml"
-        pkg = tomllib.loads(manifest.read_text())["package"]["name"]
-        if (ROOT / "crates" / crate_dir / "src/lib.rs").is_file():
-            checks.append(Check(f"lib-{pkg}", f"crates/{crate_dir}/", (
-                "cargo", "test", "--locked", *prof, "-p", pkg, "--lib",
-            )))
-
-    if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(GPU_RATCHET_PREFIXES) for p in changed):
-        checks.append(Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
-        )))
-        checks.append(Check("refusal-ratchet", "crates/gen/tests/refusal_neighbors", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "refusal_neighbors",
-        )))
-    if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in changed):
-        checks.append(Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
-        )))
-
+    checks = list(quick_checks(workspace_at(ROOT), changed))
     if not checks:
         print(f"quick-pr: no affected Rust crates (0 checks in {time.monotonic() - started:.2f}s)")
         return
@@ -798,13 +889,17 @@ class TestBinary:
     names: list[str]
 
 
+def head_commit() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
 def build_linux_bins(out_dir: str) -> None:
-    """Compile warpspec and sharded Linux test binaries once and stage them with a manifest."""
+    """Compile warpspec and its Linux test binaries once and stage them with a manifest."""
     import shutil
 
+    expected = {UNIT_TESTS, *(s for s in cli_suites() if s not in GPU_ONLY_SUITES)}
     output = cargo(
-        "test", "--locked", *profile_args(), "-p", "warpspec",
-        *[arg for suite in PREBUILT_LINUX_SUITES for arg in ("--test", suite)],
+        "test", "--locked", *profile_args(), *warpspec_targets(sorted(expected)),
         "--no-run", "--message-format=json-render-diagnostics", capture=True,
     )
     suites: dict[str, Path] = {}
@@ -815,13 +910,15 @@ def build_linux_bins(out_dir: str) -> None:
             continue
         target = msg["target"]
         exe = Path(msg["executable"])
-        if target["name"] == "warpspec" and "bin" in target["kind"]:
-            cli_bin = exe
-        elif target["name"] in PREBUILT_LINUX_SUITES and "test" in target["kind"]:
+        if "test" in target["kind"]:
             suites[target["name"]] = exe
-    missing = [s for s in PREBUILT_LINUX_SUITES if s not in suites]
-    if cli_bin is None or missing:
-        fail(f"build-linux-bins missing artifacts: cli={cli_bin}, missing_suites={missing}")
+        elif target["name"] == "warpspec" and "bin" in target["kind"]:
+            if msg["profile"]["test"]:
+                suites[UNIT_TESTS] = exe
+            else:
+                cli_bin = exe
+    if cli_bin is None or suites.keys() != expected:
+        fail(f"build-linux-bins built cli={cli_bin} and not {sorted(suites.keys() ^ expected)}")
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     root_resolved = ROOT.resolve()
@@ -838,26 +935,40 @@ def build_linux_bins(out_dir: str) -> None:
         return str(rel)
 
     manifest = {
+        "commit_sha": head_commit(),
         "warpspec": stage(cli_bin),
         "suites": {name: stage(exe) for name, exe in sorted(suites.items())},
     }
     (dest / "prebuilt-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
+def prebuilt(suite: str) -> Path | None:
+    """The binary of `suite` that build-linux made of this commit, where there is a manifest"""
+    manifest_env = os.environ.get("WARPSPEC_PREBUILT_MANIFEST")
+    if not manifest_env:
+        return None
+    manifest = json.loads(Path(manifest_env).read_text())
+    built, head = manifest.get("commit_sha"), head_commit()
+    if built != head:
+        fail(f"prebuilt manifest {manifest_env} is of commit {built}, not {head}")
+    rel = manifest.get("suites", {}).get(suite)
+    if rel is None:
+        fail(f"prebuilt manifest {manifest_env} lacks suite {suite}")
+    cli_rel = manifest.get("warpspec")
+    if not cli_rel or not (ROOT / cli_rel).is_file():
+        fail(f"prebuilt warpspec binary missing at {cli_rel!r}")
+    binary = (ROOT / rel).resolve()
+    if not binary.is_file():
+        fail(f"prebuilt {suite} binary missing at {binary}")
+    # cargo makes the directory CARGO_TARGET_TMPDIR names when it builds an integration test
+    (ROOT / "target/tmp").mkdir(parents=True, exist_ok=True)
+    return binary
+
+
 def listed(suite: str) -> TestBinary:
     """Compile once and use Cargo's exact artifact for both preflight and execution."""
-    if manifest_env := os.environ.get("WARPSPEC_PREBUILT_MANIFEST"):
-        manifest = json.loads(Path(manifest_env).read_text())
-        rel = manifest.get("suites", {}).get(suite)
-        if rel is None:
-            fail(f"prebuilt manifest {manifest_env} lacks suite {suite}")
-        cli_rel = manifest.get("warpspec")
-        if not cli_rel or not (ROOT / cli_rel).is_file():
-            fail(f"prebuilt warpspec binary missing at {cli_rel!r}")
-        binary = (ROOT / rel).resolve()
-        if not binary.is_file():
-            fail(f"prebuilt {suite} binary missing at {binary}")
-    else:
+    binary = prebuilt(suite)
+    if binary is None:
         output = cargo("test", "--locked", *profile_args(), "-p", "warpspec", "--test", suite,
                        "--no-run", "--message-format=json-render-diagnostics", capture=True)
         artifacts = [Path(msg["executable"]) for msg in map(json.loads, output.splitlines())
@@ -889,12 +1000,11 @@ def load_timings(suite: str, path: str | Path | None = None) -> dict[str, float]
     raw = json.loads(source.read_text())
     if not isinstance(raw, dict):
         fail(f"{source} must contain a JSON object keyed by suite name")
-    # The Rust release inventory hashes the partition under "soundness_audit".
-    # CI timings must not change those evidence shards. Hosted run 52979622573
-    # supplies CLI summary seconds and audit times inferred from two libtest
-    # workers (each completion starts the next listed test), floored at 0.01s.
-    if suite == "soundness_audit" and "ci_soundness_audit" in raw:
-        suite = "ci_soundness_audit"
+    # the Rust release inventory hashes the partition under "soundness_audit", so the audit's CI
+    # durations have keys of their own. scripts/ci_timings.py records them from a hosted run
+    if suite == "soundness_audit":
+        measured = "rustc-soundness_audit" if os.environ.get(TEST_RUSTC) == "1" else "ci_soundness_audit"
+        suite = measured if measured in raw else suite
     suite_map = raw.get(suite)
     if suite_map is None:
         return {}
@@ -984,9 +1094,11 @@ def check_shard_args(extra: list[str]) -> None:
 
 
 def shard_names(part: str, names: list[str]) -> list[str]:
-    """Apply the hosted macOS exclusions before balancing, retaining the full libtest count."""
+    """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
         return [name for name in names if "metal" not in name and "real_rustc" not in name]
+    if part in {"cross_product", "rustc-cross_product"}:
+        return [name for name in names if name.endswith(RUSTC_CELL) == (part in RUSTC_SHARDS)]
     return names
 
 
@@ -1012,9 +1124,9 @@ def run_shard(part: str, shard: str | None, extra: list[str], full: bool) -> Non
 TEST_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$")
 
 
-def libtest_results(command):
+def libtest_results(command, env=None):
     proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
-                            bufsize=1)
+                            bufsize=1, env=env)
     summaries = []
     in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     assert proc.stdout is not None
@@ -1022,7 +1134,7 @@ def libtest_results(command):
         sys.stdout.write(line)
         sys.stdout.flush()
         if in_ci and (failed := TEST_FAILED.match(line.strip())):
-            print(f"::error::test failed immediately: {failed.group(1)}", flush=True)
+            print(f"::error::test failed: {failed.group(1)}", flush=True)
         if m := SUMMARY.match(line):
             summaries.append(tuple(int(x) for x in m.groups()))
     return proc.wait(), summaries
@@ -1048,76 +1160,192 @@ def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
         sys.exit(status)
 
 
-def cli_names():
+def cli_names(suites=None):
     """The integration suites no other group runs."""
     elsewhere = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
-    return [s for s in cli_suites() if s not in elsewhere]
+    return [s for s in suites or cli_suites() if s not in elsewhere]
 
 
-def cli_shards():
-    return shards(cli_names(), CLI_SHARDS, load_timings("cli"))
+def cli_shards(suites=None):
+    return shards(cli_names(suites), CLI_SHARDS, load_timings("cli"))
 
 
-def run_cli(shard, extra):
+def run_cli(part: str, shard: str | None, extra: list[str]) -> None:
     check_shard_args(extra)
-    k = parse_shard("cli", shard, CLI_SHARDS)
-    suites = cli_shards()[k - 1]
-    print(f"cli shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
-    tests = [arg for s in suites if s not in SERIAL_CLI for arg in ("--test", s)]
-    if k == 1:
-        tests.insert(0, "--bins")
-    tail = ["--", *extra] if extra else []
-    # cargo runs every target when it is given none
-    if tests:
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec", *tests, *tail)
-    has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
-    serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
-    for s in suites:
-        if s in SERIAL_CLI:
-            cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec",
-                  "--test", s, "--", *serial_extra)
+    if part == "cli":
+        k = parse_shard(part, shard, CLI_SHARDS)
+        suites = cli_shards()[k - 1]
+    else:
+        k = parse_shard(part, shard, RUSTC_SHARDS[part])
+        suites = rustc_cli_shards(workspace_at(ROOT))[k - 1]
+    print(f"{part} shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
+    with every_command() as attempt:
+        run_suites(attempt, [*([UNIT_TESTS] if part == "cli" and k == 1 else []), *suites], extra)
+
+
+# the unit tests of the command, among the names of its suites
+UNIT_TESTS = "warpspec unit tests"
+
+
+def warpspec_targets(suites: list[str]) -> list[str]:
+    return ["-p", CLI, *(["--bins"] if UNIT_TESTS in suites else []),
+            *(arg for suite in suites if suite != UNIT_TESTS for arg in ("--test", suite))]
+
+
+def run_suites(attempt: Callable[..., bool], suites: list[str], extra: list[str],
+               **options: dict[str, str]) -> None:
+    """Whole suites of warpspec, from the prebuilt binaries where there are any"""
+    def arguments(suite: str) -> list[str]:
+        named = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
+        return [*extra, *(["--test-threads=1"] if suite in SERIAL_CLI and not named else [])]
+
+    built = [binary for suite in suites if (binary := prebuilt(suite))]
+    if built:
+        for suite, binary in zip(suites, built, strict=True):
+            attempt(binary, *arguments(suite), run=run_binary, **options)
+        return
+    together = [suite for suite in suites if suite not in SERIAL_CLI]
+    for group in filter(None, [together, *([s] for s in suites if s in SERIAL_CLI)]):
+        args = arguments(group[0])
+        attempt("test", "--locked", "--no-fail-fast", *profile_args(), *warpspec_targets(group),
+                *(["--", *args] if args else []), **options)
+
+
+def run_binary(binary: Path, *args: str, env: dict[str, str] | None = None) -> None:
+    """Runs all tests of a binary as cargo would, from the package's root"""
+    command = [str(binary), *args]
+    print("+ " + " ".join(command), file=sys.stderr, flush=True)
+    status, _ = libtest_results(command, env)
+    if status:
+        raise subprocess.CalledProcessError(status, command)
+
+
+@dataclass(frozen=True)
+class PlatformCommand:
+    """A `cargo test` of a macOS or Windows job, or a shard of tlc.rs"""
+    packages: tuple[str, ...]
+    # none of them for all targets
+    targets: tuple[str, ...] = ()
+    arguments: tuple[str, ...] = ()
+    tlc: str = ""
+
+    @property
+    def selection(self) -> list[str]:
+        return [*(arg for name in self.packages for arg in ("-p", name)), *self.targets]
+
+
+def suite_flags(suites: Iterable[str]) -> tuple[str, ...]:
+    return tuple(warpspec_targets(sorted(suites))[2:])
+
+
+def platform_units(system: str) -> list[str]:
+    """What the `cli` jobs of a system share: suites, unit tests and shards of tlc.rs"""
+    tlc = SHARDED_PARTS[f"{system}-tlc"][1]
+    return sorted([*PLATFORM_CLI, UNIT_TESTS, *([METAL] if system == "macos" else []),
+                   *(f"tlc {k}/{tlc}" for k in range(1, tlc + 1))])
+
+
+def platform_shards(system: str) -> list[list[str]]:
+    return shards(platform_units(system), PLATFORM_SHARDS[system], load_timings(f"{system}-cli"))
+
+
+def platform_commands(system: str, part: str, shard: str | None) -> Iterator[PlatformCommand]:
+    """What one macOS or Windows job runs"""
+    if part == "generator":
+        yield PlatformCommand(("warpspec-gen", "warpspec-cachefile"))
+        return
+    if part == "core":
+        if system == "macos":
+            yield PlatformCommand(("warpspec-gen",), ("--lib",))
+        yield PlatformCommand(("warpspec-cachefile",))
+        units = [UNIT_TESTS, *PLATFORM_CORE, *([METAL] if system == "macos" else PLATFORM_SLOW)]
+    else:
+        k = parse_shard(f"{system}-{part}", shard, PLATFORM_SHARDS[system])
+        units = platform_shards(system)[k - 1]
+    # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
+    # these runners, and Linux runs them. The metal job runs the tests that open a GPU
+    skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
+    suites = {unit for unit in units if unit != METAL and not unit.startswith("tlc ")}
+    serial = suites & SERIAL_CLI if system == "macos" else set()
+    if suites - serial:
+        yield PlatformCommand((CLI,), suite_flags(suites - serial), skips)
+    for suite in sorted(serial):
+        yield PlatformCommand((CLI,), suite_flags([suite]), (*skips, "--test-threads=1"))
+    for unit in units:
+        if unit.startswith("tlc "):
+            yield PlatformCommand((CLI,), suite_flags(["tlc"]), tlc=unit.removeprefix("tlc "))
+    if METAL in units:
+        # beside warpspec, so that both use one build of the crates they share
+        yield PlatformCommand((CLI, METAL), ("--lib",), ("--skip", "metal"))
+
+
+def run_platform(system: str, part: str, shard: str | None) -> None:
+    commands = list(platform_commands(system, part, shard))
+    builds: dict[tuple[str, ...], set[str]] = {}
+    for command in commands:
+        names = [UNIT_TESTS] if "--bins" in command.targets else []
+        names += [value for flag, value in itertools.pairwise(command.targets) if flag == "--test"]
+        builds.setdefault(command.packages, set()).update(names)
+    test = ("test", "--locked", "--no-fail-fast", *profile_args())
+    with every_command() as attempt:
+        # one build for all the suites of warpspec, so that cargo links them side by side
+        built = []
+        for packages, names in builds.items():
+            command = next(c for c in commands if c.packages == packages)
+            selected = replace(command, targets=suite_flags(names) or command.targets).selection
+            built.append(attempt(*test, *selected, "--no-run"))
+        if all(built):
+            keep_cache()
+        for command in commands:
+            if command.tlc:
+                attempt(f"{system}-tlc", command.tlc, [], False, run=run_shard)
+            else:
+                attempt(*test, *command.selection,
+                        *(["--", *command.arguments] if command.arguments else []))
 
 
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     validate_groups()
-    if part == "cli":
-        run_cli(shard, extra)
+    if part in RUSTC_SHARDS:
+        os.environ[TEST_RUSTC] = "1"
+    if part in {"cli", "rustc-cli"}:
+        run_cli(part, shard, extra)
         return
     if part in SHARDED_PARTS:
         run_shard(part, shard, extra, full)
         return
+    if part in PLATFORM_PARTS:
+        if extra:
+            fail(f"{part} takes no libtest arguments")
+        run_platform(*part.split("-"), shard)
+        return
     if shard is not None:
         fail(f"{part} is not sharded")
     tail = ["--", *extra] if extra else []
-    if part == "windows-tlc-smoke":
-        check_shard_args(extra)
-        run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
-    elif part == "crates":
+    if part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-              *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec-lir",
-              "--features", "runner", *tail)
+        with every_command() as attempt:
+            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
+                                      *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail])
     elif part in CRATE_JOBS:
         cargo("test", "--locked", "--no-fail-fast", *profile_args(),
-              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)), *tail)
+              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
+              *(["--features", "warpspec-lir/runner"] if part == "crates-lir" else []), *tail)
     elif part in CLI_JOBS:
         cli_suites()
         root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
-        for suite in CLI_JOBS[part]:
-            args = list(extra)
-            if suite in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in args):
-                args.append("--test-threads=1")
-            env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
-            cargo("test", "--locked", *profile_args(), "-p", "warpspec", "--test", suite,
-                  *(["--", *args] if args else []), env=env)
+        with every_command() as attempt:
+            for suite in CLI_JOBS[part]:
+                env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
+                run_suites(attempt, [suite], extra, env=env)
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
-        cargo("test", "--locked", "--manifest-path", "xtask/Cargo.toml", "--lib", "--bins", *tests,
-              *tail)
-        cargo("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
-              "--check")
+        with every_command() as attempt:
+            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", "--manifest-path",
+                                      "xtask/Cargo.toml", "--lib", "--bins", *tests, *tail])
+            attempt("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
+                    "--check")
     else:
         fail(f"no part {part}")
 
@@ -1127,12 +1355,15 @@ def plan(part):
     validate_groups()
     if part == "cli":
         suite, n, names = part, CLI_SHARDS, cli_names()
+    elif part in PLATFORM_PARTS and part.endswith("-cli"):
+        system = part.removesuffix("-cli")
+        suite, n, names = part, PLATFORM_SHARDS[system], platform_units(system)
     elif part in SHARDED_PARTS:
         suite, n = SHARDED_PARTS[part]
         names = shard_names(part, listed(suite).names)
     else:
         fail(f"{part} is not sharded")
-    unit = "suites" if part == "cli" else "tests"
+    unit = "suites" if part.endswith("cli") else "tests"
     timings = part_timings(part)
     use_timings = bool(timings) and any(name in timings for name in names)
     default_weight = statistics.median(timings.values()) if use_timings else 0.0
@@ -1279,16 +1510,12 @@ def audit(requested: set[str], shard: str | None, full: bool, *,
     return len(selected)
 
 
-def head() -> str:
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-
-
 def local_audit(base: str, full: bool, pre_push: bool) -> None:
-    sha = head() if pre_push else None
+    sha = head_commit() if pre_push else None
     modules = cargo("xtask", "select-audit", "--base", base, capture=True)
     count = audit(set(modules.splitlines()), None, full, pre_push_base=base if pre_push else None)
     if pre_push:
-        if sha != head():
+        if sha != head_commit():
             fail("HEAD changed during pre-push. Run just pre-push again.")
         print(f"Passed at {sha}: fmt, clippy, architecture, internal IDs, scripts, "
               f"touched crates, audit policy, {count} affected audit tests")
@@ -1322,7 +1549,7 @@ def git_paths(*args: str) -> set[str]:
 
 
 def snapshot(base: str) -> tuple[set[str], str]:
-    revision = head()
+    revision = head_commit()
     diff = ("diff", "--name-only", "--no-renames", "-z")
     committed = git_paths(*diff, f"{base}...{revision}", "--")
     dirty = (git_paths(*diff, "--cached", "--") | git_paths(*diff, "--")
@@ -1390,9 +1617,8 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
     yield Check("check-arch", "xtask/", (*xtask_cmd, "check-arch"))
     yield Check("check-internal-ids", "xtask/", (*xtask_cmd, "check-internal-ids",
                                                  "--include-untracked"))
-    if base and any(p.startswith(("tests/", "crates/", "xtask/tests/")) and p.endswith(".rs") for p in paths):
-        yield Check("check-test-ratchet", "xtask/", (*xtask_cmd, "check-test-ratchet",
-                                                     "--base", base, "--head", "HEAD"))
+    if base and any(p.endswith((".rs", "Cargo.toml")) or p.startswith(KEPT_TESTS_DATA) for p in paths):
+        yield Check("kept-tests", "xtask/", (*xtask_cmd, "verify", "kept-tests", "check", "--base", base))
     targets: dict[CargoTarget, list[Path]] = {}
     for name in sorted(paths):
         path = Path(name)
@@ -1441,17 +1667,8 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
         elif package == "warpspec" and target.suite == "tlc":
             filters = ("--exact", "a_cfg_tlc_cannot_read_stops_it_before_sany")
         yield Check("test", owner, ("cargo", "test", *prof, *args, "--", *filters))
-    if any(p.startswith(GPU_RATCHET_PREFIXES) for p in paths):
-        yield Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
-        ))
-        yield Check("refusal-ratchet", "crates/gen/tests/refusal_neighbors", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "refusal_neighbors",
-        ))
-    if any(p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in paths):
-        yield Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
-        ))
+    if paths and (claim := combined_claim(workspace_at(ROOT), paths)):
+        yield from ratchet_checks(claim)
 
 
 def run_checks(checks: list[Check]) -> bool:
@@ -1593,10 +1810,6 @@ def dispatch(argv: list[str]) -> None:
             audit_summary(directory, sha, ids)
         case ["matrix", "--soundness-only"] if not extra:
             matrix(soundness_only=True)
-        case ["windows-matrix"] if not extra:
-            windows_matrix()
-        case ["windows-matrix", "--pull-request"] if not extra:
-            windows_matrix(pull_request=True)
         case ["pr-plan", "--full"] if not extra:
             emit_pr_plan(full_batch=True)
         case ["pr-plan", "--full", "--include-soundness"] if not extra:
@@ -1632,8 +1845,6 @@ def ci_check(argv: list[str]) -> Check:
         case ["run", part, *_]:
             if part in SHARDED_PARTS:
                 owner = f"tests/{SHARDED_PARTS[part][0]}.rs"
-            elif part == "windows-tlc-smoke":
-                owner = "tests/tlc.rs"
             elif part in CRATE_JOBS:
                 owner = ", ".join(CRATE_JOBS[part])
             elif part in {"crates", "xtask"}:

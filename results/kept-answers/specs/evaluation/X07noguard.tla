@@ -1,0 +1,11 @@
+---- MODULE X07noguard ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+B == x' = x + 1
+A == x < 2 /\ ENABLED B /\ x' = x + 1
+Next == A \/ (x = 2 /\ x' = 0)
+Spec == Init /\ [][Next]_x /\ WF_x(A)
+NoFair == Init /\ [][Next]_x
+Live == []<>(x = 2)
+====

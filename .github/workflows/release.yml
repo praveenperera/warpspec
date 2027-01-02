@@ -45,9 +45,11 @@
 # the runner's newer one. Windows links the MSVC runtime statically, so the binaries need no
 # Visual C++ redistributable.
 #
-# Pull requests that touch the release files, the npm packages or the CLI build and check the
-# archives, then pack and install the npm packages and run warpspec through them, and install
-# warpspec from the packaged crates, without uploading or publishing anything.
+# Every push to master, and a pull request that touches the release files, the npm packages or
+# the manifests, builds and checks the archives, then packs and installs the npm packages and
+# runs warpspec through them, and installs warpspec from the packaged crates, without uploading
+# or publishing anything. A pull request that changes only src, crates or tests does not: the
+# push to master that follows it is the first to check those, always before a tag.
 #
 # Tag pushes also run all 18 soundness_audit shards (.github/workflows/soundness-audit.yml)
 # beside the archive builds and gate publishing the GitHub release, npm and crates.io on them.
@@ -67,9 +69,10 @@ concurrency:
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
-  merge_group:
   pull_request:
     branches:
       - master
@@ -343,7 +346,8 @@ jobs:
   upload-assets:
     name: upload-assets (${{ matrix.target }})
     needs: [check-versions, create-release]
-    # runs on pull requests too, where create-release is skipped; a manual run only publishes npm
+    # runs on pull requests and master too, where create-release is skipped and nothing is
+    # uploaded; a manual run only publishes npm
     if: >-
       !failure() && !cancelled() && github.event_name != 'workflow_dispatch'
       && needs.check-versions.result == 'success' && needs.check-versions.outputs.tested-sha != ''
@@ -729,12 +733,12 @@ jobs:
       - name: Publish
         run: node npm/scripts/npm.mjs publish
 
-  # pull requests package every crate, install warpspec from the packages outside the
+  # pull requests and pushes to master package every crate, install warpspec from the packages outside the
   # checkout as `cargo install warpspec` would, and check a spec with the rustc runner it
   # builds, so a crate that leaves out a file the install needs fails here, not on the tag
   crates-smoke:
     name: Install from the packaged crates
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

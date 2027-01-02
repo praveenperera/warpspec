@@ -114,8 +114,10 @@ Classify every TLC difference before changing code or test expectations:
   `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT and a
   cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
   never turn tier 0 off for it. Per-spec `--cpu-backend rustc` runs in `BACKENDS`, `Run::ALL`,
-  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1` (enabled in
-  nightly and release soundness audits, off by default in PR loops).
+  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1` (set by
+  every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
+  tag; off in PR loops). `scripts/ci_tests.py validate` fails when a suite that reads the
+  variable has no job there.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.
@@ -128,6 +130,14 @@ Classify every TLC difference before changing code or test expectations:
   valid witness for a documented arbitrary tie.
 - Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
+- Before merging, run the full batch on the final commit: add the `full-ci` label, then push
+  that commit, or close and reopen the pull request if it is already pushed. Merge when
+  `ci-required` passes and its summary says the full batch ran. Nothing in GitHub enforces
+  this, and a focused plan does not run every test.
+- Keep every answer and test of the previous release. CI runs `cargo xtask verify kept-answers`
+  and `cargo xtask verify kept-tests` (`xtask/README.md`, "Kept answers and tests"). When one
+  fails, restore the answer or the test. Add an entry only after checking that the tests it
+  names cover the same behavior, and never edit a recorded answer to match WarpSpec.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
   gates, `actionlint` for workflow changes, touched crate `--lib` suites, and affected
   `soundness_audit` modules), then review the whole diff afresh, without the reasoning that

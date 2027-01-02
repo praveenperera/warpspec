@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Record how long tests took on CI runners, so ci_tests.py can balance its shards
+
+  ci_timings.py RUN                        print each job's name and id for a workflow run
+  ci_timings.py RUN KEY THREADS PATTERN    replace KEY in scripts/ci_test_timings.json with the
+                                           durations in the logs of the jobs PATTERN matches
+
+KEY `cli` or `rustc-cli` records whole suites from libtest's own totals. Any other KEY records
+single tests. libtest prints only when a test finishes, so a start is inferred: THREADS workers
+take the tests in listed order and each one starts its next test when it finishes one.
+"""
+
+import json
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+from ci_tests import TIMINGS_PATH, fail
+
+WHOLE_SUITES = {"cli", "rustc-cli"}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z (.*)$")
+BINARY = re.compile(r"^\s*Running (?:unittests )?(\S+\.rs) \(")
+SUITE = re.compile(r"^tests/(\w+)\.rs$")
+START = re.compile(r"^running \d+ tests?$")
+TEST = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)")
+TOTAL = re.compile(r"^test result: .* finished in ([\d.]+)s$")
+
+
+def entries(log: str):
+    """Each line's time in seconds and its text"""
+    for raw in log.splitlines():
+        if found := LINE.match(ANSI.sub("", raw)):
+            stamp = datetime.fromisoformat(found[1] + "+00:00").timestamp()
+            yield stamp + float(found[2] or 0), found[3]
+
+
+def suite_seconds(log: str) -> dict[str, float]:
+    """Cargo runs one binary at a time, but its stderr can overtake the stdout of the one before"""
+    texts = [text for _, text in entries(log)]
+    binaries = [found[1] for text in texts if (found := BINARY.match(text))]
+    totals = [float(found[1]) for text in texts if (found := TOTAL.match(text))]
+    if len(binaries) != len(totals):
+        fail(f"{len(binaries)} test binaries ran but {len(totals)} totals were printed")
+    return {found[1]: max(0.01, seconds) for binary, seconds in zip(binaries, totals)
+            if (found := SUITE.match(binary))}
+
+
+def test_seconds(log: str, threads: int) -> dict[str, float]:
+    seconds = {}
+    begun, finished = None, []
+    for at, text in entries(log):
+        if START.match(text):
+            begun, finished = at, []
+        elif begun is not None and (found := TEST.match(text)):
+            finished.append((found[1], found[2], at))
+        elif begun is not None and TOTAL.match(text):
+            waiting = iter(sorted(name for name, _, _ in finished))
+            started = {name: begun for _, name in zip(range(threads), waiting)}
+            for name, status, at in finished:
+                if (following := next(waiting, None)) is not None:
+                    started[following] = at
+                if status == "ok":
+                    # output of parallel tests can arrive out of order
+                    seconds[name] = max(0.01, round(at - started.get(name, at), 2))
+            begun = None
+    return seconds
+
+
+def github(path: str, *args: str) -> str:
+    return subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/{path}", *args],
+                          check=True, capture_output=True, text=True).stdout
+
+
+def main(args: list[str]) -> None:
+    if len(args) not in (1, 4):
+        fail(__doc__)
+    listed = github(f"runs/{args[0]}/jobs?per_page=100", "--paginate",
+                    "--jq", ".jobs[] | [.id, .name, .conclusion] | @tsv")
+    jobs = [line.split("\t") for line in listed.splitlines()]
+    if len(args) == 1:
+        print(listed, end="")
+        return
+    _, key, threads, pattern = args
+    chosen = [job for job in jobs if re.fullmatch(pattern, job[1])]
+    if not chosen:
+        fail(f"no job matches {pattern}")
+    if unfinished := [name for _, name, end in chosen if end not in ("success", "failure")]:
+        fail(f"only finished jobs give durations: {', '.join(unfinished)}")
+    with ThreadPoolExecutor(8) as pool:
+        logs = list(pool.map(lambda job: github(f"jobs/{job[0]}/logs"), chosen))
+    recorded = {}
+    for log in logs:
+        recorded |= suite_seconds(log) if key in WHOLE_SUITES else test_seconds(log, int(threads))
+    if not recorded:
+        fail("the logs hold no test results")
+    timings = json.loads(TIMINGS_PATH.read_text())
+    timings[key] = dict(sorted(recorded.items()))
+    TIMINGS_PATH.write_text(json.dumps(timings, indent=2) + "\n")
+    print(f"{key}: {len(recorded)} durations, {sum(recorded.values()) / 60:.1f} test minutes")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
