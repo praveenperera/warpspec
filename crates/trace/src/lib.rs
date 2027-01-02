@@ -38,9 +38,9 @@ pub use render::{
 pub use search::{
     Admission, BeforeInsertion, Build, Candidate, DEFAULT_LIMIT, Edge, End, Expand, Expansion,
     FirstInvariant, Goal, Initial, Keep, Last, Missed, OrderedEnd, OrderedGraph, OrderedPath, Path,
-    PrunedEnd, PrunedKid, Reached, Row, Seen, States, Target, label, pruned_init, reconstruct,
-    reconstruct_first_invariant, reconstruct_goals, reconstruct_graph, reconstruct_ordered,
-    trapped,
+    Properties, PrunedEnd, PrunedKid, Reached, Row, Seen, States, Target, label, next_states,
+    pruned_init, reconstruct, reconstruct_checked, reconstruct_first_invariant, reconstruct_goals,
+    reconstruct_graph, reconstruct_ordered, trapped,
 };
 pub use value::Val;
 

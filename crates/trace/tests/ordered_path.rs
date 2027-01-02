@@ -1,12 +1,13 @@
 //! Physical builds and serial replay must identify the same occurrence
 
-use warpspec_abi::{RaisedKind, search_counts::WorkerStop};
+use warpspec_abi::{RaisedKind, check_order::Fate, search_counts::WorkerStop};
 use warpspec_trace::{
     Admission::{New, Seen},
     Build,
     Candidate::{self, Fault, Incomplete, Kept, Overflow, Pruned},
-    Edge, Expand, Expansion, Initial, LaterBuild, LaterStanding, OrderedEnd, OrderedPath, Row,
-    States, reconstruct_graph, reconstruct_ordered,
+    Edge, Expand, Expansion, Initial, LaterBuild, LaterStanding, OrderedEnd, OrderedPath,
+    Properties, Row, States, next_states, reconstruct_checked, reconstruct_graph,
+    reconstruct_ordered,
     twopass::OrderedOffsets,
 };
 
@@ -629,4 +630,156 @@ fn a_whole_graph_keeps_every_row_and_a_stopped_one_none() {
         };
         assert!(reconstruct_graph(&mut stopped, 100).unwrap().is_none());
     }
+}
+
+/// The PROPERTIES' checks a walk made, of which the one `fails` names fails
+#[derive(Default)]
+struct Script {
+    made: Vec<String>,
+    fails: &'static str,
+}
+
+impl Script {
+    fn check(&mut self, check: String) -> Option<String> {
+        self.made.push(check.clone());
+        (check == self.fails).then_some(check)
+    }
+}
+
+impl Properties for Script {
+    type Failure = String;
+
+    fn found(&mut self, state: &[u64]) -> Option<String> {
+        self.check(format!("found {}", state[0]))
+    }
+    fn initial(&mut self, state: &[u64], fate: Fate) -> Option<String> {
+        self.check(format!("initial {} {fate:?}", state[0]))
+    }
+    fn step(&mut self, source: &[u64], state: &[u64], fate: Fate) -> Option<String> {
+        self.check(format!("step {} {} {fate:?}", source[0], state[0]))
+    }
+    fn expanded(&mut self, source: &[u64], initial: bool, row: &[Edge]) -> Option<String> {
+        let next = next_states(source, row).concat();
+        self.check(format!("expanded {} {initial} {next:?}", source[0]))
+    }
+}
+
+/// Initial 0, pruned 7 and 0 again, 0 -> 1, 1, pruned 9, 2, then 1 -> 0 and 2 -> 2
+fn checked_graph() -> Graph {
+    Graph {
+        roots: vec![kept(0), prune(7, 0), kept(0)],
+        rows: vec![
+            vec![
+                build(0, 0, kept(1)),
+                build(1, 0, kept(1)),
+                build(2, 0, prune(9, 0)),
+                build(2, 1, kept(2)),
+            ],
+            vec![build(0, 0, kept(0))],
+            vec![build(0, 0, kept(2))],
+        ],
+        chunk: 2,
+    }
+}
+
+#[test]
+fn properties_are_checked_where_tlc_checks_them() {
+    let mut all = Script::default();
+    let passed = reconstruct_checked(&mut checked_graph(), 100, &mut all);
+    assert!(passed.is_err());
+    let order = [
+        "found 0",
+        "initial 0 Kept",
+        "initial 7 Pruned",
+        "step 0 1 Kept",
+        "step 0 1 Seen",
+        "step 0 2 Kept",
+        "expanded 0 true [1, 2, 0]",
+        "step 1 0 Seen",
+        "expanded 1 false [0, 1]",
+        "step 2 2 Seen",
+        "expanded 2 false [2]",
+    ];
+    assert_eq!(all.made, order);
+
+    // the generated, distinct and queued states as each check fails
+    let counts = [
+        (1, 1, 1),
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 2, 0),
+        (5, 2, 1),
+        (7, 3, 1),
+        (7, 3, 2),
+        (8, 3, 1),
+        (8, 3, 1),
+        (9, 3, 0),
+        (9, 3, 0),
+    ];
+    for (k, (fails, (generated, distinct, queue))) in order.into_iter().zip(counts).enumerate() {
+        let mut script = Script {
+            fails,
+            ..Script::default()
+        };
+        let path = reconstruct_checked(&mut checked_graph(), 100, &mut script).unwrap();
+        assert_eq!(path.end, OrderedEnd::Property(fails.to_owned()));
+        assert_eq!(script.made, order[..=k], "{fails}");
+        let c = path.counts;
+        assert_eq!(
+            (c.generated, c.distinct, c.queue),
+            (generated, distinct, queue),
+            "{fails}"
+        );
+        let expanded = match k {
+            0..3 => None,
+            3..7 => Some((&[0][..], true)),
+            7..9 => Some((&[1][..], false)),
+            _ => Some((&[2][..], false)),
+        };
+        assert_eq!(path.expanded(), expanded, "{fails}");
+    }
+}
+
+/// An initial state's tableau atoms come before its invariants, a successor's `[][A]_v` after
+#[test]
+fn the_search_s_own_failures_keep_their_place_among_the_properties() {
+    let failed = |s| Kept {
+        state: vec![s],
+        key: s.into(),
+        code: 1,
+    };
+    let walk = |roots, rows, fails| {
+        let mut script = Script {
+            fails,
+            ..Script::default()
+        };
+        let mut graph = Graph {
+            roots,
+            rows,
+            chunk: 2,
+        };
+        let path = reconstruct_checked(&mut graph, 100, &mut script).unwrap();
+        (path.end, script.made)
+    };
+    assert_eq!(
+        walk(vec![failed(0)], vec![], "found 0"),
+        (
+            OrderedEnd::Property("found 0".to_owned()),
+            vec!["found 0".to_owned()]
+        )
+    );
+    assert_eq!(
+        walk(vec![failed(0)], vec![], "initial 0 Kept"),
+        (OrderedEnd::Init, vec!["found 0".to_owned()])
+    );
+    let (end, made) = walk(
+        vec![kept(0)],
+        vec![vec![build(0, 0, failed(1))]],
+        "step 0 1 Kept",
+    );
+    assert_eq!(end, OrderedEnd::Successor);
+    assert_eq!(made, ["found 0", "initial 0 Kept"]);
+    let (end, made) = walk(vec![kept(0)], vec![vec![]], "expanded 0 true [0]");
+    assert_eq!(end, OrderedEnd::Deadlock);
+    assert_eq!(made, ["found 0", "initial 0 Kept"]);
 }
