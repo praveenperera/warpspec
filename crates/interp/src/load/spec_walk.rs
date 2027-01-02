@@ -176,12 +176,12 @@ impl Loader<'_> {
             }
             // TLC reads `<<A>>_v` and a bare `[A]_v` as any other formula, at the level SANY
             // gives them
-            Ast::Temporal(op, _, _) if self.spec_level(a, scope) == Level::Temporal => Err(
+            Ast::Temporal(op, _, _) if self.conjunct_level(a, scope) == Level::Temporal => Err(
                 unsupported(format!("the temporal operator {op} in SPECIFICATION")),
             ),
             // a part that holds no temporal formula is a constant or an initial predicate,
             // which `spec_conjunct` reads
-            _ if self.spec_level(a, scope) != Level::Temporal => {
+            _ if self.conjunct_level(a, scope) != Level::Temporal => {
                 parts.items.push(SpecItem::Conjunct(self.conjunct(part)));
                 Ok(())
             }
@@ -544,7 +544,7 @@ impl Loader<'_> {
             substituted: *substituted,
         };
         let leaf = |out: &mut SpecConjunct| -> L<()> {
-            match self.spec_level(a, scope) {
+            match self.conjunct_level(a, scope) {
                 Level::Constant | Level::State => {}
                 Level::Action => {
                     let at = self.locate(a).ok_or_else(|| {
@@ -597,7 +597,7 @@ impl Loader<'_> {
                         out.checks
                             .push(SpecConstant::Equals(n.to_string(), v.to_string()));
                         Ok(())
-                    } else if self.spec_level(&d.body, s) == Level::State {
+                    } else if self.conjunct_level(&d.body, s) == Level::State {
                         out.state = true;
                         Ok(())
                     } else {
@@ -614,7 +614,7 @@ impl Loader<'_> {
                 None => {
                     // TLC sees through a definition above state level to its body
                     if let Some(d) = self.spec_def(n)?
-                        && self.spec_level(a, scope) > Level::State
+                        && self.conjunct_level(a, scope) > Level::State
                     {
                         let inner = SpecPart {
                             substituted: *substituted || self.substitutes(d),
