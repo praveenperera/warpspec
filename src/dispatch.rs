@@ -47,6 +47,7 @@ mod effects;
 mod gpu_report;
 mod simulate;
 mod warm;
+mod withheld;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;

@@ -264,6 +264,48 @@ fn a_spec_whose_assume_runs_a_process_is_refused_without_running_it() {
     assert!(!dir.path().join("ran").exists(), "the report ran IOExec");
 }
 
+/// A file an ASSUME writes does not keep the report from judging the model, and the report
+/// writes none, even where a later definition reads the file back
+#[test]
+fn a_spec_whose_assume_writes_a_file_is_judged_without_writing_it() {
+    for (spec, written) in [
+        ("tier0/AliasAfterWrite", "log.csv"),
+        ("tier0/FifoRead", "out.csv"),
+        ("tlc/AliasSnapshot", "value.json"),
+        ("tlc/LogOverwrite", "user.json"),
+        ("tlc/PostFresh", "value.json"),
+        ("tlc/PostSnapshot", "value.json"),
+        ("tlc/ViewSnapshot", "value.json"),
+        ("CommunityCBOR", "out.cbor"),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for ext in ["tla", "cfg"] {
+            let from = repo().join(format!("tests/specs/{spec}.{ext}"));
+            std::fs::copy(&from, dir.path().join(format!("{}.{ext}", stem(spec)))).expect("copy");
+        }
+        let out = warpspec(&[
+            "check",
+            &format!("{}.tla", stem(spec)),
+            "--gpu-report",
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .env("WARPSPEC_NO_GPU", "1")
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{spec}: {v}");
+        assert_eq!(v["eligible"], true, "{spec}: {v}");
+        assert_eq!(v["blockers"], json!([]), "{spec}: {v}");
+        assert!(!dir.path().join(written).exists(), "{spec} wrote {written}");
+    }
+}
+
+/// The file name of `spec`, a path below tests/specs
+fn stem(spec: &str) -> &str {
+    spec.rsplit('/').next().unwrap_or(spec)
+}
+
 /// Runs `warpspec check ARGS` on a one-state spec with the line `startup` and the cfg line
 /// `checked`, with no GPU usable
 fn check_printing(startup: &str, checked: &str, args: &[&str]) -> Output {

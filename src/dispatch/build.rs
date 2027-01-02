@@ -8,6 +8,7 @@
 //! startup settles the check or errors after skipping a write, the build refuses rather than
 //! publish a result computed past an unvalidated or skipped write
 
+use super::withheld::{Withheld, Without};
 use super::{
     CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility,
     lower_decline, prepare,
@@ -16,70 +17,13 @@ use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
 use crate::request::{Backend, Cpu, Mode, Request};
 use crate::runner::rustc;
-use std::path::Path as FilePath;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_interp::{
-    self as interp, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, RunConfig, StartupOutcome,
-    StartupWrite, Stop,
+    self as interp, EffectObserver, LiveEffects, ReadyRun, RunConfig, StartupOutcome, Stop,
 };
-
-/// Startup's effects without its writes and processes, which the check itself makes
-#[derive(Debug)]
-struct Withheld {
-    startup: Arc<CheckEffects>,
-    /// Whether startup counts on a write the build did not make
-    wrote: AtomicBool,
-    /// Whether startup needed an effect or a read the build cannot give it, so what it found
-    /// stands for no check
-    asked: AtomicBool,
-}
-
-impl Withheld {
-    fn withhold(&self, what: &str) -> Result<(), String> {
-        self.asked.store(true, Ordering::Relaxed);
-        Err(format!("--build-only {what}"))
-    }
-}
-
-impl EffectObserver for Withheld {
-    fn write(&self, _: &FilePath, _: &mut dyn FnMut(WorldWritePermit<'_>)) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-
-    fn process(&self, _: ProcessGrant, _: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
-        self.withhold("runs no process")
-    }
-
-    fn print(
-        &self,
-        startup: bool,
-        output: &mut Vec<Vec<String>>,
-        line: Vec<String>,
-    ) -> Result<(), String> {
-        self.startup.print(startup, output, line)
-    }
-
-    fn startup_write(&self, _: &FilePath) -> StartupWrite {
-        self.wrote.store(true, Ordering::Relaxed);
-        StartupWrite::Committed
-    }
-
-    fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
-        if event == EffectEvent::Observe(Observation::World) && self.wrote.load(Ordering::Relaxed) {
-            return self.withhold("made no write for this to read");
-        }
-        self.startup.record(event, startup)
-    }
-
-    fn permit_output(&self, _: &FilePath) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-}
 
 /// What [`interp::startup`] came to for `--build-only`
 enum StartupBuild {
@@ -140,11 +84,7 @@ pub(super) fn run(
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the build's effects: {e}"))),
     };
-    let withheld = Arc::new(Withheld {
-        startup: Arc::clone(&effects),
-        wrote: AtomicBool::new(false),
-        asked: AtomicBool::new(false),
-    });
+    let withheld = Withheld::new("--build-only", &effects);
     r.options.dfid = plan.depth;
     r.options.continue_search = matches!(r.mode, Mode::Continue);
     let config = RunConfig {
@@ -164,22 +104,26 @@ pub(super) fn run(
             &mut output,
         ))),
     });
-    if withheld.asked.load(Ordering::Relaxed) {
-        return output.misused(
-            "--build-only cannot build this spec without the processes or writes its ASSUMEs and \
-             constants need, such as IOExec's or a write a later read depends on, and a build \
-             performs none",
-            Some("run `warpspec check` on the spec, which performs them and builds the model"),
-        );
-    }
-    if withheld.wrote.load(Ordering::Relaxed)
-        && matches!(result, Ok(StartupBuild::Settled(_)) | Err(_))
-    {
-        return output.misused(
-            "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
-             write, and a build performs no writes",
-            Some("run `warpspec check` on the spec, which performs its writes and checks the spec"),
-        );
+    match withheld.without() {
+        Without::Needed => {
+            return output.misused(
+                "--build-only cannot build this spec without the processes or writes its ASSUMEs \
+                 and constants need, such as IOExec's or a write a later read depends on, and a \
+                 build performs none",
+                Some("run `warpspec check` on the spec, which performs them and builds the model"),
+            );
+        }
+        Without::Write if matches!(result, Ok(StartupBuild::Settled(_)) | Err(_)) => {
+            return output.misused(
+                "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
+                 write, and a build performs no writes",
+                Some(
+                    "run `warpspec check` on the spec, which performs its writes and checks the \
+                     spec",
+                ),
+            );
+        }
+        Without::Write | Without::Nothing => {}
     }
     match result {
         Ok(StartupBuild::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),

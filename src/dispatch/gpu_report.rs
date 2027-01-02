@@ -4,9 +4,11 @@
 //! The blockers come from the same compiler, admission and flag rules a check runs through
 //! ([`Survey`], [`eligibility`]), so a spec the report calls eligible is one a check starts on
 //! the GPU. Startup runs as a check's does, except that no process runs and no file is
-//! written: a spec whose startup needs either stops the report ([`Withheld`]). What startup
-//! prints is never shown, even where it stops or settles the check
+//! written: a spec whose startup needs the process or reads a file after a write stops the
+//! report ([`Withheld`]). What startup prints is never shown, even where it stops or settles the
+//! check
 
+use super::withheld::{Withheld, Without};
 use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
 use crate::device::ConstraintNames;
 use crate::report;
@@ -15,69 +17,19 @@ use serde::Serialize;
 use std::path::{Path, PathBuf, absolute};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::survey::{JavaOverride, OpId, OverrideEffect};
 use warpspec_gen::pipeline::types::{Budget, EncodingLimit};
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
 };
 use warpspec_interp::{
-    self as interp, CompilerInput, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, Registers,
-    RunConfig, SeenStates, SourceDeps, StartupOutcome, StartupWrite, Stop,
+    self as interp, CompilerInput, EffectObserver, LiveEffects, ReadyRun, Registers, RunConfig,
+    SeenStates, SourceDeps, StartupOutcome, Stop,
 };
 use warpspec_lir::Blocker;
 use warpspec_lir::gpu::{Kind, Location, SubjectKind};
 use warpspec_syntax::ast::{Def, ExprKind, Ident, Module, PathKind, Unit};
 use warpspec_syntax::{Checked, cfg};
-
-/// Startup's effects without a process or a write, which a report never makes
-#[derive(Debug)]
-struct Withheld {
-    startup: Arc<CheckEffects>,
-    /// Whether startup asked for one, so what it found stands for no check
-    asked: AtomicBool,
-}
-
-impl Withheld {
-    fn withhold(&self, what: &str) -> Result<(), String> {
-        self.asked.store(true, Ordering::Relaxed);
-        Err(format!("--gpu-report {what}"))
-    }
-}
-
-impl EffectObserver for Withheld {
-    fn write(&self, _: &Path, _: &mut dyn FnMut(WorldWritePermit<'_>)) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-
-    fn process(&self, _: ProcessGrant, _: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
-        self.withhold("runs no process")
-    }
-
-    fn print(
-        &self,
-        startup: bool,
-        output: &mut Vec<Vec<String>>,
-        line: Vec<String>,
-    ) -> Result<(), String> {
-        // the survey reads whether startup printed, so the line stays on the machine and only
-        // what the report shows leaves it out
-        self.startup.print(startup, output, line)
-    }
-
-    fn startup_write(&self, path: &Path) -> StartupWrite {
-        self.startup.startup_write(path)
-    }
-
-    fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
-        self.startup.record(event, startup)
-    }
-
-    fn permit_output(&self, _: &Path) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-}
 
 /// What startup left to report on
 enum Surveyed {
@@ -97,10 +49,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the report's effects: {e}"))),
     };
-    let withheld = Arc::new(Withheld {
-        startup: Arc::clone(&effects),
-        asked: AtomicBool::new(false),
-    });
+    let withheld = Withheld::new("--gpu-report", &effects);
     let config = |options| RunConfig {
         grant: LiveEffects::new(Arc::clone(&withheld) as Arc<dyn EffectObserver>),
         limits: Default::default(),
@@ -134,13 +83,23 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         Some(walk) => interp::startup_walk(&r.spec, &r.cfg, config(options), walk, surveyed),
         None => interp::startup(&r.spec, &r.cfg, config(options), surveyed),
     };
-    if withheld.asked.load(Ordering::Relaxed) {
-        return output.misused(
-            "--gpu-report cannot tell whether the GPU can check this spec without running the \
-             processes or writes its ASSUMEs and constants need, such as IOExec's, and a report \
-             performs none",
-            Some("run `warpspec check` on the spec, which performs them"),
-        );
+    match withheld.without() {
+        Without::Needed => {
+            return output.misused(
+                "--gpu-report cannot tell whether the GPU can check this spec without running the \
+                 processes or writes its ASSUMEs and constants need, such as IOExec's, and a \
+                 report performs none",
+                Some("run `warpspec check` on the spec, which performs them"),
+            );
+        }
+        Without::Write if !matches!(result, Ok(Surveyed::Blocked(_))) => {
+            return output.misused(
+                "--gpu-report cannot report a startup result after skipping a CSV, JSON or CBOR \
+                 write, and a report performs no writes",
+                Some("run `warpspec check` on the spec, which performs its writes"),
+            );
+        }
+        Without::Write | Without::Nothing => {}
     }
     let blockers = match result {
         Ok(Surveyed::Blocked(blockers)) => blockers,
