@@ -284,48 +284,50 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         "---- MODULE Stut ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == PrintT(\"step\") /\\ x' = x\n====\n",
     );
     write_file(dir.path(), "Stut.cfg", "INIT Init\nNEXT Next\n");
-    let stut_dir = tempfile::tempdir().expect("stut_dir");
-    let stut_opt = format!("num=1,file={}", stut_dir.path().join("stut").display());
-    let stut_out = tlc_on(
-        "interp",
-        dir.path(),
-        &[
-            "-tool",
-            "-workers",
-            "2",
-            "-simulate",
-            &stut_opt,
-            "-depth",
-            "3",
-            "Stut",
-        ],
-    );
-    let stut_text = stdout(&stut_out);
-    assert_eq!(stut_out.status.code(), Some(0), "{stut_text}");
-    // In TLC `-tool`, `PrintT` lines are unframed user output; every other line must be framed,
-    // and file replay must NOT emit extra `PrintT` calls (2 workers * 3 steps = 6 prints total)
-    assert_eq!(
-        stut_text.lines().filter(|&l| l == "\"step\"").count(),
-        6,
-        "file replay must not re-emit PrintT:\n{stut_text}"
-    );
-    let framed_only: String = stut_text
-        .lines()
-        .filter(|&l| l != "\"step\"")
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_strict_tool_frames(&framed_only);
-    for worker in 0..2 {
-        let f = stut_dir.path().join(format!("stut_{worker}_0"));
-        assert!(f.is_file(), "missing {}", f.display());
-        let body = std::fs::read_to_string(&f).expect("read stut file");
-        assert!(body.contains("STATE_1 == "), "{body}");
-        assert!(
-            !body.contains("STATE_2 == "),
-            "consecutive stuttering states should be collapsed:\n{body}"
+    for backend in crate::harness::active_backends(&["interp", "jit"]) {
+        let stut_dir = tempfile::tempdir().expect("stut_dir");
+        let stut_opt = format!("num=1,file={}", stut_dir.path().join("stut").display());
+        let stut_out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-tool",
+                "-workers",
+                "2",
+                "-simulate",
+                &stut_opt,
+                "-depth",
+                "3",
+                "Stut",
+            ],
         );
+        let stut_text = stdout(&stut_out);
+        assert_eq!(stut_out.status.code(), Some(0), "{backend}: {stut_text}");
+        // In TLC `-tool`, `PrintT` lines are unframed user output; every other line must be framed,
+        // and file replay must NOT emit extra `PrintT` calls (2 workers * 3 steps = 6 prints total)
+        assert_eq!(
+            stut_text.lines().filter(|&l| l == "\"step\"").count(),
+            6,
+            "file replay must not re-emit PrintT on {backend}:\n{stut_text}"
+        );
+        let framed_only: String = stut_text
+            .lines()
+            .filter(|&l| l != "\"step\"")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_strict_tool_frames(&framed_only);
+        for worker in 0..2 {
+            let f = stut_dir.path().join(format!("stut_{worker}_0"));
+            assert!(f.is_file(), "missing {}", f.display());
+            let body = std::fs::read_to_string(&f).expect("read stut file");
+            assert!(body.contains("STATE_1 == "), "{body}");
+            assert!(
+                !body.contains("STATE_2 == "),
+                "consecutive stuttering states should be collapsed:\n{body}"
+            );
+        }
+        assert!(!stut_dir.path().join("stut_0_1").exists());
     }
-    assert!(!stut_dir.path().join("stut_0_1").exists());
 }
 
 /// A compiled walk leaves a failed `[][A]_v` conjunct to the interpreter, which reports it
