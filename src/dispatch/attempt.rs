@@ -5,13 +5,13 @@ use super::policy::{
     take_over,
 };
 use super::warm::keep::{Candidate, Cold, Searched as Kept};
-use super::widen::{Outgrown, Widening};
+use super::widen::{Compiled, MadeFor, Outgrown, Widening};
 use super::{
     CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
     InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
     prepare, prepare_cached_jit, run, stats_at, tier0,
 };
-use crate::cache::{InputKey, WarmLookup, key::Key};
+use crate::cache::{WarmLookup, key::Key};
 use crate::{
     report,
     request::Cpu,
@@ -44,12 +44,6 @@ enum Searched<'a, 'run> {
 struct Again<'a, 'run> {
     attempt: Attempt<'a, 'run>,
     compiled: Compiled<'a>,
-}
-
-/// A model ready to search, with the key its code is cached under
-struct Compiled<'a> {
-    cache_key: Option<InputKey<'a>>,
-    source: Source,
 }
 
 type Launched<'a, 'run> = Result<Searched<'a, 'run>, Stop>;
@@ -256,41 +250,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
         model: &ExecModel,
         input: &CompilerInput<'_>,
     ) -> Result<Option<Compiled<'a>>, Stop> {
-        let engine = self.engine();
-        let (ready, cache) = (&self.ready, self.engines.cache);
-        let mut made = None;
-        let compiled = self.layout.wider(
-            outgrown,
-            &model.guesses(),
-            input.config.integers,
-            self.output,
-            |opts| {
-                let cache_key = engine.input_key(cache, ready, input, opts);
-                if let WarmLookup::Hit(warm) = engine.warm(cache_key.as_ref(), input, opts) {
-                    let source = Source::Cached(warm);
-                    return Ok(Ok(Compiled { cache_key, source }));
-                }
-                #[cfg(test)]
-                super::test_support::record(&super::test_support::current_counter());
-                let generating = Instant::now();
-                Ok(match engine.compilation(opts).compile(input) {
-                    Ok(package) => {
-                        made = Some(generating.elapsed());
-                        let source = Source::Generated(Box::new(package));
-                        Ok(Compiled { cache_key, source })
-                    }
-                    Err(error) => Err(lower_decline(error)?),
-                })
-            },
-        )?;
-        match compiled.as_ref().map(|c| &c.source) {
-            Some(Source::Cached(warm)) => self.output.generated_cached(&warm.model),
-            Some(Source::Generated(package)) => {
-                self.output.generated(package, made.unwrap_or_default());
-            }
-            None => {}
-        }
-        Ok(compiled)
+        let made_for = MadeFor {
+            engine: self.engine(),
+            cache: self.engines.cache,
+            ready: &self.ready,
+            input,
+        };
+        self.layout
+            .search_again(outgrown, model, &made_for, self.output)
     }
 
     fn declined(self, reason: &DeclineReason) -> Outcome {

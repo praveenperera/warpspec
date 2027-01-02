@@ -2,20 +2,22 @@
 //!
 //! The compiler guesses the sizes no fact bounds: an integer's room past its open side, the
 //! length of a sequence, the members of a sparse set and the element past a CONSTRAINT's cap. A
-//! search that meets a value past a guess stops without an answer, and [`Widening::wider`] alone
-//! picks the layout of the search that takes its place. It compiles that layout before the caller
+//! search that meets a value past a guess stops without an answer, and [`Widening::search_again`]
+//! alone makes the model of the search that takes its place, whichever mode searches. It compiles that layout before the caller
 //! gives up the stopped search, so a check no wider layout holds still ends as that search did.
 //! Each layout raises at least one guess, and each guess has a limit, so the searches end.
 //! Nothing is carried over: a compiled search is denied every effect, and startup runs once
-use super::ClaimStop;
+use super::{ClaimStop, Engine, ExecModel, Source, lower_decline};
+use crate::cache::{InputKey, Store, WarmLookup};
 use crate::report::{Cause, Output, Room, Step};
 use std::num::NonZeroU64;
+use std::time::Instant;
 use warpspec_abi::{TrapClass, TrapReason, wire::claim::Stop as EngineStop};
 use warpspec_gen::pipeline::{
     self, CompileOptions, DeclineReason,
     types::{Guess, Guesses},
 };
-use warpspec_interp::{IntegerPolicy, Stop};
+use warpspec_interp::{CompilerInput, IntegerPolicy, LiveEffects, ReadyRun, Stop};
 
 /// The width of TLC's integers
 const MAX_INT_BITS: u32 = 32;
@@ -61,6 +63,20 @@ impl Outgrown {
     }
 }
 
+/// A model ready to search, with the key its code is cached under
+pub(super) struct Compiled<'a> {
+    pub(super) cache_key: Option<InputKey<'a>>,
+    pub(super) source: Source,
+}
+
+/// What every layout of one check is compiled for
+pub(super) struct MadeFor<'c, 'a, 'run> {
+    pub(super) engine: Engine,
+    pub(super) cache: Option<&'a Store>,
+    pub(super) ready: &'c ReadyRun<'run, LiveEffects>,
+    pub(super) input: &'c CompilerInput<'c>,
+}
+
 /// The layouts one check goes through
 pub(super) struct Widening {
     options: CompileOptions,
@@ -87,10 +103,56 @@ impl Widening {
         self.options.wider != pipeline::Room::default()
     }
 
+    /// The model of the next wider layout for the value that `outgrown` the one of `model`, whose
+    /// search starts over in the stopped one's place. None where that stop stands. `output` says
+    /// what was compiled and why, and nothing of the stopped search may be reported
+    pub(super) fn search_again<'a>(
+        &mut self,
+        outgrown: Outgrown,
+        model: &ExecModel,
+        made_for: &MadeFor<'_, 'a, '_>,
+        output: &mut Output,
+    ) -> Result<Option<Compiled<'a>>, Stop> {
+        let &MadeFor {
+            engine,
+            cache,
+            ready,
+            input,
+        } = made_for;
+        let mut took = None;
+        let integers = input.config.integers;
+        let compiled = self.wider(outgrown, &model.guesses(), integers, output, |opts| {
+            let cache_key = engine.input_key(cache, ready, input, opts);
+            if let WarmLookup::Hit(warm) = engine.warm(cache_key.as_ref(), input, opts) {
+                let source = Source::Cached(warm);
+                return Ok(Ok(Compiled { cache_key, source }));
+            }
+            #[cfg(test)]
+            super::test_support::record(&super::test_support::current_counter());
+            let generating = Instant::now();
+            Ok(match engine.compilation(opts).compile(input) {
+                Ok(package) => {
+                    took = Some(generating.elapsed());
+                    let source = Source::Generated(Box::new(package));
+                    Ok(Compiled { cache_key, source })
+                }
+                Err(error) => Err(lower_decline(error)?),
+            })
+        })?;
+        match compiled.as_ref().map(|c| &c.source) {
+            Some(Source::Cached(warm)) => output.generated_cached(&warm.model),
+            Some(Source::Generated(package)) => {
+                output.generated(package, took.unwrap_or_default());
+            }
+            None => {}
+        }
+        Ok(compiled)
+    }
+
     /// What `compile` makes of the first wider layout that could hold `outgrown` and compiles,
     /// whose search must take the place of the stopped one. None where there is no such layout,
     /// and the stop stands. `guesses` are the stopped search's, and `output` keeps what was done
-    pub(super) fn wider<T>(
+    fn wider<T>(
         &mut self,
         outgrown: Outgrown,
         guesses: &Guesses,
