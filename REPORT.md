@@ -1,17 +1,28 @@
-WORKING
+READY: ae55f2579128836dc500ab2799d7b6d222add6ef
 Mode: 1 auto
 
 # Operators on values whose kind is known only while the check runs
 
-Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. Head described here: `48ae48203`.
+Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. Base and other branches are not merged in.
 
-**State: 16 of the 18 measured table lines give TLC's answer on forced `jit`, `interp` and the default. `InternNewNames` and
-`InternSkippedNames` still stop on `jit`, see "Possible expected stops". `MCNano` has not been run: its source is not in this checkout.
-The long suites are not run yet.**
+## Ready to merge
+**What it closes.** 16 of the 18 measured lines of the brief's table give TLC's exit, counts, depth and trace on forced `jit`, `interp`, the default,
+`--compact` and `--spill`. None of these specs prints. So do 51 of the 55 cases of the two `tsv` tests on `jit` and `rustc`, and 46 specs that the
+fixtures allowed to stop. No wrong answer is known on this branch.
+
+**Which checks ran.** See "Checks". Clippy, formatting, `check-arch` and `check-internal-ids` are clean. The new audit module and every finished
+suite pass, after the fixes named there.
+
+**What is missing.**
+- `InternNewNames` and `InternSkippedNames` stop on `jit`. v0.4.0 answered them. The owner has to decide, see "Possible expected stops".
+- The real `MCNano` has not been run. This session may not read the Examples repository.
+- Four `tsv` cases still stop on `jit`, three of them because they print.
+- Some suites are still running, listed under "Checks".
 
 ## What changed on `cloud/jit-runtime-kinds`
 | Commit | Rule |
 | --- | --- |
+| `01622cf36` Require answers on a product with a non-set | 7 cells of `context_matrix` go from a stop to an answer |
 | `77a92000c` Fail where an invariant is no Boolean | An invariant is read with `Demand::Truth` like every other Boolean |
 | `6bc16ac2e` Ask that a bound is a set before the next one | `Spec::enumerable` asks each bound in turn, and raises TLC's error there |
 | `c411ef5d7` Claim a non-set only where TLC lists it | The commit above stopped default checks that the base answered, because TLC keeps `[p \in g \|-> ..]`, `[a : g]`, `[g -> g]` and `g \X g` unlisted. `Demand::Listed` says that TLC lists or compares the value next; only then is a non-set its error |
@@ -32,9 +43,9 @@ The long suites are not run yet.**
 `tests/check.rs`: `InternActionBadDom` is again required to give 75 on `jit`, and `InternFunDomain`, `InternLazyDomain` and `SetMapCard` are no longer left
 to the interpreter. No test was deleted and no expectation was weakened.
 
-## Rows, measured at `0e5c6ee88`
-Exit, generated/distinct, depth and trace are compared with TLC (`-workers 1`). "Same" means all four agree.
-| Row | TLC | v0.4.0 `jit` | `jit`, `interp`, default now |
+## Rows, measured at `6b9499375`
+Exit, generated/distinct, depth and trace are compared with TLC (`-workers 1`). "Same" means equal to TLC. "Now" is forced `jit`, `interp`, the default, `--compact` and `--spill`, all five.
+| Row | TLC | v0.4.0 `jit` | Now |
 | --- | --- | --- | --- |
 | `InvNotBoolean`, `InvRuntimeNotBoolean`, `cfg_name_scoped_level/M` | 75 1/1 | same | same |
 | `NonSetDomain` with `Exists` and `In` configs | 75 1/1 | same | same |
@@ -48,16 +59,15 @@ Exit, generated/distinct, depth and trace are compared with TLC (`-workers 1`). 
 | `MapTupleKey` | 0 4/2 | same | same |
 | `SetMapCard` | 0 3329/208 | same | same |
 | `EmptySelect` | 0 3/3 | same | same |
-| `InternNewNames`, `InternSkippedNames` | 12 2/2 | same | `jit` stops. `interp` and default same |
+| `InternNewNames`, `InternSkippedNames` | 12 2/2 | same | `jit`, `--compact` and `--spill` stop. `interp` and default same |
 | `MCNano` | 0 12/7 | same | **not run** |
-
-`--compact` and `--spill` were measured for the rows when each was fixed, but not for `SetMapCard`, and not again at this commit.
 
 ## Possible expected stops, for the owner to decide
 `InternNewNames` and `InternSkippedNames` compare strings that the run itself makes with `Tail` and `\o`. TLC orders such strings by which was made
 first. Swapping the two members of the set that `CHOOSE` picks from, which means nothing in TLA+, changes TLC's own answer from 12 to 0 in both specs.
 That meets the brief's test for a refusal. The smallest operation is an order comparison of two strings first made during the search.
-Their existing entries in `tests/check.rs` are untouched, and I added no expected stop.
+They were already listed as expected stops in `tests/check.rs`, and I added none. `Tail` of such a string now compiles, so the run gets to the comparison
+and stops there. The two entries now name that reason (`unsettled`, "compared strings first made during search") in place of `unsupported`.
 
 ## Decisions
 | Decision | Reason |
@@ -97,22 +107,30 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 ## Checks
 | Check | Result |
 | --- | --- |
-| `cargo build --locked -p warpspec` at `0e5c6ee88` | passes, no warnings |
-| `soundness_audit runtime_kinds`, at `5b53531d4` | 60 passed |
-| The 9 cases added since in `a_set_map_whose_body_always_fails` and `a_set_of_members_no_value_has` | pass. The base binary refuses each of these specs |
-| `soundness_audit lazy_apply` | I stopped it after 15 passed, 0 failed. To be run again |
-| `interval_set_rep::mixed_boolean*` with the longer `COMPILED` list | the tests: **not run to the end**. Their 51 specs by hand: `jit` = TLC, `rustc` = `jit` |
 | `cargo fmt --all -- --check`, for `xtask` too | clean |
-| `cargo xtask check-arch`, `cargo xtask check-internal-ids` | no violations |
-| `cargo test -p warpspec-gen` at `756f68f70` | running. Done so far: lib 85, `analysis_models` 9 (3 ignored), `checkpoint_coordination`, `context_matrix`, `corpus_coverage`, `finite_domains`, `hostile_text`, `io_replay`, `jit_perf_parity`, `layout_register_forms`, `let_provenance` pass. `maps`: 19 pass, 1 failed and is fixed in the next line |
-| `maps::comparisons_of_unlike_keys` | asserted that the model lists no trap. It now lists the test that `d` is a set. The run stops at the same comparison as before and as v0.4.0 did, so I named that trap in the assertion |
-| clippy, `tests/check.rs`, other audit modules, `xtask` tests | **not run** at this head |
-| Compile time and peak memory, 145 specs of the checkout that both build, debug builds, base against now | CPU 50.1 s against 53.2 s on a busy machine. Repeats of the three worst have equal or lower minimums, so this is noise as far as I can tell. To be repeated on a quiet machine. Peak memory 143 MB for both, sum 9884 MB against 9910 MB |
+| `cargo clippy --workspace --all-targets -- -D warnings`, at `0b20f67bf` | clean |
+| clippy for `xtask` | its binaries are clean. `--all-targets` does not compile: `src/sentinel.rs:518`, "type annotations needed", a file this branch does not touch |
+| `cargo xtask check-arch`, `check-internal-ids` | no violations |
+| `soundness_audit runtime_kinds`, 106 cases | 105 passed. `through_an_instance` had lost a line of its inner module; fixed, and its group of 8 passes |
+| The same 106 specs on the base binary | forced `jit` fails 86. The other 20 are neighbours the base answered. The default check agrees with TLC on all |
+| `interval_set_rep::mixed_boolean*` | the tests themselves: not run to the end. Their 51 specs by hand: `jit` = TLC, `rustc` = `jit` |
+| `tests/check.rs interned_*`, 11 tests | 9 passed. `interned_corpus_models_check_without_a_rust_toolchain` needs `corpus/`, which this checkout does not have. `interned_specs_check_on_cranelift_without_a_rust_toolchain` expected the old reason for two stops; updated, passes |
+| `cargo test -p warpspec-gen` | lib 85 and `analysis_models`, `checkpoint_coordination`, `corpus_coverage`, `finite_domains`, `hostile_text`, `io_replay`, `jit_perf_parity`, `layout_register_forms`, `let_provenance`, `perf_set_counting`, `perf_temp_set_masks`, `pipeline_actions`, `pipeline_application`, `pipeline_entries`, `pipeline_init`, `pipeline_layout`, `pipeline_liveness`, `pipeline_maps` pass |
+| `maps` | one failure, fixed: a stop has a new trap in its list. It stops at the same comparison, as v0.4.0 did |
+| `context_matrix` | one failure, fixed: 7 cells that were expected to stop now give the reference's answer, so I took them off the list |
+| The other `warpspec-gen` suites, among them `pipeline_analysis`, `pipeline_parity` and `pipeline_e2e` | **running** |
+| 52 root suites that use the compiled CPU backends | **queued** |
+| Other `soundness_audit` modules, `xtask` tests | **not run** |
+| Compile time and peak memory, 145 specs of the checkout, debug builds, base against now | CPU 50.1 s against 53.2 s on a busy machine. Repeats of the three worst have equal or lower minimums, so I take it for noise. To be repeated on a quiet machine. Peak memory 143 MB for both |
 
 `results/release-inventory.json` was not touched. The new audit module `runtime_kinds` probably needs an entry there and timings in `scripts/ci_test_timings.json`. Not checked yet.
 
 ## Messages after the brief
-One, from a script or another session on the owner's account. In full:
+The latest, a scheduled message on the owner's account (January 2): code complete tonight; push what is right now and report `READY: <sha>`, repeated after
+each finished part; do not merge the base or other branches; wrong answers first, then lost answers many models share, then the rest; last commits 9:00 PM CT;
+no dropped test, accepted loss or wrong answer to make the date.
+
+Before it, one from a script or another session on the owner's account. In full:
 
 > [SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]
 > This session has to continue in a new one that runs without approval prompts. Nothing is wrong with your work. Please do only this now:
