@@ -413,16 +413,25 @@ impl PcalSymTab {
         Ok(())
     }
 
-    fn extract_uniprocess(&mut self, ast: &Uniprocess) -> PcalResult<()> {
-        if !ast.prcds.is_empty() {
+    fn extract_globals_and_procedures(
+        &mut self,
+        decls: &[VarDecl],
+        prcds: &[Procedure],
+    ) -> PcalResult<()> {
+        if !prcds.is_empty() {
             self.insert_sym(SymType::Global, "stack", "", "", 0, 0);
         }
-        for decl in &ast.decls {
+        for decl in decls {
             self.extract_var_decl(decl, "");
         }
-        for prcd in &ast.prcds {
+        for prcd in prcds {
             self.extract_procedure(prcd, "")?;
         }
+        Ok(())
+    }
+
+    fn extract_uniprocess(&mut self, ast: &Uniprocess) -> PcalResult<()> {
+        self.extract_globals_and_procedures(&ast.decls, &ast.prcds)?;
         if let Some(first) = ast.body.first() {
             self.i_pc = Some(as_labeled(first)?.label.clone());
         }
@@ -433,15 +442,7 @@ impl PcalSymTab {
     }
 
     fn extract_multiprocess(&mut self, ast: &Multiprocess) -> PcalResult<()> {
-        if !ast.prcds.is_empty() {
-            self.insert_sym(SymType::Global, "stack", "", "", 0, 0);
-        }
-        for decl in &ast.decls {
-            self.extract_var_decl(decl, "");
-        }
-        for prcd in &ast.prcds {
-            self.extract_procedure(prcd, "")?;
-        }
+        self.extract_globals_and_procedures(&ast.decls, &ast.prcds)?;
         for proc in &ast.procs {
             self.extract_process(proc, "")?;
         }

@@ -240,18 +240,70 @@ fn label_of(s: &Stmt) -> PcalResult<String> {
     }
 }
 
-/// `Head(stack).field`
-fn head_of_stack(field: &str) -> TLAExpr {
-    let mut expr = TLAExpr::new();
-    expr.add_line();
+/// Appends `Head(stack).field` tokens onto `expr`
+fn add_head_of_stack(expr: &mut TLAExpr, field: &str) {
     expr.add_token(ident_token("Head"));
     expr.add_token(builtin_token("("));
     expr.add_token(added_token("stack"));
     expr.add_token(builtin_token(")"));
     expr.add_token(builtin_token("."));
     expr.add_token(ident_token(field));
+}
+
+/// `Head(stack).field`
+fn head_of_stack(field: &str) -> TLAExpr {
+    let mut expr = TLAExpr::new();
+    expr.add_line();
+    add_head_of_stack(&mut expr, field);
     expr.normalize();
     expr
+}
+
+/// Appends `Tail(stack)` tokens onto `expr`
+fn add_tail_of_stack(expr: &mut TLAExpr) {
+    expr.add_token(ident_token("Tail"));
+    expr.add_token(builtin_token("("));
+    expr.add_token(added_token("stack"));
+    expr.add_token(builtin_token(")"));
+}
+
+/// `stack := << [ procedure |-> "<to>", pc |-> <pc>, <saved vars> ] >> \o <tail>`
+fn stack_push_assign(
+    meta: &Meta,
+    to: &str,
+    pe: &ProcedureEntry,
+    add_pc: impl FnOnce(&mut TLAExpr),
+    add_tail: impl FnOnce(&mut TLAExpr),
+) -> SingleAssign {
+    let mut expr = TLAExpr::new();
+    expr.add_line();
+    expr.add_token(builtin_token("<<"));
+    expr.add_token(builtin_token("["));
+    expr.add_token(ident_token("procedure"));
+    expr.add_token(builtin_token("|->"));
+    expr.add_token(string_token(to));
+    expr.add_token(builtin_token(","));
+    expr.add_line();
+    expr.add_token(ident_token("pc"));
+    expr.add_token(builtin_token("|->"));
+    add_pc(&mut expr);
+    add_saved_vars(&mut expr, pe);
+    expr.add_token(builtin_token("]"));
+    expr.add_token(builtin_token(">>"));
+    expr.add_line();
+    expr.add_token(builtin_token("\\o"));
+    add_tail(&mut expr);
+    make_new_stack_top_expr_pretty(&expr);
+    expr.normalize();
+    SingleAssign {
+        meta: meta_at(meta.line, meta.col),
+        lhs: Lhs {
+            meta: Meta::default(),
+            var: "stack".to_string(),
+            sub: make_expr(Vec::new()),
+        },
+        rhs: expr,
+    }
 }
 
 /// The `field |-> field` entries of the record a call pushes, one per line
@@ -757,37 +809,14 @@ impl Exploder<'_> {
         let pe = self.called_procedure(&ast.to, &ast.meta)?;
         let mut ass = Assign {
             meta: meta_at(ast.meta.line, ast.meta.col),
-            ass: Vec::new(),
+            ass: vec![stack_push_assign(
+                &ast.meta,
+                &ast.to,
+                pe,
+                |expr| expr.add_token(string_token(next)),
+                |expr| expr.add_token(added_token("stack")),
+            )],
         };
-        let mut expr = TLAExpr::new();
-        expr.add_line();
-        expr.add_token(builtin_token("<<"));
-        expr.add_token(builtin_token("["));
-        expr.add_token(ident_token("procedure"));
-        expr.add_token(builtin_token("|->"));
-        expr.add_token(string_token(&ast.to));
-        expr.add_token(builtin_token(","));
-        expr.add_line();
-        expr.add_token(ident_token("pc"));
-        expr.add_token(builtin_token("|->"));
-        expr.add_token(string_token(next));
-        add_saved_vars(&mut expr, pe);
-        expr.add_token(builtin_token("]"));
-        expr.add_token(builtin_token(">>"));
-        expr.add_line();
-        expr.add_token(builtin_token("\\o"));
-        expr.add_token(added_token("stack"));
-        make_new_stack_top_expr_pretty(&expr);
-        expr.normalize();
-        ass.ass.push(SingleAssign {
-            meta: meta_at(ast.meta.line, ast.meta.col),
-            lhs: Lhs {
-                meta: Meta::default(),
-                var: "stack".to_string(),
-                sub: make_expr(Vec::new()),
-            },
-            rhs: expr,
-        });
         self.assign_args(&mut ass, pe, &ast.args, &ast.meta, &ast.to, true)?;
         let mut result = vec![Stmt::Assign(ass)];
         self.init_locals_and_jump(&mut result, pe, &ast.meta);
@@ -838,10 +867,7 @@ impl Exploder<'_> {
         }
         let mut tail = TLAExpr::new();
         tail.add_line();
-        tail.add_token(ident_token("Tail"));
-        tail.add_token(builtin_token("("));
-        tail.add_token(added_token("stack"));
-        tail.add_token(builtin_token(")"));
+        add_tail_of_stack(&mut tail);
         tail.normalize();
         result.push(restore("stack", tail, ast.meta.origin));
         Ok(result)
@@ -889,43 +915,13 @@ impl Exploder<'_> {
                     rhs: head_of_stack(&decl.var),
                 });
             }
-            let mut expr = TLAExpr::new();
-            expr.add_line();
-            expr.add_token(builtin_token("<<"));
-            expr.add_token(builtin_token("["));
-            expr.add_token(ident_token("procedure"));
-            expr.add_token(builtin_token("|->"));
-            expr.add_token(string_token(&ast.to));
-            expr.add_token(builtin_token(","));
-            expr.add_line();
-            expr.add_token(ident_token("pc"));
-            expr.add_token(builtin_token("|->"));
-            expr.add_token(ident_token("Head"));
-            expr.add_token(builtin_token("("));
-            expr.add_token(added_token("stack"));
-            expr.add_token(builtin_token(")"));
-            expr.add_token(builtin_token("."));
-            expr.add_token(ident_token("pc"));
-            add_saved_vars(&mut expr, pe_to);
-            expr.add_token(builtin_token("]"));
-            expr.add_token(builtin_token(">>"));
-            expr.add_line();
-            expr.add_token(builtin_token("\\o"));
-            expr.add_token(ident_token("Tail"));
-            expr.add_token(builtin_token("("));
-            expr.add_token(added_token("stack"));
-            expr.add_token(builtin_token(")"));
-            make_new_stack_top_expr_pretty(&expr);
-            expr.normalize();
-            ass.ass.push(SingleAssign {
-                meta: meta_at(ast.meta.line, ast.meta.col),
-                lhs: Lhs {
-                    meta: Meta::default(),
-                    var: "stack".to_string(),
-                    sub: make_expr(Vec::new()),
-                },
-                rhs: expr,
-            });
+            ass.ass.push(stack_push_assign(
+                &ast.meta,
+                &ast.to,
+                pe_to,
+                |expr| add_head_of_stack(expr, "pc"),
+                add_tail_of_stack,
+            ));
         }
         self.assign_args(&mut ass, pe_to, &ast.args, &ast.meta, &ast.to, false)?;
         let mut result = vec![Stmt::Assign(ass)];

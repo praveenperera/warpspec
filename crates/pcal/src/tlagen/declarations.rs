@@ -189,14 +189,7 @@ impl<'a> Gen<'a> {
                     self.add_token(&format!("{} = [self \\in ", decl.var));
                     self.add_expr(&proc.id)?;
                     self.add_token(" |-> ");
-                    let sub = sub_expr(Some(&self_as_expr()));
-                    let val = self.add_subscripts_to_expr(
-                        &decl.val,
-                        sub.as_ref(),
-                        &Changed::new(Rc::new(Vec::new())),
-                    )?;
-                    self.add_expr(&val)?;
-                    self.add_token("]");
+                    self.finish_self_function_init(&decl.val)?;
                 } else {
                     let mut subexpr = proc.id.clone_and_normalize();
                     let mut expr = TLAExpr::new();
@@ -216,13 +209,7 @@ impl<'a> Gen<'a> {
                     self.add_token(&format!("{} \\in [", decl.var));
                     self.add_expr(&proc.id)?;
                     self.add_token(" -> ");
-                    let val = self.add_subscripts_to_expr(
-                        &decl.val,
-                        Some(&expr),
-                        &Changed::new(Rc::new(Vec::new())),
-                    )?;
-                    self.add_expr(&val)?;
-                    self.add_token("]");
+                    self.finish_subscripted_init(&decl.val, Some(&expr))?;
                 }
                 self.end_line();
                 is = nspaces(col);
@@ -281,20 +268,27 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Emits `expr` with `sub` subscripting and closes the `[...]` function expression
+    fn finish_subscripted_init(&mut self, expr: &TLAExpr, sub: Option<&TLAExpr>) -> PcalResult<()> {
+        let val = self.add_subscripts_to_expr(expr, sub, &Changed::new(Rc::new(Vec::new())))?;
+        self.add_expr(&val)?;
+        self.add_token("]");
+        Ok(())
+    }
+
+    /// Emits `expr` with `[self]` subscripting and closes the `[...]` function expression
+    fn finish_self_function_init(&mut self, expr: &TLAExpr) -> PcalResult<()> {
+        let sub = sub_expr(Some(&self_as_expr()));
+        self.finish_subscripted_init(expr, sub.as_ref())
+    }
+
     /// The initial value of a multiprocess algorithm's procedure parameter or local, a
     /// function of `self`, as `GenInit` writes it
     fn add_procedure_var_init(&mut self, decl: &PVarDecl, is: &mut String) -> PcalResult<()> {
         is.push_str("/\\ ");
         self.add_token(is);
         self.add_token(&format!("{} = [ self \\in ProcSet |-> ", decl.var));
-        let sub = sub_expr(Some(&self_as_expr()));
-        let val = self.add_subscripts_to_expr(
-            &decl.val,
-            sub.as_ref(),
-            &Changed::new(Rc::new(Vec::new())),
-        )?;
-        self.add_expr(&val)?;
-        self.add_token("]");
+        self.finish_self_function_init(&decl.val)?;
         self.end_line();
         Ok(())
     }

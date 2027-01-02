@@ -60,35 +60,30 @@ fn split_unlabeled_prefix(curr: &mut Vec<Stmt>) -> Vec<Stmt> {
     curr.drain(..n).collect()
 }
 
+/// Splits `unlab` into its unlabeled prefix (recursively fixed) and its labeled statements
+fn split_body(unlab: &mut Vec<Stmt>, lab: &mut Vec<Stmt>) -> PResult<()> {
+    let mut curr = std::mem::take(unlab);
+    *unlab = split_unlabeled_prefix(&mut curr);
+    fix_stmt_seq(unlab)?;
+    *lab = inner_make_labeled_stmt_seq(curr)?;
+    Ok(())
+}
+
 /// `ParseAlgorithm.FixStmtSeq`: splits the bodies of the `LabelIf`, `LabelEither` and `While`
 /// statements in the sequence into an unlabeled prefix and labeled statements
 fn fix_stmt_seq(stmtseq: &mut [Stmt]) -> PResult<()> {
     for stmt in stmtseq {
         match stmt {
             Stmt::LabelIf(obj) => {
-                let mut curr = std::mem::take(&mut obj.unlab_then);
-                obj.unlab_then = split_unlabeled_prefix(&mut curr);
-                fix_stmt_seq(&mut obj.unlab_then)?;
-                obj.lab_then = inner_make_labeled_stmt_seq(curr)?;
-                let mut curr = std::mem::take(&mut obj.unlab_else);
-                obj.unlab_else = split_unlabeled_prefix(&mut curr);
-                fix_stmt_seq(&mut obj.unlab_else)?;
-                obj.lab_else = inner_make_labeled_stmt_seq(curr)?;
+                split_body(&mut obj.unlab_then, &mut obj.lab_then)?;
+                split_body(&mut obj.unlab_else, &mut obj.lab_else)?;
             }
             Stmt::LabelEither(obj) => {
                 for clause in &mut obj.clauses {
-                    let mut curr = std::mem::take(&mut clause.unlab_or);
-                    clause.unlab_or = split_unlabeled_prefix(&mut curr);
-                    fix_stmt_seq(&mut clause.unlab_or)?;
-                    clause.lab_or = inner_make_labeled_stmt_seq(curr)?;
+                    split_body(&mut clause.unlab_or, &mut clause.lab_or)?;
                 }
             }
-            Stmt::While(obj) => {
-                let mut curr = std::mem::take(&mut obj.unlab_do);
-                obj.unlab_do = split_unlabeled_prefix(&mut curr);
-                fix_stmt_seq(&mut obj.unlab_do)?;
-                obj.lab_do = inner_make_labeled_stmt_seq(curr)?;
-            }
+            Stmt::While(obj) => split_body(&mut obj.unlab_do, &mut obj.lab_do)?,
             _ => {}
         }
     }
