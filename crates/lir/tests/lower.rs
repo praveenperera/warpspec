@@ -315,32 +315,34 @@ fn assert_inv_error_at_two(report: warpspec_interp::Report) {
     assert_eq!(rows[1]["vars"]["v"], 2);
 }
 
-/// Neither target can assume TLC normalized the lazy domain before the EXCEPT
+/// What TLC has built of `F` and `G` by then is known, so the CPU module fails Inv where TLC does
 #[test]
-fn normalized_fn_declines_before_either_target() {
-    use warpspec_interp::{CompileDecline, Limits, Options, Verdict, check};
+fn normalized_fn_declines_gpu_and_fails_inv_on_the_successor() {
+    use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::Int;
 
+    let decline = gpu_module("normalized_fn").expect_err("function with a varying domain");
     assert_eq!(
-        fixtures::startup_decline("normalized_fn"),
-        CompileDecline::OpaqueValue
+        decline,
+        warpspec_gen::pipeline::DeclineRule::GpuTargetRefusal
+            .with_detail("a GPU target: a function built a key at a time")
     );
-
-    // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,
-    // depth 2, v = 0 -> 1).
-    let spec = root().join("crates/ptx/fixtures/NormalizedFn.tla");
-    let report = check(
-        &spec,
-        &spec.with_extension("cfg"),
-        &Options::default(),
-        Limits::default(),
-    )
-    .unwrap();
-    let Verdict::InvariantError { invariant, .. } = &report.verdict else {
+    let report = fixtures::interpreted("normalized_fn");
+    let warpspec_interp::Verdict::InvariantError { invariant, .. } = &report.verdict else {
         panic!("{:?}", report.verdict);
     };
-    let stats = &report.stats;
     assert_eq!(invariant, "Inv");
+    let stats = &report.stats;
     assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
+
+    let m = module("normalized_fn");
+    assert_eq!(m.meta.init, [0]);
+    let it = Interp::new(&m).unwrap();
+    for (v, expected) in [(0, 0), (1, warpspec_abi::INV_EVAL_ERROR | 1)] {
+        let mut args = [Value::Array(vec![Value::int(Int::U64, v)])];
+        let actual = it.call("invariants_hold", &mut args, None).unwrap();
+        assert_eq!(actual.bits(), Some(u128::from(expected)), "v = {v}");
+    }
 }
 
 /// Only the fixed domain can report the invariant error through the GPU ABI
