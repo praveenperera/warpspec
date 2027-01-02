@@ -203,6 +203,24 @@ on = ["gpu_cuda"]
 gave = "no_answer"
 reason = "The search stopped because a value does not fit the encoding the model was compiled with."
 
+[[false_yes]]
+case = "view-stored-recursive-K1"
+on = ["gpu_cuda"]
+gave = "wrong_answer"
+reason = "The search counted fewer generated states than TLC."
+
+[[false_yes]]
+case = "view-stored-recursive-K5"
+on = ["gpu_cuda"]
+gave = "wrong_answer"
+reason = "The search counted fewer generated states than TLC."
+
+[[false_yes]]
+case = "view-stored-recursive-K7"
+on = ["gpu_cuda"]
+gave = "wrong_answer"
+reason = "The search found no error where TLC stops on one."
+
 [[case]]
 id = "MCBakery"
 spec = "corpus/examples/specifications/Bakery-Boulangerie/MCBakery.tla"
