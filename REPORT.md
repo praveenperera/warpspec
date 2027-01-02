@@ -1,4 +1,4 @@
-WORKING
+READY: b1a33c5806686b16ad587d9cc62f7431ea550aea
 Mode: 1 "permissionMode":"auto"
 
 # One rule for comparing any two values
@@ -9,6 +9,19 @@ Plain commits on `cloud/jit-comparisons`, no merges and no rewritten history. Th
 
 - **Merging.** I merge nothing. The earlier plan, to merge `cloud/union-lazy-operands` here, is dropped.
 - **L96 (`Cardinality(UNION {{<<n>>}, {[a |-> n]}, {{n}}}) = 3`, the KindMixedSet case): answered.** Exit 75, 1 generated, 1 distinct, depth 1, as TLC and v0.4.0, on `jit`, `--compact`, `--spill`, `interp` and the default. `a7e7521cc`, which you merged, already answers it on `jit`. If the merged tree stops there, the stop comes from the merge. 17 neighbours are right in the same five modes: other orders, two of the three members, `\cup` and a written set in place of `UNION`, one level deeper in a tuple, a record, a set and a function, tests by `\in`, `\E` and `#`, and an error two states later. They are `a_union_of_unlike_members_fails_where_tlc_sorts_it` in `tests/soundness_audit/unlike_values.rs`.
+
+## Wrong answers fixed since the merge of `a7e7521cc`
+
+| Input | TLC | v0.4.0 | Before | Now | Commit |
+|---|---|---|---|---|---|
+| A VIEW with `{FALSE, 1}` | 75 | 75 | 0 on `jit` | 75 | `aa21cc52` |
+| `1 \in TLCEval({1, "a"})` and other constants without an order under `TLCEval` | 75 | 0 | 0 on `jit` **and the default** | 75 | `5019977c` |
+| `Assert(FALSE, {x, TRUE})` | 75 | 14 | 14 on `interp` and the default | 75 | `6e0f306a` |
+| `Len({x, TRUE})` in `Next` | 75 | 75 | stop of the default ("admission mismatch") | 75 | `2edcd4f4` |
+| `[b : {"bad"}, a : {1}] # [b : {0}, c : {1}]` | 75 | 75 (stopped on the rerun) | 0 on `jit`, a violation in `pipeline_analysis::a_compiled_answer_is_tlcs_or_none` | 75 | `6cf2adc8` |
+| `<<SUBSET {x, "a"}, 2>>[2] = 2`, `Len(<<[{1} -> {x, "a"}]>>) = 1` and 40 more: a set TLC never lists | 0 4/3 | 0 4/3 | false claim of 75 on `jit`, which also stopped the **default** on some runs ("compiled evidence differs from the started interpreter") | 0 4/3 | `e3e44f02`, `b55ab03a` |
+| `LET f == [s \in (SUBSET {1}) \cap [{1} -> {}] |-> x] IN ([f EXCEPT ![{5}] = 5] = f \/ TRUE)` | 75 | stopped | 0 5/3 on `jit` | stops; 33 of 37 neighbours answer 75, 14 did before | `e3e44f02`, `b35e94a8` |
+| `y' = SUBSET {0, "a"}` in a successor or an initial state that a CONSTRAINT prunes | 0 3/2 | 0 3/2 | false claim of 75 on `jit`; for an initial state it stopped the **default** | 0 3/2 | `b35e94a8` |
 
 ## What these commits close
 
@@ -28,10 +41,23 @@ Plain commits on `cloud/jit-comparisons`, no merges and no rewritten history. Th
 | `f14b9d1e` | `[d1 -> r] = [d2 -> r]` asks the right one of the two domains |
 | `2edcd4f4` | false claims on `jit`, which stopped the **default** engine too, in three places. (1) An error that prints a set sorts the set first, so `Len({x, TRUE})` in `Next` is exit 75, not the method's 255. (2) A domain, a function's keys and a set of functions stay as written until TLC lists them: `<<DOMAIN [z \in {x, "a"} \|-> 1], 2>>[2]` is `2` (v0.4.0 wrongly 75), `Cardinality([{x, TRUE} -> {1}])` is 1. (3) `f @@ g` asks each key of `g` about those of `f` through `Compared`, so unlike keys give TLC's 75 in place of a stop |
 | `8cdc1040` | 24 rows for the above in `unlike_values` |
+| `22d95aba` | a value of the state that `jit` converted was no longer known to be sorted (`SymMapBag` stopped) |
+| `ffbbe15f` | `TLCEval([k \in S \|-> e])` is held listed, so its keys are in TLC's order |
+| `6e0f306a` | two sets of functions, records, tuples or subsets compare by the sets they are made of, as TLC's `equals` does, and by their members where TLC listed one. Where both give one answer, that is the answer: `[1..1 -> 0..1] # [1..1 -> BOOLEAN]` is TLC's 75 in place of a stop |
+| `5019977c` | the constant that `TLCEval` keeps is sorted |
+| `5fdbbafd` | a constant such as `{([a \|-> 1] :> 1) @@ (<<>> :> 2)}` beside a state value ended with "compiler defect: the LIR module does not build". The arena of the program now takes each constant as the compiler lists it |
+| `6cf2adc8` | **wrong answer before**: two sets of records compare name by name, and the sets of the fields before the first name that differs are compared too |
+| `e3e44f02` | **false claim before**: a set of functions, records, tuples or subsets over a set TLC cannot sort is an error only where TLC lists it. `\cap` and `\` ask their right operand about members and never list it |
+| `b55ab03a` | such a set is a value of its own (`Node::Unlisted`). A program may keep it in a tuple, a record, a function or a set and pass it on. Listing, counting or printing it is TLC's 75. Comparing it with another set declines |
+| `8e55bb71` | `lazy_fingerprint`: `NestedCap`, `NestedDiff` and `DelayedNested` were expected to stop on `jit` and now answer as TLC and v0.4.0 do |
+| `694b9053` | `EXCEPT` with a number or a name as its key, on a function whose form is known only at run time: every form answers alike, so no stop (`ea_MkkA`, `ea_MkkS`, `ea_MkkT`, `eb_IwIvk1`, `eb_IwIvkA`, `eb_TeRck1`, `eb_LeRck1`). A state holding a set such as `{<<>>, [a \|-> 1]}` is decoded in the order the model listed it; `jit` ended with "compiled search lacks matching run evidence" |
+| `c7d53ce3` | `Assert(FALSE, m)` with a message TLC cannot sort is TLC's 75, 76 in `Next` (`EC_asrt`). Such a set compared with a set TLC lists is TLC's error |
+| `b35e94a8` | a value assigned to a variable stays as written until every constraint has let the state through. An `EXCEPT` asks the domain of a function TLC keeps as written about the key, without listing it |
+| `f07d6389` | two unit tests that expected a stop where TLC's error is now given |
 
 ## Where it stands
 
-Rows that match TLC in exit, generated, distinct, depth, trace and printed lines, of the 92 (the 91 of the brief, the configurations of `MapClash` counted apart), measured on the code of `f848f101` (only tests changed since):
+Rows that match TLC in exit, generated, distinct, depth, trace and printed lines, of the 92 (the 91 of the brief, the configurations of `MapClash` counted apart), measured on the code of `694b9053`:
 
 | Engine | Right |
 |---|---|
@@ -44,23 +70,66 @@ Rows that match TLC in exit, generated, distinct, depth, trace and printed lines
 | `inline/SubOrder` | 0 2/1 | 75 (wrong) | the order of the keys decides, see "TLC's answer changes" |
 | `inline/FilterOrder` | 0 2/1 | stopped | same |
 
-About 700 neighbours of my own on `jit` and `interp`: no wrong answer.
+About 1,900 neighbours of my own on `jit` and the default, 700 of them on `interp`: no wrong answer but the exit codes named under "For the project owner".
 
 ## Losses still open
 
-v0.4.0's forced `jit` gives TLC's whole answer and the branch stops. The default answers all of them. Found by comparing 840 specs of my own with TLC and v0.4.0.
+v0.4.0's forced `jit` gives TLC's whole answer and the branch stops. The default answers all of them. Found by comparing 1,100 specs of my own with TLC and v0.4.0. None is an expected stop I ask to keep, except the group "for the project owner".
 
-0. Keys or entries of a function that fail only if TLC builds it, inside `IF`, `EXCEPT`, a tuple or a `LET` (`FE_*`, `FG_*`, `FK_exc`). `Assert(FALSE, {x, TRUE})` (`EC_asrt`, TLC 76).
+00. Around a set TLC never lists (`SUBSET {x, "a"}` and the like, 830 rows of my own). `UNION {S}` that nothing reads (`*_unn`, TLC 0); two such sets of different kinds compared inside a tuple, `<<[{1} -> {x, "a"}]>> = <<SUBSET {1}>>` (TLC 75); `(SUBSET {x}) \cap ({x} \X {x})` assigned to a variable (`pc/?C`, `?M`, `?U`, TLC 0 when pruned, 75 when kept); `{} \X C` and `[{} -> C]` where `C` is an intersection that fails (`EmptyFactorProduct`, `EmptyDomainFuncSet`); `[{1} -> {2}] \cap [{1} -> {x + 2, "a"}]` (`D30`, "no bound proves").
 
-1. A VIEW with a set of two kinds built at run time: `<<{FALSE, x}, x>>`, `{FALSE, x}`, `{{FALSE, 1}}` beside a state value, `{FALSE} \cup {x}` (`Wb0`, `Wc0`, `Wf0`, `Wj0`).
-2. `EXCEPT` with a key of another kind, or an unknown one, on members of several shapes: `ea_MkkA`, `ea_MkkS`, `ea_MkkT`, `eb_IwIvk1`, `eb_IwIvkA`, `eb_TeRck1`, `eb_LeRck1`, `ec_Lzk1`, `ec_LzkA`, `ed2_Lzk1`, `ed2_LzkA`.
+000. `EXCEPT` on a function with a kept domain behind a `LET` name: `LET f == [s \in (SUBSET {1}) \cap ({1} \X {1}) |-> x] IN ([f EXCEPT ![{}] = 5] = f \/ TRUE)` (TLC and v0.4.0: 75 1/1). `jit` stops with "EXCEPT without a fresh, repeatable lazy function domain". Written in place it answers 75.
+
+0. Keys or entries of a function that fail only if TLC builds it, inside `IF`, `EXCEPT`, a tuple or a `LET` (`FE_*`, `FG_*`, `FK_exc`).
+
+1. A VIEW with a set of two kinds built at run time: `<<{FALSE, x}, x>>`, `{FALSE, x}`, `{{FALSE, 1}}` beside a state value, `{FALSE} \cup {x}` (`Wb0`, `Wc0`, `Wj0`).
+2. `EXCEPT` with a key of another kind on a function bound from a set of one that TLC never listed, `\E z \in {[s \in SUBSET {1} |-> 0]} : y' = [z EXCEPT ![1] = x]`: `ec_Lzk1`, `ec_LzkA`, `ed2_Lzk1`, `ed2_LzkA` (TLC 75).
 3. Two products of one size whose members do not compare: `<<{x,2} \X {"a","b"}>> # <<{x,2,3,4} \X {5}>>` (`c_LazyKey`, `c_LazyProdN`, `c_LazyProdS`).
 4. `~IsInjective(20 :> x @@ 10 :> TRUE @@ 30 :> 1)` (`g_InjOrdD`), where the order of the keys decides.
+
+5. A bound or `LET` value of two kinds under `TLCEval`: `1 \in TLCEval({y, "a"})` (TLC and v0.4.0: 75) and `LET k == 1 IN ... TLCEval({k, "a"})`.
+
+### For the project owner: TLC's answer depends on how it holds the value
+
+- **Keys that compare in one direction only.** `[a |-> 0].equals(<<0, 0>>)` is false and `<<0, 0>>.equals([a |-> 0])` is an error. `DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}` is 75 in TLC and v0.4.0. `Len(<<([a |-> 0] :> x) @@ (<<0, 0>> :> x)>>) = 1` passes in both. Which of the two it is depends on whether TLC had sorted the keys before, and so on what it evaluated earlier (`maps::insertion_order_immutability_and_runtime_class_parity` has 23 such specs, where v0.4.0 was wrong on 7). Forced `jit` stops, the default answers. Tests: `KeyRecordTuple`, `EagerRecordTuple`, `RuntimeImageOutOfOrderEq`, `BothArms`.
+- **Described sets whose two comparisons differ.** `[1..2 -> {0}] = [BOOLEAN -> BOOLEAN]` is an error by parts and false by members. Forced `jit` stops where it cannot tell whether TLC listed one (`KeySetRange`, `EagerSetDomain`, `dq/G1`, `G2`, `G3`, `G12`).
+- **Equal functions held in two key orders** (`eqf/Q1`, `Q3`, `Q5`).
+
+### Needs compiled prints (another branch)
+
+`inline/OutputA`, `inline/OutputB`, `PrunedCap`, `PrunedConst`, `PrunedGuarded`, and `Assert` with a message that is known only at run time and holds a set.
+
+TLC's exit for an initial state that holds `SUBSET {0, "a"}` is 255, an exception nothing catches while it prints the state. `interp` and the default report 75 with the same message. This is older than the branch, and it is a Java crash, so I left it.
 
 `interp`, and so the default, stops on `m_SrcC`, `m_SrcD`, `m_SrcK` and `m_SrcO` (a set TLC holds sorted or not by its history; v0.4.0's counts differ from TLC's there).
 
 ## Checks
 
+Each row names the commit the check ran on. A check that has not been repeated on the `READY` commit says so.
+
+| Check | Result | Ran on |
+|---|---|---|
+| The 92 rows on `jit`, `interp`, default, `--compact`, `--spill`, `--slots` | 88 right on `jit`, `--compact` and `--spill`, 92 on the other three, no wrong answer | `4b5f5fb9` |
+| My 183 rows around described sets and the 32 rows of the r32 list, `jit` and default | no wrong answer, no false claim | `4b5f5fb9` |
+| `cargo xtask check-arch`, `check-internal-ids` | pass | `4b5f5fb9` |
+| `cargo fmt --all -- --check` | pass | `b1a33c58` |
+| `soundness_audit` `lazy_fingerprint` | 18 of 18 pass | `b1a33c58` |
+| `soundness_audit` `evaluation_order` 212, `lazy_union` 36, `lazy_apply::an_empty` 2 | pass | `4b5f5fb9` |
+| `soundness_audit` `unlike_values` | 101 of 103. The two that failed were new tests of mine with the function behind a `LET` name. `jit` stops there and v0.4.0 answered 75, so it is a loss, listed above. The two tests now write the function in place, which passes as a run of the program; they have not run as tests since. A repeat of its 103 tests is running. | `4b5f5fb9` |
+| `soundness_audit` `gen_error_class` 46, `op_error_class` 8, `value_order` 21, `temporal_shape` 22, `stored_sets` 15, `lazy_set_ops` 3, `maps` 14, `sorted_domains` 1, `membership_eval` 16 | pass | `b55ab03a` |
+| `warpspec-gen` `--lib`, `pipeline_specialize` 45, `pipeline_analysis` `a_compiled…` | pass | `b35e94a8` (the last), earlier ones before it |
+| `warpspec-value`, `warpspec-intern` | pass | `b55ab03a` |
+| `warpspec-lir` `lazy_union`, `rust_emit` | 2 and 19 pass | `b1a33c58` |
+
+**How the audit ran.** The `rustc` rows of these filters ran on `jit` through a wrapper, to save the time of a build per row. No real `rustc` run has been made on these commits. `bag_dispatch` is 13 of 15 this way, and the two that fail (`function_graphs_match_tlc`, `only_the_matching_count…`) ask for a `rustc` build by name.
+
+The difference between `4b5f5fb9` and `b1a33c58` is the reason of a stop, no answer.
+
+**Not run on this commit:** workspace clippy (clean on `f62dd17a`), clippy of `xtask` (fails at `xtask/src/sentinel.rs:518` under the compiler here, a file this branch does not touch), the rest of `pipeline_analysis`, `pipeline_e2e`, `warpspec-interp`, `warpspec-tlc-value`, `warpspec-cranelift`, `warpspec-ptx` (running: its `trace_sim` holds a constant I changed), root `check` beyond 20 tests, compile time and memory against `7e32ce302`, every real `rustc` build, every GPU run.
+
+**Cannot run here:** nine `warpspec-lir` `diff_fuzz` tests, which need the address sanitizer library (`libclang_rt.asan`). The package cannot be installed on this machine.
+
+**Stop reason.** `PrunedCup` in `crates/ptx/fixtures` stops as before on the compiled kernels. The reason is now "set order" and no longer "mixed kinds", the same as the audit tests give for the same set written in place. I changed the constant in `crates/lir/tests/lazy_union.rs` and `crates/ptx/src/tests/trace_sim.rs`. TLC answers this spec, v0.4.0's compiled search did not.
 
 ## Next, in order
 
