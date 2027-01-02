@@ -2574,6 +2574,16 @@ cfg = "LiveAtomStepOverflow"
 flags = { tlc_ints = true }
 
 [[case]]
+id = "LongBetween"
+spec = "results/kept-answers/specs/tuple-keys/LongBetween.tla"
+cfg = "LongBetween"
+
+[[case]]
+id = "LongRecursiveKept"
+spec = "results/kept-answers/specs/tuple-keys/LongRecursiveKept.tla"
+cfg = "LongRecursiveKept"
+
+[[case]]
 id = "SubMembers"
 spec = "results/kept-answers/specs/inline/SubMembers.tla"
 cfg = "SubMembers"
