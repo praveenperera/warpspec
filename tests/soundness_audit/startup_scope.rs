@@ -42,6 +42,117 @@ fn a_local_or_locally_instantiated_definition_stays_in_its_module() {
     );
 }
 
+/// A LOCAL operator sign, a LOCAL named as a standard operator and the LOCALs of a module a
+/// named INSTANCE extends each stay with the module that wrote them, and reach no module it
+/// instantiates
+#[test]
+fn local_signs_and_standard_names_stay_in_their_module() {
+    let cases: [(&str, &str, &[(&str, &str)]); 4] = [
+        (
+            "signs",
+            "EXTENDS Integers, Lib\na ++ b == a + b\nASSUME Val = 103 /\\ 1 ++ 2 = 3 /\\ -2 = 0 - 2",
+            &[(
+                "Lib",
+                "EXTENDS Naturals\nLOCAL a ++ b == a + b + 10\nLOCAL -. a == 100 - a\nVal == (1 ++ 2) + -10",
+            )],
+        ),
+        (
+            "standard name",
+            "EXTENDS Sequences, Lib\nASSUME Val = 5 /\\ Len(<<1, 2>>) = 2",
+            &[("Lib", "LOCAL Len(s) == 5\nVal == Len(<<1, 2>>)")],
+        ),
+        (
+            "extended by an instance",
+            "EXTENDS Naturals\nI == INSTANCE Child\nASSUME I!Value = 2 /\\ I!Scale(0) = 2 /\\ I!Both = 5",
+            &[
+                (
+                    "Parent",
+                    "EXTENDS Naturals\nLOCAL Scale(v) == v + 1\nLOCAL a ** b == a + b\nValue == Scale(1)",
+                ),
+                (
+                    "Child",
+                    "EXTENDS Parent, Naturals\nScale(v) == v + 2\na ** b == a * b\nBoth == Value + (1 ** 3)",
+                ),
+            ],
+        ),
+        (
+            "around an instance",
+            "EXTENDS Wrap\na + b == 8\nASSUME Read = 4 /\\ 1 + 1 = 8",
+            &[
+                (
+                    "Wrap",
+                    "LOCAL a + b == 7\nLOCAL Len(s) == 9\nI == INSTANCE Lib\nRead == I!Read",
+                ),
+                (
+                    "Lib",
+                    "EXTENDS Naturals, Sequences\nRead == 1 + 2 + Len(<<1>>)",
+                ),
+            ],
+        ),
+    ];
+    for (what, root, others) in cases {
+        let module = |name: &str, body: &str| format!("---- MODULE {name} ----\n{body}\n====\n");
+        let root = format!("{root}\nVARIABLE x\nInit == x = 0\nNext == x' = x");
+        let others: Vec<_> = (others.iter())
+            .map(|(name, body)| (*name, module(name, body)))
+            .collect();
+        let others: Vec<_> = others.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        assert_verdict(
+            what,
+            &module("M", &root),
+            NO_INV_CFG,
+            &others,
+            Verdict::Ok(1, 2),
+        );
+    }
+}
+
+/// Startup computes the definitions in the module's order: one that reads a file before the
+/// next writes it holds the old content, and one a cfg substitution needed early is computed
+/// again in its own place, after the write
+#[test]
+fn startup_reads_and_writes_a_file_in_definition_order() {
+    let cases = [
+        (
+            "Old == JsonDeserialize(File)\nNew == JsonSerialize(File, <<2>>)\nASSUME Old = <<1>>",
+            "",
+        ),
+        (
+            "CONSTANT C\nUpdate == JsonSerialize(File, <<2>>)\nGet == JsonDeserialize(File)\nRep == IF Get = <<1>> THEN 0 ELSE 1\nASSUME Get = <<2>>",
+            "CONSTANT C <- Rep\n",
+        ),
+    ];
+    for (body, substitution) in cases {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("kept.json");
+            std::fs::write(&file, "[1]").expect("write the old file");
+            let tla = format!(
+                "---- MODULE M ----\nEXTENDS Naturals, Json\nVARIABLE x\nFile == {:?}\n{body}\nInit == x = 0\nNext == x' = x\n====\n",
+                arg(&file)
+            );
+            let cfg = format!("{NO_INV_CFG}{substitution}");
+            let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend}: {body}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{backend}: {body}: {v}");
+            let after = std::fs::read_to_string(&file).expect("read the file");
+            assert_eq!(after, "[2]", "{backend}: {body}");
+        }
+    }
+}
+
 /// TLC computes only operator definitions at startup: `Plain` prints there and a named
 /// `ASSUME` prints once as TLC checks it, while a theorem's statement never runs (exit 0, 1
 /// distinct, 2 generated)
