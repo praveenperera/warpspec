@@ -800,6 +800,41 @@ pub fn assert_interpreted_verdict(what: &str, tla: &str, cfg: &str, want: Verdic
     });
 }
 
+/// Asserts one run's exit `code` and report `v` give `want`
+pub fn assert_run(at: &str, code: Option<i32>, v: &Value, want: Verdict) {
+    match want {
+        Verdict::Ok(distinct, generated) => {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            let (d, g, _) = counts(v);
+            assert_eq!((d, g), (distinct, generated), "{at}: {v}");
+        }
+        Verdict::Violated(exit, name) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{at}: {v}");
+        }
+        Verdict::Error(exit) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+        }
+        Verdict::ErrorTrace(exit, var, states) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+            let trace: Vec<&str> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                .iter()
+                .map(|s| s["tla"][var].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(trace, states, "{at}: {v}");
+        }
+        Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
+        Verdict::Unsupported => {
+            assert_report(at, code, v.clone(), &Tlc::Unsupported);
+        }
+    }
+}
+
 /// Asserts each backend and storage mode's run gives `want(backend, mode)`
 fn assert_each(
     what: &str,
@@ -812,37 +847,7 @@ fn assert_each(
         for (at, (code, v)) in check_modes(tla, cfg, others, b) {
             let want = want(b, &at);
             let at = format!("{what} on {at}");
-            match want {
-                Verdict::Ok(distinct, generated) => {
-                    assert_eq!(code, Some(0), "{at}: {v}");
-                    assert_eq!(v["result"], "ok", "{at}: {v}");
-                    let (d, g, _) = counts(&v);
-                    assert_eq!((d, g), (distinct, generated), "{at}: {v}");
-                }
-                Verdict::Violated(exit, name) => {
-                    assert_eq!(code, Some(exit), "{at}: {v}");
-                    assert_eq!(v["violation"]["property"], name, "{at}: {v}");
-                }
-                Verdict::Error(exit) => {
-                    assert_eq!(code, Some(exit), "{at}: {v}");
-                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-                }
-                Verdict::ErrorTrace(exit, var, states) => {
-                    assert_eq!(code, Some(exit), "{at}: {v}");
-                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-                    let trace: Vec<&str> = v["trace"]
-                        .as_array()
-                        .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
-                        .iter()
-                        .map(|s| s["tla"][var].as_str().unwrap_or_default())
-                        .collect();
-                    assert_eq!(trace, states, "{at}: {v}");
-                }
-                Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
-                Verdict::Unsupported => {
-                    assert_report(&at, code, v, &Tlc::Unsupported);
-                }
-            }
+            assert_run(&at, code, &v, want);
         }
     }
 }
