@@ -63,23 +63,6 @@ fn choose(mut alts: Vec<Action>) -> Action {
     }
 }
 
-/// A replay must have a finite, statically bounded number of intermediate
-/// paths. Count alternatives even when they yield the same assignment.
-fn intermediate_bound(action: &Action) -> Option<usize> {
-    match action {
-        Action::Disabled | Action::Found | Action::Generate(_) => Some(1),
-        Action::Raise(_) => Some(0),
-        Action::Do(_, next) => intermediate_bound(next),
-        Action::If { then, els, .. } => {
-            Some(intermediate_bound(then)?.max(intermediate_bound(els)?))
-        }
-        Action::Choose(alts) => alts
-            .iter()
-            .try_fold(0usize, |n, a| n.checked_add(intermediate_bound(a)?)),
-        Action::ForEach { .. } => None,
-    }
-}
-
 /// The conjuncts a path still has to evaluate, innermost first
 pub(super) enum Cont<'a> {
     /// The successor is generated
@@ -284,6 +267,38 @@ impl<'a> Spec<'a> {
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St<'a>) -> A {
         self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
+    }
+
+    /// The most paths of an action's walk that end, none where that is not known at compile time:
+    /// a replay must have a bounded number of them. Alternatives count even when they yield the
+    /// same assignment
+    fn intermediate_bound(&mut self, action: &Action) -> Option<usize> {
+        match action {
+            Action::Disabled | Action::Found | Action::Generate(_) => Some(1),
+            Action::Raise(_) => Some(0),
+            Action::Do(_, next) => self.intermediate_bound(next),
+            Action::If { then, els, .. } => {
+                let then = self.intermediate_bound(then)?;
+                Some(then.max(self.intermediate_bound(els)?))
+            }
+            Action::Choose(alts) => alts
+                .iter()
+                .try_fold(0usize, |n, a| n.checked_add(self.intermediate_bound(a)?)),
+            Action::ForEach {
+                plan: LoopPlan::Enumerate(plan),
+                body,
+            } => {
+                let each = self.intermediate_bound(body)?;
+                plan.bounds.iter().try_fold(each, |n, b| match &b.domain {
+                    Domain::Set(set) => n.checked_mul(self.most(set)? as usize),
+                    Domain::Interval { .. } => None,
+                })
+            }
+            Action::ForEach {
+                plan: LoopPlan::FactoredGuard(_),
+                ..
+            } => None,
+        }
     }
 
     /// Whether an action, not an ENABLED within one, walks from the state between two composed ones
@@ -793,7 +808,7 @@ impl<'a> Spec<'a> {
         let mut paths = Vec::new();
         let preflight = self.trial(|s| {
             let collect = left(s, Cont::Collect)?;
-            let bound = intermediate_bound(&collect);
+            let bound = s.intermediate_bound(&collect);
             if bound.is_none_or(|n| n > MAX_UNROLL) {
                 return too_large("an action's intermediate states", bound, Some(a.id()));
             }
