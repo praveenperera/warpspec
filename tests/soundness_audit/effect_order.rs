@@ -393,7 +393,7 @@ fn compact_prints_each_invariant_check_once() {
                 "--threads",
                 "4",
                 "--compact",
-                "16",
+                "64",
                 "--json",
             ]);
             let v = json(&out);
