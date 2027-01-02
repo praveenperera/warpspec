@@ -516,3 +516,30 @@ Next == UNCHANGED x
         assert!(v["trace"].is_null());
     }
 }
+
+#[test]
+fn wide_fallback_keeps_tlc_counts_on_jit() {
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            &format!("{DIR}/WideFallback.tla"),
+            &format!("{DIR}/WideFallback.cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--tlc-ints",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["exit_code"], 0, "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        assert!(
+            v["error"].is_null() && v["trace"].is_null(),
+            "{backend}: {v}"
+        );
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{backend}: {v}");
+        }
+    }
+}

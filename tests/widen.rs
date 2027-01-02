@@ -3,7 +3,7 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use harness::{AUTO_COLD, counts, json, run};
+use harness::{AUTO_COLD, counts, json, run, stdout};
 use serde_json::Value;
 
 fn check(name: &str, backend: &str, extra: &[&str], exit: i32) -> Value {
@@ -286,5 +286,135 @@ Safe == Len(s) = 6
             assert_eq!(v["error"]["cause"]["at"], "s");
             assert!(v["stats"].is_null() && v["trace"].is_null());
         }
+    }
+}
+
+#[test]
+fn forced_jit_keeps_widened_passing_counts() {
+    let cases: &[(&str, Option<&str>, &[&str], (u64, u64, u64))] = &[
+        (
+            "tests/specs/UnionRecordsBesideBitset.tla",
+            None,
+            &[],
+            (28, 81, 5),
+        ),
+        (
+            "tests/specs/UnionLiteralBesideBitset.tla",
+            None,
+            &[],
+            (8, 8, 3),
+        ),
+        ("tests/specs/IntShrinksSeq.tla", None, &[], (2, 3, 2)),
+        (
+            "tests/specs/IntShrinksSeq.tla",
+            None,
+            &["--seq-words", "4"],
+            (2, 3, 2),
+        ),
+        ("tests/specs/TraceOption.tla", None, &[], (41, 41, 41)),
+        (
+            "tests/specs/TraceOption.tla",
+            None,
+            &["--no-trace"],
+            (41, 41, 41),
+        ),
+        (
+            "specs/regress/TraceWideSeq.tla",
+            Some("specs/regress/TraceWideSeqAll.cfg"),
+            &[],
+            (2402, 2999, 6),
+        ),
+    ];
+    for &(spec, cfg, extra, totals) in cases {
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let mut args = vec!["check", spec];
+            if let Some(cfg) = cfg {
+                args.push(cfg);
+            }
+            args.extend_from_slice(&["--cpu", "--json", "--cpu-backend", backend]);
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
+            assert_eq!(v["exit_code"], 0, "{args:?}: {v}");
+            assert_eq!(counts(&v), totals, "{args:?}: {v}");
+            assert!(
+                v["trace"].is_null() && v["error"].is_null(),
+                "{args:?}: {v}"
+            );
+            if backend == "jit" {
+                assert_eq!(v["cpu_backend"], "jit", "{args:?}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn forced_jit_keeps_widened_violations_and_errors() {
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let v = check("CutFirst", backend, &[], 12);
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["action"], "Grow", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["pruned"], true, "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), [12, 13], "{backend}: {v}");
+
+        for name in ["CutIndex", "CutDynamicIndex"] {
+            let v = check(name, backend, &[], 12);
+            assert_eq!(counts(&v), (2, 2, 2), "{name} {backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{name} {backend}: {v}");
+            assert_eq!(trace_of(&v, "x"), [0, 1], "{name} {backend}: {v}");
+        }
+
+        let v = check("CutDiv", backend, &[], 255);
+        assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), [12], "{backend}: {v}");
+
+        let v = check("UnionRecordsBadField", backend, &[], 75);
+        assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "step"), [0], "{backend}: {v}");
+
+        let v = check("SeqAppendTail", backend, &[], 12);
+        assert_eq!(counts(&v), (13, 13, 13), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), vec![12; 13], "{backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "s")[12],
+            Value::from(vec![1023; 12]),
+            "{backend}: {v}"
+        );
+
+        let v = check("SeqConcatTail", backend, &[], 12);
+        assert_eq!(counts(&v), (2, 2, 2), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), [18, 18], "{backend}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["s"][17], 1023, "{backend}: {v}");
+
+        let v = check("TraceWideSeq", backend, &[], 12);
+        assert_eq!(counts(&v), (35, 36, 4), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Bad", "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), [20, 20, 18, 16], "{backend}: {v}");
+
+        let out = run(&[
+            "check",
+            "specs/regress/TraceWideSeq.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Invariant Bad is violated"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains(
+                "/\\ s = <<200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950>>"
+            ),
+            "{backend}: {text}"
+        );
     }
 }
