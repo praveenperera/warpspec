@@ -410,9 +410,16 @@ impl fmt::Display for ManifestError {
         match self {
             Self::Truncated(why) => write!(f, "{FILE} is corrupt or truncated ({why})"),
             Self::Foreign => write!(f, "{FILE} is not a warpspec checkpoint"),
+            Self::Version(saved) if *saved < CheckpointManifest::VERSION => write!(
+                f,
+                "an older WarpSpec release saved this checkpoint (format version {saved}, this \
+                 release reads {}); finish the run with that release, or start the check again",
+                CheckpointManifest::VERSION
+            ),
             Self::Version(saved) => write!(
                 f,
-                "checkpoint format version {saved} is not this build's {}",
+                "a newer WarpSpec release saved this checkpoint (format version {saved}, this \
+                 release reads {}); resume it with that release, or start the check again",
                 CheckpointManifest::VERSION
             ),
             Self::Malformed(why) => write!(f, "{FILE} is corrupt: {why}"),

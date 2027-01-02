@@ -233,8 +233,8 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
     let edited = |key: &str, from: u64, to: u64| keep.replace(&format!("\"{key}\": {from}"), &format!("\"{key}\": {to}"));
     for (text, want) in [
         (keep[..keep.len() / 2].to_owned(), "manifest.json is corrupt or truncated".to_owned()),
-        (edited("version", version, 1), format!("checkpoint format version 1 is not this build's {version}")),
-        (edited("version", version, 99), format!("checkpoint format version 99 is not this build's {version}")),
+        (edited("version", version, 1), format!("an older WarpSpec release saved this checkpoint (format version 1, this release reads {version})")),
+        (edited("version", version, 99), format!("a newer WarpSpec release saved this checkpoint (format version 99, this release reads {version})")),
         // valid JSON with a wrong count fails the manifest's own checksum
         (edited("generated_all", generated, generated + 1), "manifest.json is corrupt: its contents do not match its checksum".into()),
     ] {
