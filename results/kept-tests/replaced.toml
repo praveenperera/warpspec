@@ -3402,3 +3402,15 @@ protected_by = [
     "warpspec-lir/build_direct::wide_carrier_ops_match_a_native_reference_across_backends",
 ]
 reason = "The operations on packed words are no longer written as Rust text; the new test runs and, or, not, shifts, masks, fields and conversions for 1, 2, 3, 12 and 18 words against a native reference"
+
+[[replaced]]
+test = "xtask/cli::gen_models_fails_when_the_generator_refuses_a_model"
+change = "deleted"
+protected_by = ["xtask/cli::gen_models_fails_on_a_model_whose_sources_are_refused"]
+reason = "Checks that a built-in model whose spec does not load fails the command with exit 1, is named in the error, and leaves no exported file"
+
+[[replaced]]
+test = "xtask/cli::gen_models_writes_every_model_and_drops_notes"
+change = "deleted"
+protected_by = ["xtask/cli::gen_models_exports_only_the_verified_kernel_snapshots"]
+reason = "Checks that every built-in model is exported with its exact text, and that the command prints only its closing line"
