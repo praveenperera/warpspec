@@ -82,7 +82,14 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 13,
@@ -90,7 +97,14 @@
             "properties": [
               "P"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     },
@@ -98,7 +112,14 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 13,
@@ -106,7 +127,14 @@
             "properties": [
               "P"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

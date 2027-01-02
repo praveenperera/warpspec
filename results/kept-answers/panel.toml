@@ -7062,6 +7062,7 @@ cfg = "ConstraintIntOverflow"
 id = "ConstraintIntSafe"
 spec = "tests/specs/tlc/ConstraintIntSafe.tla"
 cfg = "ConstraintIntSafe"
+for_tlc = { spec = "results/kept-answers/specs/constraint-int/ConstraintIntForTlc.tla", cfg = "ConstraintIntForTlc" }
 
 [[case]]
 id = "ContinueKinds"

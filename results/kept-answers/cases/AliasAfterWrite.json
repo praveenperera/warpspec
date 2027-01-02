@@ -219,69 +219,15 @@
       }
     },
     "auto_recover": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 2,
-            "distinct": 2,
-            "depth": 2
-          },
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "count": "1",
-              "x": "0"
-            },
-            {
-              "count": "1",
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_recover": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 2,
-            "distinct": 2,
-            "depth": 2
-          },
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "count": "1",
-              "x": "0"
-            },
-            {
-              "count": "1",
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_continue": {
@@ -317,7 +263,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -346,7 +295,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",

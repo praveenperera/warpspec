@@ -129,7 +129,14 @@
           "exit": 12,
           "failure": {
             "invariant": "Few"
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     },
@@ -139,7 +146,14 @@
           "exit": 12,
           "failure": {
             "invariant": "Few"
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

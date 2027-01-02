@@ -57,33 +57,27 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 255,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [
-          {
-            "x": "0"
-          },
-          {
-            "x": "2"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
-    },
-    "simulate": {
       "walks": [
         {
           "exit": 11,
-          "failure": "deadlock"
+          "failure": "deadlock",
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 255,
@@ -91,7 +85,62 @@
             "error": {
               "invariant": null
             }
-          }
+          },
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -99,7 +148,24 @@
       "walks": [
         {
           "exit": 11,
-          "failure": "deadlock"
+          "failure": "deadlock",
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 255,
@@ -107,7 +173,12 @@
             "error": {
               "invariant": null
             }
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -235,7 +306,8 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -268,7 +340,8 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -277,53 +350,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {

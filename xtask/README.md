@@ -631,9 +631,9 @@ earlier pass to compare, it runs. `--always` makes it run, as for a release.
 | Result | Meaning |
 |---|---|
 | `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
-| `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
+| `WRONG` | The build answers, but not as TLC does, or shows a trace TLC refuses. The line names each part that differs |
 | `OPEN` | `--scope release` only: `open-losses.toml` has entries. The other scopes print how many they passed over |
-| `BROKEN` | The run ran out of time or memory, or wrote no readable report |
+| `BROKEN` | The run ran out of time or memory, wrote no readable report, or has a trace TLC could not replay |
 | `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit, or the case's row changed after the run. `STALE` also names an entry that no longer applies |
 | `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
 | `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
@@ -644,19 +644,25 @@ TLC decides what is right, so an answer that differs from TLC's fails even where
 same one. `results/kept-answers/differences.toml` lists the known differences, one entry for each
 case and part (`counts`, `depth`, `trace`, `prints`, `repeated-prints`, `registers` or
 `other-properties`), with the modes and a reason. An entry holds only while the part is what
-v0.4.0 gave, and fails once it is TLC's. None can name a wrong verdict. A release also needs
+v0.4.0 gave, and fails once it is TLC's. An entry for a `trace` also holds where TLC replayed the
+build's, and `shows`, the states of one trace, allows that trace alone. None can name a wrong verdict. A release also needs
 `documented`, a heading of `docs/tlc-compatibility.md`. Where TLC's answer is a
 bug listed in `docs/tlc-compatibility.md`, giving it fails. These rules cover what TLC does not
 decide:
 
+- The reference is what TLC's plain command line finds. It loads `_TLCTrace` and the modules that
+  extends, which changes what some cfg replacements name and the order of strings. `-tool`, whose
+  output the check reads, leaves it out unless `-generateSpecTE` is given too, so `capture` gives
+  both. `warpspec tlc -tool` is held to `-tool` alone.
+- Another cycle than TLC's is right where TLC replays it as a fair behavior that violates the
+  property. Where v0.4.0 showed TLC's own, a change to another one fails until it is listed.
 - The lines TLC prints again while it rebuilds a counterexample are compared as
   `repeated-prints`, apart from the search's own. A resumed search may print only the end of the
   sequence.
-- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with up
-  to sixteen seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
-  that draws values at random is treated the same in every search, as is `-dfid` where it finds
-  a failure, since TLC draws the order it deepens in. A row where v0.4.0 gave TLC's answer
-  under seed 0 keeps that one.
+- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals.
+- TLC draws its walks, and the order in which `-dfid` explores, at random. Where sixteen seeds
+  (four for a crossing) do not all give one answer, the row has `walks` in place of `answered`, as
+  the next section says. A model that draws values at random has them for every search.
 - TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
   support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
 - After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.
@@ -667,6 +673,33 @@ decide:
   `docs/cli.md` says. That difference alone is not a failure.
 - WarpSpec's integers have 64 bits by default, so TLC decides a model on which its 32-bit
   integers overflow only with `tlc_ints = true`. Without it, the previous release's answer counts.
+
+#### Answers that depend on the seed
+
+`walks` has one entry for each way the search ended: the exit code and the failure, and what else a
+build that ends so is held to. `null` means that TLC's own runs differ there, so nothing is compared.
+
+| Field | What is checked |
+|---|---|
+| `trace.only` | Eight runs or more showed this trace and no other, so the build must show it |
+| `trace: "replayed"` | TLC showed several traces, or ran too seldom to rule out another. TLC replays the build's: it must start in an initial state, take only steps of the model, stay within the constraints, and have the failure in its last state and in none before. A trace TLC refuses is `WRONG`, and one it could not replay is `BROKEN` |
+| `trace.unjudged` | TLC cannot replay a trace of its own here, and this says why. The trace is not checked |
+| `states` | The trace's length, for `-dfid` only. With one worker TLC explores everything up to a level before it goes one deeper, so it finds the failure at the least depth that has one |
+| `prints`, `trace_prints`, `registers` | What each run printed and the values of its registers |
+
+The judge is TLC itself (`xtask/src/verify/trace_validate`), not WarpSpec's own replay. `capture`
+writes `replayed` only after TLC accepted one of its own traces of that model. Each run of `check`
+first has TLC accept two right traces, one that ends in a false invariant and one that ends in an
+error in a temporal formula, and refuse six wrong ones: from no initial state, with a step that is
+not the model's, through a state the constraint leaves out, ending before the failure, going on
+after it, and ending in an error that TLC does not meet. In the other searches too, a trace that is not TLC's is replayed, and one that is
+no behavior of the model is `WRONG` whatever `differences.toml` says.
+
+TLC can also cut a `-dfid` trace short, or show a state of another path in it, when a failure is one
+step from an initial state that is not the first it explores. The length comes from the traces TLC
+can replay.
+
+`check` therefore needs Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar`.
 - `tests/specs/tier0/OneBig.tla` is no case. Each run builds a value of 2.5 million entries, so its
   24 modes take over 20 minutes. `tests/tier0.rs` checks its answer on the interpreter and `auto`,
   but not under forced `jit`, which v0.4.0 refused on models like it.

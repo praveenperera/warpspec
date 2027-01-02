@@ -113,7 +113,14 @@
       "walks": [
         {
           "exit": 11,
-          "failure": "deadlock"
+          "failure": "deadlock",
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 13,
@@ -121,7 +128,14 @@
             "properties": [
               "NoStep"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

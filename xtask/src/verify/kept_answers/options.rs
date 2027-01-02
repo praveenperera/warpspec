@@ -8,11 +8,13 @@ use std::process::Command;
 use color_eyre::eyre::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::answer::{self, Aspect, By, Limit, Run};
+use super::answer::{self, Answer, Aspect, By, Limit, Run, State};
 use super::differences::Differences;
 use super::judge::{Loss, same_verdict};
 use super::record::{Case, CaseId, Flags, Inputs, Mode, Search, Tlc, inputs_naming};
+use super::replay::Replay;
 use super::run::{TIMEOUT, hermetic, without_dir};
+use super::walks::{beside_lasso, beside_one, shows_another_lasso};
 use crate::util::{self, Waited};
 use crate::verify::release_record::Sha256Digest;
 use crate::verify::trace_validate::oracle::Oracle;
@@ -96,7 +98,7 @@ impl List {
         }
     }
 
-    fn case(&self) -> Case {
+    pub fn case(&self) -> Case {
         Case {
             id: self.id.clone(),
             spec: self.spec.clone(),
@@ -124,7 +126,7 @@ impl List {
         }
     }
 
-    fn search(&self) -> Search {
+    pub fn search(&self) -> Search {
         let has = |flag| {
             self.tlc_args()
                 .is_some_and(|args| args.iter().any(|a| a == flag))
@@ -164,12 +166,22 @@ impl List {
         inputs.write(dir.path())?;
         let [spec, cfg] = self.files()?;
         let mut flags = vec!["-tool".to_owned()];
+        if let Ask::Check { .. } = self.ask {
+            // `check` is held to TLC's plain command line, which loads `_TLCTrace`
+            flags.push("-generateSpecTE".to_owned());
+        }
         flags.extend_from_slice(args);
         flags.extend(["-config".to_owned(), cfg, spec]);
         answer::of_tool_run(oracle.run_in(dir.path(), &flags)?, self.search()).map(Some)
     }
 
-    pub fn run(&self, bin: &Path, inputs: &Inputs) -> Result<Ran> {
+    /// Runs the command line. `judge` lets TLC replay a trace, given its states
+    pub fn run(
+        &self,
+        bin: &Path,
+        inputs: &Inputs,
+        judge: impl Fn(&mut Answer, Vec<State>) -> Result<()>,
+    ) -> Result<Ran> {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
         let [spec, cfg] = self.files()?;
@@ -191,10 +203,21 @@ impl List {
             Waited::Done(out) => {
                 let [stdout, stderr] =
                     [&out.stdout, &out.stderr].map(|text| without_dir(text, dir.path()));
-                self.read(out.status.code(), &stdout, &stderr)
+                let mut run = self
+                    .read(out.status.code(), &stdout, &stderr)
                     .unwrap_or_else(|e| Run::NoReport {
                         detail: format!("{e:#}"),
-                    })
+                    });
+                if let Run::Answered { answer, .. } = &mut run {
+                    let states = match &self.ask {
+                        Ask::Check { .. } => answer::variables(&stdout)?,
+                        // its output has only what an ALIAS shows
+                        Ask::Tlc(_) if inputs.unaliased(&self.cfg).is_some() => Vec::new(),
+                        Ask::Tlc(_) => answer.trace.clone(),
+                    };
+                    judge(answer, states)?;
+                }
+                run
             }
         };
         let wrote = (self.args().iter())
@@ -228,7 +251,7 @@ impl List {
             Ask::Check { .. } => answer::of_report(exit, stdout, self.search()),
             Ask::Tlc(_) => match answer::of_tlc(exit, stdout, self.search())? {
                 Tlc::Answered(answer) => Ok(Run::Answered {
-                    answer,
+                    answer: Box::new(answer),
                     // TLC's output has no place for it
                     by: By::default(),
                 }),
@@ -264,12 +287,41 @@ impl Row {
         })
     }
 
+    /// Whether TLC should replay the trace of `got`, as the recorded answers do not show it
+    pub fn leaves_trace_open(&self, got: &Answer) -> bool {
+        let known = match (&self.tlc, &self.was.run) {
+            (Some(Tlc::Answered(known)), _) => known,
+            (_, Run::Answered { answer, .. }) => answer.as_ref(),
+            _ => return false,
+        };
+        known.trace != got.trace || known.back_to != got.back_to
+    }
+
+    /// TLC and the previous release ran once, so what either shows of a drawn search is one draw
+    fn not_tlcs(&self, tlc: &Tlc, got: &Answer) -> Option<Vec<Aspect>> {
+        match tlc {
+            Tlc::Answered(known) => {
+                let (search, mode) = (self.list.search(), self.list.mode());
+                let shown_before = match &self.was.run {
+                    Run::Answered { answer, .. } => known.shows_behavior_of(answer),
+                    Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. } => false,
+                };
+                Some(if shows_another_lasso(known, got) && !shown_before {
+                    beside_lasso(known, got, mode)
+                } else {
+                    beside_one(known, got, search, mode)
+                })
+            }
+            Tlc::Walks(_) | Tlc::NoAnswer { .. } | Tlc::NotCaptured(_) => {
+                tlc.differences(got, self.list.mode())
+            }
+        }
+    }
+
     /// The parts of a build's answer that are not TLC's, where both answered
     pub fn differences(&self, now: &Ran) -> Option<Vec<Aspect>> {
         match &now.run {
-            Run::Answered { answer, .. } => {
-                self.tlcs_answer()?.differences(answer, self.list.mode())
-            }
+            Run::Answered { answer, .. } => self.not_tlcs(self.tlcs_answer()?, answer),
             Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. } => None,
         }
     }
@@ -293,15 +345,18 @@ impl Row {
                     });
             }
             Run::Answered { answer: got, .. } => {
+                if let Replay::Illegal(why) = &got.replay {
+                    return Some(Loss::IllegalTrace(why.clone()));
+                }
                 let wrong = match (tlc, &self.was.run) {
-                    (Some(tlc), _) => tlc.differences(got, mode).map(Loss::NotTlcs),
-                    (None, Run::Answered { answer: was, .. }) => {
-                        Some(Loss::NotTheBaselines(was.differences(got, mode)))
-                    }
+                    (Some(tlc), _) => self.not_tlcs(tlc, got).map(Loss::NotTlcs),
+                    (None, Run::Answered { answer: was, .. }) => Some(Loss::NotTheBaselines(
+                        beside_one(was, got, self.list.search(), mode),
+                    )),
                     (None, Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. }) => None,
                 };
                 let before = match &self.was.run {
-                    Run::Answered { answer, .. } => Some(answer),
+                    Run::Answered { answer, .. } => Some(&**answer),
                     Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. } => None,
                 };
                 if let Some(Loss::NotTlcs(d) | Loss::NotTheBaselines(d)) = &wrong
@@ -320,7 +375,9 @@ impl Row {
     pub fn baseline_drift(&self, now: &Ran) -> Option<String> {
         let same = match (&self.was.run, &now.run) {
             (Run::Stopped { kind: a, .. }, Run::Stopped { kind: b, .. }) => a == b,
-            (Run::Answered { answer: a, .. }, Run::Answered { answer: b, .. }) => a == b,
+            (Run::Answered { answer: a, .. }, Run::Answered { answer: b, .. }) => {
+                a.as_run() == b.as_run()
+            }
             (was, now) => was == now,
         };
         (!same || self.was.wrote != now.wrote)

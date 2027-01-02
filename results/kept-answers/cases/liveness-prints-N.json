@@ -84,7 +84,12 @@
             "properties": [
               "Gone"
             ]
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -96,7 +101,12 @@
             "properties": [
               "Gone"
             ]
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -128,7 +138,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -161,7 +172,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -194,7 +206,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -227,7 +240,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -260,7 +274,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -293,7 +308,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -326,7 +342,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -359,7 +376,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

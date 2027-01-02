@@ -22,8 +22,10 @@ use super::record::{
     self, AskBaseline, Baseline, Case, CaseId, Engine, GpuOnly, Mode, Panel, PerMode, Record, Row,
     Scope, Search, Tlc, Was, Way, classify, sha256,
 };
+use super::replay::Replay;
 use super::reuse::{self, MustRun, Passed, Seconds};
 use super::run::{self, without_dir};
+use super::walks::{self, Ending};
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 use crate::verify::trace_validate::oracle::ToolRun;
@@ -74,14 +76,14 @@ fn engine_of(mode: Mode) -> Answering {
 
 fn gave(answer: serde_json::Value) -> Run {
     Run::Answered {
-        answer: parsed(answer),
+        answer: Box::new(parsed(answer)),
         by: by(Answering::Jit),
     }
 }
 
 fn was(answer: serde_json::Value) -> Was {
     Was::Answered {
-        answer: parsed(answer),
+        answer: Box::new(parsed(answer)),
         by: by(Answering::Jit),
     }
 }
@@ -161,7 +163,7 @@ fn kept(record: &Record) -> Evidence {
     let runs = (Mode::ALL.iter())
         .map(|&mode| {
             let run = Run::Answered {
-                answer: parsed(answer()),
+                answer: Box::new(parsed(answer())),
                 by: by(engine_of(mode)),
             };
             (mode, run)
@@ -322,7 +324,7 @@ fn a_compiled_answer_the_interpreter_gives_after_a_fallback_is_lost() {
         reason: "comparison of mixed value kinds".to_owned(),
     };
     let interpreted = |fallback: Option<Fallback>| Run::Answered {
-        answer: parsed(answer()),
+        answer: Box::new(parsed(answer())),
         by: By {
             engine: Some(Answering::Interp),
             fallback,
@@ -442,42 +444,341 @@ fn every_violated_property_must_be_named() {
     }
 }
 
-#[test]
-fn a_walk_is_held_to_its_verdict_only_where_the_seed_changes_the_answer() {
-    let of = |answer: serde_json::Value| Tlc::Answered(parsed(answer));
-    assert_eq!(
-        Tlc::of_walks(vec![of(answer()), of(answer())]),
-        of(answer())
-    );
+/// An answer of a seeded search, with `trace` as the values `x` takes
+fn walk(trace: &[i32]) -> Answer {
+    let states: Vec<_> = (trace.iter())
+        .map(|x| serde_json::json!({"x": x.to_string()}))
+        .collect();
+    let mut walk = answer();
+    walk["counts"] = serde_json::Value::Null;
+    walk["trace"] = states.into();
+    parsed(walk)
+}
 
-    let mut longer = answer();
-    longer["trace"] = serde_json::json!([{"x": "0"}, {"x": "0"}, {"x": "1"}]);
+/// The record of answers whose own traces TLC replays
+fn seeded(answers: &[Answer], search: Search) -> Vec<Ending> {
+    Ending::each(answers, search, |_| Ok::<_, ()>(Replay::Legal)).unwrap()
+}
+
+/// What `judge` says where `mode` gave `got` and TLC's runs ended in `endings`
+fn judged_against(endings: &[Ending], mode: Mode, got: &Answer) -> Vec<Loss> {
     let mut record = record();
-    case(&mut record).tlc.simulate = Tlc::of_walks(vec![of(answer()), of(longer)]);
-    let simulated = |change: fn(&mut serde_json::Value)| {
-        let mut got = answer();
-        change(&mut got);
-        let run = gave(got);
-        judged(&record, &kept_but(&record, Mode::JitSimulate, run))
+    let tlc = &mut case(&mut record).tlc;
+    let of = match mode.search() {
+        Search::Breadth => &mut tlc.breadth,
+        Search::Continue => &mut tlc.r#continue,
+        Search::Deepening => &mut tlc.deepening,
+        Search::Simulate => &mut tlc.simulate,
+        Search::Generate => &mut tlc.generate,
     };
-    assert_eq!(simulated(|got| got["trace"] = serde_json::json!([])), []);
-    let wrong = |aspects| {
+    *of = Tlc::Walks(endings.to_vec());
+    let run = Run::Answered {
+        answer: Box::new(got.clone()),
+        by: by(Answering::Jit),
+    };
+    let mut evidence = kept(&record);
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    for other in (Mode::ALL.iter()).filter(|other| other.search() == mode.search()) {
+        runs.insert(*other, run.clone());
+    }
+    let failures = judged(&record, &evidence).into_iter();
+    failures
+        .filter_map(|failure| match failure {
+            Failure::Mode { mode: of, why, .. } if of == mode => Some(why),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_trace_tlc_draws_at_random_must_be_replayed() {
+    let endings = seeded(&[walk(&[0, 1]), walk(&[0, 0, 1])], Search::Simulate);
+    let with = |trace: &[i32], replay| {
+        let got = Answer {
+            replay,
+            ..walk(trace)
+        };
+        judged_against(&endings, Mode::JitSimulate, &got)
+    };
+    assert_eq!(with(&[0, 0, 0, 1], Replay::Legal), []);
+    let why = "state 2 is no successor";
+    assert_eq!(
+        with(&[0, 2], Replay::Illegal(why.to_owned())),
+        [Loss::IllegalTrace(why.to_owned())]
+    );
+    let why = "Java ended";
+    assert_eq!(
+        with(&[0, 1], Replay::Unknown(why.to_owned())),
+        [Loss::UnjudgedTrace(why.to_owned())]
+    );
+    assert_eq!(
+        with(&[0, 1], Replay::NotAsked),
+        [Loss::UnjudgedTrace("not replayed".to_owned())]
+    );
+    assert_eq!(
+        with(&[], Replay::NotAsked),
+        [Loss::NotTlcs(vec![Aspect::Part(Part::Trace)])]
+    );
+}
+
+#[test]
+fn an_illegal_trace_is_a_wrong_answer_where_tlc_shows_one_trace_too() {
+    let mut got = answer();
+    got["trace"] = serde_json::json!([{"x": "0"}, {"x": "2"}]);
+    got["replay"] = serde_json::json!({"illegal": "no step"});
+    let record = record();
+    assert_eq!(
+        judged(&record, &kept_but(&record, Mode::Jit, gave(got))),
         [Failure::Mode {
             case: id("Case"),
-            mode: Mode::JitSimulate,
-            why: Loss::NotTlcs(aspects),
+            mode: Mode::Jit,
+            why: Loss::IllegalTrace("no step".to_owned()),
         }]
+    );
+}
+
+#[test]
+fn a_deepening_search_finds_the_failure_at_tlcs_depth() {
+    let endings = seeded(&[walk(&[0, 1, 3]), walk(&[0, 2, 3])], Search::Deepening);
+    let with = |trace: &[i32]| {
+        let got = Answer {
+            replay: Replay::Legal,
+            ..walk(trace)
+        };
+        judged_against(&endings, Mode::JitDfid, &got)
     };
+    assert_eq!(with(&[0, 2, 3]), []);
     assert_eq!(
-        simulated(|got| got["failure"] = serde_json::json!({"invariant": "Other"})),
-        wrong(vec![Aspect::Failure])
+        with(&[0, 1, 2, 3]),
+        [Loss::NotTlcs(vec![Aspect::Part(Part::Trace)])]
+    );
+}
+
+#[test]
+fn a_deepening_search_has_the_length_of_the_traces_tlc_can_replay() {
+    let runs = [walk(&[0]), walk(&[0, 1]), walk(&[0, 2])];
+    let legal = |at: usize| {
+        Ok::<_, ()>(if runs[at].trace.len() == 1 {
+            Replay::Illegal("cut short".to_owned())
+        } else {
+            Replay::Legal
+        })
+    };
+    let [ending] = Ending::each(&runs, Search::Deepening, legal)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        (ending.trace, ending.states),
+        (walks::Trace::Replayed, Some(2))
+    );
+}
+
+#[test]
+fn what_every_seed_shows_is_held_to_in_full() {
+    let run = |seed: usize| Answer {
+        prints: vec!["\"same\"".to_owned()],
+        trace_prints: Vec::new(),
+        registers: vec![answer::Register {
+            index: 1,
+            value: seed.to_string(),
+        }],
+        ..walk(&[7])
+    };
+    let runs: Vec<_> = (0..8).map(run).collect();
+    let endings = seeded(&runs, Search::Deepening);
+    assert_eq!(
+        endings,
+        [Ending {
+            exit: runs[0].exit,
+            failure: runs[0].failure.clone(),
+            trace: walks::Trace::Only {
+                states: runs[0].trace.clone(),
+                back_to: None,
+            },
+            states: Some(1),
+            prints: Some(runs[0].prints.clone()),
+            trace_prints: Some(Vec::new()),
+            registers: None,
+        }]
+    );
+    let with = |got: Answer| judged_against(&endings, Mode::JitDfid, &got);
+    assert_eq!(with(run(99)), []);
+    assert_eq!(
+        with(Answer {
+            replay: Replay::Legal,
+            trace: walk(&[8]).trace,
+            ..run(0)
+        }),
+        [Loss::NotTlcs(vec![Aspect::Part(Part::Trace)])]
     );
     assert_eq!(
-        simulated(|got| {
-            got["exit"] = 0.into();
-            got["failure"] = serde_json::Value::Null;
+        with(Answer {
+            prints: vec!["\"other\"".to_owned()],
+            ..run(0)
         }),
-        wrong(vec![Aspect::Exit, Aspect::Failure])
+        [Loss::NotTlcs(vec![Aspect::Part(Part::Prints)])]
+    );
+}
+
+#[test]
+fn few_runs_that_agree_do_not_make_their_trace_the_only_one() {
+    let runs = vec![walk(&[0, 1]); 4];
+    assert!(Ending::needs_more(&runs));
+    assert_eq!(
+        seeded(&runs, Search::Simulate)[0].trace,
+        walks::Trace::Replayed
+    );
+    let refused = |replay: Replay| {
+        Ending::each(&runs, Search::Simulate, |_| Ok::<_, ()>(replay.clone())).unwrap()[0]
+            .trace
+            .clone()
+    };
+    assert_eq!(
+        refused(Replay::Unknown("no Java".to_owned())),
+        walks::Trace::Unjudged("no Java".to_owned())
+    );
+    assert_eq!(
+        refused(Replay::Illegal("no step".to_owned())),
+        walks::Trace::Unjudged("TLC refuses its own trace: no step".to_owned())
+    );
+}
+
+#[test]
+fn one_run_of_a_drawn_search_allows_another_legal_trace_and_no_illegal_one() {
+    let known = walk(&[0, 1]);
+    let with = |trace: &[i32], replay, search| {
+        let got = Answer {
+            replay,
+            ..walk(trace)
+        };
+        walks::beside_one(&known, &got, search, Mode::AutoCold)
+    };
+    let trace = Aspect::Part(Part::Trace);
+    assert_eq!(with(&[0, 0, 1], Replay::Legal, Search::Simulate), []);
+    assert_eq!(with(&[0, 2], Replay::Legal, Search::Deepening), []);
+    assert_eq!(with(&[0, 0, 1], Replay::Legal, Search::Deepening), [trace]);
+    assert_eq!(
+        with(
+            &[0, 0, 1],
+            Replay::Unknown("no Java".to_owned()),
+            Search::Simulate
+        ),
+        [trace]
+    );
+    assert_eq!(
+        with(
+            &[0, 5],
+            Replay::Illegal("no step".to_owned()),
+            Search::Simulate
+        ),
+        [trace, Aspect::IllegalTrace]
+    );
+    assert_eq!(with(&[0, 2], Replay::Legal, Search::Breadth), [trace]);
+}
+
+#[test]
+fn another_fair_cycle_is_right_unless_the_baseline_showed_tlcs() {
+    let lasso = |states: &[i32], back_to: usize, replay: Replay, prints: &[&str]| {
+        let states: Vec<_> = (states.iter())
+            .map(|x| serde_json::json!({"x": x.to_string()}))
+            .collect();
+        let mut lasso = answer();
+        lasso["exit"] = 13.into();
+        lasso["failure"] = serde_json::json!({"properties": ["Live"]});
+        lasso["trace"] = states.into();
+        lasso["back_to"] = back_to.into();
+        lasso["prints"] = prints.into();
+        Answer {
+            replay,
+            ..parsed(lasso)
+        }
+    };
+    let tlcs = lasso(&[0, 1], 2, Replay::NotAsked, &["searched"]);
+    let with = |before: Was, got: &Answer| {
+        let mut record = record();
+        let row = case(&mut record);
+        row.tlc.breadth = Tlc::Answered(tlcs.clone());
+        row.was = PerMode::try_from_fn(|_| Ok::<_, ()>(before.clone())).unwrap();
+        let run = Run::Answered {
+            answer: Box::new(got.clone()),
+            by: by(Answering::Interp),
+        };
+        let mut evidence = kept(&record);
+        (evidence.runs.get_mut(&id("Case")).unwrap()).insert(Mode::Interp, run);
+        let failures = judged(&record, &evidence).into_iter();
+        failures
+            .filter_map(|failure| match failure {
+                Failure::Mode { mode, why, .. } if mode == Mode::Interp => Some(why),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let answered = |answer: &Answer| Was::Answered {
+        answer: Box::new(answer.clone()),
+        by: by(Answering::Interp),
+    };
+    let other = lasso(&[0, 2], 2, Replay::NotAsked, &["searched"]);
+    let rebuilt = lasso(&[0, 3, 1], 3, Replay::Legal, &["searched", "rebuilt"]);
+    let trace = Aspect::Part(Part::Trace);
+    let repeated = Aspect::Part(Part::RepeatedPrints);
+    assert_eq!(with(answered(&other), &rebuilt), []);
+    assert_eq!(
+        with(Was::MatchedTlc(by(Answering::Interp)), &rebuilt),
+        [Loss::NotTlcs(vec![trace, repeated])]
+    );
+    assert_eq!(
+        with(answered(&tlcs), &rebuilt),
+        [Loss::NotTlcs(vec![trace, repeated])]
+    );
+    let lost_a_print = lasso(&[0, 3, 1], 3, Replay::Legal, &["rebuilt"]);
+    assert_eq!(
+        with(answered(&other), &lost_a_print),
+        [Loss::NotTlcs(vec![Aspect::Part(Part::Prints)])]
+    );
+    let refused = lasso(
+        &[0, 3],
+        2,
+        Replay::Illegal("unfair".to_owned()),
+        &["searched"],
+    );
+    assert_eq!(
+        with(answered(&other), &refused),
+        [Loss::IllegalTrace("unfair".to_owned())]
+    );
+    let unjudged = lasso(
+        &[0, 3],
+        2,
+        Replay::Unknown("no Java".to_owned()),
+        &["searched"],
+    );
+    assert_eq!(
+        with(answered(&other), &unjudged),
+        [Loss::NotTlcs(vec![trace])]
+    );
+}
+
+#[test]
+fn a_walk_ends_in_one_of_tlcs_verdicts() {
+    let endings = seeded(&[walk(&[0, 1]), walk(&[0, 0, 1])], Search::Simulate);
+    let with = |change: fn(&mut Answer)| {
+        let mut got = walk(&[0, 1]);
+        got.replay = Replay::Legal;
+        change(&mut got);
+        judged_against(&endings, Mode::JitSimulate, &got)
+    };
+    assert_eq!(
+        with(|got| got.failure = Some(answer::Failure::Invariant("Other".to_owned()))),
+        [Loss::NotTlcs(vec![Aspect::Failure])]
+    );
+    assert_eq!(
+        with(|got| {
+            let mut passed = answer();
+            passed["exit"] = 0.into();
+            passed["failure"] = serde_json::Value::Null;
+            *got = parsed(passed);
+        }),
+        [Loss::NotTlcs(vec![Aspect::Exit, Aspect::Failure])]
     );
 }
 
@@ -1090,6 +1391,56 @@ fn a_difference_from_tlc_passes_only_while_it_is_listed_and_unchanged() {
 }
 
 #[test]
+fn a_listed_trace_is_one_that_tlc_replayed_or_the_entry_shows() {
+    let listing = |shows: &str| {
+        let text = format!(
+            "[[difference]]\ncase = \"Case\"\npart = \"trace\"\nmodes = [\"jit\"]\n\
+             reason = \"TLC shows the first state only\"\n{shows}"
+        );
+        Differences::parse(&text, "## Totals\n").unwrap()
+    };
+    let with = |replay: Replay, differences: &Differences| {
+        let record = record();
+        let got = Answer {
+            replay,
+            trace: walk(&[0, 0, 1]).trace,
+            ..parsed(answer())
+        };
+        let run = Run::Answered {
+            answer: Box::new(got),
+            by: by(Answering::Jit),
+        };
+        let evidence = kept_but(&record, Mode::Jit, run);
+        let reviewed = Reviewed {
+            stops: &[],
+            differences,
+            open: &OpenLosses::default(),
+        };
+        let digest = record.digests().unwrap();
+        let scope = (Scope::Engines, Shards::ALL);
+        let judged = judge(&record, &digest, scope, &commit('a'), &evidence, reviewed);
+        judged.failures
+    };
+    let wrong = jit(Loss::NotTlcs(vec![Aspect::Part(Part::Trace)]));
+    let unknown = || Replay::Unknown("no Java".to_owned());
+    assert_eq!(with(Replay::Legal, &Differences::default()), wrong);
+    assert_eq!(with(Replay::Legal, &listing("")), []);
+    assert_eq!(with(unknown(), &listing("")), wrong);
+    let states = |last: i32| {
+        let states = walk(&[0, 0, last]).trace.into_iter().map(|state| {
+            let fields = state
+                .iter()
+                .map(|(name, value)| format!("{name} = {value:?}"));
+            format!("{{ {} }}", fields.collect::<Vec<_>>().join(", "))
+        });
+        format!("shows = [{}]", states.collect::<Vec<_>>().join(", "))
+    };
+    assert_eq!(with(unknown(), &listing(&states(1))), []);
+    assert_eq!(with(unknown(), &listing(&states(2))), wrong);
+    assert_eq!(with(Replay::Legal, &listing(&states(2))), wrong);
+}
+
+#[test]
 fn a_listed_difference_that_is_gone_fails_in_the_modes_that_ran() {
     let gone = differing(("/counts/generated", 8, 7), &listing(""), Scope::Engines);
     assert_eq!(
@@ -1161,6 +1512,13 @@ fn the_list_has_one_reasoned_entry_for_a_part_and_none_for_a_verdict() {
     ] {
         assert_eq!(parse("counts", modes, rest).0.unwrap_err().to_string(), why);
     }
+    assert_eq!(
+        parse("counts", "\"jit\"", "reason = \"why\"\nshows = []")
+            .0
+            .unwrap_err()
+            .to_string(),
+        "Case counts: only a trace has states to show"
+    );
     let unknown = listing("").check(|case| *case == id("Other")).unwrap_err();
     assert_eq!(
         unknown.to_string(),
@@ -1290,7 +1648,7 @@ fn an_error_on_an_initial_state_is_no_violation_of_what_tlc_names_after_it() {
     );
     for (error, trace) in [
         (message(2102, 1, asked), serde_json::json!([{"x": "0"}])),
-        (quoted, serde_json::json!([])),
+        (quoted, serde_json::json!([{"x": "1"}])),
     ] {
         let output = started() + &error + &violated;
         let Tlc::Answered(read) = of_tlc(255, &output, Search::Breadth).unwrap() else {
@@ -1337,7 +1695,11 @@ fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invarian
         changed["failure"] = serde_json::json!({"invariant": "Inv"});
         serde_json::from_value::<Answer>(changed).unwrap()
     };
-    let tlc = Tlc::Walks(vec![with(0).verdict()]);
+    let tlc = Tlc::Walks(seeded(&[with(0)], Search::Continue));
+    let with = |exit| Answer {
+        replay: Replay::Legal,
+        ..with(exit)
+    };
     assert_eq!(
         tlc.differences(&with(12), Mode::JitContinue),
         Some(Vec::new())
@@ -1391,7 +1753,8 @@ fn a_resumed_search_finds_no_file_its_first_start_wrote() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let inputs = record::inputs(root, &case).unwrap();
     let warpspec = run::Warpspec { bin };
-    warpspec.run(&case, &inputs, Mode::JitRecover).unwrap();
+    let judge = |_: &mut Answer, _| Ok(());
+    (warpspec.run(&case, &inputs, Mode::JitRecover, judge)).unwrap();
     let names = std::fs::read_to_string(&seen).unwrap();
     let models: Vec<_> = inputs.digests().into_keys().collect();
     let expected = [&["cache".to_owned()][..], &models, &["saved".to_owned()]].concat();
@@ -1677,6 +2040,28 @@ fn a_null_dereference_in_tlc_is_no_error_of_the_model() {
 }
 
 #[test]
+fn a_false_postcondition_does_not_hide_the_error_that_ended_the_walks() {
+    let output = started()
+        + &message(
+            2113,
+            1,
+            "Evaluating action property Rises failed.\nAttempted to access index 3 of tuple",
+        )
+        + &message(
+            2404,
+            1,
+            "Postcondition Done at line 1, col 1 to line 1, col 2 of module M is false.",
+        );
+    let Tlc::Answered(answer) = of_tlc(13, &output, Search::Simulate).unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(
+        answer.failure,
+        Some(answer::Failure::Error { invariant: None })
+    );
+}
+
+#[test]
 fn both_tools_name_a_failed_postcondition_alike() {
     for (text, kind, want) in [
         (
@@ -1712,7 +2097,7 @@ fn both_tools_name_a_failed_postcondition_alike() {
         else {
             panic!("no answer")
         };
-        assert_eq!(answer, tlc);
+        assert_eq!(*answer, tlc);
         assert_eq!(answer.verdict().failure, Some(want));
     }
 }

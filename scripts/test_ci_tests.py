@@ -1836,14 +1836,14 @@ class KeptSinceRelease(unittest.TestCase):
 
     def test_nightly_and_release_run_each_check(self):
         ci.validate_kept(self.workflows)
-        for name in ("nightly-soundness", "release"):
+        for name, scope, weaker_scope in (("nightly-soundness", "full", "engines"), ("release", "release", "full")):
             source = self.workflows[f"{name}.yml"]
             for job in ci.KEPT_JOBS:
                 message = f"{name}.yml needs a job {job} that can fail"
                 self.rejected(ci.validate_kept, message, **{name: source.replace(f"\n  {job}:\n", "\n  other:\n")})
                 self.rejected(ci.validate_kept, message, **{
                     name: source.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n")})
-            for command, weaker in [("check --release", "list"), ("      scope: full", "      scope: engines"),
+            for command, weaker in [("check --release", "list"), (f"      scope: {scope}", f"      scope: {weaker_scope}"),
                                     ('history --base "$base"', "history --help")]:
                 self.assertIn(command, source)
                 self.rejected(ci.validate_kept, f"{name}.yml needs a job", **{name: source.replace(command, weaker)})

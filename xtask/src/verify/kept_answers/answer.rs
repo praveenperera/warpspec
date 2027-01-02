@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::record::{Mode, Search, Tlc, Way};
+use super::replay::Replay;
 use crate::tlc_cache::is_verdict_exit_code;
 use crate::verify::release_record::Version;
 use crate::verify::release_record::collect::ReportVersion;
@@ -22,7 +23,7 @@ use crate::verify::traces::canon_tla;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Answer {
-    exit: VerdictExit,
+    pub exit: VerdictExit,
     /// None where the tool reports no totals, or a search of no state
     pub counts: Option<Counts>,
     /// None for a pass
@@ -37,6 +38,9 @@ pub(super) struct Answer {
     pub trace_prints: Vec<String>,
     /// The register values the model printed as `<<"register", i, v>>`, in order
     pub registers: Vec<Register>,
+    /// What TLC says of `trace`, where it showed another or one of several
+    #[serde(default, skip_serializing_if = "Replay::is_not_asked")]
+    pub replay: Replay,
 }
 
 pub(super) type State = BTreeMap<String, String>;
@@ -120,7 +124,7 @@ impl fmt::Display for Failure {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Register {
     pub index: u32,
@@ -166,6 +170,10 @@ impl Verdict {
 pub(super) enum Aspect {
     Exit,
     Failure,
+    /// The trace is none of the model's, or does not end in the failure
+    IllegalTrace,
+    /// Any legal trace is right, and TLC did not replay this one
+    UnjudgedTrace,
     /// The verdict is the same
     Part(Part),
 }
@@ -175,6 +183,8 @@ impl fmt::Display for Aspect {
         match self {
             Self::Exit => f.write_str("exit"),
             Self::Failure => f.write_str("failure"),
+            Self::IllegalTrace => f.write_str("illegal trace"),
+            Self::UnjudgedTrace => f.write_str("unjudged trace"),
             Self::Part(part) => part.fmt(f),
         }
     }
@@ -252,7 +262,7 @@ impl By {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Run {
-    Answered { answer: Answer, by: By },
+    Answered { answer: Box<Answer>, by: By },
     Stopped { kind: String, message: String },
     CutOff(Limit),
     NoReport { detail: String },
@@ -293,6 +303,14 @@ impl fmt::Display for Answer {
 }
 
 impl Answer {
+    /// What the tool gave, without what TLC said of it
+    pub fn as_run(&self) -> Self {
+        Self {
+            replay: Replay::NotAsked,
+            ..self.clone()
+        }
+    }
+
     pub fn verdict(&self) -> Verdict {
         Verdict {
             exit: self.exit,
@@ -302,13 +320,8 @@ impl Answer {
 
     /// The parts of `got` that are not this answer's in `mode`
     pub fn differences(&self, got: &Self, mode: Mode) -> Vec<Aspect> {
-        let resumed = mode.way() == Way::Recover;
-        let registers = if resumed {
-            // a resumed search evaluates, and so prints, only what is left
-            self.registers.ends_with(&got.registers)
-        } else {
-            self.registers == got.registers
-        };
+        let way = mode.way();
+        let registers = shown_as(&self.registers, &got.registers, way);
         let (states, depth) = match (&self.counts, &got.counts) {
             (None, _) => (true, true),
             (Some(_), None) => (false, true),
@@ -323,11 +336,8 @@ impl Answer {
             self.failure_difference(got),
             same(states, Aspect::Part(Part::Counts)),
             same(depth, Aspect::Part(Part::Depth)),
-            same(
-                self.shows_trace(&got.trace) && self.back_to == got.back_to,
-                Aspect::Part(Part::Trace),
-            ),
-            self.print_difference(got, resumed),
+            same(self.shows_behavior_of(got), Aspect::Part(Part::Trace)),
+            self.print_difference(got, way),
             same(registers, Aspect::Part(Part::Registers)),
         ]
         .into_iter()
@@ -337,9 +347,14 @@ impl Answer {
 
     /// Whether `got` is this trace. An `ALIAS` with a `_format` prints a state as text without its
     /// variables, which a report still names
-    fn shows_trace(&self, got: &[State]) -> bool {
+    pub fn shows_trace(&self, got: &[State]) -> bool {
         self.trace.len() == got.len()
             && (self.trace.iter().zip(got)).all(|(want, got)| want.is_empty() || want == got)
+    }
+
+    /// Whether `got` has this trace and loops back to the same state
+    pub fn shows_behavior_of(&self, got: &Self) -> bool {
+        self.shows_trace(&got.trace) && self.back_to == got.back_to
     }
 
     fn failure_difference(&self, got: &Self) -> Option<Aspect> {
@@ -358,10 +373,10 @@ impl Answer {
         }
     }
 
-    fn print_difference(&self, got: &Self, resumed: bool) -> Option<Aspect> {
+    fn print_difference(&self, got: &Self, way: Way) -> Option<Aspect> {
         // a report lists both in one sequence
         let (want, got) = (self.all_prints(), got.all_prints());
-        if want == got || resumed && want.ends_with(&got) {
+        if shown_as(&want, &got, way) {
             return None;
         }
         let searched: Vec<_> = self.prints.iter().collect();
@@ -375,6 +390,32 @@ impl Answer {
 
     fn all_prints(&self) -> Vec<&String> {
         self.prints.iter().chain(&self.trace_prints).collect()
+    }
+}
+
+/// Whether a search run this `way` shows TLC's lines `want` by showing `got`
+fn shown_as<T: Clone + Ord>(want: &[T], got: &[T], way: Way) -> bool {
+    match way {
+        // a resumed search evaluates, and so prints, only what is left
+        Way::Recover => want.ends_with(got),
+        // TLC draws the order it deepens in
+        Way::Dfid => {
+            let sorted = |lines: &[T]| {
+                let mut lines = lines.to_vec();
+                lines.sort();
+                lines
+            };
+            sorted(want) == sorted(got)
+        }
+        Way::Plain
+        | Way::Table
+        | Way::Fp128
+        | Way::Compact
+        | Way::Spill
+        | Way::Checkpoint
+        | Way::Continue
+        | Way::Simulate
+        | Way::Generate => want == got,
     }
 }
 
@@ -404,6 +445,7 @@ static FAILED: LazyLock<Regex> = LazyLock::new(|| {
         | (?P<plural>Temporal\sproperties)(?:\s(?P<many>.+))?\swere\sviolated
         | (?P<dead>Deadlock\sreached)
         | Evaluating\sinvariant\s(?P<e>.+?)\sfailed
+        | (?P<step>Evaluating\saction\sproperty)\s.+?\sfailed
         | (?:Evaluating\spostcondition|Postcondition)\s(?P<post>\S+)\sat\s
         | The\s_POSSIBLE\spredicate\s(?P<possible>\S+)\sat\s )",
     )
@@ -503,18 +545,18 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
             _ => {}
         }
     }
+    // the error's own state comes before one that TLC names as violating after the error
     if trace.is_empty()
-        && !matches!(failure, Some(Failure::Error { .. }))
+        && let Some((_, state)) = error.and_then(|m| m.text.split_once(AT_INITIAL_STATE))
+    {
+        trace.push(assignments(state));
+    }
+    if trace.is_empty()
         && let Some(alone) = reported
             .iter()
             .find(|m| m.severity == 1 && initial_failure(m))
     {
         let (_, state) = alone.text.split_once('\n').unwrap_or_default();
-        trace.push(assignments(state));
-    }
-    if trace.is_empty()
-        && let Some((_, state)) = error.and_then(|m| m.text.split_once(AT_INITIAL_STATE))
-    {
         trace.push(assignments(state));
     }
     let searched = first_error.map_or(output.printed.len(), |first| first.printed_before);
@@ -536,6 +578,7 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
         prints,
         trace_prints,
         registers,
+        replay: Replay::NotAsked,
     }))
 }
 
@@ -628,6 +671,7 @@ fn named_failure(text: &str) -> Option<Failure> {
                 invariant: Some(invariant),
             })
         })
+        .or_else(|| name("step").map(|_| Failure::Error { invariant: None }))
 }
 
 /// The names in TLC's `A, B and C`
@@ -757,9 +801,13 @@ pub(super) fn of_report(exit: i32, stdout: &str, search: Search) -> Result<Run> 
         prints,
         trace_prints: Vec::new(),
         registers,
+        replay: Replay::NotAsked,
     };
     let by = report_engine(&report)?;
-    Ok(Run::Answered { answer, by })
+    Ok(Run::Answered {
+        answer: Box::new(answer),
+        by,
+    })
 }
 
 /// Everything the run printed, in order
@@ -808,13 +856,35 @@ fn report_counts(report: &Value) -> Result<Option<Counts>> {
     .of_states())
 }
 
+/// The values of the variables in each state of the report's trace, which an `ALIAS` shows others of
+pub(super) fn variables(stdout: &str) -> Result<Vec<State>> {
+    let line = stdout.lines().next_back().unwrap_or_default();
+    let report = serde_json::from_str(line).wrap_err("no JSON report")?;
+    let (states, _) = trace_of(&report, |step| {
+        let unaliased = &step["unaliased"]["tla"];
+        if unaliased.is_null() {
+            &step["tla"]
+        } else {
+            unaliased
+        }
+    })?;
+    Ok(states)
+}
+
 fn report_trace(report: &Value) -> Result<(Vec<State>, Option<usize>)> {
+    trace_of(report, |step| &step["tla"])
+}
+
+fn trace_of(
+    report: &Value,
+    values: impl Fn(&Value) -> &Value,
+) -> Result<(Vec<State>, Option<usize>)> {
     let states = |list: &Value| -> Result<Vec<State>> {
         list.as_array()
             .into_iter()
             .flatten()
             .map(|step| {
-                step["tla"]
+                values(step)
                     .as_object()
                     .ok_or_else(|| eyre!("a trace state has no values"))?
                     .iter()

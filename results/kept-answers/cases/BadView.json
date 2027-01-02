@@ -118,7 +118,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -149,7 +152,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -180,7 +186,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -211,7 +220,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -242,7 +254,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -273,7 +288,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -304,7 +322,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -359,7 +380,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -390,7 +414,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -421,7 +448,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -452,7 +482,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "VIEW evaluation failed in state 2 (Constraint)"
+          }
         },
         "by": {
           "engine": "jit",

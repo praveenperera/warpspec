@@ -18,10 +18,12 @@ mod matrix;
 mod open_losses;
 mod options;
 mod record;
+mod replay;
 mod reuse;
 mod run;
 #[cfg(test)]
 mod tests;
+mod walks;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -46,6 +48,7 @@ use self::record::{
     Baseline, Case, CaseId, DIR, Digests, GpuCases, Mode, NotAsked, Panel, PerMode, Record, Row,
     Scope,
 };
+use self::replay::{Judge, Replays};
 use self::reuse::{MustRun, Passed, Seconds};
 use self::run::{AskGpu, TIMEOUT, Warpspec};
 use crate::util;
@@ -325,17 +328,28 @@ fn gpu_said(
     })
 }
 
+fn judge(root: &Path) -> Result<Judge> {
+    let oracle = Oracle::in_tools(&tools_dir(root, None)?, TIMEOUT).map_err(Report::msg)?;
+    Judge::proved(oracle)
+}
+
 fn option_runs(
     root: &Path,
     record: &Record,
     args: &RunArgs,
     bin: &Path,
 ) -> Result<BTreeMap<CaseId, Ran>> {
+    let judge = judge(root)?;
     let rows: Vec<_> = args.shard().of_options(record).collect();
     pool(args.jobs)?.install(|| {
         rows.par_iter()
             .map(|(id, row)| {
-                let ran = row.list.run(bin, &row.list.inputs(root)?)?;
+                let inputs = row.list.inputs(root)?;
+                let case = row.list.case();
+                let replays = Replays::new(&judge, &case, &inputs)?;
+                let ran = row.list.run(bin, &inputs, |answer, states| {
+                    replays.judge_list(row, answer, states)
+                })?;
                 Ok(((*id).clone(), ran))
             })
             .collect()
@@ -360,14 +374,21 @@ fn runs_in(
     wanted: impl Fn(&CaseId, Mode) -> bool + Sync,
 ) -> Result<BTreeMap<CaseId, Runs>> {
     let warpspec = Warpspec { bin };
+    let judge = judge(root)?;
     let rows: Vec<_> = args.shard().of(record).collect();
     pool(args.jobs)?.install(|| {
         rows.par_iter()
             .map(|row| {
                 let inputs = record::inputs(root, &row.case)?;
+                let replays = Replays::new(&judge, &row.case, &inputs)?;
                 let runs = (row.modes(args.scope))
                     .filter(|&mode| wanted(&row.case.id, mode))
-                    .map(|mode| Ok((mode, warpspec.run(&row.case, &inputs, mode)?)))
+                    .map(|mode| {
+                        let run = warpspec.run(&row.case, &inputs, mode, |answer, states| {
+                            replays.judge(&row.tlc, mode, answer, states)
+                        })?;
+                        Ok((mode, run))
+                    })
                     .collect::<Result<_>>()?;
                 Ok((row.case.id.clone(), runs))
             })
@@ -910,18 +931,22 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
     let warpspec = Warpspec {
         bin: release(&panel.baseline, work.path())?,
     };
-    let oracle = Oracle::in_tools(&tools_dir(root, None)?, TIMEOUT).map_err(Report::msg)?;
+    let judge = judge(root)?;
+    let oracle = judge.oracle();
     let case = |case: &Case| -> Result<()> {
         let inputs = record::inputs(root, case)?;
         if let Some(wanted) = matrix().outcome(&case.id) {
-            let ended = run::ended(&oracle, case, &inputs)?;
+            let ended = run::ended(oracle, case, &inputs)?;
             if ended != Some(wanted) {
                 return cross(Crossed::Dropped(case.id.clone(), ended));
             }
         }
-        let tlc = run::tlc(&oracle, case, &inputs)?;
+        let tlc = run::tlc(&judge, case, &inputs)?;
+        let replays = Replays::new(&judge, case, &inputs)?;
         let was = PerMode::try_from_fn(|mode| {
-            let run = warpspec.run(case, &inputs, mode)?;
+            let run = warpspec.run(case, &inputs, mode, |answer, states| {
+                replays.judge(&tlc, mode, answer, states)
+            })?;
             record::classify(tlc.get(mode.search()), mode, run)
         })?;
         let row = Row {
@@ -943,9 +968,9 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             list: list.clone(),
             tlc_revision: panel.tlc.clone(),
             inputs: inputs.digests(),
-            tlc: list.tlc(&oracle, &inputs)?,
+            tlc: list.tlc(oracle, &inputs)?,
             baseline: panel.baseline.version.clone(),
-            was: list.run(&warpspec.bin, &inputs)?,
+            was: list.run(&warpspec.bin, &inputs, |_, _| Ok(()))?,
         };
         row.check(list, &panel.tlc, &panel.baseline.version)?;
         if matrix().has(&list.id) {

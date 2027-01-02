@@ -86,7 +86,12 @@
           "exit": 12,
           "failure": {
             "invariant": "Small"
-          }
+          },
+          "trace": "replayed",
+          "states": 4,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -96,7 +101,12 @@
           "exit": 12,
           "failure": {
             "invariant": "Small"
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -106,7 +116,12 @@
           "exit": 12,
           "failure": {
             "invariant": "Small"
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

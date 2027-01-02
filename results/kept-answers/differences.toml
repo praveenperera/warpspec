@@ -1,3 +1,78 @@
 # Where a build gives TLC's verdict and another part of its answer is not TLC's. One entry for each
 # case and part, with the modes, a reason, and for a release the heading of
 # docs/tlc-compatibility.md that explains it (`documented`)
+
+[[difference]]
+case = "BadView"
+part = "trace"
+modes = [
+  "auto_checkpoint",
+  "auto_cold",
+  "auto_dfid",
+  "auto_fp128",
+  "auto_recover",
+  "auto_unprobed",
+  "auto_warm",
+  "interp",
+  "jit",
+  "jit_checkpoint",
+  "jit_dfid",
+  "jit_fp128",
+  "jit_recover",
+  "jit_table",
+]
+reason = "TLC raises an error while it finds the states again and prints the first state alone"
+documented = "Counterexamples TLC shows in part"
+
+[[difference]]
+case = "RuntimeBoundInvariantSet"
+part = "trace"
+modes = [
+  "auto_cold",
+  "auto_fp128",
+  "auto_unprobed",
+  "auto_warm",
+  "interp",
+]
+reason = "TLC does not find the last state again, since the step to it reads a register, and prints the first state alone"
+shows = [{ x = "0" }, { x = "1" }]
+documented = "Counterexamples TLC shows in part"
+
+[[difference]]
+case = "ViewLiveFail"
+part = "trace"
+modes = [
+  "auto_cold",
+  "auto_fp128",
+  "auto_unprobed",
+  "auto_warm",
+  "interp",
+]
+reason = "TLC's cycle closes only under the VIEW, and its step back is none of the model's"
+documented = "Counterexamples TLC shows in part"
+
+[[difference]]
+case = "ViewPrunedInit"
+part = "trace"
+modes = [
+  "auto_cold",
+  "auto_fp128",
+  "auto_unprobed",
+  "auto_warm",
+  "interp",
+]
+reason = "TLC's cycle closes only under the VIEW, and its step back is none of the model's"
+documented = "Counterexamples TLC shows in part"
+
+[[difference]]
+case = "ViewPrunedInitAct"
+part = "trace"
+modes = [
+  "auto_cold",
+  "auto_fp128",
+  "auto_unprobed",
+  "auto_warm",
+  "interp",
+]
+reason = "TLC's cycle closes only under the VIEW, and its step back is none of the model's"
+documented = "Counterexamples TLC shows in part"

@@ -23,7 +23,11 @@
             "invariant": null
           }
         },
-        "trace": [],
+        "trace": [
+          {
+            "x": "1"
+          }
+        ],
         "back_to": null,
         "prints": [],
         "trace_prints": [],
@@ -43,7 +47,11 @@
             "invariant": null
           }
         },
-        "trace": [],
+        "trace": [
+          {
+            "x": "1"
+          }
+        ],
         "back_to": null,
         "prints": [],
         "trace_prints": [],
@@ -96,219 +104,71 @@
   "baseline": "0.4.0",
   "was": {
     "interp": {
-      "matched_tlc": {
-        "engine": "interp",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
       }
     },
     "auto_cold": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_warm": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_unprobed": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 255,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "error": {
-              "invariant": "P: state predicate 0"
-            }
-          },
-          "trace": [
-            {
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_compact": {

@@ -205,7 +205,14 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

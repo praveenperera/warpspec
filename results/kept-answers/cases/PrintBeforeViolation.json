@@ -111,7 +111,30 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                },
+                {
+                  "x": "2"
+                },
+                {
+                  "x": "3"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": []
         }
       ]
     },
@@ -121,7 +144,30 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                },
+                {
+                  "x": "2"
+                },
+                {
+                  "x": "3"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": []
         }
       ]
     }

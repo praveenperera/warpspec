@@ -106,7 +106,12 @@
             "properties": [
               "ServedCycles"
             ]
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -118,7 +123,12 @@
             "properties": [
               "ServedCycles"
             ]
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

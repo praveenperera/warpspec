@@ -110,7 +110,17 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -118,7 +128,17 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -234,79 +254,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": null,
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "<<\"con\", 0>>",
-            "<<\"inv\", 0>>",
-            "<<\"A\", 0>>",
-            "<<\"con\", 1>>",
-            "<<\"B\", 0>>",
-            "<<\"con\", 2>>",
-            "<<\"inv\", 1>>",
-            "<<\"inv\", 2>>",
-            "<<\"A\", 0>>",
-            "<<\"con\", 1>>",
-            "<<\"B\", 0>>",
-            "<<\"con\", 2>>",
-            "<<\"A\", 1>>",
-            "<<\"con\", 2>>",
-            "<<\"B\", 1>>",
-            "<<\"con\", 3>>",
-            "<<\"inv\", 3>>",
-            "<<\"A\", 2>>",
-            "<<\"B\", 2>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": null,
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "<<\"con\", 0>>",
-            "<<\"inv\", 0>>",
-            "<<\"A\", 0>>",
-            "<<\"con\", 1>>",
-            "<<\"B\", 0>>",
-            "<<\"con\", 2>>",
-            "<<\"inv\", 1>>",
-            "<<\"inv\", 2>>",
-            "<<\"A\", 0>>",
-            "<<\"con\", 1>>",
-            "<<\"B\", 0>>",
-            "<<\"con\", 2>>",
-            "<<\"A\", 1>>",
-            "<<\"con\", 2>>",
-            "<<\"B\", 1>>",
-            "<<\"con\", 3>>",
-            "<<\"inv\", 3>>",
-            "<<\"A\", 2>>",
-            "<<\"B\", 2>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {

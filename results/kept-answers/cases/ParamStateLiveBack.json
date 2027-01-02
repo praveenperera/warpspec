@@ -107,7 +107,14 @@
             "properties": [
               "Back"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     },
@@ -119,7 +126,14 @@
             "properties": [
               "Back"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

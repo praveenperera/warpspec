@@ -62,7 +62,17 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -70,7 +80,17 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

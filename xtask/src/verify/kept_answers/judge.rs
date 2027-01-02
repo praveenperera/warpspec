@@ -13,6 +13,8 @@ use super::gpu::{GpuBackend, GpuGave, GpuSaid, Said, Was as GpuWas};
 use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
 use super::record::{Case, CaseId, Digests, Mode, Record, Row, Scope, Tlc, Was};
+use super::replay::Replay;
+use super::walks::{beside_lasso, beside_one, shows_another_lasso};
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 
@@ -186,6 +188,10 @@ pub(super) enum Loss {
     NotTheBaselines(Vec<Aspect>),
     /// TLC's answer, where it is a documented soundness bug's
     TlcsWrongAnswer(TlcBug),
+    /// The model has no such behavior, or it does not end in the failure
+    IllegalTrace(String),
+    /// Any legal trace is right, and TLC could not replay this one
+    UnjudgedTrace(String),
     CutOff(Limit),
     NoReport(String),
     /// The right answer, but from the interpreter, where the baseline's compiled model gave it
@@ -309,8 +315,12 @@ impl fmt::Display for Failure {
 impl Loss {
     fn is_wrong(&self) -> bool {
         match self {
-            Self::NotTlcs(_) | Self::NotTheBaselines(_) | Self::TlcsWrongAnswer(_) => true,
+            Self::NotTlcs(_)
+            | Self::NotTheBaselines(_)
+            | Self::TlcsWrongAnswer(_)
+            | Self::IllegalTrace(_) => true,
             Self::Stopped { .. }
+            | Self::UnjudgedTrace(_)
             | Self::CutOff(_)
             | Self::NoReport(_)
             | Self::NoLongerCompiled(_)
@@ -327,8 +337,11 @@ impl Loss {
             | Self::NotWritten(_)
             | Self::NoLongerCompiled(_) => "LOST",
             Self::StaleEntry => "STALE",
-            Self::NotTlcs(_) | Self::NotTheBaselines(_) | Self::TlcsWrongAnswer(_) => "WRONG",
-            Self::CutOff(_) | Self::NoReport(_) => "BROKEN",
+            Self::NotTlcs(_)
+            | Self::NotTheBaselines(_)
+            | Self::TlcsWrongAnswer(_)
+            | Self::IllegalTrace(_) => "WRONG",
+            Self::UnjudgedTrace(_) | Self::CutOff(_) | Self::NoReport(_) => "BROKEN",
         }
     }
 }
@@ -346,6 +359,8 @@ impl fmt::Display for Loss {
                 list(aspects)
             ),
             Self::TlcsWrongAnswer(bug) => write!(f, "TLC's wrong answer ({bug})"),
+            Self::IllegalTrace(why) => write!(f, "TLC refuses the trace: {why}"),
+            Self::UnjudgedTrace(why) => write!(f, "TLC could not replay the trace: {why}"),
             Self::CutOff(limit) => write!(f, "ran out of {limit}"),
             Self::NoLongerCompiled(Fallback { kind, reason }) => write!(
                 f,
@@ -680,7 +695,7 @@ impl Differences {
     }
 
     /// The listed parts where `got` has TLC's verdict, and every part it differs in is listed and
-    /// is what the baseline gave
+    /// is what the baseline gave, or is a trace that TLC replayed or the entry shows
     pub(super) fn cover(
         &self,
         case: &CaseId,
@@ -689,15 +704,25 @@ impl Differences {
         was: Option<&Answer>,
         got: &Answer,
     ) -> Option<Vec<Part>> {
-        let was = was?;
         // both ways, as an answer that leaves a part out does not differ in it from any other
-        let changed = [was.differences(got, mode), got.differences(was, mode)].concat();
+        let changed = was.map_or_else(Vec::new, |was| {
+            [was.differences(got, mode), got.differences(was, mode)].concat()
+        });
         differs
             .iter()
             .map(|aspect| match aspect {
-                Aspect::Exit | Aspect::Failure => None,
+                Aspect::Exit | Aspect::Failure | Aspect::IllegalTrace | Aspect::UnjudgedTrace => {
+                    None
+                }
                 Aspect::Part(part) => {
-                    (self.lists(case, *part, mode) && !changed.contains(aspect)).then_some(*part)
+                    let entry = self.listed(case, *part, mode)?;
+                    let holds = match &entry.shows {
+                        Some(states) => *states == got.trace,
+                        // TLC's own word on a trace needs no release that gave it before
+                        None if *part == Part::Trace && got.replay == Replay::Legal => true,
+                        None => was.is_some() && !changed.contains(aspect),
+                    };
+                    holds.then_some(*part)
                 }
             })
             .collect()
@@ -831,8 +856,17 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
             }
         }
         Run::Answered { answer: got, by } => {
+            if let Replay::Illegal(why) = &got.replay {
+                return Finding::Lost(Loss::IllegalTrace(why.clone()));
+            }
             let tlc = row.tlc.get(mode.search());
+            let was = row.was.get(mode);
             let (differs, loss): (_, fn(Vec<Aspect>) -> Loss) = match reference {
+                Reference::Tlc(Tlc::Answered(known))
+                    if shows_another_lasso(known, got) && !was.shows_behavior_of(known) =>
+                {
+                    (Some(beside_lasso(known, got, mode)), Loss::NotTlcs)
+                }
                 Reference::Tlc(tlc) => (tlc.differences(got, mode), Loss::NotTlcs),
                 Reference::Baseline { bug: Some(bug), .. } | Reference::OnlyTlcsWrong(bug)
                     if same_verdict(tlc, got, mode) =>
@@ -840,15 +874,21 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                     return Finding::Lost(Loss::TlcsWrongAnswer(bug));
                 }
                 Reference::Baseline { answer, .. } => {
-                    (Some(answer.differences(got, mode)), Loss::NotTheBaselines)
+                    let differs = beside_one(answer, got, mode.search(), mode);
+                    (Some(differs), Loss::NotTheBaselines)
                 }
                 Reference::OnlyTlcsWrong(_) | Reference::None => (None, Loss::NotTlcs),
             };
-            let was = row.was.get(mode);
             let before = match was {
-                Was::Answered { answer, .. } => Some(answer),
+                Was::Answered { answer, .. } => Some(&**answer),
                 Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => None,
             };
+            if differs
+                .as_ref()
+                .is_some_and(|d| d.contains(&Aspect::UnjudgedTrace))
+            {
+                return Finding::Lost(Loss::UnjudgedTrace(got.replay.to_string()));
+            }
             let kept = match differs {
                 Some(differs) if !differs.is_empty() => {
                     match differences.cover(&row.case.id, mode, &differs, before, got) {
@@ -872,8 +912,8 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
 pub(super) fn same_verdict(tlc: &Tlc, got: &Answer, mode: Mode) -> bool {
     tlc.differences(got, mode).is_some_and(|differs| {
         differs.iter().all(|aspect| match aspect {
-            Aspect::Exit | Aspect::Failure => false,
-            Aspect::Part(_) => true,
+            Aspect::Exit | Aspect::Failure | Aspect::IllegalTrace => false,
+            Aspect::UnjudgedTrace | Aspect::Part(_) => true,
         })
     })
 }

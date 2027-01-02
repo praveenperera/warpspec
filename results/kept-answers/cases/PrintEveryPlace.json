@@ -247,7 +247,12 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": "replayed",
+          "states": 3,
+          "prints": null,
+          "trace_prints": null,
+          "registers": []
         }
       ]
     },
@@ -257,7 +262,12 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": []
         }
       ]
     },
@@ -267,7 +277,12 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": []
         }
       ]
     }

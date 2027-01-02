@@ -100,13 +100,27 @@
       "walks": [
         {
           "exit": 11,
-          "failure": "deadlock"
+          "failure": "deadlock",
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "Small"
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     },
@@ -114,13 +128,27 @@
       "walks": [
         {
           "exit": 11,
-          "failure": "deadlock"
+          "failure": "deadlock",
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "Small"
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

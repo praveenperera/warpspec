@@ -22,6 +22,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  # TLC replays the traces that differ from its own, so it is the one that made the record
+  TLAPLUS_REV: faafd1753ce53f89ea378419a697cfd2c905f3b7
 
 jobs:
   # every part checks the same build, which carries the commit it is of and its digest
@@ -48,6 +50,43 @@ jobs:
         run: |
           xtask/target/debug/xtask verify kept-answers build --out kept/build
           cp xtask/target/debug/xtask kept/build/
+      - name: Restore TLC
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        id: tlc
+        with:
+          path: tools/tla2tools.jar
+          key: sentinel-tlc-${{ env.TLAPLUS_REV }}
+      - name: Build TLC
+        if: steps.tlc.outputs.cache-hit != 'true'
+        env:
+          ANT_URL: https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.15-bin.tar.gz
+          ANT_SHA512: d78427aff207592c024ff1552dc04f7b57065a195c42d398fcffe7a0145e8d00cd46786f5aa52e77ab0fdf81334f065eb8011eecd2b48f7228e97ff4cb20d16c
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ant.tar.gz" "$ANT_URL"
+          echo "$ANT_SHA512  $RUNNER_TEMP/ant.tar.gz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/ant.tar.gz" -C "$RUNNER_TEMP"
+          src="$RUNNER_TEMP/tlaplus"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 https://github.com/tlaplus/tlaplus.git "$TLAPLUS_REV"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$TLAPLUS_REV"
+          tools="$src/tlatools/org.lamport.tlatools"
+          "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
+            -Dgit.revision="$TLAPLUS_REV" -Dgit.shortRevision="${TLAPLUS_REV:0:7}" \
+            compile compile-test dist
+          mkdir -p tools
+          cp "$tools/dist/tla2tools.jar" tools/
+      - name: Install CommunityModules
+        env:
+          COMMUNITY_URL: https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps-202612012002.jar
+          COMMUNITY_SHA256: 8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d
+        run: |
+          mkdir -p kept/build/tools
+          jar=kept/build/tools/CommunityModules-deps.jar
+          curl -fsSL --retry 3 -o "$jar" "$COMMUNITY_URL"
+          echo "$COMMUNITY_SHA256  $jar" | sha256sum -c -
+          cp tools/tla2tools.jar kept/build/tools/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kept-build
@@ -84,6 +123,11 @@ jobs:
         run: |
           chmod +x kept/build/xtask
           cargo fetch-corpus
+      - name: Install TLC
+        run: |
+          mkdir -p tools
+          cp kept/build/tools/*.jar tools/
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
       # xtask compares what the pass is of. A key only finds the newest one
       - name: Find the previous release's last pass
         uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3

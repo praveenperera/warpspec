@@ -194,12 +194,15 @@ KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "spe
 # what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
 INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
 
-# the jobs that hold a build to the previous release, and the line each has
+# the jobs that hold a build to the previous release, and the line each has. {scope} is its workflow's
 KEPT_JOBS = {
-    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: full$",
+    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: {scope}$",
     "kept-answers-history": r'^ +xtask/target/ci-test/xtask verify kept-answers history --base "\$base"$',
     "kept-tests": r"^ +run: cargo run .*-- verify kept-tests check --release$",
 }
+
+# a release also refuses an undocumented difference and an open loss
+KEPT_SCOPES = {"nightly-soundness.yml": "full", "release.yml": "release"}
 
 # libtest options a shard may pass on, none of which changes which tests run; a filter,
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
@@ -827,8 +830,9 @@ def validate_release_paths(workflows: dict[str, str]) -> None:
 
 def validate_kept(workflows: dict[str, str]) -> None:
     """The checks against the previous release run nightly, and a release needs each to succeed"""
-    for name in ("nightly-soundness.yml", "release.yml"):
-        for job, command in KEPT_JOBS.items():
+    for name, scope in KEPT_SCOPES.items():
+        for job, line in KEPT_JOBS.items():
+            command = line.replace("{scope}", scope)
             text = workflow_job(workflows[name], job)
             if not re.search(command, text, re.M) or "continue-on-error" in text:
                 fail(f"{name} needs a job {job} that can fail and has {command}")

@@ -69,10 +69,10 @@
           "<<\"check\", 0>>",
           "<<\"check\", 1>>",
           "<<\"check\", 2>>",
-          "<<\"expand\", 2>>",
-          "<<\"check\", 4>>",
           "<<\"expand\", 1>>",
           "<<\"check\", 3>>",
+          "<<\"expand\", 2>>",
+          "<<\"check\", 4>>",
           "<<\"expand\", 1>>",
           "<<\"expand\", 2>>"
         ],
@@ -84,7 +84,14 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     },
@@ -92,7 +99,14 @@
       "walks": [
         {
           "exit": 0,
-          "failure": null
+          "failure": null,
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }
@@ -208,59 +222,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": null,
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "<<\"check\", 0>>",
-            "<<\"check\", 1>>",
-            "<<\"check\", 2>>",
-            "<<\"expand\", 1>>",
-            "<<\"check\", 3>>",
-            "<<\"expand\", 2>>",
-            "<<\"check\", 4>>",
-            "<<\"expand\", 1>>",
-            "<<\"expand\", 2>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": null,
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "<<\"check\", 0>>",
-            "<<\"check\", 1>>",
-            "<<\"check\", 2>>",
-            "<<\"expand\", 1>>",
-            "<<\"check\", 3>>",
-            "<<\"expand\", 2>>",
-            "<<\"check\", 4>>",
-            "<<\"expand\", 1>>",
-            "<<\"expand\", 2>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {

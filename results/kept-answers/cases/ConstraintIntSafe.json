@@ -2,42 +2,86 @@
   "case": {
     "id": "ConstraintIntSafe",
     "spec": "tests/specs/tlc/ConstraintIntSafe.tla",
-    "cfg": "ConstraintIntSafe"
+    "cfg": "ConstraintIntSafe",
+    "for_tlc": {
+      "spec": "results/kept-answers/specs/constraint-int/ConstraintIntForTlc.tla",
+      "cfg": "ConstraintIntForTlc"
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
+    "ConstraintIntForTlc.cfg": "8a4c6c7eed829a7e3dc025209aab0df0de94afb0e5b5d9b549e41385aa707c9d",
+    "ConstraintIntForTlc.tla": "6a892800226d0bee637ceb2c0606e1ebdee0592e3ba1f0764e4b33f5771988f1",
     "ConstraintIntSafe.cfg": "8a4c6c7eed829a7e3dc025209aab0df0de94afb0e5b5d9b549e41385aa707c9d",
     "ConstraintIntSafe.tla": "3a4102bdf94c5039b7b407eb26f961dfc718ee12c111f153248d022b65db449b"
   },
   "tlc": {
     "breadth": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "continue": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "deepening": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "simulate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "generate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     }
   },

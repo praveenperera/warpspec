@@ -25,9 +25,15 @@ pub struct Oracle {
 }
 
 impl Oracle {
-    /// Where TLC is installed, which a model can print
-    pub(crate) fn directory(&self) -> Option<&Path> {
-        self.jar.parent()
+    /// Where TLC is installed, by the path it was given and by the one links lead to. A model can
+    /// print either
+    pub(crate) fn directories(&self) -> Vec<PathBuf> {
+        let real = self.jar.canonicalize().ok();
+        [Some(&self.jar), real.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|jar| jar.parent().map(Path::to_owned))
+            .collect()
     }
 
     /// The same TLC, with only the modules its jars hold
@@ -87,6 +93,24 @@ impl Oracle {
         work: &Path,
     ) -> Verdict {
         self.validate(&Model { spec, cfg }, Claim::try_from(cx)?, work)
+    }
+
+    /// Whether TLC, given the model alone, takes each step of `path` and meets its end there. Unlike
+    /// a counterexample's check, this asks for no search that finds the path: a random walk or a
+    /// deepening search may end in any of several
+    pub(crate) fn validate_path(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        path: &Behavior,
+        work: &Path,
+    ) -> Verdict {
+        let claim = Claim::try_from(path)?;
+        let unavailable =
+            |e: color_eyre::Report| Failure::Unavailable(Reason::Driver(format!("{e:#}")));
+        let driver = Driver::new(self, &Model { spec, cfg }, work).map_err(unavailable)?;
+        let (_, walk) = driver.walk(&claim).map_err(unavailable)?;
+        walked(walk).map(|_| claim.confirmed())
     }
 
     /// Runs the model under TLC and captures what it prints. `library` adds module
@@ -197,6 +221,10 @@ enum Kind {
     Arithmetic,
     InvariantOverflow,
     SuccessorOverflow,
+    /// How a [`Behavior`] ends
+    Property,
+    Stop,
+    Path,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,25 +267,78 @@ fn compact(text: &str) -> String {
     value
 }
 
+fn values(state: &BTreeMap<String, String>) -> Result<Values, Failure> {
+    let value = |(name, text): (&String, &String)| {
+        let value = Printed::parse(text)
+            .map_err(|_| Failure::Unavailable(Reason::UnreadableValue(name.clone())))?;
+        Ok((name.clone(), value))
+    };
+    state.iter().map(value).collect()
+}
+
 impl TryFrom<&Step> for Want {
     type Error = Failure;
 
     fn try_from(step: &Step) -> Result<Self, Failure> {
         Ok(Self {
-            state: step
-                .state
-                .vars()
-                .iter()
-                .map(|(name, text)| {
-                    let value = Printed::parse(text)
-                        .map_err(|_| Failure::Unavailable(Reason::UnreadableValue(name.clone())))?;
-                    Ok((name.clone(), value))
-                })
-                .collect::<Result<_, Failure>>()?,
+            state: values(step.state.vars())?,
             label: match &step.action {
                 Action::Initial => None,
                 Action::Named(s) => Some(compact(s)),
             },
+        })
+    }
+}
+
+/// A behavior's states, each variable's value as TLA+ text, and how it ends. It names no action
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Behavior {
+    pub end: End,
+    /// Never empty
+    pub states: Vec<BTreeMap<String, String>>,
+    /// Where a liveness counterexample loops back to, counting states from 1
+    pub back_to: Option<usize>,
+    /// The search goes on past violations, so states before the last may have some
+    pub continued: bool,
+}
+
+/// What a [`Behavior`] shows
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum End {
+    /// The last state is the first to violate the invariant
+    Invariant(String),
+    Deadlock,
+    /// It violates this property, or some property where the name is not known
+    Property(Option<String>),
+    /// An error in evaluating the last state or a step from it, or the temporal formulas on the path
+    Error,
+    /// Nothing but a legal path
+    Path,
+}
+
+impl TryFrom<&Behavior> for Claim {
+    type Error = Failure;
+
+    fn try_from(path: &Behavior) -> Result<Self, Failure> {
+        let (kind, name) = match (&path.end, path.back_to) {
+            (End::Invariant(name), _) => (Kind::Invariant, Some(name.clone())),
+            (End::Deadlock, _) => (Kind::Deadlock, None),
+            (End::Property(name), Some(_)) => (Kind::Temporal, name.clone()),
+            (End::Property(name), None) => (Kind::Property, name.clone()),
+            (End::Error, _) => (Kind::Stop, None),
+            (End::Path, _) => (Kind::Path, None),
+        };
+        let steps = path.states.iter().map(|state| {
+            let state = values(state)?;
+            Ok(Want { state, label: None })
+        });
+        Ok(Self {
+            failure: ReportedFailure { kind, name },
+            steps: steps.collect::<Result<_, Failure>>()?,
+            back: path.back_to,
+            closing: None,
+            continued: path.continued,
+            bare: true,
         })
     }
 }
@@ -269,6 +350,8 @@ pub(super) struct Claim {
     back: Option<usize>,
     closing: Option<Closing>,
     pub(super) continued: bool,
+    /// Only the steps and the end are judged, and states may repeat
+    bare: bool,
 }
 
 impl TryFrom<&Counterexample> for Claim {
@@ -298,6 +381,7 @@ impl TryFrom<&Counterexample> for Claim {
                     back: None,
                     closing: None,
                     continued: trace.search == report::Search::Continue,
+                    bare: false,
                 }
             }
             Counterexample::Lasso(lasso) => Self {
@@ -315,6 +399,7 @@ impl TryFrom<&Counterexample> for Claim {
                     Closing::Action(n) => Closing::Action(compact(n)),
                 }),
                 continued: false,
+                bare: false,
             },
         })
     }
@@ -341,6 +426,7 @@ impl TryFrom<&PropertyPrefix> for Claim {
             back: None,
             closing: None,
             continued: false,
+            bare: false,
         })
     }
 }
@@ -436,6 +522,8 @@ impl Trace {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub(super) enum Dependency {
     Pure,
+    /// It prints or writes registers, which no step reads
+    Effects,
     History,
     External,
 }
@@ -443,7 +531,7 @@ pub(super) enum Dependency {
 impl Dependency {
     pub(super) fn repeatable(self) -> bool {
         match self {
-            Self::Pure | Self::History => true,
+            Self::Pure | Self::Effects | Self::History => true,
             Self::External => false,
         }
     }
@@ -451,7 +539,7 @@ impl Dependency {
     fn require_walkable(self) -> Result<(), Failure> {
         match self {
             Self::Pure => Ok(()),
-            Self::History => Err(Failure::Unavailable(Reason::History)),
+            Self::Effects | Self::History => Err(Failure::Unavailable(Reason::History)),
             Self::External => Err(Failure::Unavailable(Reason::External)),
         }
     }
@@ -559,7 +647,10 @@ impl Claim {
             | Kind::Deadlock
             | Kind::Arithmetic
             | Kind::InvariantOverflow
-            | Kind::SuccessorOverflow => false,
+            | Kind::SuccessorOverflow
+            | Kind::Property
+            | Kind::Stop
+            | Kind::Path => false,
         }
     }
 
@@ -580,7 +671,10 @@ impl Claim {
             | Kind::Temporal
             | Kind::Arithmetic
             | Kind::InvariantOverflow
-            | Kind::SuccessorOverflow => {
+            | Kind::SuccessorOverflow
+            | Kind::Property
+            | Kind::Stop
+            | Kind::Path => {
                 format!("TLC replays all {n} states; {labels}/{labels} action names checked")
             }
         }
@@ -649,6 +743,10 @@ fn decide(
 
 fn checked_path(traits: ModelTraits, walk: Walk) -> Result<NonZeroUsize, Failure> {
     traits.dependency.require_walkable()?;
+    walked(walk)
+}
+
+fn walked(walk: Walk) -> Result<NonZeroUsize, Failure> {
     match walk {
         Walk::Contradicts { fault, reason } => {
             Err(Failure::Refuted(format!("{reason} ({fault:?})")))
@@ -744,6 +842,7 @@ mod tests {
             back: Some(1),
             closing: Some(Closing::Stutter),
             continued: false,
+            bare: false,
         };
         assert!(trace.matches(&claim));
         claim.closing = Some(Closing::Action("Stuttering".into()));
@@ -775,6 +874,7 @@ mod tests {
             back: Some(1),
             closing: Some(Closing::Stutter),
             continued: false,
+            bare: false,
         };
         let search = |name: Option<&str>, traits| Search::Failed {
             failure: ReportedFailure {

@@ -5,18 +5,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
+use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
+use super::answer::{Answer, Aspect, By, Limit, Run};
 use super::gpu::{FalseYes, GpuBackend, GpuGave, GpuRecord};
 use super::matrix::{self, matrix};
 use super::options::{self, List, Lists};
+use super::replay::Replay;
+use super::walks::Ending;
 use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 use crate::verify::release_record::Sha256Digest;
+use crate::verify::trace_validate::oracle::Oracle;
 
 /// Where the record lives, relative to the root
 pub(crate) const DIR: &str = "results/kept-answers";
@@ -166,6 +171,16 @@ pub(super) enum Search {
     Deepening,
     Simulate,
     Generate,
+}
+
+impl Search {
+    /// Whether TLC draws the order it explores in, so a failure can have several traces
+    pub fn is_drawn(self) -> bool {
+        match self {
+            Self::Breadth | Self::Continue => false,
+            Self::Deepening | Self::Simulate | Self::Generate => true,
+        }
+    }
 }
 
 macro_rules! every_mode {
@@ -339,8 +354,8 @@ impl Scope {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Tlc {
     Answered(Answer),
-    /// An answer that depends on the seed: each verdict TLC reached
-    Walks(Vec<Verdict>),
+    /// An answer that depends on the seed: each way TLC ended
+    Walks(Vec<Ending>),
     /// TLC crashed or does not support the search, so it decides nothing
     NoAnswer {
         exit: i32,
@@ -354,8 +369,8 @@ impl fmt::Display for Tlc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Answered(answer) => answer.fmt(f),
-            Self::Walks(verdicts) => {
-                let verdicts: Vec<_> = verdicts.iter().map(ToString::to_string).collect();
+            Self::Walks(endings) => {
+                let verdicts: Vec<_> = endings.iter().map(ToString::to_string).collect();
                 write!(f, "by its seed {}", verdicts.join(", or "))
             }
             Self::NoAnswer { exit, .. } => write!(f, "no answer, exit {exit}"),
@@ -365,52 +380,46 @@ impl fmt::Display for Tlc {
 }
 
 impl Tlc {
-    /// What random walks under several seeds show: one answer where the seed changes nothing
-    pub fn of_walks(answers: Vec<Self>) -> Self {
-        if let [first, rest @ ..] = answers.as_slice()
-            && rest.iter().all(|other| other == first)
-        {
-            return first.clone();
-        }
-        if let Some(cut) = answers.iter().find(|a| matches!(a, Self::NotCaptured(_))) {
-            return cut.clone();
-        }
-        let mut verdicts = Vec::new();
-        let mut none = None;
-        for answer in answers {
-            match answer {
-                Self::Answered(answer) => verdicts.push(answer.verdict()),
-                Self::Walks(more) => verdicts.extend(more),
-                Self::NoAnswer { .. } | Self::NotCaptured(_) => none = Some(answer),
-            }
-        }
-        verdicts.sort();
-        verdicts.dedup();
-        match none {
-            Some(none) if verdicts.is_empty() => none,
-            Some(_) | None => Self::Walks(verdicts),
+    /// Whether the trace of `got` is another than TLC's, or one of several right ones
+    pub fn leaves_trace_open(&self, got: &Answer, mode: Mode) -> bool {
+        match self {
+            Self::Answered(tlc) => !tlc.shows_trace(&got.trace) || tlc.back_to != got.back_to,
+            Self::Walks(endings) => match ending_of(endings, got, mode) {
+                Some(ending) => ending.leaves_trace_open(got),
+                None => true,
+            },
+            Self::NoAnswer { .. } | Self::NotCaptured(_) => mode.search().is_drawn(),
         }
     }
 
     /// The parts of `got` that are not TLC's in `mode`; none where TLC gave no answer
     pub fn differences(&self, got: &Answer, mode: Mode) -> Option<Vec<Aspect>> {
-        match self {
-            Self::Answered(tlc) => Some(tlc.differences(got, mode)),
-            Self::Walks(verdicts) => {
-                let verdict = got.verdict();
-                let verdicts: Vec<_> =
-                    (verdicts.iter().cloned().map(|v| v.in_mode(mode))).collect();
-                Some(if verdicts.contains(&verdict) {
-                    Vec::new()
-                } else if verdicts.iter().any(|v| v.exit == verdict.exit) {
-                    vec![Aspect::Failure]
-                } else {
-                    vec![Aspect::Exit, Aspect::Failure]
-                })
-            }
-            Self::NoAnswer { .. } | Self::NotCaptured(_) => None,
+        let mut differs = match self {
+            Self::Answered(tlc) => tlc.differences(got, mode),
+            Self::Walks(endings) => match ending_of(endings, got, mode) {
+                Some(ending) => ending.differences(got, mode),
+                None => {
+                    let same_exit =
+                        |one: &Ending| one.verdict().in_mode(mode).exit == got.verdict().exit;
+                    if endings.iter().any(same_exit) {
+                        vec![Aspect::Failure]
+                    } else {
+                        vec![Aspect::Exit, Aspect::Failure]
+                    }
+                }
+            },
+            Self::NoAnswer { .. } | Self::NotCaptured(_) => return None,
+        };
+        if let Replay::Illegal(_) = got.replay {
+            differs.push(Aspect::IllegalTrace);
         }
+        Some(differs)
     }
+}
+
+fn ending_of<'a>(endings: &'a [Ending], got: &Answer, mode: Mode) -> Option<&'a Ending> {
+    let verdict = got.verdict();
+    (endings.iter()).find(|ending| ending.verdict().in_mode(mode) == verdict)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,7 +451,7 @@ pub(super) enum Was {
     /// Exactly TLC's answer
     MatchedTlc(By),
     /// Another answer than TLC's, or an answer where TLC gives none
-    Answered { answer: Answer, by: By },
+    Answered { answer: Box<Answer>, by: By },
     /// No answer: the release refused the mode
     Stopped { kind: String, message: String },
     /// The release ran out of time or memory, so what it gives is not known
@@ -450,6 +459,15 @@ pub(super) enum Was {
 }
 
 impl Was {
+    /// Whether it showed the very behavior that TLC shows in `known`, so another one is a change
+    pub fn shows_behavior_of(&self, known: &Answer) -> bool {
+        match self {
+            Self::MatchedTlc(_) => true,
+            Self::Answered { answer, .. } => known.shows_behavior_of(answer),
+            Self::Stopped { .. } | Self::NotCaptured(_) => false,
+        }
+    }
+
     /// The engine that answered, if one did
     pub fn by(&self) -> Option<&By> {
         match self {
@@ -520,7 +538,7 @@ impl Row {
             (Was::Stopped { kind: a, .. }, Was::Stopped { kind: b, .. }) => a == b,
             (Was::MatchedTlc(a), Was::MatchedTlc(b)) => same_engine(a, b),
             (Was::Answered { answer, by }, Was::Answered { answer: now, by: b }) => {
-                answer == now && same_engine(by, b)
+                answer.as_run() == now.as_run() && same_engine(by, b)
             }
             (
                 Was::MatchedTlc(_)
@@ -946,6 +964,12 @@ pub(crate) fn sha256(bytes: &[u8]) -> Sha256Digest {
 /// The files a case loads, by name, all from the spec's directory
 pub(super) struct Inputs(BTreeMap<String, Vec<u8>>);
 
+static ALIAS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*ALIAS\s+\S+").expect("static regex"));
+static BESIDE_THE_WALK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(?:ALIAS|POSTCONDITION)\s+\S+").expect("static regex")
+});
+
 /// Reads the spec, the cfg and every module beside them whose name one of them mentions
 pub(super) fn inputs(root: &Path, case: &Case) -> Result<Inputs> {
     inputs_naming(root, case, &[])
@@ -1029,8 +1053,39 @@ impl Inputs {
 
     /// Whether the model loads TLAPS's library, which holds other versions of `Bags` and
     /// `FiniteSets` than TLC does
-    pub fn use_proofs(&self) -> bool {
+    fn use_proofs(&self) -> bool {
         self.mention("TLAPS")
+    }
+
+    /// TLC with the library the model loads
+    pub fn oracle(&self, oracle: &Oracle) -> Oracle {
+        if self.use_proofs() {
+            oracle.clone()
+        } else {
+            oracle.clone().without_library()
+        }
+    }
+
+    /// The model with the cfg `cfg` shows its states as they are. None where it has no `ALIAS`
+    pub fn unaliased(&self, cfg: &str) -> Option<Self> {
+        self.without(&ALIAS, cfg)
+    }
+
+    /// The model without what shows its states and what reads the whole search, neither of which
+    /// takes part in a step
+    pub fn walked(&self, cfg: &str) -> Option<Self> {
+        self.without(&BESIDE_THE_WALK, cfg)
+    }
+
+    fn without(&self, lines: &Regex, cfg: &str) -> Option<Self> {
+        let name = format!("{cfg}.cfg");
+        let text = std::str::from_utf8(self.0.get(&name)?).ok()?;
+        let plain = lines.replace_all(text, "");
+        (plain != text).then(|| {
+            let mut files = self.0.clone();
+            files.insert(name, plain.into_owned().into_bytes());
+            Self(files)
+        })
     }
 
     fn mention(&self, word: &str) -> bool {

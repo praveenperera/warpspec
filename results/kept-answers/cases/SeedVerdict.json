@@ -16,7 +16,14 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -26,7 +33,14 @@
           "exit": 0,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -36,7 +50,14 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": 1,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -46,7 +67,14 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -56,7 +84,14 @@
           "exit": 12,
           "failure": {
             "invariant": "Inv"
-          }
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

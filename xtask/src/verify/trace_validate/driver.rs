@@ -263,8 +263,32 @@ impl ResultRecord {
     }
 }
 
+/// Whether TLC writes a trace specification beside a model that fails. It then loads `_TLCTrace`
+/// and the modules that extends in every run, which can change what a cfg's replacement names and
+/// the order of strings
+#[derive(Clone, Copy)]
+enum TraceSpec {
+    /// As on TLC's plain command line, where `-tool` alone writes none
+    Written,
+    None,
+}
+
+impl TraceSpec {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Written => "-generateSpecTE",
+            Self::None => "-noGenerateSpecTE",
+        }
+    }
+}
+
 /// TLC's run of `model` with one worker, from the model's own directory
-fn invocation(oracle: &Oracle, model: &Model<'_>, meta: &Path) -> Result<OracleInvocation> {
+fn invocation(
+    oracle: &Oracle,
+    model: &Model<'_>,
+    meta: &Path,
+    trace_spec: TraceSpec,
+) -> Result<OracleInvocation> {
     let spec = std::path::absolute(model.spec)?;
     let cfg = std::path::absolute(model.cfg)?;
     ensure!(
@@ -281,7 +305,7 @@ fn invocation(oracle: &Oracle, model: &Model<'_>, meta: &Path) -> Result<OracleI
             .collect::<Result<_>>()?,
         library: oracle.library.clone(),
         classpath: vec![oracle.jar.clone(), oracle.community.clone()],
-        tlc: TlcArg::flags(["-workers", "1", "-cleanup", "-noGenerateSpecTE"])
+        tlc: TlcArg::flags(["-workers", "1", "-cleanup", trace_spec.flag()])
             .chain([TlcArg::Metadir(meta.join("states")), TlcArg::Config(cfg)])
             .collect(),
         dir: spec
@@ -317,7 +341,7 @@ pub(super) fn printed_run(
 ) -> Result<PrintedRun> {
     pinned_jars(oracle)?;
     let scratch = tempfile::tempdir()?;
-    let mut invocation = invocation(oracle, model, scratch.path())?;
+    let mut invocation = invocation(oracle, model, scratch.path(), TraceSpec::None)?;
     invocation
         .jvm
         .push(JvmArg::parse("-Dtlc2.tool.impl.Tool.cdot=true")?);
@@ -436,11 +460,12 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
     Ok(output)
 }
 
-/// Runs TLC on `model` with `flags` and returns its exit code and `-tool` output
+/// Runs TLC on `model` with `flags` and returns its exit code and `-tool` output. The search is the one
+/// TLC makes without `-tool`, and may write files beside the model
 pub(super) fn tool_run(oracle: &Oracle, model: &Model<'_>, flags: &[String]) -> Result<ToolRun> {
     pinned_jars(oracle)?;
     let scratch = tempfile::tempdir()?;
-    let mut invocation = invocation(oracle, model, scratch.path())?;
+    let mut invocation = invocation(oracle, model, scratch.path(), TraceSpec::Written)?;
     // a deep recursion must not overflow the stack in one run and answer in the next
     for arg in ["-Dtlc2.tool.impl.Tool.cdot=true", "-Xss64m"] {
         invocation.jvm.push(JvmArg::parse(arg)?);
@@ -494,7 +519,7 @@ impl<'a> Driver<'a> {
         let work = std::path::absolute(work)?;
         fs::create_dir_all(&work)?;
         let meta = tempfile::tempdir_in(&work)?;
-        let mut invocation = invocation(oracle, model, meta.path())?;
+        let mut invocation = invocation(oracle, model, meta.path(), TraceSpec::None)?;
         invocation.classpath.push(classes(oracle)?);
         invocation
             .tlc

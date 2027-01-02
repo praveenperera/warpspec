@@ -1,7 +1,8 @@
 //! The reviewed places where the build's answer is not TLC's, one entry for each case and part
 //!
-//! An entry can name no verdict, since [`Part`] has none. It holds only in the modes it lists, only
-//! while the part is what the baseline gave, and it fails once the answer is TLC's
+//! An entry can name no verdict, since [`Part`] has none. It holds only in the modes it lists and
+//! fails once the answer is TLC's. Until then the part must be what the baseline gave, or a trace
+//! that TLC replayed or the entry shows
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,7 +11,7 @@ use std::path::Path;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::Deserialize;
 
-use super::answer::Part;
+use super::answer::{Part, State};
 use super::record::{CaseId, DIR, Mode};
 
 /// The record of known differences. A release accepts only those it explains
@@ -22,6 +23,8 @@ pub(super) struct Differences(BTreeMap<(CaseId, Part), Difference>);
 #[derive(Debug)]
 pub(super) struct Difference {
     pub modes: BTreeSet<Mode>,
+    /// The only trace it stands for, where TLC cannot replay the model's
+    pub shows: Option<Vec<State>>,
     pub known: Known,
 }
 
@@ -48,6 +51,7 @@ struct Written {
     part: Part,
     modes: BTreeSet<Mode>,
     reason: String,
+    shows: Option<Vec<State>>,
     /// The heading of `docs/tlc-compatibility.md` that explains it
     documented: Option<String>,
 }
@@ -83,8 +87,13 @@ impl Differences {
                     Known::Documented
                 }
             };
+            ensure!(
+                written.shows.is_none() || written.part == Part::Trace,
+                "{at}: only a trace has states to show"
+            );
             let entry = Difference {
                 modes: written.modes,
+                shows: written.shows,
                 known,
             };
             let twice = entries.insert((written.case, written.part), entry);
@@ -101,8 +110,8 @@ impl Differences {
         })
     }
 
-    pub fn lists(&self, case: &CaseId, part: Part, mode: Mode) -> bool {
-        (self.0.get(&(case.clone(), part))).is_some_and(|entry| entry.modes.contains(&mode))
+    pub fn listed(&self, case: &CaseId, part: Part, mode: Mode) -> Option<&Difference> {
+        (self.0.get(&(case.clone(), part))).filter(|entry| entry.modes.contains(&mode))
     }
 
     pub fn of<'a>(&'a self, case: &'a CaseId) -> impl Iterator<Item = (Part, &'a Difference)> {

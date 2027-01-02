@@ -93,7 +93,14 @@
             "properties": [
               "CdotProp"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 255,
@@ -101,7 +108,14 @@
             "error": {
               "invariant": null
             }
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     },
@@ -113,7 +127,14 @@
             "properties": [
               "CdotProp"
             ]
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         },
         {
           "exit": 255,
@@ -121,7 +142,14 @@
             "error": {
               "invariant": null
             }
-          }
+          },
+          "trace": {
+            "unjudged": "captured before TLC replayed traces"
+          },
+          "states": null,
+          "prints": null,
+          "trace_prints": null,
+          "registers": null
         }
       ]
     }

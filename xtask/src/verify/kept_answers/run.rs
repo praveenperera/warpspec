@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail};
 
-use super::answer::{self, Limit, Run};
+use super::answer::{self, Answer, Limit, Run, State};
 use super::gpu::{self, GpuBackend, Said};
 use super::matrix::{Outcome, matrix};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
+use super::replay::{Judge, Replay, Replays};
+use super::walks::Ending;
 use crate::util::{self, Waited};
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
@@ -47,13 +49,10 @@ const SEEDS: [&str; 16] = [
 const MATRIX_SEEDS: usize = 4;
 
 /// TLC's answers to the case, which `inputs` holds
-pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
-    let oracle = &if inputs.use_proofs() {
-        oracle.clone()
-    } else {
-        oracle.clone().without_library()
-    };
-    let run = |search: Search, flags: &[&str]| {
+pub(super) fn tlc(judge: &Judge, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
+    let replays = Replays::new(judge, case, inputs)?;
+    let oracle = &inputs.oracle(judge.oracle());
+    let run_on = |inputs: &Inputs, search: Search, flags: &[&str]| {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
         let flags: Vec<String> = (["-tool", "-fp", "0", "-aril", "0"].iter().chain(flags))
@@ -65,7 +64,7 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         let ran = match oracle.tool_run(&spec, &cfg, &flags)? {
             ToolRun::Exited { exit, stdout } => ToolRun::Exited {
                 exit,
-                stdout: (oracle.directory().into_iter())
+                stdout: (oracle.directories().iter().map(PathBuf::as_path))
                     .chain([dir.path()])
                     .fold(stdout, |text, dir| without_dir(&text, dir)),
             },
@@ -82,22 +81,44 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         }
         answer::of_tool_run(ran, search)
     };
+    let run = |search, flags: &[&str]| run_on(inputs, search, flags);
+    let unaliased = inputs.unaliased(case.asked_of_tlc()?.1);
     let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
-        let mut answers = Vec::new();
-        let seeds = if matrix().has(&case.id) {
-            &SEEDS[..MATRIX_SEEDS]
-        } else {
-            &SEEDS
-        };
-        for &seed in seeds {
-            let answer = run(search, &[&["-seed", seed], flags].concat())?;
-            // the search has no answer then, whatever the other seeds give
-            if let Tlc::NotCaptured(_) = answer {
-                return Ok(answer);
+        let (mut answers, mut seeds, mut none) = (Vec::new(), Vec::new(), None);
+        for (at, seed) in SEEDS.into_iter().enumerate() {
+            if at == MATRIX_SEEDS && matrix().has(&case.id) && !Ending::needs_more(&answers) {
+                break;
             }
-            answers.push(answer);
+            match run(search, &[&["-seed", seed], flags].concat())? {
+                Tlc::Answered(answer) => {
+                    answers.push(answer);
+                    seeds.push(seed);
+                }
+                // the search has no answer then, whatever the other seeds give
+                cut @ Tlc::NotCaptured(_) => return Ok(cut),
+                other @ (Tlc::NoAnswer { .. } | Tlc::Walks(_)) => none = none.or(Some(other)),
+            }
         }
-        Ok(Tlc::of_walks(answers))
+        let same = answers.windows(2).all(|two| two[0] == two[1]);
+        match (answers.first(), none) {
+            (None, Some(none)) => return Ok(none),
+            (Some(first), None) if same => return Ok(Tlc::Answered(first.clone())),
+            _ => {}
+        }
+        let endings = Ending::each(&answers, search, |at| {
+            let answer = &answers[at];
+            let Some(plain) = &unaliased else {
+                return replays.of(answer, answer.trace.clone(), search);
+            };
+            let plain = run_on(plain, search, &[&["-seed", seeds[at]], flags].concat())?;
+            match plain {
+                Tlc::Answered(plain) => replays.of(&plain, plain.trace.clone(), search),
+                other => Ok(Replay::Unknown(format!(
+                    "without its ALIAS, TLC ends in {other}"
+                ))),
+            }
+        })?;
+        Ok(Tlc::Walks(endings))
     };
     let walks = |search: Search, flag: &str| {
         let num = format!("num={WALKS}");
@@ -201,16 +222,29 @@ pub(super) struct Warpspec {
 
 impl Warpspec {
     /// Runs the case in one mode
-    pub fn run(&self, case: &Case, inputs: &Inputs, mode: Mode) -> Result<Run> {
+    pub fn run(
+        &self,
+        case: &Case,
+        inputs: &Inputs,
+        mode: Mode,
+        judge: impl Fn(&mut Answer, Vec<State>) -> Result<()>,
+    ) -> Result<Run> {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
         if mode.engine() == Engine::AutoWarm {
-            self.capture(case, mode, mode.way(), &["--build-only"], dir.path())?;
+            self.capture(
+                case,
+                mode,
+                mode.way(),
+                &["--build-only"],
+                dir.path(),
+                &judge,
+            )?;
         }
         if mode.way() != Way::Recover {
-            return self.capture(case, mode, mode.way(), &[], dir.path());
+            return self.capture(case, mode, mode.way(), &[], dir.path(), &judge);
         }
-        self.capture(case, mode, Way::Checkpoint, &[], dir.path())?;
+        self.capture(case, mode, Way::Checkpoint, &[], dir.path(), &judge)?;
         // the model starts again, so it must not find the files its first start wrote
         let resumed = tempfile::tempdir()?;
         inputs.write(resumed.path())?;
@@ -220,7 +254,7 @@ impl Warpspec {
                 fs::rename(from, resumed.path().join(kept))?;
             }
         }
-        self.capture(case, mode, mode.way(), &[], resumed.path())
+        self.capture(case, mode, mode.way(), &[], resumed.path(), &judge)
     }
 
     /// Asks whether the GPU `asked` can check the case, without a GPU and without a search
@@ -250,6 +284,7 @@ impl Warpspec {
         way: Way,
         extra: &[&str],
         dir: &Path,
+        judge: &impl Fn(&mut Answer, Vec<State>) -> Result<()>,
     ) -> Result<Run> {
         let mut cmd = self.command(case, mode.engine(), way, dir)?;
         cmd.args(extra);
@@ -258,7 +293,14 @@ impl Warpspec {
             Waited::Done(out) => out,
         };
         let read = match out.status.code() {
-            Some(exit) => answer::of_report(exit, &without_dir(&out.stdout, dir), mode.search()),
+            Some(exit) => {
+                let report = without_dir(&out.stdout, dir);
+                let mut run = answer::of_report(exit, &report, mode.search());
+                if let Ok(Run::Answered { answer, .. }) = &mut run {
+                    judge(answer, answer::variables(&report)?)?;
+                }
+                run
+            }
             None if out.status.signal() == Some(OOM_KILL) => Ok(Run::CutOff(Limit::Memory)),
             None => Err(color_eyre::eyre::eyre!("ended by a signal: {}", out.status)),
         };
