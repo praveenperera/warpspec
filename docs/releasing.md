@@ -158,7 +158,7 @@ For a registry retry, run **Release** manually with `tag` set to an already publ
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` isn't published.
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` runs each compiled model through its search drivers. `xtask` and `warpspec-reference` (`crates/reference/`), which only tests use, aren't published.
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` updates the versions, pins and npm packages and refreshes the Cargo lockfiles for the workspace, `crates/host` and `xtask`.
 
