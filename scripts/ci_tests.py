@@ -2066,7 +2066,8 @@ def script_tests() -> None:
     if os.environ.get(SCRIPT_TESTS):
         fail("a script test started the script tests")
     classes = script_test_classes()
-    env = dict(os.environ, **{SCRIPT_TESTS: "1"})
+    # the settings of a CI job or of a developer's shell must not decide what a test sees
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WARPSPEC_")} | {SCRIPT_TESTS: "1"}
 
     def attempt(name: str) -> tuple[str, str, bool]:
         ran = subprocess.run([sys.executable, "-m", "unittest", name], cwd=ROOT / "scripts",

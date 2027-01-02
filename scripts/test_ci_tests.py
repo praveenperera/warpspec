@@ -200,6 +200,17 @@ class FastLocal(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         ci.script_tests()
 
+    def test_the_settings_of_a_job_do_not_reach_the_script_tests(self):
+        done = subprocess.CompletedProcess([], 0, "", "Ran 2 tests in 1s")
+        job = {ci.SCRIPT_TESTS: "", "WARPSPEC_CARGO_PROFILE": "ci-test", ci.TEST_RUSTC: "1", "CARGO_TERM_COLOR": "always"}
+        with patch.object(ci, "script_test_classes", return_value={"a.B": 2}), \
+                patch.object(ci.subprocess, "run", return_value=done) as run, \
+                patch.dict(os.environ, job), redirect_stdout(io.StringIO()):
+            ci.script_tests()
+        env = run.call_args.kwargs["env"]
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("WARPSPEC_")}, {ci.SCRIPT_TESTS: "1"})
+        self.assertEqual(env["CARGO_TERM_COLOR"], "always")
+
     def slice_plan(self, *paths):
         with patch.object(ci, "changed_since", return_value=set(paths)), \
                 patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
