@@ -1,4 +1,4 @@
-READY: 4cd729ee071a5f5e1fcccb37dc5005fd5b444f50
+READY: 08abe0b636d0b27e5a06b930dfa8e54c2eaa9fa9
 Mode: 1 auto
 
 # Operators on values whose kind is known only while the check runs
@@ -8,7 +8,8 @@ Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. 
 ## Ready to merge
 **What it closes.** 16 of the 18 measured lines of the brief's table give TLC's exit, counts, depth and trace on forced `jit`, `interp`, the default,
 `--compact` and `--spill`. None of these specs prints. So do 51 of the 55 cases of the two `tsv` tests on `jit` and `rustc`, and 46 specs that the
-fixtures allowed to stop. No wrong answer is known on this branch.
+fixtures allowed to stop. **It also repairs a wrong answer that the base gives,
+on the default check too**: see `08abe0b63`. No wrong answer is known on this branch.
 
 **Which checks ran.** See "Checks". Clippy, formatting, `check-arch` and `check-internal-ids` are clean. The new audit module and every finished
 suite pass, after the fixes named there.
@@ -17,12 +18,15 @@ suite pass, after the fixes named there.
 - `InternNewNames` and `InternSkippedNames` stop on `jit`. v0.4.0 answered them. The owner has to decide, see "Possible expected stops".
 - The real `MCNano` has not been run. This session may not read the Examples repository.
 - Four `tsv` cases still stop on `jit`, three of them because they print.
-- Some suites are still running, listed under "Checks". Of the commits after `ae55f2579`, the audit module and clippy for `warpspec-gen` have run.
+- The full `warpspec-gen` suites and a new sweep over every spec are running on the tip. On the commits before it they pass, see "Checks".
 - Forced `jit` still stops on some specs outside the brief's table that v0.4.0 answered, see "Every spec of the checkout".
 
 ## What changed on `cloud/jit-runtime-kinds`
 | Commit | Rule |
 | --- | --- |
+| `08abe0b63` Walk a universal action's contexts in TLC's order | **A wrong answer on the base, on `jit` and on the default.** `\A a \in (y \cup {2}) : IF a = 2 /\ x = 1 THEN FALSE ELSE <<1, 2>>[a] # 7 /\ x' < 9` in `Next`: TLC exits 75 with 2/2, the base and `4cd729ee0` exit 0. TLC walks the first context, then the last to the second. Compiled code went up and stopped at the first false. A new fold source, `FoldSource::Backward`, walks any set or interval from its last member, and replaces the arithmetic that turned static intervals around. The body may also assign now: the first context is an action and the others test it. This brings back what v0.4.0 answered for `\A i \in S : x' = ..` where `S` is a variable, an `IF`, a `CASE` or a `LET`, and `SearchOrder` with it |
+| `71e4343ee` Give the `EXCEPT` of a model key its true layout | A test only. `ExModel` in `pipeline_specialize.rs` told the compiler that its function was an integer. `4cd729ee0` now reads that as TLC's error for a value that is no function. With the true layout the stop the test expects is there |
+| `74ff98581` Test no field of a record with more or fewer | A record held whole is in no record set with another number of names, and TLC tests no field of it. Gives `UnionGuardedBesideBitset` back: 0 65/28 |
 | `4cd729ee0` Fail as TLC where a part of no function is read | `EXCEPT`, `.field` and `DOMAIN` of an integer, set, string or model value are TLC's error 75, before the new value is read |
 | `5d644313e` Find an updated key however TLC holds the function | The refusal the brief quotes, "`EXCEPT` on a possibly unconverted lazy function", stopped `[r.a EXCEPT ..]`, `[q["x"] EXCEPT ..]`, and an `EXCEPT` of an `IF`, a `CASE`, an operator's argument or an entry. v0.4.0 answered all. Where key and domain are both integers, or the key is a field of a record, every form TLC may hold finds the key alike, so these answer. A frozen variable's function counts as built, as `Init` built it |
 | `04bed1969` Choose the arm before the key of an applied `IF` | `(IF .. THEN f ELSE g)[k]`, `CASE`, and both behind definitions. A value that is no function fails before the key |
@@ -69,15 +73,21 @@ Exit, generated/distinct, depth and trace are compared with TLC (`-workers 1`). 
 | `MCNano` | 0 12/7 | same | **not run** |
 
 ## Every spec of the checkout
-I compared v0.4.0's forced `jit` with the branch on the 1,670 specs of `specs/regress` and `tests/specs`. Where both answer and differ, I asked TLC: the branch
+I compared v0.4.0's forced `jit` with the branch on the 1,655 specs of `specs/regress` and `tests/specs`. Where both answer and differ, I asked TLC: the branch
 is right and v0.4.0 wrong each time. **No wrong answer.** Lost answers that are mine and still open:
 | Spec | TLC | Now |
 | --- | --- | --- |
-| `SearchOrder` `InvForallRuntime` | answers | `ENABLED` over a bound an `IF` chooses, with a non-Boolean in an arm never taken |
-| `UnionGuardedBesideBitset` | 0 65/28 | stops at run time |
-| `subset_runtime_short`, `subset_runtime_short2` | 76 3/3, 0 5/2 | stops at run time |
-| `DyadicMsgs`, `any_listed_hit_typed` and `_untyped` | 0 22/10, 12 2/2 | "unsupported builtin" |
-| `RecTreeSplit`, `RecDataWalk`, `RecCacheGuard`, `RecFaultOrder` | answers | recursion deeper than the compiled limit |
+| `SearchOrder` `InvForallRuntime` | answers | answers since `08abe0b63` |
+| `UnionGuardedBesideBitset` | 0 65/28 | answers since `74ff98581` |
+
+Lost answers that turned out not to be a matter of a value's kind:
+| Spec | TLC | Reason of the stop | Where it belongs |
+| --- | --- | --- | --- |
+| `subset_runtime_short`, `subset_runtime_short2` | 76 3/3, 0 5/2 | a model value that may be typed compared with a value of another kind | `compare`, on `cloud/jit-comparisons` |
+| `any_listed_hit_typed`, `_untyped` | 12 2/2 | `Any` has no compiled form | library operators |
+| `DyadicMsgs`, `Dyadic` | 0 22/10, 0 5/4 | a Java override without a compiled form | library operators |
+| `RecTreeSplit`, `RecDataWalk`, `RecCacheGuard`, `RecFaultOrder` | answers | recursion deeper than the compiled limit | `cloud/corpus-budget` says it answers these |
+| `ListedSeqOps`, three `ListedSubSeq*`, `RecAccumLoop` | answers | a set whose lazy form the syntax does not tell | `cloud/jit-set-forms` says it answers these |
 
 The other lost answers come from prints and registers, `\cdot`, comparisons of mixed kinds, set order and size limits, which other branches own.
 
@@ -116,6 +126,8 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 - **`EXCEPT`** whose key kind depends on the function's form, such as a string key where one arm is a tuple, or a function whose entry at the key always fails: TLC 75. v0.4.0 gave a wrong 0 on one.
 - **Applied calls**: a recursive operator that returns a function, `F(d) = F(d)` where an entry fails, an action that applies an `IF` of two functions, `[F(d) EXCEPT ![0] = 2][0]` where another entry fails. v0.4.0 answered only the last. The default check answers all.
 - **Default check**: `SUBSET g`, `UNION {g, g}`, `g \cup {1}` and `Head(<<1, SUBSET x>>)` with a non-set stop, as on the base. `cloud/union-lazy-operands` has the rule.
+- **A `\A` action whose contexts assign different variables**: `\A i \in S : IF i = x THEN x' = 1 ELSE y' = 1` with `S` known only at run time stops on forced `jit`. The default answers. v0.4.0 ran out of time.
+- **An incomplete successor** stops on forced `jit` ("missing unassigned successor evidence"), with a set known in advance too, as on the base. v0.4.0 gave 75 with a trace that lacks TLC's last state.
 - **Limits**: a domain with 64 possible values is over `FUNC_SET_CASES`. An action whose every transition fails is refused, as on the base and in v0.4.0.
 - `crates/gen/tests/fixtures/tlc_answers.txt` marks 149 specs `may_stop`. Forced `jit` now gives TLC's answer on 48 of them and a wrong one on none.
   46 are now marked `compiles`; `Hm12` and `FilterConst` fail in `Init`, where only the command line answers. On 41 it stops where v0.4.0 answered. By cause: TLC's set order or mixed comparisons (17), sets whose lazy form is unknown (8), size limits (5), prints (3), the rest singly.
@@ -131,7 +143,7 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 | `cargo clippy --workspace --all-targets -- -D warnings`, at `0b20f67bf` | clean |
 | clippy for `xtask` | its binaries are clean. `--all-targets` does not compile: `src/sentinel.rs:518`, "type annotations needed", a file this branch does not touch |
 | `cargo xtask check-arch`, `check-internal-ids` | no violations |
-| `soundness_audit runtime_kinds`, 172 cases, at `4cd729ee0` | all pass |
+| `soundness_audit runtime_kinds`: 172 cases at `4cd729ee0`, the 9 and 62 added since at `74ff98581` and `08abe0b63` | all pass |
 | The first 106 of them on the base binary | forced `jit` fails 86. The other 20 are neighbours the base answered. The default check agrees with TLC on all |
 | `interval_set_rep::mixed_boolean*` | the tests themselves: not run to the end. Their 51 specs by hand: `jit` = TLC, `rustc` = `jit` |
 | `tests/check.rs interned_*`, 11 tests | 9 passed. `interned_corpus_models_check_without_a_rust_toolchain` needs `corpus/`, which this checkout does not have. `interned_specs_check_on_cranelift_without_a_rust_toolchain` expected the old reason for two stops; updated, passes |
@@ -139,8 +151,13 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 | `maps` | one failure, fixed: a stop has a new trap in its list. It stops at the same comparison, as v0.4.0 did |
 | `context_matrix` | one failure, fixed: 7 cells that were expected to stop now give the reference's answer, so I took them off the list |
 | `layout_register_forms`, `perf_*`, `pipeline_analysis` | pass. `pipeline_analysis` had run out of memory; see `c0caff327` |
-| `warpspec-gen` again at `4cd729ee0`: lib, `context_matrix`, `maps`, `pipeline_parity`, `pipeline_analysis`, `pipeline_values`, `pipeline_specialize`, `pipeline_e2e` | **running** |
-| 52 root suites that use the compiled CPU backends | **queued** |
+| `warpspec-gen` at `4cd729ee0`: lib, `maps`, `pipeline_parity`, `pipeline_analysis`, `pipeline_values`, `pipeline_specialize` | pass, one failure fixed in `71e4343ee` |
+| `warpspec-gen`, all 42 test binaries, at `08abe0b63` | **running** |
+| clippy for `warpspec-gen`, all targets, at `08abe0b63` | clean |
+| Root suites, each stopped after 10 minutes | pass: `function_domain_error_parity`, `seq_errors`, `compiled_stop`, `invariant_startup`, `applied_actions`, `action_plan_parity`, `instance`, `shape_union_soundness`, `claim_decode_and_view_replay`, `composite_lazy_eq_parity`, `baseline_wide_quant_lowering`, `pre_freeze_soundness`, `dispatch_soundness`, `codegen_budget`, `widen` |
+| Root suites that build with `rustc` and did not end in 10 minutes | `eval_errors`, `v050_boundary_parity`, `varying_maps`, `compiled_admission`, `trap_reasons`, `applied_values`, `alias`, `view_identity`, `symmetry_generated`, `bag_bounds_parity`, `dispatch_faults`. No test in them had failed by then |
+| `compiler_growth` | one test hit its own time limit while four other suites ran. To be run again alone |
+| `corpus_gap` | fails: it needs `corpus/`, which this checkout does not have |
 | Other `soundness_audit` modules, `xtask` tests | **not run** |
 | Compile time and peak memory, 145 specs of the checkout, debug builds, base against now | CPU 50.1 s against 53.2 s on a busy machine. Repeats of the three worst have equal or lower minimums, so I take it for noise. To be repeated on a quiet machine. Peak memory 143 MB for both |
 
