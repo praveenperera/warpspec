@@ -605,13 +605,17 @@ impl Spec<'_> {
         always_compares(&self.shapes, a, b)
     }
 
-    /// Whether every value `x` may take is in the known `set`, or none is
+    /// Whether every value `x` may take is in `set`, or none is
     pub(super) fn contains_all(&mut self, x: &CoreVal, set: &CoreVal) -> Option<bool> {
-        let CoreVal::Static(set) = set else {
-            return None;
-        };
         let x = self.shape(x);
-        all_in(&self.shapes, x, set)
+        if let CoreVal::Static(set) = set {
+            return all_in(&self.shapes, x, set);
+        }
+        // an integer outside the range of every member the set may have
+        let set = self.shape(set);
+        let elem = self.shapes.elem(set);
+        let (x, elem) = (self.shapes.span(x)?, self.shapes.span(elem)?);
+        x.meet(elem).is_none().then_some(false)
     }
 
     /// Whether every member the set `a` may have is in the known set `b`
