@@ -1,8 +1,10 @@
 //! Translate TLC's single-dash grammar before starting the search
 use crate::{
+    dispatch::tier0::RacePolicy,
     java::ModulePath,
     request::{
-        self, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage, Table, Walk,
+        self, Asked, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage,
+        Table, Walk,
         dumps::{Dumps, StateDump},
     },
 };
@@ -599,20 +601,31 @@ fn parse(
     let env = |key: &str| std::env::var_os(key);
     let cpu_choice = request::CpuChoice::of_tlc(cpu);
     let cpu = request::cpu_backend(cpu, &env).map_err(ArgError::Tlc)?;
-    let race_policy = crate::dispatch::tier0::RacePolicy::resolve(Backend::Cpu(cpu), &env)
-        .map_err(ArgError::Tlc)?;
-    let live_spill_ram = request::live_spill_ram(&env).map_err(ArgError::Tlc)?;
+    let storage = Storage {
+        table: Table::Growing,
+        spill: None,
+        live_spill_ram: request::live_spill_ram(&env).map_err(ArgError::Tlc)?,
+    };
     let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
+    let compile = request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?;
+    let (backend, race_policy) = RacePolicy::resolve(
+        &Asked {
+            backend: Backend::Cpu(cpu),
+            mode: &mode,
+            storage: &storage,
+            compile: &compile,
+            features: &features,
+            dumps: &dumps,
+        },
+        &env,
+    )
+    .map_err(ArgError::Tlc)?;
     let request = Request {
         spec,
         cfg,
         mode,
-        storage: Storage {
-            table: Table::Growing,
-            spill: None,
-            live_spill_ram,
-        },
-        backend: Backend::Cpu(cpu),
+        storage,
+        backend,
         race_policy,
         cpu_choice,
         effects: Effects {
@@ -621,7 +634,7 @@ fn parse(
             cache,
         },
         options: opts,
-        compile: request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?,
+        compile,
         features,
         dumps,
     };

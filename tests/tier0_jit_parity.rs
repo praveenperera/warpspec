@@ -407,3 +407,238 @@ fn explicit_tier0_policy_modes_and_invalid_value_rejection() {
     assert_eq!(conflict_v["result"], "stopped", "{conflict_v}");
     assert_eq!(conflict_v["error"]["kind"], "usage", "{conflict_v}");
 }
+
+/// A model of five states whose checks every engine answers, written to `dir`
+fn small(dir: &std::path::Path) -> [std::path::PathBuf; 2] {
+    let (tla, cfg) = (dir.join("Small.tla"), dir.join("Small.cfg"));
+    fs::write(
+        &tla,
+        "---- MODULE Small ----\nEXTENDS Integers\nVARIABLE x\n\
+         Init == x = 0\nNext == x' = (x + 1) % 5\nInv == x < 5\n====\n",
+    )
+    .expect("write tla");
+    fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+    [tla, cfg]
+}
+
+/// Every option that leaves tier 0 no probe to compare with the compiled engine
+#[test]
+fn compare_both_refuses_the_options_it_cannot_compare() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let [tla, cfg] = small(dir.path());
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (saved, spill, dump, dot) = (path("saved"), path("spill"), path("states"), path("g.dot"));
+    let (json_trace, tla_trace) = (path("trace.json"), path("Trace.tla"));
+    for extra in [
+        &["--continue"][..],
+        &["--dfid", "10"],
+        &["--simulate", "--depth", "5", "--num-traces", "2"],
+        &["--generate", "--depth", "5", "--num-traces", "2"],
+        &["--checkpoint", &saved],
+        &["--max-temps", "5000"],
+        &["--max-code-mb", "5"],
+        &["--no-auto-widen", "--int-bits", "16"],
+        &["--coverage"],
+        &["--dump-states", &dump],
+        &["--dump-dot", &dot],
+        &["--dump-trace-json", &json_trace],
+        &["--dump-trace-tla", &tla_trace],
+        &["--compact", "1024"],
+        &["--spill", &spill],
+        &["--auto-ram", "1G"],
+        &["--frontier", "1024"],
+        &["--build-only"],
+    ] {
+        let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", extra);
+        assert_eq!(code, Some(1), "{extra:?}: {v}");
+        assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "usage", "{extra:?}: {v}");
+        assert!(v["stats"].is_null(), "{extra:?}: {v}");
+        assert!(v["tier0"].is_null(), "{extra:?}: {v}");
+    }
+
+    // a table both engines keep is still compared
+    for extra in [&["--slots", "1024"][..], &["--threads", "2"]] {
+        let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", extra);
+        assert_eq!(code, Some(0), "{extra:?}: {v}");
+        assert_eq!(v["tier0"]["compare"]["status"], "agreed", "{extra:?}: {v}");
+        assert_eq!(counts(&v), (5, 6, 5), "{extra:?}: {v}");
+    }
+}
+
+/// A check only one engine can answer stops, whoever that engine is
+#[test]
+fn compare_both_stops_where_one_engine_answers_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let init_next = "INIT Init\nNEXT Next\n";
+    for (name, body, cfg, vars, reason) in [
+        // startup settles the check, so neither engine searches
+        (
+            "Assumed",
+            "EXTENDS Integers\nVARIABLE x\nASSUME 1 = 2\nInit == x = 0\nNext == x' = x",
+            init_next,
+            &[][..],
+            "unsupported",
+        ),
+        // the startup machine owns a model with no variables
+        (
+            "Stateless",
+            "Spec == [][TRUE]_<<>>",
+            "SPECIFICATION Spec\n",
+            &[],
+            "unsupported",
+        ),
+        // Init fails, which the compiler leaves to the interpreter
+        (
+            "InitFails",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = 1 \\div 0\nNext == x' = x",
+            init_next,
+            &[],
+            "fault",
+        ),
+        // only the compiled search spills a temporal graph
+        (
+            "GraphSpill",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\n\
+             Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == []<>(x = 3)",
+            "SPECIFICATION Spec\nPROPERTY Live\n",
+            &[("WARPSPEC_LIVE_SPILL_RAM", "64M")],
+            "unsupported",
+        ),
+    ] {
+        let (tla, cfg_path) = (
+            dir.path().join(format!("{name}.tla")),
+            dir.path().join(format!("{name}.cfg")),
+        );
+        fs::write(&tla, format!("---- MODULE {name} ----\n{body}\n====\n")).expect("write tla");
+        fs::write(&cfg_path, cfg).expect("write cfg");
+        let run = |policy: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["check", tla.to_str().unwrap(), cfg_path.to_str().unwrap()])
+                .args(["--cpu", "--json", "--no-cache"])
+                .env("WARPSPEC_NO_GPU", "1")
+                .env_remove("WARPSPEC_TIER0")
+                .env("WARPSPEC_TIER0_POLICY", policy)
+                .envs(vars.iter().copied())
+                .output()
+                .expect("run warpspec");
+            (out.status.code(), json(&out))
+        };
+        let (code, v) = run("first-wins");
+        assert_ne!(v["result"], "stopped", "{name}: {code:?} {v}");
+        let (code, v) = run("compare-both");
+        assert_eq!(code, Some(1), "{name}: {v}");
+        assert_eq!(v["result"], "stopped", "{name}: {v}");
+        assert_eq!(v["error"]["reason"], reason, "{name}: {v}");
+        assert!(v["stats"].is_null(), "{name}: {v}");
+        assert!(v["violation"].is_null(), "{name}: {v}");
+    }
+}
+
+/// `tier0-only` names the interpreter for every search, whatever the options and whatever an
+/// earlier check left in the cache
+#[test]
+fn tier0_only_compiles_nothing_on_any_route() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let [tla, cfg] = small(dir.path());
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (cache, saved, spill) = (path("cache"), path("saved"), path("spill"));
+    let walk = [
+        "--simulate",
+        "--depth",
+        "5",
+        "--num-traces",
+        "2",
+        "--seed",
+        "1",
+    ];
+    let generate = [
+        "--generate",
+        "--depth",
+        "5",
+        "--num-traces",
+        "2",
+        "--seed",
+        "1",
+    ];
+    let warm = |policy: &str, extra: &[&str]| {
+        let args = [&["--cache-dir", cache.as_str()], extra].concat();
+        run_with_policy(&tla, &cfg, "auto", policy, &args)
+    };
+    for extra in [&[][..], &walk, &generate] {
+        // the compiled image is ready and waiting
+        let (code, v) = warm("compiled-only", extra);
+        assert_eq!(code, Some(0), "{extra:?}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{extra:?}: {v}");
+    }
+    for extra in [
+        &[][..],
+        &walk,
+        &generate,
+        &["--dfid", "10"],
+        &["--continue"],
+        &["--coverage"],
+        &["--slots", "1024"],
+        &["--max-temps", "5000"],
+    ] {
+        let (code, v) = warm("tier0-only", extra);
+        assert_eq!(code, Some(0), "{extra:?}: {v}");
+        assert_eq!(v["cpu_backend"], "interp", "{extra:?}: {v}");
+        assert!(v["cache"].is_null(), "{extra:?}: {v}");
+        assert!(v["compile"]["state"].is_null(), "{extra:?}: {v}");
+    }
+    // only a compiled search has these, so nothing is left to run
+    for extra in [
+        &["--checkpoint", saved.as_str()][..],
+        &["--spill", spill.as_str()],
+        &["--compact", "1024"],
+        &["--frontier", "1024"],
+        &["--build-only"],
+    ] {
+        let (code, v) = warm("tier0-only", extra);
+        assert_eq!(code, Some(1), "{extra:?}: {v}");
+        assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
+        assert!(v["stats"].is_null(), "{extra:?}: {v}");
+        assert!(v["compile"]["state"].is_null(), "{extra:?}: {v}");
+    }
+}
+
+/// `warpspec tlc` takes the policy under the same rules as `check`
+#[test]
+fn tlc_follows_the_race_policy_it_is_given() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let [tla, _] = small(dir.path());
+    let run = |policy: &str, flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("tlc")
+            .args(flags)
+            .arg(tla.to_str().unwrap())
+            .current_dir(dir.path())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_TIER0")
+            .env("WARPSPEC_TIER0_POLICY", policy)
+            .output()
+            .expect("run warpspec tlc");
+        let text = [out.stdout, out.stderr].map(|b| String::from_utf8(b).expect("UTF-8"));
+        (out.status.code(), text.concat())
+    };
+    let walk = ["-simulate", "num=2", "-depth", "5"];
+    for flags in [
+        &walk[..],
+        &["-dfid", "10"],
+        &["-continue"],
+        &["-coverage", "1"],
+    ] {
+        let (code, text) = run("compare-both", flags);
+        assert_eq!(code, Some(1), "{flags:?}: {text}");
+        assert!(
+            text.contains("WARPSPEC_TIER0_POLICY=compare-both"),
+            "{flags:?}: {text}"
+        );
+        assert!(!text.contains("states generated"), "{flags:?}: {text}");
+    }
+    for (policy, flags) in [("compare-both", &[][..]), ("tier0-only", &walk)] {
+        let (code, text) = run(policy, flags);
+        assert_eq!(code, Some(0), "{policy} {flags:?}: {text}");
+    }
+}

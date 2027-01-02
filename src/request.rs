@@ -1,6 +1,7 @@
 //! Resolve CLI and environment choices before loading a specification
 pub(crate) mod dumps;
 mod limits;
+use crate::dispatch::tier0::RacePolicy;
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 pub(crate) use limits::tlc_options;
@@ -510,6 +511,20 @@ pub(crate) enum Backend {
     Gpu { cuda: Option<CudaBackend> },
 }
 
+impl Backend {
+    /// This choice with the interpreter as its CPU engine
+    pub(crate) fn on_interpreter(self) -> Self {
+        match self {
+            Self::Automatic { cuda, .. } => Self::Automatic {
+                cpu: Cpu::Interp,
+                cuda,
+            },
+            Self::Cpu(_) => Self::Cpu(Cpu::Interp),
+            Self::Gpu { cuda } => Self::Gpu { cuda },
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Bfs,
@@ -657,19 +672,42 @@ impl Cache {
     }
 }
 
+/// The options that decide which engines may run a check, read where its request is parsed
+pub(crate) struct Asked<'a> {
+    pub backend: Backend,
+    pub mode: &'a Mode,
+    pub storage: &'a Storage,
+    pub compile: &'a CompileOptions,
+    pub features: &'a Features,
+    pub dumps: &'a dumps::Dumps,
+}
+
 pub(crate) struct Request {
     pub spec: PathBuf,
     pub cfg: PathBuf,
     pub mode: Mode,
     pub storage: Storage,
     pub backend: Backend,
-    pub race_policy: crate::dispatch::tier0::RacePolicy,
+    pub race_policy: RacePolicy,
     pub cpu_choice: CpuChoice,
     pub effects: Effects,
     pub options: Options,
     pub compile: CompileOptions,
     pub features: Features,
     pub dumps: dumps::Dumps,
+}
+
+impl Request {
+    pub(crate) fn asked(&self) -> Asked<'_> {
+        Asked {
+            backend: self.backend,
+            mode: &self.mode,
+            storage: &self.storage,
+            compile: &self.compile,
+            features: &self.features,
+            dumps: &self.dumps,
+        }
+    }
 }
 
 impl Check {
@@ -702,8 +740,6 @@ impl Check {
                 }
             }
         };
-        let race_policy =
-            crate::dispatch::tier0::RacePolicy::resolve(backend, &env).map_err(err)?;
         let mode = if let Some(depth) = self.dfid {
             Mode::Dfid(depth)
         } else if self.simulate || self.generate {
@@ -748,19 +784,34 @@ impl Check {
         if self.no_trace {
             dumps.drop_traces();
         }
+        let storage = Storage {
+            table,
+            spill: self.spill.map(|dir| Spill {
+                dir,
+                ram: self.spill_ram,
+            }),
+            live_spill_ram,
+        };
         let g = self.generator;
+        let integers = warpspec_interp::IntegerPolicy::from_tlc_flag(g.limits.tlc_ints);
+        let compile = g.limits.into();
+        let (backend, race_policy) = RacePolicy::resolve(
+            &Asked {
+                backend,
+                mode: &mode,
+                storage: &storage,
+                compile: &compile,
+                features: &self.features,
+                dumps: &dumps,
+            },
+            &env,
+        )
+        .map_err(err)?;
         Ok(Request {
             cfg: self.cfg.unwrap_or_else(|| self.spec.with_extension("cfg")),
             spec: self.spec,
             mode,
-            storage: Storage {
-                table,
-                spill: self.spill.map(|dir| Spill {
-                    dir,
-                    ram: self.spill_ram,
-                }),
-                live_spill_ram,
-            },
+            storage,
             backend,
             race_policy,
             cpu_choice: CpuChoice::Required,
@@ -770,7 +821,7 @@ impl Check {
                 cache,
             },
             options: Options {
-                integers: warpspec_interp::IntegerPolicy::from_tlc_flag(g.limits.tlc_ints),
+                integers,
                 libs: g.libs,
                 skip_liveness: g.skip_liveness,
                 no_deadlock: self.no_deadlock,
@@ -781,7 +832,7 @@ impl Check {
                 max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
                 ..Options::default()
             },
-            compile: g.limits.into(),
+            compile,
             features: self.features,
             dumps,
         })
