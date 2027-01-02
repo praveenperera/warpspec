@@ -27,7 +27,7 @@ mod tests;
 mod text_options;
 
 pub use csv::{csv_names_shared, csv_write, csv_write_record};
-pub use java_format::java_format;
+pub use java_format::{FormatException, FormatFailure, format_strings, java_format};
 pub use java_text::{java_lines, java_malformed_len, java_parse_double, java_split};
 pub use json::{
     gson_int, json_fields, json_file_text, json_file_value, nd_json_file_text, nd_json_file_value,
