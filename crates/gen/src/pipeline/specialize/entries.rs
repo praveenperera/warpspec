@@ -401,7 +401,7 @@ impl Repeats {
     }
 }
 
-fn empty_set(v: &CoreVal) -> bool {
+pub(super) fn empty_set(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
 }
 

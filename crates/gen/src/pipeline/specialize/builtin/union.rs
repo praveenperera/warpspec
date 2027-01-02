@@ -8,7 +8,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
 use super::super::sets::TupleWidth;
-use super::super::value::{Demand, comparable};
+use super::super::value::{Demand, all_static, comparable};
 use super::super::{R, Spec, St, members, sorts, unsupported};
 use super::Listing;
 use crate::pipeline::analysis::{Application, application};
@@ -84,11 +84,60 @@ impl<'a> Spec<'a> {
             && let ExprKind::SetEnum(xs) = &inner.kind
         {
             let vs = self.listed_sets(xs, env, st)?;
+            if let Some(all) = self.union_in_order(&vs, (sets, env, st), d, id)? {
+                return Ok(all);
+            }
             self.set_of_sets(xs, vs, env, st, Some(inner.id()))?
         } else {
             self.union_operand(sets, env, st, d.of_operand())?
         };
         self.big_union(v, sets, env, st, d, id)
+    }
+
+    /// The union of `vs`, where the model tells the order TLC sorts them in. TLC sorts sets of
+    /// different sizes whatever their members, which no one set of them can show
+    fn union_in_order(
+        &mut self,
+        vs: &[CoreVal],
+        (sets, env, st): (&'a Expr, &Env<'a>, &St),
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Option<Evaluated>> {
+        let Some(vs) = all_static(vs) else {
+            return Ok(None);
+        };
+        if vs.iter().any(|v| members(v).is_none()) {
+            return Ok(None);
+        }
+        let Some(order) = self.set_order(&vs, id)? else {
+            return Ok(None);
+        };
+        let parts: Vec<CanonValue> = order.iter().map(|same| vs[same[0]].clone()).collect();
+        let walk = self.union_walk(sets, env, st);
+        let sizes: Vec<u64> = (parts.iter())
+            .filter_map(|part| members(part).map(|xs| xs.len() as u64))
+            .collect();
+        let charge = walk.charge_each(&sizes);
+        let listed = self.charge_union(walk, charge, id)?;
+        let mut all = Vec::new();
+        for part in &parts {
+            all.extend_from_slice(&self.set_members(part, id)?);
+        }
+        // sorting the members compares two of different kinds in whatever order it goes: only
+        // model values compare with every kind, and they all come first
+        let mut kinds = all.iter().filter_map(sorts::kind_of_value);
+        let first = kinds.next();
+        if d.lists_whole() && kinds.any(|kind| Some(kind) != first) {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to list a UNION of values of different kinds".into(),
+                id,
+            );
+        }
+        let all = self.op(self.tree.set(all), id).map(CoreVal::Static)?;
+        let reducible = walk.reducible();
+        let listed = listed.filter(|_| reducible);
+        Ok(Some(Evaluated::bounded(all, listed).reducible(reducible)))
     }
 
     /// The values of `xs`, sets TLC lists whole once it has evaluated them all

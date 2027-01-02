@@ -665,7 +665,7 @@ impl<'a> Spec<'a> {
                     // without evaluating the body and DOMAIN returns the domain value itself.
                     // If the caller is immediately listing it, fail here rather than widening an
                     // enclosing conditional join to Sort::Dynamic.
-                    return match d.tests_empty() {
+                    return match d.needs_set() {
                         true => self.enumerable(dom, id),
                         false => Ok(dom),
                     };

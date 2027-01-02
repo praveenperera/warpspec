@@ -9,7 +9,8 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
-use super::super::sets::{TupleWidth, member_frames, ranked_fields};
+use super::super::sets::{Arm, Choice, TupleWidth, member_frames, ranked_fields};
+use super::super::undo::Trial;
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
@@ -552,14 +553,81 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
+        listing: (Demand, bool),
+    ) -> R<CoreVal> {
+        self.func_set_of([(d, env), (r, env)], id, st, listing)
+    }
+
+    /// [`Self::func_set`] of operands read in frames of their own. Where no one value stands for
+    /// what an operand may be, each set an `IF` or a `CASE` there chooses gives its own
+    fn func_set_of(
+        &mut self,
+        [d, r]: [(&'a Expr, &Env<'a>); 2],
+        id: Option<ExprId>,
+        st: &St,
+        listing: (Demand, bool),
+    ) -> R<CoreVal> {
+        let pure = [d, r]
+            .iter()
+            .all(|(e, _)| !self.facts.effects.at(e.id()).any());
+        let choice = |s: &mut Self, (e, env): (&'a Expr, &Env<'a>)| {
+            let (e, env) = s.unwrap_set_tracked(st, e, env).filter(|_| pure)?;
+            Choice::of(e, env)
+        };
+        let (of_d, of_r) = (choice(self, d), choice(self, r));
+        if of_d.is_none() && of_r.is_none() {
+            return self.whole_func_set([d, r], id, st, listing);
+        }
+        let whole = self.probe(|s| s.whole_func_set([d, r], id, st, listing).map(Trial::Kept));
+        match (whole, of_d, of_r) {
+            (Err(Halt::Decline(_)), Some(choice), _) => self.chosen(&choice, st, &|s, set| {
+                s.func_set_of([set, r], id, st, listing)
+            }),
+            (Err(Halt::Decline(_)), None, Some(choice)) => {
+                // TLC evaluates the domain before the range's tests
+                self.value(d.0, d.1, st)?;
+                self.chosen(&choice, st, &|s, set| {
+                    s.func_set_of([d, set], id, st, listing)
+                })
+            }
+            (whole, _, _) => whole,
+        }
+    }
+
+    /// What `each` makes of the set `choice` picks
+    fn chosen(
+        &mut self,
+        choice: &Choice<'a>,
+        st: &St,
+        each: &dyn Fn(&mut Self, (&'a Expr, &Env<'a>)) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.cond(
+                    test,
+                    |s| each(s, (set, &choice.env)),
+                    |s| s.chosen(&rest, st, each),
+                )
+            }
+            Arm::Other(set) => each(self, (set, &choice.env)),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    fn whole_func_set(
+        &mut self,
+        [(d, d_env), (r, r_env)]: [(&'a Expr, &Env<'a>); 2],
+        id: Option<ExprId>,
+        st: &St,
         (demand, normalize): (Demand, bool),
     ) -> R<CoreVal> {
         if demand.is_evaluated() {
-            self.value_by(d, env, st, Demand::Evaluated)?;
-            self.value_by(r, env, st, Demand::Evaluated)?;
+            self.value_by(d, d_env, st, Demand::Evaluated)?;
+            self.value_by(r, r_env, st, Demand::Evaluated)?;
             return self.discarded_set(id);
         }
-        let dom = self.value_by(d, env, st, demand.of_operand())?;
+        let dom = self.value_by(d, d_env, st, demand.of_operand())?;
         let dom_static_empty = matches!(
             &dom,
             CoreVal::Static(dc) if matches!(dc.node(), Node::Set(xs) if xs.is_empty())
@@ -573,7 +641,7 @@ impl<'a> Spec<'a> {
             (false, true) => demand.of_operand(),
             (false, false) => Demand::Value,
         };
-        let rng = self.value_by(r, env, st, rng_demand)?;
+        let rng = self.value_by(r, r_env, st, rng_demand)?;
         let dom_is_set = self.is_set(&dom, id)?;
         self.kept_at_once(dom_is_set, demand, id)?;
         let dom = self.enumerable(dom, id)?;
@@ -598,8 +666,8 @@ impl<'a> Spec<'a> {
         if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
             let keys = self.set_members(dc, id)?.to_vec();
             if normalize
-                && self.form(st, d, env).reduces() == Some(true)
-                && self.form(st, r, env).reduces() == Some(true)
+                && self.form(st, d, d_env).reduces() == Some(true)
+                && self.form(st, r, r_env).reduces() == Some(true)
             {
                 let n = self.set_members(rc, id)?.len() as u64;
                 if let Ok(power) = u32::try_from(keys.len())
@@ -608,7 +676,7 @@ impl<'a> Spec<'a> {
                     self.check_listed(count, id)?;
                 }
             }
-            let range = self.factor(rc.clone(), r, env, st);
+            let range = self.factor(rc.clone(), r, r_env, st);
             let choices = vec![range; keys.len()];
             return self
                 .build_static_product(keys, choices, "a set of functions", id)
@@ -642,7 +710,7 @@ impl<'a> Spec<'a> {
                 pairs.push((di.clone(), rj.clone()));
             }
         }
-        let range = self.factor(rng, r, env, st);
+        let range = self.factor(rng, r, r_env, st);
         self.func_set_cases(&dom, &range, &pairs, demand, id)
     }
 

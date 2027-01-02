@@ -609,8 +609,21 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let r = ops::is_subseteq::<_, OpError>(self.tree, x, y);
-            let r = self.op(r, id)?;
+            let r = match ops::is_subseteq::<_, OpError>(self.tree, x, y) {
+                // TLC walks `a` in order up to its first member outside `b`, and only fails
+                // on one it cannot compare before that
+                Err(OpError::Decline(_)) if self.raising != super::super::Raising::Unordered => {
+                    let mut inside = true;
+                    for member in self.set_members(x, id)? {
+                        inside = self.op(ops::mem::<_, OpError>(self.tree, member, y), id)?;
+                        if !inside {
+                            break;
+                        }
+                    }
+                    inside
+                }
+                r => self.op(r, id)?,
+            };
             return Ok(self.bool(r));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));

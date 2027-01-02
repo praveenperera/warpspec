@@ -41,6 +41,7 @@ use warpspec_value::canon::{
 };
 
 use super::builtin::holds_set;
+use super::entries::empty_set;
 use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
@@ -745,6 +746,12 @@ impl<'a> Spec<'a> {
             tested.push(match form {
                 // comparing the sets lists and normalizes each, and a listed filter tests the
                 // members it kept
+                SetForm::Filter { .. } if empty_set(value) => SetVal::Listed(Vec::new()),
+                SetForm::Value { class, .. }
+                    if class.reduces() == Some(true) && empty_set(value) =>
+                {
+                    SetVal::Listed(Vec::new())
+                }
                 SetForm::Filter { .. } | SetForm::Value { .. } => SetVal::Value(value.clone()),
                 form => self.form_val(form, st)?,
             });
@@ -763,7 +770,7 @@ impl<'a> Spec<'a> {
 
     /// The order TLC sorts `values` into, equal ones together, or none where the model does not
     /// tell it. Sets of different sizes compare by size, whatever their members
-    fn set_order(
+    pub(in crate::pipeline::specialize) fn set_order(
         &mut self,
         values: &[CanonValue],
         id: Option<ExprId>,

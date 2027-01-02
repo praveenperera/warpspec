@@ -38,7 +38,7 @@ impl<'a> Spec<'a> {
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
         let result = self.raising(self.raising.caught(), |s| {
-            s.operand_by(operand, env, st, super::super::value::Demand::Listed)
+            s.operand_by(operand, env, st, super::super::value::Demand::Normalized)
         });
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches

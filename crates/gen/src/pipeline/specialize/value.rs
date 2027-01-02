@@ -90,6 +90,20 @@ impl Demand {
         }
     }
 
+    /// Whether TLC fails on a value that is no set, which a comparison may take
+    pub(super) fn needs_set(self) -> bool {
+        match self {
+            Self::Listed | Self::Assignment => true,
+            Self::Normalized
+            | Self::SameKind
+            | Self::Value
+            | Self::Evaluated
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => false,
+        }
+    }
+
     /// Whether TLC lists the set to its end whatever its members are
     pub(super) fn lists_whole(self) -> bool {
         match self {
