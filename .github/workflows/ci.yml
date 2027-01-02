@@ -144,10 +144,10 @@ jobs:
             echo 'macos=["macos-15"]'
           fi >> "$GITHUB_OUTPUT"
 
-  lint:
+  quick-gate:
     needs: [preflight, choose-runner]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -158,26 +158,33 @@ jobs:
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             xtask -> target
-          shared-key: lint
+          shared-key: quick-gate-ci-test
 
       - name: Report failing shell checks
         run: |
           printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
           echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
+
+      - name: Formatting
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path xtask/Cargo.toml --check
+          cargo fmt --manifest-path xtask/fetch-corpus/Cargo.toml --check
+
       - name: Check tracked files for internal IDs
         run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids
 
       - name: Check the architecture rules
         run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-arch
 
-      - name: Check PR commits and title for internal IDs
+      - name: Check PR commits, title, and test ratchet
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -197,17 +204,48 @@ jobs:
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-test-ratchet \
             --base "$BASE_SHA" --head "$HEAD_REF"
 
+      - name: Affected unit tests and sub-second contract ratchets
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            python3 scripts/ci_tests.py quick-pr --base "$BASE_SHA"
+          else
+            python3 scripts/ci_tests.py quick-pr
+          fi
+
+  lint:
+    needs: [preflight, choose-runner]
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: lint
+
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
+
       - name: Lockfiles match the manifests
         run: |
           cargo metadata --locked --format-version 1 > /dev/null
           cargo metadata --locked --format-version 1 --manifest-path xtask/Cargo.toml > /dev/null
           cargo metadata --locked --format-version 1 --manifest-path crates/host/Cargo.toml > /dev/null
-
-      - name: Formatting
-        run: |
-          cargo fmt --all --check
-          cargo fmt --manifest-path xtask/Cargo.toml --check
-          cargo fmt --manifest-path xtask/fetch-corpus/Cargo.toml --check
 
       - name: Clippy
         run: |
@@ -258,10 +296,18 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      macos_matrix: ${{ steps.plan.outputs.macos_matrix }}
       windows_matrix: ${{ steps.plan.outputs.windows_matrix }}
+      run_tests: ${{ steps.plan.outputs.run_tests }}
+      run_build_linux: ${{ steps.plan.outputs.run_build_linux }}
+      run_host: ${{ steps.plan.outputs.run_host }}
+      run_macos: ${{ steps.plan.outputs.run_macos }}
+      run_windows: ${{ steps.plan.outputs.run_windows }}
+      run_action: ${{ steps.plan.outputs.run_action }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 200 || 1 }}
           persist-credentials: false
 
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
@@ -271,21 +317,21 @@ jobs:
       - id: plan
         env:
           INCLUDE_SOUNDNESS: ${{ github.event_name == 'workflow_dispatch' && inputs.run_soundness_audit }}
+          FULL_BATCH: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'cloudlease-ci') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$INCLUDE_SOUNDNESS" = true ]; then
-            python3 scripts/ci_tests.py matrix --include-soundness >> "$GITHUB_OUTPUT"
+            python3 scripts/ci_tests.py pr-plan --full --include-soundness >> "$GITHUB_OUTPUT"
+          elif [ "$FULL_BATCH" = true ]; then
+            python3 scripts/ci_tests.py pr-plan --full >> "$GITHUB_OUTPUT"
           else
-            python3 scripts/ci_tests.py matrix >> "$GITHUB_OUTPUT"
-          fi
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            python3 scripts/ci_tests.py windows-matrix --pull-request >> "$GITHUB_OUTPUT"
-          else
-            python3 scripts/ci_tests.py windows-matrix >> "$GITHUB_OUTPUT"
+            python3 scripts/ci_tests.py pr-plan --base "$BASE_SHA" >> "$GITHUB_OUTPUT"
           fi
 
   tests:
     name: test (${{ matrix.name }})
-    needs: [preflight, test-plan, choose-runner, lint, build-linux]
+    if: needs.test-plan.outputs.run_tests == 'true'
+    needs: [preflight, test-plan, choose-runner, quick-gate, lint, build-linux]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
@@ -400,7 +446,7 @@ jobs:
           python3 scripts/ci_tests.py audit-matrix "$RUNNER_TEMP/modules" >> "$GITHUB_OUTPUT"
 
   soundness:
-    needs: [preflight, choose-runner, lint, audit-plan, build-linux]
+    needs: [preflight, choose-runner, quick-gate, lint, audit-plan, build-linux]
     name: soundness (${{ matrix.shard }})
     strategy:
       fail-fast: false
@@ -467,7 +513,8 @@ jobs:
           python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules" "$SHARD"
 
   host:
-    needs: [preflight, choose-runner]
+    if: needs.test-plan.outputs.run_host == 'true'
+    needs: [preflight, choose-runner, test-plan, quick-gate]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 60
     steps:
@@ -504,24 +551,13 @@ jobs:
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
 
   macos:
-    needs: [preflight, choose-runner]
+    if: needs.test-plan.outputs.run_macos == 'true'
+    needs: [preflight, choose-runner, test-plan, quick-gate]
     name: macos (${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: metal
-            save: false
-          - part: core-fast
-            save: true
-          - part: core-slow
-            save: false
-          - part: tlc 1/2
-            shard: 1/2
-            save: false
-          - part: tlc 2/2
-            shard: 2/2
-            save: false
+        include: ${{ fromJSON(needs.test-plan.outputs.macos_matrix) }}
     runs-on: ${{ fromJSON(matrix.part == 'metal' && needs.choose-runner.outputs.macos || '["macos-15"]') }}
     timeout-minutes: 90
     steps:
@@ -614,7 +650,8 @@ jobs:
           cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
 
   windows:
-    needs: [preflight, choose-runner, test-plan]
+    if: needs.test-plan.outputs.run_windows == 'true'
+    needs: [preflight, choose-runner, test-plan, quick-gate]
     name: windows (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -677,7 +714,8 @@ jobs:
   # the action as a workflow uses it, from this checkout: it installs the release matching
   # the workspace version (or the latest one before that version is released), and runs it
   action:
-    needs: [preflight, choose-runner]
+    if: needs.test-plan.outputs.run_action == 'true'
+    needs: [preflight, choose-runner, test-plan, quick-gate]
     strategy:
       fail-fast: false
       matrix:
@@ -747,11 +785,16 @@ jobs:
         run: '[ "$OUTCOME" = failure ]'
 
   ci-required:
-    needs: [preflight, choose-runner, lint, build-linux, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
+    needs: [preflight, choose-runner, quick-gate, lint, build-linux, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
+          ALLOW_FOCUSED_SKIP: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci') }}
         run: |
-          jq -e 'length == 12 and all(.[]; .result == "success")' <<< "$RESULTS"
+          if [ "$ALLOW_FOCUSED_SKIP" = "true" ]; then
+            jq -e 'length == 13 and (["preflight","choose-runner","quick-gate","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
+          else
+            jq -e 'length == 13 and all(.[]; .result == "success")' <<< "$RESULTS"
+          fi

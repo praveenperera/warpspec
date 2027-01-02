@@ -42,11 +42,22 @@ class FastLocal(unittest.TestCase):
         tests = [c.command for c in checks if c.name == "test"]
         self.assertEqual([cmd[cmd.index("-p") + 1:] for cmd in tests], [
             ("warpspec-gen", "--lib", "--", "pipeline::specialize::"),
-            ("warpspec-host", "--test", "chaos", "--features", "dynamic,lean", "--"),
+            ("warpspec-host", "--test", "chaos", "--features", "lean", "--"),
             ("warpspec-interp", "--lib", "--", "eval::", "closure"),
         ])
         self.assertEqual([c.command[2:] for c in checks if c.name == "audit"],
                          [("audit-modules", "lazy_apply", "membership")])
+        self.assertIn("gpu-ratchet", [c.name for c in checks])
+        self.assertIn("metamorphic-ratchet", [c.name for c in checks])
+        quick = list(ci.impact({
+            "crates/host/tests/model_abi.rs",
+            "crates/gen/src/pipeline/specialize.rs",
+        }, base="origin/master", quick=True))
+        self.assertNotIn("clippy", [c.name for c in quick])
+        self.assertIn("check-test-ratchet", [c.name for c in quick])
+        model_abi_cmds = [c.command for c in quick if c.name == "test" and "model_abi" in c.owner]
+        self.assertEqual(len(model_abi_cmds), 1)
+        self.assertIn("dynamic,lean", model_abi_cmds[0])
 
     def test_real_diff_includes_index_worktree_and_untracked_inputs(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
@@ -366,14 +377,52 @@ class Preflight(unittest.TestCase):
             ("needs: [preflight, choose-runner", "needs: [choose-runner"),
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
-            ("length == 12", "length == 11"),
+            ("length == 13", "length == 12"),
             ("fail-fast: false", "fail-fast: true"),
             ("--skip real_rustc", "--skip real_rustc --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
+            ('all(.[]; .result == "success" or .result == "skipped")', 'all(.[]; .result != "cancelled")'),
             ("if: always()\n", "if: success()\n"),
         ]:
             with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.validate_workflow(workflow.replace(old, new, 1))
+
+    def test_pr_plan_focuses_routine_prs_and_keeps_full_batch_complete(self):
+        full = ci.pr_plan({"docs/readme.md"}, full_batch=True)
+        self.assertTrue(full["run_tests"])
+        self.assertTrue(full["run_host"])
+        self.assertTrue(full["run_macos"])
+        self.assertTrue(full["run_windows"])
+        self.assertTrue(full["run_action"])
+        self.assertEqual(len(full["macos_matrix"]), 5)
+        self.assertEqual(len(full["windows_matrix"]), 8)
+
+        docs = ci.pr_plan({"README.md", "docs/cli.md"})
+        self.assertFalse(docs["run_tests"])
+        self.assertFalse(docs["run_host"])
+        self.assertFalse(docs["run_macos"])
+        self.assertFalse(docs["run_windows"])
+        self.assertFalse(docs["run_action"])
+
+        xtask_only = ci.pr_plan({"xtask/src/ratchet.rs"})
+        self.assertEqual([j["part"] for j in xtask_only["matrix"]["include"]], ["xtask"])
+        self.assertFalse(xtask_only["run_host"])
+        self.assertFalse(xtask_only["run_macos"])
+        self.assertFalse(xtask_only["run_windows"])
+
+        gen_only = ci.pr_plan({"crates/gen/src/pipeline/analysis.rs"})
+        self.assertEqual([j["part"] for j in gen_only["matrix"]["include"]],
+                         ["crates", "crates-gen", "cli"])
+        self.assertFalse(gen_only["run_host"])
+        self.assertFalse(gen_only["run_macos"])
+        self.assertFalse(gen_only["run_windows"])
+
+        check_edit = ci.pr_plan({"tests/check.rs", "tests/widen.rs"})
+        parts = [j["part"] for j in check_edit["matrix"]["include"]]
+        self.assertEqual(parts.count("check"), ci.SHARDED["check"])
+        self.assertIn("widen", parts)
+        self.assertEqual([j["part"] for j in check_edit["macos_matrix"]], ["core-fast"])
+        self.assertEqual([j["part"] for j in check_edit["windows_matrix"]], ["core-fast"])
 
     def test_validate_test_coverage_rejects_unrun_host_suite(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
@@ -482,7 +531,8 @@ class WindowsShards(unittest.TestCase):
             self.assertEqual(len(savers), 1, f"{key}: {savers}")
         suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen",
                   "cross_product", "upgrade", "cuda_matrix", "metal_matrix"]
-        with patch.object(ci, "test_targets", return_value=suites), \
+        with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""), \
+                patch.object(ci, "test_targets", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
             with redirect_stderr(io.StringIO()):
                 ci.main(["run", "cli", "1/4"])
@@ -534,7 +584,8 @@ class WindowsShards(unittest.TestCase):
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         ran = []
         for job in (job for job in jobs if job["cache"] == "crates"):
-            with patch.object(ci, "cargo") as cargo:
+            with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""), \
+                    patch.object(ci, "cargo") as cargo:
                 ci.main(["run", job["part"]])
             if job["part"] == "crates":
                 self.assertEqual(cargo.call_count, 2)

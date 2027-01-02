@@ -51,6 +51,7 @@ Append --full before any -- separator to allow a large local audit selection.
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -60,8 +61,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
@@ -248,6 +250,17 @@ def validate_workflow(source):
     command = f"jq -e '{check}' <<< \"$RESULTS\""
     if "    if: always()\n" not in required or command not in map(str.strip, required.splitlines()):
         fail("ci-required must always check every job for success")
+    if "ALLOW_FOCUSED_SKIP" in required:
+        always_required = sorted(
+            ["preflight", "choose-runner", "quick-gate", "lint", "test-plan", "audit-plan", "soundness"]
+        )
+        for name in always_required:
+            if f'"{name}"' not in required:
+                fail(f"ci-required focused PR check must always require {name}")
+        if f"length == {len(expected)} and (" not in required:
+            fail(f"ci-required focused PR check must verify length == {len(expected)}")
+        if 'all(.[]; .result == "success" or .result == "skipped")' not in required:
+            fail("ci-required focused PR check must reject failed or cancelled jobs")
 
 
 def validate_audit(root: Path) -> None:
@@ -492,6 +505,210 @@ def windows_matrix(pull_request=False):
             parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
     check_jobs(parts)
     print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
+
+
+MACOS_FULL_MATRIX = [
+    {"part": "metal", "save": False},
+    {"part": "core-fast", "save": True},
+    {"part": "core-slow", "save": False},
+    {"part": "tlc 1/2", "shard": "1/2", "save": False},
+    {"part": "tlc 2/2", "shard": "2/2", "save": False},
+]
+
+GLOBAL_CI_TRIGGERS = {
+    "Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/ci.yml", "scripts/ci_tests.py",
+}
+HOST_TRIGGER_PREFIXES = (
+    "crates/host/", "crates/abi/", "crates/value/", "crates/intern/", "crates/cachefile/", "src/",
+)
+GPU_RATCHET_PREFIXES = (
+    "crates/gen/", "crates/sema/", "crates/syntax/", "crates/value/", "crates/tlc-value/",
+    "crates/abi/", "crates/ptx/", "crates/metal/", "crates/cranelift/", "crates/lir/",
+)
+METAMORPHIC_RATCHET_PREFIXES = (
+    "crates/interp/", "crates/tlc-value/", "crates/value/", "crates/syntax/", "crates/sema/",
+)
+NON_CODE_PREFIXES = ("docs/", "results/", ".github/ISSUE_TEMPLATE/")
+
+
+def _is_non_code_only(paths: set[str]) -> bool:
+    if not paths:
+        return False
+    return all(
+        p.endswith(".md") or p.startswith(NON_CODE_PREFIXES)
+        for p in paths
+    )
+
+
+def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: bool = False) -> dict[str, object]:
+    """Plan focused PR jobs vs coalesced full-batch jobs on merge_group/master/manual runs."""
+    validate_groups()
+    if full_batch or include_soundness or not changed:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            matrix(include_soundness=include_soundness)
+            windows_matrix(pull_request=False)
+        lines = dict(line.split("=", 1) for line in buf.getvalue().splitlines() if "=" in line)
+        return {
+            "matrix": json.loads(lines["matrix"]),
+            "run_tests": True,
+            "run_build_linux": True,
+            "run_host": True,
+            "macos_matrix": MACOS_FULL_MATRIX,
+            "run_macos": True,
+            "windows_matrix": json.loads(lines["windows_matrix"]),
+            "run_windows": True,
+            "run_action": True,
+        }
+
+    if _is_non_code_only(changed):
+        return {
+            "matrix": {"include": []},
+            "run_tests": False,
+            "run_build_linux": True,
+            "run_host": False,
+            "macos_matrix": [],
+            "run_macos": False,
+            "windows_matrix": [],
+            "run_windows": False,
+            "run_action": False,
+        }
+
+    global_hit = any(p in GLOBAL_CI_TRIGGERS for p in changed)
+    touched_xtask = any(p.startswith(("xtask/", "scripts/")) for p in changed)
+    touched_gen = any(p.startswith(("crates/gen/", "crates/ptx/", "crates/metal/",
+                                    "crates/cranelift/", "crates/lir/", "crates/sema/",
+                                    "crates/syntax/")) for p in changed)
+    touched_runtime = any(p.startswith(("crates/interp/", "crates/tlc-value/", "crates/value/",
+                                        "crates/intern/", "crates/trace/", "crates/cachefile/",
+                                        "crates/abi/", "src/", "specs/", "tests/")) for p in changed)
+    touched_metal = any(p.startswith("crates/metal/") for p in changed)
+    touched_host = global_hit or any(p.startswith(HOST_TRIGGER_PREFIXES) for p in changed)
+    touched_action = global_hit or any(p == "action.yml" or p.startswith("skills/") for p in changed)
+
+    linux_parts: list[dict[str, object]] = []
+
+    def add_linux(name: str, part: str, shard: str = "", cache: str = "cli", save: bool = False) -> None:
+        if any(j["part"] == part and j["shard"] == shard for j in linux_parts):
+            return
+        linux_parts.append({"name": name, "part": part, "shard": shard, "cache": cache, "save": save})
+
+    if global_hit or touched_runtime or touched_gen or touched_host:
+        add_linux("crates", "crates", "", "crates", True)
+    if global_hit or touched_gen or touched_runtime:
+        add_linux("crates-gen", "crates-gen", "", "crates", False)
+        add_linux("cli 1/4", "cli", f"1/{CLI_SHARDS}", "cli", True)
+    if global_hit or touched_xtask:
+        add_linux("xtask", "xtask", "", "xtask", True)
+
+    if "tests/check.rs" in changed:
+        n = SHARDED["check"]
+        for k in range(1, n + 1):
+            add_linux(f"check {k}/{n}", "check", f"{k}/{n}", "cli", False)
+    elif global_hit or touched_runtime:
+        add_linux(f"check 1/{SHARDED['check']}", "check", f"1/{SHARDED['check']}", "cli", False)
+
+    if "tests/tlc.rs" in changed:
+        n = SHARDED["tlc"]
+        for k in range(1, n + 1):
+            add_linux(f"tlc {k}/{n}", "tlc", f"{k}/{n}", "cli", False)
+    elif global_hit or any(p == "src/tlc.rs" or p.startswith("src/tlc/") for p in changed):
+        add_linux(f"tlc 1/{SHARDED['tlc']}", "tlc", f"1/{SHARDED['tlc']}", "cli", False)
+
+    for job_name, suites in CLI_JOBS.items():
+        if any(f"tests/{s}.rs" in changed for s in suites):
+            add_linux(job_name, job_name, "", "cli", False)
+
+    if linux_parts:
+        check_jobs(linux_parts)
+
+    macos_parts: list[dict[str, object]] = []
+    if touched_metal:
+        macos_parts.append({"part": "metal", "save": False})
+    if global_hit or touched_runtime or touched_metal:
+        macos_parts.append({"part": "core-fast", "save": True})
+
+    windows_parts: list[dict[str, object]] = []
+    if global_hit or touched_runtime:
+        windows_parts.append({"name": "core-fast", "part": "core-fast", "save": True})
+
+    return {
+        "matrix": {"include": linux_parts},
+        "run_tests": bool(linux_parts),
+        "run_build_linux": True,
+        "run_host": touched_host,
+        "macos_matrix": macos_parts,
+        "run_macos": bool(macos_parts),
+        "windows_matrix": windows_parts,
+        "run_windows": bool(windows_parts),
+        "run_action": touched_action,
+    }
+
+
+def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_soundness: bool = False) -> None:
+    changed: set[str] = set()
+    if not full_batch and base is not None:
+        try:
+            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+        except subprocess.CalledProcessError:
+            full_batch = True
+    plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
+    print("matrix=" + json.dumps(plan_data["matrix"], separators=(",", ":")))
+    print("macos_matrix=" + json.dumps(plan_data["macos_matrix"], separators=(",", ":")))
+    print("windows_matrix=" + json.dumps(plan_data["windows_matrix"], separators=(",", ":")))
+    for key in ("run_tests", "run_build_linux", "run_host", "run_macos", "run_windows", "run_action"):
+        print(f"{key}={'true' if plan_data[key] else 'false'}")
+
+
+def quick_pr(base: str | None = None) -> None:
+    """Fast PR front gate: directly affected crate unit tests + sub-second contract ratchets."""
+    import tomllib
+
+    started = time.monotonic()
+    changed: set[str] = set()
+    if base:
+        try:
+            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+        except subprocess.CalledProcessError:
+            changed = {"Cargo.toml"}
+
+    checks: list[Check] = []
+    prof = tuple(profile_args())
+
+    if any(p.startswith("xtask/") for p in changed):
+        checks.append(Check("xtask-lib", "xtask/", (
+            "cargo", "test", "--locked", *prof, "--manifest-path", "xtask/Cargo.toml", "--lib",
+        )))
+
+    direct_crates = sorted({
+        Path(p).parts[1] for p in changed
+        if len(Path(p).parts) >= 2 and Path(p).parts[0] == "crates"
+        and (ROOT / "crates" / Path(p).parts[1] / "Cargo.toml").is_file()
+        and Path(p).parts[1] not in {"host", "metal", "cuda"}
+    })
+    for crate_dir in direct_crates[:6]:
+        manifest = ROOT / "crates" / crate_dir / "Cargo.toml"
+        pkg = tomllib.loads(manifest.read_text())["package"]["name"]
+        if (ROOT / "crates" / crate_dir / "src/lib.rs").is_file():
+            checks.append(Check(f"lib-{pkg}", f"crates/{crate_dir}/", (
+                "cargo", "test", "--locked", *prof, "-p", pkg, "--lib",
+            )))
+
+    if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(GPU_RATCHET_PREFIXES) for p in changed):
+        checks.append(Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
+            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
+        )))
+    if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in changed):
+        checks.append(Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
+            "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
+        )))
+
+    if not checks:
+        print(f"quick-pr: no affected Rust crates (0 checks in {time.monotonic() - started:.2f}s)")
+        return
+    if not run_checks(checks):
+        sys.exit(1)
+    print(f"quick-pr: passed {len(checks)} checks in {time.monotonic() - started:.2f}s")
 
 
 @contextmanager
@@ -1122,7 +1339,7 @@ def cargo_target(path: Path) -> CargoTarget | None:
     return CargoTarget(root, ("--lib",))
 
 
-def impact(paths: set[str]) -> Iterator[Check]:
+def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> Iterator[Check]:
     import tomllib
 
     if any(p.startswith("scripts/") for p in paths):
@@ -1134,6 +1351,10 @@ def impact(paths: set[str]) -> Iterator[Check]:
     yield Check("check-arch", "xtask/", ("cargo", "xtask", "check-arch"))
     yield Check("check-internal-ids", "xtask/", ("cargo", "xtask", "check-internal-ids",
                                                 "--include-untracked"))
+    if base and any(p.startswith(("tests/", "crates/", "xtask/tests/")) and p.endswith(".rs") for p in paths):
+        yield Check("check-test-ratchet", "xtask/", ("cargo", "xtask", "check-test-ratchet",
+                                                     "--base", base, "--head", "HEAD"))
+    prof = tuple(profile_args())
     targets: dict[CargoTarget, list[Path]] = {}
     for name in sorted(paths):
         path = Path(name)
@@ -1151,11 +1372,13 @@ def impact(paths: set[str]) -> Iterator[Check]:
             continue
         args = ("--locked", "--manifest-path", str(manifest), "-p", package, *target.flags)
         if package == "warpspec-host":
-            args += ("--features", "dynamic,lean")
+            features = "dynamic,lean" if target.suite == "model_abi" else "lean"
+            args += ("--features", features)
         owner = str(target.root) if target.root != Path(".") else "src/"
         if target.suite:
             owner = str(target.root / "tests" / target.suite)
-        yield Check("clippy", owner, ("cargo", "clippy", *args, "--", "-D", "warnings"))
+        if not quick:
+            yield Check("clippy", owner, ("cargo", "clippy", *args, "--", "-D", "warnings"))
         if package == "warpspec" and target.suite == "soundness_audit":
             modules = {Path(p.parts[2]).stem for p in files if len(p.parts) >= 3}
             modules -= {"support", "fixtures"}
@@ -1179,12 +1402,21 @@ def impact(paths: set[str]) -> Iterator[Check]:
             filters = ("--exact", "orbit_liveness_flag_is_unknown")
         elif package == "warpspec" and target.suite == "tlc":
             filters = ("--exact", "a_cfg_tlc_cannot_read_stops_it_before_sany")
-        yield Check("test", owner, ("cargo", "test", *args, "--", *filters))
+        yield Check("test", owner, ("cargo", "test", *prof, *args, "--", *filters))
+    if any(p.startswith(GPU_RATCHET_PREFIXES) for p in paths):
+        yield Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
+            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
+        ))
+    if any(p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in paths):
+        yield Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
+            "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
+        ))
 
 
 def run_checks(checks: list[Check]) -> bool:
     passed = True
     for check in checks:
+        started = time.monotonic()
         print("+ " + shlex.join(check.command), file=sys.stderr, flush=True)
         try:
             if check.command[:2] == ("python3", "scripts/ci_tests.py"):
@@ -1205,6 +1437,8 @@ def run_checks(checks: list[Check]) -> bool:
             print(error, file=sys.stderr)
             check.failure(1)
         else:
+            print(f"  ok {check.name} ({check.owner}) in {time.monotonic() - started:.2f}s",
+                  file=sys.stderr, flush=True)
             continue
         passed = False
     return passed
@@ -1235,32 +1469,36 @@ def fast_local(argv: list[str]) -> None:
     parser.add_argument("--paths", nargs="+")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--quick", action="store_true",
+                        help="Skip clippy for fast inner-loop incremental feedback")
     options = parser.parse_args(argv)
+    started = time.monotonic()
     changed, tree = snapshot(options.base)
     paths = set(options.paths) if options.paths else changed
     preflight = Check("preflight", "scripts/ci_tests.py", ("python3", "scripts/ci_tests.py", "validate"))
-    checks = list(impact(paths))
+    checks = list(impact(paths, base=options.base if not options.paths else None, quick=options.quick))
     if options.dry_run:
         for check in [preflight, *checks]:
             print(f"{check.owner}  {shlex.join(check.command)}")
         return
     with local_build(local=True):
-        stamp = Path(os.environ["CARGO_TARGET_DIR"]) / "fast-local.sha256"
+        stamp = Path(os.environ["CARGO_TARGET_DIR"]) / ("fast-local-quick.sha256" if options.quick else "fast-local.sha256")
         key = fingerprint(tree, paths, checks)
         if key and not options.force and stamp.is_file() and stamp.read_text() == key:
-            print("fast-local: reused (unchanged)")
+            print(f"fast-local: reused (unchanged) in {time.monotonic() - started:.2f}s")
             return
         stamp.unlink(missing_ok=True)
         valid = run_checks([preflight])
         if not valid:
-            checks = [c for c in checks if c.name not in {"test", "audit", "fast-audit"}]
+            checks = [c for c in checks if c.name not in {"test", "audit", "fast-audit",
+                                                          "gpu-ratchet", "metamorphic-ratchet"}]
         if not run_checks(checks) or not valid:
             sys.exit(1)
         if snapshot(options.base)[1] != tree:
             fail("inputs changed during fast-local, rerun the checks")
         if key:
             stamp.write_text(key)
-        print(f"fast-local: passed {len(checks) + 1} checks")
+        print(f"fast-local: passed {len(checks) + 1} checks in {time.monotonic() - started:.2f}s")
 
 
 def main(argv: list[str]) -> None:
@@ -1318,6 +1556,16 @@ def dispatch(argv: list[str]) -> None:
             windows_matrix()
         case ["windows-matrix", "--pull-request"] if not extra:
             windows_matrix(pull_request=True)
+        case ["pr-plan", "--full"] if not extra:
+            emit_pr_plan(full_batch=True)
+        case ["pr-plan", "--full", "--include-soundness"] if not extra:
+            emit_pr_plan(full_batch=True, include_soundness=True)
+        case ["pr-plan", "--base", base] if not extra:
+            emit_pr_plan(base=base, full_batch=False)
+        case ["quick-pr"] if not extra:
+            quick_pr()
+        case ["quick-pr", "--base", base] if not extra:
+            quick_pr(base=base)
         case ["kani-matrix"] if not extra:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:
