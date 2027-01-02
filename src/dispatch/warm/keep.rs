@@ -19,7 +19,7 @@ use warpspec_interp::{
 
 use super::super::{CheckEffects, ExecModel, Plan, TraceWalks};
 use crate::{
-    cache::{Store, WarmStartupMeta, key::Key},
+    cache::{Store, WarmStartupMeta, WarmWalk, key::Key},
     report,
 };
 
@@ -66,14 +66,18 @@ impl Candidate {
             searched,
         } = cold;
         let image = (*image)?;
-        let (init_generated, walk_actions) = match (&request.search, claim.outcome()) {
+        let (init_generated, walk) = match (&request.search, claim.outcome()) {
             (Search::Bfs, SearchExit::Bfs(BfsExit::Finished { totals, .. })) => {
                 (totals.initial, None)
             }
             (Search::Simulate(walks) | Search::Generate(walks), SearchExit::Simulate(exit))
                 if matches!(exit.end, WalkEnd::Completed) =>
             {
-                (exit.stats.initial, Some(walks.actions))
+                let walk = WarmWalk {
+                    actions: walks.actions,
+                    temporal_checks: ready.temporal_checks(),
+                };
+                (exit.stats.initial, Some(walk))
             }
             _ => return None,
         };
@@ -116,7 +120,7 @@ impl Candidate {
                 bounded_by_slots: ready.bounded_by_slots(),
                 deadlock: request.deadlock,
                 liveness: request.liveness,
-                walk_actions,
+                walk,
                 init_generated,
             },
         })
