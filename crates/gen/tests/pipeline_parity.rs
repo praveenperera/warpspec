@@ -1305,10 +1305,7 @@ fn java_operators_that_read_the_run() {
 fn regression_specs() {
     let cases = [
         ("JavaBits", Answer::Compiles(End::Pass, (5, 5, 5))),
-        (
-            "DyadicMsgs",
-            Answer::Stops(End::Pass, (10, 22, 6), Some(TrapReason::Unsupported)),
-        ),
+        ("DyadicMsgs", Answer::Compiles(End::Pass, (10, 22, 6))),
         ("RecTailLoop", Answer::Compiles(End::Pass, (1296, 4321, 5))),
         ("AngleWitness", Answer::Compiles(End::Pass, (2, 4, 1))),
         ("SeqTailWord", Answer::Compiles(End::Pass, (7, 22, 4))),

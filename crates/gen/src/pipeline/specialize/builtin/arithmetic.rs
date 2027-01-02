@@ -16,6 +16,9 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 /// Most integers an interval whose bounds are known only at run time is listed over
 const INTERVAL_ROOM: i64 = 256;
 
+/// Factors after which a power of any integer but -1, 0 and 1 is outside 32 bits
+const MOST_FACTORS: i32 = 32;
+
 impl<'a> Spec<'a> {
     pub(in crate::pipeline::specialize) fn static_power(
         &mut self,
@@ -240,17 +243,52 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// `x ^ y` on values known at compile time
+    /// `x ^ y`, by repeated multiplication where an operand is known only at run time
     pub(super) fn power(&mut self, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let x = self.integer(x, FaultCause::EvalError, id)?;
         let y = self.integer(y, FaultCause::EvalError, id)?;
-        let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) else {
-            return unsupported("an exponent of values known only at run time");
-        };
-        self.integer_result(
-            self.input.config.integers.power(i64::from(p), i64::from(q)),
-            id,
-        )
+        if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {
+            return self.integer_result(
+                self.input.config.integers.power(i64::from(p), i64::from(q)),
+                id,
+            );
+        }
+        let int = |s: &Self, i: i32| CoreVal::Static(s.tree.int(i));
+        let (zero, one, two) = (int(self, 0), int(self, 1), int(self, 2));
+        let natural = self.compare(CoreBinOp::Ge, y.clone(), zero.clone(), id)?;
+        let label = "The second argument of ^ should be a natural number".into();
+        self.check(natural, FaultCause::ModuleError, label, id)?;
+        let raised = self.compare(CoreBinOp::Gt, y.clone(), zero.clone(), id)?;
+        let below = self.compare(CoreBinOp::Lt, x.clone(), zero.clone(), id)?;
+        let above = self.compare(CoreBinOp::Gt, x.clone(), zero, id)?;
+        let nonzero = self.connect(false, below, above);
+        let defined = self.connect(false, raised.clone(), nonzero);
+        let label = "0^0 is undefined.".into();
+        self.check(defined, FaultCause::ModuleError, label, id)?;
+
+        // the powers of -1, 0 and 1 repeat, so one or two factors give the power. Those of any
+        // other integer grow and leave 32 bits by the 32nd factor, which ends the walk there
+        let low = self.compare(CoreBinOp::Ge, x.clone(), int(self, -1), id)?;
+        let high = self.compare(CoreBinOp::Le, x.clone(), one.clone(), id)?;
+        let repeats = self.connect(true, low, high);
+        let factors = self.cond(
+            repeats,
+            |s| {
+                let odd = s.divide(Division::Modulo, y.clone(), two.clone(), id)?;
+                let repeated = s.arith(CoreBinOp::Sub, two, odd, id)?;
+                s.cond(raised, |_| Ok(repeated), |s| s.int(0))
+            },
+            |s| {
+                let most = int(s, MOST_FACTORS);
+                let fits = s.compare(CoreBinOp::Le, y.clone(), most.clone(), id)?;
+                s.select(fits, y.clone(), most)
+            },
+        )?;
+        let shape = self.shapes.int(Span::new(0, MOST_FACTORS.into()));
+        let factors = self.held_as(factors, shape);
+        self.position_walk(one, factors, None, id, |s, _, power| {
+            s.arith(CoreBinOp::Mul, power, x.clone(), id)
+        })
     }
 
     /// The value of an integer operation on known operands, or TLC's error it raises here
