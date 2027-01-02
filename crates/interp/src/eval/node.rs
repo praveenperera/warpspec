@@ -441,16 +441,7 @@ impl<'p> Machine<'p> {
                         return res;
                     }
                 }
-                let rv = match &r.kind {
-                    // one field of a record the Java builds, whose order it then never shows
-                    ExprKind::Builtin(BuiltinId::Java(op), args)
-                        if op.gives_result_record()
-                            && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
-                    {
-                        self.java_call(*op, args, env, cx, crate::java::Taken::OneField)?
-                    }
-                    _ => self.eval(r, env, cx)?,
-                };
+                let rv = self.eval(r, env, cx)?;
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
                 let rv = concrete_function(&rv, self.budget())?;

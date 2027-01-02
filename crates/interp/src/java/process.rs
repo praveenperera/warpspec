@@ -30,31 +30,30 @@ impl<'p> Machine<'p> {
     }
 
     /// The record IOUtils' process and serialization operators give, its fields in the Java's
-    /// order, which [`Machine::result_order`] has found to be TLC's where it is taken whole
+    /// order, where [`Machine::admit_result_record`] let the operator run
     pub(super) fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
-        Value::insertion_record(
+        Value::sharing_record(
             vec![
                 (i.atom("exitValue"), Value::Int(exit)),
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
                 (i.atom("stderr"), Value::Str(i.atom(stderr))),
             ],
+            &self.startup.exec_names,
             self.budget(),
         )
     }
 
-    /// Refuses `op`'s result record taken whole where TLC's order of the names `exitValue`,
-    /// `stdout`, `stderr` is not the Java's. Every such record shares one static array of
-    /// those names, which normalizing any of them sorts in place under all the others, whose
-    /// values then pair with the wrong names
-    pub(super) fn result_order(&self, op: JavaNative) -> R<()> {
-        let i = &self.prog.interner;
-        let names = [i.atom("exitValue"), i.atom("stdout"), i.atom("stderr")];
-        if names[0] < names[1] && names[1] < names[2] {
+    /// Refuses `op`, whose result record pairs its values with the wrong names. IOUtils gives
+    /// every such record the one static array `exitValue`, `stdout`, `stderr`, which
+    /// normalizing any of them (a comparison, a set, a state, a constant) sorts in place. The
+    /// array changes only where TLC's order of those names is not the Java's
+    pub(super) fn admit_result_record(&self, op: JavaNative) -> R<()> {
+        if !self.startup.exec_names.sorted() {
             return Ok(());
         }
         Err(Fault::unsupported(format!(
-            "{}'s result record taken whole, which TLC holds with its fields in the Java's order exitValue, stdout, stderr, unlike its order of those names here (reading one field is computed)",
+            "{} after TLC normalized an earlier result record of IOUtils, which sorted the array of field names exitValue, stdout, stderr that the Java builds every such record with",
             op.name()
         )))
     }

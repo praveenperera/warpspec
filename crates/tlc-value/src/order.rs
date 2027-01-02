@@ -79,6 +79,37 @@ impl Slots {
 #[derive(Debug)]
 pub struct NormFlag(Cell<bool>);
 
+/// An array of field names several of TLC's records hold in common, as written. Normalizing
+/// one of those records sorts the array under all the others, whose values then stand beside
+/// the wrong names, and so do those of a record made with the array later. The one record
+/// that was normalized reads as it should, so only the use of another one depends on when
+/// Java sorted the array
+#[derive(Debug)]
+pub struct SharedNames(Rc<NormFlag>);
+
+impl Default for SharedNames {
+    fn default() -> Self {
+        Self(Rc::new(NormFlag(Cell::new(false))))
+    }
+}
+
+impl SharedNames {
+    /// Whether a record that holds the array was normalized, which sorted it
+    pub fn sorted(&self) -> bool {
+        self.0.0.get()
+    }
+
+    /// Takes the array up in the state another machine of the same run left it
+    pub fn set_sorted(&self, sorted: bool) {
+        self.0.0.set(sorted);
+    }
+
+    /// Whether a value still holds a record made with the array
+    pub fn held(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+}
+
 /// A list TLC holds as written until something normalizes it in place. Only
 /// [`Order::written`] makes one, unnormalized, so no caller can mark a list normalized that
 /// no [`Normalizer`] sorted:
@@ -94,6 +125,8 @@ pub struct NormFlag(Cell<bool>);
 pub struct Written {
     slots: Slots,
     flag: Rc<NormFlag>,
+    /// The array of names it shares with other records, if it is not its own
+    names: Option<Rc<NormFlag>>,
 }
 
 impl Written {
@@ -107,11 +140,12 @@ impl Written {
         self.flag.0.get()
     }
 
-    // a copy is a new Java object, normalized as its source is now
+    // a copy is a new Java object, normalized as its source is now, with its own names
     fn copied(&self) -> Self {
         Self {
             slots: self.slots.clone(),
             flag: Rc::new(NormFlag(Cell::new(self.normalized()))),
+            names: None,
         }
     }
 }
@@ -140,6 +174,16 @@ impl Order {
         Order::Written(Written {
             slots,
             flag: Rc::new(NormFlag(Cell::new(false))),
+            names: None,
+        })
+    }
+
+    /// [`Order::written`] for a record that holds its names in the array `names`
+    pub(crate) fn written_sharing(slots: Slots, names: &SharedNames) -> Self {
+        Order::Written(Written {
+            slots,
+            flag: Rc::new(NormFlag(Cell::new(false))),
+            names: Some(Rc::clone(&names.0)),
         })
     }
 
@@ -149,6 +193,7 @@ impl Order {
         Order::Written(Written {
             slots: Slots::identity(len),
             flag: Rc::new(NormFlag(Cell::new(true))),
+            names: None,
         })
     }
 
@@ -371,6 +416,13 @@ impl<'a> Normalizer<'a> {
         }
     }
 
+    fn set(self, flag: &Rc<NormFlag>) {
+        flag.0.set(true);
+        if let Some(log) = self.log {
+            log.record(flag);
+        }
+    }
+
     /// Normalizes `order` in place
     pub(crate) fn normalize(self, order: &Order) -> R<()> {
         match order {
@@ -380,10 +432,18 @@ impl<'a> Normalizer<'a> {
                         "function or record normalization depends on evaluation order",
                     ));
                 }
-                w.flag.0.set(true);
-                if let Some(log) = self.log {
-                    log.record(&w.flag);
+                if let Some(names) = &w.names {
+                    // beside this record and the array's owner
+                    if names.0.get() || Rc::strong_count(names) > 2 {
+                        return Err(Fault::unsupported(
+                            "normalizing one of several records whose field names TLC's Java \
+                             holds in one array, which sorts the names of the others away from \
+                             their values",
+                        ));
+                    }
+                    self.set(names);
                 }
+                self.set(&w.flag);
                 Ok(())
             }
             Order::Written(_) | Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => Ok(()),
@@ -1129,6 +1189,44 @@ mod tests {
             crate::formats::to_json(&value, b).unwrap(),
             r#"{"z":1,"a":2}"#
         );
+    }
+
+    /// Java sorts the one array of names under every record that holds it, so a record is
+    /// sorted only while no other one is held, and the log puts the array back too
+    #[test]
+    fn a_shared_array_of_names_sorts_under_one_record_alone() {
+        let journal = OrderLog::default();
+        let b = Budget::TLC32_TEST.with_order_log(&journal);
+        let atoms = Interner::default();
+        let (a, z) = (atoms.atom("a"), atoms.atom("z"));
+        let names = SharedNames::default();
+        let record = |n| {
+            let fields = vec![(z.clone(), Value::Int(n)), (a.clone(), Value::Int(2))];
+            Value::sharing_record(fields, &names, b).unwrap()
+        };
+        let json = |v: &Value| crate::formats::to_json(v, b).unwrap();
+        assert!(!names.held());
+        let (one, other) = (record(1), record(3));
+        assert!(names.held());
+
+        assert!(one.deep_normalize(b).unwrap_err().is_refusal());
+        assert_eq!(json(&one), r#"{"z":1,"a":2}"#);
+        assert!(!names.sorted());
+
+        drop(other);
+        journal.isolated(|| {
+            one.deep_normalize(b).unwrap();
+            assert!(names.sorted());
+        });
+        assert!(!names.sorted());
+        assert_eq!(json(&one), r#"{"z":1,"a":2}"#);
+
+        // another name for the one record is no second record
+        let alias = one.clone();
+        alias.deep_normalize(b).unwrap();
+        assert!(names.sorted());
+        assert_eq!(json(&one), r#"{"a":2,"z":1}"#);
+        one.deep_normalize(b).unwrap();
     }
 
     // the lazy variant a case wraps its record in, drawn from an exhaustive match so a new

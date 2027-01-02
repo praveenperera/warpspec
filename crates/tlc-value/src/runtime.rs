@@ -200,6 +200,22 @@ impl Value {
         })
     }
 
+    /// [`Self::insertion_record`] for a record whose names TLC's Java holds in the array
+    /// `names` with those of other records. The caller checks that nothing sorted it
+    pub fn sharing_record(
+        fields: Vec<(crate::Atom, Self)>,
+        names: &crate::order::SharedNames,
+        b: Budget<'_>,
+    ) -> R<Self> {
+        Self::ordered_record(fields, b, |slots| {
+            if slots.is_identity() {
+                Order::Sorted
+            } else {
+                Order::written_sharing(slots, names)
+            }
+        })
+    }
+
     fn ordered_record(
         fields: Vec<(crate::Atom, Self)>,
         b: Budget<'_>,

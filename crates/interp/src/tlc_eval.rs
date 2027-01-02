@@ -189,6 +189,8 @@ fn convert(v: Value, constant: bool, budget: Budget<'_>) -> R<Value> {
     if let Value::LazyFun(_) = v {
         return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
     }
+    // `toSetEnum()` of what is no set gives nothing, and then `toFcnRcd()` is asked
+    let v = v.to_fcn_rcd(budget)?.unwrap_or(v);
     value::to_set_enum(v, constant, budget)
 }
 

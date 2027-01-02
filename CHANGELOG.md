@@ -41,6 +41,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order where `T` may fail on a member.
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
+- A whole `IOExec`, `IOEnvExec`, `Serialize` or `Deserialize` result prints, compares and goes into sets with its fields in TLC's order. The check stops only where TLC reads the fields of a second such result wrongly, after it sorted the first.
+- `TLCEval` of a record prints it in TLC's order of the fields from then on, also where the argument reads a bound name.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
 - `SYMMETRY` with a `VIEW` that leaves out a stored function is refused where the answer depends on the order TLC compares variables in.
 

@@ -61,14 +61,6 @@ pub use effects::{EffectObserver, StartupWrite};
 pub(crate) use pending_writes::PendingWrite;
 pub use pending_writes::{HeldUpdate, HeldWrite, PendingWrites};
 
-/// How much of a Java operator's value its caller takes
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Taken {
-    Whole,
-    /// One field of a result record, whose order of fields the caller cannot see
-    OneField,
-}
-
 /// A Java method with its evaluated arguments, and all that a method which only computes may
 /// use. It holds no [`Machine`], so no implementation given one alone can reach the host, a
 /// register, a random draw or the state being evaluated
@@ -130,8 +122,7 @@ fn short_name(op: JavaNative) -> &'static str {
 }
 
 impl<'p> Machine<'p> {
-    /// The value of Java operator `op` applied to `args`, of which the caller takes what
-    /// `taken` says. Refuses an operator that may not run here before evaluating any argument,
+    /// The value of Java operator `op` applied to `args`. Refuses an operator that may not run here before evaluating any argument,
     /// then evaluates them as TLC's Java takes them and hands them to the owner of `op`'s
     /// effect class
     pub(crate) fn java_call(
@@ -140,12 +131,11 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-        taken: Taken,
     ) -> R<Value> {
         let admitted = self.admit(op)?;
-        // the names' order is fixed at load, so this refuses before any effect
-        if taken == Taken::Whole && op.gives_result_record() {
-            self.result_order(op)?;
+        // before any effect of the operator
+        if op.gives_result_record() {
+            self.admit_result_record(op)?;
         }
         if op.id().environment_init() == Some(EnvironmentInit::BeforeArguments) {
             self.initialize_io_utils()?;

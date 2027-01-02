@@ -316,12 +316,7 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
     ("tests/specs/review", "CborSetOrdered", 0, Interp::Exits(0)),
     ("tests/specs/review", "ChiSquareZero", 10, Interp::Exits(10)),
     // IOExec's record printed whole by ToString, in the Java's order of its fields
-    (
-        "tests/specs/review",
-        "ExecShapeBuilt",
-        0,
-        Interp::Refuses("result record taken whole"),
-    ),
+    ("tests/specs/review", "ExecShapeBuilt", 0, Interp::Exits(0)),
     // a record literal keeps its written order, so ToString prints it as TLC does
     (
         "tests/specs/review",

@@ -16094,7 +16094,7 @@ fn review_fixtures_exit_as_tlc_does() {
         // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
         ("ChiSquareZero", 10),
         // records Java builds print in its order, records the spec writes in TLC's
-        ("ExecShapeBuilt", 1),
+        ("ExecShapeBuilt", 0),
         ("ExecShapeLiteral", 10),
         ("CounterExampleLiteral", 10),
         // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
@@ -16167,10 +16167,6 @@ fn review_fixtures_exit_as_tlc_does() {
         if out.status.code() != Some(code) {
             let exit = out.status.code();
             wrong.push(format!("{spec}: {exit:?}, want {code}: {}", stdout(&out)));
-        }
-        if spec == "ExecShapeBuilt" {
-            let text = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
-            assert!(text.contains("result record taken whole"), "{text}");
         }
         if spec == "TextErrors" {
             assert_eq!(

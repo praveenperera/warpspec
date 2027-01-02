@@ -7,6 +7,7 @@ use std::rc::{Rc, Weak};
 use warpspec_sema::hir::{ExprId, OpId};
 use warpspec_sema::jvm::EnumerableRandom;
 use warpspec_tlc_value::memory::admit_hashmap_insert;
+use warpspec_tlc_value::order::SharedNames;
 
 use crate::check::{CheckMessages, InitDiagnostic};
 use crate::check::{PrintPhase, Printing};
@@ -188,6 +189,8 @@ pub(crate) struct StartupState {
     /// the set, so exceeding `-maxSetSize` there does not show that TLC would
     pub(crate) rereads_written: Cell<bool>,
     pub(super) environment_loaded: Cell<bool>,
+    /// The field names of every result record IOUtils gives, which its class holds in one array
+    pub(crate) exec_names: SharedNames,
     /// Whether startup observed the run's worker count or walk parameters via `TLCGet("config")`
     pub(crate) observed_run_config: Cell<bool>,
     /// Whether startup is unrolling a PROPERTY's quantifiers or splitting Next into actions, both
