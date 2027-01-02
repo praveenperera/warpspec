@@ -24,6 +24,19 @@ Written for a session that has the brief and none of my memory. The product work
 | `soundness_audit.bag_dispatch` | 3257b10 | 15 passed, 0 failed, 0 ignored | 1048s |
 | `soundness_audit.chi_square_boundary` | 3257b10 | 1 passed, 0 failed, 0 ignored | 61s |
 | `soundness_audit.check_order_table` | 3257b10 | 26 passed, 0 failed, 0 ignored | 729s |
+| `soundness_audit.conformance` | 7274706 | 12 passed, 0 failed, 0 ignored | 215s |
+| `soundness_audit.config_props` | 7274706 | 14 passed, 0 failed, 0 ignored | 233s |
+| `soundness_audit.connected_components` | 7274706 | 10 passed, 0 failed, 0 ignored | 104s |
+| `soundness_audit.effect_order` | 7274706 | 8 passed, 0 failed, 0 ignored | 56s |
+| `view_identity` | 7274706 | 45 passed, 0 failed, 0 ignored | 502s |
+| `soundness_audit.emitted_stop` | 7274706 | 1 passed, 0 failed, 0 ignored | 162s |
+| `soundness_audit.continue_invariants` | 7274706 | 9 passed, 0 failed, 0 ignored | 312s |
+| `soundness_audit.full_table` | 7274706 | 3 passed, 0 failed, 0 ignored | 134s |
+| `soundness_audit.exit_codes` | 7274706 | 29 passed, 0 failed, 0 ignored | 307s |
+| `soundness_audit.first_stop` | 7274706 | 17 passed, 0 failed, 0 ignored | 438s |
+| `soundness_audit.generator_record` | 7274706 | 4 passed, 0 failed, 0 ignored | 178s |
+| `soundness_audit.hostile_text` | 7274706 | 28 passed, 0 failed, 0 ignored | 229s |
+| `soundness_audit.init_effects` | 7274706 | 17 passed, 0 failed, 0 ignored | 231s |
 <!--/run-->
 
 ## State in short
