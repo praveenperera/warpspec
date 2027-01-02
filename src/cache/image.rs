@@ -3,7 +3,7 @@
 use super::{
     entry::{Encoded, EntryFile},
     key::Key,
-    lease::{PublishPermit, Published, SharedLayout},
+    lease::{PublishPermit, Published, SharedLayout, StagedEntry},
     meta::JitMeta,
     policy::Limits,
 };
@@ -112,6 +112,9 @@ pub(super) enum CacheOutcome {
     TooLarge,
     /// Compiled, as the limits keep no image
     Disabled,
+    /// Compiled, and not kept: the cache could not be written, or a file warpspec did not write
+    /// has the name of the entry
+    NotKept,
 }
 
 /// One verdict package's code image in the cache at `root`
@@ -215,8 +218,15 @@ impl ImageEntry<'_> {
             None => {
                 let meta = JitMeta::of(self.verdict.package, encoded.bytes())
                     .and_then(|meta| meta.encode(self.key));
-                permit.stage_image(&encoded, meta.as_ref())?.publish()?;
-                (artifact, CacheOutcome::Published)
+                let kept = permit
+                    .stage_image(&encoded, meta.as_ref())
+                    .and_then(StagedEntry::publish);
+                match kept {
+                    Ok(Published::Whole | Published::ImageOnly) => {
+                        (artifact, CacheOutcome::Published)
+                    }
+                    Err(_) => return Ok((artifact, CacheOutcome::NotKept)),
+                }
             }
         };
         self.limits.trim(layout.release());

@@ -13,7 +13,7 @@ const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
 /// A warm header also ends with the hex key of its code image
 pub(super) const WARM_HEADER_LEN: usize = HEADER_LEN + 64;
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
-const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
+pub(super) const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
 const META_FORMAT: u32 = 2;
 const WARM_FORMAT: u32 = 2;
 

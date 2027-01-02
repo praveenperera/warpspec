@@ -1,5 +1,9 @@
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "cache_eviction/ownership.rs"]
+mod ownership;
+#[path = "support/cache.rs"]
+mod support;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -361,15 +365,19 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
+    let kernels = |status: &Value| {
+        let mut entries = status["entry_list"].as_array().unwrap().clone();
+        entries.retain(|e| e["area"] == "kernels");
+        entries
+    };
     let bytes = (ptx.len() + cubin.len()) as u64;
     let status = run(&["status"], bytes);
-    assert_eq!(status["total_bytes"], bytes * 2);
-    let entries = status["entries"].as_array().unwrap();
+    assert_eq!(status["managed_bytes"], bytes * 2);
+    let entries = kernels(&status);
     assert_eq!(entries.len(), 4);
     for file in &owned {
         assert!(entries.iter().any(|e| entry_path(e) == file.as_path()
             && e["bytes"] == fs::metadata(file).unwrap().len()
-            && e["area"] == "code"
             && e["old"] == false));
     }
     for file in &owned[..2] {
@@ -386,7 +394,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     assert!(owned[..2].iter().all(|p| !p.exists()));
     assert!(owned[2..].iter().all(|p| p.exists()));
     assert_eq!(run(&["clean", "--code"], bytes)["removed_entries"], 2);
-    assert_eq!(run(&["status"], bytes)["total_bytes"], 0);
+    assert_eq!(run(&["status"], bytes)["managed_bytes"], 0);
     assert!(owned.iter().all(|p| !p.exists()));
     assert!(foreign.iter().all(|p| p.exists()));
 
@@ -411,12 +419,11 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
         legacy_owned.push((cubin_file, old));
     }
     let status = run(&["status"], u64::MAX);
-    let entries = status["entries"].as_array().unwrap();
+    let entries = kernels(&status);
     assert_eq!(entries.len(), 8);
     for (file, old) in &legacy_owned {
         assert!(entries.iter().any(|e| entry_path(e) == file.as_path()
             && e["bytes"] == fs::metadata(file).unwrap().len()
-            && e["area"] == "code"
             && e["old"] == *old));
     }
     assert_eq!(run(&["clean", "--old"], u64::MAX)["removed_entries"], 4);
@@ -439,44 +446,38 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
 
 #[test]
 fn age_size_and_scope_preserve_unmanaged_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args(["cache", "--cache-dir"])
-            .arg(root)
-            .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let code = root.join("v1/code");
-    fs::create_dir_all(&code).unwrap();
-    let old = code.join(format!("{}.wscode", "a".repeat(64)));
-    let new = code.join(format!("{}.wscode", "b".repeat(64)));
-    let foreign = code.join("notes");
-    for file in [&old, &new, &foreign] {
-        fs::write(file, "1234").unwrap()
-    }
-    fs::File::options()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(172800))
-        .unwrap();
-    assert_eq!(run(&["status"])["total_bytes"], 8);
+    let cache = support::Cache::new();
+    let named = |digit: &str| format!("v1/code/{}.wscode", digit.repeat(64));
+    let old = cache.put(&named("a"), support::image());
+    let new = cache.put(&named("b"), support::image());
+    let size = support::image().len();
+    // the name of an image does not make one, nor does its place
+    let foreign = [
+        cache.put(&named("c"), "1234"),
+        cache.put("v1/code/notes", "1234"),
+    ];
+    let day = Duration::from_secs(86_400);
+    support::age(&old, 2 * day);
+    support::age(&foreign[0], 2 * day);
+    let run = |args: &[&str]| cache.ok(args);
+    assert_eq!(run(&["status"])["managed_bytes"], 2 * size);
+    assert_eq!(run(&["status"])["total_bytes"], 2 * size + 8);
     assert_eq!(
         run(&["prune", "--max-age", "1", "--dry-run"])["removed_entries"],
         1
     );
     assert!(old.exists());
-    assert_eq!(run(&["prune", "--max-bytes", "4"])["removed_bytes"], 4);
+    assert_eq!(
+        run(&["prune", "--max-bytes", &size.to_string()])["removed_bytes"],
+        size
+    );
     assert!(!old.exists() && new.exists());
     assert_eq!(run(&["clean", "--models"])["removed_entries"], 0);
     assert_eq!(run(&["clean", "--code"])["removed_entries"], 1);
-    assert!(!new.exists() && foreign.exists());
+    assert!(!new.exists());
+    for file in foreign {
+        assert_eq!(fs::read(file).unwrap(), b"1234");
+    }
 }
 
 #[test]
@@ -547,7 +548,7 @@ fn prune_all_includes_old_and_nvrtc_and_obeys_shared_locks() {
         fs::create_dir_all(root.join(area)).unwrap();
         fs::write(
             root.join(area).join(format!("{}.wscode", "a".repeat(64))),
-            "entry",
+            support::image(),
         )
         .unwrap();
     }
@@ -593,7 +594,7 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
     fs::create_dir_all(root.join("v1")).unwrap();
     fs::create_dir_all(&outside).unwrap();
     let entry = outside.join(format!("{}.wscode", "c".repeat(64)));
-    fs::write(&entry, "foreign").unwrap();
+    fs::write(&entry, support::image()).unwrap();
     for area in ["v1/code", "code", "v1/cuda", "v1/ptx"] {
         std::os::unix::fs::symlink(&outside, root.join(area)).unwrap();
     }
@@ -614,13 +615,13 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             report[if args[0] == "status" {
-                "total_bytes"
+                "managed_bytes"
             } else {
                 "removed_entries"
             }],
             0
         );
-        assert_eq!(fs::read(&entry).unwrap(), b"foreign");
+        assert_eq!(fs::read(&entry).unwrap(), support::image());
         assert_eq!(fs::read(&kernel).unwrap(), b"WSCUBIN1\x7fELF");
     }
 }
@@ -629,12 +630,14 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
 fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let name = "e".repeat(64);
+    let name = support::build_hash();
     let target = root.join("v1/targets").join(&name);
     fs::create_dir_all(&target).unwrap();
     let marker = format!("warpspec-host-target\n{name}\n");
     fs::write(target.join(".warpspec-target"), &marker).unwrap();
-    fs::File::create(target.join("build"))
+    let deps = target.join("target/release/deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::File::create(deps.join("libserde-1a2b.rlib"))
         .unwrap()
         .set_len(129 << 20)
         .unwrap();
@@ -657,11 +660,11 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
     let status = cache(&["status"]);
     let bytes = (129 << 20) + marker.len();
     assert!(
-        status["entries"]
+        status["entry_list"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["area"] == "target" && e["bytes"] == bytes && e["old"] == false)
+            .any(|e| e["area"] == "build" && e["bytes"] == bytes && e["old"] == false)
     );
     assert_eq!(
         cache(&["prune", "--target", "--max-bytes", "0"])["removed_bytes"],

@@ -9,21 +9,19 @@ use super::{
 use crate::{
     device::{CudaCompiler, cuda::KernelCache},
     request::{CacheLimit, CachePolicy},
+    runner::runtime::Tree,
 };
 use warpspec_cachefile::Replace;
+use warpspec_cranelift::wscode;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, SuccessorSink};
 use warpspec_interp::PackedModel;
 use warpspec_lir::meta::Pruned;
 
 fn trim(root: &Path, max_bytes: u64) -> eviction::Trimmed {
-    let layout = ExclusiveLayout::try_hold(root).unwrap();
+    let layout = ExclusiveLayout::try_hold(root).unwrap().unwrap();
     let entries = eviction::scan(root).unwrap();
-    eviction::trim(
-        entries,
-        eviction::Limit::Bytes(max_bytes),
-        Removal::Under(&layout),
-    )
-    .unwrap()
+    let limit = eviction::Limit::Bytes(max_bytes);
+    eviction::trim(entries, limit, Removal::Under(&layout))
 }
 
 /// On Windows the last spelling mixes separators
@@ -32,7 +30,9 @@ fn every_spelling_of_a_cache_directory_gives_an_entry_one_path() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("cache");
     let key = Key::parse(&"a".repeat(64)).unwrap();
-    let encoded = EntryFile::Code.encoded(&key, b"image".to_vec()).unwrap();
+    let encoded = EntryFile::Code
+        .encoded(&key, [&wscode::MAGIC[..], b"image"].concat())
+        .unwrap();
     let layout = SharedLayout::hold(&root).unwrap();
     let staged = layout.publish_permit().unwrap().stage(&encoded).unwrap();
     staged.publish().unwrap();
@@ -78,10 +78,12 @@ fn a_cache_file_names_a_key_in_one_spelling_only() {
 #[test]
 fn only_a_limit_the_user_set_counts_shared_build_directories() {
     let dir = tempfile::tempdir().unwrap();
-    let own = entry::EntryTree::Target.entry(dir.path(), &"b".repeat(64));
+    let own = entry::EntryTree::Target.entry(dir.path(), Tree::hash());
     own.dir.create_dir().unwrap();
     std::fs::write(own.dir.path().join(own.marker.file), &own.marker.text).unwrap();
-    let object = std::fs::File::create(own.dir.path().join("object")).unwrap();
+    let deps = own.dir.path().join("target/release/deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let object = std::fs::File::create(deps.join("libserde-1a2b.rlib")).unwrap();
     object.set_len((128 << 20) + 1).unwrap();
     let trim = |limit| {
         let layout = SharedLayout::hold(dir.path()).unwrap();
@@ -145,7 +147,7 @@ fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
     store.limits = Limits::new(None, Some(CacheLimit::Bytes(0)));
     for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
         let session = store.cuda_session(compiler).unwrap();
-        assert!(ExclusiveLayout::try_hold(root).is_err());
+        assert!(ExclusiveLayout::try_hold(root).unwrap().is_none());
         let dir = session.directory();
         dir.ensure_dir().unwrap();
         let name = format!("{}.cubin", "a".repeat(64));
@@ -291,7 +293,7 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
             let code_dir = root.join("cache/v1/code");
             std::fs::create_dir_all(&code_dir).unwrap();
             let path = code_dir.join(format!("{}.wscode", key.key()));
-            std::fs::write(&path, b"corrupt truncated bytes").unwrap();
+            std::fs::write(&path, [&wscode::MAGIC[..], b"truncated"].concat()).unwrap();
             assert!(!key.has_cached_image(CompileOptions::default()));
 
             // writing a real image makes has_cached_image() return true
@@ -300,6 +302,14 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
             assert!(!used.hit);
             let key2 = store.input_key(ready.source_deps(), &input, plan).unwrap();
             assert!(key2.has_cached_image(CompileOptions::default()));
+
+            // a file without the header is not warpspec's: the image is compiled and used, and
+            // the file stays as it was
+            std::fs::write(&path, b"my own notes").unwrap();
+            let keyed = key2.bind(&input, &package).unwrap();
+            let (_, used) = keyed.image().unwrap();
+            assert!(!used.hit);
+            assert_eq!(std::fs::read(&path).unwrap(), b"my own notes");
             Ok(())
         },
     )
@@ -584,7 +594,7 @@ Inv == x # 1
                 .map(|e| e.size)
                 .sum();
             let trimmed = trim(&root.join("cache"), live_size);
-            assert_eq!(trimmed.entries, 1);
+            assert_eq!(trimmed.removed.len(), 1);
             assert!(
                 !orphan_path.exists(),
                 "orphan .wsmeta must be evicted first"
@@ -600,7 +610,7 @@ Inv == x # 1
                 .expect("code file scanned")
                 .size;
             let trimmed = trim(&root.join("cache"), code_size);
-            assert_eq!(trimmed.entries, 1);
+            assert_eq!(trimmed.removed.len(), 1);
             assert!(
                 !meta_path.exists(),
                 "optional .wsmeta must be evicted first when budget fits .wscode alone"
@@ -613,7 +623,7 @@ Inv == x # 1
             // restore .wsmeta and verify cap 0 evicts both files
             std::fs::write(&meta_path, &good_meta).unwrap();
             let trimmed = trim(&root.join("cache"), 0);
-            assert_eq!(trimmed.entries, 2);
+            assert_eq!(trimmed.removed.len(), 2);
             assert!(!code_path.exists() && !meta_path.exists());
             Ok(())
         },

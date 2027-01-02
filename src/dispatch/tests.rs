@@ -426,7 +426,8 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
         .unwrap()
         .unwrap()
         .path();
-    fs::write(&meta_file, b"corrupt metadata").unwrap();
+    let good = fs::read(&meta_file).unwrap();
+    fs::write(&meta_file, &good[..good.len() / 2]).unwrap();
     let (recover_calls, recover_answer) = run_once(&[]);
     assert_eq!(
         recover_calls, 1,
@@ -437,6 +438,17 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
     // subsequent run hits the freshly rewritten metadata and skips compile again
     let (after_recover_calls, _) = run_once(&[]);
     assert_eq!(after_recover_calls, 0);
+
+    // a file at that name without warpspec's header is somebody else's: it is never used and
+    // never replaced, and every run answers by compiling
+    fs::write(&meta_file, b"mine").unwrap();
+    for _ in 0..2 {
+        let (foreign_calls, foreign_answer) = run_once(&[]);
+        assert_eq!(foreign_calls, 1);
+        assert_eq!(foreign_answer.verdict(), &interp::Verdict::Passed);
+        assert_eq!(fs::read(&meta_file).unwrap(), b"mine");
+    }
+    fs::remove_file(&meta_file).unwrap();
 
     // --no-cache and --cache-max 0 still compile normally
     let (no_cache_calls, _) = run_once(&["--no-cache"]);

@@ -1,13 +1,21 @@
+//! `warpspec cache`: what the cache holds, and removing some of it
+mod report;
+
 use crate::cache::{
-    self,
-    eviction::{self, Area, Limit, Removal},
-    lease::ExclusiveLayout,
+    self, Limits,
+    eviction::{self, Area, Entry, Limit, Removal, Scan, Trimmed},
+    lease::{ExclusiveLayout, LAYOUT},
 };
-use crate::request::parse_bytes as bytes;
+use crate::request::{CacheLimit, env_cache_limit, parse_bytes as bytes};
 use clap::{Args, Subcommand};
-use color_eyre::eyre::{Result, eyre};
-use serde_json::json;
-use std::{path::PathBuf, time::Duration};
+use color_eyre::eyre::{Result, bail, eyre};
+use report::{Cleanup, Status};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 #[derive(Args)]
 pub(crate) struct Cache {
@@ -22,7 +30,7 @@ pub(crate) struct Cache {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Show managed entries and their sizes
+    /// Show the cache's path, its size by area and its limits
     Status,
     /// Remove selected areas (default: all except NVRTC)
     Clean(Scope),
@@ -31,8 +39,8 @@ enum Action {
         #[command(flatten)]
         scope: Scope,
         /// Remove entries unused for more than DAYS days
-        #[arg(long, value_name = "DAYS", conflicts_with = "max_bytes")]
-        max_age: Option<u64>,
+        #[arg(long, value_name = "DAYS", conflicts_with = "max_bytes", value_parser = days)]
+        max_age: Option<Duration>,
         /// Maximum bytes to keep, e.g. 128M or 2G
         #[arg(long,value_parser=bytes)]
         max_bytes: Option<u64>,
@@ -58,7 +66,7 @@ struct Scope {
     dry_run: bool,
 }
 impl Scope {
-    fn includes(&self, entry: &eviction::Entry, clean: bool) -> bool {
+    fn includes(&self, entry: &Entry, clean: bool) -> bool {
         if self.all {
             return true;
         }
@@ -69,19 +77,27 @@ impl Scope {
             Area::Nvrtc => self.nvrtc,
             _ if !(self.models || self.code || self.target || self.nvrtc) => true,
             Area::Models => self.models,
-            Area::Code => self.code,
-            Area::Target => self.target,
+            Area::Code | Area::Kernels => self.code,
+            Area::Build => self.target,
+            Area::Runtime | Area::Digests => false,
         }
     }
 }
 
-fn prune_limit(age: Option<u64>, size: Option<u64>) -> Result<Limit> {
-    use crate::request::{CacheLimit, env_cache_limit};
-    if let Some(days) = age {
-        return Ok(Limit::Age(Duration::from_secs(
-            days.checked_mul(86400)
-                .ok_or_else(|| eyre!("age too large"))?,
-        )));
+/// A whole number of days
+fn days(text: &str) -> Result<Duration, String> {
+    let days: u64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text:?} is not a whole number of days"))?;
+    days.checked_mul(86_400)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{text:?} days is too long"))
+}
+
+fn prune_limit(age: Option<Duration>, size: Option<u64>) -> Result<Limit> {
+    if let Some(age) = age {
+        return Ok(Limit::Age(age));
     }
     if let Some(bytes) = size {
         return Ok(Limit::Bytes(bytes));
@@ -89,92 +105,139 @@ fn prune_limit(age: Option<u64>, size: Option<u64>) -> Result<Limit> {
     let limit = env_cache_limit(&|k| std::env::var_os(k), "WARPSPEC_CACHE_MAX")
         .map_err(|e| eyre!(e))?
         .unwrap_or(cache::DEFAULT_LIMIT);
-    Ok(Limit::Bytes(match limit {
-        CacheLimit::Unlimited => u64::MAX,
-        CacheLimit::Bytes(n) => n,
-    }))
-}
-
-#[derive(serde::Serialize)]
-struct StatusEntry {
-    area: Area,
-    path: PathBuf,
-    bytes: u64,
-    old: bool,
-}
-
-pub(crate) fn run(args: Cache) -> Result<()> {
-    let root = cache::root(args.cache_dir)?;
-    let (scope, limit) = match args.action {
-        Action::Status => {
-            let mut entries: Vec<_> = eviction::scan(&root)?
-                .into_iter()
-                .map(|e| StatusEntry {
-                    area: e.area,
-                    path: e.path,
-                    bytes: e.size,
-                    old: e.old,
-                })
-                .collect();
-            if let Some((path, size)) = eviction::legacy_runner(&root)? {
-                entries.push(StatusEntry {
-                    area: Area::Target,
-                    path,
-                    bytes: size,
-                    old: true,
-                });
-            }
-            let total = entries.iter().fold(0u64, |n, e| n.saturating_add(e.bytes));
-            if args.json {
-                println!(
-                    "{}",
-                    json!({"cache_dir":root,"exists":root.exists(),"total_bytes":total,"entries":entries})
-                );
-            } else {
-                println!("Cache: {} ({total} bytes)", root.display());
-                for e in entries {
-                    println!("{} bytes  {}", e.bytes, e.path.display());
-                }
-            }
-            return Ok(());
+    match limit {
+        CacheLimit::Unlimited => {
+            bail!("WARPSPEC_CACHE_MAX is unlimited; pass --max-bytes or --max-age to prune")
         }
-        Action::Clean(scope) => (scope, Limit::Clean),
+        CacheLimit::Bytes(n) => Ok(Limit::Bytes(n)),
+    }
+}
+
+/// The cache directory as the command finds it: absent, or a directory. Anything else there is
+/// refused
+pub(crate) enum Root {
+    Missing(PathBuf),
+    Dir(PathBuf),
+}
+
+impl Root {
+    pub(crate) fn open(path: PathBuf) -> Result<Self> {
+        match std::fs::metadata(&path) {
+            Ok(found) if found.is_dir() => Ok(Self::Dir(path)),
+            Ok(_) => bail!("the cache directory {} is not a directory", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if path.symlink_metadata().is_ok() {
+                    bail!(
+                        "the cache directory {} is a symlink to nothing",
+                        path.display()
+                    );
+                }
+                Ok(Self::Missing(path))
+            }
+            Err(e) => bail!("read {}: {e}", path.display()),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Missing(path) | Self::Dir(path) => path,
+        }
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        matches!(self, Self::Dir(_))
+    }
+}
+
+pub(crate) fn run(args: Cache) -> ExitCode {
+    let json = args.json;
+    let outcome = Root::open_configured(args.cache_dir).and_then(|root| match args.action {
+        Action::Status => {
+            let status = Status::of(&root)?;
+            if json {
+                print_json(&status)?;
+            } else {
+                print!("{}", status.text());
+            }
+            Ok(true)
+        }
+        Action::Clean(scope) => clean(&root, scope, Limit::Clean, json),
         Action::Prune {
             scope,
             max_age,
             max_bytes,
-        } => (scope, prune_limit(max_age, max_bytes)?),
-    };
-    // a cache that does not exist has nothing to remove, and holding it would create it
-    let layout = if !scope.dry_run && root.try_exists()? {
-        Some(ExclusiveLayout::try_hold(&root)?)
-    } else {
-        None
-    };
-    let removal = layout.as_ref().map_or(Removal::DryRun, Removal::Under);
-    let mut entries = eviction::scan(&root)?;
-    entries.retain(|e| scope.includes(e, matches!(limit, Limit::Clean)));
-    let trimmed = eviction::trim(entries, limit, removal)?;
-    if args.json {
-        println!(
-            "{}",
-            json!({"cache_dir":root,"dry_run":scope.dry_run,"removed_entries":trimmed.entries,"removed_bytes":trimmed.bytes,"leased_entries":trimmed.leased})
-        );
-    } else {
-        let action = if scope.dry_run {
-            "Would remove"
-        } else {
-            "Removed"
-        };
-        println!(
-            "{action} {} entries ({} bytes) from {}",
-            trimmed.entries,
-            trimmed.bytes,
-            root.display()
-        );
-        if trimmed.leased > 0 {
-            println!("Kept {} entries in use", trimmed.leased);
+        } => clean(&root, scope, prune_limit(max_age, max_bytes)?, json),
+    });
+    match outcome {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) if json => {
+            println!("{}", serde_json::json!({ "error": format!("{e:#}") }));
+            ExitCode::FAILURE
         }
+        Err(e) => super::finish(Err(e)),
     }
+}
+
+pub(super) fn print_json(report: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string(report)?);
     Ok(())
+}
+
+impl Root {
+    fn open_configured(dir: Option<PathBuf>) -> Result<Self> {
+        Self::open(cache::root(dir)?)
+    }
+}
+
+/// Removes what `scope` and `limit` select and reports it. Whether all of it went
+fn clean(root: &Root, scope: Scope, limit: Limit, json: bool) -> Result<bool> {
+    let cleanup = Cleanup::of(root, &scope, remove(root, &scope, limit)?);
+    if json {
+        print_json(&cleanup)?;
+    } else {
+        cleanup.print();
+    }
+    Ok(cleanup.is_complete())
+}
+
+enum Removed {
+    Trimmed(Trimmed),
+    /// A check is using the cache, so nothing was removed
+    InUse,
+}
+
+fn remove(root: &Root, scope: &Scope, limit: Limit) -> Result<Removed> {
+    // a cache that does not exist has nothing to remove, and holding it would create it
+    let Root::Dir(dir) = root else {
+        return Ok(Removed::Trimmed(Trimmed::default()));
+    };
+    let selected = || -> Result<Vec<Entry>> {
+        let mut entries = eviction::scan_for(dir, Scan::All)?;
+        entries.retain(|e| scope.includes(e, matches!(limit, Limit::Clean)));
+        Ok(entries)
+    };
+    // without a layout there is none to hold, and nothing to remove needs none made
+    let has_layout = dir.join(LAYOUT).symlink_metadata().is_ok();
+    if scope.dry_run || !has_layout && selected()?.is_empty() {
+        return Ok(Removed::Trimmed(eviction::trim(
+            selected()?,
+            limit,
+            Removal::DryRun,
+        )));
+    }
+    let Some(layout) = ExclusiveLayout::try_hold(dir)? else {
+        return Ok(Removed::InUse);
+    };
+    // what a check wrote before the hold is there to see only now
+    Ok(Removed::Trimmed(eviction::trim(
+        selected()?,
+        limit,
+        Removal::Under(&layout),
+    )))
+}
+
+/// The limits in the environment, or the default ones where those cannot be read
+fn limits() -> Limits {
+    Limits::environment().unwrap_or_else(|_| Limits::new(None, None))
 }

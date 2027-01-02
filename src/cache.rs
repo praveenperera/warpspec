@@ -23,6 +23,8 @@
 //! - between the renames of one entry, a reader finds files whose checksum or stamp does not
 //!   match, uses none that depends on the missing one, and the next write completes the entry
 //! - a damaged, foreign-target or oversized entry is a miss, never an error
+//! - a file or directory warpspec did not write is never replaced or removed, whatever its name
+//!   and marker: a check that needs its place runs without the cache
 //! - a cache that cannot keep metadata, a warm startup or a trim still answers the check, which
 //!   only loses speed
 //!
@@ -30,17 +32,21 @@
 //! wscode` through [`image()`] and `warpspec cache` through [`eviction`]. `tests/cache_eviction.rs`,
 //! `tests/code_cache.rs` and `tests/cache_doctor.rs` check it from outside
 //!
+//! - `entry` is where an entry lives, `EntryFile::owns` and `EntryTree::owns` what proves that
+//!   warpspec wrote what stands there, and `inventory` what a directory of its may hold
 //! - `policy` is what the cache limits keep
 //! - `key` is what an entry is stored under
 //! - `lookup` finds entries by key, `model` rebuilds a checkable model from a pair of them
 //! - `image`, `meta` and `startup` own `.wscode`, `.wsmeta` and `.wswarm` entries, `frame` their
 //!   checksummed encoding
+//! - `survey` lists everything under the cache directory for `warpspec cache status`
 //! - `runner` owns rustc runners and the directory they are built in, `kernel` the CUDA kernels
 
 mod entry;
 pub(crate) mod eviction;
 mod frame;
 mod image;
+mod inventory;
 mod kernel;
 pub(crate) mod key;
 pub(crate) mod lease;
@@ -50,6 +56,7 @@ mod model;
 mod policy;
 mod runner;
 mod startup;
+pub(crate) mod survey;
 
 pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
 pub(crate) use model::{CachedModel, WarmJit};
