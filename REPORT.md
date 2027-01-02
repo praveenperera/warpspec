@@ -1,4 +1,12 @@
-HANDOVER: a5eec8c6ad9b90374d17d66b11808b78ddc8d50d
+WORKING
+Mode:       1 permissionMode:auto
+
+Continues the earlier session from `a5eec8c6a`. That commit now builds and runs.
+Setup: clone, fetch and push work, stable Rust 1.100.1, TLC built from `faafd1753` and v0.4.0 run, 60 GB free.
+Of the 15 rows, 14 give TLC's exit, counts and trace on `jit`, `interp`, `auto`, `--compact` and `--spill`. `CdotAssigned` still stops on `jit`: the value inference walked a composition that TLC tests as a Boolean. Its fix is being built.
+
+The handover text below is the earlier session's.
+
 
 # Action composition (`A \cdot B`) on the compiled backends
 
