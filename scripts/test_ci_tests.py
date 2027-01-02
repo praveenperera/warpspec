@@ -377,7 +377,7 @@ class Preflight(unittest.TestCase):
             ("needs: [preflight, choose-runner", "needs: [choose-runner"),
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
-            ("length == 13", "length == 12"),
+            ("length == 14", "length == 13"),
             ("fail-fast: false", "fail-fast: true"),
             ("--skip real_rustc", "--skip real_rustc --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
@@ -416,6 +416,19 @@ class Preflight(unittest.TestCase):
         self.assertFalse(gen_only["run_host"])
         self.assertFalse(gen_only["run_macos"])
         self.assertFalse(gen_only["run_windows"])
+
+        for parity_path in ("crates/gen/src/pipeline/emit.rs", "crates/lir/src/rust_emit.rs"):
+            plan = ci.pr_plan({parity_path})
+            self.assertIn("crates-gen", [j["part"] for j in plan["matrix"]["include"]], parity_path)
+
+        full_plan = ci.pr_plan(set(), full_batch=True)
+        direct_names = [j["name"] for j in full_plan["direct_matrix"]["include"]]
+        prebuilt_names = [j["name"] for j in full_plan["prebuilt_matrix"]["include"]]
+        all_names = [j["name"] for j in full_plan["matrix"]["include"]]
+        self.assertEqual(sorted(direct_names + prebuilt_names), sorted(all_names))
+        self.assertFalse(set(direct_names) & set(prebuilt_names))
+        self.assertIn("xtask", prebuilt_names)
+        self.assertIn("crates-gen", direct_names)
 
         check_edit = ci.pr_plan({"tests/check.rs", "tests/widen.rs"})
         parts = [j["part"] for j in check_edit["matrix"]["include"]]
@@ -696,7 +709,8 @@ class WindowsShards(unittest.TestCase):
         self.assertCountEqual(slow, ["cache_eviction", "upgrade"])
         mac = workflow.split("\n  macos:\n")[1].split("\n  windows:\n")[0]
         self.assertIn("$CLI_TESTS_CORE_FAST -- --skip metal", mac)
-        self.assertIn("$CLI_TESTS_CORE_SLOW -- --skip metal", mac)
+        self.assertIn("--test cache_eviction -- --skip metal $SKIP_SLOW --test-threads=1", mac)
+        self.assertIn("--test upgrade -- --skip metal $SKIP_SLOW", mac)
         self.assertIn("--test alias --test cache_doctor -- metal", mac)
         for suite in set(fast + slow + ["tlc"]) - {"alias", "cache_doctor"}:
             source = (ci.ROOT / "tests" / f"{suite}.rs").read_text()

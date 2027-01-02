@@ -276,7 +276,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-          shared-key: test-cli-ci-test
+          shared-key: build-linux-ci-test
 
       - name: Build warpspec and sharded Linux test binaries once
         run: python3 scripts/ci_tests.py build-linux-bins "$RUNNER_TEMP/prebuilt"
@@ -296,9 +296,12 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      direct_matrix: ${{ steps.plan.outputs.direct_matrix }}
+      prebuilt_matrix: ${{ steps.plan.outputs.prebuilt_matrix }}
       macos_matrix: ${{ steps.plan.outputs.macos_matrix }}
       windows_matrix: ${{ steps.plan.outputs.windows_matrix }}
       run_tests: ${{ steps.plan.outputs.run_tests }}
+      run_tests_prebuilt: ${{ steps.plan.outputs.run_tests_prebuilt }}
       run_build_linux: ${{ steps.plan.outputs.run_build_linux }}
       run_host: ${{ steps.plan.outputs.run_host }}
       run_macos: ${{ steps.plan.outputs.run_macos }}
@@ -331,17 +334,17 @@ jobs:
   tests:
     name: test (${{ matrix.name }})
     if: needs.test-plan.outputs.run_tests == 'true'
-    needs: [preflight, test-plan, choose-runner, quick-gate, lint, build-linux]
+    needs: [preflight, test-plan, choose-runner, quick-gate, lint]
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.test-plan.outputs.direct_matrix) }}
     runs-on: >-
       ${{ fromJSON(
-            (matrix.part == 'cache_eviction' || matrix.part == 'check' || matrix.part == 'soundness_audit') &&
+            matrix.part == 'cache_eviction' &&
             needs.choose-runner.outputs.small ||
             needs.choose-runner.outputs.runs-on
           ) }}
-    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || (startsWith(matrix.part, 'crates') || matrix.part == 'cli' || matrix.part == 'check') && 90 || 60 }}
+    timeout-minutes: ${{ (startsWith(matrix.part, 'crates') || matrix.part == 'cli') && 90 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -366,23 +369,8 @@ jobs:
             probe
           fi
 
-      - name: Download prebuilt Linux test binaries
-        if: matrix.part == 'check' || matrix.part == 'tlc' || matrix.part == 'soundness_audit'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-test-bins
-          path: .
-
-      - name: Prepare prebuilt binaries
-        if: matrix.part == 'check' || matrix.part == 'tlc' || matrix.part == 'soundness_audit'
-        run: |
-          chmod +x "$(jq -r .warpspec prebuilt-manifest.json)"
-          jq -r '.suites[]' prebuilt-manifest.json | xargs -r chmod +x
-          echo "WARPSPEC_PREBUILT_MANIFEST=$GITHUB_WORKSPACE/prebuilt-manifest.json" >> "$GITHUB_ENV"
-
       # one cache per build: the warpspec suites' shards restore what the first cli shard saves
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.part != 'check' && matrix.part != 'tlc' && matrix.part != 'soundness_audit'
         with:
           workspaces: |
             . -> target
@@ -402,6 +390,69 @@ jobs:
           # keep the shared CLI test cache outside target/ so Swatinem/rust-cache never strips
           # its markers and bundled modules into empty directories (the runner context is not
           # available in job-level env)
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+          PART: ${{ matrix.part }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          # shellcheck disable=SC2086 # an unsharded part has no shard
+          python3 scripts/ci_tests.py run "$PART" $SHARD
+
+  tests-prebuilt:
+    name: test (${{ matrix.name }})
+    if: needs.test-plan.outputs.run_tests_prebuilt == 'true'
+    needs: [preflight, test-plan, choose-runner, quick-gate, lint, build-linux]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.test-plan.outputs.prebuilt_matrix) }}
+    runs-on: >-
+      ${{ fromJSON(
+            (matrix.part == 'check' || matrix.part == 'soundness_audit') &&
+            needs.choose-runner.outputs.small ||
+            needs.choose-runner.outputs.runs-on
+          ) }}
+    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || matrix.part == 'check' && 90 || 60 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Download prebuilt Linux test binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-bins
+          path: .
+
+      - name: Prepare prebuilt binaries
+        run: |
+          chmod +x "$(jq -r .warpspec prebuilt-manifest.json)"
+          jq -r '.suites[]' prebuilt-manifest.json | xargs -r chmod +x
+          echo "WARPSPEC_PREBUILT_MANIFEST=$GITHUB_WORKSPACE/prebuilt-manifest.json" >> "$GITHUB_ENV"
+          echo "WARPSPEC_BIN=$GITHUB_WORKSPACE/$(jq -r .warpspec prebuilt-manifest.json)" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.part == 'xtask'
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: test-${{ matrix.cache }}-ci-test
+          save-if: ${{ matrix.save }}
+
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
+      - name: Fetch the corpus and libraries the tests parse
+        run: cargo fetch-corpus
+
+      - name: Tests
+        env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
           PART: ${{ matrix.part }}
           SHARD: ${{ matrix.shard }}
@@ -432,7 +483,7 @@ jobs:
         if: env.AFFECTED == 'true'
         with:
           workspaces: xtask -> target
-          shared-key: test-xtask
+          shared-key: test-xtask-ci-test
           save-if: false
       - if: env.AFFECTED == 'true'
         env:
@@ -497,9 +548,6 @@ jobs:
         if: startsWith(matrix.shard, '1/')
         timeout-minutes: 3
         run: python3 scripts/ci_tests.py fast-audit
-      - name: Check backend parity
-        if: startsWith(matrix.shard, '1/') && env.BASE != ''
-        run: cargo xtask select-audit --run-parity --base "$BASE" > /dev/null
       - name: Affected soundness modules
         if: needs.audit-plan.outputs.modules != '[]'
         env:
@@ -630,8 +678,11 @@ jobs:
             # shellcheck disable=SC2086 # the lists are words
             cargo test --locked --profile ci-test -p warpspec $CLI_TESTS_CORE_FAST -- --skip metal $SKIP_SLOW
           elif [ "$PART" = "core-slow" ]; then
-            # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked --profile ci-test -p warpspec $CLI_TESTS_CORE_SLOW -- --skip metal $SKIP_SLOW --test-threads=1
+            # Run serial cache_eviction alone with --test-threads=1 so upgrade can run in parallel
+            # shellcheck disable=SC2086 # $SKIP_SLOW expands to separate flags
+            cargo test --locked --profile ci-test -p warpspec --test cache_eviction -- --skip metal $SKIP_SLOW --test-threads=1
+            # shellcheck disable=SC2086 # $SKIP_SLOW expands to separate flags
+            cargo test --locked --profile ci-test -p warpspec --test upgrade -- --skip metal $SKIP_SLOW
           else
             python3 scripts/ci_tests.py run macos-tlc "$SHARD"
           fi
@@ -785,7 +836,7 @@ jobs:
         run: '[ "$OUTCOME" = failure ]'
 
   ci-required:
-    needs: [preflight, choose-runner, quick-gate, lint, build-linux, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
+    needs: [preflight, choose-runner, quick-gate, lint, build-linux, test-plan, tests, tests-prebuilt, audit-plan, soundness, host, macos, windows, action]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -794,7 +845,7 @@ jobs:
           ALLOW_FOCUSED_SKIP: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci') }}
         run: |
           if [ "$ALLOW_FOCUSED_SKIP" = "true" ]; then
-            jq -e 'length == 13 and (["preflight","choose-runner","quick-gate","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
+            jq -e 'length == 14 and (["preflight","choose-runner","quick-gate","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
           else
-            jq -e 'length == 13 and all(.[]; .result == "success")' <<< "$RESULTS"
+            jq -e 'length == 14 and all(.[]; .result == "success")' <<< "$RESULTS"
           fi

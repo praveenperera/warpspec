@@ -105,11 +105,44 @@ fn inventory_of(names: &[&str]) -> Result<AuditTests> {
     })
 }
 
-fn suite(root: &Path, name: &str) -> Command {
+fn prebuilt_suite_from(root: &Path, name: &str, manifest_path: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let manifest_path = manifest_path?;
+    if manifest_path.as_os_str().is_empty() {
+        return None;
+    }
+    let data: serde_json::Value = read(manifest_path).ok()?;
+    let warpspec = data.get("warpspec")?.as_str()?;
+    let suite_bin = data.get("suites")?.get(name)?.as_str()?;
+    let bin = root.join(suite_bin);
+    let cli = root.join(warpspec);
+    (bin.is_file() && cli.is_file()).then_some((bin, cli))
+}
+
+fn suite_with_env(
+    root: &Path,
+    name: &str,
+    manifest_path: Option<&Path>,
+    profile: Option<&str>,
+) -> Command {
+    if let Some((bin, cli)) = prebuilt_suite_from(root, name, manifest_path) {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(root)
+            .env("CARGO_BIN_EXE_warpspec", cli);
+        return cmd;
+    }
     let mut cmd = util::cargo();
-    cmd.current_dir(root)
-        .args(["test", "--locked", "-p", "warpspec", "--test", name, "--"]);
+    cmd.current_dir(root).args(["test", "--locked"]);
+    if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+        cmd.args(["--profile", profile]);
+    }
+    cmd.args(["-p", "warpspec", "--test", name, "--"]);
     cmd
+}
+
+fn suite(root: &Path, name: &str) -> Command {
+    let manifest = env::var_os("WARPSPEC_PREBUILT_MANIFEST").map(PathBuf::from);
+    let profile = env::var("WARPSPEC_CARGO_PROFILE").ok();
+    suite_with_env(root, name, manifest.as_deref(), profile.as_deref())
 }
 
 fn list(root: &Path, name: &str) -> Result<String> {
@@ -1582,5 +1615,49 @@ mod tests {
                 "{config:?} args mismatch: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn suite_honors_prebuilt_manifest_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let warpspec = root.join("bin/warpspec");
+        let cross = root.join("bin/cross_product");
+        fs::create_dir_all(warpspec.parent().unwrap()).unwrap();
+        fs::write(&warpspec, b"").unwrap();
+        fs::write(&cross, b"").unwrap();
+        let manifest = root.join("prebuilt-manifest.json");
+        fs::write(
+            &manifest,
+            json!({
+                "warpspec": "bin/warpspec",
+                "suites": { "cross_product": "bin/cross_product" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let direct = suite_with_env(root, "cross_product", Some(&manifest), Some("ci-test"));
+        assert_eq!(direct.get_program(), cross.as_os_str());
+        assert!(direct
+            .get_envs()
+            .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(warpspec.as_os_str())));
+
+        let fallback = suite_with_env(root, "soundness_audit", Some(&manifest), Some("ci-test"));
+        let args: Vec<_> = fallback.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "test",
+                "--locked",
+                "--profile",
+                "ci-test",
+                "-p",
+                "warpspec",
+                "--test",
+                "soundness_audit",
+                "--"
+            ]
+        );
     }
 }

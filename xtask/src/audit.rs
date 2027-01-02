@@ -1113,9 +1113,16 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
             ("warpspec-gen", "pipeline_specialize"),
             ("warpspec-gen", "pipeline_e2e"),
         ] {
-            let status = Command::new("cargo")
-                .current_dir(root)
-                .args(["test", "--locked", "-p", package, "--test", test])
+            let mut cmd = Command::new("cargo");
+            cmd.current_dir(root).args(["test", "--locked"]);
+            if let Ok(profile) = std::env::var("WARPSPEC_CARGO_PROFILE") {
+                let profile = profile.trim();
+                if !profile.is_empty() {
+                    cmd.args(["--profile", profile]);
+                }
+            }
+            let status = cmd
+                .args(["-p", package, "--test", test])
                 .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()?;
             ensure!(status.success(), "{test} failed");

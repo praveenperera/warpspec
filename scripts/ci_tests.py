@@ -98,7 +98,9 @@ SHARDED_PARTS = {
 }
 
 # Linux suites prebuilt once in CI and shared across shards via WARPSPEC_PREBUILT_MANIFEST
-PREBUILT_LINUX_SUITES = ("check", "tlc", "soundness_audit")
+# Prebuilt Linux suites compiled once by build-linux and shared across shards & inventory checks
+PREBUILT_LINUX_SUITES = ("check", "tlc", "soundness_audit", "cross_product")
+PREBUILT_CONSUMER_PARTS = frozenset({"check", "tlc", "soundness_audit", "xtask"})
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -540,6 +542,12 @@ def _is_non_code_only(paths: set[str]) -> bool:
     )
 
 
+def _split_linux_matrix(linux_parts: list[dict[str, object]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    direct = [j for j in linux_parts if j["part"] not in PREBUILT_CONSUMER_PARTS]
+    prebuilt = [j for j in linux_parts if j["part"] in PREBUILT_CONSUMER_PARTS]
+    return direct, prebuilt
+
+
 def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: bool = False) -> dict[str, object]:
     """Plan focused PR jobs vs coalesced full-batch jobs on merge_group/master/manual runs."""
     validate_groups()
@@ -549,9 +557,14 @@ def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: b
             matrix(include_soundness=include_soundness)
             windows_matrix(pull_request=False)
         lines = dict(line.split("=", 1) for line in buf.getvalue().splitlines() if "=" in line)
+        full_linux = json.loads(lines["matrix"])["include"]
+        direct_parts, prebuilt_parts = _split_linux_matrix(full_linux)
         return {
-            "matrix": json.loads(lines["matrix"]),
-            "run_tests": True,
+            "matrix": {"include": full_linux},
+            "direct_matrix": {"include": direct_parts},
+            "prebuilt_matrix": {"include": prebuilt_parts},
+            "run_tests": bool(direct_parts),
+            "run_tests_prebuilt": bool(prebuilt_parts),
             "run_build_linux": True,
             "run_host": True,
             "macos_matrix": MACOS_FULL_MATRIX,
@@ -564,7 +577,10 @@ def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: b
     if _is_non_code_only(changed):
         return {
             "matrix": {"include": []},
+            "direct_matrix": {"include": []},
+            "prebuilt_matrix": {"include": []},
             "run_tests": False,
+            "run_tests_prebuilt": False,
             "run_build_linux": True,
             "run_host": False,
             "macos_matrix": [],
@@ -632,9 +648,13 @@ def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: b
     if global_hit or touched_runtime:
         windows_parts.append({"name": "core-fast", "part": "core-fast", "save": True})
 
+    direct_parts, prebuilt_parts = _split_linux_matrix(linux_parts)
     return {
         "matrix": {"include": linux_parts},
-        "run_tests": bool(linux_parts),
+        "direct_matrix": {"include": direct_parts},
+        "prebuilt_matrix": {"include": prebuilt_parts},
+        "run_tests": bool(direct_parts),
+        "run_tests_prebuilt": bool(prebuilt_parts),
         "run_build_linux": True,
         "run_host": touched_host,
         "macos_matrix": macos_parts,
@@ -654,9 +674,19 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
             full_batch = True
     plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
     print("matrix=" + json.dumps(plan_data["matrix"], separators=(",", ":")))
+    print("direct_matrix=" + json.dumps(plan_data["direct_matrix"], separators=(",", ":")))
+    print("prebuilt_matrix=" + json.dumps(plan_data["prebuilt_matrix"], separators=(",", ":")))
     print("macos_matrix=" + json.dumps(plan_data["macos_matrix"], separators=(",", ":")))
     print("windows_matrix=" + json.dumps(plan_data["windows_matrix"], separators=(",", ":")))
-    for key in ("run_tests", "run_build_linux", "run_host", "run_macos", "run_windows", "run_action"):
+    for key in (
+        "run_tests",
+        "run_tests_prebuilt",
+        "run_build_linux",
+        "run_host",
+        "run_macos",
+        "run_windows",
+        "run_action",
+    ):
         print(f"{key}={'true' if plan_data[key] else 'false'}")
 
 
