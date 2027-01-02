@@ -6226,18 +6226,13 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
 
     /// The compact set and the spill tier keep TLC's counts on Metal. The CLI takes neither
     /// mode on the GPU yet, so the Metal searches run on the model the check compiles, beside
-    /// the CPU's exact check of the same spec. Skipped only under `WARPSPEC_NO_GPU`; with it
-    /// unset a missing Metal device fails the test
+    /// the CPU's exact check of the same spec. A missing Metal device fails the test
     #[test]
     fn compact_and_spill_on_metal_keep_tlc_counts() {
         use metal_fixture::{compact_options, growing, package, settle};
         use warpspec_abi::search_counts::WorkerStop;
         use warpspec_abi::wire::claim::{BfsExit, SearchExit};
 
-        if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
-            eprintln!("skipped Metal compact and spill because WARPSPEC_NO_GPU is set");
-            return;
-        }
         let dir = tempfile::tempdir().expect("temp dir");
         let spec = dir.path().join("Grid.tla");
         std::fs::write(&spec, GRID).expect("write spec");

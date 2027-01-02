@@ -733,8 +733,8 @@ INVARIANT TypeOK
     }
 }
 
-/// GPU check for `C2c` (skipped automatically when no GPU device is visible, e.g. under
-/// `CUDA_VISIBLE_DEVICES=""` on CPU-only CI).
+/// GPU check for `C2c`. A Metal build fails without a GPU. Elsewhere the check is skipped when
+/// no CUDA device is visible, as under `CUDA_VISIBLE_DEVICES=""` on CPU-only CI
 #[test]
 fn c2c_gpu_matches_tlc_when_device_available() {
     if std::env::var("CUDA_VISIBLE_DEVICES")
@@ -755,6 +755,9 @@ fn c2c_gpu_matches_tlc_when_device_available() {
             Some("gpu_unavailable" | "device")
         )
     {
+        if cfg!(all(target_os = "macos", feature = "metal")) {
+            panic!("GPU C2c: {v}");
+        }
         return;
     }
     assert_eq!(o.status.code(), Some(0), "GPU C2c: {v}");
