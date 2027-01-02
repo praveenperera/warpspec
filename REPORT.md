@@ -33,15 +33,16 @@ with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a vari
 members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
 `pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
 
-Pushed up to `6b17bf84`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
+Pushed up to `99fef6b8`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
 (section 6), one length kept through an update, the bound of a part an update narrows, the
-conversion to a set that never has a member, large literals, functions over more than 64 keys, and constant domains.
+conversion to a set that never has a member, large literals, functions over more than 64 keys, constant domains, and
+functions over many possible keys whose domain changes (rows 1 and 2).
 
-**The last seven commits were pushed before their suites ended** (`dedfdac1` to `6b17bf84`), to keep the work safe. The
-`warpspec-gen` suites are running on `1711d2a5` without its test row. One test has failed so far,
-`misguess_context_operator_parity`, because `%` of two known integers is exact now and the seeded mutation hits another
-hint. Its row says so now and it passes, with no wrong answer among the mutations. The root, LIR, PTX and Cranelift suites
-have not run on these commits yet, except for the tests named below. In progress: the sorted list (rows 1 and 2).
+The `warpspec-gen` suites ran on `1711d2a5` without its test row: every suite passed, `pipeline_parity` among them, except
+`misguess_context_operator_parity`. `%` of two known integers is exact now and the seeded mutation hits another hint, so
+its row names that hint, and it passes with no wrong answer among the mutations. The root, LIR, PTX and Cranelift suites
+are running on that commit. On `99fef6b8`: `warpspec-gen --lib`, clippy for that crate, `check-arch` and
+`check-internal-ids` are clean, and `tests/wide_functions.rs` passes. Its other suites have not run yet.
 
 | Rows | State on forced `jit` |
 | --- | --- |
@@ -49,7 +50,8 @@ have not run on these commits yet, except for the tests named below. In progress
 | 11, 12, 13 | TLC's counts, pushed |
 | 14, 15 | TLC's counts (82/25/9, 227/137/10), pushed |
 | 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, pushed |
-| 1, 2, 16 | open, see `DESIGN.md` |
+| 1, 2 | TLC's exit, counts, depth, trace length and property (32604/5566/13; exit 12, 24/24/3, `Calm`), pushed. Not yet run under `--compact` and `--spill` |
+| 16 | open, see `DESIGN.md` |
 
 Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
 written as a product, a record set, a map, a filter, a union, a `LET` or a nested definition give TLC's counts on forced
@@ -81,10 +83,19 @@ limit lies between its members and that bound. It never reported TLC's error whe
 Universes of 255, 256, 257 and 1,001 new members give TLC's counts on forced `jit`. At 3,999 the node budget refuses
 the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,001 or 3,999.
 
-`RuntimeFcn` (rows 1, 2) spent its time in `Universes::collect`, which listed the 3,093 keys again for each of 8,039
-temporaries that have one of two function sorts. `6b17bf84` lists them once for each sort. It ends in 10 s now (debug
-build) with "a function too large to compile in the memory a check may take", since each possible key has its own slot.
-The sorted list of section 4 is what it needs.
+`RuntimeFcn` (rows 1, 2) stopped or ran out of time for three reasons: the 3,093 keys were listed again for each of
+8,039 temporaries, each possible key had its own piece of unrolled code, and a record key was compared with every key in
+code. A loop puts one key at a time now and a table finds the slot. A debug build takes about 15 s, nearly all of it
+compiling, and v0.4.0's release build 0.2 s. The release comparison is still to be done.
+
+Neighbours of a function over `{p, q}` with 64, 65, 129 and 1,000 possible keys (22 shapes: read, `EXCEPT`, `IF` with another
+domain, `@@`, `CHOOSE`, in a tuple, record, set and function, tuple, record and set keys, mixed values, `SYMMETRY`, `VIEW`,
+a failing body, a missing key, a violated invariant). Sizes 65 and 1,000 were compared with TLC on `jit`, `interp`,
+`auto`, `--compact` and `--spill`. All agree except:
+- `{f} \subseteq {g, <<2>>}`, a set with a function and a tuple in it: "TLC's order cannot compare every pair of its
+  members" on forced `jit`, `--compact` and `--spill`. TLC and v0.4.0's `jit` answer 38/21/7. It is the same with 64 keys and at
+  `1711d2a5`, so no size is involved. **A loss, open**, and it belongs to the rule of mixed kinds in a set.
+- `VIEW` of such a function is refused on forced `jit`. v0.4.0 refused it too. The default check answers.
 
 `[g EXCEPT ![1] = g[2]]` on a function of functions whose domain is read at run time stops with "unsupported construct in
 compiled model", with 64 keys as with 1,000, and did so at `7e32ce302`. TLC and v0.4.0 answer 49/20/7. It is the same rule
@@ -124,8 +135,10 @@ as `FixInSet` below, not a size.
 
 - A variable whose values all have one length has the shape of a tuple for the compiler too. Without that, an EXCEPT
   on a 1,024-entry sequence tested for a key that is always there and decoded the whole value.
-- A map whose domain changes and has more than 64 possible keys stays an interned value, as it is today. That limit
+- A *stored* map whose domain changes and has more than 64 possible keys stays an interned value, as it is today. That limit
   chooses between two forms that both answer on the CPU; it causes no stop.
+- A function in a register is a sorted list only where that takes less room than a slot for each key, and only past 64
+  keys. `RuntimeFcn` itself keeps slots: its set of messages is stored as bits and has no smaller proven size.
 
 ## Losses found that belong to another rule
 - `x \cup {[s EXCEPT ![i] = v]}` for `s` taken from a set (`FixInSet`, `QOne`): v0.4.0 and TLC answer 25/20 and 13/4,

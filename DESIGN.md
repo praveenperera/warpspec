@@ -25,7 +25,7 @@ source. Each rule below has one owner. No row gets a case of its own and no limi
 ## 3. An action is read where it is used (row 12): written
 - **Owner:** `analysis/infer/reads.rs`, over `CallFacts`, the one walker of what a call reaches.
 
-## 4. Keys of a function (rows 1-6): next
+## 4. Keys of a function (rows 1-6): written
 Today `Rep::Fun` holds `(u64, [value; keys])`. The `u64` says which keys are present, so 64 keys is the most.
 - **Owner:** a type `Present` in `lower/mask.rs`. It alone knows how many words the presence takes: a plain `u64` up to
   64 keys, so today's code does not change, and `[u64; words(n)]` past it. It gives `ty`, `zero`, `of(key positions)`,
@@ -41,10 +41,18 @@ Today `Rep::Fun` holds `(u64, [value; keys])`. The `u64` says which keys are pre
   - Keys are kept in TLC's order, so equal functions have equal words whatever order their keys arrived in.
   - Its capacity is the capacity of the set it ranges over. Where that is a guess, an overflow is the typed stop that
     names the guess, so the retry of section 1 widens it.
+  - As written: `Rep::shape` chooses. The list is taken past 64 possible keys where `1 + cap * (key + value)` words are fewer
+    than a slot for each key and its presence. `Rooms::funs` holds the capacity, which follows the set the function ranges
+    over. `lower/walk/graph.rs` owns the list (find, insert, replace, convert), and `coerce.rs` the conversion between both
+    forms.
+- **Building.** Up to 64 possible keys the body is unrolled for each key, as before. Past that, one loop over the members puts
+  a key at a time (`CoreExpr::Put`), so the code does not grow with the number of keys.
+- **Finding a slot.** Integer keys in a row are found by subtraction. Any other key past 64 is found in a constant table of
+  the keys (`Universes::key_table`), by binary search.
 - **Readers.** Cranelift, the LIR interpreter, Metal, PTX and NVRTC read the form through the shared trace walk and
   change together. A GPU form that cannot be run here stays refused.
 
-## 5. A fixed length is not stored (rows 9, 10): next
+## 5. A fixed length is not stored (rows 9, 10): written
 - **Owner:** `Bounds::SeqLen` in `schema.rs`. It keeps only the longest length. A function on `1..1024` is stored as a
   sequence with a length of 11 bits that never changes, which makes 512 words 513.
 - It says whether every sequence has its longest length (`fixed`). Then the state stores none (`Length::Fixed`).
@@ -53,7 +61,7 @@ Today `Rep::Fun` holds `(u64, [value; keys])`. The `u64` says which keys are pre
 - A store still compares the length with the one length, so a shorter or longer sequence is the checked stop.
 - A saved state or cached model of the other layout has another code hash, so it is refused or compiled again.
 
-## 6. `-maxSetSize` (rows 14, 15): next
+## 6. `-maxSetSize` (rows 14, 15): written
 - **Owner:** `RawEntries` in `specialize/entries.rs`.
 - Prove first: removing members cannot add repeats, so `@ \ {id}` keeps what was known of `@`.
 - Count second: where the entries have no proven bound, the run counts the entries TLC lists while it builds the set,
