@@ -4,6 +4,24 @@ Mode:       1 "permissionMode":"auto"
 ## Second session: setup
 Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faafd1753` with Java 21, CommunityModules jar and the v0.4.0 binary in place,
 60 GB free disk, 16 GB RAM, 4 CPUs. `cargo check --locked -p warpspec --tests` from nothing: under 100 s. `cargo build -p warpspec` after it: 81 s.
+
+### Progress of the second session
+| Commit | What it does |
+| --- | --- |
+| `bbf8ad19` Name the value a random walk could not store | `--simulate` and `--generate` say which variable had no room, where they only said "walk exceeds the compiled encoding" |
+| `74d73647` Give each search mode one call to widen with | `Widening::search_again` is the one function the random walks' owner calls. `patches/random-walks.patch` is that call in `src/dispatch/simulate.rs`, tried and **not committed** |
+| `0c72741c` Count a set from its parts without listing it | `Cardinality` of an interval, power set, function set, product or record set |
+| `f184d6b4` Narrow a power set by a test of each member | `{E \in SUBSET S : \A e \in E : P}` (`SubsetFilter`, `SubsetFilterEqual`) |
+| `b0d20929` Let a constant sequence grow as large as a set | The limit of 4,096 was for members with code of their own |
+| `473d1260` Give two tests values that still have no room | The two `pipeline_e2e` tests and one `pipeline_init` test whose specs the compiler answers now. The first two specs are answers in `tests/large_values.rs` |
+
+- All 17 rows on `47dba732` give TLC's exit, counts and depth on `jit`, `interp` and `auto`.
+- Root suites `widen`, `set_room`, `set_widths`, `slot_widths`, `wide_functions`, `inferred_layouts` passed on `74d73647`. `large_values` passes on `b0d20929`.
+- Running now: the rest of the `warpspec-gen` suites, and release builds to compare time and memory.
+- **Decision, integers past 32 bits.** `Cardinality(SUBSET (1..31))` is TLC's exit 75, and v0.4.0's. The project's integer policy since then is 64 bits, so the
+  interpreter answers it with the number. With `--tlc-ints` forced `jit` gives TLC's exit 75 at the same state. Without it, forced `jit` stops (exit 1), as for
+  every other constant past 32 bits. `auto` gives the interpreter's answer.
+
 The sections below are the handover of the first session, corrected as its claims are checked.
 
 # How much room a compiled value gets: handover
