@@ -900,3 +900,21 @@ test = "warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_sta
 change = { weakened = "d51630838235c29294e6d0002ecb3f01ff656e338e243314a2140cc28778608b" }
 protected_by = ["warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"]
 reason = "It requires the refusal under each storage of the JIT as well as of the rustc runner. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::symmetry::tests::a_closed_set_gives_its_generators"
+change = "deleted"
+protected_by = ["warpspec-sema/lib::symmetry::tests::a_group_is_its_closure_however_it_factors"]
+reason = "Every engine now takes the group from one place, whose test closes the generators of each factor again and requires all its members"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::symmetry::tests::a_set_missing_a_product_is_refused"
+change = "deleted"
+protected_by = ["warpspec-sema/lib::symmetry::tests::a_group_is_its_closure_however_it_factors"]
+reason = "A set that lacks a product is completed, as TLC does, and no longer refused. The test requires the members and the order of such groups"
+
+[[replaced]]
+test = "warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"
+change = { weakened = "1d75a56e9b7851aabb8ac338394573bb5dd6eff9cac458e724a239fdd278b5c2" }
+protected_by = ["warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"]
+reason = "The JIT gives the answer either way. The probe it runs beside stops at the register write, or is outrun before it gets there, and the test requires the typed reason of each"
