@@ -439,6 +439,13 @@ case_tests! {
         flags: &["--max-set-size", "5000"],
         want: Want::Passed(2, 2, 2),
     },
+    invariant_over_functions => Case {
+        init: "x = 0 /\\ y = 3",
+        next: "x' = (x + 1) % 3 /\\ y' = y",
+        inv: "\\E f \\in [1..4 -> 1..9] : f[1] = x + 1",
+        flags: &[],
+        want: Want::Passed(3, 4, 3),
+    },
     a_lazy_member_fails => Case {
         init: "x = 0 /\\ y = 3",
         next: "y = 3 /\\ y' = 4 /\\ x' \\in {p \\in (1..10) \\X (1..9) : 1 \\div (p[1] - 2 - y) < 5}",
@@ -452,5 +459,12 @@ case_tests! {
         inv: "TRUE",
         flags: &[],
         want: Want::Error(255, (4681, 4681, 2)),
+    },
+    a_lazy_member_fails_under_a_difference => Case {
+        init: "x = 0 /\\ y = 3",
+        next: "y = 3 /\\ y' = 4 /\\ x' \\in ({p \\in (1..10) \\X (1..9) : 1 \\div (p[1] - 2 - y) < 5} \\ {<<1, 1>>})",
+        inv: "TRUE",
+        flags: &[],
+        want: Want::Error(255, (36, 36, 2)),
     },
 }

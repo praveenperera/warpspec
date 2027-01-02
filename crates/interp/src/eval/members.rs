@@ -616,7 +616,7 @@ impl<'p> Machine<'p> {
     ) -> R<AssignmentWalk<'p>> {
         self.walk_shared(set)?;
         let fresh_unions = self.fresh_unions(expr, 32);
-        let walk = if value::any_lazy_filter(set, &mut |_| true) {
+        let walk = if Elements::on_demand(set) {
             Elements::open(self, set, fresh_unions).map(AssignmentWalk::OnDemand)
         } else {
             Members::walk_in(set, self.budget(), fresh_unions, Some(self))

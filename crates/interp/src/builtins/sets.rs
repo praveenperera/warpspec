@@ -223,7 +223,7 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let lazy = (!is_reducible(&a)
             && !is_reducible(&b)
-            && (self.in_fold() || (!contains_failed_filter(&a) && !contains_failed_filter(&b))))
+            && (self.in_fold() || !contains_failed_filter(&b)))
         .then(|| Lazy::Cap(a.clone(), b.clone()));
         self.listed_or_kept(self.list_intersect(a, b, sources), lazy)
     }
@@ -257,8 +257,7 @@ impl<'p> Machine<'p> {
         b: Value,
         receiver: ValueSource,
     ) -> R<Value> {
-        let lazy = (!is_reducible(&a) && (self.in_fold() || !contains_failed_filter(&a)))
-            .then(|| Lazy::Diff(a.clone(), b.clone()));
+        let lazy = (!is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
         self.listed_or_kept(self.list_minus(a, b, receiver), lazy)
     }
 
