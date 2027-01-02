@@ -11,7 +11,7 @@ use super::report::{ArchReport, Found, Location, RuleKind};
 use super::rules::{
     BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
     OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, SINGLE_OWNERS, SLOT_FUNCTIONS,
-    Scope, SingleOwner, TEST_HELPERS, TestHelper,
+    Scope, SingleOwner, TEST_HARNESS, TEST_HELPERS, TestHelper,
 };
 use crate::util;
 
@@ -1079,30 +1079,30 @@ let Some(bin) = warpspec_bin() else {
 assert!(Command::new(bin).status().unwrap().success());
 }
 "#;
-    for path in ["tests/parity.rs", "crates/gen/tests/support/parity.rs"] {
+    for (path, outside) in [
+        ("tests/parity.rs", false),
+        ("crates/gen/tests/support/parity.rs", true),
+    ] {
         let f = Fixture::clean();
         f.write(path, test);
         let report = f.check(&clean_deps());
-        assert_eq!(
-            report.kinds(),
-            optional(&[
-                OptionalBinary::RuntimeVariable,
-                OptionalBinary::BuildDirectory,
-                OptionalBinary::OptionalHelper,
-                OptionalBinary::SkippedTest,
-            ]),
-            "{report}"
-        );
+        let mut kinds = optional(&[
+            OptionalBinary::RuntimeVariable,
+            OptionalBinary::BuildDirectory,
+            OptionalBinary::OptionalHelper,
+            OptionalBinary::SkippedTest,
+        ]);
+        kinds.extend(outside.then_some(RuleKind::CliRunOutsidePackage));
+        assert_eq!(report.kinds(), kinds, "{report}");
         let lines: Vec<_> = report
             .violations()
             .iter()
             .map(|v| (&v.at, v.lines.as_slice()))
             .collect();
         let at = Location::Path(PathBuf::from(path));
-        assert_eq!(
-            lines,
-            [(&at, &[3][..]), (&at, &[9]), (&at, &[2]), (&at, &[20])]
-        );
+        let mut want = vec![(&at, &[3][..]), (&at, &[9]), (&at, &[2]), (&at, &[20])];
+        want.extend(outside.then_some((&at, &[3][..])));
+        assert_eq!(lines, want);
     }
 }
 
@@ -1168,6 +1168,171 @@ fn each_optional_binary_lookup_fails() {
         let report = f.check(&clean_deps());
         assert_eq!(report.kinds(), optional(ways), "{text}\n{report}");
     }
+}
+
+#[test]
+fn a_command_line_run_outside_its_package_fails() {
+    for text in [
+        r#"const BIN: &str = env!("CARGO_BIN_EXE_warpspec");"#,
+        r#"fn build() { cargo().args(["build", "--locked", "--bin", "warpspec"]).status().unwrap(); }"#,
+        r#"fn build() { cargo().args(["run", "-p", "warpspec", "--"]).status().unwrap(); }"#,
+        r#"fn build() { cargo().arg("--package=warpspec").status().unwrap(); }"#,
+        r#"fn t() { std::process::Command::new("warpspec").arg("check").status().unwrap(); }"#,
+    ] {
+        for path in ["crates/gen/tests/cli.rs", "crates/gen/tests/support/cli.rs"] {
+            let f = Fixture::clean();
+            f.write(path, text);
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                only(RuleKind::CliRunOutsidePackage),
+                "{text}\n{report}"
+            );
+        }
+        let f = Fixture::clean();
+        f.write("tests/cli.rs", text);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{text}\n{report}");
+    }
+
+    let f = Fixture::clean();
+    f.write(
+        "crates/host/tests/other.rs",
+        r#"
+        // env!("CARGO_BIN_EXE_warpspec")
+        const HOST: &str = env!("CARGO_BIN_EXE_warpspec-host");
+        fn build() { cargo().args(["build", "-p", "warpspec-host", "--bin", "warpspec-host"]); }
+        fn tool() -> &'static str { "warpspec" }
+        "#,
+    );
+    let report = f.check(&clean_deps());
+    assert!(report.is_clean(), "{report}");
+}
+
+#[test]
+fn a_backend_loop_that_always_runs_rustc_fails() {
+    for (text, line) in [
+        (r#"fn t() { for b in ["jit", "rustc"] { run(b); } }"#, 1),
+        (
+            r#"fn t() { ["rustc", AUTO_COLD].into_iter().for_each(run); }"#,
+            1,
+        ),
+        (
+            r#"const BACKENDS: [&str; 2] = ["jit", "rustc"];
+            fn t() { for b in BACKENDS { run(b); } }"#,
+            2,
+        ),
+        (
+            r#"const ALL: &[&str] = &["interp", harness::AUTO_COLD, "rustc"];
+            fn t() {
+                let (code, v) = check(ALL);
+                for b in ALL.iter().copied() { run(b); }
+            }"#,
+            4,
+        ),
+        (
+            r#"fn t(guard: Guard) {
+                let backends: &[&str] = match guard {
+                    Guard::Eager => &["jit", "rustc"],
+                    Guard::Lazy => &["interp"],
+                };
+                for &b in backends { run(b); }
+            }"#,
+            6,
+        ),
+        (
+            r#"fn t(forced: bool) {
+                let more: &[&str] = if forced { &["jit", "rustc"] } else { &[] };
+                for b in ["interp"].iter().chain(more) { run(b); }
+            }"#,
+            3,
+        ),
+        (
+            r#"fn t() {
+                for (name, backends) in [("A", &["jit", "rustc"][..]), ("B", &["jit"])] {
+                    for b in backends { run(name, b); }
+                }
+            }"#,
+            3,
+        ),
+        (
+            r#"const CASES: &[Case] = &[Case { name: "A", backends: &["jit", "rustc"] }];
+            fn t() { for c in CASES { for b in c.backends { run(c.name, b); } } }"#,
+            2,
+        ),
+        (
+            r#"pub(crate) const EVERY: [&str; 2] = ["jit", "rustc"];"#,
+            1,
+        ),
+    ] {
+        for path in ["tests/loops.rs", "crates/gen/tests/loops.rs"] {
+            let f = Fixture::clean();
+            f.write(path, text);
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                only(RuleKind::UngatedRustcRun),
+                "{text}\n{report}"
+            );
+            let lines: Vec<_> = report
+                .violations()
+                .iter()
+                .map(|v| v.lines.clone())
+                .collect();
+            assert_eq!(lines, [[line]], "{text}\n{report}");
+        }
+    }
+}
+
+#[test]
+fn backend_lists_the_harness_filters_pass() {
+    for text in [
+        r#"fn t() { for b in harness::active_backends(&["jit", "rustc"]) { run(b); } }"#,
+        r#"pub const ALL: BackendList = BackendList { all: &["jit", "rustc"], fast: &["jit"] };
+        fn t() { for b in ALL { run(b); } }"#,
+        r#"const ALL: &[&str] = &["jit", "rustc"];
+        fn t() {
+            let active = active_backends(ALL);
+            for b in &active { assert!(ALL.contains(b)); }
+            for v in reports(ALL) { for state in v.trace { check(state); } }
+        }"#,
+        r#"const RUNS: [&str; 2] = ["jit", "rustc"];
+        fn t() {
+            for (b, want) in RUNS.into_iter().zip(WANT) {
+                if b == "rustc" && !test_rustc_enabled() { continue; }
+                run(b, want);
+            }
+        }"#,
+        r#"fn t(c: &Case) { for b in active_backends(c.backends) { run(b); } }
+        fn cases() -> Case { Case { backends: &["jit", "rustc"] } }"#,
+        // a table whose rows each hold a list
+        r#"const CASES: &[Case] = &[Case { name: "A", backends: &["jit", "rustc"] }];
+        fn t() {
+            for c in CASES { for b in active_backends(c.backends) { run(c.name, b); } }
+            let rows = [(&["jit", "rustc"][..], "A"), (&["jit"], "B")];
+            for (backends, name) in rows.iter() { reports(backends, name); }
+        }"#,
+        // one deliberate run, a pattern, and lists of other things
+        r#"fn t(b: &str) {
+            run(&["check", "--cpu-backend", "rustc"]);
+            let compiled = matches!(b, "jit" | "rustc");
+            for tool in ["cargo", "rustc", "rustup"] { hide(tool); }
+            for b in ["jit", "interp"] { run(b); }
+        }"#,
+    ] {
+        let f = Fixture::clean();
+        f.write("tests/loops.rs", text);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{text}\n{report}");
+    }
+
+    let f = Fixture::clean();
+    f.write(
+        TEST_HARNESS,
+        r#"fn t() { for b in ["jit", "rustc"] { assert!(known(b)); } }"#,
+    );
+    let report = f.check(&clean_deps());
+    assert!(report.is_clean(), "{report}");
 }
 
 #[test]

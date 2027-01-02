@@ -323,6 +323,16 @@ impl Legacy {
 /// The binaries of this checkout that integration tests run
 pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
 
+/// The command line's binary and package, which only that package's tests run
+pub const CLI: &str = "warpspec";
+
+/// The harness of the command line's tests, which alone decides when a backend list runs `rustc`
+pub const TEST_HARNESS: &str = "tests/support/harness.rs";
+
+/// The `--cpu-backend` values that start no `rustc`. A list with one of them and `rustc` is a
+/// list of backends to run
+pub const CPU_ENGINES: &[&str] = &["auto", "cranelift", "interp", "jit"];
+
 /// A way an integration test goes on without the binary it is meant to run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OptionalBinary {

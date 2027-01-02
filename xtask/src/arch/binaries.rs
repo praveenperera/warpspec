@@ -51,7 +51,7 @@ pub(super) struct TestFn<'a> {
     name: &'a str,
     line: usize,
     returns: &'a [Tok],
-    body: &'a [Tok],
+    pub(super) body: &'a [Tok],
 }
 
 impl TestFn<'_> {
