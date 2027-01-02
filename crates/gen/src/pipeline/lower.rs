@@ -67,6 +67,7 @@ use self::state::Field;
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
 use super::analysis::{temporal_plan, uncompiled_checks};
+use super::symmetry::CanonMode;
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
 use super::core_ir::{VerifiedCore, prunes};
@@ -176,6 +177,7 @@ struct Prepared {
     fields: Vec<Field>,
     var_reps: Vec<Rep>,
     words: u64,
+    symmetry_mode: Option<CanonMode>,
 }
 
 /// Checks a damaged copy of the state schema without giving it to lowering
@@ -244,9 +246,10 @@ fn prepare_layout(
         symmetry,
         core.registers(),
     )?;
-    if let Some(group) = symmetry {
-        symmetry::check_layout(layout, group, &input.startup.tree)?;
-    }
+    let symmetry_mode = match symmetry {
+        Some(group) => Some(symmetry::check_layout(layout, group, &input.startup.tree)?),
+        None => None,
+    };
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
@@ -259,6 +262,7 @@ fn prepare_layout(
         fields,
         var_reps,
         words,
+        symmetry_mode,
     })
 }
 
@@ -305,6 +309,7 @@ fn build_raw(
         fields,
         var_reps,
         words,
+        symmetry_mode,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
     let mut init = init::states(core.verified(), &fields, &u, words as usize, control)?;
@@ -341,6 +346,7 @@ fn build_raw(
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
+        symmetry_mode,
         tested: &tested,
         parts: &parts,
         codecs: &codecs,
@@ -349,7 +355,7 @@ fn build_raw(
         control,
     };
     if l.view.is_some() {
-        initial_views(budget, &l, input, &mut init, words)?;
+        initial_views(budget, &l, &mut init, words)?;
     }
     if init.writes_registers()
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
@@ -374,7 +380,7 @@ fn build_raw(
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
-            init: initial_pruned(budget, &l, input, program, &init, words)?,
+            init: initial_pruned(budget, &l, program, &init, words)?,
         }
     } else {
         PrunedChecks::Dropped
@@ -436,10 +442,7 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
 
 /// Builds the module's interning seed descriptor (including symmetry permutations) once
 /// lowering has registered all constant handles
-fn intern_spec(
-    l: &Lowering<'_>,
-    input: &CompilerInput<'_>,
-) -> Result<Option<warpspec_lir::ir::Intern>, DeclineReason> {
+fn intern_spec(l: &Lowering<'_>) -> Result<Option<warpspec_lir::ir::Intern>, DeclineReason> {
     let Some(seed) = &l.u.seed else {
         return Ok(None);
     };
@@ -449,14 +452,18 @@ fn intern_spec(
         Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
         _ => Err(unsupported("SYMMETRY over typed or non-model values")),
     };
-    for permutation in &input.permutations {
-        spec.perms.push(
-            permutation
-                .moves
-                .iter()
-                .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
-                .collect::<Result<_, DeclineReason>>()?,
-        );
+    if let Some(group) = l.symmetry
+        && group.fits_whole()
+        && let Some(whole) = group.whole_moves()
+    {
+        for moves in whole {
+            spec.perms.push(
+                moves
+                    .iter()
+                    .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
+                    .collect::<Result<_, DeclineReason>>()?,
+            );
+        }
     }
     Ok(Some(spec))
 }
@@ -607,8 +614,8 @@ fn module(
         rt_start(&mut out, rt)?;
     }
 
-    if let Some(group) = l.symmetry {
-        symmetry::canon(&mut out, l, group, words)?;
+    if let (Some(group), Some(mode)) = (l.symmetry, l.symmetry_mode) {
+        symmetry::canon(&mut out, l, group, mode, words)?;
     }
     invariants_fn(&mut out, l, program, words)?;
     out.func("enabled", words_ty(masks), false, |f| {
@@ -689,7 +696,7 @@ fn module(
         let schedule = temporal_plan(input).map(|p| p.schedule);
         live::build(&mut out, l, program, schedule, words)?;
     }
-    if let Some(spec) = intern_spec(l, input)? {
+    if let Some(spec) = intern_spec(l)? {
         out.set_intern(spec);
     }
     *budget = out.budget();

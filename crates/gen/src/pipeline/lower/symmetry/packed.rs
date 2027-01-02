@@ -350,7 +350,7 @@ impl<'a> TableCache<'a> {
         let table = self
             .slices
             .entry(values)
-            .or_insert_with(|| group.table(values, tree).ok())
+            .or_insert_with(|| group.whole_table(values, tree).ok())
             .as_deref()?;
         table.chunks_exact(values.len()).nth(member)
     }
@@ -369,7 +369,7 @@ impl<'a> TableCache<'a> {
                 if !totally_ordered(vs, tree) {
                     return None;
                 }
-                group.table(vs, tree).ok()
+                group.whole_table(vs, tree).ok()
             })
             .as_deref()?;
         table.chunks_exact(len).nth(member)
@@ -609,14 +609,15 @@ pub(super) fn emit(
     } else {
         MAX_MEMBERS_MULTI_WORD
     };
-    if l.view.is_some() || moving.is_empty() || group.len() > max_members || words > MAX_WORDS {
+    let whole_len = group.whole_len()?;
+    if l.view.is_some() || moving.is_empty() || whole_len > max_members || words > MAX_WORDS {
         return None;
     }
     let mut cache = TableCache::new(group, l.tree);
-    let mut plans = Vec::with_capacity(group.len());
+    let mut plans = Vec::with_capacity(whole_len);
     let mut total_units = 0usize;
     let mut total_seq_loops = 0usize;
-    for member in 0..group.len() {
+    for member in 0..whole_len {
         let mut plan = Permutation {
             cache: &mut cache,
             member,
@@ -637,7 +638,7 @@ pub(super) fn emit(
         let member_loops = plan.moves.iter().filter(|m| m.has_seq_loop()).count();
         total_seq_loops = total_seq_loops.saturating_add(member_loops);
         if total_units > MAX_TOTAL_UNITS
-            || (group.len() > BASE_MAX_MEMBERS && total_seq_loops > MAX_LARGE_GROUP_SEQ_LOOPS)
+            || (whole_len > BASE_MAX_MEMBERS && total_seq_loops > MAX_LARGE_GROUP_SEQ_LOOPS)
         {
             return None;
         }

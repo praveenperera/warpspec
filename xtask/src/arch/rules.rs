@@ -730,6 +730,20 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
               its request; the CLI never reads a runner's output as numbers or text",
     },
     SingleOwner {
+        job: "symmetry-group",
+        scope: Scope::Workspace,
+        owners: &["crates/sema/src/symmetry.rs"],
+        patterns: &[
+            Pattern::Struct("SymmetryGroup"),
+            Pattern::Struct("GroupOrder"),
+            Pattern::Enum("FactorSupport"),
+            Pattern::Enum("SymmetryError"),
+        ],
+        why: "sema's symmetry module alone decomposes SYMMETRY into independent direct-product \
+              factors, computes exact group orders past 64 bits, and certifies factor separability \
+              for every engine",
+    },
+    SingleOwner {
         job: "cpu-slot-walk",
         scope: Scope::Crate("."),
         owners: &[],

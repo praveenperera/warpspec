@@ -85,6 +85,9 @@ mod function_sets;
 #[path = "soundness_audit/symmetry_sets.rs"]
 mod symmetry_sets;
 
+#[path = "soundness_audit/symmetry_factors.rs"]
+mod symmetry_factors;
+
 #[path = "soundness_audit/fixed_table.rs"]
 mod fixed_table;
 

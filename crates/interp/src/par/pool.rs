@@ -599,7 +599,11 @@ Next == UNCHANGED x
             else {
                 panic!("{sy} {extra}: expected a search");
             };
-            assert_eq!(started.perms.moves().count(), group, "{sy} {extra}");
+            assert_eq!(
+                started.perms.whole_non_identity_len(),
+                Some(group),
+                "{sy} {extra}"
+            );
             let pool = ParPool::new(
                 &m,
                 &prog,

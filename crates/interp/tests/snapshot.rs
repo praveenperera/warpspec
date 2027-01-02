@@ -769,7 +769,7 @@ Stays == <>(x \in S)"#;
             .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
             .unwrap();
         assert!(input.plan.symmetry.is_some());
-        assert_eq!(input.permutations.len(), 1);
+        assert_eq!(input.symmetry.whole_non_identity_len(), Some(1));
         let model = |s| {
             input
                 .startup
@@ -778,8 +778,8 @@ Stays == <>(x \in S)"#;
                 .unwrap()
         };
         assert_eq!(
-            input.permutations[0].moves,
-            [(model("a"), model("b")), (model("b"), model("a"))]
+            input.symmetry.whole_moves().unwrap(),
+            vec![vec![(model("a"), model("b")), (model("b"), model("a"))]]
         );
         assert_eq!(input.under_symmetry.unwrap().tableau, ["Stays"]);
         let plan = input.temporal.as_ref().unwrap();

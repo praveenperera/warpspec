@@ -61,8 +61,9 @@ pub use warpspec_sema::startup::{
     ProbePlatform, StartupOutput, StartupRegister,
 };
 use warpspec_sema::startup::{
-    CompilerView, ConstantForm, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
+    CompilerView, ConstantForm, StartupIdentity, StartupSource, UnderSymmetry,
 };
+use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
 
@@ -627,54 +628,31 @@ pub struct StartupSnapshot {
     inputs: CapturedInputs,
     draw_position: EffectCount,
     runtime_grant: EffectGrant,
-    permutations: Vec<FrozenPermutation>,
+    symmetry: SymmetryGroup<usize>,
     under_symmetry: Option<UnderSymmetry>,
 }
 
-/// The model names a group member moves, by rank in the frozen store
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FrozenPermutation(Vec<(usize, usize)>);
+/// Freezes a symmetry group by atom rank in `names`
+pub(crate) fn freeze_symmetry(
+    group: &SymmetryGroup<Atom>,
+    names: &[String],
+) -> Result<SymmetryGroup<usize>, CompileDecline> {
+    group.try_map_atoms(|a| {
+        if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
+            return Err(CompileDecline::InternOrder);
+        }
+        Ok(a.rank())
+    })
+}
 
-impl FrozenPermutation {
-    pub(crate) fn freeze(
-        moves: &[(&Atom, &Atom)],
-        names: &[String],
-    ) -> Result<Self, CompileDecline> {
-        let rank = |a: &Atom| {
-            if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
-                return Err(CompileDecline::InternOrder);
-            }
-            Ok(a.rank())
-        };
-        let ranks = |&(from, to): &(&Atom, &Atom)| Ok((rank(from)?, rank(to)?));
-        let mut pairs = moves.iter().map(ranks).collect::<Result<Vec<_>, _>>()?;
-        pairs.sort_unstable();
-        Ok(Self(pairs))
-    }
-
-    /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store, or
-    /// none where it has no such rank
-    pub(crate) fn thaw(&self, atoms: &[Atom]) -> Option<Vec<(Atom, Atom)>> {
-        let atom = |rank: usize| atoms.get(rank).cloned();
-        let moves = self.0.iter();
-        moves
-            .map(|&(from, to)| Some((atom(from)?, atom(to)?)))
-            .collect()
-    }
-
-    fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {
-        let model = |rank: usize| {
-            let name = names.get(rank).ok_or(CompileDecline::InternOrder)?;
-            tree.model(tree.names().name(name))
-                .map_err(CompileDecline::Permutation)
-        };
-        let moves = self
-            .0
-            .iter()
-            .map(|&(a, b)| Ok((model(a)?, model(b)?)))
-            .collect::<Result<_, CompileDecline>>()?;
-        Ok(Permutation { moves })
-    }
+/// Thaws a frozen symmetry group against `atoms` indexed by rank
+pub(crate) fn thaw_symmetry(
+    group: &SymmetryGroup<usize>,
+    atoms: &[Atom],
+) -> Option<SymmetryGroup<Atom>> {
+    group
+        .try_map_atoms(|&rank| atoms.get(rank).cloned().ok_or(()))
+        .ok()
 }
 
 // a snapshot crosses to other threads, so nothing of one machine may enter it
@@ -714,11 +692,7 @@ impl StartupSnapshot {
         let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
         let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
-        let permutations = started
-            .perms
-            .moves()
-            .map(|p| FrozenPermutation::freeze(&p, store.names()))
-            .collect::<Result<_, _>>()?;
+        let symmetry = freeze_symmetry(started.perms.group(), store.names())?;
         Ok(StartupSnapshot {
             identity: StartupIdentity {
                 id: warpspec_abi::wire::claim::StartupId::fresh(),
@@ -750,7 +724,7 @@ impl StartupSnapshot {
             inputs: m.authority.captured_inputs(),
             draw_position: m.draw_position(),
             runtime_grant: m.authority.runtime_grant(),
-            permutations,
+            symmetry,
             under_symmetry: started.under_symmetry.clone(),
         })
     }
@@ -807,11 +781,17 @@ unsafe impl StartupSource for StartupSnapshot {
             self.checks.project(&self.program, &exprs, admit)
         });
         let (checks, actions, temporal) = thawed?;
-        let permutations = self
-            .permutations
-            .iter()
-            .map(|p| p.project(&startup.tree, self.store.names()))
-            .collect::<Result<_, _>>()?;
+        let symmetry = self.symmetry.try_map_atoms(|&rank| {
+            let name = self
+                .store
+                .names()
+                .get(rank)
+                .ok_or(CompileDecline::InternOrder)?;
+            startup
+                .tree
+                .model(startup.tree.names().name(name))
+                .map_err(CompileDecline::Permutation)
+        })?;
         Ok(CompilerView {
             jvm: &self.program.jvm,
             identity: &self.identity,
@@ -824,7 +804,7 @@ unsafe impl StartupSource for StartupSnapshot {
             output: &self.output,
             checks,
             actions,
-            permutations,
+            symmetry,
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
             let_groups,

@@ -65,7 +65,7 @@ use crate::pipeline::core_ir::{
     FoldSource, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::symmetry::Group;
+use crate::pipeline::symmetry::{CanonMode, Group};
 use crate::pipeline::types::{DeclineReason, Sort};
 
 pub use action::{Cursor, Role, SinkWalk};
@@ -92,6 +92,8 @@ pub struct Lowering<'m> {
     pub view: Option<ViewKey<'m>>,
     /// The cfg's SYMMETRY, whose least image of a state stands for it in every key
     pub symmetry: Option<&'m Group>,
+    /// How `canon` lowers `symmetry` (whole-group vs factor-by-factor)
+    pub symmetry_mode: Option<CanonMode>,
     /// The temporaries read only as the set of a membership test
     pub tested: &'m HashSet<TempId>,
     /// The temporaries that are a state variable or an update of one

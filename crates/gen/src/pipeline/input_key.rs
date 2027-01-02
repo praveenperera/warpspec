@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use warpspec_sema::hir::{self, ExprId};
 use warpspec_sema::startup::{
     ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
-    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, Permutation,
-    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
+    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, StartupAction,
+    TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
 };
+use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use super::options::CompilePlan;
@@ -37,7 +38,7 @@ pub fn feed_compiler_input(
         checks,
         actions,
         let_groups,
-        permutations,
+        symmetry,
         under_symmetry,
         temporal,
         request,
@@ -50,7 +51,7 @@ pub fn feed_compiler_input(
     key.options(config, *request, plan);
     key.checks(checks);
     key.list(actions, InputEncoder::action);
-    key.symmetry(permutations, *under_symmetry);
+    key.symmetry(symmetry, *under_symmetry);
     key.temporal(temporal.as_ref());
 }
 
@@ -164,13 +165,21 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
         self.scope(act_scope);
     }
 
-    fn symmetry(&mut self, permutations: &[Permutation], under_symmetry: Option<&UnderSymmetry>) {
-        self.num(permutations.len() as u64);
-        for perm in permutations {
-            self.num(perm.moves.len() as u64);
-            for (a, b) in &perm.moves {
-                self.canon_value(a);
-                self.canon_value(b);
+    fn symmetry(
+        &mut self,
+        symmetry: &SymmetryGroup<CanonValue>,
+        under_symmetry: Option<&UnderSymmetry>,
+    ) {
+        self.bytes(symmetry.order().to_string().as_bytes());
+        self.num(symmetry.factors().len() as u64);
+        for factor in symmetry.factors() {
+            self.list(factor.atoms(), Self::canon_value);
+            self.num(factor.members().len() as u64);
+            for member in factor.members() {
+                self.num(member.len() as u64);
+                for &img in member.iter() {
+                    self.num(u64::from(img));
+                }
             }
         }
 

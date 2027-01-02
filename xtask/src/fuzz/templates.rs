@@ -2960,10 +2960,91 @@ View == {view}
     }
 }
 
+/// Multi-factor `SYMMETRY` direct products exercising separable sets/tuples/functions,
+/// cross-factor coupled relations and functions, overlapping sets, and asymmetric invariants.
+fn factored_symmetry_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["symmetry", "factored_symmetry"]);
+    let na = rng.range(2, 3) as usize;
+    let nb = rng.range(2, 3) as usize;
+    let a_names: Vec<String> = (1..=na).map(|i| format!("a{i}")).collect();
+    let b_names: Vec<String> = (1..=nb).map(|i| format!("b{i}")).collect();
+    let all_names: Vec<String> = if rng.chance(1, 2) {
+        // Interleave constant declaration order so TLC rank order interleaves both factors
+        features.insert("interleaved_factors");
+        let mut out = Vec::with_capacity(na + nb);
+        for i in 0..na.max(nb) {
+            if let Some(a) = a_names.get(i) {
+                out.push(a.clone());
+            }
+            if let Some(b) = b_names.get(i) {
+                out.push(b.clone());
+            }
+        }
+        out
+    } else {
+        a_names.iter().chain(&b_names).cloned().collect()
+    };
+    let a_set = format!("{{{}}}", a_names.join(", "));
+    let b_set = format!("{{{}}}", b_names.join(", "));
+    let mut body = String::new();
+    let _ = writeln!(body, "CONSTANTS {}", all_names.join(", "));
+    let _ = writeln!(body, "A == {a_set}");
+    let _ = writeln!(body, "B == {b_set}");
+    let _ = writeln!(body, "S == A \\cup B");
+    let _ = writeln!(body, "Perms == Permutations(A) \\cup Permutations(B)");
+    let mut cfg_invs = Vec::new();
+    match rng.below(4) {
+        0 => {
+            features.insert("separable_set");
+            body.push_str(
+                "VARIABLE s\nInit == s = {}\nNext == \\E v \\in S \\ s : s' = s \\cup {v}\n",
+            );
+            let _ = writeln!(body, "Asym == ~(a1 \\in s /\\ b1 \\in s)");
+            cfg_invs.push("Asym".into());
+        }
+        1 => {
+            features.insert("separable_fun_and_tuple");
+            body.push_str(
+                "VARIABLES f, p\n\
+                 Init == f = [v \\in S |-> FALSE] /\\ p = <<a1, b1>>\n\
+                 Next == \\E a \\in A, b \\in B : f' = [f EXCEPT ![a] = TRUE, ![b] = TRUE] /\\ p' = <<a, b>>\n",
+            );
+            let _ = writeln!(body, "Asym == ~(f[a1] /\\ p = <<a1, b1>>)");
+            cfg_invs.push("Asym".into());
+        }
+        2 => {
+            features.insert("coupled_relation");
+            body.push_str(
+                "VARIABLE r\n\
+                 Init == r = {}\n\
+                 Next == Cardinality(r) < 3 /\\ \\E x \\in A \\X B : x \\notin r /\\ r' = r \\cup {x}\n",
+            );
+        }
+        _ => {
+            features.insert("coupled_function");
+            body.push_str(
+                "VARIABLE f\n\
+                 Init == f = [a \\in A |-> b1]\n\
+                 Next == \\E a \\in A, b \\in B : f' = [f EXCEPT ![a] = b]\n",
+            );
+        }
+    }
+    let constants: Vec<String> = all_names.iter().map(|m| format!("{m} = {m}")).collect();
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&constants, &cfg_invs, "SYMMETRY Perms\n", false),
+        features,
+    }
+}
+
 fn symmetry_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(20) == 7 {
         rng.next_u64();
         return symmetric_unbuilt_function(rng);
+    }
+    if rng.clone().below(20) == 11 {
+        rng.next_u64();
+        return factored_symmetry_spec(rng);
     }
     let mut features = BTreeSet::from(["symmetry"]);
     // preserve the original random stream for seeds that still select the hand-off model

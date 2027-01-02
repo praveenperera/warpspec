@@ -1,37 +1,51 @@
-//! The permutations of the cfg's SYMMETRY, parsed once from the closure startup froze
+//! The compiler's view of the cfg's `SYMMETRY` group, backed by the single owner
+//! [`warpspec_sema::symmetry::SymmetryGroup`].
 //!
-//! TLC reduces by the group a SYMMETRY set generates, and startup hands that group over less
-//! its identity. [`Group::parse`] checks what every later pass rests on: each member is a
-//! bijection of model values that keeps their TLC types, and the members with the identity are
-//! closed under composition. The analysis closes the covers it gives the layout over the
-//! group's images, and the lowering reads each member's images from the table
-//! [`Group::table`] gives, so no pass restates which values move or where to
+//! Startup builds and decomposes the group once in `warpspec-sema::symmetry`. [`Group::parse`]
+//! checks the compiled-backend requirement that every member preserves model-value types, and
+//! delegates closure, factor decomposition, exact order, and [`FactorSupport`] separability to
+//! `warpspec-sema::symmetry`.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::symmetry::{FactorSupport, GroupOrder, MAX_GROUP, SymmetryError, SymmetryGroup};
 use warpspec_value::canon::{CanonValue, Node, OpError, Tree};
 
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::schema::StateSchema;
+use crate::pipeline::types::{DeclineReason, VarRepr};
 
 /// The most entries the image table of a compiled model holds, past which the interpreter
 /// checks it
 const MAX_TABLE: usize = 1 << 20;
 
-/// A member as the position each moved atom goes to
-type Member = Box<[u16]>;
+/// How `canon` canonicalizes states for a given [`Group`] and [`StateSchema`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanonMode {
+    /// Whole-group canonicalization (single factor, or coupled state whose whole group fits
+    /// within [`MAX_GROUP`]).
+    Whole,
+    /// Sequential factor-by-factor canonicalization certified by [`FactorSupport`].
+    Factored,
+}
 
-/// A SYMMETRY's group of permutations of model values, its identity left out: at least one
-/// member that moves some value, so holding a group means TLC reduces by it
+/// A compiled symmetry group wrapping the single-owner [`SymmetryGroup<CanonValue>`].
 #[derive(Debug)]
 pub(crate) struct Group {
-    /// Every model value a member moves, each once
+    inner: SymmetryGroup<CanonValue>,
+    /// All moved model values across all factors, in factor order
     atoms: Vec<CanonValue>,
-    at: HashMap<CanonValue, usize>,
-    /// The members in startup's order, which numbers them in the interned-value arena too
-    members: Vec<Member>,
-    /// Members that generate the rest
+    /// Lookup from moved atom to `(factor_idx, local_idx)`
+    at: HashMap<CanonValue, (usize, usize)>,
+    /// Flattened factor-member rows (each a global index permutation over `0..atoms.len()`),
+    /// paired with cumulative factor boundaries `factor_at` (`len == factors.len() + 1`).
+    factor_rows: Vec<Box<[u16]>>,
+    factor_at: Vec<u32>,
+    /// Generator indices into `factor_rows` (for `close` and `preserves`)
     generators: Vec<usize>,
+    /// Whole-group rows expanded lazily only when `Whole` mode needs them
+    whole_rows: OnceCell<Vec<Box<[u16]>>>,
 }
 
 fn unsupported(why: impl Into<String>) -> DeclineReason {
@@ -54,72 +68,112 @@ fn unbuilt(e: OpError) -> DeclineReason {
     }
 }
 
-/// `p` after `q`
-fn after(p: &Member, q: &Member) -> Member {
-    q.iter().map(|&i| p[usize::from(i)]).collect()
-}
-
 impl Group {
-    /// The group of `input`'s SYMMETRY, none where the cfg names none or its set resolves to no
-    /// permutation besides the identity, under which TLC checks every state as it stands
+    /// Wraps `input.symmetry`, returning `None` when no symmetry is active.
     pub fn parse(input: &CompilerInput<'_>) -> Result<Option<Group>, DeclineReason> {
-        if input.permutations.is_empty() {
+        if input.symmetry.is_empty() {
             return Ok(None);
         }
-        let mut atoms = Vec::new();
-        let mut at = HashMap::new();
-        for p in &input.permutations {
-            for (from, _) in &p.moves {
-                if !at.contains_key(from) {
-                    at.insert(from.clone(), atoms.len());
-                    atoms.push(from.clone());
-                }
-            }
-        }
-        if atoms.len() > usize::from(u16::MAX) {
+        let total_atoms = input.symmetry.total_atoms();
+        if total_atoms > usize::from(u16::MAX) {
             return Err(unsupported("a SYMMETRY over more than 65535 model values"));
         }
-        let mut members = Vec::with_capacity(input.permutations.len());
-        for p in &input.permutations {
-            let mut to: Vec<u16> = (0..atoms.len() as u16).collect();
-            for (from, image) in &p.moves {
-                let (Node::Model(a), Node::Model(b)) = (from.node(), image.node()) else {
+        let mut atoms = Vec::with_capacity(total_atoms);
+        let mut at = HashMap::with_capacity(total_atoms);
+        let mut factor_offsets = Vec::with_capacity(input.symmetry.factors().len());
+        for (fi, factor) in input.symmetry.factors().iter().enumerate() {
+            let off = atoms.len();
+            factor_offsets.push(off);
+            for (li, atom) in factor.atoms().iter().enumerate() {
+                if !matches!(atom.node(), Node::Model(_)) {
                     return Err(unsupported(
                         "a SYMMETRY that permutes values other than model values",
                     ));
-                };
-                // TLC fails comparing model values of two types, which an orbit that mixes
-                // them does
-                if a.model_type() != b.model_type() {
-                    return Err(identity(format!(
-                        "a SYMMETRY that maps {from} to {image}, a model value of another type"
-                    )));
                 }
-                let Some(&j) = at.get(image) else {
-                    return Err(unsupported(format!(
-                        "a SYMMETRY member that maps {from} outside its domain"
-                    )));
-                };
-                to[at[from]] = j as u16;
+                at.insert(atom.clone(), (fi, li));
+                atoms.push(atom.clone());
             }
-            let images: HashSet<u16> = to.iter().copied().collect();
-            if images.len() != atoms.len() {
-                return Err(unsupported("a SYMMETRY member that is not a permutation"));
+            // TLC fails comparing model values of two types, which an orbit that mixes them does
+            for member in factor.members() {
+                for (i, &j) in member.iter().enumerate() {
+                    let j = usize::from(j);
+                    if i == j {
+                        continue;
+                    }
+                    let (from, image) = (&factor.atoms()[i], &factor.atoms()[j]);
+                    let (Node::Model(a), Node::Model(b)) = (from.node(), image.node()) else {
+                        return Err(unsupported(
+                            "a SYMMETRY that permutes values other than model values",
+                        ));
+                    };
+                    if a.model_type() != b.model_type() {
+                        return Err(identity(format!(
+                            "a SYMMETRY that maps {from} to {image}, a model value of another type"
+                        )));
+                    }
+                }
             }
-            members.push(to.into_boxed_slice());
         }
-        let generators = generators(&members, atoms.len())?;
+
+        let mut factor_rows = Vec::with_capacity(input.symmetry.total_factor_members());
+        let mut factor_at = Vec::with_capacity(input.symmetry.factors().len() + 1);
+        let mut generators = Vec::new();
+        factor_at.push(0u32);
+        for (factor, off) in input.symmetry.factors().iter().zip(factor_offsets) {
+            let base_row = factor_rows.len();
+            let off_u16 = off as u16;
+            for member in factor.members() {
+                let mut global: Vec<u16> = (0..total_atoms as u16).collect();
+                for (li, &img) in member.iter().enumerate() {
+                    global[off + li] = off_u16 + img;
+                }
+                factor_rows.push(global.into_boxed_slice());
+            }
+            for &g in factor.generators() {
+                generators.push(base_row + g);
+            }
+            factor_at.push(factor_rows.len() as u32);
+        }
+
         Ok(Some(Group {
+            inner: input.symmetry.clone(),
             atoms,
             at,
-            members,
+            factor_rows,
+            factor_at,
             generators,
+            whole_rows: OnceCell::new(),
         }))
     }
 
-    /// Members besides the identity
-    pub fn len(&self) -> usize {
-        self.members.len()
+    /// Exact total order of the symmetry group.
+    pub fn order(&self) -> &GroupOrder {
+        self.inner.order()
+    }
+
+    /// Whether the whole Cartesian product fits within [`MAX_GROUP`].
+    pub fn fits_whole(&self) -> bool {
+        self.inner.fits_whole()
+    }
+
+    /// Number of non-identity whole-group members when [`Self::fits_whole`] is true.
+    pub fn whole_len(&self) -> Option<usize> {
+        self.inner.whole_non_identity_len()
+    }
+
+    /// Number of independent factors.
+    pub fn factor_count(&self) -> usize {
+        self.inner.factors().len()
+    }
+
+    /// Cumulative factor boundaries into [`Self::factor_rows`] (`len == factor_count() + 1`).
+    pub fn factor_at(&self) -> &[u32] {
+        &self.factor_at
+    }
+
+    /// Whole-group moved-pair lists for arena initialization when [`Self::fits_whole`] is true.
+    pub fn whole_moves(&self) -> Option<Vec<Vec<(CanonValue, CanonValue)>>> {
+        self.inner.whole_moves()
     }
 
     /// The model values a member moves
@@ -127,12 +181,99 @@ impl Group {
         &self.atoms
     }
 
-    /// The image of the model value `v` under member `k`
-    fn atom(&self, k: usize, v: &CanonValue) -> CanonValue {
-        self.at.get(v).map_or_else(
-            || v.clone(),
-            |&i| self.atoms[usize::from(self.members[k][i])].clone(),
-        )
+    /// Factor index owning `v`, if `v` is a moved model value.
+    fn factor_of(&self, v: &CanonValue) -> Option<usize> {
+        self.at.get(v).map(|&(fi, _)| fi)
+    }
+
+    /// Exact [`FactorSupport`] of a canonical value under this group.
+    pub fn support_of_canon(&self, v: &CanonValue) -> FactorSupport {
+        FactorSupport::of_canon(v, &|atom| self.factor_of(atom))
+    }
+
+    /// Exact [`FactorSupport`] of a variable's static representation under this group.
+    pub fn support_of_repr(&self, repr: &VarRepr) -> FactorSupport {
+        match repr {
+            VarRepr::Bool | VarRepr::Int { .. } => FactorSupport::None,
+            VarRepr::Interned => FactorSupport::Coupled,
+            VarRepr::Enum { values, .. } => {
+                FactorSupport::union_of_alternatives(values.iter().map(|v| self.support_of_canon(v)))
+            }
+            VarRepr::BitSet { universe, .. } => {
+                FactorSupport::set(universe.iter().map(|v| self.support_of_canon(v)))
+            }
+            VarRepr::SparseSet { elem, .. } => match &**elem {
+                VarRepr::Enum { values, .. } => {
+                    FactorSupport::set(values.iter().map(|v| self.support_of_canon(v)))
+                }
+                other => FactorSupport::set([self.support_of_repr(other)]),
+            },
+            VarRepr::Seq { elem, .. } => self.support_of_repr(elem),
+            VarRepr::Tuple(parts) => {
+                FactorSupport::product(parts.iter().map(|p| self.support_of_repr(p)))
+            }
+            VarRepr::Record(fields) => {
+                FactorSupport::product(fields.iter().map(|(_, f)| self.support_of_repr(f)))
+            }
+            VarRepr::Function { keys, range } => {
+                let range_sup = self.support_of_repr(range);
+                FactorSupport::function(
+                    keys.iter().map(|k| (self.support_of_canon(k), range_sup)),
+                )
+            }
+            VarRepr::Map { universe, range } => {
+                let range_sup = self.support_of_repr(range);
+                FactorSupport::function(
+                    universe
+                        .iter()
+                        .map(|k| (self.support_of_canon(k), range_sup)),
+                )
+            }
+        }
+    }
+
+    /// Decides whether `schema` can be canonicalized factor-by-factor, uses whole-group
+    /// canonicalization, or must be declined with [`SymmetryError::CoupledGroupTooLarge`].
+    pub fn canon_mode(&self, schema: &StateSchema) -> Result<CanonMode, DeclineReason> {
+        if !self.inner.is_factored() {
+            return Ok(CanonMode::Whole);
+        }
+        let state_support =
+            FactorSupport::product(schema.vars.iter().map(|v| self.support_of_repr(&v.repr)));
+        if state_support.is_separable() {
+            Ok(CanonMode::Factored)
+        } else if self.inner.fits_whole() {
+            Ok(CanonMode::Whole)
+        } else {
+            Err(unsupported(
+                SymmetryError::CoupledGroupTooLarge {
+                    order: self.inner.order().clone(),
+                    limit: MAX_GROUP,
+                }
+                .to_string(),
+            ))
+        }
+    }
+
+    fn whole_rows(&self) -> Result<&[Box<[u16]>], DeclineReason> {
+        if self.inner.factors().len() == 1 {
+            return Ok(&self.factor_rows);
+        }
+        if !self.inner.fits_whole() {
+            return Err(unsupported(
+                SymmetryError::CoupledGroupTooLarge {
+                    order: self.inner.order().clone(),
+                    limit: MAX_GROUP,
+                }
+                .to_string(),
+            ));
+        }
+        Ok(self.whole_rows.get_or_init(|| {
+            self.inner
+                .expand_whole()
+                .expect("whole_rows called when fits_whole")
+                .1
+        }))
     }
 
     /// Whether `v` holds a model value some member moves
@@ -146,32 +287,47 @@ impl Group {
         }
     }
 
-    /// The image of `v` under member `k`, as TLC's `permute` gives it
-    fn image(&self, k: usize, v: &CanonValue, tree: &Tree) -> Result<CanonValue, DeclineReason> {
+    /// The image of `v` under global index permutation `row`, as TLC's `permute` gives it
+    fn image_row(
+        &self,
+        row: &[u16],
+        v: &CanonValue,
+        tree: &Tree,
+    ) -> Result<CanonValue, DeclineReason> {
         if !self.touches(v) {
             return Ok(v.clone());
         }
         let all = |xs: &[CanonValue]| {
             xs.iter()
-                .map(|x| self.image(k, x, tree))
+                .map(|x| self.image_row(row, x, tree))
                 .collect::<Result<Vec<_>, _>>()
         };
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => Ok(v.clone()),
-            Node::Model(_) => Ok(self.atom(k, v)),
+            Node::Model(_) => {
+                if let Some(&(fi, li)) = self.at.get(v) {
+                    let off: usize = self.inner.factors()[..fi]
+                        .iter()
+                        .map(|f| f.atoms().len())
+                        .sum();
+                    Ok(self.atoms[usize::from(row[off + li])].clone())
+                } else {
+                    Ok(v.clone())
+                }
+            }
             Node::Set(xs) => tree.set(all(xs)?).map_err(unbuilt),
             Node::Seq(xs) => tree.seq(all(xs)?).map_err(unbuilt),
             Node::Rec(fs) => {
                 let fields = fs
                     .iter()
-                    .map(|(n, x)| Ok((n.clone(), self.image(k, x, tree)?)))
+                    .map(|(n, x)| Ok((n.clone(), self.image_row(row, x, tree)?)))
                     .collect::<Result<_, DeclineReason>>()?;
                 tree.record(fields).map_err(unbuilt)
             }
             Node::Fun(kv) => {
                 let graph = kv
                     .iter()
-                    .map(|(a, x)| Ok((self.image(k, a, tree)?, self.image(k, x, tree)?)))
+                    .map(|(a, x)| Ok((self.image_row(row, a, tree)?, self.image_row(row, x, tree)?)))
                     .collect::<Result<_, DeclineReason>>()?;
                 tree.function(graph).map_err(unbuilt)
             }
@@ -192,8 +348,8 @@ impl Group {
             if out.len() > limit {
                 return Ok(None);
             }
-            for &k in &self.generators {
-                let image = self.image(k, &out[next], tree)?;
+            for &g in &self.generators {
+                let image = self.image_row(&self.factor_rows[g], &out[next], tree)?;
                 if seen.insert(image.clone()) {
                     out.push(image);
                 }
@@ -212,8 +368,8 @@ impl Group {
     pub fn preserves(&self, values: &[CanonValue], tree: &Tree) -> Result<bool, DeclineReason> {
         let held: HashSet<&CanonValue> = values.iter().collect();
         for v in values {
-            for &k in &self.generators {
-                if !held.contains(&self.image(k, v, tree)?) {
+            for &g in &self.generators {
+                if !held.contains(&self.image_row(&self.factor_rows[g], v, tree)?) {
                     return Ok(false);
                 }
             }
@@ -221,22 +377,31 @@ impl Group {
         Ok(true)
     }
 
-    /// The position in `universe` each of its values goes to, member by member
-    pub fn table(&self, universe: &[CanonValue], tree: &Tree) -> Result<Vec<u32>, DeclineReason> {
-        let n = self.members.len().saturating_mul(universe.len());
+    /// The position in `universe` each of its values goes to, member by member, for `mode`.
+    pub fn table_for(
+        &self,
+        mode: CanonMode,
+        universe: &[CanonValue],
+        tree: &Tree,
+    ) -> Result<Vec<u32>, DeclineReason> {
+        let rows: &[Box<[u16]>] = match mode {
+            CanonMode::Whole => self.whole_rows()?,
+            CanonMode::Factored => &self.factor_rows,
+        };
+        let n = rows.len().saturating_mul(universe.len());
         if n > MAX_TABLE {
             return Err(unsupported(format!(
                 "a SYMMETRY of {} permutations of {} values, too large a table to compile",
-                self.members.len() + 1,
+                self.order(),
                 universe.len()
             )));
         }
         let at: HashMap<&CanonValue, usize> =
             universe.iter().enumerate().map(|(i, v)| (v, i)).collect();
         let mut out = Vec::with_capacity(n);
-        for k in 0..self.members.len() {
+        for row in rows {
             for v in universe {
-                let Some(&j) = at.get(&self.image(k, v, tree)?) else {
+                let Some(&j) = at.get(&self.image_row(row, v, tree)?) else {
                     return Err(unsupported(format!(
                         "a SYMMETRY that maps {v} outside the values the state holds"
                     )));
@@ -246,72 +411,13 @@ impl Group {
         }
         Ok(out)
     }
-}
 
-/// Members that generate all of `members`, which with the identity must be closed under
-/// composition: over anything less, two states of an orbit could have two least images
-fn generators(members: &[Member], atoms: usize) -> Result<Vec<usize>, DeclineReason> {
-    let not_closed = || unsupported("a SYMMETRY whose permutations are not closed");
-    let identity: Member = (0..atoms as u16).collect();
-    let all: HashSet<&Member> = members.iter().collect();
-    if all.len() != members.len() || all.contains(&identity) {
-        return Err(not_closed());
-    }
-    let mut made: HashSet<Member> = HashSet::from([identity]);
-    let mut out = Vec::new();
-    for (k, m) in members.iter().enumerate() {
-        if made.contains(m) {
-            continue;
-        }
-        out.push(k);
-        // the subgroup is finite, so products by its generators reach every member's inverse
-        let mut frontier: Vec<Member> = made.iter().cloned().collect();
-        while let Some(p) = frontier.pop() {
-            for &g in &out {
-                let q = after(&members[g], &p);
-                if made.contains(&q) {
-                    continue;
-                }
-                if !all.contains(&q) {
-                    return Err(not_closed());
-                }
-                made.insert(q.clone());
-                frontier.push(q);
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Member, generators};
-
-    fn member(to: &[u16]) -> Member {
-        to.into()
-    }
-
-    #[test]
-    fn a_closed_set_gives_its_generators() {
-        let swap = member(&[1, 0, 2]);
-        let turn = member(&[1, 2, 0]);
-        let all = [
-            swap.clone(),
-            turn.clone(),
-            member(&[2, 0, 1]),
-            member(&[0, 2, 1]),
-            member(&[2, 1, 0]),
-        ];
-        assert_eq!(generators(&all, 3).expect("a group"), [0, 1]);
-        assert!(generators(&[], 0).expect("no permutation").is_empty());
-    }
-
-    #[test]
-    fn a_set_missing_a_product_is_refused() {
-        // the turn's square is missing, so an orbit of three has no one least image
-        assert!(generators(&[member(&[1, 2, 0])], 3).is_err());
-        assert!(generators(&[member(&[0, 1])], 2).is_err());
-        let swap = member(&[1, 0]);
-        assert!(generators(&[swap.clone(), swap], 2).is_err());
+    /// Whole-group position table for `packed::emit` (when [`Self::fits_whole`] is true).
+    pub fn whole_table(
+        &self,
+        universe: &[CanonValue],
+        tree: &Tree,
+    ) -> Result<Vec<u32>, DeclineReason> {
+        self.table_for(CanonMode::Whole, universe, tree)
     }
 }

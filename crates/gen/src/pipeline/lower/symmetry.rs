@@ -32,7 +32,7 @@ use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::words_ty;
-use crate::pipeline::symmetry::Group;
+use crate::pipeline::symmetry::{CanonMode, Group};
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The function that gives a state's least image
@@ -45,10 +45,13 @@ const IMAGES: &str = "SYMMETRY_IMAGES";
 /// The inverse of [`IMAGES`]: which model value member `k` maps to position `j`
 const INV_IMAGES: &str = "SYMMETRY_INV_IMAGES";
 
+/// Cumulative member offsets for each factor in factored canonicalization
+const FACTOR_AT: &str = "SYM_FACTOR_AT";
+
 /// Declines a layout that holds a value and not each of its images under `group`, since an
-/// image outside its layout would be stored as another value. The hints are closed over the
-/// group, which nothing after them may take for granted
-pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<()> {
+/// image outside its layout would be stored as another value, and resolves the [`CanonMode`]
+/// (declining coupled groups that exceed `MAX_GROUP` with their exact order).
+pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<CanonMode> {
     for v in &layout.schema.vars {
         if !closed(&v.repr, group, tree)? {
             return Err(Stop::Decline(DeclineReason::LayoutLimit {
@@ -60,7 +63,7 @@ pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> L
             }));
         }
     }
-    Ok(())
+    Ok(group.canon_mode(&layout.schema)?)
 }
 
 fn closed(r: &VarRepr, group: &Group, tree: &Tree) -> LR<bool> {
@@ -242,8 +245,9 @@ fn full_symmetric_fun_leaves(
     if moved_atoms.len() < 2 || moved_atoms.len() > 12 {
         return None;
     }
+    let whole_len = group.whole_len()?;
     let factorial = (1..=moved_atoms.len() as u64).try_fold(1u64, u64::checked_mul)?;
-    if factorial != group.len() as u64 + 1 {
+    if factorial != whole_len as u64 + 1 {
         return None;
     }
     let mut leaves = Vec::with_capacity(moved_atoms.len());
@@ -298,46 +302,54 @@ pub(super) fn canon(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     group: &Group,
+    mode: CanonMode,
     words: u64,
 ) -> LR<()> {
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
-    if let Some(leaves) = full_symmetric_fun_leaves(l, group, &moving) {
-        return carry(|_| {
-            out.func(CANON, words_ty(words), false, |f| {
-                let s = f.param("s", words_ty(words), Pass::Ref)?;
-                let mut b = f.body();
-                if leaves.len() < 2 {
-                    return b.ret(s.get());
-                }
-                let mut vals = Vec::with_capacity(leaves.len());
-                for (i, &leaf) in leaves.iter().enumerate() {
-                    let v = read_leaf(s.get(), leaf)?;
-                    vals.push(b.let_val(&format!("slot{i}"), v)?);
-                }
-                // branchless insertion sorting network over the packed leaf codes
-                for i in 1..vals.len() {
-                    for j in (0..i).rev() {
-                        let a = b.let_val("a", vals[j].get())?;
-                        let c = vals[j + 1].get();
-                        let ordered = b.share("ord", a.get().le(c.clone())?)?;
-                        let lo = V::select(ordered.clone(), a.get(), c.clone())?;
-                        let hi = V::select(ordered, c, a.get())?;
-                        b.assign_local(&vals[j], lo)?;
-                        b.assign_local(&vals[j + 1], hi)?;
-                    }
-                }
-                let t = b.let_val("t", s.get())?;
-                for (&leaf, val) in leaves.iter().zip(&vals) {
-                    write_leaf(&mut b, t.place(), leaf, val.get())?;
-                }
-                b.ret(t.get())
-            })
-        });
+    if mode == CanonMode::Factored
+        && moving.iter().any(|&i| holds_handle(&l.var_reps[i], l.u))
+    {
+        return bug("factored SYMMETRY lowering reached an interned handle variable");
     }
-    if let Some(result) = packed::emit(out, l, group, &moving, words) {
-        return Ok(result?);
+    if group.fits_whole() {
+        if let Some(leaves) = full_symmetric_fun_leaves(l, group, &moving) {
+            return carry(|_| {
+                out.func(CANON, words_ty(words), false, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Ref)?;
+                    let mut b = f.body();
+                    if leaves.len() < 2 {
+                        return b.ret(s.get());
+                    }
+                    let mut vals = Vec::with_capacity(leaves.len());
+                    for (i, &leaf) in leaves.iter().enumerate() {
+                        let v = read_leaf(s.get(), leaf)?;
+                        vals.push(b.let_val(&format!("slot{i}"), v)?);
+                    }
+                    // branchless insertion sorting network over the packed leaf codes
+                    for i in 1..vals.len() {
+                        for j in (0..i).rev() {
+                            let a = b.let_val("a", vals[j].get())?;
+                            let c = vals[j + 1].get();
+                            let ordered = b.share("ord", a.get().le(c.clone())?)?;
+                            let lo = V::select(ordered.clone(), a.get(), c.clone())?;
+                            let hi = V::select(ordered, c, a.get())?;
+                            b.assign_local(&vals[j], lo)?;
+                            b.assign_local(&vals[j + 1], hi)?;
+                        }
+                    }
+                    let t = b.let_val("t", s.get())?;
+                    for (&leaf, val) in leaves.iter().zip(&vals) {
+                        write_leaf(&mut b, t.place(), leaf, val.get())?;
+                    }
+                    b.ret(t.get())
+                })
+            });
+        }
+        if let Some(result) = packed::emit(out, l, group, &moving, words) {
+            return Ok(result?);
+        }
     }
     let images = if moving.is_empty() {
         None
@@ -353,7 +365,7 @@ pub(super) fn canon(
                 Positions::Keys(c) => l.u.keys(Keys::Compound(c)),
             };
             let name = format!("{IMAGES}_{}", positions.len());
-            let table = group.table(values, l.tree)?;
+            let table = group.table_for(mode, values, l.tree)?;
             if let Positions::Keys(_) = id {
                 let mut seen = vec![false; values.len()];
                 for row in table.chunks_exact(values.len()) {
@@ -373,23 +385,27 @@ pub(super) fn canon(
             [] => models,
             symbols => symbols,
         };
-        let table = group.table(atoms, l.tree)?;
+        let table = group.table_for(mode, atoms, l.tree)?;
         let inv_table = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
-            let inv = invert_table(&group.table(models, l.tree)?, models.len());
+            let inv = invert_table(&group.table_for(mode, models, l.tree)?, models.len());
             Some(out.add_u32_table(INV_IMAGES, &inv)?)
         } else {
             None
+        };
+        let factor_at = match mode {
+            CanonMode::Whole => None,
+            CanonMode::Factored => Some(out.add_u32_table(FACTOR_AT, group.factor_at())?),
         };
         Some(Images {
             l,
             table: out.add_u32_table(IMAGES, &table)?,
             inv_table,
+            factor_at,
             models: models.len() as u64,
             atoms: atoms.len() as u64,
             positions,
         })
     };
-    let members = group.len() as u64;
     carry(|held| {
         out.func(CANON, words_ty(words), false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -410,9 +426,41 @@ pub(super) fn canon(
                     least,
                 });
             }
-            b.for_range_val("member", u64v(0), u64v(members), |b, k| {
-                held.hold(images.keep_least(b, &vars, k))
-            })?;
+            match mode {
+                CanonMode::Whole => {
+                    let members = group.whole_len().unwrap_or(0) as u64;
+                    b.for_range_val("member", u64v(0), u64v(members), |b, k| {
+                        held.hold(images.keep_least(b, &vars, k))
+                    })?;
+                }
+                CanonMode::Factored => {
+                    let factor_at = images
+                        .factor_at
+                        .as_ref()
+                        .expect("factor boundaries emitted for Factored mode");
+                    let factors = group.factor_count() as u64;
+                    b.for_range_val("factor", u64v(0), u64v(factors), |b, fi| {
+                        let start = b.share(
+                            "start",
+                            factor_at.val().index(fi.clone())?.cast(Int::U64)?,
+                        )?;
+                        let end = b.share(
+                            "end",
+                            factor_at
+                                .val()
+                                .index(fi.wrapping_add(u64v(1))?)?
+                                .cast(Int::U64)?,
+                        )?;
+                        b.for_range_val("member", start, end, |b, k| {
+                            held.hold(images.keep_least(b, &vars, k))
+                        })?;
+                        for v in &vars {
+                            b.assign_local(&v.own, v.least.get())?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             let t = b.let_val("t", s.get())?;
             for v in &vars {
                 held.hold(l.fields[v.var].store(&mut b, &t.place(), v.least.get(), v.rep, l.u))?;
@@ -443,6 +491,8 @@ struct Images<'a> {
     table: ConstRef,
     /// Inverse of `table` when some moving variable is a fixed-domain model-keyed function
     inv_table: Option<ConstRef>,
+    /// Factor boundaries when lowering in factored mode
+    factor_at: Option<ConstRef>,
     /// The model values, the first entries of each member's row of the table
     models: u64,
     /// The model values and strings each member's row of the table has

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, Lambda, LetDef};
 use warpspec_sema::startup::TemporalTest;
+use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_tableau::frontend::AtomKind;
 
 use super::checks::{ActiveList, ResolvedChecks, ScopedProp, ScopedTemporal};
@@ -27,7 +28,7 @@ use crate::eval::{Binding, Closure, Env, Frame, Machine, Memo};
 use crate::live::Atom;
 use crate::load::FrozenProgram;
 use crate::par::decode_value;
-use crate::snapshot::FrozenPermutation;
+use crate::snapshot::{freeze_symmetry, thaw_symmetry};
 use crate::value::{self, Value};
 
 /// Why the checks startup resolved stay on the machine that resolved them
@@ -73,7 +74,7 @@ impl Ranks {
 pub(crate) struct PlanProjection {
     run: FrozenRun<()>,
     reads: Option<FrozenAtoms>,
-    permutations: Vec<FrozenPermutation>,
+    symmetry: SymmetryGroup<usize>,
     ranks: Ranks,
 }
 
@@ -89,7 +90,7 @@ pub(crate) struct WorkerPlan {
     buf: Vec<u8>,
     run: FrozenRun<Encoded>,
     reads: Option<FrozenAtoms>,
-    permutations: Vec<FrozenPermutation>,
+    symmetry: SymmetryGroup<usize>,
     /// What each worker must hold once it took the plan over
     expected: PlanProjection,
 }
@@ -122,22 +123,19 @@ impl WorkerPlan {
         if let Some(why) = local {
             return Err(why);
         }
-        let permutations = perms
-            .moves()
-            .map(|p| FrozenPermutation::freeze(&p, &names))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| TransportRefusal::Permutation)?;
+        let symmetry =
+            freeze_symmetry(perms.group(), &names).map_err(|_| TransportRefusal::Permutation)?;
         let expected = PlanProjection {
             run: run.shape(),
             reads: reads.clone(),
-            permutations: permutations.clone(),
+            symmetry: symmetry.clone(),
             ranks: Ranks::of(&names),
         };
         Ok(Self {
             buf,
             run,
             reads,
-            permutations,
+            symmetry,
             expected,
         })
     }
@@ -212,13 +210,11 @@ impl WorkerPlan {
             .reads
             .as_ref()
             .map(|r| -> R<_> { Ok((thaw_atoms(&r.state)?, thaw_atoms(&r.step)?)) });
-        let moves = self.permutations.iter().map(|p| p.thaw(&atoms));
-        let moves = moves
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| mismatch("the SYMMETRY group"))?;
+        let group =
+            thaw_symmetry(&self.symmetry, &atoms).ok_or_else(|| mismatch("the SYMMETRY group"))?;
         let installed = Installed {
             checks,
-            perms: Permutations::thawed(moves.into_iter()),
+            perms: Permutations::from_group(group),
             reads: reads.transpose()?,
         };
         self.verify(m, &names, &installed)?;
@@ -583,7 +579,7 @@ Reaches == \A n \in {2} : <>(x = n)
             .map(|a| (a.split, a.name.as_str()))
             .collect();
         assert_eq!(actions, [(0, "Up"), (1, "Back")]);
-        assert_eq!(plan.permutations.len(), 1);
+        assert_eq!(plan.symmetry.whole_non_identity_len(), Some(1));
         let reads = plan.reads.as_ref().expect("a temporal schedule");
         let guarded = (reads.step.iter()).find_map(|a| match a.test {
             TemporalTest::Angle { enabled, .. } => Some(enabled),
@@ -617,7 +613,7 @@ Reaches == \A n \in {2} : <>(x = n)
         assert_eq!(walk.expected.run.constraints, run.constraints);
         assert_eq!(walk.expected.run.actions, run.actions);
         assert_eq!(walk.expected.reads, plan.expected.reads);
-        assert_eq!(walk.expected.permutations, plan.expected.permutations);
+        assert_eq!(walk.expected.symmetry, plan.expected.symmetry);
 
         // and a compiler projects it
         let base_ranked = prog.interner.names().len();
@@ -668,7 +664,7 @@ Reaches == \A n \in {2} : <>(x = n)
                 p.run.action[0].scope = p.run.action[1].scope;
             }),
             ("an action's slot", |p| p.run.actions.swap(0, 1)),
-            ("the SYMMETRY group", |p| p.permutations.clear()),
+            ("the SYMMETRY group", |p| p.symmetry = SymmetryGroup::empty()),
             ("a rank", |p| p.expected.ranks.digest ^= 1),
             ("how many strings are ranked", |p| {
                 p.expected.ranks.count = usize::MAX;
