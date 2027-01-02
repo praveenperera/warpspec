@@ -74,7 +74,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     let bag_to_set_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT BagToSet <- Override\n";
     let dir = tempfile::tempdir().expect("temp dir");
     let (spec, conf) = write_spec(dir.path(), "Bag1", bag_to_set_tla, bag_to_set_cfg);
-    for b in &all_backends {
+    for &b in &all_backends {
         let (code, v) = check(&spec, &conf, b, &[]);
         crate::gen_error_class::Answer::initial(12, &["x = 2"]).assert(b, code, &v);
         assert_eq!(code, Some(12), "BagToSet<-Override on {b}: {v}");
@@ -107,7 +107,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
         &bag_to_set_tla.replace("MODULE Bag1", "MODULE BagVal"),
         val_cfg,
     );
-    for b in &all_backends {
+    for &b in &all_backends {
         let (code, v) = check(&spec_v, &conf_v, b, &[]);
         crate::gen_error_class::Answer::initial(12, &["x = 2"]).assert(b, code, &v);
         assert_eq!(code, Some(12), "BagToSet={{1}} on {b}: {v}");
@@ -118,7 +118,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     let bag_in_tla = "---- MODULE Bag2 ----\nEXTENDS Bags, TLC\nVARIABLE x\nOverride(e, b) == TRUE\nInit == x = 2\nNext == x' = x\nInv == BagIn(1, x :> 1)\n====\n";
     let bag_in_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT BagIn <- Override\n";
     let (spec2, conf2) = write_spec(dir.path(), "Bag2", bag_in_tla, bag_in_cfg);
-    for b in &all_backends {
+    for &b in &all_backends {
         let (code, v) = check(&spec2, &conf2, b, &[]);
         assert_eq!(code, Some(0), "BagIn<-Override on {b}: {v}");
         assert_eq!(crate::harness::counts(&v), (1, 2, 1), "on {b}: {v}");
@@ -127,7 +127,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     // `CopiesIn` runs Java directly and ignores `BagIn <- Override` (TLC: exit 0)
     let copies_tla = "---- MODULE Bag3 ----\nEXTENDS Bags, TLC\nVARIABLE x\nOverride(e, b) == TRUE\nInit == x = 2\nNext == x' = x\nInv == CopiesIn(1, x :> 1) = 0\n====\n";
     let (spec3, conf3) = write_spec(dir.path(), "Bag3", copies_tla, bag_in_cfg);
-    for b in &all_backends {
+    for &b in &all_backends {
         let (code, v) = check(&spec3, &conf3, b, &[]);
         assert_eq!(code, Some(0), "CopiesIn with BagIn<-Override on {b}: {v}");
         assert_eq!(crate::harness::counts(&v), (1, 2, 1), "on {b}: {v}");
@@ -142,7 +142,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
         &bag_in_tla.replace("MODULE Bag2", "MODULE Bag4"),
         scoped_rep_cfg,
     );
-    for b in &compiled_backends {
+    for &b in &compiled_backends {
         let (code, v) = check(&spec4, &conf4, b, &[]);
         assert_eq!(code, Some(0), "BagIn<-[Bags]Override on {b}: {v}");
         assert_eq!(crate::harness::counts(&v), (1, 2, 1), "on {b}: {v}");
@@ -154,7 +154,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
         &bag_in_tla.replace("MODULE Bag2", "MODULE Bag5"),
         scoped_val_cfg,
     );
-    for b in &compiled_backends {
+    for &b in &compiled_backends {
         let (code, v) = check(&spec5, &conf5, b, &[]);
         crate::gen_error_class::Answer::initial(12, &["x = 2"]).assert(b, code, &v);
         assert_eq!(code, Some(12), "BagIn=[Bags]TRUE on {b}: {v}");
@@ -165,7 +165,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     let empty_tla = "---- MODULE BagEmpty ----\nEXTENDS Bags, TLC\nVARIABLE x\nInit == x = 2\nNext == x' = x\nInv == EmptyBag = 42\n====\n";
     let empty_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT EmptyBag = [Bags] 42\n";
     let (spec6, conf6) = write_spec(dir.path(), "BagEmpty", empty_tla, empty_cfg);
-    for b in &all_backends {
+    for &b in &all_backends {
         let (code, v) = check(&spec6, &conf6, b, &[]);
         if matches!(b, "jit" | "rustc") {
             crate::startup_checks::assert_unsupported(
@@ -184,7 +184,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     let repl_tla = "---- MODULE SeqRepl ----\nEXTENDS SequencesExt\nVARIABLE x\nEmpty(s) == {}\nInit == x = ReplaceFirstSubSeq(<<2>>, <<1>>, <<1>>)\nNext == x' = x\nInv == x = <<1>>\n====\n";
     let repl_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT SubSeqs <- Empty\n";
     let (spec7, conf7) = write_spec(dir.path(), "SeqRepl", repl_tla, repl_cfg);
-    for b in &all_backends {
+    for &b in &all_backends {
         let (code, v) = check(&spec7, &conf7, b, &[]);
         if matches!(b, "jit" | "rustc") {
             crate::gen_error_class::Decline::JavaMethod("SequencesExt!ReplaceFirstSubSeq")

@@ -9,7 +9,6 @@ mod parity;
 #[path = "../crates/gen/tests/support/tlc.rs"]
 mod tlc;
 
-use std::fs;
 use std::path::Path;
 
 use harness::{active_backends, cache_dir, json, tier0};
