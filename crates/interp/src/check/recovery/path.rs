@@ -317,7 +317,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 // TLC builds the entire matching action before it compares successors
                 Err(f) if final_action && problem.is_none() => {
-                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).map(CheckRaised::kind) else {
                         return Err(recovered_fault(f.fault));
                     };
                     notes.raised = TlcError::of(&f.fault);

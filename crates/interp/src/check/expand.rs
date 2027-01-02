@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{CheckMode, InvariantScan};
 use warpspec_abi::wire::claim;
 
@@ -358,7 +357,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 && let Failure::Invariant(k, site, Breach::Error { raised, message }) = &*f
             {
                 use crate::diag::ContinueRaise;
-                let own = raised.kind().unwrap_or(RaisedKind::Core);
+                let own = raised.kind();
                 let site = match site {
                     At::Kept(_) => ContinueRaise::Kept {
                         own,

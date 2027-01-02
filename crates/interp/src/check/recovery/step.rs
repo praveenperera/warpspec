@@ -58,7 +58,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // only invariant errors carry a separate diagnostic exit in the report
         let expected = match &**failure {
             Failure::Next(b) => Some(b.cause.raised()),
-            Failure::ActionPropertyError { raised, .. } => raised.kind(),
+            Failure::ActionPropertyError { raised, .. } => Some(raised.kind()),
             Failure::Deadlock(_)
             | Failure::Invariant(..)
             | Failure::Property(..)
@@ -160,7 +160,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let built = crate::action::diagnostic_action(m, s, buf, index, &mut collect);
                 buf.fill(None);
                 if let Err(f) = built {
-                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).map(CheckRaised::kind) else {
                         return Err(f.fault);
                     };
                     break 'actions Replay::Raised {
@@ -227,7 +227,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Option<Replay>> {
         // constraints and fingerprinting (including VIEW and symmetry) are
         // part of admitting a successor, before any invariant is evaluated
-        let admission_error = |f: Fault| match CheckRaised::of(&f).and_then(CheckRaised::kind) {
+        let admission_error = |f: Fault| match CheckRaised::of(&f).map(CheckRaised::kind) {
             Some(kind) => Ok(Some(Replay::Raised {
                 check: ReplayCheck::Next,
                 kind: Some(kind),
@@ -328,15 +328,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         }
                     }
                 },
-                Some((_, Breach::Error { message, raised })) => match raised.kind() {
-                    Some(kind) => {
-                        return stop(Replay::Raised {
-                            check,
-                            kind: Some(kind),
-                        });
-                    }
-                    None => return Err(refused(&message)),
-                },
+                Some((_, Breach::Error { raised, .. })) => {
+                    return stop(Replay::Raised {
+                        check,
+                        kind: Some(raised.kind()),
+                    });
+                }
             }
         }
         if let Some((_, breach)) = self.action_properties(s, St::Full(&t), depth)? {
@@ -344,15 +341,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Breach::False if on_false == ReplayFalse::Ends => {
                     return stop(Replay::Violated(ViolatedCheck::ActionProperty));
                 }
-                Breach::Error { message, raised } => match raised.kind() {
-                    Some(kind) => {
-                        return stop(Replay::Raised {
-                            check: ReplayCheck::ActionProperty,
-                            kind: Some(kind),
-                        });
-                    }
-                    None => return Err(refused(&message)),
-                },
+                Breach::Error { raised, .. } => {
+                    return stop(Replay::Raised {
+                        check: ReplayCheck::ActionProperty,
+                        kind: Some(raised.kind()),
+                    });
+                }
                 Breach::False => {}
             }
         }
