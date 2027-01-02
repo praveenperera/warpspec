@@ -147,6 +147,7 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::InvariantLevel(_) | StopCause::Tautology { .. } => Kind::Rejected,
         StopCause::NoEngine => Kind::Stopped(Halt::Unsupported(message)),
         StopCause::Other
+        | StopCause::Recovery(_)
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
         | StopCause::Encoding { .. }
@@ -167,6 +168,7 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         | StopCause::Config { .. }
         // the prints of a full table are the envelope's
         | StopCause::FullTable(_) => {}
+        StopCause::Recovery(gap) => out["error"]["recovery"] = json!(gap.as_str()),
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
         StopCause::Encoding { name, limit } => {

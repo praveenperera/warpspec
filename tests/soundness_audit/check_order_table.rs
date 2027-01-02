@@ -110,28 +110,19 @@ struct Case {
     declines: [Option<Decline>; 5],
 }
 
-const INCOMPLETE_WALK: Option<Decline> = Some(Decline::Generation(
-    "compiled walks require safety checks and a complete initial vector without VIEW",
-));
 const INIT_DECLINES: [Option<Decline>; 5] = [
     None,
     Some(Decline::Runner("incomplete Init batch")),
-    INCOMPLETE_WALK,
-    INCOMPLETE_WALK,
+    None,
+    None,
     None,
 ];
-const GENERATE: Option<Decline> = Some(Decline::Runner(
-    "generation where a failed build leaves the choices incomplete",
-));
-const WALK: Option<Decline> = Some(Decline::Generation(
-    "this walk requires the interpreter for random or host values, properties or seeded draws",
-));
 const NO_CONTINUE: &str = "--continue does not check PROPERTIES as TLC's -continue does";
 const PROPERTY: [Option<Decline>; 5] = [
     None,
     None,
-    WALK,
-    WALK,
+    None,
+    None,
     Some(Decline::Generation(NO_CONTINUE)),
 ];
 
@@ -197,7 +188,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, None, None, GENERATE, None],
+        declines: [None, None, None, None, None],
     },
     // successor: a pruned successor skips its ACTION_CONSTRAINT
     pruned_action => Case {
@@ -227,7 +218,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, None, None, GENERATE, None],
+        declines: [None, None, None, None, None],
     },
     // successor: a pruned successor's invariants are still checked
     pruned_inv => Case {
@@ -302,7 +293,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, None, None, GENERATE, None],
+        declines: [None, None, None, None, None],
     },
     // successor: CONSTRAINT before the action properties in the search, after them in
     // simulation
@@ -324,7 +315,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, None, WALK, WALK, PROPERTY[4]],
+        declines: [None, None, None, None, PROPERTY[4]],
     },
     // successor: an action property's error is the property's failure in simulation (exit
     // 13), traced through the step
@@ -365,7 +356,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, None, WALK, WALK, PROPERTY[4]],
+        declines: [None, None, None, None, PROPERTY[4]],
     },
     // initial state: TLC's -continue reports the false invariant and then the false initial
     // PROPERTY predicate on one state (exit 13), which every engine refuses rather than

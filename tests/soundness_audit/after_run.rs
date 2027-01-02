@@ -365,7 +365,7 @@ Inv == x = 1
 
 /// Why a compiled walk asked for by name leaves TLC's `-seed` draws alone
 const WALK_LEFT_TO_INTERPRETER: &str =
-    "this walk requires the interpreter for random or host values, properties or seeded draws";
+    "this walk requires the interpreter for random or host values";
 
 #[test]
 fn a_simulation_reports_its_traces_times_the_workers() {

@@ -13,6 +13,7 @@ use crate::eval::{Ctx, Machine, St};
 use crate::render::show_state;
 use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks};
 use crate::value::Value;
+use warpspec_abi::ViolationKind;
 use warpspec_abi::check_order::{InitChecks, KeepCallStack, SuccChecks};
 
 pub(super) enum SimBreach {
@@ -375,8 +376,11 @@ pub(super) fn render_sim_trace(
     let mut text = String::from(heading);
     text.push('\n');
     // TLC prints a lone initial state that fails a check as that state alone, but traces a
-    // deadlock or an error computing a successor as a behavior, even of one state
-    let behavior = path.len() > 1 || matches!(kind, "deadlock" | "next evaluation");
+    // deadlock, an error computing a successor or one in a temporal check as a behavior, even
+    // of one state
+    let behavior = path.len() > 1
+        || matches!(kind, "deadlock" | "next evaluation")
+        || kind == ViolationKind::AtomError.as_wire();
     if behavior {
         text.push_str("Error: The behavior up to this point is:\n");
     }

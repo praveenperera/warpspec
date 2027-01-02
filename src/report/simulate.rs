@@ -6,6 +6,7 @@ pub(super) fn exit(verdict: &Verdict, default: u8) -> u8 {
     match verdict {
         Verdict::NextError { .. }
         | Verdict::InitError { .. }
+        | Verdict::LivenessError { .. }
         | Verdict::InvariantError {
             at: InvariantErrorAt::Initial(_),
             ..
@@ -24,7 +25,6 @@ pub(super) fn exit(verdict: &Verdict, default: u8) -> u8 {
         | Verdict::Assumption { .. }
         | Verdict::SpecError { .. }
         | Verdict::TemporalError { .. }
-        | Verdict::LivenessError { .. }
         | Verdict::InitPropertyError { .. }
         | Verdict::InitTemporalError { .. }
         | Verdict::Continued(_) => default,

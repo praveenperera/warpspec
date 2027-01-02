@@ -10,26 +10,37 @@ use serde_json::json;
 use super::checks::{SimBreach, SimFail, SimInit, SimStep, render_sim_trace, step_failure};
 use super::choice::{Draw, generate_one, generation_effects};
 use super::evidence::{Claimed, Position, Witness, invalid};
-use super::{SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
-use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init, enumerate_named};
+use super::{Resume, SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
+use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init};
 use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, NextCause, PrintPhase,
-    PropertyKind, Stop, Verdict, mismatch, replay_matches, stop_without_verdict,
+    PropertyKind, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::constraints::Asked;
-use crate::diag::sim_behavior_file;
 use crate::early::Known;
-use crate::error::{Fault, R};
+use crate::error::{Fault, TlcError};
 use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
 use crate::live::{self, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
 use crate::uses::Uses;
 use crate::value::Value;
+use warpspec_abi::ViolationKind;
 use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
 };
 use warpspec_abi::walk::Rng;
+
+/// What the walks start from
+#[derive(Clone, Copy)]
+pub(super) enum Begin<'w> {
+    /// The run's first behavior
+    Fresh,
+    /// The one behavior a compiled search claims, every step compared
+    Claimed(&'w Witness),
+    /// The first behavior another search left unsettled
+    After(Resume),
+}
 
 pub(super) fn walk<'a>(
     m: &Machine<'a>,
@@ -38,8 +49,13 @@ pub(super) fn walk<'a>(
     kind: WalkKind,
     start: Instant,
     files: &mut Vec<crate::HeldWrite>,
-    witness: Option<&Witness>,
+    begin: Begin<'_>,
 ) -> Result<WalkResult, Stop> {
+    let (witness, resume) = match begin {
+        Begin::Fresh => (None, None),
+        Begin::Claimed(witness) => (Some(witness), None),
+        Begin::After(resume) => (None, Some(resume)),
+    };
     let prog = m.prog;
     let Started {
         init: init_expr,
@@ -305,21 +321,9 @@ pub(super) fn walk<'a>(
         }
     }
 
-    if temporal.as_ref().is_some_and(|plan| {
-        plan.checks
-            .windows(2)
-            .any(|w| w[0].property != w[1].property)
-    }) {
+    if temporal.is_some() && (prog.plan.view.is_some() || prog.uses_trace) {
         return Err(Stop::Unsupported(
-            "simulation with multiple temporal properties needs TLC’s joint violation report"
-                .into(),
-        ));
-    }
-    if temporal.is_some()
-        && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
-    {
-        return Err(Stop::Unsupported(
-            "simulated liveness with VIEW, SYMMETRY or Trace".into(),
+            "simulated liveness with VIEW or Trace".into(),
         ));
     }
 
@@ -357,7 +361,7 @@ pub(super) fn walk<'a>(
             }
             id..id + 1
         }
-        None => 0..sim.traces,
+        None => resume.map_or(0, |r| r.behavior)..sim.traces,
     };
 
     let action_count = m.actions.get().expect("startup split").len();
@@ -387,7 +391,19 @@ pub(super) fn walk<'a>(
     let mut traces_completed: u64 = 0;
     let mut max_depth_reached: u64 = 0;
     let mut total_depth: u128 = 0;
-    let workers = u64::from(sim.workers.max(1));
+    if let Some(Resume { behavior, before }) = resume {
+        if before.initial != states_generated
+            || before.generated < before.initial
+            || behavior != trace_range.start
+            || before.completed_walks != sim.replay.map_or(behavior, |_| 0)
+        {
+            return Err(invalid());
+        }
+        states_generated = before.generated;
+        traces_completed = before.completed_walks;
+        max_depth_reached = before.max_depth_reached;
+        total_depth = u128::from(before.total_depth);
+    }
 
     for trace_id in trace_range {
         let roots = ClosureRoots {
@@ -405,7 +421,7 @@ pub(super) fn walk<'a>(
         let mut retries = Rng::retries(sim.seed, trace_id);
         let init_idx = if let Some(w) = witness {
             // only the selected initial occurrence was retained for replay
-            if rng.below(w.initial_count) != w.ordinal {
+            if !w.draws(rng.below(w.kept)) {
                 return Err(invalid());
             }
             0
@@ -545,17 +561,40 @@ pub(super) fn walk<'a>(
                         &mut visit_bool,
                     )?
                 } else if sim.refuse_draws && multi_action {
-                    let mut cursor = Cursor::default();
-                    let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
-                        visit(
-                            t.iter().cloned().collect(),
-                            act,
-                            cursor.advance(act.split())?,
-                        )
-                        .map(|_| true)
-                    };
-                    enumerate_named(m, &cur, &mut buf, &mut Sink::new(&mut emit))
-                        .map_err(|fault| (fault, cursor))
+                    // the action TLC draws first matters unless only one gives anything
+                    let mut given = 0u64;
+                    let mut raised = None;
+                    for action_idx in 0..action_count {
+                        buf.fill(None);
+                        let mut cursor = Cursor::default();
+                        let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
+                            given += 1;
+                            visit(
+                                t.iter().cloned().collect(),
+                                act,
+                                cursor.advance(act.split())?,
+                            )
+                            .map(|_| true)
+                        };
+                        let action =
+                            action_states(m, &cur, &mut buf, action_idx, &mut Sink::new(&mut emit));
+                        if let Err(fault) = action {
+                            if fault.fault.is_refusal() {
+                                return Err(crate::check::stop(fault.fault));
+                            }
+                            given += 1;
+                            raised = Some((fault, cursor));
+                        }
+                        if given > 1 {
+                            return Err(Stop::Unsupported(
+                                "warpspec does not reproduce the draws of TLC's simulator for -seed: a step where action order determines whether a fault or successor is observed".into(),
+                            ));
+                        }
+                    }
+                    match raised {
+                        Some(raised) => Err(raised),
+                        None => Ok(0),
+                    }
                 } else {
                     let order = rng.action_order(action_count);
                     let mut out = Ok(0);
@@ -603,6 +642,16 @@ pub(super) fn walk<'a>(
             {
                 return Err(invalid());
             }
+            if let Some(before_regs) = regs_before
+                && (m.output.prints.len() != prints_before
+                    || m.output.changed_world.get() != changed_before
+                    || *m.registers.values.borrow() != before_regs)
+            {
+                return Err(Stop::Unsupported(
+                    "warpspec does not reproduce the draws of TLC's simulator for -seed: a multi-action step with runtime effects whose order depends on TLC's RNG".into(),
+                ));
+            }
+
             if let Err((e, mut cursor)) = step_res {
                 if let Some(w) = endpoint
                     && let Claimed::Next(position, _) = w.end
@@ -616,19 +665,22 @@ pub(super) fn walk<'a>(
                 }
                 return match e.fault {
                     f if f.is_refusal() => Err(crate::check::stop(f)),
-                    _ if sim.refuse_draws && (multi_action || step_emitted > 0) => {
-                        Err(Stop::Unsupported(
-                            "warpspec does not reproduce the draws of TLC's simulator for -seed: a step where action order determines whether a fault or successor is observed".into(),
-                        ))
-                    }
                     f => {
                         let cause = if e.partial.is_some() {
                             NextCause::Incomplete
                         } else {
                             match f {
                                 Fault::Assert(_) => NextCause::Assert,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) if e.in_compose => NextCause::Composed,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => NextCause::Module,
+                                Fault::Module(_)
+                                | Fault::Arithmetic(_, _)
+                                | Fault::EmptySequence(_)
+                                    if e.in_compose =>
+                                {
+                                    NextCause::Composed
+                                }
+                                Fault::Module(_)
+                                | Fault::Arithmetic(_, _)
+                                | Fault::EmptySequence(_) => NextCause::Module,
                                 Fault::Overflow(_) => NextCause::Overflow,
                                 _ => NextCause::Eval,
                             }
@@ -645,7 +697,8 @@ pub(super) fn walk<'a>(
                         Ok(WalkResult {
                             verdict: Verdict::NextError {
                                 action: e.action.map(|a| a.to_string()),
-                                message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
+                                message: CheckError::raised(f.clone())
+                                    .map_err(crate::check::stop)?,
                                 cause,
                                 // the simulator runs no liveness step
                                 keep_call_stack: KeepCallStack::Kept,
@@ -669,16 +722,6 @@ pub(super) fn walk<'a>(
                 };
             }
 
-            if let Some(before_regs) = regs_before
-                && (m.output.prints.len() != prints_before
-                    || m.output.changed_world.get() != changed_before
-                    || *m.registers.values.borrow() != before_regs)
-            {
-                return Err(Stop::Unsupported(
-                    "warpspec does not reproduce the draws of TLC's simulator for -seed: a multi-action step with runtime effects whose order depends on TLC's RNG".into(),
-                ));
-            }
-
             if let Some((verdict, trace, walked)) = step_fail {
                 let secs = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
@@ -698,7 +741,7 @@ pub(super) fn walk<'a>(
                     walked,
                 });
             }
-            if sim.refuse_draws && step_emitted > 1 {
+            if sim.refuse_draws && kept_succs.len() > 1 {
                 return Err(Stop::Unsupported(
                     "warpspec does not reproduce the draws of TLC's simulator for -seed: a successor choice that depends on TLC's RNG".into(),
                 ));
@@ -753,16 +796,10 @@ pub(super) fn walk<'a>(
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
             }
-            if let Some(live::Violation {
-                property,
-                lasso,
-                states: lasso_states,
-                ..
-            }) = check_behavior(m, &mut graph, &path).map_err(stop_without_verdict)?
-            {
+            if let Some(failed) = check_behavior(m, &mut graph, &path)? {
                 let seconds = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
-                    verdict: Verdict::LivenessViolated { property, lasso },
+                    verdict: failed.verdict,
                     stats: SimStats {
                         temporal_checks,
                         initial,
@@ -774,31 +811,20 @@ pub(super) fn walk<'a>(
                         seconds,
                         states_per_s: rate(states_generated, seconds),
                     },
-                    trace: None,
-                    walked: Walked::Lasso(lasso_states),
+                    trace: failed.trace,
+                    walked: failed.walked,
                 });
             }
             temporal = Some(graph.plan);
         }
 
         if let Some(prefix) = &sim.file {
-            // TLC numbers the files independently for each worker
-            let pw = sim
-                .per_worker
-                .unwrap_or_else(|| (sim.traces / workers).max(1))
-                .max(1);
-            let worker = (trace_id / pw).min(workers - 1);
-            let local_id = if worker < workers - 1 {
-                trace_id % pw
-            } else {
-                trace_id - worker * pw
-            };
             let flat: Vec<(Vec<Value>, Option<String>)> = path
                 .iter()
                 .map(|(s, l)| (s.clone(), l.as_ref().map(|x| x.name.to_string())))
                 .collect();
             files.push(
-                sim_behavior_file(prefix, worker, local_id, m, &flat)
+                sim.behavior_file(m, prefix, trace_id, &flat)
                     .map_err(stop_without_verdict)?,
             );
         }
@@ -832,42 +858,58 @@ pub(super) fn start_behaviors(m: &Machine<'_>) {
     m.output.prints.enter(PrintPhase::Search);
 }
 
-/// LiveCheck.checkTrace merges repeated states of this walk, not states from other walks
+/// How the temporal checks ended the simulation on a finished behavior
+struct TemporalFailure {
+    verdict: Verdict,
+    trace: Option<Trace>,
+    walked: Walked,
+}
+
+/// `LiveCheck.checkTrace`: the temporal checks on one behavior. An atom that raises ends them
+/// unless an earlier solution is already violated
 fn check_behavior<'p>(
     m: &Machine<'p>,
     graph: &mut Recorder<'p>,
     path: &[(Vec<Value>, Option<Label>)],
-) -> R<Option<live::Violation>> {
-    // the lazy listing flag does not participate in value equality or hashing
-    #[allow(clippy::mutable_key_type)]
-    let mut ids = std::collections::HashMap::new();
-    let mut edges: Vec<Vec<(u32, Label)>> = Vec::new();
-    let mut prev: Option<u32> = None;
-    for (state, label) in path {
-        let id = match ids.get(state) {
-            Some(&id) => id,
-            None => {
-                let id = u32::try_from(ids.len())
-                    .map_err(|_| Fault::unsupported("too many states in a simulation trace"))?;
-                ids.insert(state, id);
-                graph.admit_state(m, id, &state.as_slice().into(), id == 0)?;
-                graph.eval_tableau_state(m, id)?;
-                edges.push(Vec::new());
-                id
-            }
-        };
-        if let Some(from) = prev {
-            edges[from as usize].push((id, label.clone().expect("a simulated step has an action")));
-        }
-        prev = Some(id);
+) -> Result<Option<TemporalFailure>, Stop> {
+    let raised = graph.behavior(m, path).map_err(stop_without_verdict)?;
+    let violated = match &raised {
+        None => live::check(m, graph, None, live::Recovery::Own),
+        Some(raised) => live::check_before_raise(m, graph, raised),
     }
-    for (from, outgoing) in (0u32..).zip(edges) {
-        for (to, label) in outgoing {
-            graph.edge(m, from, to, label, None, live::StepRow::default())?;
-        }
-        // expanded adds TLC's stuttering edge even at the last state
-        graph.expanded(m, from)?;
-        graph.eval_source_state(m, from)?;
+    .map_err(stop_without_verdict)?;
+    if let Some(found) = violated {
+        let properties = found.name(m, &graph.plan).map_err(stop_without_verdict)?;
+        let live::Violation { lasso, states, .. } = found;
+        return Ok(Some(TemporalFailure {
+            verdict: Verdict::LivenessViolated { properties, lasso },
+            trace: None,
+            walked: Walked::Lasso(states),
+        }));
     }
-    live::check(m, graph, None, live::Recovery::Own)
+    let Some(live::Raised { atom, fault, .. }) = raised else {
+        return Ok(None);
+    };
+    let fault = fault.fault();
+    let error = TlcError::of(fault).ok_or_else(|| crate::check::stop(fault.clone()))?;
+    // TLC prints the whole behavior, a state repeated by the next step once
+    let mut shown = path.to_vec();
+    shown.dedup_by(|next, kept| next.0 == kept.0);
+    let trace = render_sim_trace(
+        m,
+        &shown,
+        ViolationKind::AtomError.as_wire(),
+        Some(&atom),
+        &format!("Error: Evaluating the liveness check {atom} failed: {error}"),
+    )
+    .map_err(stop_without_verdict)?;
+    Ok(Some(TemporalFailure {
+        verdict: Verdict::LivenessError {
+            atom,
+            error,
+            stacked: false,
+        },
+        trace: Some(trace),
+        walked: Walked::finite(&shown),
+    }))
 }

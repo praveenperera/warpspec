@@ -494,6 +494,8 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
                     requested: NonZeroU64::new(2).unwrap(),
                     selected_walk: Some(2),
                     actions: 1,
+                    refuse_draws: false,
+                    keep_behaviors: false,
                 }),
                 Search::Generate(WalkRequest {
                     seed: 1,
@@ -502,6 +504,8 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
                     requested: NonZeroU64::new(2).unwrap(),
                     selected_walk: Some(3),
                     actions: 1,
+                    refuse_draws: false,
+                    keep_behaviors: false,
                 }),
             ] {
                 let mut walk = request.clone();
@@ -519,6 +523,8 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
                 requested: NonZeroU64::new(2).unwrap(),
                 selected_walk: Some(1),
                 actions: 1,
+                refuse_draws: false,
+                keep_behaviors: false,
             });
             assert!(rustc::prepare(&cpu, &walk_ok).is_ok());
             Ok(())

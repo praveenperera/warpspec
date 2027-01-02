@@ -3,7 +3,7 @@
 use warpspec_sema::plan::ConfigError;
 
 use crate::check::PrintLog;
-use crate::error::Fault;
+use crate::error::{Fault, RecoveryGap};
 use crate::eval::{Draws, Machine};
 
 use crate::check::limits::Limits;
@@ -62,6 +62,8 @@ pub enum Stop {
     MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
+    /// TLC's recovery of the counterexample may show something else
+    Recovery { gap: RecoveryGap, message: String },
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
     /// An invariant is above state level (TLC exit 76)
@@ -106,6 +108,7 @@ impl Stop {
             | Stop::MaybeEval(m)
             | Stop::Fault(m)
             | Stop::Unsupported(m)
+            | Stop::Recovery { message: m, .. }
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::OversizedCfgSet(m)
@@ -136,6 +139,7 @@ impl Stop {
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
+            | Stop::Recovery { .. }
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
             | Stop::Tautology
@@ -181,7 +185,7 @@ pub(crate) fn settle_result<T>(
     }
     result.map_err(|e| {
         let reason = match e {
-            Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {
+            Stop::Unsupported(_) | Stop::Recovery { .. } | Stop::MaybeEval(_) if m.expired() => {
                 Stop::Limit(limits.passed())
             }
             Stop::MaybeEval(why) if m.random.draws.get() != Draws::None => Stop::Unsupported(why),
@@ -207,6 +211,7 @@ pub(crate) fn stop(f: Fault) -> Stop {
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::EffectRequired => Stop::Unsupported(f.to_string()),
         Fault::Unsupported(w) => Stop::Unsupported(w),
+        Fault::Recovery(gap, message) => Stop::Recovery { gap, message },
         Fault::Eval(w)
         | Fault::Method(w)
         | Fault::Sourced(w)

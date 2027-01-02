@@ -12,7 +12,6 @@ pub(crate) enum Route {
     Graph,
     Continue,
     TlcRuntime,
-    BehaviorFiles,
     Stateless,
     Interpreter,
 }

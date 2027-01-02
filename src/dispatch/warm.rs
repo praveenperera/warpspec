@@ -103,6 +103,7 @@ pub(super) fn try_run(
         unkeyed_init: &jit.model.unkeyed_init,
         checks_liveness: jit.model.checks_liveness,
     };
+    let (init_generated, init_kept) = jit.artifact.model.meta().init_counts();
     let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
         Err("pre-startup warm run requires full startup for trace recovery".into())
     }) else {
@@ -184,9 +185,10 @@ pub(super) fn try_run(
             build_report(&warm, stats, None)
         }
         (Some(wp), SearchExit::Simulate(sim_exit))
-            if matches!(sim_exit.end, WalkEnd::Completed)
+            if let Some(walk) = warm.walk
+                && matches!(sim_exit.end, WalkEnd::Completed)
                 && matches!(seen_states, SeenStates::NotTracked {})
-                && sim_exit.stats.initial == warm.init_generated
+                && sim_exit.stats.initial == init_generated
                 && jit.model.matches_slots(&claim) =>
         {
             let sim = &wp.options;
@@ -207,8 +209,8 @@ pub(super) fn try_run(
                 0.0
             };
             let sim_stats = SimStats {
-                temporal_checks: 0,
-                initial: Some((sim_exit.stats.initial, sim_exit.stats.initial)),
+                temporal_checks: walk.temporal_checks,
+                initial: Some((init_generated, init_kept)),
                 traces_completed: sim_exit.stats.completed_walks,
                 states_generated: sim_exit.stats.generated,
                 max_depth_reached: sim_exit.stats.max_depth_reached,
@@ -219,8 +221,8 @@ pub(super) fn try_run(
             };
             let stats = Stats {
                 init: Some(InitCount {
-                    generated: sim_exit.stats.initial,
-                    distinct: sim_exit.stats.initial,
+                    generated: init_generated,
+                    distinct: init_kept,
                 }),
                 seconds: elapsed,
                 ..Default::default()
@@ -278,7 +280,7 @@ fn build_request(
     let search = match walk_plan {
         None => Search::Bfs,
         Some(wp) => {
-            let actions = warm.walk_actions?;
+            let actions = warm.walk?.actions;
             let sim = &wp.options;
             let w = WalkRequest {
                 seed: sim.seed,
@@ -287,6 +289,8 @@ fn build_request(
                 requested: NonZeroU64::new(sim.traces)?,
                 selected_walk: sim.replay,
                 actions,
+                refuse_draws: sim.refuse_draws,
+                keep_behaviors: sim.file.is_some(),
             };
             match wp.kind {
                 WalkKind::Simulate => Search::Simulate(w),

@@ -12,16 +12,19 @@ mod choice;
 mod evidence;
 mod walk;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::action::Label;
 use crate::check::{Limits, PrintLog, Stop, Trace, Verdict};
+use crate::diag::sim_behavior_file;
+use crate::error::R;
 use crate::eval::{Draws, Machine};
 use crate::list::List;
 use crate::load::Program;
 use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::Value;
+use warpspec_abi::search_counts::WalkStats;
 
 pub(crate) use evidence::Evidence;
 
@@ -41,6 +44,26 @@ pub struct SimOptions {
     pub workers: u32,
     /// Behaviors per worker for `-simulate file=` naming (`None` when `num=` was omitted).
     pub per_worker: Option<u64>,
+}
+
+impl SimOptions {
+    /// The trace file of finished behavior `id`
+    pub(crate) fn behavior_file(
+        &self,
+        m: &Machine<'_>,
+        prefix: &Path,
+        id: u64,
+        states: &[(Vec<Value>, Option<String>)],
+    ) -> R<crate::HeldWrite> {
+        // TLC numbers the files independently for each worker
+        let workers = u64::from(self.workers.max(1));
+        let each = self
+            .per_worker
+            .unwrap_or_else(|| (self.traces / workers).max(1))
+            .max(1);
+        let worker = (id / each).min(workers - 1);
+        sim_behavior_file(prefix, worker, id - worker * each, m, states)
+    }
 }
 
 /// Statistics collected by a tier-0 simulation run.
@@ -72,6 +95,15 @@ pub struct SimReport {
     pub draws: Draws,
     /// Inputs for finalizers or the reason replay is unavailable
     pub replay_inputs: Result<crate::ReplayInputs, String>,
+}
+
+/// Where the interpreter takes up walks whose earlier behaviors another search settled
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    /// The first behavior still to walk
+    pub behavior: u64,
+    /// The totals of the settled behaviors before it
+    pub before: WalkStats,
 }
 
 /// How a behavior chooses its next state
@@ -210,7 +242,15 @@ fn run_inner<'a>(
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
         Begun::Searching(started) => {
             let mut files = Vec::new();
-            let found = search(m, *started, sim, WalkKind::Simulate, start, &mut files)?;
+            let found = search(
+                m,
+                *started,
+                sim,
+                WalkKind::Simulate,
+                start,
+                &mut files,
+                None,
+            )?;
             for file in files {
                 m.authority
                     .output_file(&file.path)
@@ -241,8 +281,10 @@ pub(crate) fn search<'a>(
     kind: WalkKind,
     start: Instant,
     files: &mut Vec<crate::HeldWrite>,
+    resume: Option<Resume>,
 ) -> Result<WalkResult, Stop> {
-    walk::walk(m, started, sim, kind, start, files, None)
+    let begin = resume.map_or(walk::Begin::Fresh, walk::Begin::After);
+    walk::walk(m, started, sim, kind, start, files, begin)
 }
 
 fn rate(n: u64, secs: f64) -> f64 {
@@ -261,7 +303,6 @@ fn mean(total: u128, count: u64) -> f64 {
 mod tests {
     use super::*;
     use crate::load::{LoadMode, Options, load};
-    use std::path::Path;
 
     #[test]
     fn simulation_reuses_dead_closures_and_keeps_constant_ones() {

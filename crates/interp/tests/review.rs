@@ -3239,7 +3239,7 @@ fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
     let r =
         check(&fair_p, &fair_c, &Options::default(), Limits::default()).expect("check FairCdotSub");
     assert!(
-        matches!(r.verdict, Verdict::LivenessViolated { ref property, .. } if property == "Goal"),
+        matches!(r.verdict, Verdict::LivenessViolated { ref properties, .. } if properties == "Goal"),
         "expected Goal violation, got {:?}",
         r.verdict
     );
@@ -4052,6 +4052,20 @@ S == FALSE /\ Init /\ [][Next]_x
 "#;
 
 fn startup_stops(name: &str, text: &str, cfg: &str, opts: &Options) -> [Result<(), Stop>; 3] {
+    let (checked, started, walked) = startup_runs(name, text, cfg, opts);
+    [checked, started, walked.map(|_| ())]
+}
+
+fn startup_runs(
+    name: &str,
+    text: &str,
+    cfg: &str,
+    opts: &Options,
+) -> (
+    Result<(), Stop>,
+    Result<(), Stop>,
+    Result<warpspec_interp::SimReport, Stop>,
+) {
     use warpspec_interp::{RunConfig, SimOptions, simulate, startup};
     let dir = std::env::temp_dir().join(format!("startup_stops_{name}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -4071,11 +4085,11 @@ fn startup_stops(name: &str, text: &str, cfg: &str, opts: &Options) -> [Result<(
         workers: 1,
         per_worker: None,
     };
-    let results = [
+    let results = (
         check(&spec, &conf, opts, Limits::default()).map(|_| ()),
         startup(&spec, &conf, config(), |_| Ok(())),
-        simulate(&spec, &conf, &sim, config()).map(|_| ()),
-    ];
+        simulate(&spec, &conf, &sim, config()),
+    );
     std::fs::remove_dir_all(dir).unwrap();
     results
 }
@@ -4224,15 +4238,18 @@ fn ordered_startup_keeps_output_on_mode_refusals() {
         );
     }
     let temporal = STARTUP_MODEL.replace("====", "T == []<>(x = 0)\nU == []<>(x = 1)\n====");
-    let [_, _, result] = startup_stops(
+    let (_, _, result) = startup_runs(
         "multiple",
         &temporal,
         "INIT Init NEXT Next PROPERTY T U",
         &Options::default(),
     );
+    let report = result.expect("a walk checks several temporal properties");
+    assert_eq!(report.prints.values(), [["\"boot\""]]);
     assert!(
-        matches!(&result,Err(Stop::Startup {stop: reason, prints: startup, ..}) if matches!(&**reason,Stop::Unsupported(m) if m.contains("multiple temporal")) && *startup==[["\"boot\""]]),
-        "{result:?}"
+        matches!(&report.verdict, Verdict::LivenessViolated { properties, .. } if properties == "U"),
+        "{:?}",
+        report.verdict
     );
 }
 

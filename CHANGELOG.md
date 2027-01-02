@@ -10,7 +10,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
-- Checkpoints saved by earlier versions are refused. Start those checks again.
+- Checkpoints saved by earlier versions are refused. Finish those runs with the version that saved them, or start the checks again.
+- A `--simulate` or `--generate` seed gives other behaviors than it did in 0.4.0. `--simulate` now picks a top-level action first and then one of its successors, as TLC does.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
@@ -63,6 +64,9 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `--dfid` starts each depth with fresh worker registers, and when TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error. An error on an initial state that TLC's second pass over `Init` misses stops the check with exit 1, where TLC exits 0.
 - With `--continue`, checks report invariant violations in discovery order and stop at the first deadlock or error in TLC's order.
 - `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends.
+- `--simulate` and `--generate` check several temporal `PROPERTIES` at once. Every check names all the temporal properties its counterexample violates, in the order the cfg lists them, as TLC does, and JSON lists them in `violation.properties`. An error evaluating a temporal property shows the whole behavior and exits 255, as in TLC, and an atom TLC never reads on a behavior no longer ends the run. The compiled CPU backends check the `PROPERTIES` of random walks, and leave only the behavior that fails to the interpreter.
+- `warpspec tlc -simulate` and `-generate` with `-seed` answer more walks that no random choice of TLC can change, such as a lone action with one kept successor, and refuse the others on every CPU backend alike.
+- `--simulate` and `--generate` on a `SPECIFICATION` with no next-state action, such as `Spec == Init`, report a deadlock on the first state (exit 11) as TLC does, not exit 75.
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
 - `CounterExample` in a `POSTCONDITION` includes each action's name and location, and `console |-> FALSE` after an evaluation error.
 - A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module.

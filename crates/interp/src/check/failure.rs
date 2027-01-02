@@ -8,7 +8,7 @@ use warpspec_abi::finalization::CheckEnd;
 
 use crate::EvaluationDiagnostic;
 use crate::action::{Act, Label};
-use crate::error::{R, TlcError};
+use crate::error::{R, RecoveryGap, TlcError};
 use crate::eval::Machine;
 use crate::list::List;
 use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal};
@@ -383,7 +383,14 @@ pub(super) fn failure_end(f: &Failure) -> CheckEnd {
 
 /// The refusal of a trace whose recovery from fingerprints meets `what`, as TLC's does
 pub(super) fn recovery(what: &str) -> Fault {
-    Fault::unsupported(format!(
-        "{what} where TLC recovers the counterexample's states from their fingerprints"
-    ))
+    Fault::unsupported(recovering(what))
+}
+
+/// The refusal of a trace where `gap`, which `what` describes, leaves TLC's recovery unknown
+pub(super) fn recovery_gap(gap: RecoveryGap, what: &str) -> Fault {
+    Fault::Recovery(gap, recovering(what))
+}
+
+fn recovering(what: &str) -> String {
+    format!("{what} where TLC recovers the counterexample's states from their fingerprints")
 }

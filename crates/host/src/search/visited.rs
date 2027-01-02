@@ -631,7 +631,8 @@ impl Visited {
         if self.numbering != Numbering::KeysAlone {
             return Err(eyre!("checkpoint restore requires unnumbered visited set").into());
         }
-        if self.limits.total.is_some_and(|n| saved.tot.distinct > n) {
+        let distinct = saved.totals().distinct;
+        if self.limits.total.is_some_and(|n| distinct > n) {
             return Err(IndexStop::Full(CapacityKind::TableFull));
         }
         if let (Store::Compact { set, numbers: None }, Some(nb)) = (&mut self.store, saved.visited_buckets())
@@ -653,18 +654,13 @@ impl Visited {
                 at += words.len();
                 Ok(())
             })?;
-            if at != set.w.len() || entries != saved.tot.distinct {
-                return Err(eyre!(
-                    "checkpoint compact buckets hold {entries} keys where totals expect {}",
-                    saved.tot.distinct
-                )
-                .into());
+            if at != set.w.len() || entries != distinct {
+                return Err(eyre!("checkpoint compact buckets hold {entries} keys where totals expect {distinct}").into());
             }
-            self.added(saved.tot.distinct);
+            self.added(distinct);
             return Ok(());
         }
-        let wide = self.wide();
-        self.restore_keys(saved.tot.distinct, |feed| saved.read_visited(wide, feed))
+        self.restore_keys(distinct, |feed| saved.read_visited(feed))
     }
 
     /// Replaces the empty visited set with `count` keys streamed from a checkpoint

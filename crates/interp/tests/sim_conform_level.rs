@@ -433,10 +433,10 @@ fn higher_order_operands_keep_their_lexical_level() {
             "{formula}: {:?}",
             report.verdict
         );
-        let Verdict::LivenessViolated { property, lasso } = report.verdict else {
+        let Verdict::LivenessViolated { properties, lasso } = report.verdict else {
             panic!("{formula}: {:?}", report.verdict);
         };
-        assert_eq!(property, "Prop");
+        assert_eq!(properties, "Prop");
         assert_eq!(lasso.json["stem"], json!([]));
         assert_eq!(lasso.json["cycle"].as_array().unwrap().len(), 1);
         assert_eq!(lasso.json["cycle"][0]["vars"], json!({"x":0}));

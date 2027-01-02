@@ -387,7 +387,11 @@ impl Found {
             // past a limit of its own, or short of what the interpreter evaluates, the probe
             // knows nothing of TLC's answer, which the compiled pipeline or the check's own
             // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
+            Stop::Limit(_)
+            | Stop::Memory(_)
+            | Stop::Unsupported(_)
+            | Stop::Recovery { .. }
+            | Stop::TableFull(_) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
             Stop::Fault(_) => None,
@@ -412,6 +416,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::Recovery { .. }
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
@@ -907,7 +912,9 @@ impl VerdictKey {
             Verdict::LivenessError { atom, .. } => Self::LivenessError(atom.clone()),
             Verdict::InitError { .. } => Self::InitError,
             Verdict::Assumption { .. } => Self::Assumption,
-            Verdict::LivenessViolated { property, .. } => Self::LivenessViolated(property.clone()),
+            Verdict::LivenessViolated { properties, .. } => {
+                Self::LivenessViolated(properties.first().to_owned())
+            }
             Verdict::InitPropertyError { atom, .. } => Self::InitPropertyError(atom.clone()),
             Verdict::InitTemporalError { atom, .. } => Self::InitTemporalError(atom.clone()),
             Verdict::ActionPropertyError { property, .. } => {
@@ -982,6 +989,7 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         Stop::Limit(_)
         | Stop::Memory(_)
         | Stop::Unsupported(_)
+        | Stop::Recovery { .. }
         | Stop::TableFull(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
@@ -1001,7 +1009,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-        Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
+        Stop::Unsupported(_) | Stop::Recovery { .. } => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology

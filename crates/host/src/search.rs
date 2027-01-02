@@ -33,7 +33,8 @@ use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::effect::NO_DFID_WORKER;
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
-use warpspec_abi::wire::{LivenessStats, VisitedIndex};
+use warpspec_abi::wire::envelope::WalkFound;
+use warpspec_abi::wire::{CheckpointRefusal, KeyWidth, LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
 pub(crate) use route::RouteRefusal;
@@ -55,7 +56,8 @@ use visited::{Admitted, IndexStop};
 
 /// What a search discovered, in the order one worker finds it, and what it used
 pub(crate) struct Discoveries<P: Spec> {
-    pub(crate) walk_fault: Option<crate::WalkFault>,
+    /// What random walks leave the interpreter
+    pub(crate) walks: walk::Left,
     /// The store the visited keys ended in
     pub(crate) index: Option<VisitedIndex>,
     /// What the liveness pass used, where the search recorded a graph for one
@@ -132,7 +134,7 @@ impl<P: Spec> Discoveries<P> {
     pub(crate) fn new(storage: &Storage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
-            walk_fault: None,
+            walks: walk::Left::default(),
             index: None,
             liveness: None,
             checkpoint: None,
@@ -164,10 +166,6 @@ impl<P: Spec> Discoveries<P> {
     }
 }
 
-fn is_walk(request: &Request) -> bool {
-    matches!(request.search, Search::Generate(_) | Search::Simulate(_))
-}
-
 /// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
 /// depends on the workers `storage` asks for
 pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
@@ -185,7 +183,7 @@ pub(crate) fn run_sized<P: Spec>(
     sizes: Option<Sizes>,
 ) -> Result<SearchExit> {
     seen.encoding = None;
-    seen.walk_fault = None;
+    seen.walks = walk::Left::default();
     let route = Route::of::<P>(request, storage);
     let revisits = Revisits::of::<P>().filter(|_| request.liveness && matches!(request.search, Search::Bfs));
     let direct_liveness = request.liveness && !P::meta().symmetry;
@@ -198,6 +196,12 @@ pub(crate) fn run_sized<P: Spec>(
     let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, revisits)?;
     seen.index = Some(table.summary());
     Ok(exit)
+}
+
+/// Why random walks of a model that calls TLC's runtime are left to the interpreter
+fn unwalked_effects(properties: &LiveMeta) -> Option<&'static str> {
+    (properties.checks_temporal() || !properties.init.is_empty() || !properties.action.is_empty())
+        .then_some("PROPERTIES on random walks of a model that calls TLC's runtime")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,13 +218,11 @@ fn begin<P: Spec>(
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
-    if seen.checkpoint.is_none() {
-        seen.checkpoint = crate::checkpoint::Session::claim::<P>(
-            &storage.checkpoint,
-            request,
-            storage.table == crate::StorageTable::Wide,
-        )?;
-    }
+    let keys = if storage.table == crate::StorageTable::Wide { KeyWidth::Bits128 } else { KeyWidth::Bits64 };
+    seen.checkpoint = match crate::checkpoint::Session::open::<P>(&storage.checkpoint, request, keys) {
+        Ok(session) => session,
+        Err(e) => return e.downcast::<CheckpointRefusal>().map(|why| refusal(why.to_string(), Progress::BeforeInit)),
+    };
     let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
@@ -230,14 +232,18 @@ fn begin<P: Spec>(
         return Err(eyre!("the request and the model disagree about temporal checks"));
     }
     if checked.on
-        && let Some(why) = unchecked_properties(request, storage)
+        && let Some(why) = unchecked_properties::<P>(request)
     {
         return Ok(refusal(why, Progress::BeforeInit));
     }
     if request.liveness && meta.runtime.is_some_and(|rt| rt.recovery.is_none()) {
         return Ok(refusal("temporal PROPERTIES of a model that does not say what its actions print", Progress::BeforeInit));
     }
-    let (mut live, full_states) = if request.liveness {
+    let walks = match &request.search {
+        Search::Simulate(w) | Search::Generate(w) => Some(w),
+        Search::Bfs | Search::Dfid { .. } | Search::Continue => None,
+    };
+    let (mut live, full_states) = if request.liveness && walks.is_none() {
         use warpspec_abi::check_order::TemporalGraph;
         match TemporalGraph::select(meta.symmetry, meta.view) {
             Err(why) => return refused(crate::HostStop::unsupported(why).into()),
@@ -258,6 +264,11 @@ fn begin<P: Spec>(
         (None, false)
     };
     let batch = mode.init_batch() == InitBatch::Whole;
+    if let Some(w) = walks
+        && (meta.init_error.is_some() || (P::init().is_empty() && meta.init_generated > 0))
+    {
+        return Ok(walk::hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walks));
+    }
     if batch && meta.init_error.is_some() {
         return Ok(refusal("incomplete Init batch", Progress::Unavailable));
     }
@@ -318,17 +329,22 @@ fn begin<P: Spec>(
             }
         }
     }
-    let walks = is_walk(request);
-    if batch && walks && meta.init_generated == 0 {
-        let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
-        return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
-    }
-    if let Search::Simulate(w) | Search::Generate(w) = &request.search
-        && checked.action.is_empty()
-        && meta.init_error.is_none()
-        && meta.init_generated == P::init().len() as u64
-    {
-        return walk::search::<P>(w, mode, request.deadlock, &mut seen.walk_fault);
+    if let Some(w) = walks {
+        if meta.init_generated == 0 {
+            let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
+            return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
+        }
+        if meta.runtime.is_some()
+            && let Some(why) = unwalked_effects(checked)
+        {
+            return Ok(refusal(why, Progress::Unavailable));
+        }
+        let temporal = match request.liveness.then(|| storage.live_spill()).transpose() {
+            Ok(temporal) => temporal,
+            Err(e) => return refused(e),
+        };
+        let checks = walk::Checks { mode, deadlock: request.deadlock, properties: checked, temporal: temporal.as_ref() };
+        return walk::search::<P>(w, checks, &mut seen.walks);
     }
     let progress = claim_progress::<P>(mode, roots.len(), seen.states.len());
     let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == roots.len()) else {
@@ -357,16 +373,12 @@ fn begin<P: Spec>(
 }
 
 /// Why this search cannot check the model's PROPERTIES
-fn unchecked_properties(request: &Request, storage: &Storage) -> Option<&'static str> {
+fn unchecked_properties<P: Spec>(request: &Request) -> Option<&'static str> {
     match request.search {
         Search::Continue => Some("PROPERTIES under --continue"),
-        Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),
         Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
-        // a recovered search would hold no graph of the levels before it
-        Search::Bfs if request.liveness && storage.checkpoint.active() => {
-            Some("temporal PROPERTIES of a checkpointed search")
-        }
-        Search::Bfs | Search::Dfid { .. } => None,
+        Search::Simulate(_) | Search::Generate(_) if request.liveness && P::meta().view => Some("temporal PROPERTIES of random walks under VIEW"),
+        Search::Bfs | Search::Dfid { .. } | Search::Simulate(_) | Search::Generate(_) => None,
     }
 }
 

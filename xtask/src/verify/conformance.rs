@@ -153,7 +153,7 @@ impl Backend {
 /// CPU engine reported by warpspec, independent of the requested cache mode
 #[derive(strum_macros::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     Interp,

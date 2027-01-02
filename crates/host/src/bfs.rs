@@ -18,7 +18,6 @@ use warpspec_abi::wire::{CompactStats, PropertyStatus, VisitedIndex};
 use warpspec_abi::{CapacityKind, INV_EVAL_ERROR, INV_OVERFLOW};
 
 use crate::check_order::KeepCallStack;
-use crate::checkpoint::{CheckpointArgs, Session};
 use crate::storage::{BucketCount, Storage, Table, default_ram};
 use crate::fair::LiveEngine;
 use crate::generated::{
@@ -70,7 +69,6 @@ pub struct CpuBfs<'a> {
     pub dense: bool,
     /// `--live-spill-dir`, where the liveness pass spills without `--spill`
     pub live_dir: Option<&'a Path>,
-    pub ck: &'a CheckpointArgs,
 }
 
 impl WithModel for CpuBfs<'_> {
@@ -90,16 +88,12 @@ impl WithModel for CpuBfs<'_> {
         // the pass that reports a PROPERTY, where another waits for one to fail
         let asked = self.compact.is_some()
             || self.spill.spill.is_some()
-            || self.ck.active()
             || self.args.liveness_engine != LiveEngine::Tarjan;
         let pass = checked && (live.checks_temporal() || P::meta().runtime.is_some() || asked);
         if pass {
             self.pass_takes()?;
         } else if self.compact.is_none() && self.spill.spill.is_some() {
             bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact");
-        }
-        if self.ck.recover.is_some() && P::meta().runtime.is_some() {
-            bail!("a checkpoint does not save what TLC's TLCSet, Print and PrintT did, so {RUNTIME_OPERATORS}, and it cannot resume from one; rerun it from the start");
         }
         let storage = self.storage()?;
         let run = if pass {
@@ -129,13 +123,6 @@ impl CpuBfs<'_> {
         if self.compact.is_some() {
             return Err(HostStop::need_skip_liveness("the liveness pass keeps its own state graph; --compact needs --skip-liveness").into());
         }
-        if self.ck.active() {
-            return Err(HostStop::usage(
-                "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness",
-                Some("rerun with --skip-liveness to checkpoint the safety check"),
-            )
-            .into());
-        }
         if self.spill.spill.is_some() && self.args.liveness_engine == LiveEngine::Coloring {
             bail!("the coloring liveness pass keeps its graph in memory; --spill without --compact spills the tarjan pass's (--liveness-engine tarjan)");
         }
@@ -159,7 +146,6 @@ impl CpuBfs<'_> {
             (None, _, _) => None,
         };
         Ok(Storage {
-            checkpoint: self.ck.clone(),
             table,
             slots: self.slots,
             workers: Some(self.threads),
@@ -174,7 +160,6 @@ impl CpuBfs<'_> {
         P::ordered_support()?;
         let start = Instant::now();
         let mut seen = Discoveries::<P>::new(storage)?;
-        seen.checkpoint = Session::open::<P>(self.ck, self.args.deadlock::<P>(), self.args.fp128)?;
         let claim = answer::<P>(&mut seen, self.args, storage, properties)?;
         let secs = start.elapsed().as_secs_f64();
         let index = seen.index.ok_or_else(|| eyre!("checker error: a search with no index"))?;
@@ -190,25 +175,8 @@ impl CpuBfs<'_> {
             };
             summary::<P>("cpu", &totals, secs, self.extra(storage, index, at.distinct))
         };
-        let reported = |mut out: Value, paused: bool| {
-            if let Some(ck) = &seen.checkpoint {
-                ck.summary(index).attach(&mut out, paused);
-            }
-            out
-        };
         match claim.outcome() {
-            SearchExit::Bfs(BfsExit::Finished { totals, .. }) => Ok(reported(done(*totals, totals.diameter), false)),
-            SearchExit::Bfs(BfsExit::Paused(at)) => {
-                let level = at.frontier;
-                let totals = WorkerStop {
-                    initial: level.initial,
-                    generated: level.generated,
-                    distinct: level.distinct,
-                    queue: level.width.get(),
-                    diameter: level.level.get(),
-                };
-                Ok(reported(done(totals, totals.diameter), true))
-            }
+            SearchExit::Bfs(BfsExit::Finished { totals, .. }) => Ok(done(*totals, totals.diameter)),
             exit => match Failure::of::<P>(exit, properties, seen.encoding, self.args.fp128)? {
                 // the pass runs the model again and reports the PROPERTY as it always has
                 Failure::Property(prop) => {
@@ -603,9 +571,8 @@ pub(crate) mod test_support {
     pub(crate) fn breadth_first(args: &GenArgs, threads: usize) -> CpuBfs<'_> {
         static SPILL: SpillArgs = SpillArgs { spill: None, spill_ram: None };
         static AUTO: AutoArgs = AutoArgs { auto_ram: None, auto_spill_dir: None };
-        static CHECKPOINT: CheckpointArgs = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: None };
         let threads = threads.try_into().expect("a worker");
-        CpuBfs { args, threads, slots: None, compact: None, spill: &SPILL, auto: &AUTO, dense: true, live_dir: None, ck: &CHECKPOINT }
+        CpuBfs { args, threads, slots: None, compact: None, spill: &SPILL, auto: &AUTO, dense: true, live_dir: None }
     }
 }
 

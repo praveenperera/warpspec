@@ -55,7 +55,7 @@ pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
 pub(crate) use model::{CachedModel, WarmJit};
 pub(crate) use policy::{DEFAULT_LIMIT, Limits};
 pub(crate) use runner::RunnerDir;
-pub(crate) use startup::{LoadedWarmStartup, WarmStartupMeta, load_warm_startup};
+pub(crate) use startup::{LoadedWarmStartup, WarmStartupMeta, WarmWalk, load_warm_startup};
 
 use crate::{
     install::Pinned,

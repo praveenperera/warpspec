@@ -16,6 +16,11 @@ pub trait Registry {
     const NAMES: &'static [&'static str];
     /// Runs `f` with the model named `name`
     fn with<F: WithModel>(name: &str, f: F) -> Result<F::Out>;
+    /// The name here of the model a request installs as `installed`
+    /// ([`warpspec_abi::wire::claim::Request::installed_model`])
+    fn name_of(installed: &str) -> &str {
+        installed
+    }
 }
 
 /// The error for a `--model` that names none of `names`

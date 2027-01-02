@@ -65,6 +65,7 @@ impl Render for Text<'_> {
             }
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::Recovery(_)
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }

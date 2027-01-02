@@ -1,7 +1,7 @@
 //! The host driver as a library: a multi-threaded CPU BFS for the hand-compiled EWD998 checker
 //! (src/shared/ewd998.rs); `lm-cpu-bfs` runs hand-compiled LamportMutex (src/lamport.rs) the
 //! same way, and `gen-*` commands run models warpspec-gen wrote (src/generated.rs). Each prints
-//! one JSON object; a run paused at a checkpoint (`--checkpoint`) exits 3.
+//! one JSON object.
 //!
 //! A runner is a binary that lists its generated models with [`models!`] and calls
 //! [`main`] with the registry that writes. The drivers are generic over the model, so a
@@ -119,7 +119,7 @@ enum Cmd {
         threads: usize,
         /// The most states the fingerprint table holds, which stops the run with `table full`
         /// past them; with --compact, the most one level holds. Without either, the table grows
-        /// as the search does and past --auto-ram goes on in files, under --checkpoint too
+        /// as the search does and past --auto-ram goes on in files
         #[arg(long)]
         slots: Option<std::num::NonZeroU64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
@@ -139,9 +139,6 @@ enum Cmd {
         /// default cache]
         #[arg(long, value_name = "DIR", hide = true)]
         live_spill_dir: Option<std::path::PathBuf>,
-        // boxed to keep this variant near the others' size on every target
-        #[command(flatten)]
-        checkpoint: Box<checkpoint::CheckpointArgs>,
     },
     /// Depth-first iterative deepening of a generated model on one CPU thread, TLC's `-dfid`
     GenCpuDfid {
@@ -181,12 +178,11 @@ impl Cmd {
             Cmd::LmCpuBfs { model, .. } => {
                 model.params()?;
             }
-            Cmd::GenCpuBfs { model, checkpoint, .. } => {
+            Cmd::GenCpuBfs { model, .. } => {
                 check_model::<M>(model)?;
                 if model.inline {
                     bail!("--inline names the ablation's emit code, which the search does not run");
                 }
-                checkpoint.validate()?;
             }
             Cmd::GenCpuDfid { model, .. } => check_model::<M>(model)?,
             // a random walk and a trace's conformance keep no visited set to key on 128 bits,
@@ -264,6 +260,14 @@ impl HostStop {
             errors: 0,
             invariant: None,
         }
+    }
+
+    /// Whether a temporal property's atom has no value compiled code can give
+    pub(crate) fn raised_by_an_atom(&self) -> bool {
+        matches!(
+            self.reason,
+            warpspec_abi::StopReason::LivenessAtomError | warpspec_abi::StopReason::LivenessAtomOverflow
+        )
     }
 
     pub(crate) fn liveness_atom_error(atom: impl Into<String>, initial: bool, message: impl Into<String>) -> Self {
@@ -594,9 +598,8 @@ where
 }
 
 /// [`main_from`] for a process that runs the drivers in-process and carries on after them:
-/// the code a runner process would exit with, 0 when the run passed, 1 when it found a
-/// violation and 3 when it paused at a checkpoint, printed as a runner prints it but never
-/// exiting
+/// the code a runner process would exit with, 0 when the run passed and 1 when it found a
+/// violation, printed as a runner prints it but never exiting
 pub fn embedded<M: Registry, I, T>(args: I) -> Result<u8>
 where
     I: IntoIterator<Item = T>,
@@ -835,8 +838,7 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
                 // TLC's totals after a later Init branch or VIEW error inside Init
                 send(json!({"stopped_bfs": err.cutoff.stopped_bfs(), "runner_stop": stop_json}), false)?;
             } else {
-                // a recovery refusal explains the stop without replacing the last
-                // compiled checkpoint
+                // a recovery refusal explains the stop without replacing the last level
                 let mut out = json!({"runner_stop": stop_json});
                 if let Some(reason) = e.downcast_ref::<HostStop>().and_then(|h| h.recovery) {
                     out["trace_recovery"] = recovery_json(reason);
@@ -855,10 +857,8 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
         return send(out, false);
     }
     println!("{out}");
-    // a violated property is the run's verdict, printed above; the exit code tells it apart,
-    // and tells a run paused at a checkpoint from both
+    // a violated property is the run's verdict, printed above; the exit code tells it apart
     Ok(match out.get("status").and_then(Value::as_str) {
-        Some("paused") => 3,
         Some(s) if s != "ok" => 1,
         _ => 0,
     })
@@ -869,10 +869,10 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
     Ok(match cmd {
         Cmd::CpuBfs { model, threads, slots } => cpu_bfs(model.params()?, threads, slots)?,
         Cmd::LmCpuBfs { model, threads, slots } => lamport::cpu_bfs(model.params()?, model.inline, threads, slots)?,
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill, checkpoint, auto, no_dense_bitmap, live_spill_dir } => {
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, auto, no_dense_bitmap, live_spill_dir } => {
             // `parse_threads` gives at least one
             let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
-            let bfs = bfs::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint };
+            let bfs = bfs::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref() };
             generated::with_plain_spec::<M, _>(&model, bfs)??
         }
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
@@ -888,15 +888,9 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 5;
+pub const HOST_VERSION: u64 = 8;
 
-/// An invariant raised during a compiled walk. Only replay can establish the error class.
-#[derive(Debug, PartialEq, Eq)]
-pub struct WalkFault {
-    pub which: warpspec_abi::wire::claim::Check,
-    pub behavior: u64,
-    pub generated: u64,
-}
+pub use warpspec_abi::wire::envelope::{WalkFound, WalkHandoff};
 
 /// What the search proposes its run printed and left in TLC's registers, before any diagnostic
 /// evaluation. None of it has happened: the check that accepts the exit makes it
@@ -926,7 +920,8 @@ pub enum SeenStates {
 /// Host evidence, never a user report
 #[derive(Debug, PartialEq)]
 pub struct HostExit {
-    walk_fault: Option<WalkFault>,
+    walk_handoff: Option<WalkHandoff>,
+    behaviors: Vec<warpspec_abi::wire::claim::Path>,
     index: Option<warpspec_abi::wire::VisitedIndex>,
     liveness: Option<warpspec_abi::wire::LivenessStats>,
     /// Search facts admitted by the shared ABI
@@ -1084,7 +1079,8 @@ impl HostExit {
         Ok(Self {
             index: None,
             liveness: None,
-            walk_fault: None,
+            walk_handoff: None,
+            behaviors: Vec::new(),
             claim,
             registers,
             seen_states,
@@ -1092,27 +1088,78 @@ impl HostExit {
         })
     }
 
-    pub fn with_walk_fault(mut self, fault: Option<WalkFault>) -> Result<Self> {
+    /// Attach what random walks left beside their claim: the behavior handed over, and the
+    /// completed ones of a request that keeps them
+    pub fn with_walks(
+        mut self,
+        handoff: Option<WalkHandoff>,
+        behaviors: Vec<warpspec_abi::wire::claim::Path>,
+    ) -> Result<Self> {
         use warpspec_abi::wire::claim::{EngineStop, Progress, Search, SearchExit, Stop};
-        if let Some(fault) = fault {
+        let request = self.claim.request();
+        let kept = match &request.search {
+            Search::Simulate(w) | Search::Generate(w) if w.keep_behaviors => Some(w),
+            Search::Simulate(_) | Search::Generate(_) | Search::Bfs | Search::Continue | Search::Dfid { .. } => None,
+        };
+        let passed = match (self.claim.outcome(), &handoff) {
+            (SearchExit::Simulate(exit), None) => Some(exit.stats),
+            (SearchExit::Stopped(_), Some(handoff)) => Some(handoff.before),
+            _ => None,
+        };
+        let listed = match kept.zip(passed) {
+            Some((w, stats)) => {
+                let words = request.words.get();
+                let depths = || behaviors.iter().map(|path| path.steps.len() as u64);
+                behaviors.len() as u64 == stats.completed_walks
+                    && depths().sum::<u64>() == stats.total_depth
+                    && depths().max().unwrap_or(0) == stats.max_depth_reached
+                    && behaviors.iter().all(|path| {
+                        path.initial.ordinal < stats.initial
+                            && path.initial.state.len() as u64 == words
+                            && path.steps.iter().all(|step| {
+                                step.occurrence.action < w.actions && step.state.len() as u64 == words
+                            })
+                    })
+            }
+            None => behaviors.is_empty(),
+        };
+        if !listed {
+            bail!("invalid walk behaviors");
+        }
+        self.behaviors = behaviors;
+        if let Some(handoff) = handoff {
             let (Search::Simulate(w) | Search::Generate(w)) = &self.claim.request().search else {
-                bail!("walk fault outside a walk");
+                bail!("walk handoff outside a walk");
+            };
+            let before = handoff.before;
+            let passed = w.selected_walk.map_or(handoff.behavior, |_| 0);
+            let follows = match &handoff.found {
+                WalkFound::InvariantRaised { generated, .. } => *generated > before.generated,
+                WalkFound::InitialProperty(_) => before.generated == before.initial && passed == 0,
+                WalkFound::Undecided | WalkFound::ActionProperty(_) | WalkFound::TemporalProperty(_) => true,
             };
             if !matches!(self.claim.outcome(), SearchExit::Stopped(EngineStop {
                 reason: Stop::Unsettled { .. }, progress: Progress::Unavailable,
-            })) || fault.generated < 2
-                || fault.behavior >= w.requested.get()
-                || w.selected_walk.is_some_and(|id| id != fault.behavior)
+            })) || !follows
+                || before.completed_walks != passed
+                || before.successors().is_none_or(|n| n < before.total_depth)
+                || handoff.behavior >= w.requested.get()
+                || w.selected_walk.is_some_and(|id| id != handoff.behavior)
             {
-                bail!("invalid walk fault evidence");
+                bail!("invalid walk handoff");
             }
-            self.walk_fault = Some(fault);
+            self.walk_handoff = Some(handoff);
         }
         Ok(self)
     }
 
-    pub fn walk_fault(&self) -> Option<&WalkFault> {
-        self.walk_fault.as_ref()
+    pub fn walk_handoff(&self) -> Option<&WalkHandoff> {
+        self.walk_handoff.as_ref()
+    }
+
+    /// The completed behaviors of a request that keeps them
+    pub fn take_behaviors(&mut self) -> Vec<warpspec_abi::wire::claim::Path> {
+        std::mem::take(&mut self.behaviors)
     }
 
     /// Attach the runner's state to its original evidence
@@ -1157,11 +1204,8 @@ impl HostExit {
             },
             arena: self.arena.as_deref(),
             checkpoint: self.checkpoint.as_ref(),
-            walk_fault: self.walk_fault.as_ref().map(|f| envelope::WalkFault {
-                which: &f.which,
-                behavior: f.behavior,
-                generated: f.generated,
-            }),
+            walk_handoff: self.walk_handoff.as_ref(),
+            behaviors: &self.behaviors,
         })?)
     }
 }
@@ -1176,6 +1220,7 @@ pub fn generated_claim<M: Registry>(
     if model != request.installed_model() {
         color_eyre::eyre::bail!("request does not identify the installed model");
     }
+    let model = M::name_of(model);
     M::with(model, generated::ClaimSearch { model, request, storage })??.encode()
 }
 
