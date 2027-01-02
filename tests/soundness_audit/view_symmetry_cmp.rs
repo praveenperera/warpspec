@@ -116,13 +116,13 @@ fn check_auto_and_compiled(
     assert_report(&format!("{name} auto-promoted"), code, v, promoted_want);
 
     // 4. Compiled exact: jit and rustc
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(spec, conf, &["--cpu-backend", backend], &[]);
         assert_compiled(&format!("{name} {backend}"), code, v, compiled_want);
     }
 
     // 5. Compiled compact and spill: jit and rustc
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(
             spec,
             conf,
@@ -769,7 +769,7 @@ Next == x' = 1 /\ s' = {1, TRUE}
             "{tag} must refuse or fail with TLC exit 75, never pass: {v}"
         );
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
         assert!(
             matches!(code, Some(1) | Some(75)) && v["result"] != "ok",
@@ -978,7 +978,7 @@ PropFail == <>(step = 3)
 "#;
     let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
     let (spec, conf) = write_spec(dir.path(), "ViewSymLiveFail", live_fail_tla, live_fail_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
         assert_report(backend, code, v.clone(), &Tlc::Refused);
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
@@ -1133,7 +1133,7 @@ fn symmetry_lir_uses_values_not_handle_order() {
 fn symmetry_simulation_walks_concrete_queues() {
     let spec = Path::new("specs/regress/SymWalk.tla");
     let cfg = spec.with_extension("cfg");
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check_with(
             spec,
             &cfg,
@@ -1174,7 +1174,7 @@ fn symmetry_simulation_refuses_temporal_traces() {
         &tla,
         "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nSPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check_with(
             &spec,
             &cfg,
@@ -1216,7 +1216,7 @@ Next == Len(q) < 1 /\ q' = Append(q, {F, G})
 "#,
         "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let spill = dir.path().join(backend);
         for storage in [
             &[][..],

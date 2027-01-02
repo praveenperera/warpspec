@@ -4,6 +4,9 @@
 //! successors fully explored), so `generated` is compared only where TLC's is the same on
 //! every run; `distinct`, the verdict and the counterexample's length never depend on it
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -268,7 +271,7 @@ Post == FALSE
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .unwrap();
-    for cpu in ["interp", "jit", "rustc", "auto"] {
+    for cpu in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
         let args = [spec.to_str().unwrap(), "--cpu", "--cpu-backend", cpu];
         assert_eq!(passed(&args, 3), (2, 1, 1, true));
         let bfs = run(&[&["check", "--json"][..], &args].concat());
@@ -465,7 +468,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
 
 #[test]
 fn tlc_dfid_reports_the_deadlocked_path_and_whole_initial_batch() {
-    for cpu in ["interp", "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(repo())
             .args([
@@ -526,7 +529,7 @@ fn dfid_refuses_what_it_cannot_run() {
     usage(&["--dfid", "3", "--spill-ram", "64M"], "--spill-ram");
     usage(&["--dfid", "3", "--continue"], "--continue");
 
-    for cpu in ["auto", "interp", "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let (out, result) = dfid(
             &[
                 "tests/specs/Countdown.tla",
@@ -591,7 +594,7 @@ fn an_error_computing_a_successor_keeps_tlc_counts() {
         ("NoAfter", 3, 5, 3, &[0]),
         ("NoAfter", 5, 5, 3, &[0]),
     ];
-    for backend in ["jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "interp"]) {
         for (name, depth, generated, distinct, xs) in cases {
             let spec = format!("tests/specs/DfidFault/{name}.tla");
             let cfg = format!("tests/specs/DfidFault/{name}.cfg");
@@ -1093,7 +1096,7 @@ Next == x < 6 /\ x' = x + 1 /\ s' = s \cup {x}";
                 format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{checks}\n"),
             )
             .unwrap();
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let (out, report) = dfid(
                     &[
                         spec.to_str().unwrap(),
@@ -1152,7 +1155,7 @@ Inv == x /= 15
     .unwrap();
 
     // TLC raises the assertion while building Choose, before checking Inv on any of its states.
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (out, report) = dfid(
             &[
                 spec.to_str().unwrap(),
@@ -1261,7 +1264,7 @@ Inv == x # 1
             "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
         )
         .unwrap();
-        for backend in ["auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 2);
             if exit == 255 && backend != "auto" {
                 assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
@@ -1311,7 +1314,7 @@ Inv == x # 2 /\ x # 4
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
     )
     .unwrap();
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 2);
         assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
         assert_eq!(v["violation"]["property"], "Inv");
@@ -1345,7 +1348,7 @@ Inv == x # 2
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
     )
     .unwrap();
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 3);
         assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
         assert_eq!(v["violation"]["property"], "Inv");
@@ -1500,7 +1503,7 @@ fn dfid_places_a_raised_check_alike_on_every_engine() {
             format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{constraint}"),
         )
         .unwrap();
-        for engine in ["auto", "jit", "rustc", "interp"] {
+        for engine in crate::harness::active_backends(&["auto", "jit", "rustc", "interp"]) {
             for (bound, exit, generated, distinct) in answers {
                 let (out, v) = dfid(
                     &[
@@ -1579,7 +1582,7 @@ fn dfid_initial_check_errors_avoid_internal_faults() {
 
     let spec = inv_spec.to_str().unwrap();
     let cfg = inv_cfg.to_str().unwrap();
-    for cpu in ["auto", "jit", "rustc", "interp"] {
+    for cpu in crate::harness::active_backends(&["auto", "jit", "rustc", "interp"]) {
         let (out, v) = dfid(&[spec, cfg, "--cpu-backend", cpu], 2);
         assert_eq!(out.status.code(), Some(1), "{cpu}: {v}");
         assert_eq!(v["result"], "stopped", "{cpu}: {v}");
@@ -1656,7 +1659,7 @@ fn dfid_identity_view_passes_while_colliding_view_refuses() {
             3,
         )
     };
-    for cpu in ["auto", "interp", "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let (out, v) = check(cpu);
         assert_eq!(out.status.code(), Some(0), "{cpu}: {v}");
         assert_eq!(v["stats"]["generated"], 4, "{cpu}: {v}");
@@ -1672,7 +1675,7 @@ fn dfid_identity_view_passes_while_colliding_view_refuses() {
         .replace("V == x\n", "V == x % 2\n");
     for text in [constant, parity] {
         std::fs::write(&spec, &text).unwrap();
-        for cpu in ["auto", "interp", "jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
             let (out, v) = check(cpu);
             assert_eq!(out.status.code(), Some(1), "{cpu}: {v}");
             assert_eq!(v["result"], "stopped", "{cpu}: {v}");

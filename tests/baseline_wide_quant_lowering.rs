@@ -1,4 +1,6 @@
 //! CLI verdicts and state counts from one-worker TLC on wide integer intervals.
+#[path = "support/harness.rs"]
+mod harness;
 #[path = "support/pipeline.rs"]
 mod pipeline;
 
@@ -37,7 +39,7 @@ fn check(action: &str, backends: &[&str], exit: i32, generated: u64) {
     let spec = dir.path().join("ForallWide.tla");
     std::fs::write(&spec, module("ForallWide", action)).unwrap();
     std::fs::write(spec.with_extension("cfg"), CFG).unwrap();
-    for &backend in backends {
+    for backend in crate::harness::active_backends(backends) {
         let out = run(&spec, backend).output().unwrap();
         assert_eq!(out.status.code(), Some(exit), "{backend} {action}: {out:?}");
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -140,7 +142,7 @@ fn a_new_assignment_in_the_tail_can_fall_back() {
     let action = r"\A i \in 1..60000 : IF i = 60000 THEN x' = 0 ELSE i # 0";
     std::fs::write(&spec, module("TailAssigns", action)).unwrap();
     std::fs::write(spec.with_extension("cfg"), CFG).unwrap();
-    for backend in ["jit", "rustc", "auto"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
         let out = run(&spec, backend)
             .env("WARPSPEC_TIER0_MAX_STATES", "0")
             .output()

@@ -8,7 +8,10 @@ mod harness;
 use harness::{AUTO_COLD, counts, json, run};
 use warpspec_pcal::{Params, join_lines, perform_translation, split_lines};
 
-const BACKENDS: &[&str] = &[AUTO_COLD, "auto", "interp", "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[AUTO_COLD, "auto", "interp", "jit", "rustc"],
+    fast: &[AUTO_COLD, "auto", "interp", "jit"],
+};
 
 enum Expected {
     Pass { generated: u64, distinct: u64 },
@@ -23,7 +26,7 @@ fn check_spec(files: &[(&str, &str)], main: &str, cfg: &str, expected: Expected)
     let spec = dir.path().join(main);
     std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
 
-    for &backend in BACKENDS {
+    for backend in BACKENDS {
         let output = run(&[
             "check",
             spec.to_str().unwrap(),

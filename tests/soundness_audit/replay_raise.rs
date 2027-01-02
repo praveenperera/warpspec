@@ -118,6 +118,9 @@ fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
     let (tla, cfg) = spec(c);
     let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
     for (run, want) in RUNS.into_iter().zip(c.runs.0.bytes()) {
+        if run == "rustc" && !crate::harness::test_rustc_enabled() {
+            continue;
+        }
         let at = format!("{} on {run}", c.name);
         let (backend, extra) = run_args(run, dir.path());
         let (code, v) = check(&p, &f, backend, &extra);
@@ -142,6 +145,9 @@ fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
         }
     }
     for (backend, want) in CONTINUE.into_iter().zip(c.runs.1.bytes()) {
+        if backend == "rustc" && !crate::harness::test_rustc_enabled() {
+            continue;
+        }
         let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
         let at = format!("{} -continue on {backend}", c.name);
         match want {
@@ -324,7 +330,7 @@ V == IF x = 3 THEN {expr} ELSE x
             &tla,
             "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&p, &f, backend, &[]);
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{backend}: {v}");
@@ -585,7 +591,7 @@ fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: DfidStop) {
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, f) = write_spec(dir.path(), name, tla, cfg);
     let extra = ["--dfid".to_string(), depth.to_string()];
-    for backend in DFID {
+    for backend in crate::harness::active_backends(&DFID) {
         let at = format!("{name} --dfid {depth} on {backend}");
         let (code, v) = check(&p, &f, backend, &extra);
         match want {

@@ -14,7 +14,10 @@ use std::process::{Command, Output};
 use harness::{AUTO_COLD, SelectCpu, cache_dir, json, repo};
 use serde_json::Value;
 
-const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[AUTO_COLD, "jit", "rustc"],
+    fast: &[AUTO_COLD, "jit"],
+};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_warpspec")
@@ -153,7 +156,7 @@ fn walks_of_a_spec_without_variables_stop_without_an_answer() {
     );
     for cfg in ["", "INVARIANT T\n", "PROPERTY T\n"] {
         write_file(dir.path(), "M.cfg", cfg);
-        for backend in [AUTO_COLD, "jit", "rustc", "interp"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
             let check = |mode: &[&str]| {
                 let mut args = vec!["M.tla", "M.cfg", "--json"];
                 args.extend_from_slice(mode);
@@ -252,7 +255,7 @@ fn generate_counts_one_successor_per_step_vs_simulate_and_matches_tlc() {
         );
     }
 
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let gen_out = check_on(
             backend,
             dir.path(),
@@ -360,7 +363,7 @@ fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors(
     );
     write_file(dir.path(), "PickErr.cfg", "INIT Init\nNEXT Next\n");
 
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         // Under --simulate, PickInv ALWAYS fails (exit 12) because all successors are checked
         let sim_out = check_on(
             backend,
@@ -624,7 +627,7 @@ fn generate_draws_past_a_raising_successor_or_refuses() {
         for seed in 1..=10 {
             let (code, want) = walk("interp", seed);
             seen.insert(code);
-            for backend in [AUTO_COLD, "jit", "rustc"] {
+            for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
                 let (got, v) = walk(backend, seed);
                 let at = format!("{name} seed {seed} {backend}: {v}");
                 if compiled || backend == AUTO_COLD {
@@ -672,7 +675,7 @@ fn generate_pruned_constraint_retries_and_all_pruned_deadlocks() {
         "INIT Init\nNEXT Next\nCONSTRAINT C\n",
     );
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // One successor kept, one pruned: retries pruned successor, reaches full depth without deadlock
         let retry = check_on(
             backend,
@@ -808,7 +811,7 @@ fn forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties() {
             "Walk.cfg",
             &format!("INIT Init\nNEXT Next\n{property}\n"),
         );
-        for backend in ["auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             let mut args = vec![
                 "tlc",
                 "--cpu-backend",
@@ -997,7 +1000,7 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
         );
     }
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let refused = tlc_on(
             backend,
             dir.path(),
@@ -1398,7 +1401,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
     );
     write_file(dir.path(), "SimTwo.cfg", "INIT Init\nNEXT Next\n");
 
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         // 1. Disabled-branch register write with only 1 generated successor is refused
         let fb = tlc_on(
             backend,
@@ -1650,7 +1653,7 @@ fn completed_depths_and_initial_failures_match_the_interpreter() {
     );
     write_file(cwd, "Short.cfg", "INIT Init NEXT Next");
     write_file(cwd, "Fail.cfg", "INIT Init NEXT Next INVARIANT Zero");
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let run = |cfg| {
             check_on(
                 backend,
@@ -2369,7 +2372,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
     )
     .unwrap();
 
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let out = tlc_on(
             backend,
             d,
@@ -2433,7 +2436,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
     let mut seen_counts = std::collections::BTreeSet::new();
     for seed in 1u64..=12 {
         let mut per_backend = Vec::new();
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let out = Command::new(bin())
                 .current_dir(d)
                 .args([

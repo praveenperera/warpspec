@@ -95,7 +95,7 @@ fn continued_search_reports_shortest_traces() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let r = run(
             check(&dir).args(["--continue", "--cpu-backend", backend]),
             12,
@@ -127,7 +127,7 @@ Inv == x # 1
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         for (flags, code) in [(&[][..], 11), (&["--no-deadlock"], 255)] {
             let r = run(
                 check(&dir)
@@ -158,7 +158,7 @@ fn tlc_continues_in_occurrence_order_and_exits_zero() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
             .args(["tlc", "-workers", "1", "-continue", "-tool", "Ring.tla"])
@@ -299,7 +299,7 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
     ] {
         let dir = graph_model(invariant);
         let mut first: Option<Vec<Vec<u8>>> = None;
-        for cpu in ["interp", "auto", "jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let mut written = vec![];
             for (flag, key) in [("--dump-dot", "dump_dot"), ("--dump-states", "dump_states")] {
                 let r = run(
@@ -403,7 +403,7 @@ fn graph_options_exclude_the_gpu_before_the_probe() {
 #[test]
 fn trace_files_follow_a_counterexample_and_nothing_else() {
     let traces = ["--dump-trace-json", "t.json", "--dump-trace-tla", "T.tla"];
-    for cpu in ["interp", "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let dir = graph_model("Three");
         let r = run(check(&dir).args(["--cpu-backend", cpu]).args(traces), 12);
         assert_eq!(
@@ -900,7 +900,7 @@ fn cpu_storage_and_depth_are_resolved_before_device_selection() {
         );
         assert_eq!(refused["error"]["reason"], "unsupported");
         assert!(refused["stats"].is_null());
-        for cpu in ["auto", "jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
             assert_answered_by(&r, cpu);
             if cpu == "auto" {
@@ -935,7 +935,7 @@ fn cpu_storage_and_depth_are_resolved_before_device_selection() {
 #[test]
 fn exhausted_storage_and_failed_writes_never_retry_with_defaults() {
     let dir = model();
-    for cpu in ["auto", "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let cmd = || {
             let mut c = check(&dir);
             c.args(["--cpu-backend", cpu]);
@@ -964,7 +964,7 @@ fn storage_preserves_a_violation_on_a_pruned_successor() {
         include_str!("../specs/regress/SpillFullPruned.cfg"),
     )
     .unwrap();
-    for cpu in ["interp", "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         for flags in [
             &[][..],
             &["--compact", "16"],

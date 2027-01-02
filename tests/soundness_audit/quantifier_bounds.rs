@@ -24,7 +24,7 @@ fn assert_bound(name: &str, inv: &str, tier0: &Tlc, compiled: &Tlc) {
         &tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v): (Option<i32>, Value) = check(&spec, &cfg, backend, &[]);
         let want = match (backend, compiled) {
             ("interp", _) | (AUTO_COLD, Tlc::Unsupported) => tier0,
@@ -54,7 +54,7 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == (\\E <<a,b>> \\in {{{element}}} : TRUE) /\\ x' = (x+1)%3\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
-        for backend in ["interp", "jit", "rustc", AUTO_COLD]
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD])
             .into_iter()
             .filter(|b| name != "BindConstantFunction" || *b == "interp")
         {
@@ -164,7 +164,7 @@ fn dead_case_arm_in_recursive_function_does_not_recurse() {
          ====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_report(
             &format!("ReduceDynamicFrom on {backend}"),
@@ -187,7 +187,7 @@ fn dead_case_arm_in_recursive_function_does_not_recurse() {
          ====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_eq!(code, Some(75), "CaseNoArmReached on {backend}: {v}");
         assert_eq!(v["exit_code"], 75, "CaseNoArmReached on {backend}: {v}");
@@ -228,7 +228,7 @@ fn unchanged_vars_keep_exact_init_bounds_while_primed_vars_widen() {
          ====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &["--tlc-ints".to_string()]);
         assert_eq!(code, Some(0), "UnchangedInitRange on {backend}: {v}");
         assert_eq!(crate::harness::counts(&v), (396, 460, 11), "{backend}: {v}");
@@ -282,7 +282,7 @@ fn unchanged_vars_keep_exact_init_bounds_while_primed_vars_widen() {
          ====\n",
         "INIT Init\nNEXT Next\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &["--tlc-ints".to_string()]);
         assert_report(
             &format!("IndirectPrimeWidens on {backend}"),

@@ -1,4 +1,6 @@
 //! The same Cut checks and witnesses through each forced runner
+#[path = "support/harness.rs"]
+mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
 use serde_json::{Value, json};
@@ -144,7 +146,7 @@ fn cut(args: &[&str], cuda: Option<&str>, backend: &str, cpu: Option<&str>) {
 
 #[test]
 fn forced_cpu_runners() {
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         cut(&["--cpu", "--cpu-backend", cpu], None, "cpu", Some(cpu));
     }
     let interp = check(

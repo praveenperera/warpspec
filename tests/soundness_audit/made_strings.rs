@@ -36,7 +36,7 @@ fn check(
         &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}\n"),
     );
     let spill = dir.path().join("spill");
-    for cpu in ["auto", AUTO_COLD, "jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["auto", AUTO_COLD, "jit", "rustc"]) {
         let automatic = matches!(cpu, "auto" | AUTO_COLD);
         for flags in [
             &[][..],

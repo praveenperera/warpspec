@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Failed tools, unsupported startup operations and genuine specification errors
+#[path = "support/harness.rs"]
+mod harness;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
@@ -90,7 +92,7 @@ fn a_failed_runner_build_is_not_a_refusal() {
 
 #[test]
 fn startup_refuses_jvm_crashes_but_keeps_boolean_errors() {
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         for (source, cfg) in [
             (r"Next == x \/ x' = 1", "INIT Init NEXT Next"),
             (

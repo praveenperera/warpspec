@@ -11,7 +11,10 @@ use std::process::{Command, Output};
 
 use harness::{AUTO_COLD, SelectCpu, cache_dir, json, repo};
 
-const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[AUTO_COLD, "jit", "rustc"],
+    fast: &[AUTO_COLD, "jit"],
+};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_warpspec")
@@ -156,7 +159,7 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out_dir = tempfile::tempdir().expect("out_dir");
         let sim_opt = format!("num=3,file={}", out_dir.path().join("sim").display());
         let args = ["-workers", "1", "-simulate", &sim_opt, "TwoVar"];
@@ -473,7 +476,7 @@ fn simulate_depth_minus_one_walks_past_default_depth() {
     assert_eq!(bounded.status.code(), Some(0), "{}", stdout(&bounded));
 
     // `warpspec tlc -depth -1` reaches x = 150 and reports violation (exit 12)
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = tlc_on(
             backend,
             dir.path(),
@@ -584,7 +587,7 @@ fn simulate_depth_minus_one_walks_past_default_depth() {
                 "{backend} {depth}: {text}"
             );
         }
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             assert_declined(&tlc_on(backend, dir.path(), &args), NEEDS_INTERPRETER);
         }
     }
@@ -636,7 +639,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
     );
     assert!(!text.contains("-aril is ignored"), "{text}");
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = tlc_on(
             backend,
             dir.path(),

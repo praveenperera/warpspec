@@ -63,7 +63,7 @@ Inv == "a" \in (Left \cup Right)"#,
             1,
         ),
     ] {
-        for cpu in ["jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             for flags in [&[][..], &["--compact", "32", "--skip-liveness"]] {
                 let v = check(dir.path(), body, cfg, cpu, flags, 75);
                 assert_eq!(v["result"], "error");
@@ -93,7 +93,7 @@ V == Get("A", Variant("B", CASE FALSE -> <<0>>), <<1,2,3>>)
 Init == x = LET r[t \in {V}] == Len(t) IN r[<<1,2,3>>]
 Next == UNCHANGED x"#;
     let error = body.replace(r#"Get("A""#, r#"Get("B""#);
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let v = check(dir.path(), body, "", cpu, &[], 0);
         assert_eq!(v["cpu_backend"], cpu);
         assert_eq!(counts(&v), (1, 2, 1));
@@ -131,7 +131,7 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
             "simulate",
         ),
     ] {
-        for cpu in ["jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             let v = check(dir.path(), &body, cfg, cpu, mode, 1);
             assert_eq!(v["error"]["reason"], "unsupported", "{v}");
             assert!(v["postcondition"].is_null(), "{v}");
@@ -166,7 +166,7 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
             json!([format!(r#"<<"{name}", <<"z1", "a1">>>>"#)])
         );
     }
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let numeric = format!("{STRINGS}\nPost == TLCGet(\"distinct\") = 2 /\\ PrintT(2)");
         let v = check(dir.path(), &numeric, cfg, cpu, &[], 1);
         assert_eq!(v["error"]["reason"], "unsupported");
@@ -236,7 +236,7 @@ fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
                 assert_eq!(v["simulation"]["failing_trace"], 2);
             }
         }
-        for cpu in ["jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             let v = check(dir.path(), body, cfg, cpu, flags, 1);
             assert_eq!(v["error"]["reason"], "unsupported", "{v}");
             assert!(v["cpu_backend"].is_null() && v["model"].is_null(), "{v}");
@@ -411,7 +411,7 @@ fn aliases_cannot_reconstruct_string_ranks_from_a_partial_trace() {
         "{STRINGS}\nInv == x = \"z\" \\o \"1\"\nRow == [x |-> x, ordered |-> Order(\"a\")]"
     );
     let cfg = "INVARIANT Inv\nALIAS Row";
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let v = check(dir.path(), &body, cfg, cpu, &[], 1);
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
     }

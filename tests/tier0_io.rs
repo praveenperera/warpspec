@@ -76,7 +76,7 @@ Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
     std::fs::write(d.join("Lenient.cfg"), "INIT Init NEXT Next INVARIANT Inv").unwrap();
     std::fs::write(d.join("single"), "{a: 'x', b: 1}").unwrap();
     std::fs::write(d.join("many"), "{a: 'x', b: 1}\r\n\r\n'a\\'\"b'\n").unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let out = check(d, "Lenient", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
@@ -707,7 +707,7 @@ Inv == (x = 0 /\ TLCGet(1) = 0) \/ (x = 1 /\ TLCGet(1) = 5)
             ),
         )
         .unwrap();
-        for backend in ["interp", "jit", "rustc", "auto"] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
             let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(75), "{backend} {seed}: {v}");
@@ -777,7 +777,7 @@ Inv == (x = 0 /\ TLCGet(1) = 4) \/ (x = 1 /\ TLCGet(1) = 5)
 "#,
     )
     .unwrap();
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
         if backend == "auto" {

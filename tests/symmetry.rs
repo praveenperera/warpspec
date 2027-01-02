@@ -155,7 +155,7 @@ Asym == ~f[<<B,A>>]";
         ("Discarded", "INVARIANT Asym\nCONSTRAINT Asym", (2, 3, 2)),
     ] {
         let spec = write_spec(dir.path(), name, body, &format!("{cfg}\n{checks}"));
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let spill = dir.path().join(format!("{name}-{backend}"));
             for storage in [
                 &[][..],

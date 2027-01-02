@@ -1951,7 +1951,7 @@ Inv == x # 1
     let err_stopped =
         serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null});
 
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let run_case = |name: &str, tla: &str, cfg: &str, extra: &[&str]| {
             let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
             let mut args = vec![

@@ -815,7 +815,7 @@ fn reading_the_level_keeps_the_first_failing_liveness_atom() {
     let dir = tempfile::tempdir().unwrap();
     let spill = dir.path().join("spill");
     let cfg = "INIT Init\nNEXT NextLevel\nPROPERTIES StateGoal StepGoal\n";
-    for b in ["interp", "auto", AUTO_COLD, "jit", "rustc"] {
+    for b in crate::harness::active_backends(&["interp", "auto", AUTO_COLD, "jit", "rustc"]) {
         for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"]] {
             if b == "interp" && !extra.is_empty() {
                 continue;

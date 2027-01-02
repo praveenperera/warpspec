@@ -373,7 +373,7 @@ fn c2c_generated_count_is_deterministic_across_modes_and_threads() {
     }
 
     // JIT and rustc across exact, --compact, and --spill, with --threads 1 and repeated --threads 4.
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (storage, flags) in [
             ("exact", vec![]),
             ("compact", vec!["--compact", "4096"]),
@@ -425,7 +425,7 @@ fn multilevel_symmetry_preserves_frontier_order_across_levels() {
     let spill = dir.path().join("spill-deep");
     let want = (2_560, 5_632, 3);
 
-    for backend in ["jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD]) {
         check_ok(
             &spec,
             &cfg,
@@ -487,7 +487,7 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
 
     // Safe case: (c, y) precedes (d, y), so (a, y) wins every orbit and Inv == x /= b holds.
     let want_safe = (6_144, 14_336, 2);
-    for backend in ["jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD]) {
         for threads in ["1", "4"] {
             check_ok(
                 &safe_spec,
@@ -500,7 +500,7 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
             );
         }
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (storage, flags) in [
             ("compact", vec!["--compact", "2048"]),
             (
@@ -532,7 +532,7 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
 
     // Failing case: (a, y) wins every orbit and Inv == x /= a fails on (c, 1) -> (a, 1).
     let want_trace = vec![json!({"x": "c", "y": 1}), json!({"x": "a", "y": 1})];
-    for backend in ["jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD]) {
         for (storage, flags) in [
             ("exact", vec![]),
             ("compact", vec!["--compact", "2048"]),
@@ -723,7 +723,7 @@ INVARIANT TypeOK
         }
     }
     // a compiled search may move successors to a table that checks them after Next printed
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             let (code, v) = check(backend, threads);
             assert_eq!(code, Some(1), "{backend} t={threads}: {v}");

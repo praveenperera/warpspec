@@ -573,7 +573,8 @@ fn finitesetsext_ksubset_is_refused_and_local_ksubset_passes() {
         "---- MODULE KSubRefuse ----\nEXTENDS FiniteSets, FiniteSetsExt, Integers\nASSUME Cardinality(kSubset(0, Nat)) = 1\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
         "INIT Init\nNEXT Next\n",
     );
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&ksub_spec, &ksub_cfg, b, &[]);
         assert_eq!(code, Some(1), "KSubRefuse on {b}: {v}");
         assert_eq!(v["result"], "stopped", "KSubRefuse on {b}: {v}");
@@ -655,7 +656,8 @@ fn local_java_module_override_class_is_refused_and_invalidates_cache() {
         wv["result"], "stopped",
         "warm jit after UserOverride.class: {wv}"
     );
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(1), "UserOverride.class on {b}: {v}");
         assert_eq!(v["result"], "stopped", "UserOverride.class on {b}: {v}");
@@ -675,7 +677,8 @@ fn local_java_module_override_class_is_refused_and_invalidates_cache() {
         "---- MODULE UseHelper ----\nEXTENDS HelperMod\nVARIABLE x\nInit == x = H\nNext == UNCHANGED x\n====\n",
         "INIT Init\nNEXT Next\n",
     );
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&ext_spec, &ext_cfg, b, &[]);
         assert_eq!(code, Some(1), "HelperMod.class on {b}: {v}");
         assert_eq!(v["result"], "stopped", "HelperMod.class on {b}: {v}");
@@ -690,7 +693,8 @@ fn local_java_module_override_class_is_refused_and_invalidates_cache() {
         b"\xca\xfe\xba\xbe",
     )
     .unwrap();
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(1), "TLCOverrides.class on {b}: {v}");
         assert_eq!(v["result"], "stopped", "TLCOverrides.class on {b}: {v}");
@@ -743,7 +747,8 @@ fn no_generate_spec_te_controls_tlc_trace_intern_order() {
     );
 
     // Default `warpspec check` loads `_TLCTrace.tla` (TLC default: exit 0)
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(0), "StrOrder default on {b}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "StrOrder default on {b}: {v}");
@@ -866,7 +871,8 @@ fn local_tlctrace_shadowing_is_refused_unless_spec_te_disabled() {
         w3["result"], "stopped",
         "warm jit after _TLCTrace.tla: {w3}"
     );
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(1), "modified _TLCTrace.tla on {b}: {v}");
         assert_eq!(v["result"], "stopped", "modified _TLCTrace.tla on {b}: {v}");
@@ -918,7 +924,8 @@ fn local_tlctrace_shadowing_is_refused_unless_spec_te_disabled() {
         &builtin[header..]
     );
     std::fs::write(&trace_file, commented).unwrap();
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(0), "unmodified _TLCTrace.tla on {b}: {v}");
         assert_eq!(
@@ -937,7 +944,8 @@ fn local_tlctrace_shadowing_is_refused_unless_spec_te_disabled() {
         "---- MODULE _TLCTrace ----\nASSUME FALSE\n====\n",
     )
     .unwrap();
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(
             &spec,
             &cfg,
@@ -1019,7 +1027,8 @@ fn local_integers_shadowing_tlc_trace_dependency_is_refused() {
     )
     .unwrap();
 
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(150), "broken local Integers.tla on {b}: {v}");
         assert_eq!(v["error"]["kind"], "spec", "{v}");

@@ -210,7 +210,7 @@ fn interval_initialized_set_mutated_in_next_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, c) = write_spec(dir.path(), "IntervalSet", INTERVAL_SET, INTERVAL_CFG);
     tlc_exits(&p, 0);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
         if compiled_stop("IntervalSet", backend, code, &v, None) {
             continue;
@@ -221,7 +221,7 @@ fn interval_initialized_set_mutated_in_next_matches_tlc() {
         assert_eq!(v["stats"]["generated"], 25, "{backend}: {v}");
         assert_eq!(v["stats"]["depth"], 4, "{backend}: {v}");
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (tag, extra) in [
             (
                 "compact",
@@ -262,7 +262,7 @@ fn nested_interval_initialized_set_mutated_in_next_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, c) = write_spec(dir.path(), "NestedInterval", NESTED_INTERVAL, INTERVAL_CFG);
     tlc_exits(&p, 0);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
         if compiled_stop("NestedInterval", backend, code, &v, None) {
             continue;
@@ -283,7 +283,7 @@ fn mixed_reducible_member_rep_matches_tlc() {
         let cfg = format!("INIT {init}\nNEXT Next\nINVARIANT TypeOK\n");
         let (p, c) = write_spec(dir.path(), "MixedReducible", MIXED_REDUCIBLE, &cfg);
         tlc_exits(&p, 0);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             if compiled_stop("MixedReducible", backend, code, &v, None) {
                 continue;
@@ -311,7 +311,7 @@ fn interval_union_empty_matches_tlc_except_semantics() {
         let cfg = format!("CONSTANT mv = mv\nINIT {init}\nNEXT Next\nINVARIANT Inv\n");
         let (p, c) = write_spec(dir.path(), "IntervalUnionEmpty", INTERVAL_UNION_EMPTY, &cfg);
         tlc_exits(&p, want_code);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             if compiled_stop(init, backend, code, &v, None) {
                 continue;
@@ -367,7 +367,7 @@ fn unknown_set_rep_in_guard_never_drops_branch_or_fires_assert() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (p, c) = write_spec(dir.path(), "UnknownGuard", UNKNOWN_GUARD, cfg);
         tlc_exits(&p, 12);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             if compiled_stop(name, backend, code, &v, None) {
                 continue;
@@ -410,7 +410,7 @@ fn folded_seq_len_overflow_before_runtime_guard_stops() {
                 "{next} on {backend}: {v}"
             );
         }
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check(
                 &p,
                 &c,
@@ -464,7 +464,7 @@ fn runtime_witness_loop_unknown_guard_never_drops_branch() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK NoDeadlock\n";
     let (p, c) = write_spec(dir.path(), "WitnessLoopGuard", WITNESS_LOOP_GUARD, cfg);
     tlc_exits(&p, 12);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
         if compiled_stop("WitnessLoopGuard", backend, code, &v, None) {
             continue;
@@ -545,7 +545,7 @@ fn check_cut_order((next, extra, expected_cause, tlc_code): (&str, &str, &str, i
     let src = CUT_SHORT_ORDERING.replace("CutShortOrdering", &name);
     let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
     tlc_exits(&p, tlc_code);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         for widen in [false, true] {
             let (code, v) = check(&p, &c, backend, &one_word(widen));
             if compiled_stop(&name, backend, code, &v, Some(expected_cause)) {
@@ -647,7 +647,7 @@ LiveBadProp == <>InlineBadInv
     let src = SPEC.replace("CutInvLive", &name);
     let (p, c) = write_spec(dir.path(), &name, &src, cfg);
     tlc_exits(&p, tlc_code);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         for widen in [false, true] {
             let (code, v) = check(&p, &c, backend, &one_word(widen));
             if compiled_stop(&name, backend, code, &v, expected_cause) {
@@ -833,7 +833,7 @@ fn check_mixed_value(
             Error { code, .. } => code,
         },
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         for widen in [true, false] {
             let (code, v) = check(&p, &c, backend, &one_word(widen));
             if compiled_stop(&name, backend, code, &v, None) {
@@ -1209,7 +1209,7 @@ fn check_mixed_condition((tag, module, cfg, tlc): (&str, &str, &str, MixedVerdic
             Error { code, .. } => code,
         },
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
         if compiled_stop(&name, backend, code, &v, None) {
             continue;
@@ -1273,7 +1273,7 @@ Con == x = 0
         "INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
     tlc_exits(&p, 12);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
         if compiled_stop("PrunedLazyTrace", backend, code, &v, None) {
             continue;
@@ -1559,7 +1559,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
     ] {
         let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {invs}\nPOSTCONDITION Post\n");
         let (p, c) = write_spec(dir.path(), "ExitTest", tla, &cfg);
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = warpspec(&[
                 "check",
                 arg(&p),
@@ -1704,7 +1704,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
         let (p, c) = model(next, inv);
         // only the interpreter performs TLCSet("exit"), so a forced compiled backend refuses
         // the check before its search
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check(&p, &c, backend, &opts);
             assert_eq!(code, Some(1), "{next} {inv} {backend}: {v}");
             assert_eq!(v["result"], "stopped", "{next} {inv} {backend}: {v}");

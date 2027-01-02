@@ -618,7 +618,7 @@ fn ambiguous_hidden_paths_conform_with_undecidable_note_while_forced_violation_e
         forced_cfg.to_str().expect("UTF-8"),
     ];
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // ambiguous hidden paths: clean 0 -> 1 -> 3 -> 4 exists, so conform with undecidable note
         let (code, v) = conform_json(
             HIDDEN,
@@ -762,7 +762,7 @@ fn a_view_keeps_no_initial_state_from_the_log() {
 fn no_cache_keeps_the_build_until_the_runner_exits() {
     let dir = tempfile::tempdir().expect("temp dir");
     let twos = log(dir.path(), "twos.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = conform_json(
             ACT_FIRST,
             &twos,
@@ -824,7 +824,7 @@ fn every_cpu_backend_reports_the_same_verdict() {
     );
     for (log, code, key) in [(&solved, 22, "violation"), (&wrong, 21, "mismatch")] {
         let mut seen: Option<Value> = None;
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (got, v) = conform_json(JUGS, log, &["--cpu-backend", backend]);
             assert_eq!(got, Some(code), "--cpu-backend {backend}: {v}");
             assert_eq!(v["cpu_backend"], backend);
@@ -1077,7 +1077,7 @@ fn partial_observation_sound_violation_and_delayed_disambiguation() {
     );
     let immediate_bad = log(dir.path(), "imm_bad.jsonl", &[r#"{"x": 0, "y": 1}"#]);
 
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         // omitted y at Init: y = 0 satisfies Inv while y = 1 violates it -> conforms with undecidable note
         let (code, v) = conform_json(
             inv_spec,
@@ -1224,7 +1224,7 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
     let empty_obs = log(dir.path(), "empty_obs.jsonl", &[r#"{}"#]);
     let zero_obs = log(dir.path(), "zero_obs.jsonl", &[r#"{"x": 0}"#]);
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = conform_json(mix_spec, &empty_obs, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert!(
@@ -1352,7 +1352,8 @@ TypeOK == y \in {0, 1}
     let advance = log(dir.path(), "advance.jsonl", &[r#"{"y":0}"#, r#"{"y":1}"#]);
     let repeat = log(dir.path(), "repeat.jsonl", &[r#"{"y":0}"#, r#"{"y":0}"#]);
     let wrong = log(dir.path(), "wrong.jsonl", &[r#"{"y":0}"#, r#"{"y":2}"#]);
-    for backend in [harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let run = |path: &Path, flags: &[&str]| {
             let (code, v) = conform_json(
                 model,
@@ -1415,7 +1416,7 @@ TypeOK == y \in {0, 1}
 fn frontier_limit_stops_without_a_partial_answer() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let (code, v) = conform_json(
             VIEW_INIT,
             &partial,
@@ -1441,7 +1442,7 @@ fn compiled_matching_checks_action_properties_and_nested_states() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
     for (model, frontier) in [(MERGE, 2), (KVS, 1)] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
             assert_eq!(code, Some(0), "{backend}: {v}");
             assert_eq!(v["exit_code"], 0);
@@ -1458,7 +1459,7 @@ fn explicit_compilers_stop_on_property_errors_and_unsupported_effects() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
     for model in [TEMPORAL, INIT_ERROR, RUNTIME_REGISTERS] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
             assert_eq!(code, Some(1), "{backend}: {v}");
             assert_eq!(v["verdict"], "error");
@@ -1500,7 +1501,8 @@ fn a_false_assumption_stops_before_matching_or_selecting_an_engine() {
     std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
     let model = [spec.to_str().unwrap(), cfg.to_str().unwrap()];
     let initial = log(dir.path(), "initial.jsonl", &[r#"{"x":0}"#]);
-    for backend in [harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = conform_json(model, &initial, &["--cpu-backend", backend]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["verdict"], "error");
@@ -1509,7 +1511,10 @@ fn a_false_assumption_stops_before_matching_or_selecting_an_engine() {
     }
 }
 
-const CPU_SELECTIONS: [&str; 4] = [harness::AUTO_COLD, "interp", "jit", "rustc"];
+const CPU_SELECTIONS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[harness::AUTO_COLD, "interp", "jit", "rustc"],
+    fast: &[harness::AUTO_COLD, "interp", "jit"],
+};
 
 fn case(
     dir: &Path,
@@ -1651,7 +1656,7 @@ Next == v' = 1 - v
 Inv == {SET_ORDER_GUARD}"
     );
     let config = "CONSTANT m = m\nINVARIANT Inv";
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = case(dir.path(), &body, config, &[r#"{"v":1}"#], &[], backend);
         assert_stop(code, &report, "generation");
         assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -1703,7 +1708,7 @@ NoReturn == v' /= 0"
         ("Safe", "ACTION_CONSTRAINT NoReturn", &lines[..]),
     ] {
         let config = format!("CONSTANT m = m\nPROPERTY {property}\n{constraint}");
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
             assert_stop(code, &report, "generation");
             assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -1768,7 +1773,7 @@ Next == v' = 1 - v";
             } else {
                 (format!("{base} /\\ ({guard})"), config.to_owned())
             };
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
                 assert_stop(code, &report, "generation");
                 assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -1782,7 +1787,7 @@ Next == v' = 1 - v";
 #[test]
 fn an_unassigned_successor_is_not_an_encoding_overflow() {
     let dir = tempfile::tempdir().unwrap();
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = case(
             dir.path(),
             r"VARIABLES x, y
@@ -1960,7 +1965,7 @@ Next == \E p \in {1, 2}: Step(p)";
     let stuck_flags = ["--no-stutter"];
 
     let mut reports = Vec::new();
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let ring = run(ring, &ring_lines, &ring_flags, backend);
         let xs: Vec<&Value> = ring["nearest"]
             .as_array()
@@ -2058,7 +2063,7 @@ fn an_action_on_the_first_line_is_not_held_against_init() {
     let dir = tempfile::tempdir().unwrap();
     let model = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1";
     let mut reports = Vec::new();
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let (code, v) = case(
             dir.path(),
             model,

@@ -749,7 +749,7 @@ fn packet_deadlock(name: &str, counts: (u64, u64, u64), trace: &[serde_json::Val
 
     let dir = tempfile::tempdir().unwrap();
     let spec = Path::new("tests/specs").join(format!("{name}.tla"));
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         for mut args in modes(dir.path(), backend) {
             if !args.is_empty() && matches!(backend, "interp" | AUTO_COLD) {
                 continue;

@@ -2099,7 +2099,7 @@ fn a_register_write_does_not_reclassify_the_failing_expansion() {
         assert_eq!(trace[0]["vars"]["x"], 0, "{backend}: {v}");
         assert_eq!(trace[1]["vars"]["x"], 1, "{backend}: {v}");
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(backend);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
@@ -2444,7 +2444,7 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     .expect("write BadCounts.tla");
     std::fs::write(&bad_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
         .expect("write BadCounts.cfg");
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let (out, v) = run_check(backend, "1", &bad_tla, &bad_cfg);
         assert_eq!(out.status.code(), Some(1), "BadCounts {backend}: {v}");
         assert_eq!(v["result"], "stopped", "BadCounts {backend}: {v}");
@@ -2474,7 +2474,7 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     .expect("write IntervalCounts.tla");
     std::fs::write(&iv_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
         .expect("write IntervalCounts.cfg");
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let (out, v) = run_check(backend, "1", &iv_tla, &iv_cfg);
         assert_eq!(out.status.code(), Some(1), "IntervalCounts {backend}: {v}");
         assert_eq!(v["result"], "stopped", "IntervalCounts {backend}: {v}");
@@ -2500,7 +2500,7 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     .expect("write TwoWorkersCounts.tla");
     std::fs::write(&two_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
         .expect("write TwoWorkersCounts.cfg");
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let (out, v) = run_check(backend, "2", &two_tla, &two_cfg);
         assert_eq!(
             out.status.code(),
@@ -3938,7 +3938,7 @@ fn the_config_record_is_the_runs() {
 /// (TLC 2026.11.28)
 #[test]
 fn tlcfp_is_tlcs_under_the_runs_polynomial() {
-    for backend in ["jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "interp"]) {
         let (code, text) = one_worker(backend, "TlcfpValues", &["-fp", "3"]);
         assert_eq!(code, Some(0), "{backend} -fp 3: {text}");
         assert!(
@@ -3978,7 +3978,7 @@ fn the_assumes_replay_reads_the_runs_seed() {
 /// search cannot show that yet, so the check stops with no answer
 #[test]
 fn continue_refuses_a_postcondition_that_does_not_hold() {
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let args = [
             "-workers",
             "1",
@@ -4002,7 +4002,7 @@ fn continue_refuses_a_postcondition_that_does_not_hold() {
 /// The record an ASSUME put in the register contributes no function entries
 #[test]
 fn possible_reports_an_empty_count_after_an_assume_sets_a_record() {
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let (code, text) = one_worker(backend, "ReservedCounts", &[]);
         assert_eq!(code, Some(10), "{backend}: {text}");
         assert!(
@@ -4278,7 +4278,10 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
 /// print part of a trace as a whole one
 #[test]
 fn view_printing_refuses_a_state_whose_view_fails() {
-    for backend in [None, Some("rustc")] {
+    for backend in [None, Some("rustc")]
+        .into_iter()
+        .filter(|b| *b != Some("rustc") || crate::harness::test_rustc_enabled())
+    {
         let spec = format!("{DIR}/BadView");
         let args = ["-workers", "1", "-view", spec.as_str()];
         let out = match backend {
@@ -4646,7 +4649,7 @@ fn startup_writes_survive_the_first_user_file_print() {
         (&["user.json", "./user.json"][..], "2\n]", "2\n]"),
         (&["user.json", "out.log"][..], "[1]", "2\n"),
     ] {
-        for backend in ["auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
             let work = workdir(&["LogOverwrite.tla", "LogOverwrite.cfg"]);
             let model = work.path().join("user.json");
             if logs.len() > 1 {
@@ -4725,7 +4728,7 @@ Next == UNCHANGED x
             seed();
             verify(tlc_from(&cp, dir, &dir.join("meta"), &args));
         }
-        for backend in ["auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
             seed();
             let refused = tlc_on(backend, dir, &[&["-dfid", "1"][..], &args].concat());
             assert_tool_decline(&refused, "DFID needs a depth of at least two states");
@@ -6874,7 +6877,7 @@ Step == ~(x = 2 /\ x' = 3)
         )
         .expect("the cfg");
         let args = ["-tool", "-coverage", "1", "-config", cfg, "Prune"];
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let ours = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(args)
@@ -7026,7 +7029,7 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
     // generated)
     let spec = repo().join("crates/interp/tests/specs/PlainOr");
     let spec = spec.to_str().expect("a UTF-8 path");
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         for (flags, generated) in [(&[][..], 2), (&["-nowarning"][..], 3)] {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
@@ -7383,7 +7386,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
             ok,
         ),
     ] {
-        for backend in ["auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
             let out = tlc_on(
                 backend,
                 &repo(),
@@ -7440,7 +7443,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     )
     .unwrap();
     std::fs::write(dir.path().join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let out = tlc_on(
             backend,
             dir.path(),
@@ -7557,7 +7560,7 @@ fn one_worker(backend: &str, spec: &str, args: &[&str]) -> (Option<i32>, String)
 /// TLC draws 731 from 0..1000 under -seed 1 before it evaluates Init
 #[test]
 fn startup_draw_under_a_given_seed_matches_java() {
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let (code, text) = one_worker(backend, "SeedVerdict", &["-seed", "1", "-fp", "0"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
@@ -8325,7 +8328,7 @@ fn agree_dir(c: &Agree) -> tempfile::TempDir {
 #[test]
 fn answers_where_it_once_differed_as_tlc_does() {
     for c in AGREE {
-        for backend in c.backends {
+        for backend in crate::harness::active_backends(c.backends) {
             let work = agree_dir(c);
             let args = [&["-workers", "1"][..], c.args].concat();
             let out = tlc_on(backend, work.path(), &args);
@@ -8439,7 +8442,7 @@ const WALK_READS: [WalkRead; 2] = [
 #[test]
 fn a_simulation_s_walk_counts_are_not_tlcs() {
     for c in &WALK_READS {
-        for backend in ["auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
             let work = workdir(c.files);
             let args = [&["-workers", "1"][..], c.args].concat();
             let out = tlc_on(backend, work.path(), &args);
@@ -8927,7 +8930,7 @@ fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl F
     if args.contains(&"-simulate") {
         runtime_walk(dir.path(), &args, verify);
     } else {
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             verify(tlc_on(backend, dir.path(), &args));
         }
     }
@@ -9058,7 +9061,7 @@ Inv == x = 410
         assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
         assert!(stdout(&out).contains("\n410\n"));
     }
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let out = tlc_on(backend, dir.path(), &args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
@@ -9240,7 +9243,7 @@ fn startup_instance_copies_draw_at_their_declaration() {
         if let Some(cp) = tlc_with_community_modules() {
             verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args));
         }
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             verify(tlc_on(backend, dir.path(), &args));
         }
     }
@@ -9263,7 +9266,7 @@ fn startup_mixed_set_is_not_a_seeded_choice() {
             stdout(&out)
         );
     }
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let out = tlc_on(backend, dir.path(), &args);
         assert_eq!(out.status.code(), Some(1), "{backend}: {}", stdout(&out));
     }

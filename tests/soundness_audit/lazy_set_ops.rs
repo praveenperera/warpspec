@@ -4,7 +4,10 @@
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{check, modes, write_spec};
 
-const ALL_BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 fn assert_clean_refusal(code: Option<i32>, v: &serde_json::Value, at: &str) {
     assert_eq!(code, Some(1), "{at}");

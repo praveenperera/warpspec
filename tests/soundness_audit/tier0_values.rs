@@ -466,7 +466,7 @@ fn choose_over_nat_and_int_sets_matches_tlc() {
         "---- MODULE NatIntChoose ----\nEXTENDS Integers\nVARIABLE x\nInit == x = TRUE\nNext == UNCHANGED x\nInv == \\A i \\in CHOOSE j \\in {{Nat}, {Int}} : \\E k \\in j : -1 \\in k : -4 \\in i\n====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(0), "NatIntChoose on {b}: {v}");
         assert_eq!(
@@ -529,7 +529,7 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
         ),
         ring_config,
     );
-    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, v) = crate::support::check(&ring_spec, &ring_cfg, b, &[]);
         assert_eq!(code, Some(0), "LazyUnionRingBuffer on {b}: {v}");
         assert_eq!(
@@ -620,7 +620,7 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
             ),
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
             if !compiles && forces_compiled(b) {
                 assert_compiled_declined(&format!("{name} on {b}"), code, &v, Decline::InfiniteSet);
@@ -665,7 +665,7 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
             let (code, v) = crate::support::check(&if_spec, &if_cfg, b, &[]);
             assert_eq!(code, Some(75), "{name} on {b}: {v}");
         }
-        for b in ["jit", "rustc"] {
+        for b in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = crate::support::check(&if_spec, &if_cfg, b, &[]);
             assert_eq!(code, Some(1), "{name} on {b}: {v}");
             assert_eq!(v["error"]["kind"], "generation", "{name} on {b}: {v}");

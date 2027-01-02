@@ -11,7 +11,10 @@ use std::{
 };
 use warpspec_interp::{AliasedTrace, DisplayKind, DisplayRow, ShownState, Stop};
 
-const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 fn check(dir: &Path, backend: &str, extra: &[&str]) -> Output {
     let mut cmd = warpspec(&["check", "M.tla", "--cpu", "--cpu-backend", backend]);

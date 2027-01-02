@@ -179,7 +179,7 @@ fn continued_reports_match_the_schema() {
     assert_eq!(again["cache"]["hit"], true, "{again}");
     assert_eq!(again["violations"], continued["violations"]);
     assert_eq!(grid_check(&[])["cache"]["key"], warm["cache"]["key"]);
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let run = |spec, exit, result| {
             check(
                 &v,

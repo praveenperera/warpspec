@@ -13,7 +13,10 @@ use harness::{AUTO_COLD, counts, json, run, target, warpspec};
 
 /// The compiled backends run the 128-bit table; a cold check runs tier 0 too, which compares
 /// whole states, so its answer must not move either
-const BACKENDS: &[&str] = &["jit", "rustc", AUTO_COLD];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", AUTO_COLD],
+    fast: &["jit", AUTO_COLD],
+};
 
 /// What must not move between the 64-bit and the 128-bit check
 fn answer(v: &Value) -> Vec<Value> {

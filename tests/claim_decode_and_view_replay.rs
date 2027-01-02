@@ -21,7 +21,10 @@ use warpspec_host::{HostExit, Registers, SeenStates};
 
 /// `auto` skips tier 0 here, so it answers with a compiled backend; [`AUTO_COLD`] starts with
 /// the interpreter
-const BACKENDS: [&str; 5] = ["interp", AUTO_COLD, "auto", "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "auto", "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "auto", "jit"],
+};
 
 /// The state `x`, `y`
 type State = (i64, i64);

@@ -52,7 +52,7 @@ impl Answer<'_> {
         for backend in ["interp", AUTO_COLD] {
             self.assert_on(backend);
         }
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let dir = module(self.body, self.cfg);
             let at = |name: &str| dir.path().join(name);
             let (code, v) = check(&at("M.tla"), &at("M.cfg"), backend, &[]);
@@ -298,7 +298,7 @@ fn no_boolean((property, at): (Property<'_>, &str)) {
             for backend in ["interp", AUTO_COLD] {
                 answer.assert_on(backend);
             }
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let dir = module(answer.body, answer.cfg);
                 let at = |file: &str| dir.path().join(file);
                 let (code, v) = check(&at("M.tla"), &at("M.cfg"), backend, &[]);
@@ -434,7 +434,7 @@ B == CSVWrite("%s", <<2>>, "F.csv")
 ASSUME C
 Init == x = 0
 Next == x' = x"#;
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let dir = module(body, "CONSTANT C <- B\n");
         let (code, text) = tlc(dir.path(), backend, &["M"]);
         assert_eq!(code, Some(0), "{backend}: {text}");

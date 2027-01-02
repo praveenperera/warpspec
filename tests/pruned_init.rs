@@ -116,7 +116,7 @@ fn compare(
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
     assert_eq!(warm["exit_code"], exit, "{warm}");
     assert_eq!(warm["error"], reference["error"], "{warm}");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // the wrapped-error cases insert 8,281 distinct roots before raising
         let compact = &["--compact", "32768"];
         match key {
@@ -163,7 +163,7 @@ Inv == x < 4
     )
     .unwrap();
     compare(&spec, &cfg, Key::State, 0, Some((12, 5, 1)), None, &[]);
-    for backend in ["interp", "jit", "rustc", "auto"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
         let cache = harness::cache_dir();
         for flags in [&["--dfid", "3"][..], &["--continue"], &["--no-deadlock"]] {
             let r = check(&spec, &cfg, &cache, backend, flags);
@@ -247,7 +247,9 @@ Inv == PrintT(30+x) /\ x # 1
         ),
         (&["--continue"], "10 20 30 11 21 31 12 22 32 13 23 33 20 22"),
     ] {
-        for backend in ["interp", "jit", "rustc", "auto", harness::AUTO_COLD] {
+        for backend in
+            crate::harness::active_backends(&["interp", "jit", "rustc", "auto", harness::AUTO_COLD])
+        {
             let r = check(&spec, &cfg, dir.path(), backend, flags);
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(r["exit_code"], 1, "{r}");
@@ -276,7 +278,7 @@ fn unrepresentable_initial_depth_uses_the_interpreter() {
         ("0..3", &["--dfid", "3"], 4, 1),
     ] {
         std::fs::write(&spec, format!("---- MODULE Empty ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {domain}\nNext == x' = 0\nKeep == x < 0\n====\n")).unwrap();
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let r = check(&spec, &cfg, &harness::cache_dir(), backend, flags);
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(r["exit_code"], 1, "{r}");
@@ -503,7 +505,7 @@ Next == x' = x",
         }
         verify(&warm_auto(&spec, &cfg, &cache));
         verify(&check(&spec, &cfg, &cache, "auto", &[]));
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let images = if backend == "rustc" {
                 harness::cache_dir()
             } else {
@@ -556,7 +558,13 @@ Inv == x < 5
         )
         .unwrap();
         for flags in [&[][..], &["--continue"], &["--dfid", "3"]] {
-            for backend in ["interp", harness::AUTO_COLD, "auto", "jit", "rustc"] {
+            for backend in crate::harness::active_backends(&[
+                "interp",
+                harness::AUTO_COLD,
+                "auto",
+                "jit",
+                "rustc",
+            ]) {
                 let r = check(&spec, &cfg, dir.path(), backend, flags);
                 for field in ["stats", "compiled_bfs", "stopped_bfs", "violation"] {
                     assert!(r[field].is_null(), "{r}");
@@ -663,7 +671,7 @@ V == <<x, y, {operand}>>
                 assert_eq!(trace[1]["vars"], json!({"x":4, "y":1}));
             }
         }
-        for backend in ["jit", "rustc", "auto"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
             for args in [&[][..], &flags] {
                 let r = check(&spec, &cfg, &cache, backend, args);
                 let engine = if backend == "auto" { "jit" } else { backend };

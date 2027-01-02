@@ -26,11 +26,14 @@ const CFG_SPEC: &str = "tests/specs/AliasCfg.tla";
 const BACKENDS: [&str; 4] = ["interp", harness::AUTO_COLD, "jit", "rustc"];
 
 /// The counterexample from each CPU backend
-fn answers(spec: &str, cfg: &str) -> [(&'static str, std::process::Output); 4] {
-    BACKENDS.map(|backend| {
-        let args = ["check", spec, cfg, "--cpu", "--cpu-backend", backend];
-        (backend, check(&args))
-    })
+fn answers(spec: &str, cfg: &str) -> Vec<(&'static str, std::process::Output)> {
+    harness::active_backends(&BACKENDS)
+        .into_iter()
+        .map(|backend| {
+            let args = ["check", spec, cfg, "--cpu", "--cpu-backend", backend];
+            (backend, check(&args))
+        })
+        .collect()
 }
 
 /// The counterexample a TLC log prints, without TLC's location suffix on action names
@@ -98,7 +101,9 @@ fn aliased_traces_match_tlc_on_every_cpu_backend() {
         ("Enabled", "alias_trace_enabled-w1.log"),
     ] {
         let want = tlc(log);
-        for backend in ["interp", harness::AUTO_COLD, "jit", "rustc"] {
+        for backend in
+            crate::harness::active_backends(&["interp", harness::AUTO_COLD, "jit", "rustc"])
+        {
             let out = check(&[
                 "check",
                 SPEC,
@@ -248,7 +253,9 @@ fn simulated_traces_are_aliased() {
         let cfg = shapes(alias);
         let want = states(&tlc(&format!("alias_shapes_{log}-w1.log")));
         assert_eq!(want.len(), 3, "{want:?}");
-        for backend in ["interp", harness::AUTO_COLD, "jit", "rustc"] {
+        for backend in
+            crate::harness::active_backends(&["interp", harness::AUTO_COLD, "jit", "rustc"])
+        {
             let args = [
                 "check",
                 SHAPES,
@@ -520,7 +527,8 @@ Frame == LET cells == {SVGElem("g", ("z" :> ToString(i) @@ "a" :> ToString(x)), 
         "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Frame\n",
     )
     .unwrap();
-    for backend in [harness::AUTO_COLD, "jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&[harness::AUTO_COLD, "jit", "rustc", "interp"])
+    {
         let run = dir.path().join(backend);
         std::fs::create_dir(&run).unwrap();
         let mut cmd = warpspec(&[
@@ -590,7 +598,8 @@ Al == [x |-> x, p |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
     )
     .unwrap();
-    for backend in [harness::AUTO_COLD, "jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&[harness::AUTO_COLD, "jit", "rustc", "interp"])
+    {
         let out = warpspec(&[
             "check",
             "Ord.tla",

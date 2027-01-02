@@ -661,7 +661,7 @@ fn check_set_size(
     let dir = tempfile::tempdir().unwrap();
     let (spec, _) = write_spec(dir.path(), name, tla, cfg);
     let cache = dir.path().join(format!("cache-{name}"));
-    for backend in ["interp", "auto", "jit", "auto", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "auto", "rustc"]) {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
             .arg(&spec)
@@ -749,7 +749,7 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
                Listed == Cardinality(S \\cup B) > 0 /\\ UNCHANGED <<S, n>>\n\
                Next == Grow \\/ Listed\n====\n";
     let (spec, cfg) = write_spec(dir.path(), "Interned", tla, "INIT Init\nNEXT Next\n");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = check(
             &spec,
             &cfg,

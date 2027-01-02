@@ -352,7 +352,7 @@ fn declined_then_answered_with(
         let v = json(&out);
         (out, v)
     };
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (out, v) = check(backend);
         assert_stopped(&format!("{args:?} {backend}"), &out, &v, why);
         assert_eq!(v["prints"], serde_json::json!([]), "{backend}: {v}");
@@ -422,7 +422,7 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
         short.to_str().expect("utf-8"),
         long.to_str().expect("utf-8"),
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             // --auto-ram spills into the temporary directory
             let dir = spill_dir(&format!("symwrap-spill-{backend}-{threads}"));
@@ -572,7 +572,7 @@ fn a_printing_model_is_never_spilled_out_of_order() {
 #[test]
 fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
     // `--auto-ram` configures the compiled CPU search's budget (never silently bypassed by tier 0)
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "specs/regress/ViewHistory.tla",
@@ -645,7 +645,7 @@ Inv == x < 500
     )
     .unwrap();
     let spill = dir.path().join("spill");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             spec.to_str().unwrap(),
@@ -715,7 +715,7 @@ fn a_register_writers_successor_is_checked_as_next_generates_it() {
 fn inits_later_error_stops_the_check() {
     // Init's x = 0 passes Inv, then its second branch divides by zero, where TLC stops (exit
     // 75): a compiled search keeps the states Init made and must not expand Next from them
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let spec = "tests/specs/tlc/InitFaultPasses.tla";
         let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
         let v = json(&out);
@@ -728,7 +728,7 @@ fn inits_later_error_stops_the_check() {
 #[test]
 fn symmetry_keeps_inits_first_state_of_an_orbit_on_any_thread_count() {
     // Init lists x = a first in each orbit, and only x = b has a second successor
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "8"] {
             for table in [&[][..], &["--slots", "4096"][..]] {
                 let mut args = vec![
@@ -758,7 +758,7 @@ fn a_full_level_table_checks_only_new_successors() {
     // copy of Init's state that breaks Inv, and a visited state stands for it, so the copy takes
     // no room and is never checked
     let dir = spill_dir("symfan-spill");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for slots in ["64", "1"] {
             let out = run(&[
                 "check",
@@ -792,7 +792,7 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
     // depth 1 breaks Second first and then reaches more states than its table holds, the last a
     // SYMMETRY copy of one far back that breaks First; TLC drops the copy and reports Second
     let dir = spill_dir("withheldcopy-spill");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             let out = run(&[
                 "check",
@@ -836,8 +836,10 @@ fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
     // two slots hold fewer states than the three the spec has. A search that checks a step
     // PROPERTY is not bounded by --slots on any CPU backend, nor on tier 0, and one that
     // checks only an invariant is
-    let backends = ["auto", "jit", "rustc", "interp"].map(Some);
-    for backend in backends.into_iter().chain([None]) {
+    let backends = harness::active_backends(&["auto", "jit", "rustc", "interp"])
+        .into_iter()
+        .map(Some);
+    for backend in backends.chain([None]) {
         let label = backend.unwrap_or("tier0");
         let check = |cfg: &str| {
             let mut args = vec![
@@ -1475,7 +1477,7 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runne
     let dump = dir.path().join("states.dump");
     let (spec, dump_arg) = (spec.to_str().expect("utf-8"), dump.to_str().expect("utf-8"));
     let mut got = Vec::new();
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let check = ["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
         // the model and its code are cached first, so the limited run writes only the dump
         let warm = run(&[&check[..], &["--build-only"]].concat());
@@ -1887,7 +1889,7 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     };
     // TLC 2026.11.28, one worker: 131072 generated, 131072 distinct, depth 18
     let tlc = (131_072, 131_072, 18);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // TLC accepts this spec; with no Cardinality bound the set holds 16 members, so the
         // 17th must stop the run rather than vanish from the state
         for extra in [&[][..], &["--no-auto-widen"]] {
@@ -1921,7 +1923,7 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
 fn a_set_members_unbounded_field_never_wraps() {
     let (spec, cfg, result, want) = regress_verdict("SparseNatFieldOverflow");
     assert_eq!(result, "success");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for extra in [
             &[][..],
             &["--no-auto-widen"],
@@ -1950,7 +1952,7 @@ fn a_set_members_unbounded_field_never_wraps() {
 /// (specs/regress/SparseStoreWide.tla)
 #[test]
 fn sparse_store_of_a_wider_union_matches_tlc() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (spec, cfg, result, want) = regress_verdict("SparseStoreWide");
         let check = |spec: &str, cfg: &str| {
             let out = run(&[
@@ -1995,7 +1997,7 @@ fn sparse_fixtures_stay_sparse_and_match_tlc() {
     const MODULES: &[&str] = &["SparseGuardedCup", "SparseNatField", "SparseStoreWide"];
     for name in MODULES {
         let (spec, cfg, result, want) = regress_verdict(name);
-        for backend in ["auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 &spec,
@@ -2065,7 +2067,7 @@ fn sparse_set_past_its_constraint_room_is_checked_then_pruned() {
         let v = json(&out);
         (out.status.code(), v)
     };
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // TLC: no error, 2 states generated, 1 distinct
         let (code, v) = check("tests/specs/SparseConstraintJump.cfg", backend);
         assert_eq!(code, Some(0), "{backend}: {v}");
@@ -2082,7 +2084,7 @@ fn sparse_set_past_its_constraint_room_is_checked_then_pruned() {
 /// whichever backend decodes them
 #[test]
 fn sparse_trace_decodes_alike_on_every_cpu_backend() {
-    let traces: Vec<Value> = ["interp", "jit", "rustc", "auto"]
+    let traces: Vec<Value> = harness::active_backends(&["interp", "jit", "rustc", "auto"])
         .into_iter()
         .map(|backend| {
             let out = run(&[
@@ -2255,7 +2257,10 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
 mod StatelessSpec {
     use super::*;
 
-    const BACKENDS: &[&str] = &["auto", AUTO_COLD, "jit", "rustc", "interp"];
+    const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+        all: &["auto", AUTO_COLD, "jit", "rustc", "interp"],
+        fast: &["auto", AUTO_COLD, "jit", "interp"],
+    };
     type Totals = (u64, u64, u64);
     type Expected = (i32, &'static str, Option<&'static str>, Option<Totals>);
     const ZERO: Option<Totals> = Some((0, 0, 0));
@@ -2320,7 +2325,7 @@ mod StatelessSpec {
         ] {
             let spec = format!("specs/regress/{module}.tla");
             let cfg_path = format!("specs/regress/{cfg}.cfg");
-            for &backend in BACKENDS {
+            for backend in BACKENDS {
                 let v = check(&spec, &cfg_path, backend, expected);
                 assert!(v["violation"].is_null(), "{cfg} {backend}: {v}");
                 assert_eq!(v["prints"], serde_json::json!([]), "{cfg} {backend}: {v}");
@@ -2377,7 +2382,7 @@ RuntimeStep == (TLCGet("level") >= 0)'
         ] {
             std::fs::write(&spec, format!("{body}ASSUME {assume}\n====\n")).unwrap();
             std::fs::write(&conf, format!("{cfg}\n")).unwrap();
-            for &backend in BACKENDS {
+            for backend in BACKENDS {
                 let v = check(
                     spec.to_str().unwrap(),
                     conf.to_str().unwrap(),
@@ -2480,7 +2485,7 @@ ASSUME PrintT("assume")
         let conf = spec.with_extension("cfg");
         std::fs::write(&spec, POST).unwrap();
         std::fs::write(&conf, cfg).unwrap();
-        for &backend in BACKENDS {
+        for backend in BACKENDS {
             let v = check_mode(
                 spec.to_str().unwrap(),
                 conf.to_str().unwrap(),
@@ -4175,7 +4180,11 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     let interpreted = &interpreted;
     let checks: Vec<_> = cases
         .iter()
-        .flat_map(|c| [AUTO_COLD, "jit", "rustc"].map(move |b| (c, b)))
+        .flat_map(|c| {
+            harness::active_backends(&[AUTO_COLD, "jit", "rustc"])
+                .into_iter()
+                .map(move |b| (c, b))
+        })
         .flat_map(|(c, b)| {
             let modes: &[&str] = if stored.contains(&c.cfg) && b != AUTO_COLD {
                 &["exact", "compact", "spill"]
@@ -4624,7 +4633,7 @@ fn wide_inits_and_runtime_permutations_match_tlc() {
 /// The backends that check a VIEW on this machine: each CPU backend, single-threaded so the
 /// state kept for each view is the first in Next's order, and Metal where it is built
 fn view_backends() -> Vec<(&'static str, Vec<&'static str>)> {
-    let mut b: Vec<(&str, Vec<&str>)> = ["jit", "rustc"]
+    let mut b: Vec<(&str, Vec<&str>)> = harness::active_backends(&["jit", "rustc"])
         .into_iter()
         .map(|c| (c, vec!["--cpu", "--cpu-backend", c, "--threads", "1"]))
         .collect();
@@ -5066,7 +5075,7 @@ fn view_collapses_states_with_one_view() {
         }
     }
     // the compiled searches leave a view that fails on an initial state to the interpreter
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "specs/regress/ViewEvalError.tla",
@@ -7975,7 +7984,7 @@ fn symmetry_over_sparse_sets_and_wide_sequences_matches_tlc() {
         ("specs/regress/SymWideSeq.tla", (4, 5, 3)),
         ("specs/regress/SymWideSplit.tla", (24, 27, 17)),
     ] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let o = run(&[
                 "check",
                 spec,
@@ -8713,7 +8722,7 @@ mod continue_search {
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
 
         // TLC -continue: 6 states generated, 5 distinct, depth 5, Inv failing at x = 1 alone
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for storage in [&[][..], &["--compact", "1024"]] {
                 let out = run(&[
                     &["check", "specs/regress/GuardedEnumCounter.tla"][..],
@@ -9363,7 +9372,7 @@ fn interned_action_exists_follows_tlc() {
 /// variable's universe (`SparseBitsetTransientUnion`)
 #[test]
 fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         // Non-set first bound (arena int or tuple) before an empty bound -> exit 75
         for cfg in [
             "tests/specs/InternActionBadDom.cfg",
@@ -10407,7 +10416,7 @@ fn a_guard_reading_a_value_past_its_variables_cap_follows_tlc() {
 /// under that cap: stored into a variable that holds more, it is kept, as TLC keeps it
 #[test]
 fn an_append_stored_past_its_operands_cap_keeps_the_successor() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "tests/specs/PrunedAppendWide.tla",
@@ -11206,7 +11215,7 @@ ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
             ),
         )
         .unwrap();
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 spec.to_str().unwrap(),
@@ -11268,7 +11277,7 @@ Next == S!Sort /\ S!Absent /\ UNCHANGED x",
         std::fs::write(dir.path().join("Sub.tla"), helper).unwrap();
         std::fs::write(&path, spec).unwrap();
         std::fs::write(path.with_extension("cfg"), "INIT Init NEXT Next").unwrap();
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 path.to_str().unwrap(),
@@ -11363,7 +11372,7 @@ fn an_unprintable_assumption_cannot_pass_silently() {
             ),
         )
         .unwrap();
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 spec.to_str().unwrap(),
@@ -11443,7 +11452,7 @@ fn startup_and_runtime_writes_share_one_interpreter_run() {
     );
     write("Effects.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     let spec = dir.path().join("Effects.tla");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = warpspec(&[
             "check",
             spec.to_str().unwrap(),
@@ -11810,7 +11819,7 @@ fn dump_dot_labels_each_call_as_tlc_does_on_every_cpu_backend() {
     assert_eq!(tlc.edges.len(), 17);
 
     let dir = tempfile::tempdir().expect("temp dir");
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         // the compiled pipeline takes no assignment inside Done's `\A`, so the compiled
         // backends check the same model with the assignment outside it
         let spec = match backend {
@@ -12721,7 +12730,7 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         let spec = format!("specs/regress/{name}.tla");
         let cfg = format!("specs/regress/{name}.cfg");
         let mut seen: Vec<(&str, Value)> = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut args = vec![
                 "check",
                 &spec,
@@ -12933,7 +12942,7 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
     {
         let cfg = format!("tests/specs/{cfg}.cfg");
         let mut seen: Vec<(&str, Value)> = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut args = vec![
                 "check",
                 "tests/specs/MultiOverflow.tla",
@@ -13281,7 +13290,7 @@ fn cpu_backends_agree_on_liveness() {
     let mut lassos = 0;
     for (spec, cfg, flags, result, code) in &cases {
         let mut seen: Vec<(&str, Value)> = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut args = vec![
                 "check",
                 spec,
@@ -13858,7 +13867,7 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
             ("Ok", "ok", 0, (9, 13, 5)),
         ] {
             let cfg = spec.replace(".tla", &format!("{cfg}.cfg"));
-            let mut backends: Vec<(&str, Vec<&str>)> = ["jit", "rustc"]
+            let mut backends: Vec<(&str, Vec<&str>)> = harness::active_backends(&["jit", "rustc"])
                 .into_iter()
                 .map(|b| (b, vec!["--cpu", "--cpu-backend", b, "--threads", "2"]))
                 .collect();
@@ -13914,7 +13923,7 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
         ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", &tla, &cfg, "--int-bits", "32", "--cpu", "--json"];
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
@@ -13957,7 +13966,7 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     let cfg = spec.replace(".tla", "Ok.cfg");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("utf-8");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for mode in [
             &["--compact", "16", "--slots", "128"][..],
             &[
@@ -14013,7 +14022,7 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
@@ -14107,7 +14116,7 @@ fn a_checkpoint_master_saved_is_refused() {
             format!("tests/specs/{name}.tla"),
             format!("tests/specs/{name}.cfg"),
         );
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let copy = dir.join(format!("{name}-{backend}"));
             copy_checkpoint(&saved, &copy);
             let out = run(&[
@@ -14220,7 +14229,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/CheckpointV021");
     let spec = fixture.join("Wide17.tla");
     let spec = spec.to_str().expect("utf-8 path");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let copy = dir.join(format!("to-{backend}"));
         copy_checkpoint(&fixture.join("saved"), &copy);
         let out = warpspec(&[
@@ -14299,7 +14308,7 @@ fn auto_runs_every_mode_without_cargo() {
 /// -workers 1`) on both CPU backends, where the JIT once printed no trace at all
 #[test]
 fn a_pruned_sequence_of_maps_prints_in_its_trace() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "tests/specs/PrunedSeqMaps.tla",
@@ -14733,7 +14742,7 @@ mod runtime_builtins {
 
         // the register is read only after a conjunct no state passes, so the compiled search
         // never needs its order
-        for backend in [AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
             let (out, v) = check(
                 "RuntimeConstraintRead",
                 &["--cpu", "--cpu-backend", backend],
@@ -15314,7 +15323,7 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         assert_eq!(plain["result"], result, "{spec} {flags:?}: {plain}");
 
         let mut seen = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let dot = dir.path().join(format!("{backend}.dot"));
             let dot_arg = dot.to_str().expect("utf-8 path");
             // no --cpu: the flags take the check to the CPU themselves
@@ -15433,7 +15442,7 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
         );
         tlc.drop_rewritten_steps();
         let mut seen = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let dot = dir.path().join(format!("{name}-{backend}.dot"));
             let dot_arg = dot.to_str().expect("utf-8 path");
             let out = run(&[
@@ -16344,7 +16353,7 @@ fn check_simulate_seed_reproduces_fixed_seed_random_element() {
         assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
         assert_eq!(v["trace"][0]["tla"]["x"], "731", "{backend}: {v}");
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (out, v) = check(backend);
         let why = ("generation", "this walk requires the interpreter");
         assert_stopped(backend, &out, &v, why);
@@ -16392,7 +16401,7 @@ impl Decline {
 /// check `args` describes for `why`, before giving any part of an answer. `startup` is what
 /// the spec's constant definitions print first. The caller asserts TLC's answer on [`AUTO_COLD`]
 fn assert_compiled_declines(args: &[&str], why: Decline, startup: &[&str]) {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             &["check"][..],
             args,
@@ -16510,7 +16519,7 @@ Inv == Len(Pick) = 0 \\/ Pick[Len(Pick)].v # 3 \\/ Len(Pick) # 12
 ====
 ";
     let dir = tempfile::tempdir().expect("a temporary directory");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_text(
             dir.path(),
             "IfJoin",
@@ -16590,7 +16599,7 @@ Next == x < 2 /\\ x' = x + 1
             (0, "ok", (2, 3, 2), &[], &[]),
         ));
     }
-    for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "auto", "jit", "rustc"]) {
         for (name, tla, cfg, (exit, result, stats, xs, prints)) in &cases {
             let what = format!("{backend}: {cfg}");
             let (code, v) = check_text(dir.path(), name, tla, cfg, backend);
@@ -16602,7 +16611,7 @@ Next == x < 2 /\\ x' = x + 1
         }
     }
     // a random walk along the one behavior each cfg allows
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         for mode in ["--simulate", "--generate"] {
             for (name, _, cfg, (exit, result, _, xs, prints)) in &cases[..4] {
                 let what = format!("{backend} {mode}: {cfg}");

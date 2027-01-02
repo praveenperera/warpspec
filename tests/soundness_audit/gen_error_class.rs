@@ -22,7 +22,10 @@ use crate::support::{
     check_fixture_with, check_modes, tlc, write_spec,
 };
 
-const ALL_BACKENDS: [&str; 4] = [AUTO_COLD, "jit", "rustc", "interp"];
+const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[AUTO_COLD, "jit", "rustc", "interp"],
+    fast: &[AUTO_COLD, "jit", "interp"],
+};
 
 /// Every backend, the compiled searches asked for by name first, so a test checks that they
 /// decline before it checks an answer the report may not hold in full
@@ -273,7 +276,7 @@ pub(crate) fn assert_verdict_declined(
     answer: &Answer<'_>,
 ) {
     assert_verdict_past(what, tla, cfg, others, Verdict::Refused, want);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
             why.assert(&format!("{what} on {at}"), code, &v);
         }
@@ -882,7 +885,7 @@ fn except_bag_updates_keep_eager_domain() {
         bag_except,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, v) = check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(0), "BagExcept on {b}: {v}");
         assert_eq!(
@@ -1208,7 +1211,7 @@ Next == /\ UNCHANGED <<x, d>>
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\n";
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         for (at, (code, report)) in check_modes(tla, cfg, &[], backend) {
             assert_report(&at, code, report, &Tlc::Passed((2, 4, 1)));
         }
@@ -1273,7 +1276,7 @@ Inv == {inv}
         &spec,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = check(&tla, &cfg, backend, &[]);
         let at = format!("{backend} {guard} {inv}");
         let report = crate::support::assert_report(&at, code, report, expected);

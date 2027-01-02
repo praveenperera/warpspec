@@ -84,7 +84,7 @@ fn assert_tlc(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: T
         std::fs::write(dir.path().join(format!("{name}.tla")), text).expect("write a module");
     }
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let runs = match backend {
             "jit" | "rustc" => modes(dir.path(), backend).to_vec(),
             // tier 0 runs no compact or spilled search

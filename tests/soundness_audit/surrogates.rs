@@ -43,7 +43,7 @@ fn every_backend_refuses_a_lone_surrogate() {
                 assert!(m.contains("lone UTF-16 surrogate"), "{module}: {m}");
             }
         }
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = crate::support::check_fixture(module, backend);
             crate::evaluation_order::assert_declined(
                 module,

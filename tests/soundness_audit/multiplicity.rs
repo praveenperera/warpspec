@@ -371,7 +371,7 @@ Inv == x \\in {0, 1, 2}
 ",
         CFG,
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for args in [
             vec![],
             vec!["--dump-states".into(), arg(&dir.path().join("dump")).into()],
@@ -678,7 +678,7 @@ fn default_successor_overflow_keeps_the_module_exit_and_trace() {
         ("Pow63", &[0], "2^63"),
         ("Level", &[2147483646, 2147483647], "2147483647+1"),
     ] {
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 "tests/specs/tlc_ints/Overflow.tla",
@@ -1054,7 +1054,7 @@ fn check_fold_guard(name: &str, defs: &str, extra: &str, guard: FoldGuard, want:
     let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}\n");
     let (tla, cfg) = write_spec(dir.path(), name, &model, &config);
     let cache = ["--cache-dir", arg(dir.path())].map(String::from);
-    for backend in [AUTO_COLD, "jit", "auto", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "auto", "rustc", "interp"]) {
         let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
         let at = format!("{name} on {backend}");
         if forced(backend) && matches!(guard, FoldGuard::Uncertain) {
@@ -1218,7 +1218,7 @@ fn continued_searches_bound_the_evidence_for_one_parent() {
         let forks = WIDE.replace("1024", &width.to_string());
         let model = forking(name, &forks, &format!("x # {bad}")).replace("x' = 1", step);
         let (tla, cfg) = write_spec(dir.path(), name, &model, CFG);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut command = warpspec(&[
                 "check",
                 arg(&tla),
@@ -1295,14 +1295,14 @@ Next == x < 5 /\ s' = s \cup {{x + 4}} /\ {call}
         );
         if name == "LoopLocal" {
             gpu_lir(&tla, &cfg, name);
-            for backend in [AUTO_COLD, "jit", "rustc"] {
+            for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
                 let (code, v) = check(&tla, &cfg, backend);
                 Answer::new(0, (6, 6, 6)).assert(backend, code, &v);
                 assert_eq!(v["result"], "ok", "{backend}: {v}");
             }
         } else {
             // the first iteration can cache ok for subsequent action walks
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let (code, v) = check(&tla, &cfg, backend);
                 assert_eq!(code, Some(1), "{backend}: {v}");
                 assert_eq!(v["result"], "stopped", "{backend}: {v}");
@@ -1483,7 +1483,7 @@ Next == x = 0 /\ (\E i \in 1..(80000 + x) : x' = i % 3) /\ UNCHANGED f
     );
     let log = dir.path().join("observed.jsonl");
     std::fs::write(&log, "{\"x\":0}\n{\"x\":1}\n").unwrap();
-    for backend in ["jit", "rustc", "auto"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
         let mut child = warpspec(&[
             "conform",
             arg(&spec),
@@ -1654,7 +1654,7 @@ Next == x < 4 /\ P({predicate})
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
         gpu_lir(&tla, &cfg, name);
-        for backend in [AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&tla, &cfg, backend);
             Answer::new(0, counts).assert(&format!("{name} {backend}"), code, &v);
             if forced(backend) {
@@ -1689,7 +1689,7 @@ Next == x < 4 /\ P({predicate})
             &model,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check(&tla, &cfg, backend);
             assert_eq!(code, Some(1), "{name} {backend}: {v}");
             assert_eq!(v["result"], "stopped", "{v}");

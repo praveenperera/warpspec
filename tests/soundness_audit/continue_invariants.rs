@@ -766,7 +766,7 @@ Inv == x # 9
 ",
         "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
     );
-    for b in ["interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let check = |cap| {
             run(&[
                 "check",

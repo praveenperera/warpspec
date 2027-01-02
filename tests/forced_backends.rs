@@ -12,7 +12,10 @@ use std::path::Path;
 use harness::{SelectCpu, counts, json, stdout, warpspec};
 use serde_json::json;
 
-const ENGINES: [&str; 4] = ["auto", "interp", "jit", "rustc"];
+const ENGINES: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["auto", "interp", "jit", "rustc"],
+    fast: &["auto", "interp", "jit"],
+};
 
 /// What a compiled search lacks to answer the model
 #[derive(Clone, Copy, PartialEq, Eq)]

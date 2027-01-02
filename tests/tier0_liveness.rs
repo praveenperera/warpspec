@@ -299,7 +299,7 @@ fn liveness_under_symmetry_is_checked_over_every_state() {
 /// variable the action leaves unassigned, and so does every engine
 #[test]
 fn a_fairness_subscript_the_action_leaves_unassigned_is_an_error() {
-    for backend in ["interp", "jit", "rustc", "auto"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
         let flags = ["--json", "--cpu-backend", backend];
         let out = check("Partial", "PartialSubscript", &flags);
         let v = json(&out);

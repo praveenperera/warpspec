@@ -459,7 +459,7 @@ fn a_checkpoint_past_the_slots_stops_on_capacity() {
     )
     .expect("write the cfg");
     let spec = spec.to_str().expect("utf-8");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let saved = dir.path().join(backend);
         let saved = saved.to_str().expect("utf-8");
         let base = ["check", spec, "--cpu", "--json", "--cpu-backend", backend];
@@ -535,7 +535,9 @@ fn a_set_built_in_another_order_is_the_same_state() {
         let spec = spec.to_str().expect("utf-8");
         // a cold default check can be answered before any compiled search runs, which the
         // other `auto` always reaches
-        for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+        for backend in
+            crate::harness::active_backends(&["interp", AUTO_COLD, "auto", "jit", "rustc"])
+        {
             let out = run(&["check", spec, "--cpu", "--json", "--cpu-backend", backend]);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(exit), "{name} {backend}: {v}");

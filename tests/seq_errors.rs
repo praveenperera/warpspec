@@ -253,7 +253,7 @@ fn tail_of_empty_in_init_and_an_unreached_branch_match_tlc_on_each_backend() {
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("write cfg");
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = run(&[
                 "check",
                 tla.to_str().expect("utf-8 path"),

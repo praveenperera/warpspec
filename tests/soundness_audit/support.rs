@@ -7,11 +7,15 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, SelectCpu, counts, json, run, tier0};
+use crate::harness::{AUTO_COLD, BackendList, SelectCpu, counts, json, run, tier0};
 
-/// The CPU backends every audit case runs on: the JIT, the rustc runner, and the default
-/// backend on a cold check, which gives tier 0's verdict wherever tier 0 checks the spec
-pub const BACKENDS: [&str; 3] = ["jit", "rustc", AUTO_COLD];
+/// The CPU backends every audit case runs on: the JIT, the default backend on a cold check
+/// (which gives tier 0's verdict wherever tier 0 checks the spec), and the `rustc` runner
+/// when `WARPSPEC_TEST_RUSTC=1` is set
+pub const BACKENDS: BackendList = BackendList {
+    all: &["jit", "rustc", AUTO_COLD],
+    fast: &["jit", AUTO_COLD],
+};
 
 // keep a case and its test together so the CI shards can schedule each row independently
 macro_rules! case_tests {
@@ -125,6 +129,15 @@ impl Run {
         Run::Rustc,
         Run::AutoWarm,
     ];
+
+    /// The runs enabled for this process, omitting [`Run::Rustc`] unless `WARPSPEC_TEST_RUSTC=1`
+    pub fn active() -> Vec<Run> {
+        let include_rustc = crate::harness::test_rustc_enabled();
+        Self::ALL
+            .into_iter()
+            .filter(|r| !matches!(r, Run::Rustc) || include_rustc)
+            .collect()
+    }
 
     /// The backend and flags of this run, spilling under `spill`
     fn args(self, spill: &Path) -> Vec<String> {
@@ -441,7 +454,7 @@ fn visit_fixture_runs(
 ) {
     let spill = tempfile::tempdir().expect("a spill directory");
     let mut cache = RunCache::expecting(warm);
-    for run in Run::ALL {
+    for run in Run::active() {
         let mut args = run.args(&spill.path().join("spill"));
         args.extend(extra.iter().map(|s| s.to_string()));
         let (code, v) = report_of(cache.select(&mut fixture_command(module, &args), run));
@@ -466,7 +479,7 @@ pub fn check_every_run(
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
     let spill = dir.path().join("spill");
     let mut cache = RunCache::new();
-    Run::ALL
+    Run::active()
         .into_iter()
         .map(|r| {
             let mut args: Vec<String> = ["check", arg(&spec), arg(&conf), "--cpu", "--json"]

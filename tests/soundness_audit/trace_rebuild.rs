@@ -1156,7 +1156,7 @@ fn exact_actions_need_no_second_startup_draw() {
         } else {
             &["jit", "rustc"]
         };
-        for &b in backends {
+        for b in crate::harness::active_backends(backends) {
             let (code, text) = tlc(d, b, &[name]);
             assert_eq!(code, Some(255), "{b}: {text}");
             assert!(
@@ -1608,7 +1608,7 @@ Small == x < 3
         );
         assert!(!text.contains("State 2:"), "{text}");
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
@@ -1680,7 +1680,7 @@ Next == A \/ B"#,
                 "{text}"
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{backend}: {v}");
@@ -1738,7 +1738,7 @@ Inv == PrintT(<<"inv", x>>)
             );
             assert_eq!(text.contains(r#"<<"inv", 3>>"#), !inv.is_empty(), "{text}");
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             for (mode, (code, v)) in crate::support::check_modes(&changed, &cfg, &[], backend) {
                 if matches!(backend, "interp" | AUTO_COLD) {
                     assert_eq!(code, Some(14), "{mode}: {v}");
@@ -1779,7 +1779,7 @@ Inv == PrintT(x) /\ Assert(x # 1, "boom")
         if let Some(text) = java_tlc(dir.path(), "ReplaySeen", false, 76) {
             assert_eq!(text.lines().any(|line| line == "2"), extra, "{text}");
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if forced(backend) {
                 Decline::Effects.assert(backend, code, &v);
@@ -1861,7 +1861,7 @@ Con == PrintT(<<"con", x>>)
                 prints
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if forced(backend) {
                 Decline::Effects.assert(backend, code, &v);
@@ -1918,7 +1918,7 @@ Valid == IF x = 1 THEN Assert(FALSE, "boom") ELSE TRUE
                 usize::from(check_kind == "INVARIANT")
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if !forced(backend) {
                 assert_eq!(code, Some(exit), "{backend}: {v}");
@@ -1969,7 +1969,7 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
                 steps.map(|x| format!(r#"<<"n", {x}>>"#))
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
             if forced(backend) {
                 crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
@@ -2035,7 +2035,7 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
                 repeated
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
             if forced(backend) {
                 crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
@@ -2138,7 +2138,7 @@ Inv == x # 3
             ["x = 0"]
         );
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");

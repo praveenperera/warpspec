@@ -114,7 +114,7 @@ fn verify(predicate: &str, site: Site, engines: &[&str], want: Want) {
         Site::Guard => (format!(r"{count} /\ {predicate}"), "n < 5"),
         Site::Invariant => (count.to_owned(), predicate),
     };
-    for engine in engines {
+    for engine in crate::harness::active_backends(engines) {
         let at = format!("{predicate} as {site:?} on {engine}");
         let answer = check(&next, inv, engine);
         match want {
@@ -298,7 +298,7 @@ fn set_to_bag_lists_its_operand() {
             DYNAMIC,
         ),
     ] {
-        for engine in engines {
+        for engine in crate::harness::active_backends(engines) {
             let at = format!("{init}, {next}, {inv} on {engine}");
             assert_passed(&at, &check_from(init, next, inv, engine), totals);
         }
@@ -313,7 +313,7 @@ fn bag_domains_take_the_form_tlc_builds() {
     let listed = "DOMAIN SetToBag(SUBSET {k})";
     for set in [lambda, listed] {
         let next = format!(r"n' \in ({set}) \cup ({set})");
-        for engine in ALL {
+        for engine in crate::harness::active_backends(ALL) {
             let at = format!("{next} on {engine}");
             assert_passed(&at, &check_with_two("{}", &next, "TRUE", engine), (2, 5, 2));
         }

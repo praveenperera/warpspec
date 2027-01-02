@@ -314,7 +314,7 @@ Inv == ~(b = 2 /\ a = 3)
             .map(|state| (state["action"].clone(), state["tla"].clone()))
             .collect()
     };
-    for backend in ["jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "interp"]) {
         for w in ["1", "4", "8"] {
             let out = warpspec(&[
                 "check",

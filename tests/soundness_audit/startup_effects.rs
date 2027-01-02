@@ -1155,7 +1155,9 @@ Post == TLCGet("distinct") = 3{post}
 #[cfg(unix)]
 #[test]
 fn a_postcondition_process_cannot_overtake_a_write() {
-    for backend in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in
+        crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         for pending in [false, true] {
             let dir = tempdir().unwrap();
             let first = if pending {

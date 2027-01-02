@@ -101,7 +101,7 @@ fn answers_as_tlc_or_stops(
     let viewed = config.contains("VIEW");
     // each backend builds its own model, so they run side by side
     std::thread::scope(|scope| {
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             scope.spawn(move || {
                 let dir = tempfile::tempdir().unwrap();
                 let spill = dir.path().join("spill");
@@ -185,7 +185,7 @@ V == x"#,
 #[test]
 fn spill_keeps_the_same_representatives_and_compact_declines_a_view() {
     let body = "Init == x = 0 /\\ y = 9\nNext == UNCHANGED <<x, y>>\nV == x";
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spill");
         stops_unsupported(&check_with(backend, body, "", 1, &["--compact", "1024"]));
@@ -520,7 +520,7 @@ backend_tests!(
 
 #[test]
 fn a_projection_cannot_repeat_effects() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for expr in ["Print(x,x)", "PrintT(x)", "TLCSet(1,x)"] {
             let report = check(
                 backend,
@@ -538,7 +538,7 @@ fn a_projection_cannot_repeat_effects() {
 
 #[test]
 fn ambiguous_handle_equality_has_no_compiled_verdict() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let report = check(
             backend,
             r#"Init == (x = 0 \/ x = TRUE) /\ y = 0
@@ -626,7 +626,7 @@ Inv == IF x = 0 THEN TRUE ELSE {test}"
 /// is set, requiring TLC's pass with TLC's distinct and generated counts
 fn passes_with_tlc_counts(module: &str, config: &str, tlc: (u64, u64), stored: bool) {
     let config = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\n{config}");
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
         let modes = [

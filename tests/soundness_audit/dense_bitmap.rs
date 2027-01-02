@@ -77,7 +77,7 @@ const CLIMB_TRACE: [(u64, u64); 41] = [
 /// keeps the bitmap, on one worker and four, with the bitmap allowed or not
 fn runs() -> Vec<(&'static str, &'static str, bool)> {
     let mut out = Vec::new();
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             for dense in [true, false] {
                 out.push((backend, threads, dense));

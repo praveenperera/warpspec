@@ -88,7 +88,7 @@ fn trace_settings_leave_the_failure_as_it_is() {
         &["--no-trace", "--simulate", "--seed", "1"],
         &["--no-trace", "--continue", "--no-deadlock"],
     ] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = run(&[
                 &[
                     "check",
@@ -115,7 +115,7 @@ fn trace_settings_leave_the_failure_as_it_is() {
             assert_eq!(v["error"]["hint"], Value::Null, "{at}: {v}");
         }
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let base = [
             "check",
             ERRORS,
@@ -190,7 +190,9 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
         ("CutOrder.tla", None, &[], "assert"),
         ("CutOrder.tla", None, &["--int-bits", "32"], "assert"),
     ] {
-        for backend in ["jit", "rustc", "interp", harness::AUTO_COLD] {
+        for backend in
+            crate::harness::active_backends(&["jit", "rustc", "interp", harness::AUTO_COLD])
+        {
             let spec = tlc(spec);
             let cfg = cfg.map(tlc);
             let mut args = vec!["check", &spec];
@@ -297,7 +299,7 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
         let mut args = vec!["check", &spec];
         args.extend(cfg.as_deref());
         args.extend(["--cpu", "--json"]);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let args = [&args[..], &["--cpu-backend", backend]].concat();
             let out = run(&args);
             let v = json(&out);
@@ -352,7 +354,7 @@ fn an_encoding_overflow_names_the_limit_a_value_passed() {
         let v = json(&out);
         (out, v)
     };
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (out, v) = check(backend, "off");
         assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
@@ -571,7 +573,7 @@ Next ==
         );
 
         // force each compiler so the interpreter cannot mask a failure
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = harness::warpspec(&[
                 "check",
                 spec_path.to_str().expect("spec path"),
@@ -667,7 +669,7 @@ Next == x' = x % (-1)
     )
     .expect("write spec");
     std::fs::write(&mod_err_cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = harness::warpspec(&[
             "check",
             mod_err_spec.to_str().expect("spec"),

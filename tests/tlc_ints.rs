@@ -284,7 +284,7 @@ fn arithmetic_errors_are_not_layout_failures() {
             c.cfg,
             "Cdot" | "Level" | "InvInit" | "InvLater" | "PropInit" | "PropLater"
         ) {
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 assert_check(c, backend, &[]);
             }
         }
@@ -302,7 +302,7 @@ fn no_trace_keeps_the_error_and_counts() {
         assert_check(&constraint, backend, &[]);
         assert_check(&constraint, backend, &["--no-trace"]);
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         assert_check(&CASES[0], backend, &["--no-trace", "--no-auto-widen"]);
     }
 }
@@ -312,7 +312,7 @@ fn an_oversized_numeral_is_a_startup_error_before_layout() {
     let schema = serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     for c in CASES.iter().filter(|c| c.spec != "Overflow") {
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = check(c, backend, &[]);
             let v = json(&out);
             validator.validate(&v).unwrap();
@@ -494,7 +494,7 @@ Next == UNCHANGED x
         "INIT Init\nNEXT Next\n",
     )
     .unwrap();
-    for backend in [AUTO_COLD, "jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
         let out = run(&[
             "check",
             spec.to_str().unwrap(),

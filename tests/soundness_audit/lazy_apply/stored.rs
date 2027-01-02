@@ -47,7 +47,7 @@ fn exercise(body: &str, config: &str, flags: &[&str], want: Coverage) {
         .chain(flags.iter().copied())
         .map(String::from)
         .collect();
-    for backend in [AUTO_COLD, "auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "auto", "interp", "jit", "rustc"]) {
         let (code, v) = check(&spec, &config, backend, &extra);
         let at = format!("{backend} {flags:?}: {body}\n{cfg}");
         assert_eq!(code.map(i64::from), v["exit_code"].as_i64(), "{at}: {v}");

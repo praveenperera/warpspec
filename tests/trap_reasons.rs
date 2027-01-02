@@ -49,7 +49,7 @@ fn encoding_trap_reports_encoding_overflow_on_jit_and_rustc_and_falls_back_in_au
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run_check(&tla, &cfg, backend, &[]);
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let v = json(&out);
@@ -91,7 +91,7 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
          Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} /\\ (x < 5 \\/ \\E f \\in [s -> s] : f[1] = 1)",
         cfg,
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run_check(&unsup_tla, &unsup_cfg, backend, &[]);
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let v = json(&out);
@@ -124,7 +124,7 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
          Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} /\\ (x < 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1)",
         cfg,
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run_check(&charge_tla, &charge_cfg, backend, &["--max-set-size", "33"]);
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let v = json(&out);
@@ -160,7 +160,7 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
           IN (\\E n \\in {f, m, <<1>>} : TRUE) /\\ f[<<{}, 1, 2>>] = 0))",
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n",
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run_check(&order_tla, &order_cfg, backend, &[]);
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let v = json(&out);
@@ -232,7 +232,7 @@ fn invariant_traps_preserve_reason_in_bfs_dfid_compact_and_spill() {
             ),
         ];
 
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for (mode, extra) in &mode_args {
                 if *mode == "spill" {
                     let _ = std::fs::remove_dir_all(&spill);

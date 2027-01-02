@@ -25,7 +25,7 @@ fn runs(
     }
     let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
     let mut runs = Vec::new();
-    for backend in ["interp", AUTO_COLD, "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "rustc"]) {
         let (code, report) = check(&tla, &conf, backend, &[]);
         runs.push((format!("{spec} on {backend}"), backend, code, report));
     }
@@ -58,7 +58,7 @@ Next == (x = 0 /\ x' = Head(<<1, BagToSet([i \in {bound} |-> 1])>>)) \/ UNCHANGE
 ===="
         );
         let (tla, conf) = write_spec(dir.path(), "ForceBag", &spec, cfg);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let at = format!("{bound} on {backend}");
             let (code, report) = check(&tla, &conf, backend, &[]);
             if bound == "Nat" && forces_compiled(backend) {
@@ -110,7 +110,7 @@ fn symmetric_bag_updates_match_tlc() {
     let spec = crate::harness::repo().join("specs/regress/SymMapBag.tla");
     let cfg = spec.with_extension("cfg");
     let expected = Tlc::Passed((9, 38, 6));
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, report) = check(&spec, &cfg, backend, &[]);
         let report = assert_report(backend, code, report, &expected);
         assert_eq!(report["stats"]["init_generated"], 3);
@@ -164,7 +164,7 @@ fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
             "---- MODULE {name} ----\nEXTENDS Integers, Bags, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {condition}\n====\n"
         );
         let (tla, conf) = write_spec(dir.path(), name, &spec, cfg);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, report) = check(&tla, &conf, backend, &["--tlc-ints".into()]);
             let at = format!("{name} on {backend}");
             match declined {
@@ -224,7 +224,7 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
             (&wide, vec![], true),
         ] {
             let (tla, conf) = write_spec(dir.path(), name, source, cfg);
-            for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);
                 let compiled = matches!(site, Overflow::Cardinality | Overflow::CardinalityEntry)
@@ -315,7 +315,7 @@ fn local_bitwise_infix_is_not_a_java_override() {
     let spec = "---- MODULE M ----\nEXTENDS Integers\nINSTANCE Bitwise\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ (1 & 2) = 42\n====\n";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, report) = check(&tla, &conf, backend, &[]);
         assert_report(backend, code, report, &Tlc::Passed((1, 2, 1)));
     }
@@ -333,7 +333,7 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
 ====";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, report) = check(&tla, &conf, backend, &[]);
         let trace = [json!({"x": "0"}), json!({"x": "1"})];
         let want = Answer::invariant_error(255, "Inv", (2, 2, 2), &trace);
@@ -390,7 +390,7 @@ fn bag_cup_compares_from_the_right_key() {
             "---- MODULE M ----\nEXTENDS Naturals, TLC, Bags\nCONSTANT m1, m2\nVARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ {expr}\n====\n"
         );
         let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&tla, &conf, backend, &[]);
             // compiled checks decline infinite domains and ambiguous empty functions
             let expected = if matches!(backend, "jit" | "rustc") {

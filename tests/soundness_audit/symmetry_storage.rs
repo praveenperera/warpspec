@@ -206,7 +206,7 @@ View == {key}
             cfg.to_owned()
         };
         let (tla, config) = write_spec(dir.path(), name, &tla, &config);
-        for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD, "interp"]) {
             let compiled = matches!(backend, "jit" | "rustc");
             // the interpreter can only evaluate the stored guard as a value
             if !compiled && kind == Guard::Stored {
@@ -302,7 +302,9 @@ View == {view}
             &tla,
             "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in [AUTO_COLD, "interp", "jit", "rustc", "auto"] {
+        for backend in
+            crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc", "auto"])
+        {
             let (code, v) = check(&tla, &cfg, backend, &cache);
             let at = format!("{name} {backend}");
             Answer::new(0, totals).assert(&at, code, &v);
@@ -420,7 +422,7 @@ View == {view}
             &tla,
             "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD, "interp"]) {
             let compiled = matches!(backend, "jit" | "rustc");
             if matches!(expected, Compiled(_)) && !compiled {
                 continue;
@@ -749,7 +751,7 @@ View == x
         );
         let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}");
         let (spec, cfg) = write_spec(dir.path(), name, &tla, &cfg);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let spill = dir.path().join(format!("{name}-{backend}"));
             let mut modes = vec![
                 vec![],

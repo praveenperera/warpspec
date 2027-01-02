@@ -1181,7 +1181,7 @@ fn a_recursive_function_kept_from_startup_never_reads_a_later_state() {
                 "{name} on {b}: {v}"
             );
         }
-        for b in ["jit", "rustc"] {
+        for b in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check_kept(b, &tla);
             if [
                 "DirectStateRead",

@@ -933,7 +933,7 @@ enum Answer {
 #[test]
 fn a_square_action_keeps_the_name_of_the_action_holding_it() {
     let s = "crates/interp/tests/specs/SquareLabel.tla";
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let out = tier0(&[
             "check",
             s,
@@ -2582,7 +2582,7 @@ fn action_split_uses_the_empty_state_before_the_checker_exists() {
         ),
     ] {
         std::fs::write(&spec, format!("---- MODULE Split ----\nEXTENDS Integers, TLC\nVARIABLE x\n{setup}\nA(v) == x' = 1\nInit == x = 0\nNext == {next}\nInv == {invariant}\n====\n")).unwrap();
-        for backend in ["auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
             let out = tier0(&[
                 "check",
                 spec.to_str().unwrap(),

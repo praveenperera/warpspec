@@ -72,7 +72,7 @@ fn check_with(
     fs::write(&cfg, format!("INIT Init\nNEXT Next\n{config}\n")).unwrap();
     fs::write(&input, log.to_string()).unwrap();
     let mut refusals = Vec::new();
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let output = run(&[
             "conform",
             spec.to_str().unwrap(),

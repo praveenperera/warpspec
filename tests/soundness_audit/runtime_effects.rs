@@ -96,7 +96,7 @@ A == {action}
         let (tla, cfg) = write_spec(dir.path(), "Main", &spec, CFG);
         let (generated, distinct, queue, depth) = totals;
         if queue > 0 {
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let (code, v) = check(&tla, &cfg, backend, &[]);
                 assert_eq!(code, Some(1), "{backend} {spec} {v}");
                 assert_eq!(v["result"], "stopped");
@@ -124,7 +124,7 @@ A == {action}
 
 #[test]
 fn ordered_files() {
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().display();
         let spec = format!(
@@ -225,7 +225,7 @@ Next == {next}
 
 #[test]
 fn trace_recovery_never_commits_a_partial_file() {
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         for extra in [vec![], vec!["--continue".into()]] {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("log.csv");
@@ -272,7 +272,7 @@ Prop == <>(x = 3)
 "#,
         "SPECIFICATION Spec PROPERTY Prop",
     );
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, v) = check(&tla, &cfg, backend, &[]);
         if forced(backend) {
             assert_declined(
@@ -343,7 +343,7 @@ Inv == x < 5
 "#,
         "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
     );
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, v) = check(&tla, &cfg, backend, &[]);
         assert_eq!(code, Some(0), "{v}");
         assert_eq!(counts(&v), (5, 8, 3));
@@ -373,7 +373,7 @@ Inv == JsonDeserialize("{0}") = <<x>>
         &spec,
         "INIT Init NEXT Next INVARIANT Inv",
     );
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, v) = check(&tla, &cfg, backend, &[]);
         if matches!(backend, AUTO_COLD | "interp") {
             assert_eq!(code, Some(0), "{v}");
@@ -391,7 +391,7 @@ Inv == JsonDeserialize("{0}") = <<x>>
 
 #[test]
 fn check_destinations_before_the_first_write() {
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         for create in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().display();
@@ -462,7 +462,7 @@ Next == x < 2 /\ x' = x + 1 /\ {guard}TLCSet(1, 0) /\ N /\ TLCGet(1) = 5
             &spec,
             "INIT Init NEXT Next CHECK_DEADLOCK FALSE",
         );
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let (code, v) = check(&tla, &cfg, backend, &[]);
             let at = format!("named {named} on {backend}");
             if forced(backend) {
@@ -928,7 +928,7 @@ fn prints_and_reads_answer_as_tlc_or_stop() {
         ("ReadOnly", READS, vec![]),
     ] {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let (code, v) = check(&tla, &cfg, backend, &["--threads".into(), "1".into()]);
             if matches!(backend, AUTO_COLD | "interp") {
                 assert_eq!(code, Some(12), "{name} {backend}: {v}");

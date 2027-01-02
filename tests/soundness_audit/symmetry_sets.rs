@@ -87,7 +87,7 @@ fn a_symmetry_member_that_is_not_a_permutation_is_refused() {
     let spill = tempfile::tempdir().expect("a spill directory");
     let spill = spill.path().join("spill");
     let spill = spill.to_str().expect("a UTF-8 path");
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         for storage in [
             &["--compact", "1024"][..],
             &["--compact", "1024", "--spill", spill],

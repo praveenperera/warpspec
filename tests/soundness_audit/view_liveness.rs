@@ -19,7 +19,10 @@ use crate::support::{arg, write_spec};
 
 /// Every CPU backend that checks liveness under a VIEW, tier 0 alone and through a cold default
 /// check among them
-const BACKENDS: [&str; 4] = ["interp", "jit", "rustc", AUTO_COLD];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", "jit", "rustc", AUTO_COLD],
+    fast: &["interp", "jit", AUTO_COLD],
+};
 
 /// The exit code and report of checking specs/regress/`spec` with `cfg` on `backend`, with
 /// `extra` arguments

@@ -69,7 +69,7 @@ fn tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression() {
                 assert_eq!(v["tier0"]["outcome"], "fallback", "{module}: {v}");
             }
         }
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check_fixture(module, backend);
             match *module {
                 "LetAssume" => {

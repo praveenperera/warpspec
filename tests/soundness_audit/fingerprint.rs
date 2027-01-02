@@ -126,7 +126,7 @@ fn check_view((expr, want): (&str, ViewResult)) {
     // declines whether TLC's fingerprint meets the incomparable pair or not
     let tla = view_spec(expr);
     let declined = || {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for extra in [&[][..], &["--no-trace"][..]] {
                 let (code, v) = run_view(&tla, backend, extra);
                 Decline::MixedSet.assert(&format!("{expr} on {backend} {extra:?}"), code, &v);

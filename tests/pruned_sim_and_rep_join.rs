@@ -5,7 +5,10 @@ use harness::{AUTO_COLD, counts, json, run};
 use serde_json::Value;
 use std::{fs, path::Path};
 
-const BACKENDS: [&str; 4] = [AUTO_COLD, "jit", "rustc", "interp"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[AUTO_COLD, "jit", "rustc", "interp"],
+    fast: &[AUTO_COLD, "jit", "interp"],
+};
 
 fn check(spec: &Path, backend: &str, extra: &[&str], exit: i32) -> Value {
     let mut args = vec![

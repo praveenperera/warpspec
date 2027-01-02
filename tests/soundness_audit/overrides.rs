@@ -144,7 +144,7 @@ Inv == /\ IsPrefix(x,x)
 }
 
 fn assert_compiled_override_stop(spec: &str) {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (at, (code, report)) in check_modes(spec, CFG, &[], backend) {
             assert_eq!(code, Some(1), "{at}: {report}");
             assert_eq!(report["result"], "stopped", "{at}: {report}");

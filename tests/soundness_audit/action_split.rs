@@ -5,7 +5,10 @@ use crate::support::{check, modes, tlc, write_spec};
 use std::path::Path;
 use std::process::Command;
 
-const ENGINES: [&str; 4] = [AUTO_COLD, "interp", "jit", "rustc"];
+const ENGINES: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[AUTO_COLD, "interp", "jit", "rustc"],
+    fast: &[AUTO_COLD, "interp", "jit"],
+};
 const ORDER: &str = r#"---- MODULE M ----
 EXTENDS Naturals
 VARIABLE x
@@ -70,7 +73,7 @@ Spec == LET N == Next IN Init /\ [][N]_x
         0,
         &["3 states generated, 2 distinct states found"],
     );
-    for b in [AUTO_COLD, "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check(&spec, &cfg, b, &[]);
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
@@ -163,7 +166,7 @@ Inv == x = 0
         "2 states generated, 2 distinct states found",
     ];
     java(d, &["-dfid", "3"], 12, &dfid);
-    for b in ["jit", "rustc"] {
+    for b in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, text) = tlc(d, b, &["-dfid", "3", "M"]);
         assert_eq!(code, Some(12), "{b}: {text}");
         for s in dfid {

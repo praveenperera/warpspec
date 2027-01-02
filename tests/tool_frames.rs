@@ -1,4 +1,7 @@
 //! End-to-end TLC protocol checks for both launchers
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::{
     fs,
     path::Path,
@@ -307,7 +310,7 @@ Inv == x = "from-env"
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = command()
             .env("WARPSPEC_CPU_BACKEND", cpu)
             .env("JAVA_TOOL_OPTIONS", "-Dtest.option=from-env")
@@ -2176,7 +2179,7 @@ fn outdegree_counts_new_successors_once_per_expansion() {
 
 #[test]
 fn compiled_search_omits_unmeasured_outdegree() {
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "tlc",
             "-tool",
@@ -3193,7 +3196,7 @@ fn undefined_primed_variable_in_next_is_a_wrapped_runtime_exception() {
             assert_totals(text, 1, 1, 0, 1);
         }
         // a compiled run's claim must agree with the interpreter's replay of the error
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = command()
                 .env("WARPSPEC_CPU_BACKEND", backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
@@ -3302,7 +3305,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         for text in [&tool, &plain] {
             assert_totals(text, generated, 1, 1, 1);
         }
-        for backend in ["auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             for (flags, interpreted) in [(&["-tool"][..], &tool), (&[][..], &plain)] {
                 let out = command()
                     .env("WARPSPEC_CPU_BACKEND", backend)
@@ -3333,7 +3336,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         "VARIABLE x\nS == {<<1>>, <<2>>}\nInit == x \\in S\nNext == x' = x\nInv == x[2] = 1",
         "INIT Init NEXT Next INVARIANT Inv",
     );
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let out = command()
             .env("WARPSPEC_CPU_BACKEND", backend)
             .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])

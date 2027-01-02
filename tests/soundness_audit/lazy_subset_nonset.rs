@@ -5,7 +5,10 @@
 use crate::harness::AUTO_COLD;
 use crate::support::{check, modes, write_spec};
 
-const ALL_BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 #[test]
 fn lazy_subset_on_nonset_matches_tlc_across_backends() {

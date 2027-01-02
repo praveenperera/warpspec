@@ -79,7 +79,7 @@ fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled
     };
     let module = format!("---- MODULE M ----\n{module}\n====\n");
     let (p, c) = write_spec(dir.path(), "M", &module, cfg);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &[]);
         assert_unsupported(code, &v, reason, startup);
     }

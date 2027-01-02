@@ -111,8 +111,11 @@ Classify every TLC difference before changing code or test expectations:
 ## Tests
 
 - Keep `tests/soundness_audit.rs` (one module per bug class) green, including
-  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include a cold default check with tier 0
-  on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it.
+  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT and a
+  cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
+  never turn tier 0 off for it. Per-spec `--cpu-backend rustc` runs in `BACKENDS`, `Run::ALL`,
+  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1` (enabled in
+  nightly and release soundness audits, off by default in PR loops).
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.

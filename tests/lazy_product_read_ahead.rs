@@ -9,7 +9,10 @@ use harness::{AUTO_COLD, counts, json, tier0, warpspec};
 use serde_json::{Value, json};
 
 const INTERPRETED: [&str; 2] = ["interp", AUTO_COLD];
-const COMPILED: [&str; 2] = ["jit", "rustc"];
+const COMPILED: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc"],
+    fast: &["jit"],
+};
 
 /// An intersection whose first step compares a set with a tuple
 const BAD: &str = r"((SUBSET {0}) \cap ({0} \X {0}))";

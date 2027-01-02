@@ -790,7 +790,7 @@ fn lasso_recovery_and_view_successors_follow_tlc() {
             case.defs
         );
         let (p, c) = write_spec(dir.path(), "M", &tla, case.cfg);
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{} on {backend}", case.name);
             // every case uses ToString, PrintT, TLCSet, TLCGet, ALIAS, or POSTCONDITION,
