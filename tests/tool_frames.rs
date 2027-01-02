@@ -352,22 +352,28 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
             [(2262, 0), (1102, 1)]
         );
     }
-    assert_eq!(
-        frames(
-            &run(&["tlc", "-tool", "-simulate", "-difftrace", "Missing"]),
-            1
-        ),
-        [(2262, 0), (1000, 1), (2186, 0)]
-    );
     // accepted options reach configuration loading, not an unsupported-mode error
     for args in [
         &["-continue"][..],
         &["-checkpoint", "1", "-metadir", "dir"],
         &["-recover", "dir"],
+        &["-difftrace", "-continue"],
+        &["-dumpTrace", "json", "t.json", "-continue"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
             [(2262, 0), (2187, 0), (5001, 1)],
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["-simulate", "-difftrace"][..],
+        &["-simulate", "-dumpTrace", "json", "t.json"],
+        &["-generate", "-dumpTrace", "tla", "t.tla", "-difftrace"],
+    ] {
+        assert_eq!(
+            frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
+            [(2262, 0), (2188, 0), (5001, 1)],
             "{args:?}"
         );
     }
@@ -1701,8 +1707,6 @@ fn refusals_keep_tlc_spelling_and_one_error_prefix() {
         &["-coverage", "x"],
         &["-coverage", "1", "-continue"],
         &["-dump", "dot,strict", "ignored"],
-        &["-dumpTrace", "json", "ignored", "-simulate"],
-        &["-difftrace", "-continue"],
     ] {
         let out = run(&[&["tlc"], args, &["Missing"]].concat());
         assert_eq!(out.status.code(), Some(1));

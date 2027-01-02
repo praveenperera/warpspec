@@ -296,6 +296,7 @@ impl<'a> OrderedTranscript<'a> {
             Answer::Finished(r) => &r.report,
         };
         let mut out = Builder::new(&report.prints, resolved.answer.simulation());
+        out.rows = resolved.rows;
         out.finished(resolved, report)?;
         // TLC's liveness checker and its simulator end the run on the exception, while a worker
         // catches it and goes on to what follows its trace
@@ -455,6 +456,8 @@ struct Builder<'a> {
     /// Whether each print of the log has its place among the items
     placed: Vec<bool>,
     simulation: Option<&'a Simulation>,
+    /// How much of each state a trace shows
+    rows: Rows,
     /// Where what follows a failure's trace begins, which a simulation closes before
     checks_at: Option<usize>,
     /// Whether the checks after the search have their place among the items
@@ -485,6 +488,7 @@ impl<'a> Builder<'a> {
             log,
             placed: vec![false; log.len()],
             simulation,
+            rows: Rows::Full,
             checks_at: None,
             checked: false,
             threw: None,
@@ -819,7 +823,7 @@ impl<'a> Builder<'a> {
         init: Option<&'a InitDiagnostic>,
         replay: Option<&'a EvaluationDiagnostic>,
     ) -> Result<(), TranscriptError> {
-        let rows = States::of_failure(answer, f.trace.as_ref(), shown_by(f))?;
+        let rows = States::of_failure(answer, f.trace.as_ref(), shown_by(f), self.rows)?;
         if f.initial()
             && let Some(display) = &f.display
         {
@@ -879,7 +883,7 @@ impl<'a> Builder<'a> {
         for again in &f.diagnostics {
             let name = &again.name;
             let alias = again.display.as_ref().and_then(RepeatedDisplay::alias);
-            let rows = States::of_failure(answer, Some(&again.trace), alias)?;
+            let rows = States::of_failure(answer, Some(&again.trace), alias, self.rows)?;
             if let Some(RepeatedDisplay::Initial { prints, .. }) = &again.display {
                 self.items.extend(prints.iter().map(|values| Item::Print {
                     phase: PrintPhase::Replay,
@@ -962,7 +966,7 @@ impl<'a> Builder<'a> {
         answer: &'a Answer,
         f: &'a ContinueFailure,
     ) -> Result<(), TranscriptError> {
-        let rows = States::of_failure(answer, f.trace.as_ref(), shown_by(f))?;
+        let rows = States::of_failure(answer, f.trace.as_ref(), shown_by(f), self.rows)?;
         match f.display.as_ref().and_then(|d| d.repeated.as_ref()) {
             Some(again) => self.walk_again(answer, f, None, again.events(), rows)?,
             None => self.behavior(rows),
@@ -1500,6 +1504,21 @@ pub(super) fn shown_by(f: &ContinueFailure) -> Option<&AliasedTrace> {
     f.display.as_ref().and_then(|d| d.first.alias())
 }
 
+/// The states of a failure `check --continue` went on past, where `-difftrace` keeps only what
+/// changed in some of them. No other trace is told apart from its text
+pub(super) fn diffed_failure<'a>(
+    resolved: &Resolved<'a>,
+    f: &'a ContinueFailure,
+) -> Option<Vec<TraceRow<'a>>> {
+    match resolved.rows {
+        Rows::Bare | Rows::Full => return None,
+        Rows::DiffBetween | Rows::DiffRest => {}
+    }
+    let trace = f.trace.as_ref().filter(|_| f.depth > 1);
+    let states = States::of_failure(resolved.answer, trace, shown_by(f), resolved.rows).ok()?;
+    Some(states.0).filter(|rows| !rows.is_empty())
+}
+
 struct States<'a>(Vec<TraceRow<'a>>);
 
 impl<'a> States<'a> {
@@ -1510,29 +1529,39 @@ impl<'a> States<'a> {
             Answer::Finished(r) => r.report.trace.as_ref(),
             Answer::Settled(_) => None,
         };
-        let mut states = Self::with_trace(resolved.answer, trace, resolved.answer.alias())?;
-        if matches!(resolved.rows, Rows::DiffBetween | Rows::DiffRest) {
-            let whole_last = resolved.rows == Rows::DiffBetween;
-            let last = states.0.len().saturating_sub(1);
-            let lines: Vec<_> = states.0.iter().map(|s| fields(&s.variables)).collect();
-            for (i, state) in states.0.iter_mut().enumerate().skip(1) {
-                if i < last || !whole_last {
-                    let changed = lines[i].iter().filter(|f| !lines[i - 1].contains(f));
-                    state.variables = changed.map(|(_, text)| text.as_str()).collect();
-                }
-            }
-        }
-        Some(states)
+        let states = Self::with_trace(resolved.answer, trace, resolved.answer.alias())?;
+        Some(states.diffed(resolved.rows))
     }
 
-    /// The states of a continued failure's `trace` by the rows of `alias`
+    /// These states with only what changed in the ones `rows` diffs
+    fn diffed(mut self, rows: Rows) -> Self {
+        let whole_last = match rows {
+            Rows::Bare | Rows::Full => return self,
+            Rows::DiffBetween => true,
+            Rows::DiffRest => false,
+        };
+        let last = self.0.len().saturating_sub(1);
+        let lines: Vec<_> = self.0.iter().map(|s| fields(&s.variables)).collect();
+        for (i, state) in self.0.iter_mut().enumerate().skip(1) {
+            if i < last || !whole_last {
+                let changed = lines[i].iter().filter(|f| !lines[i - 1].contains(f));
+                state.variables = changed.map(|(_, text)| text.as_str()).collect();
+            }
+        }
+        self
+    }
+
+    /// The states of a continued failure's `trace` by the rows of `alias`, as `shown`
     fn of_failure(
         answer: &'a Answer,
         trace: Option<&'a Trace>,
         alias: Option<&'a AliasedTrace>,
+        shown: Rows,
     ) -> Result<Self, TranscriptError> {
         let alias = alias.filter(|_| trace.is_some());
-        Self::with_trace(answer, trace, alias).ok_or(TranscriptError::InvalidRow)
+        Self::with_trace(answer, trace, alias)
+            .map(|states| states.diffed(shown))
+            .ok_or(TranscriptError::InvalidRow)
     }
 
     // read structured rows, never state boundaries inferred from user text. A state TLC could

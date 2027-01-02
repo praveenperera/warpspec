@@ -267,23 +267,32 @@ fn simulated_traces_are_aliased() {
             );
         }
     }
-    // a primed name on the last state reads that state itself
+    // a primed name reads the next state, and on the last state that state itself
+    let derived = cfg("Derived");
+    let args = [
+        "check",
+        SPEC,
+        &derived,
+        "--simulate",
+        "--seed",
+        "8",
+        "--json",
+    ];
     for backend in ["interp", "jit", "auto"] {
-        let args = [
-            "check",
-            SPEC,
-            &cfg("Derived"),
-            "--simulate",
-            "--seed",
-            "1",
-            "--json",
-        ];
         let v = json(&check(&[&args[..], &["--cpu-backend", backend]].concat()));
         let trace = v["trace"].as_array().expect("a trace");
-        let last = trace.last().expect("a state");
-        assert_eq!(last["vars"]["total"], 3, "{backend}: {v}");
-        assert_eq!(last["vars"]["next"], 3, "{backend}: {v}");
-        assert!(last["vars"].get("secret").is_none(), "{backend}: {v}");
+        assert!(trace.len() > 1, "{backend}: {v}");
+        let last = &trace[trace.len() - 1]["vars"];
+        assert_eq!(last["total"], 3, "{backend}: {v}");
+        for (i, state) in trace.iter().enumerate() {
+            let next = trace.get(i + 1).unwrap_or(state);
+            assert!(state["vars"]["total"].is_u64(), "{backend}: {v}");
+            assert_eq!(
+                state["vars"]["next"], next["vars"]["total"],
+                "{backend}: {v}"
+            );
+            assert!(state["vars"].get("secret").is_none(), "{backend}: {v}");
+        }
     }
 }
 

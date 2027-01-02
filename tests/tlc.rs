@@ -4042,6 +4042,79 @@ Live == <>[](a = 1)
     }
 }
 
+/// -difftrace under -continue diffs the trace of every violation and keeps its last state
+/// whole, as TLC 2026.11.28 does, and `check --continue --diff-trace` does the same with the
+/// one it shows
+#[test]
+fn a_continued_check_diffs_every_trace_as_tlc() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = "---- MODULE C ----
+EXTENDS Naturals
+VARIABLES a, b
+Init == a = 0 /\\ b = 7
+Step == a < 3 /\\ a' = a + 1 /\\ UNCHANGED b
+Small == a < 2
+====
+";
+    std::fs::write(work.path().join("C.tla"), spec).expect("write the spec");
+    let cfg = "INIT Init\nNEXT Step\nINVARIANT Small\nCHECK_DEADLOCK FALSE\n";
+    std::fs::write(work.path().join("C.cfg"), cfg).expect("write the config");
+    let to = |last: u32, diff: bool| {
+        let mut lines = vec!["State 1: <Initial predicate>".to_owned()];
+        lines.extend(["/\\ a = 0".to_owned(), "/\\ b = 7".to_owned()]);
+        for a in 1..=last {
+            lines.extend([format!("State {}: <Step>", a + 1), format!("/\\ a = {a}")]);
+            if a == last || !diff {
+                lines.push("/\\ b = 7".to_owned());
+            }
+        }
+        lines
+    };
+    for backend in ["interp", "jit", "auto"] {
+        for diff in [false, true] {
+            let mut args = vec!["-noTE", "-continue", "--cpu-backend", backend];
+            args.extend(diff.then_some("-difftrace"));
+            args.push("C");
+            let out = tlc_in(work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {diff}: {text}");
+            let traces: Vec<Vec<String>> = text
+                .split("Error: Invariant Small is violated.\n")
+                .skip(1)
+                .map(|t| t.split("Model checking completed").next().unwrap_or(t))
+                .map(trace_lines)
+                .collect();
+            assert_eq!(
+                traces,
+                [to(2, diff), to(3, diff)],
+                "{backend} {diff}: {text}"
+            );
+
+            let mut command = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+            command
+                .args([
+                    "check",
+                    "C.tla",
+                    "--cpu",
+                    "--continue",
+                    "--cpu-backend",
+                    backend,
+                ])
+                .args(diff.then_some("--diff-trace"))
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .current_dir(work.path());
+            let out = command.output().expect("run warpspec check");
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {diff}: {text}");
+            assert!(
+                text.contains("Error: Invariant Small is violated.\nError: The behavior up to this point is:\nState 1: "),
+                "{backend} {diff}: {text}"
+            );
+            assert_eq!(trace_lines(&text), to(2, diff), "{backend} {diff}: {text}");
+        }
+    }
+}
+
 /// Under -continue, -dumpTrace writes its files where a deadlock ends the search, whether an
 /// invariant failed before it or not, and none where the search ran to its end. The exits, the
 /// printed lines and the JSON are those of TLC 2026.11.28 (`-workers 1`), as is its choice to

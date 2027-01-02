@@ -5,7 +5,9 @@ use crate::report::answer::{Answer, CheckTrace, Publication, Resolved, has_count
 use crate::report::continued;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
-use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
+use crate::report::transcript::{
+    Behavior, Failure, Item, Message, StopTranscript, TraceRow, diffed_failure,
+};
 use crate::report::{Output, TraceDisplay};
 use std::process::ExitCode;
 use warpspec_abi::check_order::ContinueExitPolicy;
@@ -225,15 +227,15 @@ impl Text<'_> {
     fn kinds(&self, finished: &Finished<'_>) {
         for item in finished.transcript.items() {
             if let Item::Message(Message::Found(failures)) = item {
-                self.found(failures, Search::of(finished.resolved.answer.verdict()));
+                self.found(finished.resolved, failures);
             } else {
                 self.brief(finished, item);
             }
         }
     }
 
-    fn found(&self, failures: &[ContinueFailure], search: Search) {
-        let status = match search {
+    fn found(&self, resolved: &Resolved<'_>, failures: &[ContinueFailure]) {
+        let status = match Search::of(resolved.answer.verdict()) {
             Search::Stopped => "stopped",
             Search::Finished => "completed",
         };
@@ -254,7 +256,20 @@ impl Text<'_> {
             } else if display == TraceDisplay::Shown
                 && let Some(t) = &f.trace
             {
-                println!("{}", t.text);
+                let message = continued::message(f, ContinueExitPolicy::RankedPrimary);
+                match (diffed_failure(resolved, f), message) {
+                    (Some(rows), Some(message)) => {
+                        println!("Error: {message}");
+                        tlc::PLAIN.behavior(Behavior::Prefix);
+                        for row in rows {
+                            tlc::PLAIN.row(&TraceRow {
+                                source: None,
+                                ..row
+                            });
+                        }
+                    }
+                    _ => println!("{}", t.text),
+                }
             } else if let Some(message) = continued::message(f, ContinueExitPolicy::RankedPrimary) {
                 println!("Error: {message}");
             }
