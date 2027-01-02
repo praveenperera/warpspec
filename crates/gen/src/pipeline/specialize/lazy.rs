@@ -230,7 +230,8 @@ impl<'a> Spec<'a> {
             self.b.number_from(numbers.after);
         }
         let first = self.b.last_effect();
-        let outer = std::mem::replace(&mut self.sharing, self.sharing | sharing);
+        let outer = self.sharing;
+        self.sharing |= sharing;
         let result = f(self);
         self.sharing = outer;
         let numbers = Numbers {

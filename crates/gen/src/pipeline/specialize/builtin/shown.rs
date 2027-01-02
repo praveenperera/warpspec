@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Literal, Name};
-use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
+use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 
 use super::super::env::{Callable, Env};

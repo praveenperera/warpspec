@@ -776,12 +776,18 @@ impl<'p> Verifier<'p> {
                     self.calls_runtime(r)?;
                     let numbered = match effect {
                         super::Effect::Print { label, value } => {
-                            label.values().try_for_each(|v| self.operand(v))?;
-                            value.values().try_for_each(|v| self.operand(v))?;
+                            for v in label.values() {
+                                self.operand(v)?;
+                            }
+                            for v in value.values() {
+                                self.operand(v)?;
+                            }
                             NumberedEffect::Print
                         }
                         super::Effect::PrintT { value } => {
-                            value.values().try_for_each(|v| self.operand(v))?;
+                            for v in value.values() {
+                                self.operand(v)?;
+                            }
                             NumberedEffect::PrintT
                         }
                         super::Effect::WriteRegister { key, value } => {
