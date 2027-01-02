@@ -3883,11 +3883,7 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
     let large = |set: &str| LARGE_SUBSET.replace("SUBSET (1 .. 17)", set);
-    let (interval, records, product) = (
-        large("1 .. 5000"),
-        large("[a : 1 .. 100, b : 1 .. 100]"),
-        large("(1 .. 100) \\X (1 .. 100)"),
-    );
+    let interval = large("1 .. 5000000");
     let doubled = LARGE_SUBSET
         .replace("FiniteSets", "FiniteSets, Sequences")
         .replace(
@@ -3897,20 +3893,13 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
         .replace("Cardinality(SUBSET (1 .. 17))", "Len(D(<<1>>, 13))");
     for (name, spec, what, size) in [
         ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
-        ("large_interval", interval.as_str(), "an interval", 5000),
         (
-            "large_records",
-            records.as_str(),
-            "a set of records",
-            10_000,
+            "large_interval",
+            interval.as_str(),
+            "an interval",
+            5_000_000,
         ),
         ("large_sequence", doubled.as_str(), "a sequence", 8192),
-        (
-            "large_product",
-            product.as_str(),
-            "a product of sets",
-            10_000,
-        ),
     ] {
         let ran = run(
             name,
@@ -3925,6 +3914,21 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             Some(Declined::Resource(ResourceStop::TooLarge { what, size })),
             "{name}"
         );
+    }
+    for (name, set) in [
+        ("interval", "1 .. 5000"),
+        ("records", "[a : 1 .. 100, b : 1 .. 100]"),
+        ("product", "(1 .. 100) \\X (1 .. 100)"),
+    ] {
+        let ran = run(
+            name,
+            &large(set),
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(passed(&ran), (1, 2), "{name}");
+        assert!(ran.core.is_ok(), "{name}: {:?}", ran.core.err());
     }
 }
 
