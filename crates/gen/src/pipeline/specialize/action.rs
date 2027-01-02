@@ -465,7 +465,8 @@ impl<'a> Spec<'a> {
             }
             Cont::Compose(right) => {
                 // `Tool.enabled` takes any state its first action reaches
-                let searched = st.mode == Mode::Witness;
+                let searched = matches!(right.then, RightWalk::Action(_))
+                    && right.output.mode == Mode::Witness;
                 if !searched && st.primed.iter().any(Option::is_none) {
                     return unsupported("a partially assigned intermediate state");
                 }

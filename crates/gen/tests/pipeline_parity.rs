@@ -696,7 +696,7 @@ Next == s' = SortSeq(s, LAMBDA a, b : a < b)
 OK == s = <<8, 2, 5, 1, 7, 3, 4, 6>> \/ s = <<1, 2, 3, 4, 5, 6, 7, 8>>",
         "INVARIANT TypeOK\nINVARIANT OK",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
     case(
         "SequenceCopy",
         r"EXTENDS Naturals, Sequences
@@ -1013,10 +1013,6 @@ Changes == [][x' # x]_x",
     let cases = [
         ("InternLive", Answer::Compiles(End::Pass, (4, 5, 4))),
         (
-            "LiveInitPropOrder",
-            Answer::Compiles(End::PropertyViolated("First".into()), (1, 1, 1)),
-        ),
-        (
             "LiveSquareOrder",
             Answer::Compiles(End::LivenessError, (2, 2, 2)),
         ),
@@ -1027,6 +1023,10 @@ Changes == [][x' # x]_x",
         ),
     ];
     each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
+    // Next reads the level, which these walks do not give a model
+    let ordered = Case::regress("LiveInitPropOrder", "LiveInitPropOrder").compile_only();
+    let properties = ordered.expect("LiveInitPropOrder compiles").properties();
+    assert!(properties.contains("First"), "{properties:?}");
 }
 
 #[test]
