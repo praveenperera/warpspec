@@ -14,7 +14,7 @@ use super::super::{
 };
 use super::SetVal;
 use super::filter::stmts_pure;
-use super::stream::Stream;
+use super::stream::{Members, Stream};
 use super::structure::RecordNames;
 use crate::pipeline::analysis::{FuncKind, Shape};
 use crate::pipeline::core_ir::{
@@ -145,7 +145,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St<'a>,
         id: Option<ExprId>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         match self.value(s, env, st)? {
             CoreVal::Static(c) => {
                 if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {
@@ -153,14 +153,16 @@ impl<'a> Spec<'a> {
                 }
                 let all = ops::subset::<_, OpError>(self.tree, &c);
                 let all = self.op(all, id)?;
-                Ok(Stream::Static(self.set_members(&all, id)?.to_vec()))
+                Ok(Stream::listed(self.set_members(&all, id)?.to_vec()))
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                 let sort = Sort::Set(Box::new(sorts::of(&v)));
                 self.produce(SetSource::Power(v), sort, id)
-                    .map(Stream::Dynamic)
+                    .map(|v| Stream::Walked(Members::Dynamic(v)))
             }
-            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id).map(Stream::Dynamic),
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self
+                .whole_power(v, id)
+                .map(|v| Stream::Walked(Members::Dynamic(v))),
             CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
         }
     }

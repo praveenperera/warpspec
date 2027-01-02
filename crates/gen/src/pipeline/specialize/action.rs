@@ -37,7 +37,7 @@ use warpspec_sema::startup::{ActiveConstraint, CompilerInput, ConstraintUse};
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
-use super::sets::Stream;
+use super::sets::{Members, Stream, Test};
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
@@ -1201,7 +1201,7 @@ impl<'a> Spec<'a> {
     fn assign_in(
         &mut self,
         v: VarId,
-        s: Stream,
+        s: Stream<'a>,
         binding: &Binding<'a>,
         k: Rc<Cont<'a>>,
         st: St<'a>,
@@ -1213,7 +1213,7 @@ impl<'a> Spec<'a> {
                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
             }
-            Stream::Static(ms) => {
+            Stream::Walked(Members::Static(ms)) => {
                 if st.mode == Mode::Init
                     && matches!(binding, Binding::Stored)
                     && match self.init_expansion {
@@ -1246,18 +1246,58 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
-            Stream::Dynamic(set) => {
-                let (bound, x) = self.bound(Domain::Set(set));
-                self.b.varies_in(bound.elem, self.frames.loops);
-                let body = self.looped(|s| s.region(|s| s.assign(v, x, binding, k, st)))?;
-                Ok(Action::ForEach {
-                    plan: LoopPlan::Enumerate(IterPlan {
-                        bounds: vec![bound],
-                    }),
-                    body: Box::new(body),
-                })
+            Stream::Walked(Members::Dynamic(set)) => {
+                self.assign_looped(set, |s, x| s.assign(v, x, binding, k, st))
+            }
+            Stream::Tested(Members::Static(ms), tests) => {
+                if ms.len() > MAX_UNROLL {
+                    return too_large("an assignment's members", Some(ms.len()), None);
+                }
+                let mut alts = Vec::with_capacity(ms.len());
+                for m in ms {
+                    alts.push(self.region(|s| {
+                        let x = CoreVal::Static(m);
+                        s.assign_tested((v, x), &tests, binding, k.clone(), st.clone())
+                    })?);
+                }
+                Ok(choose(alts))
+            }
+            Stream::Tested(Members::Dynamic(set), tests) => {
+                self.assign_looped(set, |s, x| s.assign_tested((v, x), &tests, binding, k, st))
             }
         }
+    }
+
+    /// A loop that takes the path `assign` gives each member of `set`
+    fn assign_looped(&mut self, set: CoreVal, assign: impl FnOnce(&mut Self, CoreVal) -> A) -> A {
+        let (bound, x) = self.bound(Domain::Set(set));
+        self.b.varies_in(bound.elem, self.frames.loops);
+        let body = self.looped(|s| s.region(|s| assign(s, x)))?;
+        Ok(Action::ForEach {
+            plan: LoopPlan::Enumerate(IterPlan {
+                bounds: vec![bound],
+            }),
+            body: Box::new(body),
+        })
+    }
+
+    /// `x' = x` where every test admits `x`, each run only while none before it refused
+    fn assign_tested(
+        &mut self,
+        (v, x): (VarId, CoreVal),
+        tests: &[Test<'a>],
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        mut st: St<'a>,
+    ) -> A {
+        let mut ok = self.bool(true);
+        for test in tests {
+            ok = self.short(true, ok, |s| {
+                s.keeps(x.clone(), &test.keep, &st, Some(test.site))
+            })?;
+        }
+        st.primed[v.index()] = Some(binding.bind(x, self.frames.loops));
+        self.guarded(ok, k, st)
     }
 
     /// The initial states that give `v` each of `ms`, as one region the walk of Init runs per

@@ -958,9 +958,7 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
     verify(
         &tla,
         &cfg,
-        Some(Decline::Identity(
-            "an assignment from a union whose lazy left operand has effects that may interleave with enumerating the right operand",
-        )),
+        None,
         Answer::violated_initially("Inv", &[json!({"x":"<<0, 0>>"})]),
     );
 
@@ -977,14 +975,7 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a filter with effects TLC runs as it enumerates a lazy set",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]
@@ -1005,14 +996,7 @@ fn a_lazy_filter_stops_at_the_first_witness() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a lazy set whose member test fails as it enumerates",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]

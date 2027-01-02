@@ -1133,8 +1133,7 @@ impl<'a> AdmissionContext<'a> {
                                 && (*depth == 0) == (initial.size == 0)
                                 && (initial.inserted == 0) == (t.distinct == 0)
                                 && *depth
-                                    <= t.distinct - initial.inserted
-                                        + u64::from(initial.size > 0),
+                                    <= t.distinct - initial.inserted + u64::from(initial.size > 0),
                         )?;
                         match completion {
                             Completion::Exhausted => counts(*depth < bound.get())?,
