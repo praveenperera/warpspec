@@ -13,14 +13,14 @@ use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{ConstraintKind, ExpansionFault, Step, WalkRequest};
 
 use crate::generated::{BuildOutcome, OrderedBuild, OrderedWalk, Spec};
-use crate::rt::{self, ActionCut, CheckUses, Readings, RuntimeMeta};
+use crate::rt::{self, ActionCut, CheckUses, Readings, RuntimeMeta, Taking};
 use crate::search::row::{
     EncodingOrigin, RowStop, check_ordered_walk, failed_build, invariant_check, pruned_failure, violations,
 };
 
 const MULTI_ACTION: &str = "multi-action simulation fault requires per-action evaluation";
-const GENERATED: &str = "generation whose successors print or write TLC registers, which depends on TLC's choice among them";
-const PRUNED: &str = "a random walk to a successor whose CONSTRAINT and invariants both use TLC's registers or prints";
+const GENERATED: &str = "generation whose choices print or write TLC registers, where TLC evaluates only those it tries";
+const RAISED: &str = "a random walk to a successor whose CONSTRAINT raises and whose invariants use TLC's registers or prints";
 const SHARED: &str = "a random walk of a CONSTRAINT and an invariant that share a TLC register";
 const UNKNOWN: &str = "a random walk of a model that does not say what its actions print";
 
@@ -140,25 +140,12 @@ impl<St: Copy + AsRef<[u64]>> Tried<St> {
     /// [`Self::visit`] on the successor a walk just built, where the checks it ran as it did so
     /// use TLC's runtime as `uses` says
     fn visit_built<P: Spec<St = St>>(&mut self, mode: CheckMode, uses: CheckUses, c: Candidate<St>) -> Result<(), RowStop> {
-        let pruned = matches!(c.outcome, BuildOutcome::Pruned { .. });
-        let constraint_raised = matches!(c.outcome, BuildOutcome::Failed { fault, .. } if raised_by_constraint(fault));
-        let invariants_ran = uses.invariants && pruned;
-        // the walk ran the constraints first, and TLC the invariants, and the two may see each other
-        let out_of_order = if constraint_raised {
-            uses.invariants || rt::last_checked()
-        } else {
-            invariants_ran && uses.constraints && rt::last_checked()
-        };
-        if out_of_order {
-            return Err(RowStop::Refusal(PRUNED));
+        let raised = matches!(c.outcome, BuildOutcome::Failed { fault, .. } if raised_by_constraint(fault));
+        if raised && uses.invariants {
+            return Err(RowStop::Refusal(RAISED));
         }
         let checked = rt::checking(|| self.visit::<P>(mode, c));
-        if checked.is_ok() || invariants_ran {
-            rt::check_next();
-        } else {
-            // TLC asks the constraints of no successor that fails an invariant
-            rt::forget_generated();
-        }
+        if checked.is_ok() || raised { rt::check_next() } else { rt::fail_next() }
         checked
     }
 }
@@ -241,7 +228,7 @@ fn cut(ids: &[u32], through: &[u32], action: u32) -> ActionCut {
 fn by_action<P: Spec>(cur: &P::St, w: &WalkRequest, runtime: RuntimeMeta, draws: &mut Draws) -> Result<Tried<P::St>> {
     let Some(effects) = runtime.recovery else { return Ok(Tried::declined(UNKNOWN)) };
     let ids = P::meta().tlc_action_ids;
-    rt::depth_first(|| {
+    rt::expanding(Taking::InvariantsFirst, || {
         let mut tried = Tried::<P::St>::new();
         for action in draws.rng.action_order(w.actions as usize) {
             let action = u32::try_from(action)?;
@@ -285,23 +272,31 @@ fn by_action<P: Spec>(cur: &P::St, w: &WalkRequest, runtime: RuntimeMeta, draws:
     })
 }
 
-/// The one successor `-generate` draws. TLC builds them all before it draws, so only a step with
-/// at most one has effects the draw does not decide
+/// The one successor `-generate` draws. TLC evaluates the choices it tries and no other, so only
+/// a step with at most one has effects the draws do not decide
 fn chosen<P: Spec>(cur: &P::St, level: u64, w: &WalkRequest, runtime: RuntimeMeta, draws: &mut Draws) -> Result<Tried<P::St>> {
     let Some(effects) = runtime.recovery else { return Ok(Tried::declined(UNKNOWN)) };
     let (built, refused, read) = Readings::at(level).lend(|| (builds::<P>(cur), rt::refused(), rt::read_lent()));
     if !refused && !(read && effects.checks.constraints) {
         return Tried::of::<P>(built?, w, CheckMode::Generate, draws);
     }
-    if w.actions > 1 || effects.checks.constraints {
+    if w.actions > 1 {
         return Ok(Tried::declined(GENERATED));
     }
-    rt::depth_first(|| {
+    rt::expanding(Taking::InvariantsFirst, || {
         let built = rt::through_action(ActionCut::ALL, || builds::<P>(cur))?;
-        if built.len() > 1 {
+        let mut tried = Tried::new();
+        let mut built = built.into_iter();
+        let (only, more) = (built.next(), built.next());
+        if more.is_some() {
             return Ok(Tried::declined(GENERATED));
         }
-        rt::check_next();
-        Tried::of::<P>(built, w, CheckMode::Generate, draws)
+        if let Some(only) = only {
+            tried.stop = tried.visit_built::<P>(CheckMode::Generate, effects.checks, only).err();
+        }
+        if rt::collided() {
+            tried.stop = Some(RowStop::Refusal(SHARED));
+        }
+        Ok(tried)
     })
 }

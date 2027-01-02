@@ -39,7 +39,8 @@ use color_eyre::eyre::Result;
 use warpspec_abi::CHECK_EFFECT;
 use warpspec_abi::wire::{PathRows, PrintedValues as Line, ProposedEffects, ProposedPrints, RowInputs, SearchPrints};
 
-use ahead::{Ahead, Use};
+pub(crate) use ahead::Taking;
+use ahead::{Ahead, By, Use};
 pub(crate) use used::Used;
 use writes::RowWrites;
 
@@ -171,12 +172,14 @@ impl ActionCut {
     }
 
     fn holds(self, fx: u64) -> bool {
-        fx > u64::from(self.after) && (self.last == Self::ALL.last || fx <= u64::from(self.last))
+        let number = fx & !CHECK_EFFECT;
+        number > u64::from(self.after) && (self.last == Self::ALL.last || number <= u64::from(self.last))
     }
 }
 
-/// What a model names an effect or a read by: its number, and its place among the iterations of
-/// the run-time loops around it. Number 0 happens afresh on each evaluation
+/// What a model names an effect or a read by: its number, with [`CHECK_EFFECT`] set for a
+/// constraint's, and its place among the iterations of the run-time loops around it. Number 0
+/// happens afresh on each evaluation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Site {
     fx: u64,
@@ -267,16 +270,16 @@ impl Owner {
         let before = self.registers.insert(i, v);
         self.writes.wrote(i, before);
         if let Some(ahead) = &mut self.ahead {
-            ahead.uses(fx == 0, i, Use::Write { before });
+            ahead.uses(By::of(fx), i, Use::Write { before });
         }
         if let Some((used, _)) = &mut self.watched {
-            used.wrote(fx == 0, i);
+            used.wrote(By::of(fx), i);
         }
     }
 
     fn print(&mut self, fx: u64, line: Line) {
         let now = match &mut self.ahead {
-            Some(ahead) => ahead.print(fx == 0, line),
+            Some(ahead) => ahead.print(By::of(fx), line),
             None => Some(line),
         };
         self.lines.extend(now);
@@ -560,9 +563,9 @@ pub(crate) fn start_level(depth: u64) {
     with_owner(|o| o.levels.push((depth, o.lines.len())));
 }
 
-/// Expands a state for a depth-first search, which checks an action's successors only once it has
-/// generated them all ([`generated`], [`checking`])
-pub(crate) fn depth_first<T>(expand: impl FnOnce() -> T) -> T {
+/// Expands a state for a search that takes the checks of a successor as `taking` says, not as the
+/// walk runs them ([`generated`], [`checking`])
+pub(crate) fn expanding<T>(taking: Taking, expand: impl FnOnce() -> T) -> T {
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
@@ -574,7 +577,7 @@ pub(crate) fn depth_first<T>(expand: impl FnOnce() -> T) -> T {
             });
         }
     }
-    with_owner(|o| o.ahead = Some(Ahead::default()));
+    with_owner(|o| o.ahead = Some(Ahead::new(taking)));
     let _done = Done;
     expand()
 }
@@ -593,7 +596,7 @@ pub(crate) fn through_action<T>(cut: ActionCut, walk: impl FnOnce() -> T) -> T {
     walk()
 }
 
-/// Runs `f` on the checks a depth-first walk ran ahead, with the registers
+/// Runs `f` on the checks a walk ran ahead, with the registers
 fn ahead<T: Default>(f: impl FnOnce(&mut Ahead, &mut RegisterFile) -> T) -> T {
     thread(|t| match &mut t.authority {
         Authority::Owner(Owner { ahead: Some(ahead), registers, .. }) => f(ahead, registers),
@@ -601,18 +604,18 @@ fn ahead<T: Default>(f: impl FnOnce(&mut Ahead, &mut RegisterFile) -> T) -> T {
     })
 }
 
-/// A depth-first walk built a successor: what its checks did waits for it, or never happened where
+/// A walk built a successor: what its checks did waits for it, or never happened where
 /// the successor is not `mine` to check
 pub(crate) fn generated(mine: bool) {
-    ahead(|ahead, registers| if mine { ahead.built() } else { ahead.drop_last(registers) });
+    ahead(|ahead, registers| if mine { ahead.built(registers) } else { ahead.drop_last(registers) });
 }
 
-/// Forgets the successors a depth-first search generated, as Next failed before it checked any
+/// Forgets the successors the search generated, as Next failed before it checked any
 pub(crate) fn forget_generated() {
     ahead(|ahead, registers| ahead.drop_waiting(registers));
 }
 
-/// Checks the successors a depth-first search generated, each once [`check_next`] says it is next
+/// Checks the successors the search generated, each once [`check_next`] says it is next
 pub(crate) fn checking<T>(check: impl FnOnce() -> T) -> T {
     struct Done;
     impl Drop for Done {
@@ -625,12 +628,6 @@ pub(crate) fn checking<T>(check: impl FnOnce() -> T) -> T {
     check()
 }
 
-/// Whether what the checks of the last successor the walk built did shows: a print, or a register
-/// read or written
-pub(crate) fn last_checked() -> bool {
-    ahead(|ahead, _| ahead.last_checked())
-}
-
 /// The search checks the next successor it generated
 pub(crate) fn check_next() {
     let lines = ahead(|ahead, _| ahead.check_next());
@@ -639,10 +636,19 @@ pub(crate) fn check_next() {
     }
 }
 
+/// The next successor the search generated fails an invariant before TLC asks its constraints
+pub(crate) fn fail_next() {
+    let lines = ahead(Ahead::fail_next);
+    if !lines.is_empty() {
+        with_owner(|o| o.lines.extend(lines));
+    }
+}
+
 /// `walk` over a state's successors, doing the effects of one action as [`through_action`] does,
-/// with what the checks of each successor it called [`generated`] printed instead of printing it
+/// with what the constraints of each successor it called [`generated`] printed instead of printing
+/// it. The invariants it ran did nothing
 pub(crate) fn generate<T>(cut: ActionCut, walk: impl FnOnce() -> T) -> (T, Vec<Vec<Line>>) {
-    depth_first(|| {
+    expanding(Taking::Constraints, || {
         let walked = through_action(cut, walk);
         (walked, ahead(|ahead, _| ahead.take_lines()))
     })
@@ -760,7 +766,7 @@ impl Thread {
         match self.cut {
             ActionReplay::Through(0) => return false,
             ActionReplay::Through(warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS) if fx != 0 => {}
-            ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => return false,
+            ActionReplay::Through(cut) if fx == 0 || fx & !CHECK_EFFECT > u64::from(cut) => return false,
             ActionReplay::Generating(_) if self.waits(fx) => return false,
             ActionReplay::Search | ActionReplay::Through(_) | ActionReplay::Generating(_) => {}
         }
@@ -823,10 +829,10 @@ impl Thread {
     fn observe(&mut self, fx: u64, i: i64) -> Option<i64> {
         if let Authority::Owner(owner) = &mut self.authority {
             if let Some(ahead) = &mut owner.ahead {
-                ahead.uses(fx == 0, i, Use::Read);
+                ahead.uses(By::of(fx), i, Use::Read);
             }
             if let Some((used, _)) = &mut owner.watched {
-                used.read(fx == 0, i);
+                used.read(By::of(fx), i);
             }
         } else {
             self.read_lent = true;
@@ -1368,7 +1374,7 @@ mod tests {
         through_action(ActionCut::through(3), || {
             for n in 1..=2 {
                 print(n, n as i64);
-                print(0, 10 + n as i64);
+                print(n | CHECK_EFFECT, 10 + n as i64);
                 generated(true);
             }
             print(3, 3);
@@ -1380,7 +1386,7 @@ mod tests {
     #[test]
     fn a_depth_first_action_is_checked_once_all_of_it_is_generated() {
         let _runtime = runtime_alone();
-        depth_first(|| {
+        expanding(Taking::Later, || {
             two_successors();
             checking(|| {
                 for n in 1..=2 {
@@ -1406,7 +1412,7 @@ mod tests {
         let made = |cuts: &[ActionCut]| {
             let _runtime = runtime_alone();
             for cut in cuts {
-                depth_first(|| through_action(*cut, walk));
+                expanding(Taking::Later, || through_action(*cut, walk));
             }
             let made = finish().unwrap();
             (made.registers, made.prints)
@@ -1420,7 +1426,7 @@ mod tests {
     #[test]
     fn successors_never_checked_leave_no_effect_of_their_checks() {
         let _runtime = runtime_alone();
-        depth_first(|| {
+        expanding(Taking::Later, || {
             expand_begin();
             reg_set(true, 1, 0, 1, 5);
             // another action's successor, which its own walk checks
@@ -1442,7 +1448,7 @@ mod tests {
     fn a_register_shared_out_of_tlc_s_order_is_seen() {
         let shared = |next: fn(), check: fn(), last: fn()| {
             let _runtime = runtime_alone();
-            depth_first(|| {
+            expanding(Taking::Later, || {
                 expand_begin();
                 next();
                 check();
@@ -1470,14 +1476,14 @@ mod tests {
             });
         };
         let _runtime = runtime_alone();
-        depth_first(|| {
+        expanding(Taking::Later, || {
             generated(true);
             reg_get(0, 0, 1);
             generated(true);
             invariant(|| { reg_get(0, 0, 1); });
             assert!(!collided());
         });
-        depth_first(|| {
+        expanding(Taking::Later, || {
             generated(true);
             reg_get(0, 0, 1);
             generated(true);

@@ -24,6 +24,7 @@ use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
 use crate::live::{self, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
+use crate::uses::Uses;
 use crate::value::Value;
 use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
@@ -344,23 +345,24 @@ pub(super) fn walk<'a>(
 
     let action_count = m.actions.get().expect("startup split").len();
     let multi_action = action_count > 1;
-    let pure_constraints = m
+    let constraint_uses = m
         .state_constraints()
         .chain(m.action_constraints(Asked::All))
-        .all(|c| prog.uses.expr(c).is_pure());
+        .fold(Uses::NONE, |u, c| u.with(prog.uses.expr(c)));
     let next_uses = prog
         .plan
         .next
         .as_ref()
-        .map_or(crate::uses::Uses::NONE, |e| prog.uses.expr(e));
-    if generate && (!pure_constraints || (multi_action && next_uses.observable())) {
+        .map_or(Uses::NONE, |e| prog.uses.expr(e));
+    if generate && multi_action && next_uses.observable() {
         return Err(generation_effects());
     }
-    if sim.replay.is_some()
-        && exec
-            .successors
-            .any_of(crate::uses::Uses::DRAWS.with(crate::uses::Uses::WRITES_REGISTERS))
-    {
+    // an earlier behavior's draws and writes decide where a later one starts, which a claim says
+    let unknown_start = match witness {
+        Some(w) if w.start_known => Uses::DRAWS,
+        Some(_) | None => Uses::DRAWS.with(Uses::WRITES_REGISTERS),
+    };
+    if sim.replay.is_some() && exec.successors.any_of(unknown_start) {
         return Err(Stop::Unsupported(
             "replay with random draws or register writes shared between behaviors".into(),
         ));
@@ -485,7 +487,7 @@ pub(super) fn walk<'a>(
                         let successor = !matches!(fail, SimFail::Constraint(..));
                         // a pure constraint can annotate the witness but cannot replace the first failure
                         let pruned = successor
-                            && pure_constraints
+                            && constraint_uses.is_pure()
                             && matches!(
                                 checks.constraint().and_then(|kept| if kept {
                                     checks.action_constraint()
@@ -520,6 +522,8 @@ pub(super) fn walk<'a>(
                             rng: &mut rng,
                             retries: &mut retries,
                             refuse: sim.refuse_draws,
+                            classify: !constraint_uses.observable()
+                                && !exec.may_differ(constraint_uses, exec.successors),
                         },
                         &mut visit_bool,
                     )?

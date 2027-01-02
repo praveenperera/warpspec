@@ -498,7 +498,7 @@ impl ExecutionPlan {
     /// Whether `uses`, evaluated again after the search, can see values other than the
     /// search's evaluation saw: it draws or reads the host or context, or reads registers that
     /// `writes` can change
-    fn may_differ(&self, uses: Uses, writes: Uses) -> bool {
+    pub(crate) fn may_differ(&self, uses: Uses, writes: Uses) -> bool {
         uses.varies()
             || (uses.any_of(Uses::READS_REGISTERS) && writes.any_of(Uses::WRITES_REGISTERS))
     }

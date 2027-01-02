@@ -1,5 +1,5 @@
-//! Events denied by a probe and how the runtime numbers effects Init records, the one owner of
-//! the bit that sets a CONSTRAINT's effect on an initial state apart from Init's own
+//! Events denied by a probe and how the runtime numbers effects, the one owner of the bit that
+//! sets a CONSTRAINT's effect apart from Init's own or Next's
 //!
 //! TLC's breadth-first search does Init's own effects and those the CONSTRAINT makes on each
 //! initial state in Init's order, while its `-dfid` computes all of Init, doing Init's own,
@@ -34,8 +34,9 @@ impl From<EffectEvent> for DeniedEffect {
     }
 }
 
-/// Set in the number of an effect the CONSTRAINT made on an initial state, beside the state's
-/// place in Init's order; every other effect number stays below it
+/// Set in the number of an effect a CONSTRAINT made: on an initial state beside the state's place
+/// in Init's order, and on a successor beside its number in Next's walk order. Every number
+/// itself stays below it
 pub const CHECK_EFFECT: u64 = 1 << 32;
 
 /// Where one of Init's recorded effects falls: Init's own evaluation, or a CONSTRAINT on an

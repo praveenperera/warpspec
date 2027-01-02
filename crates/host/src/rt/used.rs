@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::Line;
+use super::ahead::By;
 
 #[derive(Debug, Default)]
 pub(crate) struct Used {
@@ -19,20 +20,20 @@ impl Used {
         self.lines.is_empty() && self.reads.is_empty() && self.writes.is_empty()
     }
 
-    /// Notes a read of register `key`, by a check where `unnumbered`
-    pub(super) fn read(&mut self, unnumbered: bool, key: i64) {
+    /// Notes a read of register `key`, made by `by`
+    pub(super) fn read(&mut self, by: By, key: i64) {
         self.reads.insert(key);
-        self.note_check(unnumbered, key);
+        self.note_check(by, key);
     }
 
-    /// Notes a write of register `key`, by a check where `unnumbered`
-    pub(super) fn wrote(&mut self, unnumbered: bool, key: i64) {
+    /// Notes a write of register `key`, made by `by`
+    pub(super) fn wrote(&mut self, by: By, key: i64) {
         self.writes.insert(key);
-        self.note_check(unnumbered, key);
+        self.note_check(by, key);
     }
 
-    fn note_check(&mut self, unnumbered: bool, key: i64) {
-        if unnumbered {
+    fn note_check(&mut self, by: By, key: i64) {
+        if by != By::Next {
             self.checked.insert(key);
         }
     }

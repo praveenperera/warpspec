@@ -30,7 +30,6 @@ const ORBIT: &str = "a safety-temporal violation TLC meets in the graph of orbit
 const VIEWED: &str = "a temporal check under a VIEW that expands one of several successors with the same VIEW again";
 const STOPPED: &str = "a temporal check that prints or writes registers again after the search stopped";
 pub(super) const ATOM: &str = "a temporal predicate that raises on a state TLC expands again";
-const PRUNED: &str = "a temporal check that expands a state again whose pruned successor an invariant prints for";
 const CHECKS: &str = "a temporal check that expands a state again where a CONSTRAINT uses a register the expansion writes";
 const FAILED: &str = "a temporal check that expands a state again, where Next or a constraint now fails";
 const UNKNOWN: &str = "a temporal check that expands a state again to a successor the search never found";
@@ -50,7 +49,6 @@ pub(super) enum Revisited {
 pub(super) struct Revisits {
     /// Registers used only as counters, whose bumps give one value in every order
     counters: &'static [i64],
-    invariants: bool,
     graphs: Vec<TlcGraph>,
     actions: Vec<Action>,
     /// TLC stops at the last expansion, on a violation the orbits alone do not prove
@@ -113,7 +111,6 @@ impl Revisits {
         let revisits = recovery.revisits?;
         Some(Self {
             counters: revisits.counters,
-            invariants: recovery.checks.invariants,
             graphs: revisits.tableaux.iter().map(graph).collect(),
             actions: Action::all::<P>(recovery.through),
             stops: false,
@@ -232,7 +229,6 @@ impl Revisits {
             succs,
             particles,
             actions: &self.actions,
-            invariants: self.invariants,
             units: Vec::new(),
             depths: HashMap::new(),
             nested: Vec::new(),
@@ -267,7 +263,6 @@ struct Expansion<'a, P: Spec> {
     succs: &'a [(u32, Visit<P::St>)],
     particles: Vec<Particle>,
     actions: &'a [Action],
-    invariants: bool,
     /// What each state expanded again used, with the states it led to
     units: Vec<Used>,
     depths: HashMap<u32, Depth>,
@@ -344,9 +339,6 @@ impl<P: Spec> Expand for Expansion<'_, P> {
     fn kept(&mut self, _: &Self::State, t: &Self::State) -> std::result::Result<Option<u32>, Stop> {
         let Some(built) = &t.built else { return Err(Stop::Refused(UNKNOWN)) };
         if !built.lines.is_empty() {
-            if !built.kept && self.invariants {
-                return Err(Stop::Refused(PRUNED));
-            }
             rt::print(&built.lines);
         }
         if !built.kept {

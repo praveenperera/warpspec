@@ -1416,7 +1416,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         assert_eq!(fb.status.code(), Some(1), "{backend}: {}", stdout(&fb));
         assert!(
             stdout(&fb).contains(if matches!(backend, "jit" | "rustc") {
-                "requires the interpreter"
+                "generation whose choices print or write TLC registers"
             } else {
                 "cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"
             }),
@@ -1424,7 +1424,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             stdout(&fb)
         );
 
-        // 2. Single-successor CONSTRAINT effect alongside INVARIANT is refused
+        // 2. A step with one choice runs its CONSTRAINT's effect after its INVARIANT, as TLC does
         let sc = tlc_on(
             backend,
             dir.path(),
@@ -1438,13 +1438,9 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "SingleConstraintEffect",
             ],
         );
-        assert_eq!(sc.status.code(), Some(1), "{backend}: {}", stdout(&sc));
+        assert_eq!(sc.status.code(), Some(0), "{backend}: {}", stdout(&sc));
         assert!(
-            stdout(&sc).contains(if matches!(backend, "jit" | "rustc") {
-                "requires the interpreter"
-            } else {
-                "cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"
-            }),
+            stdout(&sc).contains("The number of states generated: 3"),
             "{backend}: {}",
             stdout(&sc)
         );

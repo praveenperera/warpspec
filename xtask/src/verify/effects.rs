@@ -388,9 +388,9 @@ impl Panel {
             .arg(format!("{}.tla", model.module));
         match util::capture(&mut cmd, Some(self.timeout))? {
             Waited::TimedOut => Ok(Run::TimedOut),
-            Waited::Done(out) => {
-                tool_run(&out).wrap_err_with(|| format!("TLC on {} ({reference:?})", model.name))
-            }
+            Waited::Done(out) => Ok(tool_run(&out).unwrap_or_else(|e| {
+                Run::Refused(format!("TLC's {reference:?} output does not read: {e:#}"))
+            })),
         }
     }
 
@@ -424,8 +424,12 @@ impl Panel {
         };
         if compatible {
             cmd.env("WARPSPEC_CPU_BACKEND", mode.backend());
-            cmd.args(["tlc", "-tool", "-workers", "1", "-noGenerateSpecTE"])
-                .args(["-metadir", "states", "-config"])
+            cmd.args(["tlc", "-tool", "-workers", "1", "-noGenerateSpecTE"]);
+            // a random walk saves no state, so `warpspec tlc` refuses the option on one
+            if !matches!(mode, Mode::Simulate | Mode::Generate) {
+                cmd.args(["-metadir", "states"]);
+            }
+            cmd.arg("-config")
                 .arg(format!("{}.cfg", model.cfg))
                 .args(mode.reference().flags())
                 .arg(format!("{}.tla", model.module));

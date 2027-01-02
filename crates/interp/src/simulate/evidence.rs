@@ -60,7 +60,9 @@ pub(super) struct Witness {
     pub(super) initial_count: u64,
     pub(super) ordinal: u64,
     pub(super) initial: Vec<Value>,
-    /// The registers as the behavior started, where the walks use any
+    /// Whether the claim says what the behavior started from
+    pub(super) start_known: bool,
+    /// The registers as the behavior started, none where startup left them so
     pub(super) registers: Option<HashMap<Register, Value>>,
     pub(super) steps: Vec<Transition>,
     pub(super) successors: Vec<Transition>,
@@ -156,6 +158,7 @@ impl Evidence {
             }
             _ => return Err(invalid()),
         };
+        let start_known = !matches!(done.rows, ClaimedRows::Unsaid);
         let registers = match (std::mem::take(&mut done.rows), &end) {
             (ClaimedRows::Each(_), Claimed::Init(_)) => return Err(invalid()),
             (ClaimedRows::Each(mut rows), _) => rows.pop().map(|row| row.registers),
@@ -174,6 +177,7 @@ impl Evidence {
                 initial_count: stats.initial,
                 ordinal: initial.ordinal,
                 initial: state,
+                start_known,
                 registers,
                 steps: steps
                     .iter()

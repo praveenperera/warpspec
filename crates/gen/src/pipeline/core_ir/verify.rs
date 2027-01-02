@@ -20,7 +20,7 @@ use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_abi::{CHECK_EFFECT, FaultStage};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{
-    ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
+    ActiveCheck, CompilerInput, Compound, ModelPurpose, StartupRegister, TemporalAtom, TemporalTest,
 };
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 
@@ -566,7 +566,7 @@ pub fn verify_core<'i, 's>(
     })
 }
 
-impl Verifier<'_> {
+impl<'p> Verifier<'p> {
     fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> V<T>) -> V<T> {
         self.scopes.push(HashSet::new());
         let r = f(self);
