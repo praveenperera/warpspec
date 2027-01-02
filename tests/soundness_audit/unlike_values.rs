@@ -173,3 +173,47 @@ crate::support::case_tests! {
     injective => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"x < 2 \/ Cardinality(DOMAIN ((20 :> x) @@ (10 :> TRUE))) = 2", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
     tuples_of_two_lengths => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "((<<x>> :> 1) @@ (<<x, TRUE>> :> 2))[<<x>>] = 1", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
 }
+
+crate::support::case_tests! {
+    /// TLC compares two described sets that it has not listed by the sets they are made of, and a
+    /// listed one member by member. Both meet the same two values of unlike kinds here
+    described_sets_compare_as_what_they_are_made_of, answers;
+    functions => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [1..1 -> 0..1] ELSE [1..1 -> BOOLEAN]) # [1..1 -> BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    functions_reversed => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "[1..1 -> BOOLEAN] # (IF x = 0 THEN [1..1 -> 0..1] ELSE [1..1 -> BOOLEAN])", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    functions_later => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [1..1 -> 0..1] ELSE [1..1 -> BOOLEAN]) # [1..1 -> {5, 6}]", view: "", exit: 76, counts: (2, 2, 2), trace: &["x = 0, y = 0", "x = 1, y = 0"] },
+    functions_on_other_keys => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"(IF x = 0 THEN [{"a", "b"} -> {1}] ELSE [{"a", "c"} -> {1}]) # [{"a", "b"} -> {TRUE}]"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    records => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [a : 0..1] ELSE [a : BOOLEAN]) # [a : BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    records_second_field => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [a : {1}, b : {1, 2}] ELSE [a : {2}, b : {1, 2}]) # [a : {1}, b : BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    tuples => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"(IF x = 0 THEN (1..1) \X (0..1) ELSE (1..1) \X BOOLEAN) # ((1..1) \X BOOLEAN)", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    subsets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN SUBSET (0..1) ELSE SUBSET BOOLEAN) # SUBSET BOOLEAN", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    subsets_of_functions => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN SUBSET [1..1 -> {1, 2}] ELSE SUBSET [1..1 -> {1, 3}]) # SUBSET [1..1 -> {TRUE, FALSE}]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    functions_to_subsets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [1..1 -> SUBSET {1, 2}] ELSE [1..1 -> SUBSET {1}]) # [1..1 -> SUBSET BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    subsets_of_nothing => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN SUBSET {} ELSE SUBSET {1}) # SUBSET {TRUE}", view: "", exit: 76, counts: (2, 2, 2), trace: &["x = 0, y = 0", "x = 1, y = 0"] },
+}
+
+/// `Assert` writes its message before it raises, so a set there that TLC cannot sort is the
+/// error it reports. A compiled search stops at a message known only at run time
+#[test]
+fn a_failed_assert_sorts_its_message_first() {
+    for (next, exit, counts) in [
+        ("IF Assert(x > 0, {x, TRUE}) THEN 1 ELSE 2", 75, (1, 1, 1)),
+        (
+            "IF Assert(FALSE, <<{{x}, {TRUE}}>>) THEN 1 ELSE 2",
+            75,
+            (1, 1, 1),
+        ),
+        ("IF Assert(x > 0, {x, 3}) THEN 1 ELSE 2", 14, (1, 1, 1)),
+        ("IF Assert(x = 0, {x, TRUE}) THEN 0 ELSE 2", 0, (1, 2, 1)),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = {next}\n====\n"
+        );
+        let trace: &[&str] = if exit == 0 { &[] } else { &["x = 0"] };
+        let answer = Answer::new(exit, counts).trace(trace);
+        for backend in [AUTO_COLD, "interp"] {
+            for (at, (code, v)) in check_modes(&tla, "INIT Init\nNEXT Next\n", &[], backend) {
+                answer.assert_on(backend, &format!("{next} on {at}"), code, &v);
+            }
+        }
+    }
+}

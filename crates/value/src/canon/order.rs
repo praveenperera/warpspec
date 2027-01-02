@@ -159,6 +159,15 @@ impl From<Ordering> for Compared {
 }
 
 impl Compared {
+    /// The answer of two walks of which TLC makes one
+    fn also(self, other: Compared) -> Compared {
+        let differs = |c| matches!(c, Compared::Less | Compared::Greater);
+        match self == other || (differs(self) && differs(other)) {
+            true => self,
+            false => Compared::Unfixed,
+        }
+    }
+
     /// TLC's answer, or the error or refusal of `op` on the values the closures name
     fn answer<'s, S: Store + ?Sized>(
         self,
@@ -224,18 +233,137 @@ fn compare_nodes<'s, S: Store + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>
         return Compared::Fails;
     }
     if let (Node::Set(xs), Node::Set(ys)) = (a, b) {
-        // TLC tells an unlisted set that is empty from one that is not before it compares parts
-        if s.held().unlisted && !xs.is_empty() && !ys.is_empty() {
-            return Compared::Unfixed;
-        }
-        return parts(xs.len(), ys.len(), |i| {
-            compare(s, s.child(&xs[i]), s.child(&ys[i]))
-        });
+        return compare_sets(s, xs, ys);
     }
     match (Fcn::of(a), Fcn::of(b)) {
         (Some(f), Some(g)) => compare_fcns(s, f, g),
         _ => cmp_nodes(s, a, b).into(),
     }
+}
+
+/// Two sets by size, then member by member, which for two that TLC has not listed must also be
+/// what comparing the sets they are made of gives
+fn compare_sets<S: Store + ?Sized>(s: &S, xs: &[S::Child], ys: &[S::Child]) -> Compared {
+    let listed = parts(xs.len(), ys.len(), |i| {
+        compare(s, s.child(&xs[i]), s.child(&ys[i]))
+    });
+    if !s.held().unlisted || xs.is_empty() || ys.is_empty() {
+        return listed;
+    }
+    let (Some(x), Some(y)) = (Made::of(s, xs), Made::of(s, ys)) else {
+        return listed;
+    };
+    x.against(s, &y).into_iter().fold(listed, Compared::also)
+}
+
+/// The sets TLC may hold in place of the members of one it has not listed
+enum Made<'s, S: Store + ?Sized> {
+    /// The set of every subset of these values
+    Power(Vec<S::Child>),
+    /// Every function with the keys of this one and, at each, a value of its set
+    Product(Fcn<'s, S>, Vec<Vec<S::Child>>),
+}
+
+impl<'s, S: Store + ?Sized> Made<'s, S> {
+    /// What `xs` are all of, if anything
+    fn of(s: &'s S, xs: &'s [S::Child]) -> Option<Self> {
+        let first = s.node(s.child(xs.first()?));
+        let Some(f) = Fcn::of(first) else {
+            let mut all = Vec::new();
+            for x in xs {
+                let Node::Set(part) = s.node(s.child(x)) else {
+                    return None;
+                };
+                all.extend_from_slice(part);
+            }
+            let base = listed(s, &all);
+            let subsets = 1usize.checked_shl(u32::try_from(base.len()).ok()?)?;
+            return (subsets == xs.len()).then_some(Made::Power(base));
+        };
+        let graphs = xs
+            .iter()
+            .map(|x| Fcn::of(s.node(s.child(x))).filter(|g| same_keys(s, f, *g)))
+            .collect::<Option<Vec<_>>>()?;
+        let at = |i| {
+            listed(
+                s,
+                &graphs
+                    .iter()
+                    .map(|g| g.val_child(i).clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let sets: Vec<_> = (0..f.len()).map(at).collect();
+        let size = sets
+            .iter()
+            .try_fold(1usize, |n, set| n.checked_mul(set.len()))?;
+        (size == xs.len()).then_some(Made::Product(f, sets))
+    }
+
+    /// Whether this may be `[D -> R]`, which has the one set `R` at every key
+    fn has_one_range(&self, s: &'s S) -> bool {
+        match self {
+            Made::Power(_) => false,
+            Made::Product(_, sets) => sets.windows(2).all(|two| {
+                let (a, b) = (&two[0], &two[1]);
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| s.identical(s.child(x), s.child(y)))
+            }),
+        }
+    }
+
+    /// What TLC makes of the two in each pair of its classes that may hold them
+    fn against(&self, s: &'s S, other: &Self) -> Vec<Compared> {
+        match (self, other) {
+            (Made::Power(xs), Made::Power(ys)) => vec![compare_sets(s, xs, ys)],
+            (Made::Product(f, xs), Made::Product(g, ys)) => {
+                let sets = |i: usize| compare_sets(s, &xs[i], &ys[i]);
+                let mut all = Vec::new();
+                match (*f, *g) {
+                    (Fcn::Seq(_), Fcn::Seq(_)) => all.push(parts(xs.len(), ys.len(), sets)),
+                    // `SetOfRcdsValue` takes each name with its set
+                    (Fcn::Rec(fs), Fcn::Rec(gs)) => {
+                        all.push(parts(fs.len(), gs.len(), |i| {
+                            match s.str_cmp(&fs[i].0, &gs[i].0) {
+                                Ordering::Equal => sets(i),
+                                other => other.into(),
+                            }
+                        }))
+                    }
+                    _ => {}
+                }
+                if self.has_one_range(s) && other.has_one_range(s) {
+                    all.push(match (compare_domains(s, *f, *g), f.is_empty()) {
+                        (Compared::Equal, false) => sets(0),
+                        (domains, _) => domains,
+                    });
+                }
+                all
+            }
+            (Made::Power(_), Made::Product(..)) | (Made::Product(..), Made::Power(_)) => Vec::new(),
+        }
+    }
+}
+
+/// Whether two functions have the same keys
+fn same_keys<'s, S: Store + ?Sized>(s: &'s S, f: Fcn<'s, S>, g: Fcn<'s, S>) -> bool {
+    f.len() == g.len()
+        && (0..f.len())
+            .all(|i| cmp_nodes(s, f.key(s, i).node(s), g.key(s, i).node(s)) == Ordering::Equal)
+}
+
+/// The domains of two functions as the sets they are
+fn compare_domains<'s, S: Store + ?Sized>(s: &'s S, f: Fcn<'s, S>, g: Fcn<'s, S>) -> Compared {
+    if let (Fcn::Fun(f), Fcn::Fun(g)) = (f, g) {
+        let keys = |kv: &[(S::Child, S::Child)]| kv.iter().map(|(k, _)| k.clone()).collect();
+        let (f, g): (Vec<_>, Vec<_>) = (keys(f), keys(g));
+        return compare_sets(s, &f, &g);
+    }
+    parts(f.len(), g.len(), |i| {
+        compare_nodes(s, f.key(s, i).node(s), g.key(s, i).node(s))
+    })
 }
 
 /// Two collections by size, then part by part to the first two that are not equal

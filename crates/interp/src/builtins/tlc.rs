@@ -14,10 +14,16 @@ use crate::eval::{Ctx, Draws, Env, Machine, Queue, Register, Shared, Stage};
 use crate::value::{self, Dom, Lazy, Value};
 
 /// TLC's `Assert`, whose Java holds only on TRUE: any other value, a non-Boolean one included,
-/// fails it
+/// fails it. TLC writes the message first, and a set it cannot sort there is the error it
+/// reports
 pub(super) fn assert(holds: &Value, message: &Value) -> R<Value> {
     if matches!(holds, Value::Bool(true)) {
         return Ok(Value::TRUE);
+    }
+    match value::check_diagnostic(message) {
+        // a deferred function or filter in the text says nothing about a sort
+        Ok(()) | Err(Fault::Unsupported(_)) => {}
+        Err(fault) => return Err(fault),
     }
     Err(Fault::Assert(format!(
         "The first argument of Assert evaluated to FALSE; the second argument was:\n{message}"
