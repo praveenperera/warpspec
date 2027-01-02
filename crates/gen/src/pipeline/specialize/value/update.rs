@@ -60,7 +60,7 @@ impl<'a> Spec<'a> {
     }
 
     /// `[f EXCEPT ...]`: each update in order, on the function the ones before it left
-    pub(super) fn except(
+    pub(in crate::pipeline::specialize) fn except(
         &mut self,
         f: &'a Expr,
         ups: &'a [(Vec<PathEl>, Expr)],

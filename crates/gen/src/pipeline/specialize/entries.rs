@@ -2,15 +2,15 @@
 //! Keep those facts with the evaluated value, including through local caches and joins.
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Name, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
 
-use super::env::{Callable, Env};
+use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::SetVal;
 use super::value::{Demand, all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
-use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
+use crate::pipeline::analysis::{ExceptUpdate, FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
@@ -220,6 +220,13 @@ pub(super) enum RawEntries {
     /// An upper bound, not evidence that any particular entry survives.
     Bounded(u64),
     Unknown,
+}
+
+/// One step from a function to a value in it
+#[derive(Clone)]
+enum Selector<'a> {
+    Field(Name),
+    Key(&'a [Expr], Env<'a>),
 }
 
 /// What a conditional learns of the entries of the set one of its arms yields
@@ -746,8 +753,13 @@ impl<'a> Spec<'a> {
                 {
                     Some(self.vector_limit())
                 }
-                ExprKind::Field(..) if !self.facts.effects.at(expr.id()).any() => {
-                    match self.trial(|s| s.field_entries(expr, env, st)) {
+                ExprKind::Field(..) | ExprKind::App(..) | ExprKind::Local(_)
+                    if matches!(sorts::of(&v.value), Sort::Set(_) | Sort::Dynamic) =>
+                {
+                    let selected = self.trial(|s| {
+                        s.selected_entries(expr, env, &mut Vec::new(), st, super::MAX_UNFOLD as u32)
+                    });
+                    match selected {
                         Ok(n) => n,
                         Err(h @ Halt::Halted(_)) => return Err(h),
                         Err(Halt::Fails(_) | Halt::Decline(_)) => None,
@@ -762,46 +774,148 @@ impl<'a> Spec<'a> {
         Ok(v)
     }
 
-    /// Follow projections through pure record constructors. A trial can supply a static
-    /// bound, but none of the temporaries it emits can escape into the caller.
-    fn field_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<u64>> {
-        let mut fields = Vec::new();
-        let (mut current, mut scope) = (expr, env.clone());
-        for _ in 0..super::MAX_UNFOLD {
-            self.charge(1)?;
-            let Some(resolved) = self.unwrap_set_tracked(st, current, &scope) else {
+    /// The most entries of the set a field, an application or `@` selects, from the constructor
+    /// and the updates that made it. A trial can supply the bound, but none of the temporaries
+    /// it emits can escape into the caller
+    fn selected_entries(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        path: &mut Vec<Selector<'a>>,
+        st: &St,
+        depth: u32,
+    ) -> R<Option<u64>> {
+        self.charge(1)?;
+        let Some(next) = depth.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some((current, scope)) = self.unwrap_set_tracked(st, expr, env) else {
+            return Ok(None);
+        };
+        if self.facts.effects.at(current.id()).any() {
+            return Ok(None);
+        }
+        match &current.kind {
+            ExprKind::Field(source, name) => {
+                path.push(Selector::Field(*name));
+                return self.selected_entries(source, &scope, path, st, next);
+            }
+            ExprKind::App(source, args) => {
+                path.push(Selector::Key(args, scope.clone()));
+                return self.selected_entries(source, &scope, path, st, next);
+            }
+            ExprKind::Local(slot) => {
+                let Some((Bound::Val(_), Some(frame))) = lookup(&scope, *slot) else {
+                    return Ok(None);
+                };
+                // `@` is what the clause's path selects before any clause changed it
+                let Source::PartOf(update, at) = &frame.from else {
+                    return Ok(None);
+                };
+                let (base, earlier) = update.before();
+                path.extend(update.path.iter().rev().map(|el| match el {
+                    PathEl::Field(name) => Selector::Field(*name),
+                    PathEl::Idx(key) => Selector::Key(key, at.clone()),
+                }));
+                return self.updated_entries((base, earlier), at, path, st, next);
+            }
+            ExprKind::Except(base, updates) => {
+                return self.updated_entries((base, updates), &scope, path, st, next);
+            }
+            ExprKind::If(_, yes, no) => {
+                let mut other = path.clone();
+                let yes = self.selected_entries(yes, &scope, path, st, next)?;
+                let no = self.selected_entries(no, &scope, &mut other, st, next)?;
+                return Ok(yes.zip(no).map(|(yes, no)| yes.max(no)));
+            }
+            _ => {}
+        }
+        let (value, at) = match (&current.kind, path.pop()) {
+            (_, None) => return Ok(self.operand(current, &scope, st)?.upper(self)),
+            (ExprKind::Record(values), Some(Selector::Field(field))) => {
+                match values.iter().find(|(name, _)| *name == field) {
+                    Some((_, value)) => (value, scope),
+                    None => return Ok(None),
+                }
+            }
+            (ExprKind::FuncCons(binds, body), Some(Selector::Key(key, at))) => {
+                let [bind] = binds.as_slice() else {
+                    return Ok(None);
+                };
+                if bind.tuple || bind.n != 1 {
+                    return Ok(None);
+                }
+                let key = self.key(key, &at, st, Some(current.id()))?.value;
+                (&**body, self.push_env(&scope, vec![Bound::value(key)]))
+            }
+            (ExprKind::Call(op, args), Some(selector)) if !args.is_empty() => {
+                let def = &self.input.program.ops[*op];
+                if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
+                    return Ok(None);
+                }
+                path.push(selector);
+                self.call_frame(&Callable::Global(*op), args, &scope)?
+            }
+            _ => return Ok(None),
+        };
+        self.selected_entries(value, &at, path, st, next)
+    }
+
+    /// [`Self::selected_entries`] of `base` after `updates`: of the base itself or of any clause
+    /// that may have replaced what `path` selects
+    fn updated_entries(
+        &mut self,
+        (base, updates): (&'a Expr, &'a [(Vec<PathEl>, Expr)]),
+        env: &Env<'a>,
+        path: &[Selector<'a>],
+        st: &St,
+        depth: u32,
+    ) -> R<Option<u64>> {
+        let Some(mut most) = self.selected_entries(base, env, &mut path.to_vec(), st, depth)?
+        else {
+            return Ok(None);
+        };
+        for update in ExceptUpdate::walk(base, updates) {
+            let reaches = update
+                .path
+                .iter()
+                .zip(path.iter().rev())
+                .all(|pair| match pair {
+                    (PathEl::Field(own), Selector::Field(other)) => own == other,
+                    (PathEl::Field(_) | PathEl::Idx(_), _) => true,
+                });
+            if !reaches {
+                continue;
+            }
+            // a clause past the set changes what it holds
+            let Some(left) = path.len().checked_sub(update.path.len()) else {
                 return Ok(None);
             };
-            (current, scope) = resolved;
-            match &current.kind {
-                ExprKind::Field(source, name) => {
-                    fields.push(*name);
-                    current = source;
-                }
-                ExprKind::Record(values) => {
-                    let Some((_, value)) = fields
-                        .pop()
-                        .and_then(|field| values.iter().find(|(name, _)| *name == field))
-                    else {
-                        return Ok(None);
-                    };
-                    current = value;
-                    if fields.is_empty() {
-                        let value = self.operand(current, &scope, st)?;
-                        return Ok(value.upper(self));
-                    }
-                }
-                ExprKind::Call(op, args) if !args.is_empty() => {
-                    let def = &self.input.program.ops[*op];
-                    if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
-                        return Ok(None);
-                    }
-                    (current, scope) = self.call_frame(&Callable::Global(*op), args, &scope)?;
-                }
-                _ => return Ok(None),
+            // the clause selects from what the ones before it left
+            let (_, earlier) = update.before();
+            let mut at = match earlier {
+                [] => self.value(base, env, st)?,
+                _ => self.except(base, earlier, env, st, update.value)?,
+            };
+            for el in update.path {
+                let key = match el {
+                    PathEl::Field(name) => CoreVal::Static(self.string(*name)?),
+                    PathEl::Idx(key) => self.key(key, env, st, None)?.value,
+                };
+                at = self.apply(at, key, None)?;
             }
+            let inner = self.push_env_from(
+                env,
+                vec![Bound::value(at)],
+                Source::PartOf(update, env.clone()),
+            );
+            let mut rest = path[..left].to_vec();
+            let Some(n) = self.selected_entries(update.value, &inner, &mut rest, st, depth)? else {
+                return Ok(None);
+            };
+            most = most.max(n);
         }
-        Ok(None)
+        Ok(Some(most))
     }
 
     /// The most entries of the set combination startup kept for the definition `expr` names
@@ -932,7 +1046,9 @@ impl<'a> Spec<'a> {
                 a.raw,
                 RawEntries::FewRepeats(_) | RawEntries::Bounded(_) | RawEntries::Unknown
             )
-            && !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_))
+            // a bound settles a union that cannot pass the limit. Any other is counted
+            && (needs_count
+                || !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_)))
             && matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
             && (empty_set(&b.value)
                 || comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types));
@@ -1269,7 +1385,16 @@ impl<'a> Spec<'a> {
         } else if let Some(other) = b.exact(self, id)? {
             RawEntries::Exact(self.select(empty, other, count)?, repeats)
         } else {
-            RawEntries::Unknown
+            // a receiver with a member gave no more than the count allowed
+            let most = match needs_count {
+                true => b.upper(self).map(|n| n.max(self.vector_limit())),
+                false => None,
+            };
+            match (repeats, most) {
+                (Repeats::None | Repeats::Few, most) => RawEntries::FewRepeats(most),
+                (Repeats::Unknown, Some(n)) => RawEntries::Bounded(n),
+                (Repeats::Unknown, None) => RawEntries::Unknown,
+            }
         };
         Ok(Evaluated::new(value, raw))
     }
