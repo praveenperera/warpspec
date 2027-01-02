@@ -97,9 +97,7 @@
           "distinct": 562,
           "depth": 7
         },
-        "failure": {
-          "invariant": "Safe"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
@@ -160,6 +158,16 @@
             "queue": "<<p1, p2, p3>>",
             "seen": "<<TRUE, FALSE>>",
             "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {2, 7})",
+            "info": "(\"count\" :> 3 @@ \"last\" :> p3 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1), (\"from\" :> p3 @@ \"val\" :> 2)}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"done\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2), (\"n\" :> 0 @@ \"who\" :> p3)>>"
           }
         ],
         "back_to": null,
@@ -197,44 +205,44 @@
             "trail": "<<>>"
           },
           {
-            "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
-            "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
-            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1)}",
-            "pair": "<<1, \"y\">>",
-            "pc": "(p1 :> \"done\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
-            "queue": "<<p1>>",
-            "seen": "<<TRUE, TRUE>>",
-            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1)>>"
-          },
-          {
-            "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
-            "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
-            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1)}",
-            "pair": "<<1, \"y\">>",
-            "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
-            "queue": "<<p1, p2>>",
-            "seen": "<<TRUE, TRUE>>",
-            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1)>>"
-          },
-          {
-            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
-            "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
-            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1), (\"from\" :> p2 @@ \"val\" :> 2)}",
-            "pair": "<<1, \"y\">>",
-            "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"idle\")",
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
             "queue": "<<p1, p2>>",
             "seen": "<<TRUE, FALSE>>",
-            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1), (\"n\" :> 1 @@ \"who\" :> p2)>>"
+            "trail": "<<>>"
           },
           {
-            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
-            "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
-            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1), (\"from\" :> p2 @@ \"val\" :> 2)}",
+            "hist": "(p1 :> {} @@ p2 :> {0, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 1 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p2 @@ \"val\" :> 1)}",
             "pair": "<<1, \"y\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"done\" @@ p3 :> \"idle\")",
+            "queue": "<<p1, p2>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p2)>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {0, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 1 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p2 @@ \"val\" :> 1)}",
+            "pair": "<<1, \"y\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p2)>>"
+          },
+          {
+            "hist": "(p1 :> {1, 7} @@ p2 :> {0, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 2 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1), (\"from\" :> p2 @@ \"val\" :> 1)}",
+            "pair": "<<0, \"x\">>",
             "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
             "queue": "<<p1, p2, p3>>",
             "seen": "<<TRUE, FALSE>>",
-            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1), (\"n\" :> 1 @@ \"who\" :> p2)>>"
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p2), (\"n\" :> 0 @@ \"who\" :> p1)>>"
           }
         ],
         "back_to": null,

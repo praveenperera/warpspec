@@ -44,14 +44,13 @@
           "depth": 2
         },
         "failure": {
-          "invariant": "Inv"
+          "error": {
+            "invariant": null
+          }
         },
         "trace": [
           {
             "x": "0"
-          },
-          {
-            "x": "1"
           }
         ],
         "back_to": null,

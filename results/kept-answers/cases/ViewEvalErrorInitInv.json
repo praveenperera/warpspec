@@ -38,12 +38,14 @@
           "depth": 1
         },
         "failure": {
-          "invariant": "Inv"
+          "error": {
+            "invariant": null
+          }
         },
         "trace": [
           {
             "steps": "0",
-            "x": "1"
+            "x": "4"
           }
         ],
         "back_to": null,

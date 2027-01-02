@@ -43,15 +43,25 @@
           "distinct": 6,
           "depth": 6
         },
-        "failure": {
-          "invariant": "Inv2"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "0"
           },
           {
             "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          },
+          {
+            "x": "4"
+          },
+          {
+            "x": "5"
           }
         ],
         "back_to": null,
