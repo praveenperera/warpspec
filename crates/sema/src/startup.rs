@@ -465,13 +465,14 @@ pub struct CheckSource {
 pub enum DeferredBinding {
     /// An operator argument not yet evaluated, past the [`CAPTURED_ARGUMENTS`] of its scope
     Argument,
-    /// An operator passed as an argument
+    /// An operator passed as an argument, past the [`CAPTURED_ARGUMENTS`] of its scope, or one
+    /// nothing defines
     Operator,
     /// A LET definition, identified by its body expression id
     Definition(ExprId),
 }
 
-/// How many lazy arguments a captured scope names. Each carries a scope of its own, and the
+/// How many lazy arguments and operators a captured scope names. Each carries a scope of its own, and the
 /// arguments of an unfolded recursion share theirs, which a captured scope repeats at each use
 pub const CAPTURED_ARGUMENTS: usize = 64;
 

@@ -158,6 +158,7 @@ impl<'a> Resolver<'a> {
         }
         mk(ExprKind::Let(Box::new(group), body))
     }
+
     /// Adds to the group of `defs` the copies of its operators an ENABLED inside their scope
     /// applies, each read as that ENABLED reads it ([`Resolver::operator_slot`])
     fn branched_copies(&mut self, defs: &[Arc<Def>], group: &mut LetGroup) {

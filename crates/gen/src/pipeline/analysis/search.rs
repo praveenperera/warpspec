@@ -1,7 +1,9 @@
 //! The executable part of startup: Init, Next's actions and every check with the frames it
 //! reads its names in, all of them admitted as canonical values
 
-use warpspec_sema::hir::{Expr, ExprKind, LetDef, LetGroup};
+use std::collections::HashMap;
+
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetDef, LetGroup, OpId};
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedOperator, CapturedScope, CompilerInput, DeferredBinding,
     StartupAction, TemporalAtom, TemporalTest,
@@ -78,29 +80,60 @@ enum PreparedSlot<'a> {
     Operator(PassedOperator<'a>, Vec<PreparedFrame<'a>>),
 }
 
-/// The captured operator `op`, whose scope `frames` resolves, innermost last
-fn passed_operator<'a>(
-    input: &'a CompilerInput<'_>,
-    op: CapturedOperator,
-    frames: &[PreparedFrame<'a>],
-) -> Option<PassedOperator<'a>> {
-    let written = |names: &dyn Fn(&ExprKind) -> bool| {
-        let exprs = input.exprs.values().copied();
-        (exprs.filter(|e| names(&e.kind)).min_by_key(|e| e.id())).map(PassedOperator::Written)
-    };
-    match op {
-        CapturedOperator::Global(id) => {
-            written(&|kind| matches!(kind, ExprKind::OpRef(at) if *at == id))
+/// The frozen input with the references to module definitions and the LAMBDAs it writes, which
+/// a captured operator is found by
+struct Sources<'a, 'i> {
+    input: &'a CompilerInput<'i>,
+    globals: HashMap<OpId, &'a Expr>,
+    lambdas: HashMap<ExprId, &'a Expr>,
+}
+
+impl<'a, 'i> Sources<'a, 'i> {
+    fn of(input: &'a CompilerInput<'i>) -> Self {
+        let (mut globals, mut lambdas) = (HashMap::new(), HashMap::new());
+        for &e in input.exprs.values() {
+            match &e.kind {
+                // one reference names the operator as any other does; the first keeps the
+                // choice the same in every run
+                ExprKind::OpRef(id) => {
+                    let first = globals.entry(*id).or_insert(e);
+                    if e.id() < first.id() {
+                        *first = e;
+                    }
+                }
+                ExprKind::Lambda(l) => {
+                    lambdas.insert(l.body.id(), e);
+                }
+                _ => {}
+            }
         }
-        CapturedOperator::Lambda(body) => {
-            written(&|kind| matches!(kind, ExprKind::Lambda(l) if l.body.id() == body))
+        Sources {
+            input,
+            globals,
+            lambdas,
         }
-        CapturedOperator::Definition(body) => match frames.last()? {
-            PreparedFrame::Definitions { group, walked } => (group.bound(*walked))
-                .find(|d| d.body.id() == body)
-                .map(PassedOperator::Definition),
-            PreparedFrame::Slots { .. } => None,
-        },
+    }
+
+    /// The captured operator `op`, whose scope `frames` resolves, innermost last
+    fn operator(
+        &self,
+        op: CapturedOperator,
+        frames: &[PreparedFrame<'a>],
+    ) -> Option<PassedOperator<'a>> {
+        match op {
+            CapturedOperator::Global(id) => {
+                self.globals.get(&id).copied().map(PassedOperator::Written)
+            }
+            CapturedOperator::Lambda(body) => {
+                (self.lambdas.get(&body).copied()).map(PassedOperator::Written)
+            }
+            CapturedOperator::Definition(body) => match frames.last()? {
+                PreparedFrame::Definitions { group, walked } => (group.bound(*walked))
+                    .find(|d| d.body.id() == body)
+                    .map(PassedOperator::Definition),
+                PreparedFrame::Slots { .. } => None,
+            },
+        }
     }
 }
 
@@ -163,14 +196,14 @@ fn framed<'a>(mut exprs: Vec<&'a Expr>, frames: &[PreparedFrame<'a>]) -> Vec<&'a
 
 /// `roots` with the deferred bindings of each one's scope resolved
 fn resolved<'a, T>(
-    input: &'a CompilerInput<'_>,
+    from: &Sources<'a, '_>,
     roots: &'a [T],
     scope: impl Fn(&'a T) -> &'a CapturedScope,
     label: impl Fn(&T) -> String,
 ) -> Result<Vec<Prepared<'a, T>>, DeclineReason> {
     roots
         .iter()
-        .map(|r| Ok((r, resolve_deferred(input, scope(r), &|| label(r))?)))
+        .map(|r| Ok((r, resolve_deferred(from, scope(r), &|| label(r))?)))
         .collect()
 }
 
@@ -219,14 +252,15 @@ impl<'a> PreparedPlan<'a> {
         let checks = &input.checks;
         let (state, step) =
             temporal_plan(input).map_or((&[][..], &[][..]), |p| (&p.state, &p.step));
+        let from = Sources::of(input);
         Ok(Self {
             init,
-            actions: resolved(input, &input.actions, |a| &a.scope, action_label)?,
-            invariants: resolved(input, &checks.invariants, |c| &c.scope, invariant_label)?,
-            init_properties: resolved(input, &checks.init, |c| &c.scope, property_label)?,
-            action_properties: resolved(input, &checks.action, |c| &c.scope, property_label)?,
-            state_atoms: resolved(input, state, |a| &a.scope, atom_label)?,
-            step_atoms: resolved(input, step, |a| &a.scope, atom_label)?,
+            actions: resolved(&from, &input.actions, |a| &a.scope, action_label)?,
+            invariants: resolved(&from, &checks.invariants, |c| &c.scope, invariant_label)?,
+            init_properties: resolved(&from, &checks.init, |c| &c.scope, property_label)?,
+            action_properties: resolved(&from, &checks.action, |c| &c.scope, property_label)?,
+            state_atoms: resolved(&from, state, |a| &a.scope, atom_label)?,
+            step_atoms: resolved(&from, step, |a| &a.scope, atom_label)?,
         })
     }
 
@@ -280,7 +314,7 @@ impl<'a> PreparedPlan<'a> {
 /// Resolve each captured frame's deferred bindings against the frozen program's LET groups
 /// without inspecting startup value admission yet
 fn resolve_deferred<'a>(
-    input: &'a CompilerInput<'_>,
+    from: &Sources<'a, '_>,
     scope: &'a CapturedScope,
     label: &dyn Fn() -> String,
 ) -> Result<Vec<PreparedFrame<'a>>, DeclineReason> {
@@ -288,7 +322,7 @@ fn resolve_deferred<'a>(
     for (depth, frame) in scope.frames.iter().enumerate() {
         if let Some(CapturedBinding::Deferred(DeferredBinding::Definition(first_id))) =
             frame.first()
-            && let Some(&group) = input.let_groups.get(first_id)
+            && let Some(&group) = from.input.let_groups.get(first_id)
             && group.defs.len() == frame.len()
             && let Some(walked) = [true, false].into_iter().find(|walked| {
                 frame
@@ -311,7 +345,7 @@ fn resolve_deferred<'a>(
             match binding {
                 CapturedBinding::Value(value) => slots.push(PreparedSlot::Value(value)),
                 CapturedBinding::Argument(id, inner) => {
-                    let Some(&expr) = input.exprs.get(id) else {
+                    let Some(&expr) = from.input.exprs.get(id) else {
                         return Err(DeclineReason::UnsupportedFeature {
                             why: format!(
                                 "{} capture {depth}:{index} names an unresolved argument expression",
@@ -319,12 +353,12 @@ fn resolve_deferred<'a>(
                             ),
                         });
                     };
-                    let inner = resolve_deferred(input, inner, label)?;
+                    let inner = resolve_deferred(from, inner, label)?;
                     slots.push(PreparedSlot::Argument(expr, inner));
                 }
                 CapturedBinding::Operator(op, inner) => {
-                    let inner = resolve_deferred(input, inner, label)?;
-                    let Some(op) = passed_operator(input, *op, &inner) else {
+                    let inner = resolve_deferred(from, inner, label)?;
+                    let Some(op) = from.operator(*op, &inner) else {
                         return Err(DeclineReason::UnsupportedFeature {
                             why: format!(
                                 "{} capture {depth}:{index} names an unresolved operator",
