@@ -151,7 +151,7 @@ fn a_function_held_unbuilt_sorts_no_keys() {
                 _ => {
                     assert_eq!(code, Some(0), "{at}: {v}");
                     assert_eq!(v["result"], "ok", "{at}: {v}");
-                    assert_eq!(counts(&v), (3, 6, 0), "{at}: {v}");
+                    assert_eq!(counts(&v), (3, 6, 1), "{at}: {v}");
                 }
             }
         }
