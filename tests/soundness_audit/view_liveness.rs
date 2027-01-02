@@ -575,14 +575,15 @@ P == <>[](Len(log) = 200)
             }
         }
     }
-    for (backend, mode) in [
+    let rows = [
         ("interp", &[][..]),
         ("interp", &["--no-trace"]),
         (AUTO_COLD, &[]),
         ("jit", &[]),
         ("jit", &["--no-trace"]),
         ("rustc", &[]),
-    ] {
+    ];
+    for (backend, mode) in crate::harness::active_rows(rows, |row| row.0) {
         let at = format!("{backend} {mode:?}");
         let (code, v) = check(&ring, backend, mode);
         assert_eq!(code, Some(13), "{at}: {v}");
