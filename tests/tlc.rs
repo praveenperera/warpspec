@@ -3797,7 +3797,9 @@ fn assert_walk_declined(out: &Output, args: &[&str]) {
             [2262, 2188, 2220, 2219, 2185, 1000, 2186],
             "{text}"
         );
-        assert_eq!((f[5].1, f[5].2.as_str()), (1, reason), "{text}");
+        let hint = warpspec_abi::GENERATION_STOP_HINT;
+        let reason = format!("{reason}\nhint: {hint}");
+        assert_eq!((f[5].1, f[5].2.as_str()), (1, &*reason), "{text}");
     } else {
         assert!(
             text.lines()
