@@ -49,6 +49,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py plan windows-cli              lists what each Windows job runs of warpspec
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
+  ci_tests.py run-all BIN [-- ARGS]         runs every test in a prebuilt libtest binary
   ci_tests.py script-tests                  runs the tests of scripts/, each class on its own
   ci_tests.py slice-plan [--base REF]       says whether the changes since REF need Rust and the product
   ci_tests.py slice --base REF              runs the tests the changed lines since REF reach
@@ -1522,6 +1523,38 @@ def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
         sys.exit(status)
 
 
+def run_all(binary: str, extra: list[str]) -> None:
+    """Run every test in a prebuilt libtest binary and fail on zero, ignored or filtered tests."""
+    path = Path(binary)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        fail(f"{binary} is missing or not executable")
+    listed = subprocess.run([str(path), "--list"], cwd=ROOT, text=True, capture_output=True)
+    if listed.returncode != 0:
+        if listed.stdout:
+            sys.stdout.write(listed.stdout)
+        if listed.stderr:
+            sys.stderr.write(listed.stderr)
+        fail(f"{path.name}: --list failed with exit {listed.returncode}")
+    names = [line.removesuffix(": test") for line in listed.stdout.splitlines() if line.endswith(": test")]
+    if not names:
+        fail(f"{path.name}: no tests listed")
+    command = [str(path), *extra]
+    print("+ " + " ".join(command), file=sys.stderr, flush=True)
+    status, summaries = libtest_results(command)
+    if len(summaries) != 1:
+        fail(f"{path.name} printed {len(summaries)} test summaries, not 1 (exit {status})")
+    passed, failed, ignored, filtered = summaries[0]
+    if ignored:
+        fail(f"{path.name}: {ignored} ignored tests")
+    if filtered:
+        fail(f"{path.name}: {filtered} filtered out tests")
+    ran = passed + failed
+    if ran != len(names):
+        fail(f"{path.name}: expected {len(names)} tests to run, got {ran}")
+    if status != 0:
+        sys.exit(status)
+
+
 def cli_names(suites=None):
     """The integration suites no other group runs."""
     elsewhere = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
@@ -2597,6 +2630,8 @@ def dispatch(argv: list[str]) -> None:
             run(part, None, extra, full)
         case ["run", part, shard]:
             run(part, shard, extra, full)
+        case ["run-all", binary]:
+            run_all(binary, extra)
         case ["plan", suite] if not extra:
             plan(suite)
         case _:

@@ -2819,3 +2819,79 @@ class TimingWeightedShards(unittest.TestCase):
             self.assertEqual(ci.profile_args(), ["--profile", "ci-test"])
         with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""):
             self.assertEqual(ci.profile_args(), [])
+
+
+class RunAll(unittest.TestCase):
+    """A prebuilt libtest binary passes only when every listed test runs and none are skipped"""
+
+    def make_binary(self, directory: Path, listing: str, output: str, exit_code: int = 0) -> Path:
+        exe = directory / "fake_suite"
+        exe.write_text(
+            "#!/bin/sh\n"
+            'if [ "${1:-}" = "--list" ]; then\n'
+            f"cat <<'EOF'\n{listing}EOF\n"
+            "exit 0\n"
+            "fi\n"
+            f"cat <<'EOF'\n{output}EOF\n"
+            f"exit {exit_code}\n"
+        )
+        exe.chmod(0o755)
+        return exe
+
+    def rejected(self, binary: str, extra: list[str], message: str) -> None:
+        with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as raised:
+            ci.run_all(binary, extra)
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertIn(message, err.getvalue())
+
+    def test_accepts_a_complete_run_and_rejects_missing_empty_skipped_or_short_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.rejected(str(root / "missing"), [], "is missing or not executable")
+
+            good = self.make_binary(
+                root,
+                "a: test\nb: test\n",
+                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+            )
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                ci.run_all(str(good), ["--include-ignored"])
+
+            empty = self.make_binary(root, "", "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+            self.rejected(str(empty), [], "no tests listed")
+
+            ignored = self.make_binary(
+                root,
+                "a: test\nb: test\n",
+                "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+            )
+            self.rejected(str(ignored), [], "1 ignored tests")
+
+            filtered = self.make_binary(
+                root,
+                "a: test\nb: test\n",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n",
+            )
+            self.rejected(str(filtered), [], "1 filtered out tests")
+
+            zero_ran = self.make_binary(
+                root,
+                "a: test\nb: test\n",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            )
+            self.rejected(str(zero_ran), [], "expected 2 tests to run, got 0")
+
+            no_summary = self.make_binary(root, "a: test\n", "nothing here\n")
+            self.rejected(str(no_summary), [], "printed 0 test summaries")
+
+            failed = self.make_binary(
+                root,
+                "a: test\n",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                exit_code=101,
+            )
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()), \
+                    self.assertRaises(SystemExit) as raised:
+                ci.run_all(str(failed), [])
+            self.assertEqual(raised.exception.code, 101)
