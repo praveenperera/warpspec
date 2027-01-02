@@ -2818,3 +2818,150 @@ protected_by = [
     "warpspec/cross_product::sparse_on_auto_cold",
 ]
 reason = "The same states and verdicts are required with larger numbers that keep the set sparse, and one violation now has its trace"
+
+[[replaced]]
+test = "warpspec/check::a_dense_bitmap_spills_within_the_budget_with_tlcs_counts"
+change = "deleted"
+protected_by = [
+    "warpspec/check::a_small_memory_budget_keeps_tlcs_counts",
+    "warpspec-host/auto::a_small_model_takes_little_memory",
+    "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
+]
+reason = "The same model under the same 16 KiB budget gives TLC's counts on one and four workers, with and without the bitmap, and leaves no spill file"
+
+[[replaced]]
+test = "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated"
+change = "deleted"
+protected_by = [
+    "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner",
+]
+reason = "The renamed test makes the same checks: a dump past the file size limit ends with the same report in process and in a separate runner"
+
+[[replaced]]
+test = "warpspec/check::a_full_table_hands_a_step_property_to_the_liveness_pass"
+change = { weakened = "5ae392bfe7b19d3af4510cb4908907cff6ec8d0eea7c408c4391bc2c2a61128b" }
+protected_by = ["warpspec/check::a_full_table_hands_a_step_property_to_the_liveness_pass"]
+reason = "Every earlier case still has to answer with the same verdict and counts; the one stop it expects belongs to a case added since, an invariant alone"
+
+[[replaced]]
+test = "warpspec/check::a_guard_reading_a_cut_short_value_stops_on_the_cut"
+change = "deleted"
+protected_by = ["warpspec/check::a_guard_reading_a_value_past_its_variables_cap_follows_tlc"]
+reason = "The same models now give TLC's verdicts where version 0.4.0 had to stop without widening"
+
+[[replaced]]
+test = "warpspec/check::a_level_waiting_on_a_full_table_ends_promptly"
+change = "deleted"
+protected_by = ["warpspec/check::a_table_grows_within_a_wide_level_promptly"]
+reason = "The renamed test checks the same wide level on a table that fills: same counts, several workers, and a time limit"
+
+[[replaced]]
+test = "warpspec/check::a_runner_usage_error_reports_alike_in_process_and_isolated"
+change = "deleted"
+protected_by = ["warpspec/check::a_spill_directory_named_like_a_flag_is_a_directory"]
+reason = "The spill directory named like a flag, once a usage error, is now used as a directory and the check gives TLC's violation"
+
+[[replaced]]
+test = "warpspec/check::a_set_members_unbounded_field_overflows_rather_than_wraps"
+change = "deleted"
+protected_by = ["warpspec/check::a_set_members_unbounded_field_never_wraps"]
+reason = "The field that version 0.4.0 stopped on without widening now holds every value, so each setting gives TLC's counts"
+
+[[replaced]]
+test = "warpspec/check::a_step_property_under_symmetry_keeps_the_liveness_pass"
+change = "deleted"
+protected_by = ["warpspec/check::a_step_property_under_symmetry_matches_tlc_on_any_worker_count"]
+reason = "The renamed test checks the same step property under SYMMETRY against TLC's result on one and several workers"
+
+[[replaced]]
+test = "warpspec/check::a_view_run_stops_at_the_budget_rather_than_spill"
+change = "deleted"
+protected_by = [
+    "warpspec/check::a_view_run_spills_with_tlcs_counts",
+    "warpspec/check::check_auto_ram_reaches_the_cpu_search_and_skips_tier0",
+]
+reason = "A check with a VIEW past its memory budget, which version 0.4.0 stopped, now spills and gives TLC's counts"
+
+[[replaced]]
+test = "warpspec/check::an_append_cut_short_stops_before_a_fold_or_a_prune_hides_it"
+change = "deleted"
+protected_by = [
+    "warpspec/check::an_append_past_the_cap_reaches_the_invariant_through_a_fold_or_a_prune",
+]
+reason = "The same models now give TLC's verdicts through the fold and the constraint, where version 0.4.0 stopped without widening"
+
+[[replaced]]
+test = "warpspec/check::assume_effects_run_on_every_check_and_a_reached_write_stops_the_search"
+change = "deleted"
+protected_by = ["warpspec/check::startup_and_runtime_writes_share_one_interpreter_run"]
+reason = "The same specs run their ASSUME effects on every check, and the write that stopped version 0.4.0 is now made as TLC makes it"
+
+[[replaced]]
+test = "warpspec/check::check_simulate_seed_refuses_fixed_seed_random_element"
+change = "deleted"
+protected_by = ["warpspec/check::check_simulate_seed_reproduces_fixed_seed_random_element"]
+reason = "A seeded simulation that draws random elements, which version 0.4.0 refused, now gives TLC's result by default; the compiled engine still refuses it"
+
+[[replaced]]
+test = "warpspec/check::continue_search::a_skipped_successor_is_reported_with_partial_totals"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::an_error_stops_the_continued_search_at_tlc_totals",
+]
+reason = "A continued search now stops at the failing step with TLC's exit code and totals, where version 0.4.0 went on past it"
+
+[[replaced]]
+test = "warpspec/check::continue_search::deadlock_and_invariant_are_both_reported"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::the_deadlock_tlc_stops_at_ends_the_search",
+    "warpspec/schema::continued_reports_match_the_schema",
+]
+reason = "A continued search now ends at the deadlock TLC ends at, with its totals and trace, and still lists the earlier invariant failure with its own trace"
+
+[[replaced]]
+test = "warpspec/check::continue_search::gpu_and_compact_are_usage_errors"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::continue_requires_cpu_and_accepts_compact_storage",
+]
+reason = "The GPU is still refused with --continue, and a compact set, refused by version 0.4.0, now gives the same answer as the exact search"
+
+[[replaced]]
+test = "warpspec/check::function_set_assumes_are_checked_and_an_unevaluable_one_stops"
+change = "deleted"
+protected_by = ["warpspec/check::function_set_assumes_are_checked_and_an_unevaluable_one_fails"]
+reason = "The same assumptions are checked, and the one that cannot be evaluated now fails with TLC's exit code instead of a stop"
+
+[[replaced]]
+test = "warpspec/check::generator_limits_are_flags_that_key_the_model"
+change = { weakened = "9d9aa668595cec226151d679900fd4b0bbd9ecb353660ffd43264d8be4265a14" }
+protected_by = ["warpspec/check::generator_limits_are_flags_that_key_the_model"]
+reason = "Every limit keeps its flag and its result; the error names the flag and the size the model needs in bytes, where it named a limit in megabytes"
+
+[[replaced]]
+test = "warpspec/check::runtime_builtins::tlcs_counters_are_refused_by_name"
+change = "deleted"
+protected_by = ["warpspec/check::runtime_builtins::tlcs_counters_read_in_tlcs_order"]
+reason = "The check that reads TLC's state counter was refused before and now passes with all four states; the count of a four-state chain does not depend on the order"
+
+[[replaced]]
+test = "warpspec/check::simulate_skips_initial_state_properties"
+change = "deleted"
+protected_by = ["warpspec/check::simulate_checks_initial_state_properties"]
+reason = "`--simulate` passed a spec whose first state breaks an initial-state property, as TLC's simulator does; it now reports that violation, which TLC's own full search reports too"
+
+[[replaced]]
+test = "warpspec/check::sparse_store_of_a_wider_union_matches_tlc_or_overflows"
+change = "deleted"
+protected_by = [
+    "warpspec/check::sparse_store_of_a_wider_union_matches_tlc",
+    "warpspec/check::sparse_fixtures_stay_sparse_and_match_tlc",
+]
+reason = "The same specs are checked on the same engines; the two that stopped for lack of room now give TLC's violation of TypeOK, and the spec that answered still does"
+
+[[replaced]]
+test = "warpspec/check::two_frontier_states_with_a_shared_view_pass_as_tlc_or_keep_the_violation"
+change = "deleted"
+protected_by = ["warpspec/check::two_frontier_states_with_a_shared_view_match_tlc"]
+reason = "The same spec is checked on the same engines; each run must now give TLC's pass and counts, where the old test also accepted a violation"
