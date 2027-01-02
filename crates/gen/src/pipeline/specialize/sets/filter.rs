@@ -8,7 +8,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::Env;
 use super::super::folds::{Values, reads_slot};
-use super::super::{Halt, MAX_LISTED, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
+use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::structure::ranked_fields;
@@ -228,7 +228,7 @@ impl<'a> Spec<'a> {
                 .map(|v| s.set_members(v, id))
                 .collect::<R<Vec<_>>>()?;
             // product_rows advances its first coordinate fastest, TLC its last.
-            let rows = match ops::product_rows(factors, MAX_LISTED, "an initial product") {
+            let rows = match ops::product_rows(factors, s.max_listed(), "an initial product") {
                 Ok(rows) => rows,
                 Err(stop) => return Ok(Some(Err(stop))),
             };

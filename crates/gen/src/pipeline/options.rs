@@ -25,6 +25,9 @@ pub struct CompileOptions {
     pub max_code_bytes: Option<NonZeroU64>,
     /// Largest allowed number of core temporaries
     pub max_temps: Option<GenerationLimit>,
+    /// Most members the compiler lists of a set or sequence it knows, none for as many as the
+    /// interpreter does. The caller knows how much memory the process may hold
+    pub max_listed: Option<u32>,
     /// Room past all of the above, for a check whose last layout a value outgrew
     pub wider: Room,
 }
@@ -50,6 +53,12 @@ pub struct Room {
 }
 
 impl CompileOptions {
+    /// Members a set or sequence known at compile time may have
+    pub(super) fn listed_room(&self) -> usize {
+        let most = warpspec_value::LIST_LIMIT;
+        (self.max_listed.map_or(most, |n| most.min(n.into()))) as usize
+    }
+
     /// Bits of room an integer gets past an open side
     pub fn int_room(&self) -> u32 {
         (self.wider.int_bits.or(self.int_bits)).unwrap_or(crate::DEFAULT_INT_BITS)

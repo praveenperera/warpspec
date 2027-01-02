@@ -717,7 +717,7 @@ A quantifier over sets known at compile time is unrolled up to 4,096 contexts, w
 
 ### How many parts a value may have
 
-The 4,096 of `MAX_UNROLL` bounds only how many members get code of their own. A constant may list up to 4,194,304 (`MAX_LISTED`, which is the interpreter's `LIST_LIMIT`), and `-maxSetSize` applies to it as in TLC. Past `MAX_UNROLL`:
+The 4,096 of `MAX_UNROLL` bounds only how many members get code of their own. A constant may list up to 4,194,304 (the interpreter's `LIST_LIMIT`), or fewer where `ulimit -v` limits the process (`CompileOptions::max_listed`, one for each KiB and never below 4,096), since an allocation that fails ends the process, and `-maxSetSize` applies to it as in TLC. Past `MAX_UNROLL`:
 
 - A quantifier, `CHOOSE`, filter, map or function constructor over a constant set is one loop over a table of its members, or over the integers of an interval. A filter is first decided at compile time, and the loop is written only where a test needs the state.
 - A set built by such a loop takes a bit for each member of the constant, where that takes no more words than listing what it can hold (`Universes::universe_room`).

@@ -910,7 +910,7 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let rows = ops::product_rows(factors, super::super::MAX_LISTED, what);
+        let rows = ops::product_rows(factors, self.max_listed(), what);
         let rows = self.op(rows, id)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {

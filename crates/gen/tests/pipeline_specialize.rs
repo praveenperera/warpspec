@@ -3946,27 +3946,32 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
     let large = |set: &str| LARGE_SUBSET.replace("SUBSET (1 .. 17)", set);
-    let interval = large("1 .. 5000000");
-    let doubled = LARGE_SUBSET
-        .replace("FiniteSets", "FiniteSets, Sequences")
-        .replace(
-            "VARIABLE x",
-            "VARIABLE x\nRECURSIVE D(_, _)\nD(s, n) == IF n = 0 THEN s ELSE D(s \\o s, n - 1)",
-        )
-        .replace("Cardinality(SUBSET (1 .. 17))", "Len(D(<<1>>, 13))");
+    let doubled = |times: &str| {
+        LARGE_SUBSET
+            .replace("FiniteSets", "FiniteSets, Sequences")
+            .replace(
+                "VARIABLE x",
+                "VARIABLE x\nRECURSIVE D(_, _)\nD(s, n) == IF n = 0 THEN s ELSE D(s \\o s, n - 1)",
+            )
+            .replace(
+                "Cardinality(SUBSET (1 .. 17))",
+                &format!("Len(D(<<1>>, {times}))"),
+            )
+    };
+    let listed = "{s \\in SUBSET (1 .. 17) : Cardinality(s) < 2}";
     for (name, spec, what, size) in [
-        ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
+        ("large_subset", large(listed), "SUBSET of a set", 17),
         (
             "large_interval",
-            interval.as_str(),
+            large("{i \\in 1 .. 5000000 : i < 3}"),
             "an interval",
             5_000_000,
         ),
-        ("large_sequence", doubled.as_str(), "a sequence", 8192),
+        ("large_sequence", doubled("23"), "a sequence", 1 << 23),
     ] {
         let ran = run(
             name,
-            spec,
+            &spec,
             "INIT Init\nNEXT Next\n",
             |_| vec![(Sort::Int, int(0, 1))],
             ModelPurpose::VerdictReady,
@@ -3978,14 +3983,17 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             "{name}"
         );
     }
-    for (name, set) in [
-        ("interval", "1 .. 5000"),
-        ("records", "[a : 1 .. 100, b : 1 .. 100]"),
-        ("product", "(1 .. 100) \\X (1 .. 100)"),
+    for (name, spec) in [
+        ("counted_subset", LARGE_SUBSET.to_owned()),
+        ("counted_interval", large("1 .. 5000000")),
+        ("sequence", doubled("13")),
+        ("interval", large("1 .. 5000")),
+        ("records", large("[a : 1 .. 100, b : 1 .. 100]")),
+        ("product", large("(1 .. 100) \\X (1 .. 100)")),
     ] {
         let ran = run(
             name,
-            &large(set),
+            &spec,
             "INIT Init\nNEXT Next\n",
             |_| vec![(Sort::Int, int(0, 1))],
             ModelPurpose::VerdictReady,

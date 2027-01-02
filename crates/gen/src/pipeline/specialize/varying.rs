@@ -108,6 +108,11 @@ impl Spec<'_> {
         !self.input.request.target().is_gpu() && !self.raising.is_fingerprint()
     }
 
+    /// How many members a set or sequence known at compile time may have to be listed as data
+    pub(super) fn max_listed(&self) -> usize {
+        self.facts.options().listed_room()
+    }
+
     /// `v` in the sort `to`, stopping the run at `site` on a value it has no form for
     fn converted(&mut self, value: CoreVal, to: Sort, site: FaultSiteId) -> CoreVal {
         self.bind(CoreExpr::Convert { value, site }, to)

@@ -8,7 +8,7 @@ use warpspec_value::canon::{CanonValue, Node, ops};
 
 use super::super::env::{Env, Scoped, Source};
 use super::super::value::Factored;
-use super::super::{Halt, MAX_LISTED, MAX_UNROLL, R, Spec, St, sorts, static_int};
+use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -198,7 +198,7 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|s| self.set_members(s, None))
             .collect::<R<_>>()?;
-        let rows = ops::product_rows(dims, MAX_LISTED, "the contexts of a bound");
+        let rows = ops::product_rows(dims, self.max_listed(), "the contexts of a bound");
         Ok(self.op(rows, None)?.collect())
     }
 

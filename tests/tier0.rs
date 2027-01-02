@@ -2314,7 +2314,7 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
         assert_eq!(out.status.signal(), None, "{at}: {out:?}");
         (at, out.status.code(), json(&out))
     };
-    for backend in ["interp", "auto"] {
+    for backend in ["interp", "auto", "jit"] {
         for mib in [320, 350] {
             match check(backend, mib) {
                 (at, Some(0), v) => assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}"),
@@ -2324,6 +2324,10 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
                 }
                 (at, code, v) => panic!("{at}: exit {code:?}: {v}"),
             }
+        }
+        // the compiler lists fewer members under a limit, whatever the process holds
+        if backend == "jit" {
+            continue;
         }
         // with no room for the value, it stops short of the limit (the unoptimized binary's
         // own mappings and debug code take ~195+ MiB, so a tighter limit stops its loader

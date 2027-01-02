@@ -93,10 +93,6 @@ const MAX_UNFOLD: u32 = 256;
 /// by a loop
 const MAX_UNROLL: usize = 4096;
 
-/// How many members a set known at compile time may have for the specializer to list as data, as
-/// many as the interpreter lists
-const MAX_LISTED: usize = warpspec_value::LIST_LIMIT as usize;
-
 /// The most members of a narrowed mask an action tests one by one. A loop walks every word of the
 /// mask's universe and looks each member up, so a few tests cost less, while each one copies the
 /// rest of the action

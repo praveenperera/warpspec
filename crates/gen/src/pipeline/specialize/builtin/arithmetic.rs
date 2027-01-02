@@ -6,7 +6,7 @@ use warpspec_value::canon::{CanonValue, OpError, ops};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::super::{Halt, MAX_LISTED, R, Spec, static_int, unsupported};
+use super::super::{Halt, R, Spec, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
@@ -86,7 +86,7 @@ impl<'a> Spec<'a> {
                 id,
             )?;
         }
-        if !usize::try_from(most - least).is_ok_and(|n| n < MAX_LISTED) {
+        if !usize::try_from(most - least).is_ok_and(|n| n < self.max_listed()) {
             return super::super::too_large("an interval", None, id);
         }
         // a few integers are tested against the bounds, and a loop goes over the others
@@ -132,7 +132,7 @@ impl<'a> Spec<'a> {
     ) -> R<CanonValue> {
         // an empty interval has no members; a length past usize is past the cap too
         match usize::try_from((hi - lo + 1).max(0)) {
-            Ok(n) if n <= MAX_LISTED => {}
+            Ok(n) if n <= self.max_listed() => {}
             Ok(n) => return super::super::too_large("an interval", Some(n), id),
             Err(_) => return super::super::too_large("an interval", None, id),
         }

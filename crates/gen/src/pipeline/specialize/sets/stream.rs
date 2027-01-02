@@ -6,7 +6,7 @@ use warpspec_value::canon::CanonValue;
 
 use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::Demand;
-use super::super::{Halt, MAX_LISTED, R, Spec, St, static_bool, too_large, unsupported};
+use super::super::{Halt, R, Spec, St, static_bool, too_large, unsupported};
 use super::{SetVal, member_frames};
 use crate::pipeline::analysis::{
     Application, FuncKind, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
@@ -303,7 +303,7 @@ impl<'a> Spec<'a> {
         match if swapped { (y, x) } else { (x, y) } {
             (Stream::Static(mut p), Stream::Static(q)) => {
                 p.extend(q);
-                if p.len() > MAX_LISTED {
+                if p.len() > self.max_listed() {
                     return too_large("a union", Some(p.len()), id);
                 }
                 Ok(Stream::Static(p))
