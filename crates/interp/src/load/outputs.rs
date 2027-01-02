@@ -10,7 +10,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use warpspec_tlc_value::file::{Identity, same_path};
+use warpspec_tlc_value::file::{Identity, is_replaced, listed, same_path};
 
 /// Where one option writes
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,19 +186,12 @@ impl Output {
                     return Some(path.to_path_buf());
                 }
                 // one of the files may already be there as a link to `path`
-                let entries = std::fs::read_dir(dir).ok()?;
-                entries
-                    .filter_map(|entry| Some(entry.ok()?.path()))
+                listed(dir)
                     .filter(|own| is_numbered(prefix, own) && is_replaced(own))
                     .find(|own| same_file(own, path))
             }
         }
     }
-}
-
-/// Whether writing `path` replaces what it holds, which a pipe or a device keeps
-fn is_replaced(path: &Path) -> bool {
-    std::fs::metadata(path).map_or(true, |m| m.is_file())
 }
 
 /// Whether `path` is named as one of the files `prefix` numbers

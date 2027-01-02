@@ -259,6 +259,17 @@ enum Destination {
     Directory,
 }
 
+/// Whether writing `path` replaces what it holds, which a pipe or a device keeps
+pub fn is_replaced(path: &Path) -> bool {
+    std::fs::metadata(path).map_or(true, |m| m.is_file())
+}
+
+/// What `dir` holds, nothing when it cannot be read
+pub fn listed(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten();
+    entries.filter_map(|entry| Some(entry.ok()?.path()))
+}
+
 /// Whether creating a missing file would fail for lack of directory permissions
 pub fn creation_denied(path: &Path) -> bool {
     path.ancestors()
