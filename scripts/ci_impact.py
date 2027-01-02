@@ -59,6 +59,9 @@ CHECKED_TOOLS = ("xtask/src/gen.rs", "xtask/src/gen/")
 AUDIT_RULES = "xtask/src/audit.rs"
 AUDIT_SOURCES = "tests/soundness_audit"
 
+# these read a variable to choose the arguments of the tests a command starts; they compare nothing
+PASSES_ON = {("xtask/src/verify/release_record.rs", "asks_for_rustc")}
+
 SKIPPED_DIRS = {"target", "node_modules"}
 LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 INCLUDE = re.compile(
@@ -68,6 +71,7 @@ VISIBILITY = r"(?:pub(?:\([^)]*\))?\s+)?"
 ITEM = re.compile(rf"^(?={VISIBILITY}(?:fn|struct|enum|trait|impl|const|static)\b)", re.M)
 ITEM_NAME = re.compile(rf"{VISIBILITY}(?:(?:fn|struct|enum|trait|const|static)\s+(\w+)"
                        r"|impl(?:<[^>]*>)?\s+(?:[^{]*\bfor\s+)?(\w+))")
+FUNCTION = re.compile(r"\bfn\s+(\w+)")
 PLATFORM = re.compile(
     r"\bcfg(?:_attr)?!?\s*\([^\n]*\b(?:unix|windows|target_os|target_vendor|target_family)\b")
 
@@ -390,7 +394,7 @@ class Workspace:
         """The test targets that read an environment variable, directly or through tests/support
 
         Code that names the variable to set it for a command is not among them, nor is text that
-        names shared code in a comment or a literal.
+        names shared code in a comment or a literal, nor a function in PASSES_ON.
         """
         constant = re.compile(rf'\b(?:const|static)\s+(\w+)\s*:[^=;]*=\s*"{re.escape(variable)}"')
         named = [rf'"{re.escape(variable)}"', *sorted(
@@ -408,6 +412,10 @@ class Workspace:
                        if name not in names and names & set(re.findall(r"\w+", item))}:
             names |= more
 
+        def reads(path: str, text: str) -> bool:
+            return any((path, ["", *FUNCTION.findall(text, 0, found.start())][-1]) not in PASSES_ON
+                       for found in read.finditer(text))
+
         def uses(text: str) -> bool:
             if not names & set(re.findall(r"\w+", text)):
                 return False
@@ -418,7 +426,7 @@ class Workspace:
 
         return frozenset(
             target for path, text in self.text.items() if not path.startswith(shared)
-            and (read.search(text) or uses(text))
+            and (reads(path, text) or uses(text))
             for target in self.read_by(Mention(path, False)).whole)
 
     @cached_property

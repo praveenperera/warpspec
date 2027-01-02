@@ -1355,10 +1355,9 @@ class RustcComparison(unittest.TestCase):
                              readers)
         self.assertNotIn("sany", readers)
 
-    def gated_with(self, source):
-        """The readers among xtask's library and the shared test code once the library holds `source`"""
+    def gated_with(self, source, path="xtask/src/lib.rs"):
+        """The readers among xtask and the shared test code once the file at `path` holds `source`"""
         mutant = ci_impact.Workspace(ci.ROOT)
-        path = "xtask/src/lib.rs"
         mutant.text = {name: text for name, text in self.workspace.text.items()
                        if name.startswith("tests/support/")} | {path: source}
         return mutant.gated_by(ci.TEST_RUSTC)
@@ -1382,6 +1381,16 @@ class RustcComparison(unittest.TestCase):
                        "/// Goes through `harness::test_rustc_enabled`\nfn run() {}\n",
                        'const CALL: &str = r#"harness::test_rustc_enabled() "#;\n'):
             self.assertEqual(self.gated_with(source), frozenset(), source)
+
+    def test_only_the_named_function_passes_the_variable_on(self):
+        for path, function in ci_impact.PASSES_ON:
+            read = f'() -> bool {{ env::var("{ci.TEST_RUSTC}").is_ok() }}\n'
+            self.assertIn(f"fn {function}(", self.workspace.text[path])
+            self.assertEqual(self.gated_with(f"fn {function}{read}", path), frozenset())
+            for source, where in ((f"fn {function}{read}fn other{read}", path),
+                                  (f"fn other{read}", path),
+                                  (f"fn {function}{read}", "xtask/src/lib.rs")):
+                self.assertIn(ci.Target("xtask", None), self.gated_with(source, where), source)
 
     def test_the_cells_of_one_backend_run_where_they_compare_something(self):
         source = (ci.ROOT / "tests/cross_product.rs").read_text()
