@@ -679,6 +679,10 @@ fn walk_parts(sets: &Value, l: &Lazy, budget: Budget<'_>) -> R<Items<Value>> {
         // `SetOfFcnsValue$Enumerator` normalizes the domain's `toSetEnum` and walks the range's
         // elements(), repeats included, once per key
         Lazy::FunSet(d, r) => {
+            // an empty range is found before the domain is sorted
+            if is_empty(sets) && tlc_is_empty(sets, budget)? {
+                return Ok(no_values());
+            }
             let dom = normalized(d, budget)?;
             if dom.is_empty() {
                 return budget.items(vec![fun_sorted(Vec::new(), Dom::of(d), budget)?]);
