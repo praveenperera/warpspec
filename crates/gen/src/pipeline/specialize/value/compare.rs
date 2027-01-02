@@ -95,12 +95,13 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
     ) -> R<Comparison> {
         if module_set(e) {
             self.set_val(e, env, st)?;
             return Ok(Comparison::ModuleSet);
         }
-        let value = self.value(e, env, st)?;
+        let value = self.value_by(e, env, st, d)?;
         if self.may_be_unlisted(st, e, env, &value) {
             return unsupported("a comparison with an unlisted set");
         }
@@ -196,12 +197,18 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         if module_set(b) && !module_set(a) {
             let x = self.value(a, env, st)?;
-            let item = self.comparison_value(b, env, st)?;
+            let item = self.comparison_value(b, env, st, Demand::Value)?;
             return self.compare_value(x, item, id);
         }
         if let Some(bases) = self.power_bases([a, b], env, st) {
             return self.equal_powersets(bases, st, id);
         }
+        if let (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) = (&a.kind, &b.kind)
+            && let Some(equal) = self.equal_tuples([xs, ys], env, st, id)?
+        {
+            return Ok(equal);
+        }
+        self.held_entries([a, b], env, st)?;
         let same_kind = may_skip_listing_eq(self.form(st, a, env), self.form(st, b, env));
         let eq_demand = match same_kind {
             true => Demand::SameKind,
@@ -209,7 +216,9 @@ impl<'a> Spec<'a> {
         };
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
-        let (x, y) = if let Some(c) = self.unbuilt(a, env, st) {
+        let (x, y) = if let Some(c) = self.unbuilt(a, env, st)
+            && !self.built_on_sets(&c, st)
+        {
             self.forced_operands(&c, b, env, st, id)?
         } else {
             let quiet = !self.facts.effects.at(b.id()).any();
@@ -217,7 +226,10 @@ impl<'a> Spec<'a> {
                 self.value_by(a, env, st, eq_demand)?
             } else if let Some(x) = self.or_declined(|s| s.value(a, env, st))? {
                 x
-            } else if quiet && self.value_class(st, a, env).class.reduces() == Some(false) {
+            } else if quiet
+                && (self.value_class(st, a, env).class.reduces() == Some(false)
+                    || self.constructor(a, env).is_some())
+            {
                 for operand in [a, b] {
                     self.value_by(operand, env, st, Demand::Evaluated)?;
                 }
@@ -226,8 +238,9 @@ impl<'a> Spec<'a> {
                 self.value(a, env, st)?
             };
             if sorts::of(&x) == Sort::Model && model_member(&x, self.types.typed()) == Some(false) {
-                if let Some(c) = self.unbuilt(b, env, st) {
-                    self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
+                if let Some(c) = self.unbuilt(b, env, st)
+                    && self.surely_unbuilt(&c, st)?
+                {
                     return Ok(self.bool(false));
                 }
                 if is_always_set(b) {
@@ -248,7 +261,8 @@ impl<'a> Spec<'a> {
                     id,
                 );
             }
-            let b_demand = match x_is_set {
+            // a model value is unequal to anything, whatever listing it would raise
+            let b_demand = match x_is_set || !may_be_model(&sorts::of(&x)) {
                 true => eq_demand,
                 false => Demand::Value,
             };
@@ -265,6 +279,82 @@ impl<'a> Spec<'a> {
             });
         }
         self.equal_values([a, b], [x, y], env, st, id)
+    }
+
+    /// Whether the tuples of `xs` and of `ys` are equal, where one has an item with no value of
+    /// its own, such as a function TLC keeps unbuilt. TLC evaluates every item, compares the
+    /// lengths and then the items in order up to two unequal ones
+    fn equal_tuples(
+        &mut self,
+        [xs, ys]: [&'a [Expr]; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let items = || xs.iter().chain(ys);
+        if !items().any(|x| self.constructor(x, env).is_some())
+            || !items().all(|x| self.quiet(x, st))
+        {
+            return Ok(None);
+        }
+        let mut held = false;
+        for x in items() {
+            held |= self.or_declined(|s| s.value(x, env, st))?.is_none();
+        }
+        if !held {
+            return Ok(None);
+        }
+        for x in items() {
+            self.value_by(x, env, st, Demand::Evaluated)?;
+        }
+        let mut equal = self.bool(xs.len() == ys.len());
+        for (x, y) in xs.iter().zip(ys) {
+            equal = self.short(true, equal, |s| s.equal([x, y], env, st, id))?;
+        }
+        Ok(Some(equal))
+    }
+
+    /// Converts the first entry of `a`, where it is a function over the domain of the function `b`
+    /// and that entry is a function with no value of its own. TLC builds the outer functions, which
+    /// converts no entry, and fails as it compares the first two
+    fn held_entries(&mut self, [a, b]: [&'a Expr; 2], env: &Env<'a>, st: &St) -> R<()> {
+        if !self.quiet(a, st) || !self.quiet(b, st) {
+            return Ok(());
+        }
+        let (Some(f), Some(g)) = (self.constructor(a, env), self.constructor(b, env)) else {
+            return Ok(());
+        };
+        let ([over], [also]) = (f.binds, g.binds) else {
+            return Ok(());
+        };
+        if over.tuple || also.tuple || !self.built_on_sets(&f, st) || !self.built_on_sets(&g, st) {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        for (set, env) in [(&over.set, &f.env), (&also.set, &g.env)] {
+            match self.or_declined(|s| s.value(set, env, st))? {
+                Some(CoreVal::Static(keys_of)) => keys.push(keys_of),
+                Some(CoreVal::Dynamic(..)) | None => return Ok(()),
+            }
+        }
+        let Some(key) = members(&keys[0]).and_then(|xs| xs.first().cloned()) else {
+            return Ok(());
+        };
+        if keys[0] != keys[1] {
+            return Ok(());
+        }
+        let [f_env, g_env] = [&f, &g]
+            .map(|c| self.push_env(&c.env, vec![Bound::value(CoreVal::Static(key.clone()))]));
+        if self.constructor(f.body, &f_env).is_none()
+            || self.or_declined(|s| s.value(f.body, &f_env, st))?.is_some()
+        {
+            return Ok(());
+        }
+        for (body, env) in [(f.body, &f_env), (g.body, &g_env)] {
+            self.value_by(body, env, st, Demand::Evaluated)?;
+        }
+        self.value_by(f.body, &f_env, st, Demand::Normalized)?;
+        Ok(())
     }
 
     /// Whether two sets have as many members, where comparing those may fail
@@ -363,6 +453,12 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Whether evaluating `e` shows nothing and raises at most an evaluation error, the class of
+    /// what listing or converting another operand raises, so that one may come first
+    pub(in crate::pipeline::specialize) fn quiet(&self, e: &'a Expr, st: &St) -> bool {
+        !self.facts.effects.at(e.id()).any() && !self.may_raise_non_eval(e, st, 16)
+    }
+
     /// Whether evaluating `e` in `st` could raise a fault other than `EvalError`
     /// (`ModuleError`, `AssertFalse`, or `UndefinedIdent`), which would preempt a left-operand
     /// set-listing `EvalError` in `a = b` or an earlier element in `UNION { ... }`
@@ -424,6 +520,10 @@ impl<'a> Spec<'a> {
                         | BuiltinId::TlcEval
                         | BuiltinId::ColonGt
                         | BuiltinId::AtAt
+                        | BuiltinId::Nat
+                        | BuiltinId::IntSet
+                        | BuiltinId::Strings
+                        | BuiltinId::Seq
                 );
                 !listed || args.iter().any(rec)
             }
@@ -452,13 +552,27 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The function constructor `e` stands for, where TLC still holds it unbuilt
+    /// The function constructor `e` stands for, where TLC may still hold it unbuilt
     pub(super) fn unbuilt(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> Option<Lambda<'a>> {
         self.constructor(e, env).filter(|c| {
             !self
                 .construction(c.recursive, c.binds, &c.env, st)
                 .builds(self.target)
         })
+    }
+
+    /// Whether TLC holds `c` unbuilt whatever its domains hold, and evaluates no entry of it. They
+    /// are evaluated here where it does
+    fn surely_unbuilt(&mut self, c: &Lambda<'a>, st: &St) -> R<bool> {
+        if self.held_unbuilt(c.binds, &c.env, st)? {
+            return Ok(true);
+        }
+        let lazy = |b: &Bind| self.form(st, &b.set, &c.env).reduces() == Some(false);
+        if !c.recursive && self.target == FunctionTarget::Reduce && !c.binds.iter().any(lazy) {
+            return Ok(false);
+        }
+        self.bind_sets(c.binds, &c.env, st, Demand::Value, None)?;
+        Ok(true)
     }
 
     fn equal_powersets(
@@ -473,6 +587,12 @@ impl<'a> Spec<'a> {
         self.eq(x, y, id)
     }
 
+    /// Whether TLC builds `c` at once where each of its domains is a set
+    fn built_on_sets(&self, c: &Lambda<'a>, st: &St) -> bool {
+        let reduced = |b: &Bind| self.form(st, &b.set, &c.env).reduces() == Some(true);
+        Constructor::of(c.recursive, c.binds.iter().map(reduced)).builds(self.target)
+    }
+
     /// The function `c`, built once the other operand `b` is evaluated, and that operand
     fn forced_operands(
         &mut self,
@@ -482,7 +602,11 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<(CoreVal, CoreVal)> {
-        let sets = self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
+        let walked = match self.quiet(b, st) {
+            true => Demand::Listed,
+            false => Demand::Value,
+        };
+        let sets = self.bind_sets(c.binds, &c.env, st, walked, id)?;
         let y = self.value(b, env, st)?;
         if !sorts::of(&y).is_function() {
             return unsupported("a lazy function compared to a possible non-function");
@@ -935,6 +1059,22 @@ fn may_skip_listing_eq(a: SetClass, b: SetClass) -> bool {
         (Some(SetClass::Enumerated), _) | (_, Some(SetClass::Enumerated)) => false,
         (Some(x), Some(y)) => x == y,
         (None, _) | (_, None) => true,
+    }
+}
+
+/// Whether a value of sort `s` may be a model value
+pub(in crate::pipeline::specialize) fn may_be_model(s: &Sort) -> bool {
+    match s {
+        Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom => true,
+        Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Set(_)
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => false,
     }
 }
 

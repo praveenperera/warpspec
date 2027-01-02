@@ -37,7 +37,7 @@ use crate::pipeline::types::DeclineReason;
 
 pub(super) use access::SEQ_ROOM;
 pub(super) use build::{all_static, static_domains};
-pub(super) use compare::{comparable, contains_model, mixed};
+pub(super) use compare::{comparable, contains_model, may_be_model, mixed};
 pub(super) use quantify::INIT_LISTED;
 
 /// What a function has at a key
@@ -143,6 +143,26 @@ impl Demand {
             | Self::Truth(_)
             | Self::Invariant
             | Self::Injectivity(_) => false,
+        }
+    }
+
+    /// What the domain of a function is asked for. TLC lists it as it converts the function, which
+    /// it does to compare it with any value, and holds it as it is until then. A function that is
+    /// wanted for its truth fails either way. A later conjunct may still reject the state an
+    /// assignment makes
+    pub(super) fn of_domain(self) -> Self {
+        match self {
+            Self::Listed
+            | Self::Opened
+            | Self::Normalized
+            | Self::Sorted
+            | Self::SameKind
+            | Self::Truth(_) => Self::Listed,
+            Self::Value
+            | Self::Evaluated
+            | Self::Assignment
+            | Self::Invariant
+            | Self::Injectivity(_) => Self::Value,
         }
     }
 
@@ -440,14 +460,14 @@ impl<'a> Spec<'a> {
             ExprKind::In(x, s) => self.member_of(x, s, env, st),
             ExprKind::NotIn(x, s) => self.member_of(x, s, env, st).map(|v| self.not(v)),
             ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, env, st, e),
-            ExprKind::Choose(b, body) => self.choose(b, body, env, st, e),
-            ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e),
+            ExprKind::Choose(b, body) => self.choose(b, body, env, st, (d, e)),
+            ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, (d, e)),
             ExprKind::Tuple(xs) => self
                 .each_value(xs, env, st)
                 .and_then(|vs| self.make_seq(vs, id)),
             ExprKind::Record(fs) => self.record(fs, env, st, id),
-            ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
-            ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
+            ExprKind::Except(f, ups) => self.except(f, ups, env, st, (d, e)),
+            ExprKind::Field(r, n) => self.field(r, *n, env, st, (d, id)),
             ExprKind::FuncSet(dom, rng) => self.func_set([dom, rng], id, env, st, (d, false)),
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st, d),
             ExprKind::Product(xs) => self.product_set(xs, id, env, st, d),

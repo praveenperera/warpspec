@@ -7,9 +7,9 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::env::{Bound, Env, Source};
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
-use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
+use super::{Demand, Made};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
 
@@ -66,7 +66,7 @@ impl<'a> Spec<'a> {
         ups: &'a [(Vec<PathEl>, Expr)],
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (d, e): (Demand, &'a Expr),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
@@ -93,7 +93,38 @@ impl<'a> Spec<'a> {
             }
             Some(self.set_val(&b.set, &c.env, st)?)
         };
-        let mut fv = self.value(f, env, st)?;
+        let quiet_path = |s: &Self, path: &'a [PathEl]| {
+            path.iter().all(|at| match at {
+                PathEl::Idx(xs) => xs.iter().all(|x| s.quiet(x, st)),
+                PathEl::Field(_) => true,
+            })
+        };
+        // a conversion after the updates must not hide what their own operands raise
+        let asked = match (ups.iter()).all(|(path, x)| self.quiet(x, st) && quiet_path(self, path))
+        {
+            true => d,
+            false => Demand::Value,
+        };
+        let fv = self.or_declined(|s| s.value_by(f, env, st, asked))?;
+        let mut fv = match fv {
+            Some(fv) => fv,
+            None => {
+                // TLC tests the first key against the domain before it builds anything
+                if let [(path, _), ..] = ups
+                    && quiet_path(self, path)
+                    && let Some(PathEl::Idx(key)) = path.first()
+                    && let Some(c) = self.constructor(f, env)
+                    && let [bind] = c.binds
+                    && !bind.tuple
+                    && !self.facts.effects.at(bind.set.id()).any()
+                {
+                    let domain = &self.set_val(&bind.set, &c.env, st)?;
+                    let key = self.key(key, env, st, id)?.value;
+                    self.member(key, domain, FuncKind::Unknown, st, id)?;
+                }
+                self.value_by(f, env, st, asked)?
+            }
+        };
         let mut prior_keys = Vec::new();
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it

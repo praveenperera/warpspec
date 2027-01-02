@@ -135,7 +135,7 @@ impl<'a> Spec<'a> {
         for (i, a) in args.iter().enumerate() {
             let val = if b == B::BigUnion {
                 self.union_operand(a, env, st, Demand::Value)?
-            } else if b == B::Cardinality {
+            } else if b == B::Cardinality || self.converts_operand(b, i, args, st) {
                 self.value_by(a, env, st, Demand::Normalized)?
             } else if b == B::Subseteq && i == 0 {
                 match self.or_declined(|s| s.listed(a, env, st))? {
@@ -148,6 +148,24 @@ impl<'a> Spec<'a> {
             vals.push(val);
         }
         self.builtin_of(b, args, vals, env, st, id)
+    }
+
+    /// Whether TLC takes operand `i` of `b` for a sequence, converting a function, and nothing an
+    /// operand after it raises comes first
+    fn converts_operand(&self, b: BuiltinId, i: usize, args: &'a [Expr], st: &St) -> bool {
+        let sequence = match i {
+            0 => matches!(
+                b,
+                BuiltinId::Len
+                    | BuiltinId::Head
+                    | BuiltinId::Tail
+                    | BuiltinId::Append
+                    | BuiltinId::Concat
+                    | BuiltinId::SubSeq
+            ),
+            _ => b == BuiltinId::Concat,
+        };
+        sequence && args[i + 1..].iter().all(|x| self.quiet(x, st))
     }
 
     /// `SUBSET set`: TLC constructs a lazy `SubsetValue` without checking whether `set` is a
@@ -212,7 +230,7 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
-        let v = self.value(operand, env, st)?;
+        let v = self.value_by(operand, env, st, Demand::Normalized)?;
         if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
         {
             return unsupported("Len of a value whose sort is no sequence");

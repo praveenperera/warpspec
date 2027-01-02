@@ -4,7 +4,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::super::env::Env;
+use super::super::env::{Bound, Env, LazyArgument};
 use super::super::sets::{Asked, TupleWidth};
 use super::super::{Halt, R, Spec, St, Trial, members, sorts, static_bool, unsupported};
 use super::Demand;
@@ -35,6 +35,9 @@ impl<'a> Spec<'a> {
         let domains = match self.or_declined(|s| s.bind_domains(binds, env, st, id))? {
             Some(domains) => domains,
             None => {
+                if let Some((_, at)) = self.lone_member(binds, env, st)? {
+                    return self.truth(body, &at, st, "a quantifier's body");
+                }
                 let loose = match binds {
                     [bind] => self.loose_members(&bind.set, env, st)?,
                     _ => None,
@@ -84,6 +87,36 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(acc)
+    }
+
+    /// The member of `{x}` and the frames that name it, where `binds` bind one name to it and it
+    /// has no value of its own, such as a function TLC keeps unbuilt. Nothing compares a lone
+    /// member, so the name stands for it as written
+    fn lone_member(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<(&'a Expr, Env<'a>)>> {
+        let [bind] = binds else {
+            return Ok(None);
+        };
+        let ExprKind::SetEnum(xs) = &bind.set.kind else {
+            return Ok(None);
+        };
+        let [x] = xs.as_slice() else {
+            return Ok(None);
+        };
+        if bind.tuple
+            || self.constructor(x, env).is_none()
+            || self.facts.effects.at(x.id()).any()
+            || self.or_declined(|s| s.value(x, env, st))?.is_some()
+        {
+            return Ok(None);
+        }
+        self.value_by(x, env, st, Demand::Evaluated)?;
+        let named = Bound::Lazy(LazyArgument::new(x, env, self.loops));
+        Ok(Some((x, self.push_env(env, vec![named]))))
     }
 
     /// The sets of `domains` where the members of every one are known at compile time and the
@@ -147,10 +180,18 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (d, e): (Demand, &'a Expr),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let binds = std::slice::from_ref(b);
+        if let Some((member, at)) = self.lone_member(binds, env, st)? {
+            let holds = self.truth(body, &at, st, "a CHOOSE predicate")?;
+            return self.cond(
+                holds,
+                |s| s.value_by(member, env, st, d),
+                |s| s.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id),
+            );
+        }
         if let Some(chosen) = self.uniform_choice(b, body, env, st)? {
             return Ok(CoreVal::Static(chosen));
         }

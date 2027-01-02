@@ -2,11 +2,11 @@
 //! builds none
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
-use super::super::value::{Demand, mixed};
+use super::super::value::{Demand, may_be_model, mixed};
 use super::super::varying::varies;
 use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
@@ -346,8 +346,56 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        let xv = self.value(x, env, st)?;
+        let xv = match self.or_declined(|s| s.value(x, env, st))? {
+            Some(xv) => xv,
+            None if self.converts_candidate(s, env, st)? => {
+                self.value_by(x, env, st, Demand::Normalized)?
+            }
+            None => self.value(x, env, st)?,
+        };
         self.value_member_of((x, env, xv), s, env, st)
+    }
+
+    /// Whether TLC converts a function to test it for membership in `set`, whatever the function
+    /// is, and nothing `set` raises comes first
+    fn converts_candidate(&mut self, set: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if !self.quiet(set, st) {
+            return Ok(false);
+        }
+        let told = |v: &CoreVal| !may_be_model(&sorts::of(v));
+        if let ExprKind::SetEnum(items) = &set.kind {
+            for item in items {
+                if self
+                    .or_declined(|s| s.value(item, env, st))?
+                    .as_ref()
+                    .is_some_and(told)
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if matches!(
+            self.form(st, set, env),
+            SetClass::Lazy(LazyForm::Product | LazyForm::Subset)
+        ) || matches!(set.kind, ExprKind::Builtin(BuiltinId::Seq, _))
+        {
+            return Ok(true);
+        }
+        // startup sorts what it keeps, and a sorted set is searched with the candidate as the
+        // receiver, which a model value there does not hide
+        let sorted = matches!(&set.kind, ExprKind::Call(op, args) if args.is_empty()
+            && self.input.program.ops[*op].startup.keeps_value());
+        Ok(match self.or_declined(|s| s.value(set, env, st))? {
+            Some(CoreVal::Static(v)) => match members(&v) {
+                Some(xs) => {
+                    !xs.is_empty()
+                        && (sorted || xs.iter().all(|x| !may_be_model(&sorts::of_value(x))))
+                }
+                None => true,
+            },
+            Some(CoreVal::Dynamic(..)) | None => false,
+        })
     }
 
     /// The `IF` or `CASE` the set `s` names between sets TLC holds in forms that differ in how
@@ -417,8 +465,13 @@ impl<'a> Spec<'a> {
             && !self.may_be_unlisted(st, x, x_env, &xv)
         {
             let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                values.push(self.comparison_value(item, env, st)?);
+            for (i, item) in items.iter().enumerate() {
+                // the first member is compared whatever the others are
+                let asked = match i == 0 && items[1..].iter().all(|x| self.quiet(x, st)) {
+                    true => Demand::SameKind,
+                    false => Demand::Value,
+                };
+                values.push(self.comparison_value(item, env, st, asked)?);
             }
             let mut found = self.bool(false);
             for item in values {

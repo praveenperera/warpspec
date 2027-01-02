@@ -14,7 +14,7 @@ use super::super::{
 };
 use super::branch::selection;
 use super::compare::{comparable, mixed};
-use super::{Demand, Made};
+use super::{Demand, Made, is_always_set};
 use crate::pipeline::analysis::{Application, GraphKeys, OperatorCall, application};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldSource, IterPlan, Sort, Stmt,
@@ -72,7 +72,7 @@ impl<'a> Spec<'a> {
                 self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
             }
             None => {
-                let applied = self.applied(f, args, env, st, id)?;
+                let applied = self.applied(f, args, env, st, (d, id))?;
                 self.demanded(applied.into(), d, id)
             }
         }
@@ -84,9 +84,19 @@ impl<'a> Spec<'a> {
         name: Name,
         env: &Env<'a>,
         st: &St,
-        id: Option<ExprId>,
+        (d, id): (Demand, Option<ExprId>),
     ) -> R<CoreVal> {
-        let r = self.value(record, env, st)?;
+        if let ExprKind::Record(fields) = &record.kind
+            && let Some((_, x)) = fields.iter().find(|(field, _)| *field == name)
+            && self.constructor(x, env).is_some()
+            && fields.iter().all(|(_, x)| self.quiet(x, st))
+        {
+            for (_, x) in fields {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.value_by(x, env, st, d);
+        }
+        let r = self.applied_value(record, env, st, true)?;
         let k = CoreVal::Static(self.string(name)?);
         self.apply(r, k, id)
     }
@@ -271,7 +281,9 @@ impl<'a> Spec<'a> {
     /// An unselected constructor still evaluates its bounds in order
     pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
         if let Some(c) = self.constructor(e, env) {
-            self.bind_sets(c.binds, &c.env, st, Demand::Value, Some(e.id()))?;
+            if !self.held_unbuilt(c.binds, &c.env, st)? {
+                self.bind_sets(c.binds, &c.env, st, Demand::Value, Some(e.id()))?;
+            }
         } else {
             self.value(e, env, st)?;
         }
@@ -325,21 +337,28 @@ impl<'a> Spec<'a> {
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
-        id: Option<ExprId>,
+        (d, id): (Demand, Option<ExprId>),
     ) -> R<CoreVal> {
         if let Some((items, at)) = selection(f, args) {
             return self.with_target(Entry::Value.function_target(), |s| {
                 for e in &items[..at] {
                     s.discarded(e, env, st)?;
                 }
-                let selected = s.value(items[at], env, st)?;
+                let quiet = items[at + 1..].iter().all(|x| s.quiet(x, st));
+                let selected = match quiet && d.tests_empty() {
+                    true => s.value_by(items[at], env, st, d)?,
+                    false => s.value(items[at], env, st)?,
+                };
                 for e in &items[at + 1..] {
                     s.discarded(e, env, st)?;
                 }
                 Ok(selected)
             });
         }
-        let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, env, st))?;
+        let quiet = args.iter().all(|x| self.quiet(x, st));
+        let fv = self.with_target(Entry::Value.function_target(), |s| {
+            s.applied_value(f, env, st, quiet)
+        })?;
         let fs = sorts::of(&fv);
         if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
             return unsupported("an application of a value whose sort is no function");
@@ -364,6 +383,37 @@ impl<'a> Spec<'a> {
             }
         }
         self.apply(fv, k, id)
+    }
+
+    /// The function `f`, which is applied next, where the arguments are `quiet`. TLC tests an
+    /// argument of one it keeps unbuilt against the domain, which fails on one that is no set
+    fn applied_value(&mut self, f: &'a Expr, env: &Env<'a>, st: &St, quiet: bool) -> R<CoreVal> {
+        if let ExprKind::If(test, a, b) = &f.kind
+            && quiet
+            && !self.facts.effects.at(f.id()).any()
+            && self.or_declined(|s| s.value(f, env, st))?.is_none()
+        {
+            let test = self.truth(test, env, st, "an IF condition")?;
+            return self.cond(
+                test,
+                |s| s.applied_value(a, env, st, quiet),
+                |s| s.applied_value(b, env, st, quiet),
+            );
+        }
+        let asked = match self.constructor(f, env) {
+            Some(c)
+                if quiet
+                    && let [bind] = c.binds
+                    && !is_always_set(&bind.set)
+                    && let Some(CoreVal::Static(v)) =
+                        self.or_declined(|s| s.value(&bind.set, &c.env, st))?
+                    && members(&v).is_none() =>
+            {
+                Demand::Normalized
+            }
+            Some(_) | None => Demand::Value,
+        };
+        self.value_by(f, env, st, asked)
     }
 
     /// TLC's error where `key` is not in the evaluated `domain` of a function

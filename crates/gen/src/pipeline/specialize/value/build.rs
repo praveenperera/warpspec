@@ -15,10 +15,10 @@ use super::super::varying::varies;
 use super::super::{
     Fails, Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported,
 };
-use super::Demand;
 use super::access::SEQ_ROOM;
-use super::compare::{comparable, mixed};
+use super::compare::{comparable, may_be_model, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
+use super::{Demand, is_always_set};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
     Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
@@ -37,7 +37,18 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let vs = self.each_value(xs, env, st)?;
+        let held = d.lists_whole() && xs.iter().any(|x| self.constructor(x, env).is_some());
+        let vs = match held {
+            true => self.or_declined(|s| s.each_value(xs, env, st))?,
+            false => Some(self.each_value(xs, env, st)?),
+        };
+        let vs = match vs {
+            Some(vs) => vs,
+            None => {
+                self.member_converted(xs, env, st)?;
+                self.each_value(xs, env, st)?
+            }
+        };
         // TLC puts the members together as they are, sorting them only later
         if d.is_evaluated() {
             return self.discarded_set(id).map(Evaluated::from);
@@ -240,7 +251,7 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (d, e): (Demand, &'a Expr),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
@@ -253,6 +264,9 @@ impl<'a> Spec<'a> {
             st,
         );
         let builds = constructor.builds(self.target);
+        if d.is_evaluated() && self.held_unbuilt(binds, env, st)? {
+            return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+        }
         let width = TupleWidth::of_constructor(builds);
         let raising = if builds {
             self.raising.source_demoted()
@@ -293,7 +307,7 @@ impl<'a> Spec<'a> {
                 });
             }
         }
-        let sets = self.bind_sets(binds, env, st, Demand::Value, id)?;
+        let sets = self.bind_sets(binds, env, st, d.of_domain(), id)?;
         // The canonical empty graph is a sequence. A multi-argument lambda
         // never is, even after conversion, and EXCEPT still checks its arity.
         if binds.len() > 1
@@ -314,6 +328,21 @@ impl<'a> Spec<'a> {
             return self.varying_cons(binds, domain.clone(), body, env, st, (width, e.id()));
         };
         self.function_entries(binds, body, env, st, &statics, (width, raising))
+    }
+
+    /// Whether TLC keeps a function over `binds` unbuilt as a domain is no set, each of them
+    /// evaluated here
+    pub(super) fn held_unbuilt(&mut self, binds: &'a [Bind], env: &Env<'a>, st: &St) -> R<bool> {
+        let none = self.or_declined(|s| {
+            let mut none = false;
+            for b in binds.iter().filter(|b| !b.shares_set) {
+                let set = s.value(&b.set, env, st)?;
+                none |= !is_always_set(&b.set)
+                    && matches!(&set, CoreVal::Static(v) if members(v).is_none());
+            }
+            Ok(none)
+        })?;
+        Ok(none == Some(true))
     }
 
     pub(super) fn function_entries(
@@ -558,6 +587,30 @@ impl<'a> Spec<'a> {
             }
         }
         self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id)
+    }
+
+    /// The error of a function TLC cannot convert among the members `xs` of a set it sorts, which
+    /// compares it with another member. Only a model value that is the receiver does not ask it
+    fn member_converted(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<()> {
+        if !xs.iter().all(|x| self.quiet(x, st)) {
+            return Ok(());
+        }
+        let mut compared = Vec::with_capacity(xs.len());
+        for x in xs {
+            let known = self.or_declined(|s| s.value(x, env, st))?;
+            compared.push(known.map(|v| may_be_model(&sorts::of(&v))));
+        }
+        // each member after the first is compared with one before it, as the receiver
+        let later = compared
+            .iter()
+            .skip(1)
+            .position(Option::is_none)
+            .map(|i| i + 1);
+        let first = matches!(compared.as_slice(), [None, Some(false), ..]).then_some(0);
+        if let Some(i) = later.or(first) {
+            self.value_by(&xs[i], env, st, Demand::Normalized)?;
+        }
+        Ok(())
     }
 
     /// A set of functions `[d -> r]`, evaluating domain and range once in order
@@ -899,10 +952,9 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order
-    /// `S1 \X ... \X Sn`. TLC asks each factor whether it is empty before it lists any, which a
-    /// powerset answers without its base. So an empty factor after a powerset TLC cannot list
-    /// still makes the product empty
+    /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order. TLC asks
+    /// each factor whether it is empty before it lists any, which a powerset answers without its
+    /// base. So an empty factor after a powerset TLC cannot list still makes the product empty
     pub(super) fn product_set(
         &mut self,
         xs: &'a [Expr],
