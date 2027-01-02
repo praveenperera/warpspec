@@ -185,11 +185,7 @@ impl<'p> Machine<'p> {
                     if recursive || self.lazy.keep.get() {
                         return Ok(false);
                     }
-                    // a function built outside the call-stack tool has no source to wrap with
-                    return Err(match self.untraced() {
-                        true => f,
-                        false => f.wrapped().sourced(),
-                    });
+                    return Err(self.leaves_constructor(f));
                 }
                 other => other?,
             };
@@ -197,15 +193,18 @@ impl<'p> Machine<'p> {
             self.budget().push(&mut kv, entry)?;
             Ok(true)
         });
-        if !walked? {
-            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+        let unbuilt = || {
+            self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets: sets.to_vec(),
                 body,
                 env: env.clone(),
                 ctx: SnapCtx::from_ctx(cx),
                 excepts: Vec::new(),
-            }));
+            }))
+        };
+        if !walked? {
+            return unbuilt();
         }
         // a graph built before TLC needs it must still guard ambiguous misses
         // and action calls. Only a forced conversion establishes listed keys
@@ -215,17 +214,39 @@ impl<'p> Machine<'p> {
             _ => Dom::Listed,
         };
         // TLC holds a recursive function unbuilt under every control
-        if matches!(build, FunctionBuild::Construct(_))
+        let constructs = matches!(build, FunctionBuild::Construct(_));
+        let recursive = constructs
             && self
                 .function_helper(body, env, binds.len())
-                .is_some_and(|helper| helper.recursive)
-        {
+                .is_some_and(|helper| helper.recursive);
+        if recursive {
             self.lazy.built_early.set(true);
         }
-        if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
+        let built = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
             Value::fun(kv, dom, self.budget())
+        };
+        match built {
+            // TLC sorts the keys as it builds the function, which it does here only for one it
+            // does not hold unbuilt
+            Err(f) if constructs && TlcError::of(&f).is_some() => {
+                if speculative || recursive || self.lazy.keep.get() {
+                    return unbuilt();
+                }
+                Err(self.leaves_constructor(f))
+            }
+            built => built,
+        }
+    }
+
+    /// The error `f`, met building a function (`FcnLambdaValue.toFcnRcd`), as it leaves the
+    /// unbuilt function TLC gives the constructor's source. One built outside the call-stack
+    /// tool has no source to wrap with
+    fn leaves_constructor(&self, f: Fault) -> Fault {
+        match self.untraced() {
+            true => f,
+            false => f.wrapped().sourced(),
         }
     }
 

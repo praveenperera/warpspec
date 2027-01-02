@@ -174,6 +174,30 @@ fn tlc_normalize(
     Ok(())
 }
 
+/// Whether every key is of one scalar kind, whose members always compare, so any sort meets the
+/// same order and no error
+fn one_scalar_kind<T>(entries: &[(Value, T)]) -> bool {
+    entries.iter().all(|(k, _)| matches!(k, Value::Int(_)))
+        || entries.iter().all(|(k, _)| matches!(k, Value::Str(_)))
+        || entries.iter().all(|(k, _)| matches!(k, Value::Bool(_)))
+}
+
+/// Sorts keys a set enumeration has already put in order as `FcnRcdValue.normalize` does, for
+/// the error it may raise: the set asked each pair one way and the function may ask it the
+/// other, where a record refuses a tuple that would order the two by size
+pub(crate) fn check_sorted_domain<T>(entries: &[(Value, T)], b: Budget<'_>) -> R<()> {
+    if entries.len() <= 1 || one_scalar_kind(entries) {
+        return Ok(());
+    }
+    // storage order must not publish the effects of TLC comparisons
+    let b = b.for_storage();
+    let mut indices = b.collect(0..entries.len())?;
+    tlc_normalize(&mut indices, |i, j| {
+        b.tick()?;
+        cmp(&entries[i].0, &entries[j].0, b)
+    })
+}
+
 pub(crate) fn prepare_insertion<T: Clone>(
     entries: Vec<(Value, T)>,
     b: Budget<'_>,
@@ -189,11 +213,7 @@ pub(crate) fn prepare_insertion<T: Clone>(
         }
         Ok(order)
     };
-    // keys of one scalar kind always compare, so any sort meets the same order and errors
-    let homogeneous = entries.iter().all(|(k, _)| matches!(k, Value::Int(_)))
-        || entries.iter().all(|(k, _)| matches!(k, Value::Str(_)))
-        || entries.iter().all(|(k, _)| matches!(k, Value::Bool(_)));
-    let sorted = if homogeneous {
+    let sorted = if one_scalar_kind(&entries) {
         try_sort_by(&mut indices, b, |&i, &j| compare(i, j))
     } else {
         tlc_normalize(&mut indices, compare)

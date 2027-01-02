@@ -335,7 +335,8 @@ impl Value {
         Ok(Value::tuple(budget.items(xs)?))
     }
 
-    /// Build over an already normalized set enumeration without comparing its keys again
+    /// Build over an already normalized set enumeration, in the order of its members, with the
+    /// error TLC raises where it cannot sort them as a function's keys
     pub fn on_normalized_domain(
         mut kv: Vec<(Value, Value)>,
         dom: Dom,
@@ -345,6 +346,7 @@ impl Value {
             normalize_in_place(k, budget)?;
             normalize_in_place(v, budget)?;
         }
+        crate::function::check_sorted_domain(&kv, budget)?;
         fun_sorted(kv, dom, budget)
     }
 

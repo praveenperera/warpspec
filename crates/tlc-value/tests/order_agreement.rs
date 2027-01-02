@@ -1,5 +1,5 @@
 //! The runtime hash tells apart values that are equal but that TLC would treat differently
-use warpspec_tlc_value::{Budget, Dom, Interner, Items, Value};
+use warpspec_tlc_value::{Budget, Dom, Interner, Items, Value, fun_sorted};
 
 const B: Budget<'static> = Budget::TLC32_TEST;
 
@@ -30,11 +30,11 @@ fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
     apart(&tuple, &seq(Dom::Listed));
     apart(&seq(Dom::Interval), &seq(Dom::Listed));
     let entries = vec![(record, zero.clone()), (tuple, zero)];
-    let good = Value::on_normalized_domain(entries.clone(), Dom::Listed, B).unwrap();
+    let good = fun_sorted(entries.clone(), Dom::Listed, B).unwrap();
     let bad = Value::insertion_function(entries.clone(), B).unwrap();
     assert_eq!(bad.fcn_spec().unwrap().order, DomainOrder::Failed);
     apart(&good, &bad);
-    let again = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
+    let again = fun_sorted(entries, Dom::Listed, B).unwrap();
     assert_eq!(digest(&good), digest(&again));
     let snapshot = |keys: [i64; 2]| {
         Value::insertion_function(keys.map(|i| (Value::Int(i), Value::Bool(true))).to_vec(), B)

@@ -2,8 +2,8 @@
 use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
     Budget, Dom, FilterFailure, Interner, Items, Lazy, Normalization, Origin,
-    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, member,
-    module_argument, stdlib, tlc_ext,
+    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, fun_sorted,
+    member, module_argument, stdlib, tlc_ext,
 };
 use warpspec_value::{Fault, FaultClass};
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -166,7 +166,7 @@ fn snapshots_and_normalized_identity_are_distinct() {
                     .unwrap();
             entries.push((rec, Int(99)));
         }
-        let f = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
+        let f = fun_sorted(entries, Dom::Listed, B).unwrap();
         let last = Int(tuples - 1);
         assert_eq!(f.apply(&tuple(vec![last.clone()]), B).unwrap(), Some(last));
     }
@@ -2296,4 +2296,19 @@ fn all_sub_seqs_reports_the_offending_record() {
         error.message(),
         "The argument of AllSubSeqs should be a sequence, but instead it is:\n[a |-> 1]"
     );
+}
+
+/// A set enumeration asks the tuple about the record, which orders the two by size, and a
+/// function built on it asks the record, which takes no tuple for a record (TLC: 75)
+#[test]
+fn a_function_on_a_normalized_set_still_sorts_its_keys() {
+    let on = |keys: Vec<Value>| {
+        let entries = keys.into_iter().map(|k| (k, Int(0))).collect();
+        Value::on_normalized_domain(entries, Dom::Listed, B)
+    };
+    let i = Interner::default();
+    let record = || Value::insertion_record(vec![(i.atom("a"), Int(0))], B).unwrap();
+    assert!(on(vec![record(), tuple(vec![Int(1), Int(2)])]).is_err());
+    assert!(on(vec![tuple(vec![Int(1)]), tuple(vec![Int(1), Int(2)])]).is_ok());
+    assert!(on(vec![record()]).is_ok());
 }
