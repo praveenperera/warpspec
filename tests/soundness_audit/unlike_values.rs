@@ -220,6 +220,10 @@ crate::support::case_tests! {
     tested_by_nothing => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"({x, "a"} \X {1}) \notin {}"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
     taken_out => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"<<(SUBSET {x, "a"}), 1>>[1] # {}"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     counted => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality([{x, "a"} -> {1}]) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    updated_at_a_key => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"LET f == [s \in (SUBSET {1}) \cap ({1} \X {1}) |-> x] IN ([f EXCEPT ![{}] = 5] = f \/ TRUE)"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    updated_at_no_key => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"LET f == [s \in (SUBSET {1}) \cap [{1} -> {}] |-> x] IN ([f EXCEPT ![1] = 5] = f \/ TRUE)"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    compared_in_a_name => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"LET s == [{1} -> {x, "a"}] IN Len(<<s>>) = 1 /\ s # {}"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    asserted => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Assert(FALSE, SUBSET {x, "a"})"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     counted_over => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality([{1} -> {x, "a"}]) = 2"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     measured => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len([a : {x, "a"}]) = 1"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
 }
@@ -249,7 +253,7 @@ fn a_pruned_successor_is_never_listed() {
                  Con == {constraint}\n====\n"
             );
             let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
-            for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
                 for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
                     want.assert_on(
                         backend,
