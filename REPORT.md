@@ -1,4 +1,10 @@
-HANDOVER: 7e32ce302792ae7a87953215552dada455f66dd8
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+A new session continues here. `cloud/storage-options` is still at its starting commit
+`7e32ce302792ae7a87953215552dada455f66dd8`, with no product code. Next: the short measurements that are left, then
+`DESIGN.md`. Everything below is the handover it starts from.
+
 
 # A storage option must not take away an answer: handover
 
