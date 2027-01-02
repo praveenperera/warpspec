@@ -57,6 +57,7 @@ mod load;
 mod memory;
 mod par;
 mod reach;
+mod regenerated;
 mod render;
 mod run;
 mod simulate;

@@ -25,6 +25,8 @@ use crate::execution::{NodeLabel, RunningCounts};
 use crate::finalize::{Transcript, node_label};
 use crate::host::OutputPermit;
 use crate::load::Program;
+use crate::memory::BudgetedDeque;
+use crate::regenerated::{ActionRows, Regenerated};
 use crate::render::{push_state, show_state};
 use crate::value::{Budget, Value};
 use warpspec_tlc_value::tlc_ext::ValueFp64;
@@ -159,20 +161,41 @@ pub struct CoverageReport {
     pub constraint_pruned: u64,
 }
 
+impl CoverageReport {
+    /// Adds the states TLC generates again outside its search
+    pub(crate) fn add(&mut self, again: &Regenerated) {
+        let init = again.init();
+        let again = again.take_actions();
+        for (i, row) in self.actions.iter_mut().enumerate() {
+            if i == 0 {
+                // TLC counts a state of Init alike whether it has met it or not
+                row.generated = row.generated.saturating_add(init);
+                row.distinct = row.distinct.saturating_add(init);
+            } else if let Some(more) = again.get(row.action.as_str()) {
+                row.generated = row.generated.saturating_add(more.generated);
+                row.distinct = row.distinct.saturating_add(more.distinct);
+            }
+        }
+    }
+}
+
 /// Tracks `--coverage` counts during tier-0 BFS.
 struct CoverageTracker {
     init: Option<(u64, u64)>,
     /// Each action's name with the states it generated and those that were new
     actions: Vec<(String, u64, u64)>,
+    /// What each state's own expansion generated, where TLC may expand it again
+    by_state: Option<ActionRows>,
     index: HashMap<String, usize>,
     pruned: u64,
 }
 
 impl CoverageTracker {
     /// Every action Next splits into, those never taken included
-    fn new<'n>(names: impl Iterator<Item = &'n str>) -> Self {
+    fn new<'n>(names: impl Iterator<Item = &'n str>, follows: LiveSteps) -> Self {
         let mut tracker = Self {
             init: None,
+            by_state: (follows == LiveSteps::Revisit).then(ActionRows::default),
             actions: Vec::new(),
             index: HashMap::new(),
             pruned: 0,
@@ -271,12 +294,24 @@ pub(crate) struct Graph {
     /// The node of the state being expanded, once a step names it
     from: Option<Node>,
     stopped: bool,
+    follows: LiveSteps,
     /// What the cfg's ALIAS labels each initial state with ([`Label`]), in the order Init kept
     /// them, where it labels the nodes of a graph
     initial: Vec<Label>,
     /// The level of the states the next steps find, and the counters TLC has there
     level: u64,
     counts: RunningCounts,
+}
+
+/// What TLC's liveness step does once the search expanded a state, as the cfg's PROPERTIES ask
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveSteps {
+    /// The run checks no temporal property, so it makes none
+    None,
+    /// It adds the state to its own successors and steps the behavior graph over them
+    Stutter,
+    /// It also expands states again, to step them from each new node of a tableau
+    Revisit,
 }
 
 type Node = i64;
@@ -301,7 +336,7 @@ impl Graph {
     /// What the run asked for, none when it asked for neither. A dump's file is created with
     /// the permit the run's authority grants for it, so a run that may not create host files
     /// stops instead, even where the dump would hold no state
-    pub(crate) fn new(m: &Machine<'_>) -> R<Option<Self>> {
+    pub(crate) fn new(m: &Machine<'_>, follows: LiveSteps) -> R<Option<Self>> {
         let prog = m.prog;
         if !prog.coverage && prog.dump.is_none() {
             return Ok(None);
@@ -310,7 +345,7 @@ impl Graph {
         Ok(Some(Self {
             cov: prog
                 .coverage
-                .then(|| CoverageTracker::new(actions.iter().map(|a| &*a.act.name))),
+                .then(|| CoverageTracker::new(actions.iter().map(|a| &*a.act.name), follows)),
             dump: prog
                 .dump
                 .as_ref()
@@ -318,6 +353,7 @@ impl Graph {
                 .transpose()?,
             from: None,
             stopped: false,
+            follows,
             initial: Vec::new(),
             level: 1,
             counts: RunningCounts {
@@ -381,6 +417,14 @@ impl Graph {
         self.roots(m, states)
     }
 
+    /// An error stopped Init once it had `generated` as many states and kept `distinct`, before
+    /// TLC runs it again, whose totals the search closes with
+    pub(crate) fn init_stopped(&mut self, generated: u64, distinct: u64) {
+        if let Some(c) = &mut self.cov {
+            c.init = Some((generated, distinct));
+        }
+    }
+
     /// An error stopped the search in Init, which had kept `states`
     pub(crate) fn init_raised<'s>(
         &mut self,
@@ -392,11 +436,40 @@ impl Graph {
 
     /// The next step's state is another one, of `level`, which the search takes off its queue
     /// of `queue` states once it has `generated` as many
-    pub(crate) fn expand(&mut self, level: u64, generated: u64, queue: u64) {
+    pub(crate) fn expand(
+        &mut self,
+        m: &Machine<'_>,
+        level: u64,
+        generated: u64,
+        queue: u64,
+    ) -> R<()> {
         self.from = None;
         self.level = level + 1;
         self.counts.generated = generated;
         self.counts.queue = queue - 1;
+        match self.cov.as_mut().and_then(|c| c.by_state.as_mut()) {
+            Some(rows) => rows.begin(m),
+            None => Ok(()),
+        }
+    }
+
+    /// The search is done with `state`, all its successors met or a failure found among them:
+    /// TLC's liveness step adds `state` to them, which its list of states shows as a new one
+    pub(crate) fn expanded(&mut self, m: &Machine<'_>, state: &[Value]) -> R<()> {
+        match &mut self.dump {
+            Some(w) if w.format == DumpFormat::States && self.follows != LiveSteps::None => {
+                w.state(m.prog, m.budget(), state)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// TLC expands the state the search expanded as its `state`th again, whose successors are
+    /// those of its first expansion
+    pub(crate) fn again(&self, m: &Machine<'_>, state: u32) {
+        if let Some(rows) = self.cov.as_ref().and_then(|c| c.by_state.as_ref()) {
+            rows.again(m, state);
+        }
     }
 
     /// `act` generated a successor of `from`, which went `to`
@@ -418,6 +491,9 @@ impl Graph {
                 Went::Pruned => Target::Pruned,
             };
             c.step(&act.name, to);
+            if let Some(rows) = &mut c.by_state {
+                rows.step(m, act.split() as u32)?;
+            }
         }
         let Some(w) = &mut self.dump else {
             return Ok(());
@@ -496,7 +572,10 @@ impl Graph {
             m.enter_stage(crate::eval::Stage::Search);
         }
         let mut counts = vec![[0u64; 3]; actions.len()];
-        let mut steps = self.dump.as_mut().map(|w| LoggedSteps::new(w, m, actions));
+        let mut steps = self
+            .dump
+            .as_mut()
+            .map(|w| LoggedSteps::new(w, m, actions, self.follows));
         let totals = log
             .read(words, actions.len(), |entry| {
                 match entry {
@@ -548,11 +627,23 @@ struct LoggedSteps<'a, 'p> {
     /// States expanded, and whether the next entry starts another one
     row: usize,
     fresh: bool,
+    /// The words of the states found and not yet expanded, where each is listed again once the
+    /// search is done with it
+    waiting: Option<BudgetedDeque<u64>>,
+    words: Vec<u64>,
 }
 
 impl<'a, 'p> LoggedSteps<'a, 'p> {
-    fn new(w: &'a mut DumpWriter, m: &'a Machine<'p>, actions: &'a [Planned<'p>]) -> Self {
+    fn new(
+        w: &'a mut DumpWriter,
+        m: &'a Machine<'p>,
+        actions: &'a [Planned<'p>],
+        follows: LiveSteps,
+    ) -> Self {
+        let again = w.format == DumpFormat::States && follows != LiveSteps::None;
         Self {
+            waiting: again.then(BudgetedDeque::new),
+            words: Vec::new(),
             w,
             m,
             actions,
@@ -571,6 +662,20 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
         let w = &mut *self.w;
         let (prog, budget) = (m.prog, m.budget());
         let graph = w.format != DumpFormat::States;
+        let found = match entry {
+            Entry::Root(words) => Some(words),
+            Entry::New { state, .. } => Some(state),
+            Entry::Seen { .. } | Entry::Pruned { .. } | Entry::End(_) => None,
+        };
+        if let (Some(waiting), Some(words)) = (&mut self.waiting, found) {
+            let words = logged(words)?;
+            self.words.resize(words.len(), 0);
+            for &word in words {
+                waiting.push_back(word, Some(&m.limits.memory), || {
+                    "the states a dump lists again".into()
+                })?;
+            }
+        }
         if let Entry::Root(words) = entry {
             let state = decode(logged(words)?)?;
             let label = alias_label(m, &state, self.level, None)?;
@@ -606,6 +711,13 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
             // TLC writes nothing of a pruned successor, not even the rank of its predecessor
             Entry::Seen { .. } | Entry::Pruned { .. } => {}
             Entry::End(_) => {
+                if let Some(waiting) = &mut self.waiting {
+                    for word in &mut self.words {
+                        *word = logged(waiting.pop_front())?;
+                    }
+                    let state = decode(&self.words)?;
+                    w.state(prog, budget, &state)?;
+                }
                 self.row += 1;
                 self.fresh = true;
             }

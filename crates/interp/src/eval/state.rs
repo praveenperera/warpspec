@@ -22,6 +22,7 @@ use crate::execution::FinalizerRole;
 use crate::java::PendingWrite;
 use crate::level::Level;
 use crate::memory::{BudgetedVec, Gate};
+use crate::regenerated::Regenerated;
 use crate::simulate::WalkContext;
 use crate::tlc_eval::Placement;
 use crate::value::{Atom, Cutoff, LazySet, PendingFunction, Value};
@@ -99,6 +100,8 @@ pub(crate) struct Output {
     pub(crate) changed_world: Cell<bool>,
     /// State writes wait until the checker knows whether TLC would reconstruct a trace
     pub(crate) pending_writes: RefCell<BudgetedVec<PendingWrite>>,
+    /// What TLC generates again once its search has, for the coverage
+    pub(crate) regenerated: Regenerated,
 }
 
 /// TLC's registers, which TLCSet writes and TLCGet reads

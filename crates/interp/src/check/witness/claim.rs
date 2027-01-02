@@ -8,6 +8,7 @@ use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 use warpspec_abi::wire::graph::GraphLog;
 
+use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{Deferral, Machine, St};
 use crate::fingerprint::State;
@@ -267,6 +268,7 @@ impl GraphEvidence {
     pub(crate) fn write(
         &mut self,
         m: &Machine<'_>,
+        follows: LiveSteps,
         log: &GraphLog,
         words: usize,
         decode: impl Fn(&[u64]) -> R<Vec<Value>>,
@@ -274,7 +276,7 @@ impl GraphEvidence {
         let Self::Logged { totals, stopped } = *self else {
             return Ok(());
         };
-        let Some(mut graph) = crate::diag::Graph::new(m)? else {
+        let Some(mut graph) = crate::diag::Graph::new(m, follows)? else {
             return Ok(());
         };
         let initial = match totals {

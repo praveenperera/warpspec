@@ -161,10 +161,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let s = self.nodes[i as usize].state.clone();
         if let Some(g) = &mut self.graph {
             g.expand(
+                self.m,
                 depth,
                 self.stats.generated,
                 (level_len - at + next_level.len()) as u64,
-            );
+            )?;
         }
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
@@ -247,6 +248,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.stats.queue((level_len - at - 1 + queued) as u64);
         plan.settle(self, ReplayDepth::Bfs { parent: depth })?;
         buf.iter_mut().for_each(|x| *x = None);
+        if let Some(g) = &mut self.graph {
+            g.expanded(m, &s)?;
+        }
         if let Err(f) = res {
             self.evidence.generated(f.split)?;
             let (message, cause) =

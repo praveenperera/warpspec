@@ -11,6 +11,7 @@ use crate::eval::Deferral;
 use crate::finalize::Printer;
 use crate::fingerprint;
 use crate::list::List;
+use crate::regenerated::Rebuilt;
 use crate::value::{self, Budget, Items, Value};
 
 use crate::check::failure::{At, recovery};
@@ -119,6 +120,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // TLC's `getInitStates` generates every initial state, fingerprinting none
                 // past the match
                 let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                    m.output.regenerated.initial();
                     if *found {
                         return Ok(true);
                     }
@@ -189,7 +191,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             };
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
-            let mut action: Option<(u64, u64)> = None;
+            let mut rebuilt = Rebuilt::new(m, true);
             let mut over_cap = false;
             let mut incomparable = false;
             let boundary = Cell::new(None);
@@ -198,7 +200,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 m.seed_state_rng(from);
             }
             let res = {
-                let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+                let (matched, problem) = (&mut matched, &mut problem);
 
                 let mut emit = |values: &[Option<Value>], act: &crate::action::Act| -> R<bool> {
                     let split = act.split();
@@ -206,17 +208,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(false);
                     }
 
-                    let count = match action {
-                        Some((s, n)) if *s == split => {
-                            *n += 1;
-                            *n
-                        }
-                        _ => {
-                            *action = Some((split, 1));
-                            1
-                        }
-                    };
-                    if count > cap {
+                    if rebuilt.next(act) > cap {
                         over_cap = true;
                         return Ok(false);
                     }
@@ -293,6 +285,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 enumerate_named(m, from, &mut buf, &mut sink)
             };
             buf.iter_mut().for_each(|x| *x = None);
+            match &res {
+                Ok(_) => rebuilt.ended(),
+                Err(f) => rebuilt.raised(f.split),
+            }
             let final_action = j + 2 > expanded;
             if over_cap {
                 if !final_action || problem.is_some() {

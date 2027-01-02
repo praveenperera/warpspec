@@ -18,6 +18,7 @@ use warpspec_tableau::frontend::{
     TemporalCheck, Translator,
 };
 
+use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Env, LetFrom, Machine, let_frame, lookup, push,
@@ -104,6 +105,19 @@ impl<'p> Plan<'p> {
             .flat_map(|r| r.atoms.state.iter().chain(&r.atoms.step));
         let read = self.state.iter().chain(&self.step);
         read.chain(replayed).map(|atom| &atom.env)
+    }
+
+    /// What TLC's liveness step does for these checks
+    pub(crate) fn steps(&self) -> LiveSteps {
+        match self
+            .schedule
+            .solutions
+            .iter()
+            .any(|s| !s.particles.is_empty())
+        {
+            true => LiveSteps::Revisit,
+            false => LiveSteps::Stutter,
+        }
     }
 
     /// Whether the PROPERTIES simplified to TRUE, so no behavior can violate them and a

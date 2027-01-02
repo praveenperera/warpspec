@@ -114,6 +114,7 @@ use crate::check::{
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
+use crate::diag::LiveSteps;
 use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 
@@ -982,12 +983,15 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 run(*self.phase.started, finalizing, SearchInput::InitialOnly)
             }
         };
-        let Some((found, ending)) = settle_result(&self.m, &self.limits, r)? else {
+        let Some((mut found, ending)) = settle_result(&self.m, &self.limits, r)? else {
             if self.m.expired() {
                 return Err(after_startup(&self.m, Stop::Limit(self.limits.passed())));
             }
             return Ok(None);
         };
+        if let (_, _, _, _, Some(coverage), _) = &mut found {
+            coverage.add(&self.m.output.regenerated);
+        }
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
@@ -1223,7 +1227,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             Ok(row)
         };
         let words = usize::try_from(model.words()).map_err(|_| self.rejected())?;
-        match exit.graph.write(&self.m, log, words, decode) {
+        let follows = match &self.phase.started.plan {
+            Some(plan) => plan.steps(),
+            None => LiveSteps::None,
+        };
+        match exit.graph.write(&self.m, follows, log, words, decode) {
             Ok(()) => Ok(GraphWritten::Yes),
             Err(_) if described.get() => Ok(GraphWritten::SetNotation),
             Err(f) => Err(undecoded

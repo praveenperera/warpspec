@@ -77,6 +77,11 @@ pub(crate) struct Violation {
 }
 
 impl Violation {
+    /// Whether [`Self::print`] runs Init and Next again as TLC's recovery does
+    pub(crate) fn replays(&self) -> bool {
+        self.walk.is_some()
+    }
+
     /// TLC's liveness printer over the lasso: its recovery through `replay` where the graph
     /// `g` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
     /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`

@@ -300,6 +300,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let batch = self.deepens();
         let prior_level = level.len() as u64;
         let m = self.m;
+        if let Some(g) = &mut self.graph {
+            g.init_stopped(self.stats.generated, prior_level);
+        }
         let mut pass = SecondPass::new(batch, m.output.prints.len());
         m.start_diagnostic(DiagnosticPass::Init);
         let res = self.run_second_pass(&mut pass, &cause, level)?;
@@ -386,7 +389,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 m,
                 init,
                 &mut next,
-                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
+                &mut Sink::Batch(&mut |vars, act| {
+                    m.output.regenerated.initial();
+                    all.collect(m, vars, act)
+                }),
                 None,
             );
             m.enter_stage(Stage::Search);
@@ -422,6 +428,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: Succ<'_>,
         level: &mut BudgetedVec<u32>,
     ) -> R<bool> {
+        if !pass.batch {
+            self.m.output.regenerated.initial();
+        }
         if let Some(n) = &mut pass.past {
             if pass.batch {
                 return Ok(false);

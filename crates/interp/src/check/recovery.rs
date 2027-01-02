@@ -1,6 +1,7 @@
 //! TLC's recovery of a counterexample from fingerprints, and what prints with it
 
 pub(super) mod init;
+pub(super) mod lasso;
 pub(super) mod path;
 pub(super) mod render;
 pub(super) mod step;

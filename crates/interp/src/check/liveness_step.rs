@@ -25,6 +25,7 @@ use crate::check::failure::Failure;
 use crate::check::judge::{Checks, InModel};
 use crate::check::limits::Limits;
 use crate::check::recovery::CompletedDisplay;
+use crate::check::recovery::lasso::{Recovered, regenerate};
 use crate::check::recovery::render::Head;
 use crate::check::recovery::view::ViewReplay;
 use crate::check::report::Trace;
@@ -131,6 +132,9 @@ pub(super) fn unreduced_liveness<'p>(
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
     let found = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)?;
+    if let Some(found) = &found {
+        regenerate(m, init, found.states.recovered(), None).map_err(stop)?;
+    }
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
@@ -212,6 +216,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             walked = WalkReplay::safety(m, g, &rp, path);
             &mut walked
         } else {
+            let trace = Recovered {
+                states: &states,
+                back: None,
+            };
+            self.regenerate(trace)?;
             &mut Unreplayed
         };
         let counts = self.stop_counts();
@@ -388,7 +397,19 @@ impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
         let result = crate::action::action_states(m, s, &mut self.buf, action, &mut sink);
         m.enter_stage(crate::eval::Stage::Search);
         result.map_err(|f| revisit_error("Next", f.fault))?;
+        if self.search.graph.is_some()
+            && let Some(planned) = m.actions.get().and_then(|a| a.get(action))
+        {
+            let n = out.len() as u64;
+            m.output.regenerated.successors(&planned.act.name, n);
+        }
         Ok(out)
+    }
+
+    fn repeated(&mut self, state: u32) {
+        if let Some(graph) = &self.search.graph {
+            graph.again(self.search.m, state);
+        }
     }
 
     fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>> {
