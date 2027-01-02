@@ -85,7 +85,7 @@ fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
 
 /// Checks that TLC exits with `code` on the spec at `tla`
 fn tlc_exits(tla: &std::path::Path, code: i32) {
-    let Some(jar) = crate::live_tlc::jar() else {
+    let Some(jar) = crate::support::live_tlc::jar() else {
         return;
     };
     let out = std::process::Command::new("java")
