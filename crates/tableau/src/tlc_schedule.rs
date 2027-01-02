@@ -151,16 +151,6 @@ impl Schedule {
         k >= self.first_compound && k - self.first_compound < self.compounds.len()
     }
 
-    /// Whether some solution evaluates a junction of atoms as one check
-    pub fn joins(&self) -> bool {
-        !self.joined.is_empty()
-            || self.solutions.iter().any(|s| {
-                s.state_checks.iter().any(|&k| self.is_compound(k))
-                    || (s.action_checks.iter())
-                        .any(|c| matches!(*c, ActionCheck::State(k) if self.is_compound(k)))
-            })
-    }
-
     /// The junction joined step atom `k` stands for
     pub fn joined(&self, k: usize) -> Option<&Tf> {
         self.joined.get(k.checked_sub(self.first_joined)?)
