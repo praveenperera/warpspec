@@ -22,7 +22,7 @@ use crate::check::recovery::render::Head;
 use crate::check::recovery::{RecoverFrom, replay_stack};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
-use crate::check::verdict::{CheckRaised, Replay};
+use crate::check::verdict::{CheckError, CheckRaised, Replay};
 use crate::check::witness::{Evidence, RowStanding, VerifiedFailure, require};
 
 /// The stopped worker and the diagnostic input it left behind
@@ -328,7 +328,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         }
                     }
                 },
-                Some((_, Breach::Error { raised, .. })) => {
+                Some((_, Breach::Error { raised, message })) => {
+                    self.place_non_boolean(raised, message);
                     return stop(Replay::Raised {
                         check,
                         kind: Some(raised.kind()),
@@ -341,7 +342,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Breach::False if on_false == ReplayFalse::Ends => {
                     return stop(Replay::Violated(ViolatedCheck::ActionProperty));
                 }
-                Breach::Error { raised, .. } => {
+                Breach::Error { raised, message } => {
+                    self.place_non_boolean(raised, message);
                     return stop(Replay::Raised {
                         check: ReplayCheck::ActionProperty,
                         kind: Some(raised.kind()),
@@ -354,6 +356,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             *queued += 1;
         }
         Ok(None)
+    }
+
+    /// Places a check whose value is no Boolean outside the expressions of the replay, since
+    /// TLC tests the value once its evaluation has returned. An error inside the evaluation
+    /// has its place already
+    fn place_non_boolean(&self, raised: CheckRaised, message: CheckError) {
+        match raised {
+            CheckRaised::NotBoolean => self.m.freeze(message, None),
+            CheckRaised::Undefined
+            | CheckRaised::Method
+            | CheckRaised::Tlc
+            | CheckRaised::Sourced
+            | CheckRaised::Runtime
+            | CheckRaised::Module
+            | CheckRaised::Overflow
+            | CheckRaised::Assert => {}
+        }
     }
 
     /// What a false check does to TLC's replay in this search's mode: it ends it, or under
