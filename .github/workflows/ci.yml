@@ -6,8 +6,10 @@
 # whole batch again. ci-required says in its summary which of the two ran.
 #
 #   preflight checks script, workflow and audit exclusion rules before starting builds
-#   lint     internal-ID lint, the architecture rules (cargo xtask check-arch), formatting,
-#            clippy with warnings denied, and lockfiles that match the manifests (the
+#   quick-gate formatting, internal-ID lint, the architecture rules (cargo xtask check-arch), the
+#            release inventory against the sources, a pull request's kept tests, and the unit
+#            tests of the crates it changes
+#   lint     clippy with warnings denied, and lockfiles that match the manifests (the
 #            workspace, xtask and the standalone host crate), on Linux
 #   tests    cargo test for the workspace and for xtask on Linux, with the tlaplus/Examples
 #            corpus, CommunityModules and the TLAPS library the syntax tests parse, pinned to
@@ -185,6 +187,9 @@ jobs:
 
       - name: Check the architecture rules
         run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-arch
+
+      - name: Check the release inventory against the sources
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify release-inventory
 
       - name: Check PR commits, title, and kept tests
         if: github.event_name == 'pull_request'

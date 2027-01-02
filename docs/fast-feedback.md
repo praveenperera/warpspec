@@ -24,7 +24,9 @@ staged, unstaged and untracked files. `--paths` replaces the selection for a
 focused run. Preflight checks workflow dependencies, timings and test exclusions.
 Architecture and internal-ID checks always apply. A changed Rust file, manifest or
 table of recorded answers runs `cargo xtask verify kept-tests`, which compares the last
-commit with `--base` and fails on a deleted, disabled or weakened test. Changes under
+commit with `--base` and fails on a deleted, disabled or weakened test. A change under
+`tests/` runs `cargo xtask verify release-inventory`, which fails when
+`results/release-inventory.json` does not name the release audits' tests. Changes under
 `scripts/` run the Python suite. Changed workflows run actionlint. Rust changes select Clippy
 and tests for the owning Cargo target. Generator and interpreter edits select
 pipeline or evaluation regressions. Edits to an audit module select that module,

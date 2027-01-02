@@ -138,6 +138,10 @@ class FastLocal(unittest.TestCase):
         for path in ("src/main.rs", "crates/gen/Cargo.toml", "results/tlc-suite/baseline.tsv"):
             self.assertIn("kept-tests", [c.name for c in ci.impact({path}, base="origin/master")])
         self.assertNotIn("kept-tests", [c.name for c in ci.impact({"docs/cli.md"}, base="origin/master")])
+        for path in ("tests/soundness_audit/exit_codes.rs", "results/release-inventory.json",
+                     "scripts/ci_test_timings.json"):
+            self.assertIn(("verify", "release-inventory"), [c.command[-2:] for c in ci.impact({path})])
+        self.assertNotIn("release-inventory", [c.name for c in ci.impact({"src/main.rs"})])
         model_abi_cmds = [c.command for c in quick if c.name == "test" and "model_abi" in c.owner]
         self.assertEqual(len(model_abi_cmds), 1)
         self.assertIn("dynamic,lean", model_abi_cmds[0])
