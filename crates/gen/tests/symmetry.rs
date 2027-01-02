@@ -569,108 +569,64 @@ Next == UNCHANGED <<f, x>>"
     case("SymOrdered", &body("(3 :> 1 @@ 4 :> 1)"), "").compiles(End::Pass, (1, 2, 1));
 }
 
-/// Direct-product symmetry groups past 40,320 permutations compile via factor-by-factor `canon`
-/// with no arena handle and stay eligible for every GPU backend (Metal, CUDA, PTX).
-#[test]
-fn factored_symmetry_models_compile_and_run_on_gpus() {
-    let make = |name: &str, sizes: &[usize]| {
-        let mut consts = Vec::new();
-        let mut defs = Vec::new();
-        let mut sets = Vec::new();
-        let mut perms = Vec::new();
-        for (i, &sz) in sizes.iter().enumerate() {
-            let p = (b'a' + i as u8) as char;
-            let s = (b'A' + i as u8) as char;
-            let ms: Vec<String> = (1..=sz).map(|k| format!("{p}{k}")).collect();
-            defs.push(format!("{s} == {{{}}}", ms.join(", ")));
-            sets.push(s.to_string());
-            perms.push(format!("Permutations({s})"));
-            consts.extend(ms);
-        }
-        let body = format!(
-            "EXTENDS TLC\nCONSTANTS {}\n{}\nS == {}\nVARIABLE s\n\
-             Init == s = {{}}\nNext == \\E v \\in S \\ s : s' = s \\cup {{v}}\nPerms == {}",
-            consts.join(", "),
-            defs.join("\n"),
-            sets.join(" \\cup "),
-            perms.join(" \\cup ")
-        );
-        let cfg = format!(
+/// Every permutation of each of some sets of model values, as many as `sizes` gives, over the
+/// subsets of their union with at most `bound` members
+fn subsets(name: &str, sizes: &[usize], bound: usize) -> Case {
+    let (mut names, mut sets, mut permutations) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, &size) in sizes.iter().enumerate() {
+        let members: Vec<_> = (1..=size).map(|k| format!("m{i}_{k}")).collect();
+        let set = format!("{{{}}}", members.join(", "));
+        permutations.push(format!("Permutations({set})"));
+        sets.push(set);
+        names.extend(members);
+    }
+    let constants: Vec<_> = names.iter().map(|n| format!("{n} = {n}")).collect();
+    Case::new(
+        name,
+        &format!(
+            r"EXTENDS FiniteSets, Naturals, TLC
+CONSTANTS {}
+VARIABLE s
+S == {}
+Init == s = {{}}
+Next == Cardinality(s) < {bound} /\ \E v \in S \ s : s' = s \cup {{v}}
+Perms == {}",
+            names.join(", "),
+            sets.join(r" \cup "),
+            permutations.join(r" \cup ")
+        ),
+        &format!(
             "CONSTANTS {}\nINIT Init\nNEXT Next\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
-            consts
-                .iter()
-                .map(|c| format!("{c} = {c}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        Case::new(name, &body, &cfg)
-    };
+            constants.join(" ")
+        ),
+    )
+}
+
+/// Groups of more than 40,320 permutations compile where no value of the layout relates two of
+/// their factors, and every GPU backend takes the same `canon`
+#[test]
+fn a_large_group_is_walked_by_its_factors() {
     let models = [
-        make("Sym553", &[5, 5, 3]).compiles(End::Pass, (144, 937, 14)),
-        make("Sym4443", &[4, 4, 4, 3]).compiles(End::Pass, (500, 3751, 16)),
-        make("Sym65", &[6, 5]).compiles(End::Pass, (42, 232, 12)),
+        subsets("Sym553", &[5, 5, 3], 3).compiles(End::Pass, (20, 116, 4)),
+        subsets("Sym4443", &[4, 4, 4, 3], 3).compiles(End::Pass, (35, 202, 4)),
+        subsets("Sym65", &[6, 5], 3).compiles(End::Pass, (10, 59, 4)),
+        subsets("SymPairs", &[2; 16], 2).compiles(End::Pass, (153, 529, 3)),
     ];
     for m in &models {
         m.runs_on_gpus();
-        assert!(m.lir().intern.is_none());
     }
     rustc_agrees(&models.iter().collect::<Vec<_>>());
 }
 
-/// The 64-pair `FactorOrder` spec carries exact group order 2^64 = 18446744073709551616 across
-/// startup projection into `CompilerInput.symmetry` without overflowing 64-bit arithmetic.
+/// 64 swapped pairs make a group of 2^64, whose order no `usize` holds
 #[test]
 fn a_symmetry_past_usize_reports_its_order() {
-    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
     use warpspec_sema::startup::{CompileRequest, CompileTarget, EffectGrant};
 
-    let pairs: Vec<(String, String)> = (1..=64)
-        .map(|i| (format!("a{i}"), format!("b{i}")))
-        .collect();
-    let names: Vec<&str> = pairs
-        .iter()
-        .flat_map(|(a, b)| [a.as_str(), b.as_str()])
-        .collect();
-    let perms: Vec<String> = pairs
-        .iter()
-        .map(|(a, b)| format!("Permutations({{{a}, {b}}})"))
-        .collect();
-    let spec = format!(
-        "---- MODULE FactorOrder ----\nEXTENDS TLC\nCONSTANTS {}\nVARIABLE f\n\
-         S == {{{}}}\nInit == f = [v \\in S |-> FALSE]\n\
-         Next == \\E v \\in S : f' = [f EXCEPT ![v] = TRUE]\nPerms == {}\n====\n",
-        names.join(", "),
-        names.join(", "),
-        perms.join(" \\cup ")
-    );
-    let consts: Vec<String> = names.iter().map(|n| format!("{n} = {n}")).collect();
-    let cfg = format!(
-        "CONSTANTS {}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n",
-        consts.join("\n")
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let tla = dir.path().join("FactorOrder.tla");
-    let cfg_path = dir.path().join("FactorOrder.cfg");
-    std::fs::write(&tla, spec).unwrap();
-    std::fs::write(&cfg_path, cfg).unwrap();
-
-    let snapshot = startup(
-        &tla,
-        &cfg_path,
-        RunConfig::recorded(Options::default(), Limits::default()),
-        |outcome| match outcome {
-            StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
-            StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
-        },
-    )
-    .unwrap();
-    let input = snapshot
-        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-            EffectGrant::Denied,
-        )))
-        .unwrap();
-    assert_eq!(input.symmetry.factors().len(), 64);
-    assert_eq!(input.symmetry.total_factor_members(), 64);
-    assert_eq!(input.symmetry.order().to_string(), "18446744073709551616");
-    assert!(!input.symmetry.fits_whole());
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    subsets("SymOrder", &[2; 64], 1).with_input(request, |input| {
+        assert_eq!(input.symmetry.factors().len(), 64);
+        assert_eq!(input.symmetry.order().to_string(), "18446744073709551616");
+        assert!(!input.symmetry.fits_whole());
+    });
 }

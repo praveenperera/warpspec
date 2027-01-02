@@ -33,8 +33,8 @@
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
 //! - [`alias`]: shared variable-alias and `UNCHANGED`/`ENABLED UNCHANGED` walker matching TLC.
-//! - [`symmetry`]: single owner of `SYMMETRY` group decomposition, exact order, and factor
-//!   separability (`SymmetryGroup`, `Factor`, `GroupOrder`, `FactorSupport`, `SymmetryError`).
+//! - [`symmetry`]: the group a cfg's `SYMMETRY` generates, its independent factors and exact
+//!   order, and which values let the factors be taken one after another.
 
 pub mod actions;
 pub mod alias;
@@ -78,7 +78,4 @@ pub use shadow::{
 };
 pub use startup::{
     CanonStartup, CheckerOptions, CompilerInput, IntegerPolicy, StartupOutput, StartupRegister,
-};
-pub use symmetry::{
-    Factor, FactorSupport, GroupOrder, MAX_GROUP, SymmetryError, SymmetryGroup,
 };

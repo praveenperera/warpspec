@@ -214,7 +214,7 @@ impl WorkerPlan {
             thaw_symmetry(&self.symmetry, &atoms).ok_or_else(|| mismatch("the SYMMETRY group"))?;
         let installed = Installed {
             checks,
-            perms: Permutations::from_group(group),
+            perms: Permutations::new(group),
             reads: reads.transpose()?,
         };
         self.verify(m, &names, &installed)?;
@@ -579,7 +579,7 @@ Reaches == \A n \in {2} : <>(x = n)
             .map(|a| (a.split, a.name.as_str()))
             .collect();
         assert_eq!(actions, [(0, "Up"), (1, "Back")]);
-        assert_eq!(plan.symmetry.whole_non_identity_len(), Some(1));
+        assert_eq!(plan.symmetry.order().as_usize(), Some(2));
         let reads = plan.reads.as_ref().expect("a temporal schedule");
         let guarded = (reads.step.iter()).find_map(|a| match a.test {
             TemporalTest::Angle { enabled, .. } => Some(enabled),
@@ -664,7 +664,9 @@ Reaches == \A n \in {2} : <>(x = n)
                 p.run.action[0].scope = p.run.action[1].scope;
             }),
             ("an action's slot", |p| p.run.actions.swap(0, 1)),
-            ("the SYMMETRY group", |p| p.symmetry = SymmetryGroup::empty()),
+            ("the SYMMETRY group", |p| {
+                p.symmetry = SymmetryGroup::default()
+            }),
             ("a rank", |p| p.expected.ranks.digest ^= 1),
             ("how many strings are ranked", |p| {
                 p.expected.ranks.count = usize::MAX;

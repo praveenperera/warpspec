@@ -92,8 +92,8 @@ pub struct Lowering<'m> {
     pub view: Option<ViewKey<'m>>,
     /// The cfg's SYMMETRY, whose least image of a state stands for it in every key
     pub symmetry: Option<&'m Group>,
-    /// How `canon` lowers `symmetry` (whole-group vs factor-by-factor)
-    pub symmetry_mode: Option<CanonMode>,
+    /// Which of its permutations `canon` walks
+    pub symmetry_mode: Option<&'m CanonMode>,
     /// The temporaries read only as the set of a membership test
     pub tested: &'m HashSet<TempId>,
     /// The temporaries that are a state variable or an update of one

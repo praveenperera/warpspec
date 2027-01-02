@@ -55,7 +55,6 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
-use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
@@ -67,10 +66,10 @@ use self::state::Field;
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
 use super::analysis::{temporal_plan, uncompiled_checks};
-use super::symmetry::CanonMode;
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
 use super::core_ir::{VerifiedCore, prunes};
+use super::symmetry::{CanonMode, Group};
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
     ModelPurpose, VarRepr,
@@ -346,7 +345,7 @@ fn build_raw(
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
-        symmetry_mode,
+        symmetry_mode: symmetry_mode.as_ref(),
         tested: &tested,
         parts: &parts,
         codecs: &codecs,
@@ -452,17 +451,14 @@ fn intern_spec(l: &Lowering<'_>) -> Result<Option<warpspec_lir::ir::Intern>, Dec
         Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
         _ => Err(unsupported("SYMMETRY over typed or non-model values")),
     };
-    if let Some(group) = l.symmetry
-        && group.fits_whole()
-        && let Some(whole) = group.whole_moves()
+    // only `canon` permutes a handle, and only where it walks the whole group
+    if l.symmetry_mode == Some(&CanonMode::Whole)
+        && let Some(whole) = l.symmetry.and_then(Group::whole)
     {
-        for moves in whole {
-            spec.perms.push(
-                moves
-                    .iter()
-                    .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
-                    .collect::<Result<_, DeclineReason>>()?,
-            );
+        for moves in whole.moves() {
+            let moves = moves.into_iter().map(|(a, b)| Ok((atom(a)?, atom(b)?)));
+            spec.perms
+                .push(moves.collect::<Result<_, DeclineReason>>()?);
         }
     }
     Ok(Some(spec))

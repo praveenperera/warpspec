@@ -1,179 +1,124 @@
-//! Single owner of `SYMMETRY` group decomposition, exact group order, and factor-separability.
+//! The group a cfg's `SYMMETRY` generates, its independent factors, and which values let a
+//! state's least image be found one factor after another
 //!
-//! A `SYMMETRY` specification defines a set of bijections over model values. [`SymmetryGroup`]
-//! partitions the moved atoms into connected components of generators: because generators in
-//! distinct components have disjoint supports, they commute and the generated group is the exact
-//! internal direct product $G = G_1 \times \dots \times G_k$.
+//! Every engine takes the group from [`SymmetryGroup`] and asks [`FactorSupport`] whether the
+//! factors may be taken apart; none decides either for itself.
 //!
-//! # Soundness invariant (Independence of Other Factors — IOF)
+//! # Factors
 //!
-//! Let $G = G_1 \times \dots \times G_k$ act on pairwise disjoint atom sets $A_1, \dots, A_k$.
-//! On any state or value $v$ whose orbit $G \cdot v$ is totally ordered by TLC's `compareTo`
-//! ($\le$), sequential factor-by-factor minimization
+//! Generators that move a common model value belong to one factor. Generators of two factors
+//! move disjoint sets of model values `A_i` and `A_j`, so they commute, and the group `G` is the
+//! direct product of the groups `G_1 .. G_n` the factors generate. A factor may still be a
+//! product itself (one generator that moves two sets together never is taken apart); it is
+//! listed whole.
 //!
-//! $$s_0 = v, \qquad s_i = \min_{g_i \in G_i} g_i(s_{i-1})$$
+//! # When the factors may be taken one after another
 //!
-//! equals the unique global minimum $\min_{g \in G} g(v)$ whenever **IOF** holds: for every
-//! factor $i$, every $g_i, g_i' \in G_i$, and every $h, h' \in \prod_{j \ne i} G_j$,
+//! The key of a state is the least of its images under `G`, which is one value for the whole
+//! orbit and lies in it, so two states have one key exactly when they share an orbit. The least
+//! image factor by factor is `s_0 = v`, `s_i = min { g(s_(i-1)) : g in G_i }`. It is the least
+//! image under `G` when `v` is *separable*: for every factor `i`, every `g`, `g'` in `G_i` and
+//! every `h`, `h'` in the product of the other factors,
 //!
-//! $$(g_i h)(v) \le (g_i' h)(v) \iff (g_i h')(v) \le (g_i' h')(v).$$
+//! ```text
+//! g h v <= g' h v   exactly when   g h' v <= g' h' v
+//! ```
 //!
-//! Proof: let $g_i^* \in G_i$ achieve $s_i = g_i^*(s_{i-1})$, so $s_k = (g_1^* \cdots g_k^*)(v)$.
-//! For any $g = g_1 \cdots g_k \in G$, step $i$ chose $g_i^*$ with
-//! $(g_i^* h_i)(v) \le (g_i h_i)(v)$ for $h_i = g_1^* \cdots g_{i-1}^*$. By IOF, replacing $h_i$
-//! with $h_i' = g_1 \cdots g_{i-1} g_{i+1}^* \cdots g_k^*$ yields
-//! $(g_1 \cdots g_{i-1} g_i^* g_{i+1}^* \cdots g_k^*)(v) \le (g_1 \cdots g_i g_{i+1}^* \cdots g_k^*)(v)$.
-//! Chaining $i = 1 \dots k$ by transitivity gives $s_k \le g(v)$ for every $g \in G$.
+//! so how two images under one factor compare does not depend on what the other factors did.
+//! Proof: let `m_i` in `G_i` give `s_i`, so `m_i h v <= g_i h v` for `h = m_1 .. m_(i-1)` and any
+//! `g_i` in `G_i`. Take any `g = g_1 .. g_n`. By separability that inequality holds for
+//! `h' = g_1 .. g_(i-1) m_(i+1) .. m_n` as well, hence
+//! `g_1 .. g_(i-1) m_i .. m_n v <= g_1 .. g_i m_(i+1) .. m_n v`. Chained over `i` this is
+//! `s_n = m_1 .. m_n v <= g v`, and `s_n` is an image of `v`.
 //!
-//! [`FactorSupport`] is the single decision lattice certifying IOF for both runtime values in
-//! `warpspec-interp` and static state layouts in `warpspec-gen`. Any variant other than
-//! [`FactorSupport::Coupled`] proves IOF; [`FactorSupport::Coupled`] requires whole-group
-//! canonicalization (when the exact order is at most [`MAX_GROUP`]) or a typed refusal naming
-//! the exact [`GroupOrder`].
+//! Without separability the result can be wrong, not just another member of the orbit. Under every
+//! permutation of `a1, a2` and every one of `b1, b2, b3`, the relation
+//! `{<<a1, b1>>, <<a1, b2>>, <<a2, b3>>}` is its own result, while its image
+//! `{<<a1, b2>>, <<a1, b3>>, <<a2, b1>>}` gives `{<<a1, b1>>, <<a2, b2>>, <<a2, b3>>}`: one orbit
+//! would have two keys and be counted twice.
+//!
+//! [`FactorSupport`] holds the condition for values. A value that is [`FactorSupport::Coupled`]
+//! takes the whole group, up to [`MAX_GROUP`] permutations, or the check stops and names the
+//! group's order.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use warpspec_value::canon::{CanonValue, Node};
 
-/// Maximum whole-group order, single-factor order, and sum of non-identity factor permutations
-/// enumerated by WarpSpec.
+/// The most permutations listed for one factor, and for the whole group where a state couples
+/// its factors. Each state is taken through every one listed
 pub const MAX_GROUP: usize = 40_320;
 
-/// Base for arbitrary-precision decimal [`GroupOrder`] limbs.
-const ORDER_BASE: u64 = 1_000_000_000;
+/// The most images (one model value under one permutation) the factors of a group past
+/// [`MAX_GROUP`] list between them, so memory stays bounded whatever the number of factors.
+/// It is 52 sets of eight interchangeable model values
+pub const MAX_FACTOR_IMAGES: usize = 1 << 24;
 
-/// Exact non-negative integer order of a finite permutation group, stored in little-endian
-/// base-$10^9$ limbs so orders past 64 bits format accurately without overflow.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// The exact order of a group, which may pass 64 bits
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupOrder {
-    limbs: Vec<u32>,
+    /// Base 10^9 digits, least first, with no leading zero
+    digits: Vec<u32>,
 }
 
 impl GroupOrder {
-    /// Order 1 (the trivial group).
-    pub fn one() -> Self {
-        Self { limbs: vec![1] }
-    }
+    const BASE: u64 = 1_000_000_000;
 
-    /// Exact order from a `usize`.
-    pub fn from_usize(mut n: usize) -> Self {
-        if n == 0 {
-            return Self { limbs: vec![0] };
-        }
-        let mut limbs = Vec::new();
-        while n > 0 {
-            limbs.push((n % ORDER_BASE as usize) as u32);
-            n /= ORDER_BASE as usize;
-        }
-        Self { limbs }
-    }
-
-    /// Multiplies `self` in place by `rhs`.
-    pub fn mul_assign_usize(&mut self, rhs: usize) {
-        self.mul_assign_order(&Self::from_usize(rhs));
-    }
-
-    /// Multiplies `self` in place by `rhs`.
-    pub fn mul_assign_order(&mut self, rhs: &Self) {
-        if (self.limbs.len() == 1 && self.limbs[0] == 0)
-            || (rhs.limbs.len() == 1 && rhs.limbs[0] == 0)
-        {
-            self.limbs.clear();
-            self.limbs.push(0);
-            return;
-        }
-        let mut out = vec![0u64; self.limbs.len() + rhs.limbs.len()];
-        for (i, &a) in self.limbs.iter().enumerate() {
+    /// The product of `factors`, 1 for none
+    pub fn product(factors: impl IntoIterator<Item = u32>) -> Self {
+        let mut digits = vec![1u32];
+        for f in factors {
             let mut carry = 0u64;
-            for (j, &b) in rhs.limbs.iter().enumerate() {
-                let prod = u64::from(a) * u64::from(b) + out[i + j] + carry;
-                out[i + j] = prod % ORDER_BASE;
-                carry = prod / ORDER_BASE;
+            for d in &mut digits {
+                // below 10^9 * 2^32 + 2^33, so it fits
+                let n = u64::from(*d) * u64::from(f) + carry;
+                *d = (n % Self::BASE) as u32;
+                carry = n / Self::BASE;
             }
-            let mut k = i + rhs.limbs.len();
             while carry > 0 {
-                let sum = out[k] + carry;
-                out[k] = sum % ORDER_BASE;
-                carry = sum / ORDER_BASE;
-                k += 1;
+                digits.push((carry % Self::BASE) as u32);
+                carry /= Self::BASE;
             }
         }
-        while out.len() > 1 && out.last() == Some(&0) {
-            out.pop();
-        }
-        self.limbs = out.into_iter().map(|v| v as u32).collect();
+        Self { digits }
     }
 
-    /// Exact value if it fits in `usize`.
+    /// The order where a `usize` holds it
     pub fn as_usize(&self) -> Option<usize> {
-        let mut acc = 0usize;
-        for &limb in self.limbs.iter().rev() {
-            acc = acc
-                .checked_mul(ORDER_BASE as usize)?
-                .checked_add(limb as usize)?;
-        }
-        Some(acc)
-    }
-
-    /// Whether this order is at most `limit`.
-    pub fn fits_within(&self, limit: usize) -> bool {
-        self.as_usize().is_some_and(|n| n <= limit)
-    }
-}
-
-impl Ord for GroupOrder {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.limbs.len().cmp(&other.limbs.len()).then_with(|| {
-            for (&a, &b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
-                match a.cmp(&b) {
-                    std::cmp::Ordering::Equal => {}
-                    ord => return ord,
-                }
-            }
-            std::cmp::Ordering::Equal
+        self.digits.iter().rev().try_fold(0usize, |n, &d| {
+            n.checked_mul(Self::BASE as usize)?.checked_add(d as usize)
         })
     }
-}
 
-impl PartialOrd for GroupOrder {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    /// Whether [`MAX_GROUP`] permutations or fewer make up the group
+    fn listable(&self) -> Option<usize> {
+        self.as_usize().filter(|&n| n <= MAX_GROUP)
     }
 }
 
 impl fmt::Display for GroupOrder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some((&msb, rest)) = self.limbs.split_last() else {
-            return f.write_str("0");
-        };
-        write!(f, "{msb}")?;
-        for &limb in rest.iter().rev() {
-            write!(f, "{limb:09}")?;
-        }
-        Ok(())
+        let (first, rest) = self.digits.split_last().expect("an order has a digit");
+        write!(f, "{first}")?;
+        rest.iter().rev().try_for_each(|d| write!(f, "{d:09}"))
     }
 }
 
-/// Typed refusal reasons for `SYMMETRY` groups.
+/// Why no engine checks under a SYMMETRY
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SymmetryError {
-    /// A member is not a bijection of its domain onto itself.
+    /// A member is not a bijection of its domain onto itself
     NotPermutation,
-    /// More moved atoms than the `u16` index representation holds.
-    TooManyAtoms { count: usize, limit: usize },
-    /// A single indecomposable component has more than `limit` permutations.
-    GroupTooLarge { order: GroupOrder, limit: usize },
-    /// The sum of non-identity permutations across factors exceeds `limit`.
-    FactorSumTooLarge {
-        order: GroupOrder,
-        factor_members: usize,
-        limit: usize,
-    },
-    /// A state or layout couples independent factors and the whole group exceeds `limit`.
-    CoupledGroupTooLarge { order: GroupOrder, limit: usize },
-    /// Closing or sizing the group passed the deadline.
+    /// One factor has more than [`MAX_GROUP`] permutations
+    FactorTooLarge { order: GroupOrder },
+    /// The factors list more than [`MAX_FACTOR_IMAGES`] images between them
+    TooManyImages { order: GroupOrder },
+    /// A state couples factors of a group of more than [`MAX_GROUP`] permutations
+    Coupled { order: GroupOrder },
+    /// Closing the group passed the run's time limit
     TimedOut,
 }
 
@@ -183,26 +128,20 @@ impl fmt::Display for SymmetryError {
             Self::NotPermutation => {
                 f.write_str("a SYMMETRY member that is not a permutation of its domain")
             }
-            Self::TooManyAtoms { count, limit } => {
-                write!(f, "a SYMMETRY over {count} model values, past the {limit} limit")
-            }
-            Self::GroupTooLarge { order, limit } => write!(
+            Self::FactorTooLarge { order } => write!(
                 f,
-                "a SYMMETRY whose group has {order} permutations, exceeding the limit of {limit}"
+                "a SYMMETRY whose group has {order} permutations, where no set of model values \
+                 that move together may have more than {MAX_GROUP}"
             ),
-            Self::FactorSumTooLarge {
-                order,
-                factor_members,
-                limit,
-            } => write!(
+            Self::TooManyImages { order } => write!(
                 f,
-                "a SYMMETRY whose group has {order} permutations ({factor_members} factor \
-                 permutations, exceeding the limit of {limit})"
+                "a SYMMETRY whose group has {order} permutations, too many to list even one \
+                 independent set of model values at a time"
             ),
-            Self::CoupledGroupTooLarge { order, limit } => write!(
+            Self::Coupled { order } => write!(
                 f,
-                "a SYMMETRY whose group has {order} permutations couples independent factors \
-                 and exceeds the whole-group limit of {limit}"
+                "a SYMMETRY whose group has {order} permutations, more than the {MAX_GROUP} \
+                 supported where a value relates model values of two independent sets"
             ),
             Self::TimedOut => f.write_str("closing the SYMMETRY passed the time limit"),
         }
@@ -211,1054 +150,963 @@ impl fmt::Display for SymmetryError {
 
 impl std::error::Error for SymmetryError {}
 
-/// One independent factor of a direct-product symmetry group.
-///
-/// Every non-identity member `m` in `members` is a bijection on `0..atoms.len()` where
-/// `m[i] = j` means `atoms[i] -> atoms[j]`. Together with the identity, `members` is closed
-/// under composition, and `generators` indexes a generating subset of `members`.
+/// The permutations of a closed group over its moved atoms, less the identity: a factor's, or
+/// the whole group's. Copies share the images
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Factor<T> {
+pub struct PermTable<T> {
     atoms: Vec<T>,
-    members: Vec<Box<[u16]>>,
-    generators: Vec<usize>,
+    /// A permutation after another, each the position in `atoms` every atom goes to
+    images: Arc<[u32]>,
+    /// The positions of permutations that generate the others
+    generators: Arc<[u32]>,
 }
 
-impl<T> Factor<T> {
-    /// Moved atoms of this factor, in canonical rank order.
+impl<T> PermTable<T> {
+    /// The atoms the permutations move
     pub fn atoms(&self) -> &[T] {
         &self.atoms
     }
 
-    /// Non-identity permutations of `0..self.atoms().len()`.
-    pub fn members(&self) -> &[Box<[u16]>] {
-        &self.members
+    /// The permutations, each the position in [`Self::atoms`] every atom goes to
+    pub fn members(&self) -> std::slice::ChunksExact<'_, u32> {
+        // a table that moves nothing has no members, so no chunk is empty
+        self.images.chunks_exact(self.atoms.len().max(1))
     }
 
-    /// Indices into [`Self::members`] that generate this factor.
-    pub fn generators(&self) -> &[usize] {
-        &self.generators
+    /// Permutations that generate the others
+    pub fn generators(&self) -> impl Iterator<Item = &[u32]> {
+        let width = self.atoms.len();
+        self.generators
+            .iter()
+            .map(move |&g| &self.images[g as usize * width..][..width])
     }
 
-    /// Exact order of this factor (including the identity).
-    pub fn order(&self) -> usize {
-        self.members.len() + 1
+    /// The atoms each permutation moves, with their images
+    pub fn moves(&self) -> impl Iterator<Item = Vec<(&T, &T)>> {
+        self.members().map(|m| {
+            let at = m.iter().enumerate();
+            at.filter(|&(i, &j)| i != j as usize)
+                .map(|(i, &j)| (&self.atoms[i], &self.atoms[j as usize]))
+                .collect()
+        })
     }
 
-    /// Maps each moved atom, preserving the closed permutation tables and generator indices.
-    pub fn try_map_atoms<U, E>(
-        &self,
-        mut f: impl FnMut(&T) -> Result<U, E>,
-    ) -> Result<Factor<U>, E> {
-        let atoms = self.atoms.iter().map(&mut f).collect::<Result<Vec<_>, _>>()?;
-        Ok(Factor {
-            atoms,
-            members: self.members.clone(),
+    fn try_map<U, E>(&self, f: &mut impl FnMut(&T) -> Result<U, E>) -> Result<PermTable<U>, E> {
+        Ok(PermTable {
+            atoms: self.atoms.iter().map(f).collect::<Result<_, _>>()?,
+            images: self.images.clone(),
             generators: self.generators.clone(),
         })
     }
 }
 
-/// A finite symmetry group decomposed into its independent direct-product factors.
-///
-/// Invariants:
-/// - Factors have pairwise disjoint moved atom sets, each with at least 2 atoms.
-/// - Each factor has at most [`MAX_GROUP`] permutations (including the identity).
-/// - The sum of non-identity permutations across all factors is at most [`MAX_GROUP`].
-/// - `order` is the exact product of `factor.order()` across all factors.
+/// The closed group of a cfg's `SYMMETRY` as the direct product of its factors, over atoms of an
+/// engine's own form
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymmetryGroup<T> {
-    factors: Vec<Factor<T>>,
+    factors: Vec<PermTable<T>>,
+    /// The members the cfg's set lists, in its order, each a factor and one of its permutations
+    listed: Arc<[(u32, u32)]>,
     order: GroupOrder,
 }
 
 impl<T> Default for SymmetryGroup<T> {
+    /// The group of a check without symmetry
     fn default() -> Self {
-        Self::empty()
+        Self {
+            factors: Vec::new(),
+            listed: Arc::new([]),
+            order: GroupOrder::product([]),
+        }
     }
 }
 
 impl<T> SymmetryGroup<T> {
-    /// The trivial group (no active symmetry).
-    pub fn empty() -> Self {
-        Self {
-            factors: Vec::new(),
-            order: GroupOrder::one(),
-        }
-    }
-
-    /// Whether the group moves no atoms.
+    /// Whether the group moves nothing
     pub fn is_empty(&self) -> bool {
         self.factors.is_empty()
     }
 
-    /// Whether the group splits into two or more independent factors.
-    pub fn is_factored(&self) -> bool {
-        self.factors.len() > 1
-    }
-
-    /// The independent direct-product factors.
-    pub fn factors(&self) -> &[Factor<T>] {
+    /// The factors, which move disjoint sets of atoms
+    pub fn factors(&self) -> &[PermTable<T>] {
         &self.factors
     }
 
-    /// Exact total order of the group (including the identity), valid even past 64 bits.
+    /// How many permutations the group has, the identity included
     pub fn order(&self) -> &GroupOrder {
         &self.order
     }
 
-    /// Whether the whole Cartesian product fits within [`MAX_GROUP`].
+    /// The members the cfg's set lists, less the identity and repeats, in its order: each a
+    /// factor and one of its permutations. With the atoms they give the group
+    pub fn listed(&self) -> impl Iterator<Item = (usize, &[u32])> {
+        self.listed.iter().map(|&(f, m)| {
+            let t = &self.factors[f as usize];
+            let width = t.atoms.len();
+            (f as usize, &t.images[m as usize * width..][..width])
+        })
+    }
+
+    /// Whether [`Self::whole`] lists the group
     pub fn fits_whole(&self) -> bool {
-        self.order.fits_within(MAX_GROUP)
+        self.order.listable().is_some()
     }
 
-    /// Exact count of non-identity whole-group members when [`Self::fits_whole`] is true.
-    pub fn whole_non_identity_len(&self) -> Option<usize> {
-        self.fits_whole()
-            .then(|| self.order.as_usize().map(|n| n.saturating_sub(1)))
-            .flatten()
+    /// The refusal of a state that couples the factors of a group [`Self::whole`] does not list
+    pub fn coupled(&self) -> SymmetryError {
+        SymmetryError::Coupled {
+            order: self.order.clone(),
+        }
     }
 
-    /// Sum of non-identity permutations across all factors.
-    pub fn total_factor_members(&self) -> usize {
-        self.factors.iter().map(|f| f.members.len()).sum()
-    }
-
-    /// Total number of moved atoms across all factors.
-    pub fn total_atoms(&self) -> usize {
-        self.factors.iter().map(|f| f.atoms.len()).sum()
-    }
-
-    /// Maps every moved atom across all factors without re-closing the group.
+    /// The group over other atoms
     pub fn try_map_atoms<U, E>(
         &self,
         mut f: impl FnMut(&T) -> Result<U, E>,
     ) -> Result<SymmetryGroup<U>, E> {
-        let factors = self
-            .factors
-            .iter()
-            .map(|factor| factor.try_map_atoms(&mut f))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(SymmetryGroup {
-            factors,
+            factors: self
+                .factors
+                .iter()
+                .map(|t| t.try_map(&mut f))
+                .collect::<Result<_, _>>()?,
+            listed: self.listed.clone(),
             order: self.order.clone(),
         })
-    }
-
-    /// Infallible variant of [`Self::try_map_atoms`].
-    pub fn map_atoms<U>(&self, mut f: impl FnMut(&T) -> U) -> SymmetryGroup<U> {
-        let Ok(mapped) = self.try_map_atoms::<U, std::convert::Infallible>(|a| Ok(f(a)));
-        mapped
     }
 }
 
 impl<T: Clone> SymmetryGroup<T> {
-    /// Expands the whole Cartesian product when [`Self::fits_whole`] holds, returning all
-    /// moved atoms (in factor order) and all non-identity whole-group permutations.
-    pub fn expand_whole(&self) -> Option<(Vec<T>, Vec<Box<[u16]>>)> {
-        if !self.fits_whole() {
-            return None;
+    /// Every permutation of the group over the atoms of all factors, one factor's after
+    /// another's, or none past [`MAX_GROUP`] permutations. They come in the order closing the
+    /// listed members finds them, as an image TLC cannot compare can decide the answer there
+    pub fn whole(&self) -> Option<PermTable<T>> {
+        let order = self.order.listable()?;
+        if let [only] = &self.factors[..] {
+            return Some(only.clone());
         }
-        if self.factors.is_empty() {
-            return Some((Vec::new(), Vec::new()));
-        }
-        if self.factors.len() == 1 {
-            let f = &self.factors[0];
-            return Some((f.atoms.clone(), f.members.clone()));
-        }
-        let total = self.total_atoms();
-        if total > usize::from(u16::MAX) {
-            return None;
-        }
-        let mut all_atoms = Vec::with_capacity(total);
-        let mut offsets = Vec::with_capacity(self.factors.len());
-        for f in &self.factors {
-            offsets.push(all_atoms.len());
-            all_atoms.extend(f.atoms.iter().cloned());
-        }
-        let order = self.order.as_usize()?;
-        let mut all: Vec<Box<[u16]>> = Vec::with_capacity(order);
-        all.push((0..total as u16).collect());
-        for (factor, off) in self.factors.iter().zip(offsets) {
-            let prev_len = all.len();
-            let off_u16 = off as u16;
-            for m in &factor.members {
-                for idx in 0..prev_len {
-                    let mut next = all[idx].clone();
-                    for (local, &img) in m.iter().enumerate() {
-                        next[off + local] = off_u16 + img;
-                    }
-                    all.push(next);
-                }
-            }
-        }
-        all.remove(0);
-        Some((all_atoms, all))
-    }
-
-    /// Expands the whole group into moved-pair lists when [`Self::fits_whole`] holds.
-    pub fn whole_moves(&self) -> Option<Vec<Vec<(T, T)>>> {
-        let (atoms, members) = self.expand_whole()?;
-        Some(
-            members
-                .into_iter()
-                .map(|m| {
-                    m.iter()
-                        .enumerate()
-                        .filter_map(|(i, &j)| {
-                            (i != usize::from(j))
-                                .then(|| (atoms[i].clone(), atoms[usize::from(j)].clone()))
-                        })
-                        .collect()
-                })
-                .collect(),
-        )
-    }
-}
-
-impl<T: Eq + Hash + Clone> SymmetryGroup<T> {
-    /// Builds the factored symmetry group generated by `generators`.
-    ///
-    /// Each entry in `generators` is the graph `(from, to)` of a bijection on its domain.
-    /// `rank` provides a deterministic total key without triggering TLC's uncertain-order flag.
-    pub fn from_generators(
-        generators: impl IntoIterator<Item = Vec<(T, T)>>,
-        rank: impl Fn(&T) -> usize,
-        past_deadline: impl Fn() -> bool,
-    ) -> Result<Self, SymmetryError> {
-        let mut cleaned: Vec<Vec<(T, T)>> = Vec::new();
-        let mut atom_set: HashSet<T> = HashSet::new();
-        for raw in generators {
-            if !is_bijection(&raw) {
-                return Err(SymmetryError::NotPermutation);
-            }
-            let moved: Vec<(T, T)> = raw.into_iter().filter(|(a, b)| a != b).collect();
-            if moved.is_empty() {
-                continue;
-            }
-            for (a, _) in &moved {
-                atom_set.insert(a.clone());
-            }
-            cleaned.push(moved);
-        }
-        if cleaned.is_empty() {
-            return Ok(Self::empty());
-        }
-        let mut all_atoms: Vec<T> = atom_set.into_iter().collect();
-        all_atoms.sort_by_key(&rank);
-        if all_atoms.len() > usize::from(u16::MAX) {
-            return Err(SymmetryError::TooManyAtoms {
-                count: all_atoms.len(),
-                limit: usize::from(u16::MAX),
-            });
-        }
-        let atom_idx: HashMap<T, usize> = all_atoms
+        let atoms: Vec<T> = self
+            .factors
             .iter()
-            .enumerate()
-            .map(|(i, a)| (a.clone(), i))
+            .flat_map(|t| &t.atoms)
+            .cloned()
             .collect();
-
-        // Connected components over moved atoms: generators sharing any moved atom belong to
-        // the same component; disjoint components commute and form a direct product.
-        let mut dsu = DisjointSet::new(all_atoms.len());
-        let mut indexed_gens: Vec<Vec<(usize, usize)>> = Vec::with_capacity(cleaned.len());
-        for moved in &cleaned {
-            let mut pairs = Vec::with_capacity(moved.len());
-            let first = atom_idx[&moved[0].0];
-            for (a, b) in moved {
-                let ia = atom_idx[a];
-                let ib = atom_idx[b];
-                dsu.union(first, ia);
-                dsu.union(first, ib);
-                pairs.push((ia, ib));
+        let width = atoms.len();
+        let mut spans = Vec::with_capacity(self.factors.len());
+        let mut at = 0;
+        for t in &self.factors {
+            spans.push(at..at + t.atoms.len());
+            at += t.atoms.len();
+        }
+        let mut in_list = vec![0; self.factors.len()];
+        let mut gens = Vec::with_capacity(self.listed.len());
+        for &(f, m) in self.listed.iter() {
+            let (t, span) = (&self.factors[f as usize], &spans[f as usize]);
+            in_list[f as usize] += 1;
+            let mut p = identity(width);
+            let images = &t.images[m as usize * span.len()..][..span.len()];
+            for (to, &j) in p[span.clone()].iter_mut().zip(images) {
+                *to = span.start as u32 + j;
             }
-            indexed_gens.push(pairs);
+            gens.push((f, p));
         }
-
-        // Group atoms and generators by component root, ordered by smallest atom index.
-        let mut comp_atoms: HashMap<usize, Vec<usize>> = HashMap::new();
-        for i in 0..all_atoms.len() {
-            comp_atoms.entry(dsu.find(i)).or_default().push(i);
+        // The closure meets permutations by how many listed members make them up. Where the set
+        // lists all of a factor, a permutation that moves the factor's atoms is met together
+        // with those that move them otherwise, so a member of the factor adds none to it
+        let adds = |p: &[u32], f: usize| {
+            in_list[f] < self.factors[f].members().len()
+                || spans[f].clone().all(|i| p[i] as usize == i)
+        };
+        let all = close(&gens, order, adds);
+        let mut generators = Vec::new();
+        for (f, t) in self.factors.iter().enumerate() {
+            let chosen = t.generators.iter().map(|&m| (f as u32, m));
+            generators.extend(chosen.map(|g| {
+                let at = self.listed.iter().position(|&l| l == g);
+                at.expect("a factor's generators are listed members") as u32
+            }));
         }
-        let mut comp_roots: Vec<usize> = comp_atoms.keys().copied().collect();
-        comp_roots.sort_by_key(|r| comp_atoms[r][0]);
-        let root_to_comp: HashMap<usize, usize> = comp_roots
-            .iter()
-            .enumerate()
-            .map(|(ci, &r)| (r, ci))
-            .collect();
-
-        let mut comp_gens: Vec<Vec<Box<[u16]>>> = vec![Vec::new(); comp_roots.len()];
-        let mut local_of = vec![0u16; all_atoms.len()];
-        let mut factor_atoms_lists: Vec<Vec<T>> = Vec::with_capacity(comp_roots.len());
-        for &r in &comp_roots {
-            let globals = &comp_atoms[&r];
-            let mut local_atoms = Vec::with_capacity(globals.len());
-            for (loc, &g) in globals.iter().enumerate() {
-                local_of[g] = loc as u16;
-                local_atoms.push(all_atoms[g].clone());
-            }
-            factor_atoms_lists.push(local_atoms);
-        }
-        for pairs in indexed_gens {
-            let ci = root_to_comp[&dsu.find(pairs[0].0)];
-            let deg = factor_atoms_lists[ci].len();
-            let mut perm: Vec<u16> = (0..deg as u16).collect();
-            for (ia, ib) in pairs {
-                perm[usize::from(local_of[ia])] = local_of[ib];
-            }
-            comp_gens[ci].push(perm.into_boxed_slice());
-        }
-
-        let mut factors: Vec<Factor<T>> = Vec::with_capacity(comp_roots.len());
-        let mut total_order = GroupOrder::one();
-        let mut total_factor_members = 0usize;
-        let mut overflow_single = false;
-        let mut overflow_sum = false;
-
-        for (ci, (local_atoms, gens)) in factor_atoms_lists.into_iter().zip(comp_gens).enumerate() {
-            let deg = local_atoms.len();
-            if overflow_single || overflow_sum {
-                let order = exact_component_order(deg, &gens, &past_deadline)?;
-                total_order.mul_assign_order(&order);
-                if !order.fits_within(MAX_GROUP) {
-                    overflow_single = true;
-                }
-                if let Some(n) = order.as_usize() {
-                    total_factor_members = total_factor_members.saturating_add(n.saturating_sub(1));
-                } else {
-                    total_factor_members = usize::MAX;
-                }
-                continue;
-            }
-            match close_component(deg, &gens, MAX_GROUP, &past_deadline)? {
-                ComponentClosure::Closed {
-                    members,
-                    generators,
-                } => {
-                    let order_usize = members.len() + 1;
-                    total_order.mul_assign_usize(order_usize);
-                    total_factor_members = total_factor_members.saturating_add(members.len());
-                    if total_factor_members > MAX_GROUP {
-                        overflow_sum = true;
-                        let _ = ci;
-                    } else {
-                        factors.push(Factor {
-                            atoms: local_atoms,
-                            members,
-                            generators,
-                        });
-                    }
-                }
-                ComponentClosure::ExceedsLimit => {
-                    let order = exact_component_order(deg, &gens, &past_deadline)?;
-                    total_order.mul_assign_order(&order);
-                    overflow_single = true;
-                }
-            }
-        }
-
-        if overflow_single {
-            return Err(SymmetryError::GroupTooLarge {
-                order: total_order,
-                limit: MAX_GROUP,
-            });
-        }
-        if overflow_sum {
-            return Err(SymmetryError::FactorSumTooLarge {
-                order: total_order,
-                factor_members: total_factor_members,
-                limit: MAX_GROUP,
-            });
-        }
-        Ok(Self {
-            factors,
-            order: total_order,
+        Some(PermTable {
+            atoms,
+            images: all.concat().into(),
+            generators: generators.into(),
         })
     }
 }
 
-/// How a TLA+ value or static variable representation depends on the factors of a
-/// [`SymmetryGroup`] under TLC's `compareTo` order.
-///
-/// Every variant except [`Self::Coupled`] certifies Independence of Other Factors (IOF), under
-/// which sequential factor-by-factor minimization produces the exact whole-group TLC minimum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FactorSupport {
-    /// Touches no atom moved by any factor.
-    None,
-    /// Touches atoms of exactly one factor `i`.
-    Single(usize),
-    /// Touches atoms of two or more factors while satisfying IOF.
-    Separable,
-    /// May couple two or more factors across a set or function, violating IOF (or is opaque).
-    Coupled,
-}
-
-impl FactorSupport {
-    /// Support of a single scalar/model atom given its factor index, if moved.
-    pub const fn atom(factor: Option<usize>) -> Self {
-        match factor {
-            None => Self::None,
-            Some(i) => Self::Single(i),
-        }
-    }
-
-    /// Whether sequential factor-by-factor canonicalization is sound for this support.
-    pub const fn is_separable(self) -> bool {
-        !matches!(self, Self::Coupled)
-    }
-
-    /// Combines ordered parts compared lexicographically (state vectors, tuples, sequences,
-    /// records): lexicographic order preserves IOF unconditionally.
-    pub fn product(parts: impl IntoIterator<Item = Self>) -> Self {
-        let mut acc = Self::None;
-        for part in parts {
-            acc = match (acc, part) {
-                (Self::Coupled, _) | (_, Self::Coupled) => return Self::Coupled,
-                (Self::None, x) | (x, Self::None) => x,
-                (Self::Single(a), Self::Single(b)) if a == b => Self::Single(a),
-                (Self::Single(_), Self::Single(_))
-                | (Self::Separable, _)
-                | (_, Self::Separable) => Self::Separable,
-            };
-        }
-        acc
-    }
-
-    /// Joins possible runtime alternatives of one scalar/variant slot (e.g. `VarRepr::Enum`).
-    pub fn union_of_alternatives(alts: impl IntoIterator<Item = Self>) -> Self {
-        Self::product(alts)
-    }
-
-    /// Support of a set whose elements have supports `elems`.
-    ///
-    /// By the Symmetric-Difference Lemma, a set satisfies IOF when every element depends on at
-    /// most one factor (`None` or `Single(i)`), because elements of factor `i` stay disjoint from
-    /// elements of other factors under every permutation. Any element with support across two or
-    /// more factors (e.g. `<<a, b>>` or `{a, b}`) can couple factors in sorted set comparison.
-    pub fn set(elems: impl IntoIterator<Item = Self>) -> Self {
-        let mut acc = Self::None;
-        for elem in elems {
-            match elem {
-                Self::None => {}
-                Self::Single(i) => {
-                    acc = match acc {
-                        Self::None => Self::Single(i),
-                        Self::Single(j) if j == i => Self::Single(i),
-                        Self::Single(_) | Self::Separable => Self::Separable,
-                        Self::Coupled => return Self::Coupled,
-                    };
-                }
-                Self::Separable | Self::Coupled => return Self::Coupled,
+impl<T: Eq + Hash + Clone> SymmetryGroup<T> {
+    /// The group the members of a cfg's set generate, as TLC closes it
+    /// (`MVPerms.permutationSubgroup`). Each of `members` lists the atoms of its domain with
+    /// their images. `rank` orders the atoms, as comparing two of unknown order would spoil a
+    /// run's answer
+    pub fn generated(
+        members: impl IntoIterator<Item = Vec<(T, T)>>,
+        rank: impl Fn(&T) -> usize,
+        past_deadline: impl Fn() -> bool,
+    ) -> Result<Self, SymmetryError> {
+        let mut moving: Vec<Vec<(T, T)>> = Vec::new();
+        for mut pairs in members {
+            if !is_permutation(&pairs) {
+                return Err(SymmetryError::NotPermutation);
+            }
+            // only the atoms it moves, so ones written over different domains compare
+            pairs.retain(|(a, b)| a != b);
+            if !pairs.is_empty() {
+                moving.push(pairs);
             }
         }
-        acc
-    }
+        let held: HashSet<&T> = moving.iter().flatten().map(|(a, _)| a).collect();
+        let mut atoms: Vec<&T> = held.into_iter().collect();
+        atoms.sort_by_key(|a| rank(a));
+        let at: HashMap<&T, usize> = atoms.iter().enumerate().map(|(i, &a)| (a, i)).collect();
 
-    /// Support of a function given `(key_support, value_support)` for each entry (or domain
-    /// member and static range).
-    ///
-    /// TLC compares domains as sets, then values in ascending domain order:
-    /// - Every key must have support of size at most 1 (`None` or `Single(i)`).
-    /// - A fixed key (`None`) may map to any IOF value (`None`, `Single(_)`, `Separable`).
-    /// - A moving key (`Single(i)`) may only map to `None` or `Single(i)`: mapping a factor-`i`
-    ///   key to a value touching another factor couples the factors.
-    pub fn function(entries: impl IntoIterator<Item = (Self, Self)>) -> Self {
-        let mut acc = Self::None;
-        for (k, v) in entries {
-            let entry = match (k, v) {
-                (Self::Coupled | Self::Separable, _) | (_, Self::Coupled) => return Self::Coupled,
-                (Self::None, val) => val,
-                (Self::Single(i), Self::None) => Self::Single(i),
-                (Self::Single(i), Self::Single(j)) if i == j => Self::Single(i),
-                (Self::Single(_), Self::Single(_) | Self::Separable) => return Self::Coupled,
-            };
-            acc = Self::product([acc, entry]);
+        let mut joined = Joined::new(atoms.len());
+        for pairs in &moving {
+            let first = at[&pairs[0].0];
+            pairs.iter().for_each(|(a, _)| joined.join(first, at[a]));
         }
-        acc
-    }
-
-    /// Computes the exact [`FactorSupport`] of a canonical value given a lookup from model-value
-    /// [`CanonValue`] to its factor index.
-    pub fn of_canon(v: &CanonValue, factor_of: &impl Fn(&CanonValue) -> Option<usize>) -> Self {
-        match v.node() {
-            Node::Bool(_) | Node::Int(_) | Node::Str(_) => Self::None,
-            Node::Model(_) => Self::atom(factor_of(v)),
-            Node::Set(xs) => Self::set(xs.iter().map(|x| Self::of_canon(x, factor_of))),
-            Node::Seq(xs) => Self::product(xs.iter().map(|x| Self::of_canon(x, factor_of))),
-            Node::Rec(fs) => Self::product(fs.iter().map(|(_, x)| Self::of_canon(x, factor_of))),
-            Node::Fun(kv) => Self::function(
-                kv.iter()
-                    .map(|(k, x)| (Self::of_canon(k, factor_of), Self::of_canon(x, factor_of))),
-            ),
-        }
-    }
-}
-
-fn is_bijection<T: Eq + Hash>(pairs: &[(T, T)]) -> bool {
-    let mut keys: HashSet<&T> = HashSet::with_capacity(pairs.len());
-    for (k, _) in pairs {
-        if !keys.insert(k) {
-            return false;
-        }
-    }
-    let mut vals: HashSet<&T> = HashSet::with_capacity(pairs.len());
-    for (_, v) in pairs {
-        if !keys.contains(v) || !vals.insert(v) {
-            return false;
-        }
-    }
-    vals.len() == keys.len()
-}
-
-struct DisjointSet {
-    parent: Vec<usize>,
-}
-
-impl DisjointSet {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
-    }
-}
-
-fn is_identity(p: &[u16]) -> bool {
-    p.iter().enumerate().all(|(i, &v)| usize::from(v) == i)
-}
-
-/// `p` after `q`: `(p ∘ q)[x] = p[q[x]]`.
-fn compose(p: &[u16], q: &[u16]) -> Box<[u16]> {
-    q.iter().map(|&i| p[usize::from(i)]).collect()
-}
-
-fn invert(p: &[u16]) -> Box<[u16]> {
-    let mut inv = vec![0u16; p.len()];
-    for (i, &v) in p.iter().enumerate() {
-        inv[usize::from(v)] = i as u16;
-    }
-    inv.into_boxed_slice()
-}
-
-enum ComponentClosure {
-    Closed {
-        members: Vec<Box<[u16]>>,
-        generators: Vec<usize>,
-    },
-    ExceedsLimit,
-}
-
-fn close_component(
-    deg: usize,
-    raw_gens: &[Box<[u16]>],
-    limit: usize,
-    past_deadline: &impl Fn() -> bool,
-) -> Result<ComponentClosure, SymmetryError> {
-    let mut seen: HashSet<Box<[u16]>> = HashSet::with_capacity(raw_gens.len());
-    let mut all: Vec<Box<[u16]>> = Vec::with_capacity(raw_gens.len());
-    for g in raw_gens {
-        if is_identity(g) {
-            continue;
-        }
-        if seen.insert(g.clone()) {
-            if all.len() + 2 > limit {
-                return Ok(ComponentClosure::ExceedsLimit);
+        // the factors in the order of their first atoms, and each atom's place in its own
+        let mut factor_of = vec![usize::MAX; atoms.len()];
+        let mut place = vec![0u32; atoms.len()];
+        let mut sets: Vec<Vec<T>> = Vec::new();
+        for (i, &a) in atoms.iter().enumerate() {
+            let root = joined.root(i);
+            if factor_of[root] == usize::MAX {
+                factor_of[root] = sets.len();
+                sets.push(Vec::new());
             }
-            all.push(g.clone());
+            factor_of[i] = factor_of[root];
+            place[i] = sets[factor_of[i]].len() as u32;
+            sets[factor_of[i]].push(a.clone());
         }
-    }
-    let full = (1..=deg).try_fold(1usize, usize::checked_mul);
-    if full == Some(all.len() + 1) {
-        let generators = extract_symmetric_generators(deg, &all);
-        return Ok(ComponentClosure::Closed {
-            members: all,
-            generators,
-        });
-    }
 
-    let gens = all.clone();
-    let mut frontier = all.clone();
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for p in &frontier {
+        let mut gens: Vec<Vec<Perm>> = vec![Vec::new(); sets.len()];
+        let mut seen: Vec<HashSet<Perm>> = vec![HashSet::new(); sets.len()];
+        let mut listed = Vec::new();
+        for pairs in &moving {
+            let f = factor_of[at[&pairs[0].0]];
+            let mut p = identity(sets[f].len());
+            for (a, b) in pairs {
+                p[place[at[a]] as usize] = place[at[b]];
+            }
+            if seen[f].insert(p.clone()) {
+                listed.push((f as u32, gens[f].len() as u32));
+                gens[f].push(p);
+            }
+        }
+        drop(seen);
+
+        let mut sizes = Vec::with_capacity(sets.len());
+        for (set, gens) in sets.iter().zip(&gens) {
+            sizes.push(Size::of(set.len(), gens, &past_deadline)?);
+        }
+        let order = GroupOrder::product(sizes.iter().flat_map(|s| &s.orbits).copied());
+        let orders: Option<Vec<usize>> = sizes
+            .iter()
+            .map(|s| GroupOrder::product(s.orbits.iter().copied()).listable())
+            .collect();
+        let Some(orders) = orders else {
+            return Err(SymmetryError::FactorTooLarge { order });
+        };
+        let images = orders.iter().zip(&sets).map(|(n, set)| n * set.len());
+        // a group listed whole today stays so, however wide
+        if order.listable().is_none() && images.sum::<usize>() > MAX_FACTOR_IMAGES {
+            return Err(SymmetryError::TooManyImages { order });
+        }
+        let mut factors = Vec::with_capacity(sets.len());
+        for (((atoms, gens), size), order) in sets.into_iter().zip(gens).zip(sizes).zip(orders) {
             if past_deadline() {
                 return Err(SymmetryError::TimedOut);
             }
-            for g in &gens {
-                let pg = compose(g, p);
-                if !is_identity(&pg) && seen.insert(pg.clone()) {
-                    if all.len() + 2 > limit {
-                        return Ok(ComponentClosure::ExceedsLimit);
-                    }
-                    all.push(pg.clone());
-                    next.push(pg);
-                }
-            }
+            let gens: Vec<(u32, Perm)> = gens.into_iter().map(|p| (0, p)).collect();
+            factors.push(PermTable {
+                atoms,
+                images: close(&gens, order, |_, _| true).concat().into(),
+                generators: size.generators.into(),
+            });
         }
-        frontier = next;
-    }
-    let generators = extract_generators(deg, &all);
-    Ok(ComponentClosure::Closed {
-        members: all,
-        generators,
-    })
-}
-
-/// Extracts the `deg - 1` adjacent transpositions from a full symmetric group $S_{\text{deg}}$.
-fn extract_symmetric_generators(deg: usize, members: &[Box<[u16]>]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(deg.saturating_sub(1));
-    let mut target: Vec<u16> = (0..deg as u16).collect();
-    for i in 0..deg.saturating_sub(1) {
-        target.swap(i, i + 1);
-        if let Some(pos) = members.iter().position(|m| &**m == target.as_slice()) {
-            out.push(pos);
-        }
-        target.swap(i, i + 1);
-    }
-    if out.len() == deg.saturating_sub(1) {
-        out
-    } else {
-        extract_generators(deg, members)
+        Ok(Self {
+            factors,
+            listed: listed.into(),
+            order,
+        })
     }
 }
 
-/// Extracts a compact generating subset of a closed non-identity member list.
-fn extract_generators(deg: usize, members: &[Box<[u16]>]) -> Vec<usize> {
-    let id: Box<[u16]> = (0..deg as u16).collect();
-    let mut made: HashSet<Box<[u16]>> = HashSet::from([id]);
-    let mut out = Vec::new();
-    for (k, m) in members.iter().enumerate() {
-        if made.contains(m) {
-            continue;
+/// Whether `pairs`, a function's graph, maps its domain onto itself one to one
+pub fn is_permutation<T: Eq + Hash>(pairs: &[(T, T)]) -> bool {
+    let domain: HashSet<&T> = pairs.iter().map(|(a, _)| a).collect();
+    let image: HashSet<&T> = pairs.iter().map(|(_, b)| b).collect();
+    domain.len() == pairs.len() && image == domain
+}
+
+/// The position each position goes to
+type Perm = Box<[u32]>;
+
+fn identity(width: usize) -> Perm {
+    (0..width as u32).collect()
+}
+
+fn is_identity(p: &[u32]) -> bool {
+    p.iter().zip(0..).all(|(&to, i)| to == i)
+}
+
+/// `p` after `q`
+fn after(p: &[u32], q: &[u32]) -> Perm {
+    q.iter().map(|&i| p[i as usize]).collect()
+}
+
+/// The `order` permutations the distinct `gens` generate, less the identity: `gens` first, then
+/// each new composition of one met with them in turn, and no more once all are met. `adds` is
+/// whether the generators of a factor may give a permutation another that is new
+fn close(gens: &[(u32, Perm)], order: usize, adds: impl Fn(&[u32], usize) -> bool) -> Vec<Perm> {
+    let mut all: Vec<Perm> = Vec::with_capacity(order - 1);
+    all.extend(gens.iter().map(|(_, p)| p.clone()));
+    if all.len() + 1 == order {
+        return all;
+    }
+    let mut seen: HashSet<Perm> = all.iter().cloned().collect();
+    let mut met = 0;
+    while all.len() + 1 < order {
+        let p = all[met].clone();
+        met += 1;
+        let mut tried = None;
+        for (f, g) in gens {
+            // the members of one factor mostly follow each other
+            let new = match tried {
+                Some((last, new)) if last == *f => new,
+                _ => adds(&p, *f as usize),
+            };
+            tried = Some((*f, new));
+            if !new {
+                continue;
+            }
+            let pg = after(g, &p);
+            if !is_identity(&pg) && seen.insert(pg.clone()) {
+                all.push(pg);
+            }
         }
-        out.push(k);
-        let mut frontier: Vec<Box<[u16]>> = made.iter().cloned().collect();
-        while let Some(p) = frontier.pop() {
-            for &g in &out {
-                let q = compose(&members[g], &p);
-                if made.insert(q.clone()) {
-                    frontier.push(q);
+    }
+    all
+}
+
+/// Positions joined into sets
+struct Joined(Vec<usize>);
+
+impl Joined {
+    fn new(n: usize) -> Self {
+        Self((0..n).collect())
+    }
+
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.0[b] = a;
+    }
+}
+
+/// The order of the group some permutations generate, found without listing it
+struct Size {
+    /// The lengths whose product is the order
+    orbits: Vec<u32>,
+    /// The positions of permutations that generate the group
+    generators: Vec<u32>,
+}
+
+impl Size {
+    fn of(
+        width: usize,
+        gens: &[Perm],
+        past_deadline: &impl Fn() -> bool,
+    ) -> Result<Self, SymmetryError> {
+        // swaps that join every position generate every permutation, as those of
+        // `Permutations(S)` do
+        let mut joined = Joined::new(width);
+        let mut swaps = Vec::new();
+        for (i, g) in gens.iter().enumerate() {
+            let mut moved = (0..).zip(g.iter()).filter(|&(i, &to)| i != to);
+            let (Some((_, &a)), Some((_, &b)), None) = (moved.next(), moved.next(), moved.next())
+            else {
+                continue;
+            };
+            if joined.root(a as usize) != joined.root(b as usize) {
+                joined.join(a as usize, b as usize);
+                swaps.push(i as u32);
+            }
+        }
+        if swaps.len() + 1 == width {
+            return Ok(Self {
+                orbits: (2..=width as u32).collect(),
+                generators: swaps,
+            });
+        }
+        let mut chain = Chain {
+            width,
+            levels: Vec::new(),
+        };
+        let mut generators = Vec::new();
+        for (i, g) in gens.iter().enumerate() {
+            if let Some(rest) = chain.sift(0, g.clone()) {
+                chain.add(0, rest, past_deadline)?;
+                generators.push(i as u32);
+            }
+        }
+        Ok(Self {
+            orbits: chain.levels.iter().map(|l| l.orbit.len() as u32).collect(),
+            generators,
+        })
+    }
+}
+
+/// A group's chain of stabilizers (the Schreier-Sims method): level `i` has the permutations
+/// that keep the points of the levels before it, and its orbit is where they send its own point.
+/// The order is the product of the lengths of the orbits
+struct Chain {
+    width: usize,
+    levels: Vec<Level>,
+}
+
+struct Level {
+    point: u32,
+    gens: Vec<Perm>,
+    orbit: Vec<u32>,
+    /// For a point of the orbit other than the level's own, the generator that reached it, as
+    /// its inverse. Following them leads back to the level's point
+    back: HashMap<u32, Arc<Perm>>,
+}
+
+impl Level {
+    /// `p` followed by the way back of the point it sends the level's to, or none where that is
+    /// outside the orbit
+    fn strip(&self, p: &mut [u32]) -> bool {
+        loop {
+            let to = p[self.point as usize];
+            if to == self.point {
+                return true;
+            }
+            let Some(back) = self.back.get(&to) else {
+                return false;
+            };
+            p.iter_mut().for_each(|x| *x = back[*x as usize]);
+        }
+    }
+}
+
+impl Chain {
+    /// What is left of `p`, which keeps the points of the levels before `from`, or none where
+    /// the levels from there on hold it
+    fn sift(&self, from: usize, mut p: Perm) -> Option<Perm> {
+        for level in &self.levels[from..] {
+            if !level.strip(&mut p) {
+                return Some(p);
+            }
+        }
+        (!is_identity(&p)).then_some(p)
+    }
+
+    /// Adds `p`, which keeps the points of the levels before `at` and which the chain does not
+    /// hold, to level `at`, and then to the levels after it every permutation that level now
+    /// gives which keeps its point (Schreier's generators)
+    fn add(
+        &mut self,
+        at: usize,
+        p: Perm,
+        past_deadline: &impl Fn() -> bool,
+    ) -> Result<(), SymmetryError> {
+        if past_deadline() {
+            return Err(SymmetryError::TimedOut);
+        }
+        if at == self.levels.len() {
+            let moved = (0..).zip(p.iter()).find(|(i, to)| i != *to);
+            let (point, _) = moved.expect("the chain holds the identity");
+            self.levels.push(Level {
+                point,
+                gens: Vec::new(),
+                orbit: vec![point],
+                back: HashMap::new(),
+            });
+        }
+        let level = &mut self.levels[at];
+        let before = level.orbit.len();
+        level.gens.push(p);
+        let newest = level.gens.len() - 1;
+        let mut inverses: Vec<Option<Arc<Perm>>> = vec![None; level.gens.len()];
+        let mut i = 0;
+        while i < level.orbit.len() {
+            let x = level.orbit[i];
+            for (g, inverse) in level.gens.iter().zip(&mut inverses) {
+                let y = g[x as usize];
+                if y == level.point || level.back.contains_key(&y) {
+                    continue;
+                }
+                let inverse = inverse.get_or_insert_with(|| Arc::new(inverted(g)));
+                level.back.insert(y, inverse.clone());
+                level.orbit.push(y);
+            }
+            i += 1;
+        }
+        for i in 0..self.levels[at].orbit.len() {
+            // the points met before were tried with every generator but the newest
+            let first = if i < before { newest } else { 0 };
+            for g in first..self.levels[at].gens.len() {
+                let level = &self.levels[at];
+                let mut p = after(&level.gens[g], &self.path(at, level.orbit[i]));
+                assert!(level.strip(&mut p), "a generator keeps the orbit");
+                if let Some(rest) = self.sift(at + 1, p) {
+                    self.add(at + 1, rest, past_deadline)?;
                 }
             }
         }
-        if made.len() == members.len() + 1 {
-            break;
+        Ok(())
+    }
+
+    /// A permutation of level `at` that sends its point to `to`
+    fn path(&self, at: usize, to: u32) -> Perm {
+        // the way back from `to`, inverted
+        let level = &self.levels[at];
+        let mut way = identity(self.width);
+        let mut x = to;
+        while x != level.point {
+            let back = &level.back[&x];
+            way.iter_mut().for_each(|y| *y = back[*y as usize]);
+            x = back[x as usize];
         }
+        inverted(&way)
+    }
+}
+
+fn inverted(p: &[u32]) -> Perm {
+    let mut out = identity(p.len());
+    for (&to, i) in p.iter().zip(0..) {
+        out[to as usize] = i;
     }
     out
 }
 
-/// One level of a deterministic Schreier-Sims stabilizer chain.
-struct BsgsLevel {
-    base: u16,
-    gens: Vec<Box<[u16]>>,
-    inv_gens: Vec<Box<[u16]>>,
-    /// Number of leading entries of `orbit` already paired with each generator in `gens`.
-    tested_up_to: Vec<usize>,
-    orbit: Vec<u16>,
-    /// Schreier tree: for each point `pt` in `orbit`, `Some((parent, gen_idx))` where
-    /// `gens[gen_idx][parent] == pt`, or `Some((base, usize::MAX))` for `base`.
-    tree: Vec<Option<(u16, usize)>>,
+/// How a value's least image depends on the factors of a [`SymmetryGroup`]: every form but
+/// [`Self::Coupled`] is separable (see the module's documentation), in TLC's order of values and
+/// in any other that compares products part by part, sets by their least differing member and
+/// functions by their domains and then, key after key, their values, or both at once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactorSupport {
+    /// Holds no atom the group moves
+    None,
+    /// Holds moved atoms of this factor alone, so no other factor changes it
+    Single(usize),
+    /// Holds moved atoms of more than one factor, and is separable
+    Separable,
+    /// May relate atoms of two factors, or cannot be read
+    Coupled,
 }
 
-impl BsgsLevel {
-    fn new(deg: usize, base: u16) -> Self {
-        let mut tree = vec![None; deg];
-        tree[usize::from(base)] = Some((base, usize::MAX));
-        Self {
-            base,
-            gens: Vec::new(),
-            inv_gens: Vec::new(),
-            tested_up_to: Vec::new(),
-            orbit: vec![base],
-            tree,
+impl FactorSupport {
+    /// The support of an atom of `factor`, if one moves it
+    pub const fn atom(factor: Option<usize>) -> Self {
+        match factor {
+            Some(f) => Self::Single(f),
+            None => Self::None,
         }
     }
 
-    fn add_gen(&mut self, g: Box<[u16]>) {
-        if self.gens.iter().any(|existing| existing == &g) {
-            return;
-        }
-        let inv = invert(&g);
-        self.gens.push(g);
-        self.inv_gens.push(inv);
-        self.tested_up_to.push(0);
-        self.extend_orbit();
-    }
-
-    fn extend_orbit(&mut self) {
-        let mut idx = 0;
-        while idx < self.orbit.len() {
-            let pt = self.orbit[idx];
-            for (gi, g) in self.gens.iter().enumerate() {
-                let img = g[usize::from(pt)];
-                if self.tree[usize::from(img)].is_none() {
-                    self.tree[usize::from(img)] = Some((pt, gi));
-                    self.orbit.push(img);
-                }
-            }
-            idx += 1;
+    /// Whether the least image may be found one factor after another
+    pub const fn is_separable(self) -> bool {
+        match self {
+            Self::None | Self::Single(_) | Self::Separable => true,
+            Self::Coupled => false,
         }
     }
 
-    /// Reconstructs coset representative `u_pt` with `u_pt[base] == pt`.
-    fn coset_rep(&self, deg: usize, pt: u16) -> Vec<u16> {
-        let mut steps = Vec::new();
-        let mut cur = pt;
-        while cur != self.base {
-            let (prev, gi) = self.tree[usize::from(cur)].expect("point in orbit");
-            steps.push(gi);
-            cur = prev;
-        }
-        let mut h: Vec<u16> = (0..deg as u16).collect();
-        for &gi in steps.iter().rev() {
-            let g = &self.gens[gi];
-            for x in &mut h {
-                *x = g[usize::from(*x)];
-            }
-        }
-        h
-    }
-
-    /// Left-composes `h` in place with `u_img^{-1}` where `img = h[base]`, returning `false`
-    /// if `img` is not yet in `self.orbit`.
-    fn strip_in_place(&self, h: &mut [u16]) -> bool {
-        let mut cur = h[usize::from(self.base)];
-        if self.tree[usize::from(cur)].is_none() {
-            return false;
-        }
-        while cur != self.base {
-            let (prev, gi) = self.tree[usize::from(cur)].expect("point in orbit");
-            let inv = &self.inv_gens[gi];
-            for x in h.iter_mut() {
-                *x = inv[usize::from(*x)];
-            }
-            cur = prev;
-        }
-        true
-    }
-}
-
-/// Computes the exact order of `⟨gens⟩` on `0..deg` via deterministic Schreier-Sims.
-fn exact_component_order(
-    deg: usize,
-    gens: &[Box<[u16]>],
-    past_deadline: &impl Fn() -> bool,
-) -> Result<GroupOrder, SymmetryError> {
-    let mut levels: Vec<BsgsLevel> = Vec::new();
-
-    let sift = |levels: &[BsgsLevel], mut h: Vec<u16>, start: usize| -> Option<(usize, Box<[u16]>)> {
-        for (idx, level) in levels.iter().enumerate().skip(start) {
-            if !level.strip_in_place(&mut h) {
-                return Some((idx, h.into_boxed_slice()));
-            }
-        }
-        if is_identity(&h) {
-            None
-        } else {
-            Some((levels.len(), h.into_boxed_slice()))
-        }
-    };
-
-    let add_strong = |levels: &mut Vec<BsgsLevel>, j: usize, g: Box<[u16]>| {
-        if j == levels.len() {
-            let base = g
-                .iter()
-                .enumerate()
-                .find_map(|(x, &img)| (usize::from(img) != x).then_some(x as u16))
-                .expect("non-identity residue moves a point");
-            levels.push(BsgsLevel::new(deg, base));
-        }
-        for level in levels.iter_mut().take(j + 1) {
-            level.add_gen(g.clone());
-        }
-    };
-
-    for g in gens {
-        if past_deadline() {
-            return Err(SymmetryError::TimedOut);
-        }
-        if is_identity(g) {
-            continue;
-        }
-        if let Some((j, residue)) = sift(&levels, g.to_vec(), 0) {
-            add_strong(&mut levels, j, residue);
-            let mut i = j;
-            loop {
-                if past_deadline() {
-                    return Err(SymmetryError::TimedOut);
-                }
-                let mut found = None;
-                let orbit_len = levels[i].orbit.len();
-                let gen_count = levels[i].gens.len();
-                'scan: for gi in 0..gen_count {
-                    let start_pt = levels[i].tested_up_to[gi];
-                    for oi in start_pt..orbit_len {
-                        let pt = levels[i].orbit[oi];
-                        let img = levels[i].gens[gi][usize::from(pt)];
-                        if levels[i].tree[usize::from(img)] == Some((pt, gi)) {
-                            continue;
-                        }
-                        let mut h = levels[i].coset_rep(deg, pt);
-                        let g_ref = &levels[i].gens[gi];
-                        for x in &mut h {
-                            *x = g_ref[usize::from(*x)];
-                        }
-                        if let Some(res) = sift(&levels, h, i) {
-                            levels[i].tested_up_to[gi] = oi + 1;
-                            found = Some(res);
-                            break 'scan;
-                        }
-                    }
-                    levels[i].tested_up_to[gi] = orbit_len;
-                }
-                if let Some((next_j, next_res)) = found {
-                    add_strong(&mut levels, next_j, next_res);
-                    i = next_j;
-                } else if i == 0 {
-                    break;
-                } else {
-                    i -= 1;
-                }
+    /// The support of two parts compared one after the other. Whether the first differs, and
+    /// how, does not depend on the other factors, and neither does how the second then compares
+    fn then(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Coupled, _) | (_, Self::Coupled) => Self::Coupled,
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Single(a), Self::Single(b)) if a == b => self,
+            (Self::Single(_) | Self::Separable, Self::Single(_) | Self::Separable) => {
+                Self::Separable
             }
         }
     }
 
-    let mut order = GroupOrder::one();
-    for level in &levels {
-        order.mul_assign_usize(level.orbit.len());
+    /// The support of a state, tuple, sequence or record of `parts`, which compare in an order
+    /// of their own, or of a slot that holds one of them, as a permutation never turns one
+    /// alternative into another
+    pub fn product(parts: impl IntoIterator<Item = Self>) -> Self {
+        parts.into_iter().fold(Self::None, Self::then)
     }
-    Ok(order)
+
+    /// The support of a set of `members`.
+    ///
+    /// Two sets of one size compare as the least member only one of them holds decides. Take
+    /// two images under factor `i`. Where every member has moved atoms of at most one factor,
+    /// those without any of factor `i` are in both, so that least member is one of factor `i`,
+    /// which the other factors do not change. A member of two factors breaks this: which pair
+    /// `<<a, b>>` is least depends on where both went
+    pub fn set(members: impl IntoIterator<Item = Self>) -> Self {
+        members.into_iter().fold(Self::None, |all, x| match x {
+            Self::None | Self::Single(_) => all.then(x),
+            Self::Separable | Self::Coupled => Self::Coupled,
+        })
+    }
+
+    /// The support of a function of `entries`, each a key's and its value's.
+    ///
+    /// Two images under factor `i` have domains that are separable as sets. Up to the first key
+    /// that only one domain holds, the keys are the same, in an order only factor `i` changes.
+    /// A key that stays may have any separable value. A key of factor `i` has another key's
+    /// value, so its value may have atoms of factor `i` alone: with atoms of factor `j` in
+    /// it, how the two values compare would depend on where factor `j` sent them. Values under
+    /// keys of other factors are in both images
+    pub fn function(entries: impl IntoIterator<Item = (Self, Self)>) -> Self {
+        entries.into_iter().fold(Self::None, |all, (key, value)| {
+            let entry = match (key, value) {
+                (Self::None, _) => value,
+                (Self::Single(_), Self::None) => key,
+                (Self::Single(a), Self::Single(b)) if a == b => key,
+                (Self::Single(_), _) | (Self::Separable | Self::Coupled, _) => Self::Coupled,
+            };
+            all.then(entry)
+        })
+    }
+
+    /// The support of `v`, where `factor` gives the factor that moves a model value
+    pub fn of(v: &CanonValue, factor: &impl Fn(&CanonValue) -> Option<usize>) -> Self {
+        let of = |x: &CanonValue| Self::of(x, factor);
+        match v.node() {
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) => Self::None,
+            Node::Model(_) => Self::atom(factor(v)),
+            Node::Set(xs) => Self::set(xs.iter().map(of)),
+            Node::Seq(xs) => Self::product(xs.iter().map(of)),
+            Node::Rec(fields) => Self::product(fields.iter().map(|(_, x)| of(x))),
+            Node::Fun(graph) => Self::function(graph.iter().map(|(k, x)| (of(k), of(x)))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_value::canon::{NameTable, Tree};
 
-    fn swap(a: usize, b: usize) -> Vec<(usize, usize)> {
+    type Moves = Vec<(usize, usize)>;
+
+    fn swap(a: usize, b: usize) -> Moves {
         vec![(a, b), (b, a)]
     }
 
-    fn cycle(xs: &[usize]) -> Vec<(usize, usize)> {
-        xs.iter()
-            .enumerate()
-            .map(|(i, &a)| (a, xs[(i + 1) % xs.len()]))
+    fn cycle(xs: &[usize]) -> Moves {
+        let next = xs.iter().cycle().skip(1);
+        xs.iter().copied().zip(next.copied()).collect()
+    }
+
+    /// Neighbours of `atoms` swapped, which generate every permutation of them
+    fn swaps(atoms: std::ops::Range<usize>) -> Vec<Moves> {
+        atoms
+            .clone()
+            .zip(atoms.skip(1))
+            .map(|(a, b)| swap(a, b))
             .collect()
     }
 
-    #[test]
-    fn group_order_handles_values_past_64_bits() {
-        let mut two_64 = GroupOrder::one();
-        for _ in 0..64 {
-            two_64.mul_assign_usize(2);
+    /// Every permutation of `atoms`, as `Permutations(S)` lists them
+    fn every(atoms: &[usize]) -> Vec<Moves> {
+        fn rest(left: &[usize]) -> Vec<Vec<usize>> {
+            if left.is_empty() {
+                return vec![vec![]];
+            }
+            let mut out = Vec::new();
+            for (i, &x) in left.iter().enumerate() {
+                let others = [&left[..i], &left[i + 1..]].concat();
+                out.extend(rest(&others).into_iter().map(|mut p| {
+                    p.insert(0, x);
+                    p
+                }));
+            }
+            out
         }
-        assert_eq!(two_64.to_string(), "18446744073709551616");
-        assert_eq!(two_64.as_usize(), None);
-        assert!(!two_64.fits_within(MAX_GROUP));
+        let images = rest(atoms).into_iter();
+        images
+            .map(|p| atoms.iter().copied().zip(p).collect())
+            .collect()
+    }
 
-        let mut fact_21 = GroupOrder::one();
-        for k in 1..=21 {
-            fact_21.mul_assign_usize(k);
+    fn group(members: Vec<Moves>) -> Result<SymmetryGroup<usize>, SymmetryError> {
+        SymmetryGroup::generated(members, |&a| a, || false)
+    }
+
+    /// The group as the interpreter closed it before it had factors: each new composition of
+    /// one met with every listed member
+    fn closed_plainly(members: &[Moves], width: usize) -> Vec<Perm> {
+        let gens = members.iter().map(|m| {
+            let mut p = identity(width);
+            m.iter().for_each(|&(a, b)| p[a] = b as u32);
+            p
+        });
+        let mut all: Vec<Perm> = Vec::new();
+        for p in gens {
+            if !is_identity(&p) && !all.contains(&p) {
+                all.push(p);
+            }
         }
-        assert_eq!(fact_21.to_string(), "51090942171709440000");
-        assert!(fact_21 > two_64);
-    }
-
-    #[test]
-    fn factors_disjoint_components_and_reports_exact_order_past_64_bits() {
-        // 64 independent swapped pairs: order 2^64, 64 factors, 64 non-identity factor members
-        let gens: Vec<_> = (0..64).map(|i| swap(2 * i, 2 * i + 1)).collect();
-        let group = SymmetryGroup::from_generators(gens, |&a| a, || false).unwrap();
-        assert_eq!(group.factors().len(), 64);
-        assert_eq!(group.total_factor_members(), 64);
-        assert_eq!(group.order().to_string(), "18446744073709551616");
-        assert!(!group.fits_whole());
-        assert_eq!(group.expand_whole(), None);
-    }
-
-    #[test]
-    fn overlapping_sets_and_coupled_generators_stay_one_component() {
-        // S3({0,1,2}) U S3({2,3,4}) -> S5 (order 120, single factor)
-        let gens = vec![swap(0, 1), swap(1, 2), swap(2, 3), swap(3, 4)];
-        let group = SymmetryGroup::from_generators(gens, |&a| a, || false).unwrap();
-        assert_eq!(group.factors().len(), 1);
-        assert_eq!(group.order().to_string(), "120");
-        assert!(group.fits_whole());
-
-        // Single generator moving two pairs together: (0 1)(2 3), order 2, single factor
-        let coupled = vec![vec![(0, 1), (1, 0), (2, 3), (3, 2)]];
-        let group = SymmetryGroup::from_generators(coupled, |&a| a, || false).unwrap();
-        assert_eq!(group.factors().len(), 1);
-        assert_eq!(group.order().to_string(), "2");
-        assert_eq!(group.factors()[0].atoms(), &[0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn oversize_single_component_reports_exact_order_via_schreier_sims() {
-        // S9 -> 362880
-        let s9: Vec<_> = (0..8).map(|i| swap(i, i + 1)).collect();
-        let err = SymmetryGroup::from_generators(s9, |&a| a, || false).unwrap_err();
-        assert_eq!(
-            err,
-            SymmetryError::GroupTooLarge {
-                order: GroupOrder::from_usize(362_880),
-                limit: MAX_GROUP,
+        let gens = all.clone();
+        let mut seen: HashSet<Perm> = all.iter().cloned().collect();
+        let mut met = 0;
+        while met < all.len() {
+            for g in &gens {
+                let p = after(g, &all[met]);
+                if !is_identity(&p) && seen.insert(p.clone()) {
+                    all.push(p);
+                }
             }
-        );
+            met += 1;
+        }
+        all
+    }
 
-        // S21 -> 51090942171709440000 (> 2^64)
-        let s21: Vec<_> = (0..20).map(|i| swap(i, i + 1)).collect();
-        let err = SymmetryGroup::from_generators(s21, |&a| a, || false).unwrap_err();
+    #[test]
+    fn an_order_is_exact_past_64_bits() {
+        assert_eq!(GroupOrder::product([]).to_string(), "1");
+        let pairs = GroupOrder::product([2; 64]);
+        assert_eq!(pairs.to_string(), "18446744073709551616");
+        assert_eq!(pairs.as_usize(), None);
+        assert_eq!(GroupOrder::product([2; 63]).as_usize(), Some(1 << 63));
         assert_eq!(
-            err.to_string(),
-            "a SYMMETRY whose group has 51090942171709440000 permutations, exceeding the limit of 40320"
+            GroupOrder::product(1..=25).to_string(),
+            "15511210043330985984000000"
         );
-
-        // Alternating group A9 -> 9!/2 = 181440
-        let a9: Vec<_> = (0..7).map(|i| cycle(&[i, i + 1, i + 2])).collect();
-        let err = SymmetryGroup::from_generators(a9, |&a| a, || false).unwrap_err();
         assert_eq!(
-            err,
-            SymmetryError::GroupTooLarge {
-                order: GroupOrder::from_usize(181_440),
-                limit: MAX_GROUP,
-            }
+            GroupOrder::product([1_000_000_000]).to_string(),
+            "1000000000"
+        );
+        assert_eq!(
+            GroupOrder::product([u32::MAX, u32::MAX, u32::MAX]).to_string(),
+            "79228162458924105385300197375"
         );
     }
 
+    /// The factors, the order and the permutations, in the order met, of sets that list whole
+    /// factors, sets that list generators, factors whose members interleave, overlapping sets and
+    /// members that move two sets together
     #[test]
-    fn factor_sum_limit_and_largest_product_orders() {
-        // S8 x S2: 40319 + 1 = 40320 factor members (accepted), total order 80640
-        let mut gens: Vec<_> = (0..7).map(|i| swap(i, i + 1)).collect();
-        gens.push(swap(8, 9));
-        let group = SymmetryGroup::from_generators(gens, |&a| a, || false).unwrap();
-        assert_eq!(group.factors().len(), 2);
-        assert_eq!(group.total_factor_members(), 40_320);
-        assert_eq!(group.order().to_string(), "80640");
-
-        // S8 x S3: 40319 + 5 = 40324 > 40320 (refused with exact order 241920)
-        let mut gens: Vec<_> = (0..7).map(|i| swap(i, i + 1)).collect();
-        gens.push(swap(8, 9));
-        gens.push(swap(9, 10));
-        let err = SymmetryGroup::from_generators(gens, |&a| a, || false).unwrap_err();
-        assert_eq!(
-            err,
-            SymmetryError::FactorSumTooLarge {
-                order: GroupOrder::from_usize(241_920),
-                factor_members: 40_324,
-                limit: MAX_GROUP,
-            }
-        );
-    }
-
-    #[test]
-    fn expand_whole_matches_cartesian_product_order() {
-        // S3 x S2 = 12 (11 non-identity)
-        let gens = vec![swap(0, 1), swap(1, 2), swap(3, 4)];
-        let group = SymmetryGroup::from_generators(gens, |&a| a, || false).unwrap();
-        assert_eq!(group.factors().len(), 2);
-        assert_eq!(group.order().as_usize(), Some(12));
-        let (atoms, whole) = group.expand_whole().unwrap();
-        assert_eq!(atoms, [0, 1, 2, 3, 4]);
-        assert_eq!(whole.len(), 11);
-        let uniq: HashSet<_> = whole.iter().collect();
-        assert_eq!(uniq.len(), 11);
-    }
-
-    #[test]
-    fn factor_support_classifies_separable_and_coupled_values() {
-        let names = NameTable::new(["a1", "a2", "b1", "b2", "k"]);
-        let tree = Tree::new(names);
-        let m = |n: &str| tree.model(tree.names().get(n).unwrap()).unwrap();
-        let (a1, a2, b1, b2) = (m("a1"), m("a2"), m("b1"), m("b2"));
-        let factor_of = |v: &CanonValue| -> Option<usize> {
-            if *v == a1 || *v == a2 {
-                Some(0)
-            } else if *v == b1 || *v == b2 {
-                Some(1)
-            } else {
-                None
-            }
+    fn a_group_is_its_closure_however_it_factors() {
+        let both = |mut a: Moves, b: Moves| {
+            a.extend(b);
+            a
         };
+        let cases: Vec<(Vec<Moves>, &[usize])> = vec![
+            (every(&[0, 1, 2]), &[6]),
+            ([every(&[0, 1, 2]), every(&[3, 4])].concat(), &[6, 2]),
+            ([every(&[3, 4]), every(&[0, 1, 2])].concat(), &[6, 2]),
+            ([every(&[0, 1, 2, 3]), every(&[4, 5, 6])].concat(), &[24, 6]),
+            (
+                [every(&[0, 2, 4]), every(&[1, 3]), every(&[5, 6, 7])].concat(),
+                &[6, 2, 6],
+            ),
+            // some members of one factor between those of another, none of them all
+            (
+                vec![
+                    cycle(&[0, 1, 2]),
+                    swap(5, 6),
+                    swap(0, 1),
+                    cycle(&[5, 6, 7, 8]),
+                ],
+                &[6, 24],
+            ),
+            (
+                [vec![cycle(&[0, 1, 2, 3, 4])], every(&[5, 6, 7])].concat(),
+                &[5, 6],
+            ),
+            // two sets that share a member
+            ([every(&[0, 1, 2]), every(&[2, 3, 4])].concat(), &[120]),
+            // one member moves two sets together, alone and beside one that moves a part
+            (vec![both(swap(0, 1), swap(2, 3))], &[2]),
+            (vec![both(swap(0, 1), swap(2, 3)), swap(0, 1)], &[4]),
+            (
+                vec![both(cycle(&[0, 1, 2]), cycle(&[3, 4, 5])), swap(6, 7)],
+                &[3, 2],
+            ),
+            // groups no swap is a member of
+            (vec![cycle(&[0, 1, 2]), cycle(&[1, 2, 3])], &[12]),
+            (vec![cycle(&[0, 1, 2, 3, 4]), cycle(&[0, 1, 2])], &[60]),
+            (vec![cycle(&[0, 1, 2, 3, 4, 5, 6])], &[7]),
+            (
+                vec![cycle(&[0, 1, 2, 3, 4, 5, 6]), both(swap(1, 2), swap(3, 6))],
+                &[168],
+            ),
+        ];
+        for (members, orders) in cases {
+            let g = group(members.clone()).unwrap();
+            let got: Vec<usize> = g.factors().iter().map(|t| t.members().len() + 1).collect();
+            assert_eq!(got, orders, "{members:?}");
+            assert_eq!(
+                g.order().as_usize(),
+                Some(orders.iter().product()),
+                "{members:?}"
+            );
 
-        // Set of single-factor atoms is separable
-        let set_atoms = tree.set(vec![a1.clone(), b1.clone()]).unwrap();
-        assert_eq!(
-            FactorSupport::of_canon(&set_atoms, &factor_of),
-            FactorSupport::Separable
-        );
+            let whole = g.whole().unwrap();
+            let width = whole.atoms().len();
+            let over_atoms: Vec<Perm> = whole
+                .members()
+                .map(|m| {
+                    let mut p = identity(9);
+                    for (&a, &j) in whole.atoms().iter().zip(m) {
+                        p[a] = whole.atoms()[j as usize] as u32;
+                    }
+                    p
+                })
+                .collect();
+            assert_eq!(over_atoms, closed_plainly(&members, 9), "{members:?}");
 
-        // Tuple of two factors is separable
-        let pair = tree.seq(vec![a1.clone(), b1.clone()]).unwrap();
-        assert_eq!(
-            FactorSupport::of_canon(&pair, &factor_of),
-            FactorSupport::Separable
-        );
-
-        // Set of cross-factor pairs is coupled
-        let rel = tree.set(vec![pair]).unwrap();
-        assert_eq!(
-            FactorSupport::of_canon(&rel, &factor_of),
-            FactorSupport::Coupled
-        );
-
-        // Function A -> B is coupled
-        let f_ab = tree
-            .function(vec![(a1.clone(), b1.clone()), (a2.clone(), b2.clone())])
-            .unwrap();
-        assert_eq!(
-            FactorSupport::of_canon(&f_ab, &factor_of),
-            FactorSupport::Coupled
-        );
-
-        // Function (A U B) -> Bool is separable
-        let f_bool = tree
-            .function(vec![
-                (a1.clone(), tree.bool(true)),
-                (b1.clone(), tree.bool(false)),
-            ])
-            .unwrap();
-        assert_eq!(
-            FactorSupport::of_canon(&f_bool, &factor_of),
-            FactorSupport::Separable
-        );
-
-        // Function (1..2) -> (A U B) is separable
-        let f_int = tree
-            .function(vec![
-                (tree.int(1), a1.clone()),
-                (tree.int(2), b1.clone()),
-            ])
-            .unwrap();
-        assert_eq!(
-            FactorSupport::of_canon(&f_int, &factor_of),
-            FactorSupport::Separable
-        );
+            for t in g.factors().iter().chain([&whole]) {
+                let gens: Vec<Moves> = t
+                    .generators()
+                    .map(|p| {
+                        p.iter()
+                            .enumerate()
+                            .map(|(i, &j)| (i, j as usize))
+                            .collect()
+                    })
+                    .collect();
+                assert_eq!(
+                    closed_plainly(&gens, t.atoms().len()).len(),
+                    t.members().len(),
+                    "{members:?}"
+                );
+            }
+            assert!(width <= 9);
+        }
     }
 
     #[test]
-    fn non_bijection_is_rejected() {
-        let bad = vec![vec![(0usize, 0usize), (1, 0)]];
+    fn a_member_is_a_bijection_of_its_domain() {
+        for bad in [
+            vec![(0, 0), (1, 0)],
+            vec![(0, 1)],
+            vec![(0, 1), (1, 0), (2, 1)],
+        ] {
+            assert!(!is_permutation(&bad));
+            assert_eq!(
+                group(vec![swap(0, 1), bad]),
+                Err(SymmetryError::NotPermutation)
+            );
+        }
+        // the identity, over any domain, moves nothing
+        let none = group(vec![vec![(0, 0), (1, 1)], vec![]]).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(none, SymmetryGroup::default());
+    }
+
+    /// 64 independent pairs are 64 factors of one permutation each, though the whole group is
+    /// past 64 bits
+    #[test]
+    fn independent_pairs_factor_past_64_bits() {
+        let g = group((0..64).map(|i| swap(2 * i, 2 * i + 1)).collect()).unwrap();
+        assert_eq!(g.factors().len(), 64);
+        assert!(g.factors().iter().all(|t| t.members().len() == 1));
+        assert!(!g.fits_whole());
+        assert_eq!(g.whole(), None);
         assert_eq!(
-            SymmetryGroup::from_generators(bad, |&a| a, || false),
-            Err(SymmetryError::NotPermutation)
+            g.coupled().to_string(),
+            "a SYMMETRY whose group has 18446744073709551616 permutations, more than the 40320 \
+             supported where a value relates model values of two independent sets"
         );
+    }
+
+    /// The limit is a factor's, so eight values beside eight others are listed, and a refusal
+    /// gives the order of the whole group
+    #[test]
+    fn the_limit_is_on_each_factor() {
+        for sizes in [&[8usize][..], &[8, 2], &[8, 3], &[8, 8, 8]] {
+            let mut members = Vec::new();
+            let mut at = 0;
+            for n in sizes {
+                members.extend(swaps(at..at + n));
+                at += n;
+            }
+            let g = group(members).unwrap();
+            let orders: Vec<usize> = g.factors().iter().map(|t| t.members().len() + 1).collect();
+            let want: Vec<usize> = sizes.iter().map(|&n| (1..=n).product()).collect();
+            assert_eq!(orders, want);
+        }
+        let too_large = |members: Vec<Moves>, order: &str| {
+            let refused = group(members).unwrap_err();
+            assert!(
+                matches!(refused, SymmetryError::FactorTooLarge { .. }),
+                "{refused}"
+            );
+            let text = refused.to_string();
+            assert!(
+                text.contains(&format!("has {order} permutations,")),
+                "{text}"
+            );
+        };
+        too_large(swaps(0..9), "362880");
+        too_large([swaps(0..9), swaps(9..12)].concat(), "2177280");
+        too_large(swaps(0..25), "15511210043330985984000000");
+        // one member that joins two sets of five
+        too_large(
+            [swaps(0..5), swaps(5..10), vec![swap(0, 5)]].concat(),
+            "3628800",
+        );
+        // the even permutations of nine, which no swap is one of
+        let threes = |n: usize| (0..n - 2).map(|i| cycle(&[i, i + 1, i + 2])).collect();
+        too_large(threes(9), "181440");
+        too_large(threes(25), "7755605021665492992000000");
+        // nine values of two sets, each moved with its partner
+        let pairs = (0..8).map(|i| [swap(i, i + 1), swap(i + 9, i + 10)].concat());
+        too_large(pairs.collect(), "362880");
+    }
+
+    /// Past the images memory allows, a group that is not listed whole is refused
+    #[test]
+    fn the_factors_together_have_a_limit() {
+        let eights = |n: usize| (0..n).flat_map(|i| swaps(8 * i..8 * i + 8)).collect();
+        assert_eq!(MAX_FACTOR_IMAGES / (MAX_GROUP * 8), 52);
+        let refused = group(eights(53)).unwrap_err();
+        let order = GroupOrder::product(std::iter::repeat_n(40_320, 53));
+        assert_eq!(refused, SymmetryError::TooManyImages { order });
+    }
+
+    #[test]
+    fn a_closure_keeps_the_deadline() {
+        let late = SymmetryGroup::generated([swap(0, 1)], |&a| a, || true);
+        assert_eq!(late, Err(SymmetryError::TimedOut));
+    }
+
+    #[test]
+    fn support_follows_the_shape_of_a_value() {
+        use FactorSupport::{Coupled, None as Fixed, Separable, Single};
+
+        let [a, b] = [0, 1].map(Single);
+        assert_eq!(FactorSupport::product([Fixed, a, a]), a);
+        assert_eq!(FactorSupport::product([a, b]), Separable);
+        assert_eq!(FactorSupport::product([a, Coupled]), Coupled);
+
+        assert_eq!(FactorSupport::set([Fixed, a, a]), a);
+        assert_eq!(FactorSupport::set([a, b, Fixed]), Separable);
+        // a set of pairs `<<a, b>>`
+        assert_eq!(FactorSupport::set([Separable]), Coupled);
+
+        assert_eq!(FactorSupport::function([(a, Fixed), (b, Fixed)]), Separable);
+        assert_eq!(FactorSupport::function([(a, a)]), a);
+        // a function from one set to the other
+        assert_eq!(FactorSupport::function([(a, b)]), Coupled);
+        assert_eq!(FactorSupport::function([(a, Separable)]), Coupled);
+        // a key that stays holds anything that may be taken apart
+        assert_eq!(
+            FactorSupport::function([(Fixed, Separable), (a, a)]),
+            Separable
+        );
+        assert_eq!(FactorSupport::function([(Fixed, Coupled)]), Coupled);
+        // a key of two factors, such as `f[<<a, b>>]`
+        assert_eq!(FactorSupport::function([(Separable, Fixed)]), Coupled);
     }
 }

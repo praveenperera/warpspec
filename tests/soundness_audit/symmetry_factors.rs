@@ -68,7 +68,10 @@ fn assert_stopped_with_order(at: &str, code: Option<i32>, v: &Value, expected_or
         "compiled_bfs",
         "stopped_bfs",
     ] {
-        assert!(v[key].is_null(), "{at}: leaked {key} in stopped report: {v}");
+        assert!(
+            v[key].is_null(),
+            "{at}: leaked {key} in stopped report: {v}"
+        );
     }
     assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }
@@ -333,7 +336,9 @@ Perms == Permutations(A) \cup Permutations(B)
 AsymOk == (Cardinality(s \cap A) = 1 => a1 \in s) /\ (Cardinality(s \cap B) = 1 => b1 \in s)
 ====
 ";
-    let cfg_ok = format!("{consts}INIT Init\nNEXT Next\nSYMMETRY Perms\nINVARIANT AsymOk\nCHECK_DEADLOCK FALSE\n");
+    let cfg_ok = format!(
+        "{consts}INIT Init\nNEXT Next\nSYMMETRY Perms\nINVARIANT AsymOk\nCHECK_DEADLOCK FALSE\n"
+    );
     let (spec, conf) = write_spec(dir.path(), "AsymInvBig", asym_ok, &cfg_ok);
     check_all_storage(dir.path(), "AsymInvBig", &spec, &conf, (6, 32, 3));
 
@@ -371,13 +376,16 @@ AsymOk == (Cardinality(s \cap A) = 1 => a1 \in s) /\ (Cardinality(s \cap B) = 1 
             let out = run(&args);
             let v = json(&out);
             let at = format!("AsymInvBig {backend} {label}");
-            let ok = out.status.code() == Some(0)
-                && v["result"] == "ok"
-                && counts(&v) == (6, 32, 3);
+            let ok =
+                out.status.code() == Some(0) && v["result"] == "ok" && counts(&v) == (6, 32, 3);
             let full = out.status.code() == Some(1)
                 && v["result"] == "stopped"
                 && v["error"]["kind"] == "capacity";
-            assert!(ok || full, "{at}: unexpected result ({:?}): {v}", out.status.code());
+            assert!(
+                ok || full,
+                "{at}: unexpected result ({:?}): {v}",
+                out.status.code()
+            );
         }
     }
 
@@ -395,7 +403,9 @@ Perms == Permutations(A) \cup Permutations(B)
 Safe == ~(Cardinality(s \cap A) = 2 /\ Cardinality(s \cap B) = 1)
 ====
 ";
-    let cfg_viol = format!("{consts}INIT Init\nNEXT Next\nSYMMETRY Perms\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n");
+    let cfg_viol = format!(
+        "{consts}INIT Init\nNEXT Next\nSYMMETRY Perms\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n"
+    );
     let (spec, conf) = write_spec(dir.path(), "ViolBig", viol_tla, &cfg_viol);
     let want_trace = vec![
         serde_json::json!({"s": []}),
@@ -449,7 +459,9 @@ Safe == ~(Cardinality(s \cap A) = 2 /\ Cardinality(s \cap B) = 1)
 #[test]
 fn a_symmetry_past_usize_answers_when_separable_and_reports_exact_order_when_coupled() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let pairs: Vec<(String, String)> = (1..=64).map(|i| (format!("a{i}"), format!("b{i}"))).collect();
+    let pairs: Vec<(String, String)> = (1..=64)
+        .map(|i| (format!("a{i}"), format!("b{i}")))
+        .collect();
     let names: Vec<&str> = pairs
         .iter()
         .flat_map(|(a, b)| [a.as_str(), b.as_str()])

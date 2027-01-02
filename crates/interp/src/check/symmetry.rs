@@ -2,10 +2,10 @@
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
-use warpspec_sema::hir::OpDef;
-use warpspec_sema::symmetry::{FactorSupport, MAX_GROUP, SymmetryError, SymmetryGroup};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef};
+use warpspec_sema::symmetry::{FactorSupport, PermTable, SymmetryGroup, is_permutation};
 use warpspec_tlc_value::RuntimeClass;
 
 use crate::error::{Fault, R};
@@ -14,6 +14,7 @@ use crate::fingerprint;
 use crate::list::List;
 use crate::load::Program;
 use crate::par;
+use crate::uses::Analysis;
 use crate::value::{self, Atom, Budget, Items, Lazy, Value};
 
 /// Result of canonicalizing a state under `SYMMETRY`
@@ -33,127 +34,62 @@ pub(crate) struct Orbit {
     pub(crate) reached: Vec<bool>,
 }
 
-/// The index of an atom no permutation moves
-const STAYS: u32 = u32::MAX;
-
-/// Flat permutation lookup table for either one factor or the expanded whole group
-#[derive(Clone)]
-struct PermTable {
-    /// The atoms moved by this table, in rank order
-    atoms: Vec<Atom>,
-    /// By an atom's rank, its index in `atoms`, or [`STAYS`]
-    index: Vec<u32>,
-    /// Row-major images: `members * atoms.len()` entries of `Value::Model`
-    images: Vec<Value>,
-}
-
-impl PermTable {
-    fn from_indexed(atoms: Vec<Atom>, members: &[Box<[u16]>]) -> Self {
-        let max_rank = atoms.iter().map(Atom::rank).max().map_or(0, |r| r + 1);
-        let mut index = vec![STAYS; max_rank];
-        for (i, a) in atoms.iter().enumerate() {
-            index[a.rank()] = i as u32;
-        }
-        let atom_vals: Vec<Value> = atoms.iter().cloned().map(Value::Model).collect();
-        let mut images = Vec::with_capacity(members.len() * atoms.len());
-        for m in members {
-            for &img in m.iter() {
-                images.push(atom_vals[usize::from(img)].clone());
-            }
-        }
-        Self {
-            atoms,
-            index,
-            images,
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = TablePerm<'_>> {
-        let width = self.atoms.len().max(1);
-        self.images.chunks_exact(width).map(|images| TablePerm {
-            table: self,
-            images,
-        })
-    }
-
-    fn lookup(&self, a: &Atom) -> Option<usize> {
-        let i = *self.index.get(a.rank())? as usize;
-        self.atoms.get(i).is_some_and(|b| a == b).then_some(i)
-    }
-}
-
-/// One permutation row in a [`PermTable`]
-#[derive(Clone, Copy)]
-struct TablePerm<'a> {
-    table: &'a PermTable,
-    images: &'a [Value],
-}
-
-impl TablePerm<'_> {
-    fn image(&self, a: &Atom) -> Option<&Value> {
-        self.table.lookup(a).map(|i| &self.images[i])
-    }
-}
-
-/// The SYMMETRY's group, owned by [`SymmetryGroup`] and decomposed into independent factors.
-///
-/// Separable states are canonicalized factor-by-factor (using `factors`); coupled states or
-/// states requiring exact whole-group behavior expand and cache `whole` when the exact group
-/// order is at most [`MAX_GROUP`], or refuse with [`SymmetryError::CoupledGroupTooLarge`].
+/// The SYMMETRY's group as states are permuted under it. Every image of a state looks each of its
+/// model values up, so the lookup is by index
 #[derive(Clone, Default)]
 pub(crate) struct Permutations {
     group: SymmetryGroup<Atom>,
-    /// By an atom's rank, its factor index, or [`STAYS`]
-    atom_factor: Vec<u32>,
-    /// Lookup table per factor
-    factors: Vec<PermTable>,
-    /// Lazily expanded whole-group table (populated only when `group.fits_whole()` needs it)
-    whole: OnceCell<PermTable>,
-    /// Whether some permutation maps a model value to another model type
+    /// The atoms some permutation moves, one factor's after another's
+    atoms: Vec<Value>,
+    /// By the position of an atom in `atoms`, the factor that moves it
+    factor: Vec<usize>,
+    /// Where each factor's atoms start in `atoms`
+    starts: Vec<usize>,
+    /// By an atom's rank, its position in `atoms`, or [`STAYS`]
+    index: Vec<u32>,
+    /// Every permutation of the whole group, listed for the first state that needs them
+    whole: OnceCell<PermTable<Atom>>,
+    /// Whether some image is of another model type than its atom
     type_changing: bool,
 }
 
+/// The index of an atom no permutation moves
+const STAYS: u32 = u32::MAX;
+
+/// One of the [`Permutations`], of the whole group or of one factor
+#[derive(Clone, Copy)]
+struct Permutation<'a> {
+    of: &'a Permutations,
+    /// The position of the first atom it may move
+    start: usize,
+    /// For each atom from there on, the position from there it goes to
+    images: &'a [u32],
+}
+
 impl Permutations {
-    pub(crate) fn from_group(group: SymmetryGroup<Atom>) -> Self {
-        let max_rank = group
-            .factors()
-            .iter()
-            .flat_map(|f| f.atoms().iter())
-            .map(Atom::rank)
-            .max()
-            .map_or(0, |r| r + 1);
-        let mut atom_factor = vec![STAYS; max_rank];
-        let mut factors = Vec::with_capacity(group.factors().len());
-        let mut type_changing = false;
-        for (fi, factor) in group.factors().iter().enumerate() {
-            for a in factor.atoms() {
-                atom_factor[a.rank()] = fi as u32;
+    pub(crate) fn new(group: SymmetryGroup<Atom>) -> Self {
+        let mut of = Permutations::default();
+        for (f, table) in group.factors().iter().enumerate() {
+            of.starts.push(of.atoms.len());
+            for a in table.atoms() {
+                if of.index.len() <= a.rank() {
+                    of.index.resize(a.rank() + 1, STAYS);
+                }
+                of.index[a.rank()] = of.atoms.len() as u32;
+                of.atoms.push(Value::Model(a.clone()));
+                of.factor.push(f);
             }
-            if !type_changing {
-                let atoms = factor.atoms();
-                type_changing = factor.members().iter().any(|m| {
-                    m.iter().enumerate().any(|(i, &j)| {
-                        i != usize::from(j)
-                            && value::model_type(&atoms[i])
-                                != value::model_type(&atoms[usize::from(j)])
-                    })
-                });
-            }
-            factors.push(PermTable::from_indexed(
-                factor.atoms().to_vec(),
-                factor.members(),
-            ));
+            let types: Vec<_> = table.atoms().iter().map(value::model_type).collect();
+            of.type_changing |= table.generators().any(|g| {
+                let images = g.iter().map(|&to| types[to as usize]);
+                !images.eq(types.iter().copied())
+            });
         }
-        Self {
-            group,
-            atom_factor,
-            factors,
-            whole: OnceCell::new(),
-            type_changing,
-        }
+        of.group = group;
+        of
     }
 
-    /// The single-owner factored group
+    /// The group, by the atoms of this machine
     pub(crate) fn group(&self) -> &SymmetryGroup<Atom> {
         &self.group
     }
@@ -163,31 +99,37 @@ impl Permutations {
         self.group.is_empty()
     }
 
-    /// Whole-group non-identity member count when the whole group fits within [`MAX_GROUP`]
-    #[cfg(test)]
-    pub(crate) fn whole_non_identity_len(&self) -> Option<usize> {
-        self.group.whole_non_identity_len()
+    /// The permutations of the whole group less the identity, or none where it is not listed
+    fn whole(&self) -> Option<impl Iterator<Item = Permutation<'_>>> {
+        if !self.group.fits_whole() {
+            return None;
+        }
+        let list = || self.group.whole().expect("a group that fits is listed");
+        Some(self.permutations(0, self.whole.get_or_init(list)))
     }
 
-    /// Expanded whole-group lookup table (valid only when `self.group.fits_whole()`)
-    fn whole_table(&self) -> &PermTable {
-        if self.factors.len() == 1 {
-            return &self.factors[0];
-        }
-        self.whole.get_or_init(|| {
-            let (atoms, members) = self
-                .group
-                .expand_whole()
-                .expect("whole_table called only when group.fits_whole()");
-            PermTable::from_indexed(atoms, &members)
+    /// The permutations of factor `f` less the identity
+    fn factor(&self, f: usize) -> impl Iterator<Item = Permutation<'_>> {
+        self.permutations(self.starts[f], &self.group.factors()[f])
+    }
+
+    fn permutations<'a>(
+        &'a self,
+        start: usize,
+        table: &'a PermTable<Atom>,
+    ) -> impl Iterator<Item = Permutation<'a>> {
+        table.members().map(move |images| Permutation {
+            of: self,
+            start,
+            images,
         })
     }
 
-    /// Which factor moves `a`, if any
-    fn factor_of(&self, a: &Atom) -> Option<usize> {
-        let fi = *self.atom_factor.get(a.rank())? as usize;
-        let factor = self.factors.get(fi)?;
-        factor.lookup(a).map(|_| fi)
+    /// Where `a` is in `atoms`, if some permutation moves it
+    fn position(&self, a: &Atom) -> Option<usize> {
+        let i = *self.index.get(a.rank())? as usize;
+        let held = self.atoms.get(i)?;
+        matches!(held, Value::Model(b) if a == b).then_some(i)
     }
 
     /// Whether some permutation may give `v` another image. A lazy value's image is of what it
@@ -195,7 +137,7 @@ impl Permutations {
     fn may_move(&self, v: &Value) -> bool {
         v.has_model()
             && match v {
-                Value::Model(a) => self.factor_of(a).is_some(),
+                Value::Model(a) => self.position(a).is_some(),
                 Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
                 Value::Set(xs) => xs.iter().any(|x| self.may_move(x)),
                 Value::Seq(xs, _) => xs.iter().any(|x| self.may_move(x)),
@@ -205,62 +147,53 @@ impl Permutations {
             }
     }
 
-    /// Computes the exact [`FactorSupport`] of `v` using the single-owner rules in
-    /// [`warpspec_sema::symmetry::FactorSupport`]. Materializes non-interval lazy sets/functions
-    /// once and returns the materialized value when needed so factored minimization does not
-    /// re-list them per permutation.
-    fn value_support(&self, v: &Value, budget: Budget<'_>) -> R<FactorSupport> {
+    /// How the images of `v` depend on the group's factors. A lazy value is listed for it, as its
+    /// image is
+    fn support(&self, v: &Value, budget: Budget<'_>) -> R<FactorSupport> {
         if !v.has_model() {
             return Ok(FactorSupport::None);
         }
-        Ok(match v {
-            Value::Model(a) => FactorSupport::atom(self.factor_of(a)),
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) => FactorSupport::None,
-            Value::Set(xs) => {
-                let mut sups = Vec::with_capacity(xs.len());
-                for x in xs.iter() {
-                    sups.push(self.value_support(x, budget)?);
-                }
-                FactorSupport::set(sups)
-            }
-            Value::Seq(xs, _) => {
-                let mut sups = Vec::with_capacity(xs.len());
-                for x in xs.iter() {
-                    sups.push(self.value_support(x, budget)?);
-                }
-                FactorSupport::product(sups)
-            }
+        let of = |x: &Value| self.support(x, budget);
+        match v {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => Ok(FactorSupport::None),
+            Value::Model(a) => Ok(FactorSupport::atom(
+                self.position(a).map(|i| self.factor[i]),
+            )),
+            Value::Set(xs) => all_ok(xs.iter().map(of), |xs| FactorSupport::set(xs)),
+            Value::Seq(xs, _) => all_ok(xs.iter().map(of), |xs| FactorSupport::product(xs)),
             Value::Rec(fs, _) => {
-                let mut sups = Vec::with_capacity(fs.len());
-                for (_, x) in fs.iter() {
-                    sups.push(self.value_support(x, budget)?);
-                }
-                FactorSupport::product(sups)
+                let fields = fs.iter().map(|(_, x)| of(x));
+                all_ok(fields, |xs| FactorSupport::product(xs))
             }
             Value::Fun(kv, _) => {
-                let mut entries = Vec::with_capacity(kv.len());
-                for (k, x) in kv.iter() {
-                    entries.push((
-                        self.value_support(k, budget)?,
-                        self.value_support(x, budget)?,
-                    ));
-                }
-                FactorSupport::function(entries)
+                let graph = kv.iter().map(|(k, x)| Ok((of(k)?, of(x)?)));
+                all_ok(graph, |xs| FactorSupport::function(xs))
             }
-            Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => FactorSupport::None,
+            Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => Ok(FactorSupport::None),
             Value::Lazy(_) => {
                 let xs = fingerprint::listed_members(v, budget)?;
-                let mut sups = Vec::with_capacity(xs.len());
-                for x in xs.iter() {
-                    sups.push(self.value_support(x, budget)?);
-                }
-                FactorSupport::set(sups)
+                all_ok(xs.iter().map(of), |xs| FactorSupport::set(xs))
             }
-            Value::LazyFun(id) => {
-                let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                self.value_support(&mat, budget)?
-            }
-        })
+            Value::LazyFun(id) => of(&budget.lazy_eval()?.fun_materialize(*id)?),
+        }
+    }
+}
+
+/// What `f` makes of `items`, or the first failure among them
+fn all_ok<T>(
+    items: impl Iterator<Item = R<T>>,
+    f: impl FnOnce(&mut dyn Iterator<Item = T>) -> FactorSupport,
+) -> R<FactorSupport> {
+    let mut failed = None;
+    let support = f(&mut items.map_while(|x| x.map_err(|e| failed = Some(e)).ok()));
+    failed.map_or(Ok(support), Err)
+}
+
+impl Permutation<'_> {
+    fn image(&self, a: &Atom) -> Option<&Value> {
+        let i = self.of.position(a)?.checked_sub(self.start)?;
+        let to = *self.images.get(i)? as usize;
+        Some(&self.of.atoms[self.start + to])
     }
 }
 
@@ -418,125 +351,100 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
     }
 }
 
+/// The permutations a state's least image is looked for under
+enum Walk {
+    /// Every one of the whole group
+    Whole,
+    /// Those of one factor after another, each from the least image the last one gave. The
+    /// state is separable, with these supports of its variables
+    Factors(Vec<FactorSupport>),
+}
+
+impl Walk {
+    /// How to walk `built`. A group listed whole is walked by factors only where that cannot
+    /// change the answer: no image can fail TLC's comparison, and nothing depends on which
+    /// images of the whole group leave a variable unread (`reach_matters`)
+    fn of(
+        built: &List<Value>,
+        perms: &Permutations,
+        reach_matters: bool,
+        budget: Budget<'_>,
+    ) -> R<Self> {
+        let group = perms.group();
+        let whole = group.fits_whole();
+        let comparable = |v: &Value| !perms.may_move(v) || value_orbit_safe(v, perms.type_changing);
+        if group.factors().len() < 2 || whole && (reach_matters || !built.iter().all(comparable)) {
+            return Ok(Self::Whole);
+        }
+        let mut supports = Vec::with_capacity(built.len());
+        for v in built.iter() {
+            supports.push(perms.support(v, budget)?);
+        }
+        if FactorSupport::product(supports.iter().copied()).is_separable() {
+            return Ok(Self::Factors(supports));
+        }
+        if whole {
+            return Ok(Self::Whole);
+        }
+        Err(Fault::unsupported(group.coupled().to_string()))
+    }
+}
+
 /// The least permutation of state `built` under `perms` in TLC's `compareTo` order
 /// (`TLCStateMut.fingerPrint`), checking all variables so an incomparable variable whose
 /// reachability depends on SANY's internal `Hashtable` variable order or TLC's permutation
 /// order is refused rather than silently short-circuited or failed differently from TLC.
-///
-/// For direct-product groups (`perms.group.is_factored()`), uses sequential factor-by-factor
-/// minimization whenever the single-owner [`FactorSupport`] certifies IOF; falls back to
-/// whole-group minimization when the group fits within [`MAX_GROUP`], or stops with
-/// [`SymmetryError::CoupledGroupTooLarge`] naming the exact group order.
+/// `reach_matters` is whether the caller reads [`Orbit::reached`]
 pub(crate) fn min_orbit(
     built: &List<Value>,
     perms: &Permutations,
-    exact_reach: bool,
+    reach_matters: bool,
     budget: Budget<'_>,
 ) -> R<Orbit> {
-    if !perms.group.is_factored() {
-        return min_orbit_whole(built, perms, budget);
-    }
-    if perms.group.fits_whole()
-        && (exact_reach
-            || perms.type_changing
-            || built.iter().any(par::value_holds_filter))
-    {
-        return min_orbit_whole(built, perms, budget);
-    }
-    if perms.type_changing {
-        return Err(Fault::unsupported(format!(
-            "a type-changing SYMMETRY whose group has {} permutations, exceeding the whole-group \
-             limit of {MAX_GROUP}",
-            perms.group.order()
-        )));
-    }
-    let mut var_supports = Vec::with_capacity(built.len());
-    for v in built.iter() {
-        if perms.may_move(v) {
-            var_supports.push(perms.value_support(v, budget)?);
-        } else {
-            var_supports.push(FactorSupport::None);
-        }
-    }
-    let state_support = FactorSupport::product(var_supports.iter().copied());
-    if !state_support.is_separable() {
-        if perms.group.fits_whole() {
-            return min_orbit_whole(built, perms, budget);
-        }
-        return Err(Fault::unsupported(
-            SymmetryError::CoupledGroupTooLarge {
-                order: perms.group.order().clone(),
-                limit: MAX_GROUP,
-            }
-            .to_string(),
-        ));
-    }
-    min_orbit_factored(built, perms, &var_supports, budget)
+    let walk = Walk::of(built, perms, reach_matters, budget)?;
+    least(built, perms, &walk, budget)
 }
 
-/// Whole-group orbit minimization over `perms.whole_table()`.
-pub(crate) fn min_orbit_whole(
-    built: &List<Value>,
-    perms: &Permutations,
-    budget: Budget<'_>,
-) -> R<Orbit> {
+/// The least image of `built` over the permutations of `walk`
+fn least(built: &List<Value>, perms: &Permutations, walk: &Walk, budget: Budget<'_>) -> R<Orbit> {
     let n = built.len();
-    let table = perms.whole_table();
-    let mut best: Vec<Value> = built.iter().cloned().collect();
-    let mut changed = false;
-    let mut moved = vec![false; n];
-    let mut reached = vec![false; n];
-    let mut cmp_err: Option<(usize, Fault)> = None;
-    let mut temp: Vec<Value> = Vec::with_capacity(n);
-    let may_move: Vec<bool> = built.iter().map(|v| perms.may_move(v)).collect();
-    for p in table.iter() {
-        temp.clear();
-        for i in 0..n {
-            temp.push(match may_move[i] {
-                true => permute(&built[i], p, budget)?,
-                false => built[i].clone(),
-            });
+    let mut search = Least {
+        best: built.iter().cloned().collect(),
+        temp: built.iter().cloned().collect(),
+        changed: false,
+        moved: vec![false; n],
+        reached: vec![false; n],
+        cmp_err: None,
+    };
+    match walk {
+        Walk::Whole => {
+            let may_move: Vec<usize> = (0..n).filter(|&i| perms.may_move(&built[i])).collect();
+            let whole = perms
+                .whole()
+                .expect("only a group that is listed is walked whole");
+            search.under(whole, &may_move, budget)?;
         }
-        let mut ord = Ordering::Equal;
-        let (mut leaving, mut last) = (0, 0);
-        for i in (0..n).filter(|&i| may_move[i]) {
-            let c = if temp[i].identical(&best[i]) {
-                Ok(Ordering::Equal)
-            } else {
-                value::cmp(&temp[i], &best[i], budget)
-            };
-            match c {
-                Ok(Ordering::Equal) => {}
-                Ok(o) => {
-                    moved[i] = true;
-                    if o == Ordering::Greater {
-                        (leaving, last) = (leaving + 1, i);
-                    }
-                    if ord == Ordering::Equal {
-                        ord = o;
-                    }
-                }
-                Err(f) => {
-                    moved[i] = true;
-                    (leaving, last) = (leaving + 1, i);
-                    if cmp_err.is_none() {
-                        cmp_err = Some((i, f));
-                    }
-                }
+        Walk::Factors(supports) => {
+            for f in 0..perms.group().factors().len() {
+                let may_move: Vec<usize> = (0..n)
+                    .filter(|&i| match supports[i] {
+                        FactorSupport::None => false,
+                        FactorSupport::Single(own) => own == f,
+                        FactorSupport::Separable | FactorSupport::Coupled => true,
+                    })
+                    .collect();
+                search.under(perms.factor(f), &may_move, budget)?;
             }
-        }
-        if !changed {
-            match leaving {
-                0 => reached.fill(true),
-                1 => reached[last] = true,
-                _ => {}
-            }
-        }
-        if cmp_err.is_none() && ord == Ordering::Less {
-            std::mem::swap(&mut best, &mut temp);
-            changed = true;
         }
     }
+    let Least {
+        best,
+        changed,
+        moved,
+        reached,
+        cmp_err,
+        ..
+    } = search;
     let moved_count = moved.iter().filter(|&&m| m).count();
     if let Some((err_var, f)) = cmp_err {
         if moved_count > 1 {
@@ -547,12 +455,26 @@ pub(crate) fn min_orbit_whole(
         }
         return Err(f);
     }
-    if moved_count > 0 {
-        for (i, &is_moved) in moved.iter().enumerate() {
-            if !is_moved || value_orbit_safe(&built[i], perms.type_changing) {
-                continue;
-            }
-            check_pairwise_comparable(&built[i], i, table, budget)?;
+    // Only when a moving variable's shape admits incomparable permuted images (the rare
+    // heterogeneous case), check all distinct orbit images pairwise so neither SANY's
+    // Hashtable variable order nor TLC's permutation order can expose an error we missed
+    for (i, v) in built.iter().enumerate() {
+        if !moved[i] || value_orbit_safe(v, perms.type_changing) {
+            continue;
+        }
+        match walk {
+            Walk::Whole => comparable_images(v, i, perms.whole().into_iter().flatten(), budget)?,
+            Walk::Factors(supports) => match supports[i] {
+                // only its own factor gives the variable other images
+                FactorSupport::Single(f) => comparable_images(v, i, perms.factor(f), budget)?,
+                FactorSupport::None | FactorSupport::Separable | FactorSupport::Coupled => {
+                    return Err(Fault::unsupported(format!(
+                        "a SYMMETRY whose group has {} permutations on variable #{i}, whose \
+                         images under them may not all compare in TLC",
+                        perms.group().order()
+                    )));
+                }
+            },
         }
     }
     let state = if !changed {
@@ -569,60 +491,49 @@ pub(crate) fn min_orbit_whole(
     })
 }
 
-/// Sequential factor-by-factor orbit minimization for states certified separable by
-/// [`FactorSupport`].
-fn min_orbit_factored(
-    built: &List<Value>,
-    perms: &Permutations,
-    var_supports: &[FactorSupport],
-    budget: Budget<'_>,
-) -> R<Orbit> {
-    let n = built.len();
-    // Materialize non-interval lazy sets/functions once so each factor iterates over concrete
-    // values while keeping `built` untouched when no permutation improves on it.
-    let mut best: Vec<Value> = Vec::with_capacity(n);
-    for (i, v) in built.iter().enumerate() {
-        if var_supports[i] == FactorSupport::None {
-            best.push(v.clone());
-        } else {
-            best.push(materialize_for_permute(v, budget)?);
-        }
-    }
-    let mut changed = false;
-    let mut moved = vec![false; n];
-    let mut reached = vec![false; n];
-    let mut cmp_err: Option<(usize, Fault)> = None;
-    let mut temp: Vec<Value> = vec![Value::FALSE; n];
+/// The least image of a state so far, with what an [`Orbit`] tells about the images met
+struct Least {
+    best: Vec<Value>,
+    /// An image, whose variables not permuted are never read
+    temp: Vec<Value>,
+    changed: bool,
+    moved: Vec<bool>,
+    reached: Vec<bool>,
+    cmp_err: Option<(usize, Fault)>,
+}
 
-    for (fi, factor) in perms.factors.iter().enumerate() {
-        let active: Vec<usize> = (0..n)
-            .filter(|&i| match var_supports[i] {
-                FactorSupport::None => false,
-                FactorSupport::Single(fj) => fj == fi,
-                FactorSupport::Separable => true,
-                FactorSupport::Coupled => unreachable!("checked separable before factored orbit"),
-            })
-            .collect();
-        if active.is_empty() {
-            continue;
+impl Least {
+    /// Takes the images of the least one so far under `perms`, which may move the variables
+    /// `may_move`
+    fn under<'a>(
+        &mut self,
+        perms: impl Iterator<Item = Permutation<'a>>,
+        may_move: &[usize],
+        budget: Budget<'_>,
+    ) -> R<()> {
+        if may_move.is_empty() {
+            // each image is the state itself, with every variable permuted
+            self.reached.fill(true);
+            return Ok(());
         }
-        let base = best.clone();
-        for p in factor.iter() {
-            for &i in &active {
-                temp[i] = permute(&base[i], p, budget)?;
+        let own: Vec<Value> = may_move.iter().map(|&i| self.best[i].clone()).collect();
+        for p in perms {
+            for (&i, v) in may_move.iter().zip(&own) {
+                self.temp[i] = permute(v, p, budget)?;
             }
             let mut ord = Ordering::Equal;
+            // the variables an order may leave this image at, and the last of them
             let (mut leaving, mut last) = (0, 0);
-            for &i in &active {
-                let c = if temp[i].identical(&best[i]) {
+            for &i in may_move {
+                let c = if self.temp[i].identical(&self.best[i]) {
                     Ok(Ordering::Equal)
                 } else {
-                    value::cmp(&temp[i], &best[i], budget)
+                    value::cmp(&self.temp[i], &self.best[i], budget)
                 };
                 match c {
                     Ok(Ordering::Equal) => {}
                     Ok(o) => {
-                        moved[i] = true;
+                        self.moved[i] = true;
                         if o == Ordering::Greater {
                             (leaving, last) = (leaving + 1, i);
                         }
@@ -631,87 +542,43 @@ fn min_orbit_factored(
                         }
                     }
                     Err(f) => {
-                        moved[i] = true;
+                        self.moved[i] = true;
                         (leaving, last) = (leaving + 1, i);
-                        if cmp_err.is_none() {
-                            cmp_err = Some((i, f));
+                        if self.cmp_err.is_none() {
+                            self.cmp_err = Some((i, f));
                         }
                     }
                 }
             }
-            if !changed {
+            // an order that found a lesser image before this one permuted every variable for it
+            if !self.changed {
                 match leaving {
-                    0 => reached.fill(true),
-                    1 => reached[last] = true,
+                    0 => self.reached.fill(true),
+                    1 => self.reached[last] = true,
                     _ => {}
                 }
             }
-            if cmp_err.is_none() && ord == Ordering::Less {
-                for &i in &active {
-                    best[i] = temp[i].clone();
+            if self.cmp_err.is_none() && ord == Ordering::Less {
+                for &i in may_move {
+                    std::mem::swap(&mut self.best[i], &mut self.temp[i]);
                 }
-                changed = true;
+                self.changed = true;
             }
         }
+        Ok(())
     }
-
-    let moved_count = moved.iter().filter(|&&m| m).count();
-    if let Some((err_var, f)) = cmp_err {
-        if moved_count > 1 {
-            return Err(Fault::unsupported(format!(
-                "SYMMETRY on a state with multiple moving variables where variable #{err_var} \
-                 fails TLC's comparison, whose outcome depends on SANY's internal variable order"
-            )));
-        }
-        return Err(f);
-    }
-    if moved_count > 0 {
-        for (i, &is_moved) in moved.iter().enumerate() {
-            if !is_moved || value_orbit_safe(&best[i], perms.type_changing) {
-                continue;
-            }
-            match var_supports[i] {
-                FactorSupport::Single(fi) => {
-                    check_pairwise_comparable(&best[i], i, &perms.factors[fi], budget)?;
-                }
-                FactorSupport::Separable => {
-                    if perms.group.fits_whole() {
-                        check_pairwise_comparable(&built[i], i, perms.whole_table(), budget)?;
-                    } else {
-                        return Err(Fault::unsupported(format!(
-                            "SYMMETRY of {} permutations on heterogeneous variable #{i} across \
-                             multiple factors cannot verify pairwise comparability",
-                            perms.group.order()
-                        )));
-                    }
-                }
-                FactorSupport::None | FactorSupport::Coupled => {}
-            }
-        }
-    }
-    let state = if !changed {
-        built.clone()
-    } else {
-        List::try_from_slice(&best)
-            .ok_or_else(|| Fault::unsupported("state wider than the interpreter holds"))?
-    };
-    Ok(Orbit {
-        state,
-        changed,
-        moved,
-        reached,
-    })
 }
 
-fn check_pairwise_comparable(
-    val: &Value,
-    var_idx: usize,
-    table: &PermTable,
+/// Refuses variable `var`'s value `v` where TLC fails comparing two of its images under `perms`
+fn comparable_images<'a>(
+    v: &Value,
+    var: usize,
+    perms: impl Iterator<Item = Permutation<'a>>,
     budget: Budget<'_>,
 ) -> R<()> {
-    let mut distinct_imgs: Vec<Value> = vec![val.clone()];
-    for p in table.iter() {
-        let v = permute(val, p, budget)?;
+    let mut distinct_imgs: Vec<Value> = vec![v.clone()];
+    for p in perms {
+        let v = permute(v, p, budget)?;
         let mut seen = false;
         for u in &distinct_imgs {
             if v.identical(u) {
@@ -726,7 +593,7 @@ fn check_pairwise_comparable(
                 Ok(_) => {}
                 Err(_) => {
                     return Err(Fault::unsupported(format!(
-                        "SYMMETRY on a state whose permuted images of variable #{var_idx} fail \
+                        "SYMMETRY on a state whose permuted images of variable #{var} fail \
                          TLC's comparison under another variable or permutation order"
                     )));
                 }
@@ -737,52 +604,6 @@ fn check_pairwise_comparable(
         }
     }
     Ok(())
-}
-
-fn materialize_for_permute(v: &Value, budget: Budget<'_>) -> R<Value> {
-    if !v.has_model() {
-        return Ok(v.clone());
-    }
-    Ok(match v {
-        Value::Model(_) | Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
-        Value::Set(xs) => Value::set(
-            budget.try_collect(xs.iter().map(|x| materialize_for_permute(x, budget)))?,
-            budget,
-            false,
-        )?,
-        Value::Seq(xs, dom) => Value::Seq(
-            budget.items(
-                budget.try_collect(xs.iter().map(|x| materialize_for_permute(x, budget)))?,
-            )?,
-            *dom,
-        ),
-        Value::Rec(fs, form) => Value::Rec(
-            budget.items(budget.try_collect(
-                fs.iter()
-                    .map(|(n, x)| Ok((n.clone(), materialize_for_permute(x, budget)?))),
-            )?)?,
-            *form,
-        ),
-        Value::Fun(kv, dom) => Value::fun(
-            budget.try_collect(kv.iter().map(|(k, x)| {
-                Ok((
-                    materialize_for_permute(k, budget)?,
-                    materialize_for_permute(x, budget)?,
-                ))
-            }))?,
-            *dom,
-            budget,
-        )?,
-        Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            materialize_for_permute(&mat, budget)?
-        }
-        Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
-        Value::Lazy(_) => {
-            let xs = fingerprint::listed_members(v, budget)?;
-            materialize_for_permute(&Value::set_sorted(xs), budget)?
-        }
-    })
 }
 
 /// Validates that a `VIEW` + `SYMMETRY` orbit choice and lazy filter listing do not depend on
@@ -815,41 +636,6 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
-/// Fast path for an unlisted `Permutations(S)` with `|S| >= 9` so we report the exact group
-/// order (`9! = 362880`, etc.) without materializing hundreds of thousands of `Value::Fun`s.
-fn try_large_lazy_perms(set: &Value, op: &OpDef) -> Option<R<Vec<Vec<(Atom, Atom)>>>> {
-    let Value::Lazy(l) = set else {
-        return None;
-    };
-    let Lazy::Perms(Value::Set(base)) = &**l else {
-        return None;
-    };
-    if base.len() < 9 {
-        return None;
-    }
-    if op.written_operands.is_none() {
-        return Some(Err(Fault::unsupported(
-            "a SYMMETRY whose definition is not an operator application, such as a LET",
-        )));
-    }
-    let mut atoms = Vec::with_capacity(base.len());
-    for elem in base.iter() {
-        match elem {
-            Value::Model(a) => atoms.push(a.clone()),
-            _ => {
-                return Some(Err(Fault::unsupported(
-                    "a SYMMETRY that permutes values other than model values",
-                )));
-            }
-        }
-    }
-    let gens = atoms
-        .windows(2)
-        .map(|w| vec![(w[0].clone(), w[1].clone()), (w[1].clone(), w[0].clone())])
-        .collect();
-    Some(Ok(gens))
-}
-
 /// The functions a SYMMETRY lists. TLC checks Java classes before it compares the set's size with
 /// its written operands (`Tool.getSymmetryPerms`) and stops where one is wrong, so a set it would
 /// go on to ignore is refused too. It takes only a set enumeration of `FcnRcdValue`s, never a lazy
@@ -875,69 +661,141 @@ fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
 /// may be permutations other than the identity. That is one of no more members than `op` is
 /// written with operands, so a set whose members are listed one by one never reduces
 pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Permutations> {
-    let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
-    let raw_gens = if let Some(res) = try_large_lazy_perms(&set, op) {
-        res?
-    } else {
-        let members = symmetry_members(m, &set)?;
-        match op.written_operands {
-            // TLC crashes casting such a body to an operator application (exit 255)
-            None => {
-                return Err(Fault::unsupported(
-                    "a SYMMETRY whose definition is not an operator application, such as a LET",
-                ));
-            }
-            Some(operands) if operands > 0 && members.len() <= operands => {
-                return Ok(Permutations::default());
-            }
-            // with no operand to set the set aside by, TLC crashes sizing the group (exit 255)
-            Some(_) if members.len() < 2 => {
-                return Err(Fault::unsupported(
-                    "a SYMMETRY of fewer than two functions written without operands, such as {}",
-                ));
-            }
-            Some(_) => {}
-        }
-        let mut out = Vec::with_capacity(members.len());
-        for p in members.iter() {
-            let mut pairs = Vec::new();
-            let mut domain: HashSet<Atom> = HashSet::new();
-            let mut image: HashSet<Atom> = HashSet::new();
-            let graph = p
-                .graph(m.budget())?
-                .expect("a SYMMETRY member is a function");
-            for (k, v) in graph.iter() {
-                match (k, v) {
-                    (Value::Model(a), Value::Model(b)) => {
-                        domain.insert(a.clone());
-                        image.insert(b.clone());
-                        pairs.push((a.clone(), b.clone()));
-                    }
-                    _ => {
-                        return Err(Fault::unsupported(
-                            "a SYMMETRY that permutes values other than model values",
-                        ));
-                    }
+    let members = match too_many_to_list(m, &op.body)? {
+        Some(generators) => generators,
+        None => {
+            let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
+            let members = symmetry_members(m, &set)?;
+            match op.written_operands {
+                // TLC crashes casting such a body to an operator application (exit 255)
+                None => {
+                    return Err(Fault::unsupported(
+                        "a SYMMETRY whose definition is not an operator application, such as a \
+                         LET",
+                    ));
                 }
+                Some(operands) if operands > 0 && members.len() <= operands => {
+                    return Ok(Permutations::default());
+                }
+                // with no operand to set the set aside by, TLC crashes sizing the group (exit
+                // 255)
+                Some(_) if members.len() < 2 => {
+                    return Err(Fault::unsupported(
+                        "a SYMMETRY of fewer than two functions written without operands, such \
+                         as {}",
+                    ));
+                }
+                Some(_) => {}
             }
-            // TLC takes a member that merges or leaves its domain as given, and then finds
-            // orbits that are not ones, so only a bijection of the domain onto itself is taken
-            if image.len() != domain.len() || !image.iter().all(|b| domain.contains(b)) {
-                return Err(Fault::unsupported(format!(
-                    "a SYMMETRY member, {p}, that is not a permutation of its domain"
-                )));
-            }
-            out.push(pairs);
+            let moves = members.iter().map(|p| moves(m, p));
+            moves.collect::<R<Vec<_>>>()?
         }
-        out
     };
-    let group = SymmetryGroup::from_generators(raw_gens, Atom::rank, || m.past_deadline())
-        .map_err(|e| Fault::unsupported(e.to_string()))?;
-    Ok(Permutations::from_group(group))
+    let closed = SymmetryGroup::generated(members, Atom::rank, || m.past_deadline());
+    let group = closed.map_err(|e| Fault::unsupported(e.to_string()))?;
+    Ok(Permutations::new(group))
+}
+
+/// The atoms of a member's domain, with their images
+type Moves = Vec<(Atom, Atom)>;
+
+/// The moves of `p`, a function the SYMMETRY lists
+fn moves(m: &Machine<'_>, p: &Value) -> R<Moves> {
+    let graph = p
+        .graph(m.budget())?
+        .expect("a SYMMETRY member is a function");
+    let mut pairs = Vec::with_capacity(graph.len());
+    for (k, v) in graph.iter() {
+        let (Value::Model(a), Value::Model(b)) = (k, v) else {
+            return Err(Fault::unsupported(
+                "a SYMMETRY that permutes values other than model values",
+            ));
+        };
+        pairs.push((a.clone(), b.clone()));
+    }
+    // TLC takes a member that merges or leaves its domain as given, and then finds
+    // orbits that are not ones, so only a bijection of the domain onto itself is taken
+    if !is_permutation(&pairs) {
+        return Err(Fault::unsupported(format!(
+            "a SYMMETRY member, {p}, that is not a permutation of its domain"
+        )));
+    }
+    Ok(pairs)
+}
+
+/// The most members of a set whose permutations [`MAX_GROUP`] allows
+const MAX_PERMUTED: usize = 8;
+
+/// Members that generate the group of a SYMMETRY body `e` that is a union with the permutations
+/// of a set past [`MAX_PERMUTED`] among its parts, or none for any other body. No engine checks
+/// under such a group, and its order comes from a swap of each two neighbours instead of every
+/// permutation the set has
+fn too_many_to_list<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Option<Vec<Moves>>> {
+    let mut parts = Vec::new();
+    union_parts(m, e, &mut parts);
+    let uses = OnceCell::new();
+    let mut permuted = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let ExprKind::Builtin(BuiltinId::Permutations, args) = &part.kind else {
+            permuted.push(None);
+            continue;
+        };
+        let uses = uses.get_or_init(|| Analysis::after_startup(m.prog));
+        // what is evaluated here is evaluated again if the union is small enough to list
+        let set = match args.as_slice() {
+            [set] if uses.expr(set).is_pure() => m.eval(set, &None, &Ctx::CONSTANT).ok(),
+            _ => None,
+        };
+        let members = set.and_then(|s| s.members(m.budget()).ok());
+        let atoms = members.and_then(|xs| {
+            let atom = |x: &Value| match x {
+                Value::Model(a) => Some(a.clone()),
+                _ => None,
+            };
+            xs.iter().map(atom).collect::<Option<Vec<Atom>>>()
+        });
+        permuted.push(atoms);
+    }
+    if !permuted.iter().flatten().any(|s| s.len() > MAX_PERMUTED) {
+        return Ok(None);
+    }
+    let mut generators = Vec::new();
+    for (part, permuted) in parts.into_iter().zip(permuted) {
+        if let Some(atoms) = permuted {
+            let swap =
+                |w: &[Atom]| vec![(w[0].clone(), w[1].clone()), (w[1].clone(), w[0].clone())];
+            generators.extend(atoms.windows(2).map(swap));
+            continue;
+        }
+        let set = m.eval(part, &None, &Ctx::CONSTANT)?;
+        for p in symmetry_members(m, &set)?.iter() {
+            generators.push(moves(m, p)?);
+        }
+    }
+    Ok(Some(generators))
+}
+
+/// The expressions `e` is the union of, through the definitions it names
+fn union_parts<'a>(m: &Machine<'a>, e: &'a Expr, parts: &mut Vec<&'a Expr>) {
+    match &e.kind {
+        ExprKind::Builtin(BuiltinId::Union, sides) => {
+            sides.iter().for_each(|x| union_parts(m, x, parts));
+        }
+        ExprKind::Call(op, args) if args.is_empty() => {
+            let op = &m.prog.hir.ops[*op];
+            match op.recursive {
+                true => parts.push(e),
+                false => union_parts(m, &op.body, parts),
+            }
+        }
+        ExprKind::Label(x) => union_parts(m, x, parts),
+        _ => parts.push(e),
+    }
 }
 
 /// `v` with each model value replaced as `p` maps it
-fn permute(v: &Value, p: TablePerm<'_>, budget: Budget<'_>) -> R<Value> {
+fn permute(v: &Value, p: Permutation<'_>, budget: Budget<'_>) -> R<Value> {
+    // a part without a model value is its own image, however large
     if !v.has_model() {
         return Ok(v.clone());
     }
@@ -949,6 +807,7 @@ fn permute(v: &Value, p: TablePerm<'_>, budget: Budget<'_>) -> R<Value> {
             budget,
             false,
         )?,
+        // a permutation keeps the form a function's domain was built in, as TLC's does
         Value::Seq(xs, dom) => Value::Seq(
             budget.items(budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?)?,
             *dom,
@@ -974,7 +833,9 @@ fn permute(v: &Value, p: TablePerm<'_>, budget: Budget<'_>) -> R<Value> {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             permute(&mat, p, budget)?
         }
+        // an interval holds no model value, and a state keeps it as written
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
+        // TLC permutes the set enumeration it lists any other set to
         Value::Lazy(_) => {
             let xs = fingerprint::listed_members(v, budget)?;
             permute(&Value::set_sorted(xs), p, budget)?
@@ -987,8 +848,7 @@ mod tests {
     use super::*;
 
     fn group_from(gens: Vec<Vec<(Atom, Atom)>>) -> Permutations {
-        let g = SymmetryGroup::from_generators(gens, Atom::rank, || false).unwrap();
-        Permutations::from_group(g)
+        Permutations::new(SymmetryGroup::generated(gens, Atom::rank, || false).unwrap())
     }
 
     #[test]
@@ -996,7 +856,7 @@ mod tests {
         let i = crate::value::Interner::default();
         let (a, b) = (i.atom("a"), i.atom("b"));
         let perms = group_from(vec![vec![(a.clone(), b.clone()), (b.clone(), a.clone())]]);
-        let p = perms.whole_table().iter().next().unwrap();
+        let p = perms.whole().unwrap().next().unwrap();
         let budget = Budget::TLC32_TEST;
         let s = Value::seq(vec![Value::Model(a.clone()), Value::Int(1)], budget).unwrap();
         let q = permute(&s, p, budget).unwrap();
@@ -1021,15 +881,13 @@ mod tests {
         let atoms = ["fixed", "a", "between", "b", "last"].map(|n| i.atom(n));
         let [fixed, a, between, b, last] = atoms.each_ref();
         let whole = group_from(vec![vec![(a.clone(), b.clone()), (b.clone(), a.clone())]]);
-        let p = whole.whole_table().iter().next().unwrap();
+        let p = whole.whole().unwrap().next().unwrap();
         for unmoved in [fixed, between, last] {
             assert_eq!(p.image(unmoved), None);
         }
         assert_eq!(p.image(a), Some(&Value::Model(b.clone())));
-        assert_eq!(
-            whole.group().whole_moves().unwrap(),
-            vec![vec![(a.clone(), b.clone()), (b.clone(), a.clone())]]
-        );
+        let moves: Vec<_> = whole.group().factors()[0].moves().collect();
+        assert_eq!(moves, [[(a, b), (b, a)]]);
 
         let budget = Budget::TLC32_TEST;
         let set = |xs: &[&Atom]| {
@@ -1069,7 +927,7 @@ mod tests {
             perm(&p3, &p1, &p2),
             perm(&p3, &p2, &p1),
         ]);
-        assert_eq!(perms.whole_non_identity_len(), Some(5));
+        assert_eq!(perms.whole().unwrap().count(), 5);
 
         let fun3 = |v1: Value, v2: Value, v3: Value| -> List<Value> {
             let f = Value::fun(
@@ -1210,53 +1068,181 @@ mod tests {
         );
     }
 
-    #[test]
-    fn factored_and_whole_orbit_agree_on_separable_interleaved_states() {
-        // Interleaved intern order: a1 < b1 < a2 < b2 < a3 < b3
-        let i = crate::value::Interner::default();
-        let (a1, b1, a2, b2, a3, b3) = (
-            i.atom("a1"),
-            i.atom("b1"),
-            i.atom("a2"),
-            i.atom("b2"),
-            i.atom("a3"),
-            i.atom("b3"),
-        );
-        let swap = |x: &Atom, y: &Atom| vec![(x.clone(), y.clone()), (y.clone(), x.clone())];
-        let perms = group_from(vec![
-            swap(&a1, &a2),
-            swap(&a2, &a3),
-            swap(&b1, &b2),
-            swap(&b2, &b3),
-        ]);
-        assert!(perms.group().is_factored());
-        assert_eq!(perms.whole_non_identity_len(), Some(35));
+    /// The interleaved atoms of two factors of three, which no name order keeps apart
+    fn two_threes(i: &crate::value::Interner) -> ([Atom; 6], Permutations) {
+        let atoms = ["a1", "b1", "a2", "b2", "a3", "b3"].map(|n| i.atom(n));
+        let swap = |x: usize, y: usize| {
+            let (x, y) = (&atoms[x], &atoms[y]);
+            vec![(x.clone(), y.clone()), (y.clone(), x.clone())]
+        };
+        let perms = group_from(vec![swap(0, 2), swap(2, 4), swap(1, 3), swap(3, 5)]);
+        assert_eq!(perms.group().factors().len(), 2);
+        assert_eq!(perms.whole().unwrap().count(), 35);
+        (atoms, perms)
+    }
 
+    /// The form of a value, so the members of one set compare
+    enum Form {
+        Atom,
+        Number,
+        Set(Box<Form>),
+        Seq(Vec<Form>),
+        Fun(Box<Form>, Box<Form>),
+    }
+
+    struct Values<'a> {
+        seed: u64,
+        atoms: &'a [Atom],
+        budget: Budget<'a>,
+    }
+
+    impl Values<'_> {
+        fn below(&mut self, n: usize) -> usize {
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            (self.seed >> 16) as usize % n
+        }
+
+        fn form(&mut self, depth: usize) -> Form {
+            match self.below(if depth == 0 { 2 } else { 6 }) {
+                0 => Form::Atom,
+                1 => Form::Number,
+                2 | 3 => Form::Set(self.form(depth - 1).into()),
+                4 => {
+                    let parts = 1 + self.below(3);
+                    Form::Seq((0..parts).map(|_| self.form(depth - 1)).collect())
+                }
+                _ => Form::Fun(self.form(depth - 1).into(), self.form(depth - 1).into()),
+            }
+        }
+
+        fn value(&mut self, form: &Form) -> Value {
+            let count = self.below(5);
+            match form {
+                Form::Atom => {
+                    let i = self.below(self.atoms.len());
+                    Value::Model(self.atoms[i].clone())
+                }
+                Form::Number => Value::Int(self.below(3) as i64),
+                Form::Set(of) => {
+                    let members = (0..count).map(|_| self.value(of)).collect();
+                    Value::set(members, self.budget, false).unwrap()
+                }
+                Form::Seq(parts) => {
+                    let parts = parts.iter().map(|f| self.value(f)).collect();
+                    Value::seq(parts, self.budget).unwrap()
+                }
+                Form::Fun(key, value) => {
+                    let keys = (0..count).map(|_| self.value(key)).collect();
+                    let keys = Value::set(keys, self.budget, false).unwrap();
+                    let keys = keys.members(self.budget).unwrap();
+                    let graph = keys
+                        .iter()
+                        .map(|k| (k.clone(), self.value(value)))
+                        .collect();
+                    Value::fun(graph, crate::value::Dom::Listed, self.budget).unwrap()
+                }
+            }
+        }
+    }
+
+    /// Every state whose support is separable has the least image of the whole group factor by
+    /// factor, and what an orbit tells beside it. The states hold sets, tuples and functions of
+    /// both factors' atoms, of a fixed one and of numbers, nested two deep
+    #[test]
+    fn a_separable_state_has_one_least_image_either_way() {
+        let i = crate::value::Interner::default();
+        let (atoms, perms) = two_threes(&i);
+        let mut held = atoms.to_vec();
+        held.push(i.atom("fixed"));
         let budget = Budget::TLC32_TEST;
-        // Set of single-factor atoms + sequence of cross-factor pairs
-        let s = Value::set(
-            vec![Value::Model(a3.clone()), Value::Model(b2.clone())],
+        let mut values = Values {
+            seed: 0x9e37_79b9_7f4a_7c15,
+            atoms: &held,
             budget,
-            false,
-        )
-        .unwrap();
-        let seq = Value::seq(
-            vec![
-                Value::seq(
-                    vec![Value::Model(a2.clone()), Value::Model(b3.clone())],
-                    budget,
-                )
-                .unwrap(),
-                Value::seq(vec![Value::Model(a1), Value::Model(b1)], budget).unwrap(),
-            ],
-            budget,
-        )
-        .unwrap();
-        let state = List::try_from_slice(&[s, seq]).unwrap();
-        let whole = min_orbit_whole(&state, &perms, budget).unwrap();
-        let factored = min_orbit(&state, &perms, false, budget).unwrap();
-        assert_eq!(factored.state, whole.state);
-        assert_eq!(factored.changed, whole.changed);
-        assert_eq!(factored.moved, whole.moved);
+        };
+        let (mut apart, mut of_both, mut coupled, mut differ) = (0, 0, 0, 0);
+        for _ in 0..6000 {
+            let vars = 1 + values.below(2);
+            let state: Vec<Value> = (0..vars)
+                .map(|_| {
+                    let form = values.form(3);
+                    values.value(&form)
+                })
+                .collect();
+            let supports: Vec<_> = state
+                .iter()
+                .map(|v| perms.support(v, budget).unwrap())
+                .collect();
+            let support = FactorSupport::product(supports.iter().copied());
+            let state = List::try_from_slice(&state).unwrap();
+            let whole = least(&state, &perms, &Walk::Whole, budget);
+            let parts = least(&state, &perms, &Walk::Factors(supports), budget);
+            let (Ok(whole), Ok(parts)) = (&whole, &parts) else {
+                // values of several kinds under moved keys: a failure of the whole group's
+                // comparisons is one of the factors' too
+                assert!(whole.is_ok() || parts.is_err(), "{state:?}");
+                continue;
+            };
+            if !support.is_separable() {
+                coupled += 1;
+                differ += usize::from(parts.state != whole.state);
+                continue;
+            }
+            apart += 1;
+            of_both += usize::from(support == FactorSupport::Separable);
+            assert_eq!(parts.state, whole.state, "{state:?}");
+            assert_eq!(parts.changed, whole.changed, "{state:?}");
+            assert_eq!(parts.moved, whole.moved, "{state:?}");
+        }
+        assert!(apart > 3000 && of_both > 500, "{apart} {of_both}");
+        // the condition is needed: some coupled states have another result factor by factor
+        assert!(coupled > 200 && differ > 0, "{coupled} {differ}");
+    }
+
+    /// One relation between two sets under two names: factor by factor it would have two keys,
+    /// so it is taken through the whole group, and refused with the order of one not listed
+    #[test]
+    fn a_relation_between_factors_takes_the_whole_group() {
+        let i = crate::value::Interner::default();
+        let (atoms, perms) = two_threes(&i);
+        let budget = Budget::TLC32_TEST;
+        let relation = |pairs: [(usize, usize); 3]| {
+            let pair = |(a, b): (usize, usize)| {
+                let parts = [a, b].map(|k| Value::Model(atoms[k].clone()));
+                Value::seq(parts.to_vec(), budget).unwrap()
+            };
+            let set = Value::set(pairs.map(pair).to_vec(), budget, false).unwrap();
+            List::try_from_slice(&[set]).unwrap()
+        };
+        // {<<a1, b1>>, <<a1, b2>>, <<a2, b3>>} and {<<a1, b2>>, <<a1, b3>>, <<a2, b1>>}
+        let one = relation([(0, 1), (0, 3), (2, 5)]);
+        let other = relation([(0, 3), (0, 5), (2, 1)]);
+        let orbit = |s| min_orbit(s, &perms, false, budget).unwrap().state;
+        assert_eq!(orbit(&one), orbit(&other));
+        let parts = |s: &List<Value>| {
+            let walk = Walk::Factors(vec![FactorSupport::Coupled]);
+            least(s, &perms, &walk, budget).unwrap().state
+        };
+        assert_ne!(parts(&one), parts(&other));
+
+        // beside enough other sets the group is past the limit
+        let mut gens: Vec<Moves> = Vec::new();
+        for pair in atoms.chunks(2) {
+            let (a, b) = (pair[0].clone(), pair[1].clone());
+            gens.push(vec![(a.clone(), b.clone()), (b, a)]);
+        }
+        for n in 0..61 {
+            let (a, b) = (i.atom(&format!("x{n}")), i.atom(&format!("y{n}")));
+            gens.push(vec![(a.clone(), b.clone()), (b, a)]);
+        }
+        let many = group_from(gens);
+        let refused = min_orbit(&one, &many, false, budget);
+        assert!(
+            matches!(&refused, Err(Fault::Unsupported(why))
+                if why.contains("group has 18446744073709551616 permutations")),
+            "{refused:?}"
+        );
     }
 }

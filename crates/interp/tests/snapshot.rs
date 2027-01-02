@@ -769,7 +769,7 @@ Stays == <>(x \in S)"#;
             .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
             .unwrap();
         assert!(input.plan.symmetry.is_some());
-        assert_eq!(input.symmetry.whole_non_identity_len(), Some(1));
+        assert_eq!(input.symmetry.order().as_usize(), Some(2));
         let model = |s| {
             input
                 .startup
@@ -777,10 +777,9 @@ Stays == <>(x \in S)"#;
                 .model(input.startup.tree.names().get(s).unwrap())
                 .unwrap()
         };
-        assert_eq!(
-            input.symmetry.whole_moves().unwrap(),
-            vec![vec![(model("a"), model("b")), (model("b"), model("a"))]]
-        );
+        let moves: Vec<_> = input.symmetry.factors()[0].moves().collect();
+        let (a, b) = (model("a"), model("b"));
+        assert_eq!(moves, [[(&a, &b), (&b, &a)]]);
         assert_eq!(input.under_symmetry.unwrap().tableau, ["Stays"]);
         let plan = input.temporal.as_ref().unwrap();
         assert_eq!(plan.schedule.tableau_props, ["Stays"]);

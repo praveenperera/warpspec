@@ -194,9 +194,9 @@ pub(crate) fn state_key<'p>(
         });
     }
     let built = rebuilt.unwrap_or_else(|| t.to_list());
-    let exact_reach = !raised.is_empty() || !unbuilt.is_empty();
+    let reach_matters = !raised.is_empty() || !unbuilt.is_empty();
     let orbit =
-        min_orbit(&built, perms, exact_reach, budget).map_err(|f| m.orbit_fault(f, &built))?;
+        min_orbit(&built, perms, reach_matters, budget).map_err(|f| m.orbit_fault(f, &built))?;
     if !raised.is_empty() {
         let reached = raised.into_iter().find(|(i, _)| orbit.reached[*i]);
         return Err(reached.map_or_else(

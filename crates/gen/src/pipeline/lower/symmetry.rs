@@ -10,7 +10,9 @@
 //!
 //! A small closed group without a VIEW can instead use the least packed word vector.
 //! Other members run as one loop over a table of where each sends each model value, so the
-//! code does not grow with the group. An image is built in the canonical form of its register:
+//! code does not grow with the group. Where the layout relates no two of the group's factors
+//! ([`Group::canon_mode`]), the loop runs over each factor's members in turn, each from the
+//! least image the last factor left, which is the least image under the whole group. An image is built in the canonical form of its register:
 //! a mask is remapped, a function is keyed by the images of its keys, a set held as its members
 //! is sorted again, and every slot past a length or count stays zero. A handle's image and
 //! order come from the interned-value arena, so a module without one calls no arena function
@@ -32,7 +34,7 @@ use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::words_ty;
-use crate::pipeline::symmetry::{CanonMode, Group};
+use crate::pipeline::symmetry::{CanonMode, Group, ImageTable};
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The function that gives a state's least image
@@ -42,15 +44,18 @@ pub(super) const CANON: &str = "canon";
 /// listed universe's own starts with
 const IMAGES: &str = "SYMMETRY_IMAGES";
 
-/// The inverse of [`IMAGES`]: which model value member `k` maps to position `j`
+/// The inverse of [`IMAGES`]: which model value each member maps to a position
 const INV_IMAGES: &str = "SYMMETRY_INV_IMAGES";
 
-/// Cumulative member offsets for each factor in factored canonicalization
-const FACTOR_AT: &str = "SYM_FACTOR_AT";
+/// What the name of the slots of a table ends with ([`ImageTable::slots`])
+const SLOTS: &str = "SLOTS";
+
+/// The number of the first member of each factor
+const FACTORS: &str = "SYMMETRY_FACTORS";
 
 /// Declines a layout that holds a value and not each of its images under `group`, since an
-/// image outside its layout would be stored as another value, and resolves the [`CanonMode`]
-/// (declining coupled groups that exceed `MAX_GROUP` with their exact order).
+/// image outside its layout would be stored as another value, and gives the permutations
+/// [`canon`] walks over states of it
 pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<CanonMode> {
     for v in &layout.schema.vars {
         if !closed(&v.repr, group, tree)? {
@@ -242,12 +247,7 @@ fn full_symmetric_fun_leaves(
         return None;
     };
     let moved_atoms = group.atoms();
-    if moved_atoms.len() < 2 || moved_atoms.len() > 12 {
-        return None;
-    }
-    let whole_len = group.whole_len()?;
-    let factorial = (1..=moved_atoms.len() as u64).try_fold(1u64, u64::checked_mul)?;
-    if factorial != whole_len as u64 + 1 {
+    if !(2..=12).contains(&moved_atoms.len()) || !group.is_symmetric() {
         return None;
     }
     let mut leaves = Vec::with_capacity(moved_atoms.len());
@@ -282,18 +282,51 @@ fn is_fixed_model_fun(l: &Lowering<'_>, group: &Group, var: usize) -> bool {
     !holds_model(elem, l.u) && group.atoms().iter().all(|a| keys.contains(a))
 }
 
-/// Builds the inverse of `table` (`models` entries per member)
-fn invert_table(table: &[u32], models: usize) -> Vec<u32> {
-    let mut inv = vec![0u32; table.len()];
-    if models == 0 {
-        return inv;
+/// A table of where each member sends the values of a universe, as the module holds it
+struct Lookup {
+    images: ConstRef,
+    stride: u64,
+    slots: Option<ConstRef>,
+    universe: u64,
+}
+
+impl Lookup {
+    fn add(out: &mut ModuleBuilder, name: &str, table: &ImageTable, universe: usize) -> LR<Self> {
+        let slots = match &table.slots {
+            Some(slots) => Some(out.add_u32_table(&format!("{name}_{SLOTS}"), slots)?),
+            None => None,
+        };
+        Ok(Self {
+            images: out.add_u32_table(name, &table.images)?,
+            stride: table.stride as u64,
+            slots,
+            universe: universe as u64,
+        })
     }
-    for (row, inv_row) in table.chunks_exact(models).zip(inv.chunks_exact_mut(models)) {
-        for (from, &to) in row.iter().enumerate() {
-            inv_row[to as usize] = from as u32;
-        }
+
+    /// The position member `m` sends the value at position `at` to, a `u32`
+    fn image(&self, b: &mut BlockBuilder<'_, '_>, m: &Member, at: V) -> BuildResult<V> {
+        let row = m.number.clone().wrapping_mul(u64v(self.stride))?;
+        let Some(slots) = &self.slots else {
+            return self.images.val().index(row.wrapping_add(at)?);
+        };
+        let at = b.share("at", at)?;
+        let slot = m.factor.clone().wrapping_mul(u64v(self.universe))?;
+        let slot = slots.val().index(slot.wrapping_add(at.clone())?)?;
+        let by = self
+            .images
+            .val()
+            .index(row.wrapping_add(slot.cast(Int::U64)?)?)?;
+        at.cast(Int::U32)?.wrapping_add(by)
     }
-    inv
+}
+
+/// One of the permutations [`canon`] walks
+struct Member {
+    /// Its number, which starts its row of each table
+    number: V,
+    /// The factor it is of, 0 where the whole group is walked
+    factor: V,
 }
 
 /// Emits [`CANON`], which every function that keys a state calls. Where no variable can hold a
@@ -302,54 +335,52 @@ pub(super) fn canon(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     group: &Group,
-    mode: CanonMode,
+    mode: &CanonMode,
     words: u64,
 ) -> LR<()> {
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
-    if mode == CanonMode::Factored
+    if matches!(mode, CanonMode::Factored { .. })
         && moving.iter().any(|&i| holds_handle(&l.var_reps[i], l.u))
     {
-        return bug("factored SYMMETRY lowering reached an interned handle variable");
+        return bug("a handle, which may relate any two factors, in a state taken by factors");
     }
-    if group.fits_whole() {
-        if let Some(leaves) = full_symmetric_fun_leaves(l, group, &moving) {
-            return carry(|_| {
-                out.func(CANON, words_ty(words), false, |f| {
-                    let s = f.param("s", words_ty(words), Pass::Ref)?;
-                    let mut b = f.body();
-                    if leaves.len() < 2 {
-                        return b.ret(s.get());
+    if let Some(leaves) = full_symmetric_fun_leaves(l, group, &moving) {
+        return carry(|_| {
+            out.func(CANON, words_ty(words), false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Ref)?;
+                let mut b = f.body();
+                if leaves.len() < 2 {
+                    return b.ret(s.get());
+                }
+                let mut vals = Vec::with_capacity(leaves.len());
+                for (i, &leaf) in leaves.iter().enumerate() {
+                    let v = read_leaf(s.get(), leaf)?;
+                    vals.push(b.let_val(&format!("slot{i}"), v)?);
+                }
+                // branchless insertion sorting network over the packed leaf codes
+                for i in 1..vals.len() {
+                    for j in (0..i).rev() {
+                        let a = b.let_val("a", vals[j].get())?;
+                        let c = vals[j + 1].get();
+                        let ordered = b.share("ord", a.get().le(c.clone())?)?;
+                        let lo = V::select(ordered.clone(), a.get(), c.clone())?;
+                        let hi = V::select(ordered, c, a.get())?;
+                        b.assign_local(&vals[j], lo)?;
+                        b.assign_local(&vals[j + 1], hi)?;
                     }
-                    let mut vals = Vec::with_capacity(leaves.len());
-                    for (i, &leaf) in leaves.iter().enumerate() {
-                        let v = read_leaf(s.get(), leaf)?;
-                        vals.push(b.let_val(&format!("slot{i}"), v)?);
-                    }
-                    // branchless insertion sorting network over the packed leaf codes
-                    for i in 1..vals.len() {
-                        for j in (0..i).rev() {
-                            let a = b.let_val("a", vals[j].get())?;
-                            let c = vals[j + 1].get();
-                            let ordered = b.share("ord", a.get().le(c.clone())?)?;
-                            let lo = V::select(ordered.clone(), a.get(), c.clone())?;
-                            let hi = V::select(ordered, c, a.get())?;
-                            b.assign_local(&vals[j], lo)?;
-                            b.assign_local(&vals[j + 1], hi)?;
-                        }
-                    }
-                    let t = b.let_val("t", s.get())?;
-                    for (&leaf, val) in leaves.iter().zip(&vals) {
-                        write_leaf(&mut b, t.place(), leaf, val.get())?;
-                    }
-                    b.ret(t.get())
-                })
-            });
-        }
-        if let Some(result) = packed::emit(out, l, group, &moving, words) {
-            return Ok(result?);
-        }
+                }
+                let t = b.let_val("t", s.get())?;
+                for (&leaf, val) in leaves.iter().zip(&vals) {
+                    write_leaf(&mut b, t.place(), leaf, val.get())?;
+                }
+                b.ret(t.get())
+            })
+        });
+    }
+    if let Some(result) = packed::emit(out, l, group, &moving, words) {
+        return Ok(result?);
     }
     let images = if moving.is_empty() {
         None
@@ -365,10 +396,10 @@ pub(super) fn canon(
                 Positions::Keys(c) => l.u.keys(Keys::Compound(c)),
             };
             let name = format!("{IMAGES}_{}", positions.len());
-            let table = group.table_for(mode, values, l.tree)?;
-            if let Positions::Keys(_) = id {
+            let table = group.table(mode, values, l.tree)?;
+            if let (Positions::Keys(_), None) = (id, &table.slots) {
                 let mut seen = vec![false; values.len()];
-                for row in table.chunks_exact(values.len()) {
+                for row in table.images.chunks_exact(values.len()) {
                     seen.fill(false);
                     for &j in row {
                         if std::mem::replace(&mut seen[j as usize], true) {
@@ -377,7 +408,7 @@ pub(super) fn canon(
                     }
                 }
             }
-            positions.push((id, out.add_u32_table(&name, &table)?));
+            positions.push((id, Lookup::add(out, &name, &table, values.len())?));
         }
         let models = l.u.values(Kind::Model);
         // a symbol's rank is its model value's, or follows every one of them for a string
@@ -385,26 +416,26 @@ pub(super) fn canon(
             [] => models,
             symbols => symbols,
         };
-        let table = group.table_for(mode, atoms, l.tree)?;
-        let inv_table = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
-            let inv = invert_table(&group.table_for(mode, models, l.tree)?, models.len());
-            Some(out.add_u32_table(INV_IMAGES, &inv)?)
+        let table = group.table(mode, atoms, l.tree)?;
+        let inverse = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
+            let inverse = group.inverse(&group.table(mode, models, l.tree)?);
+            Some(Lookup::add(out, INV_IMAGES, &inverse, models.len())?)
         } else {
             None
         };
-        let factor_at = match mode {
-            CanonMode::Whole => None,
-            CanonMode::Factored => Some(out.add_u32_table(FACTOR_AT, group.factor_at())?),
-        };
         Some(Images {
             l,
-            table: out.add_u32_table(IMAGES, &table)?,
-            inv_table,
-            factor_at,
+            table: Lookup::add(out, IMAGES, &table, atoms.len())?,
+            inverse,
             models: models.len() as u64,
-            atoms: atoms.len() as u64,
             positions,
         })
+    };
+    let factors = match mode {
+        CanonMode::Factored { mover } if images.is_some() => {
+            Some((mover, out.add_u32_table(FACTORS, &group.factor_bounds())?))
+        }
+        CanonMode::Factored { .. } | CanonMode::Whole => None,
     };
     carry(|held| {
         out.func(CANON, words_ty(words), false, |f| {
@@ -422,37 +453,34 @@ pub(super) fn canon(
                     var: i,
                     rep: &l.var_reps[i],
                     fixed_model_fun: is_fixed_model_fun(l, group, i),
+                    factor: factors.as_ref().and_then(|(mover, _)| mover[i]),
                     own,
                     least,
                 });
             }
-            match mode {
-                CanonMode::Whole => {
-                    let members = group.whole_len().unwrap_or(0) as u64;
-                    b.for_range_val("member", u64v(0), u64v(members), |b, k| {
-                        held.hold(images.keep_least(b, &vars, k))
+            match &factors {
+                None => {
+                    let members = group.whole_len().unwrap_or(0);
+                    b.for_range_val("member", u64v(0), u64v(members as u64), |b, k| {
+                        let m = Member {
+                            number: k,
+                            factor: u64v(0),
+                        };
+                        held.hold(images.keep_least(b, &vars, &m))
                     })?;
                 }
-                CanonMode::Factored => {
-                    let factor_at = images
-                        .factor_at
-                        .as_ref()
-                        .expect("factor boundaries emitted for Factored mode");
-                    let factors = group.factor_count() as u64;
-                    b.for_range_val("factor", u64v(0), u64v(factors), |b, fi| {
-                        let start = b.share(
-                            "start",
-                            factor_at.val().index(fi.clone())?.cast(Int::U64)?,
-                        )?;
-                        let end = b.share(
-                            "end",
-                            factor_at
-                                .val()
-                                .index(fi.wrapping_add(u64v(1))?)?
-                                .cast(Int::U64)?,
-                        )?;
-                        b.for_range_val("member", start, end, |b, k| {
-                            held.hold(images.keep_least(b, &vars, k))
+                Some((_, bounds)) => {
+                    let count = group.factor_bounds().len() as u64 - 1;
+                    b.for_range_val("factor", u64v(0), u64v(count), |b, f| {
+                        let bound = |f: V| bounds.val().index(f)?.cast(Int::U64);
+                        let first = b.share("first", bound(f.clone())?)?;
+                        let end = b.share("end", bound(f.clone().wrapping_add(u64v(1))?)?)?;
+                        b.for_range_val("member", first, end, |b, k| {
+                            let m = Member {
+                                number: k,
+                                factor: f.clone(),
+                            };
+                            held.hold(images.keep_least(b, &vars, &m))
                         })?;
                         for v in &vars {
                             b.assign_local(&v.own, v.least.get())?;
@@ -476,59 +504,68 @@ pub(super) fn least(b: &mut BlockBuilder<'_, '_>, s: &StagedLocal) -> BuildResul
     b.let_val("canonical", image)
 }
 
-/// A variable some member may move: its value in the state, and in the least image so far
+/// A variable some member may move, with its value in the least image so far
 struct Moving<'a> {
     var: usize,
     rep: &'a Rep,
     fixed_model_fun: bool,
+    /// The one factor whose members move it, where the factors are walked in turn
+    factor: Option<usize>,
+    /// Its value in the state the members walked now permute
     own: StagedLocal,
     least: StagedLocal,
+}
+
+impl Moving<'_> {
+    /// Whether member `m` may move it, or none where that is known
+    fn moved_by(&self, m: &Member) -> BuildResult<Option<V>> {
+        let f = self.factor.map(|f| m.factor.clone().eq(u64v(f as u64)));
+        f.transpose()
+    }
 }
 
 /// The images of register values under each member
 struct Images<'a> {
     l: &'a Lowering<'a>,
-    table: ConstRef,
-    /// Inverse of `table` when some moving variable is a fixed-domain model-keyed function
-    inv_table: Option<ConstRef>,
-    /// Factor boundaries when lowering in factored mode
-    factor_at: Option<ConstRef>,
-    /// The model values, the first entries of each member's row of the table
+    /// Of the model values and the strings beside them
+    table: Lookup,
+    /// The inverse over the model values, where a moving variable is a function keyed by every
+    /// one a member moves
+    inverse: Option<Lookup>,
+    /// The model values, which every atom's position counts first
     models: u64,
-    /// The model values and strings each member's row of the table has
-    atoms: u64,
     /// The table of each listed universe whose values some member may move
-    positions: Vec<(Positions, ConstRef)>,
+    positions: Vec<(Positions, Lookup)>,
 }
 
 impl Images<'_> {
-    fn positions(&self, id: Positions) -> LR<&ConstRef> {
+    fn positions(&self, id: Positions) -> LR<&Lookup> {
         let Some((_, table)) = self.positions.iter().find(|(held, _)| *held == id) else {
             return bug("a moving universe without a table of images");
         };
         Ok(table)
     }
 
-    /// Takes the image under member `k` for the least where it is smaller, its first variable
+    /// Takes the image under member `m` for the least where it is smaller, its first variable
     /// that differs deciding. Once one is greater no later image is built
-    fn keep_least(&self, b: &mut BlockBuilder<'_, '_>, vars: &[Moving<'_>], k: V) -> LR<()> {
+    fn keep_least(&self, b: &mut BlockBuilder<'_, '_>, vars: &[Moving<'_>], m: &Member) -> LR<()> {
         let tied = b.let_val("tied", V::bool(true))?;
         let smaller = b.let_val("smaller", V::bool(false))?;
         let mut images: Vec<Option<StagedLocal>> = Vec::with_capacity(vars.len());
         for v in vars {
             if v.fixed_model_fun
-                && let (Some(inv), Rep::Fun(_, elem)) = (self.inv_table.as_ref(), v.rep)
+                && let (Some(inverse), Rep::Fun(_, elem)) = (&self.inverse, v.rep)
             {
                 // compare entry-by-entry via the inverse permutation with immediate exit on
                 // the first differing key; materialize into `least` only if this member wins
-                let row = b.share("inv_row", k.clone().wrapping_mul(u64v(self.models))?)?;
+                let open = match v.moved_by(m)? {
+                    Some(moved) => tied.get().and(moved)?,
+                    None => tied.get(),
+                };
                 carry(|held| {
-                    b.if_then(tied.get(), |b| {
+                    b.if_then(open, |b| {
                         b.for_range_val("key", u64v(0), u64v(self.models), |b, j| {
-                            let from = inv
-                                .val()
-                                .index(row.clone().wrapping_add(j.clone())?)?
-                                .cast(Int::U64)?;
+                            let from = inverse.image(b, m, j.clone())?.cast(Int::U64)?;
                             let cand = b.share("cand", v.own.get().field(1)?.index(from)?)?;
                             let best = b.share("best", v.least.get().field(1)?.index(j)?)?;
                             let same = eq(b, elem, &cand, &best, self.l.u)?;
@@ -545,9 +582,14 @@ impl Images<'_> {
                 continue;
             }
             let image = b.let_val(&format!("image{}", v.var), v.own.get())?;
+            let open = tied.get().or(smaller.get())?;
+            let open = match v.moved_by(m)? {
+                Some(moved) => open.and(moved)?,
+                None => open,
+            };
             carry(|held| {
-                b.if_then(tied.get().or(smaller.get())?, |b| {
-                    let x = held.hold(self.image(b, v.rep, &v.own.get(), &k))?;
+                b.if_then(open, |b| {
+                    let x = held.hold(self.image(b, v.rep, &v.own.get(), m))?;
                     b.assign_local(&image, x)?;
                     b.if_then(tied.get(), |b| {
                         let same = eq(b, v.rep, &image.get(), &v.least.get(), self.l.u)?;
@@ -567,15 +609,11 @@ impl Images<'_> {
                 match image {
                     Some(image) => b.assign_local(&v.least, image.get())?,
                     None => {
-                        let Some(inv) = self.inv_table.as_ref() else {
+                        let Some(inverse) = &self.inverse else {
                             continue;
                         };
-                        let row = b.share("inv_row", k.clone().wrapping_mul(u64v(self.models))?)?;
                         b.for_range_val("key", u64v(0), u64v(self.models), |b, j| {
-                            let from = inv
-                                .val()
-                                .index(row.clone().wrapping_add(j.clone())?)?
-                                .cast(Int::U64)?;
+                            let from = inverse.image(b, m, j.clone())?.cast(Int::U64)?;
                             let val = v.own.get().field(1)?.index(from)?;
                             b.assign(v.least.place().field(1)?.index(j)?, val)
                         })?;
@@ -586,15 +624,8 @@ impl Images<'_> {
         })?)
     }
 
-    /// Where member `k` sends the model value or symbol at position `at`
-    fn atom(&self, k: &V, at: V) -> BuildResult<V> {
-        self.table
-            .val()
-            .index(k.clone().wrapping_mul(u64v(self.atoms))?.wrapping_add(at)?)
-    }
-
-    /// The image of `x` under member `k`, in the same register form
-    fn image(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: &V, k: &V) -> LR<V> {
+    /// The image of `x` under member `m`, in the same register form
+    fn image(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: &V, m: &Member) -> LR<V> {
         let u = self.l.u;
         if !holds_model(rep, u) {
             return Ok(x.clone());
@@ -602,16 +633,16 @@ impl Images<'_> {
         match rep {
             Rep::Handle => Ok(V::arena(
                 ArenaFn::Permute,
-                vec![x.clone(), k.clone().cast(Int::U32)?],
+                vec![x.clone(), m.number.clone().cast(Int::U32)?],
             )?),
-            Rep::Atom(_) => Ok(self.atom(k, x.clone().cast(Int::U64)?)?),
+            Rep::Atom(_) => Ok(self.table.image(b, m, x.clone().cast(Int::U64)?)?),
             Rep::Set(kind) => {
                 let count = u64v(u.values(*kind).len() as u64);
                 let from = b.let_val("members", x.clone())?;
                 let to = b.let_val("moved", u64v(0))?;
                 b.for_range_val("atom", u64v(0), count, |b, i| {
                     b.if_then(has(&from.get(), &i)?, |b| {
-                        let j = self.atom(k, i)?.cast(Int::U64)?;
+                        let j = self.table.image(b, m, i)?.cast(Int::U64)?;
                         b.assign_local(&to, to.get().bit_or(u64v(1).shift_left(j)?)?)
                     })
                 })?;
@@ -620,11 +651,10 @@ impl Images<'_> {
             Rep::Fun(kind, r) => {
                 let count = u.keys(*kind).len() as u64;
                 let moved = match *kind {
-                    Keys::Scalar(Kind::Model | Kind::Symbol) => Some((&self.table, self.atoms)),
+                    Keys::Scalar(Kind::Model | Kind::Symbol) => Some(&self.table),
                     Keys::Compound(c) => Positions::compound(c, u)
                         .map(|id| self.positions(id))
-                        .transpose()?
-                        .map(|table| (table, count)),
+                        .transpose()?,
                     Keys::Scalar(Kind::Bool | Kind::Int | Kind::Str) => None,
                 };
                 let from = b.let_val("function", x.clone())?;
@@ -633,12 +663,10 @@ impl Images<'_> {
                     b.for_range_val("key", u64v(0), u64v(count), |b, i| {
                         b.if_then(has(&from.get().field(0)?, &i)?, |b| {
                             let value = from.get().field(1)?.index(i.clone())?;
-                            let value = held.hold(self.image(b, r, &value, k))?;
-                            let j = if let Some((table, stride)) = moved {
-                                let row = k.clone().wrapping_mul(u64v(stride))?;
-                                table.val().index(row.wrapping_add(i)?)?.cast(Int::U64)?
-                            } else {
-                                i
+                            let value = held.hold(self.image(b, r, &value, m))?;
+                            let j = match moved {
+                                Some(table) => table.image(b, m, i)?.cast(Int::U64)?,
+                                None => i,
                             };
                             let j = b.let_val("to", j)?;
                             let domain = to.get().field(0)?.bit_or(u64v(1).shift_left(j.get())?)?;
@@ -654,17 +682,17 @@ impl Images<'_> {
                 carry(|held| {
                     b.for_range_val("at", u64v(0), to.get().field(0)?, |b, i| {
                         let value = to.get().field(1)?.index(i.clone())?;
-                        let value = held.hold(self.image(b, e, &value, k))?;
+                        let value = held.hold(self.image(b, e, &value, m))?;
                         b.assign(to.place().field(1)?.index(i)?, value)
                     })
                 })?;
                 Ok(to.get())
             }
-            Rep::Members(e, _) => self.members(b, rep, e, x, k),
-            Rep::Tuple(parts) => Ok(V::tuple(self.parts(b, parts.iter(), x, k)?)),
+            Rep::Members(e, _) => self.members(b, rep, e, x, m),
+            Rep::Tuple(parts) => Ok(V::tuple(self.parts(b, parts.iter(), x, m)?)),
             Rep::Record(fields) => {
                 let forms = fields.iter().map(|(_, r)| r);
-                Ok(V::tuple(self.parts(b, forms, x, k)?))
+                Ok(V::tuple(self.parts(b, forms, x, m)?))
             }
             Rep::Variants(rows) => {
                 let to = b.let_val("moved", x.clone())?;
@@ -675,7 +703,7 @@ impl Images<'_> {
                     carry(|held| {
                         b.if_then(live, |b| {
                             let value = to.get().field(at)?;
-                            let value = held.hold(self.image(b, row, &value, k))?;
+                            let value = held.hold(self.image(b, row, &value, m))?;
                             b.assign(to.place().field(at)?, value)
                         })
                     })?;
@@ -688,12 +716,10 @@ impl Images<'_> {
                 let Some(bits) = Bits::of(rep, &from, u)? else {
                     return bug("a set of bits without words");
                 };
-                let row = k.clone().wrapping_mul(u64v(u.universe(*id).len() as u64))?;
-                let row = b.share("row", row)?;
                 let to = b.let_val("moved", rep.zero(u)?)?;
                 each(b, &bits, None, &from, &mut |b, at| {
-                    let j = table.val().index(row.clone().wrapping_add(at)?)?;
-                    let j = b.share("to", j.cast(Int::U64)?)?;
+                    let j = table.image(b, m, at)?.cast(Int::U64)?;
+                    let j = b.share("to", j)?;
                     mask::add(b, rep, &to, &j)
                 })?;
                 Ok(to.get())
@@ -708,13 +734,13 @@ impl Images<'_> {
         b: &mut BlockBuilder<'_, '_>,
         forms: impl Iterator<Item = &'r Rep>,
         x: &V,
-        k: &V,
+        m: &Member,
     ) -> LR<Vec<V>> {
         forms
             .enumerate()
             .map(|(i, r)| {
                 let part = x.clone().field(index(i)?)?;
-                let image = self.image(b, r, &part, k)?;
+                let image = self.image(b, r, &part, m)?;
                 Ok(b.share("part", image)?)
             })
             .collect()
@@ -722,13 +748,20 @@ impl Images<'_> {
 
     /// The images of a set's members in order. Distinct members have distinct images, so the
     /// count stays and each goes in before the first greater one
-    fn members(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, elem: &Rep, x: &V, k: &V) -> LR<V> {
+    fn members(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        elem: &Rep,
+        x: &V,
+        m: &Member,
+    ) -> LR<V> {
         let from = b.let_val("members", x.clone())?;
         let to = b.let_val("moved", rep.zero(self.l.u)?)?;
         carry(|held| {
             b.for_range_val("at", u64v(0), from.get().field(0)?, |b, i| {
                 let value = from.get().field(1)?.index(i.clone())?;
-                let value = held.hold(self.image(b, elem, &value, k))?;
+                let value = held.hold(self.image(b, elem, &value, m))?;
                 let value = b.let_val("member_image", value)?;
                 let j = b.let_val("slot", i.clone())?;
                 let open = b.let_val("open", j.get().gt(u64v(0))?)?;

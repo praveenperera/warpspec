@@ -170,17 +170,14 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
         symmetry: &SymmetryGroup<CanonValue>,
         under_symmetry: Option<&UnderSymmetry>,
     ) {
-        self.bytes(symmetry.order().to_string().as_bytes());
         self.num(symmetry.factors().len() as u64);
         for factor in symmetry.factors() {
             self.list(factor.atoms(), Self::canon_value);
-            self.num(factor.members().len() as u64);
-            for member in factor.members() {
-                self.num(member.len() as u64);
-                for &img in member.iter() {
-                    self.num(u64::from(img));
-                }
-            }
+        }
+        self.num(symmetry.listed().count() as u64);
+        for (factor, images) in symmetry.listed() {
+            self.num(factor as u64);
+            images.iter().for_each(|&to| self.num(u64::from(to)));
         }
 
         match under_symmetry {
