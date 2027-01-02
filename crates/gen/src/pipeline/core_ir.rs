@@ -40,6 +40,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod emission;
+mod initial;
 mod term;
 mod unread;
 mod verify;
@@ -60,6 +61,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
 pub use super::schema::Sort;
+pub use initial::{Initial, Opening};
 pub use term::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
     SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
@@ -797,15 +799,6 @@ impl LiveProgram {
     }
 }
 
-/// Init as a run walks it, apart from the checks on the states it generates
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Initial {
-    /// Every path of Init, each complete state kept: nothing is judged on the way
-    pub walk: Action,
-    /// The CONSTRAINTs on one of its states, read back from the words it is stored in
-    pub judge: Judge,
-}
-
 /// The whole specialized check
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreProgram {
@@ -1399,17 +1392,26 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
 
 /// Whether walking an action stops at a check before it generates a candidate
 pub(super) fn action_raises(a: &Action) -> bool {
+    raises(|v| v.action(a))
+}
+
+/// Whether some statement of `stmts` can raise
+fn stmts_raise(stmts: &[Stmt]) -> bool {
+    raises(|v| v.stmts(stmts))
+}
+
+fn raises<'a>(visit: impl FnOnce(&mut dyn Visit<'a>)) -> bool {
     struct Raises(bool);
-    impl Visit<'_> for Raises {
+    impl<'a> Visit<'a> for Raises {
         fn fault(&mut self) {
             self.0 = true;
         }
 
         // Successor constraints run after generation.
-        fn judge(&mut self, _: &Judge) {}
+        fn judge(&mut self, _: &'a Judge) {}
     }
     let mut raises = Raises(false);
-    raises.action(a);
+    visit(&mut raises);
     raises.0
 }
 

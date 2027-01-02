@@ -17,9 +17,7 @@ use crate::build::{
     validate_meta_consts,
 };
 use crate::coverage::MissingChecks;
-use crate::ir::{
-    Block, ExprKind, Int, Liveness, Module, Pass, PrunedTrace, SinkCall, Ty,
-};
+use crate::ir::{Block, ExprKind, Int, Liveness, Module, Pass, PrunedTrace, SinkCall, Ty};
 use crate::walk::Walk;
 
 /// Maps a liveness IR function name (`live_state`, etc.) to its name inside `pub mod live`.
@@ -338,8 +336,7 @@ pub(super) fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     if let Some(w) = state_words
-        && (opts.emit_meta_consts
-            || (opts.emit_sink_trait && !features.sinks.is_empty()))
+        && (opts.emit_meta_consts || (opts.emit_sink_trait && !features.sinks.is_empty()))
     {
         writeln!(out, "pub type State = [u64; {w}];").unwrap();
     }

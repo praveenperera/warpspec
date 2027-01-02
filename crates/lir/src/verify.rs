@@ -478,9 +478,9 @@ fn initial_entries(m: &Module) -> Result<(), VerifyError> {
     };
     match (walk, judge) {
         (None, None) => Ok(()),
-        (Some(w), _) if !word(w, true) || !w.params.is_empty() => {
-            Err(malformed(INITIAL_STATES)("not the signature the host calls".into()))
-        }
+        (Some(w), _) if !word(w, true) || !w.params.is_empty() => Err(malformed(INITIAL_STATES)(
+            "not the signature the host calls".into(),
+        )),
         (Some(_), Some(j)) if word(j, false) && one(j) => Ok(()),
         _ => Err(malformed(INITIAL_CONSTRAINT)(
             "missing or not the signature the host calls".into(),

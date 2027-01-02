@@ -92,7 +92,10 @@ impl InitialModel {
             return Ok(None);
         }
         let with = opt::optimize(m);
-        let exports = [Export::plain(INITIAL_STATES), Export::plain(INITIAL_CONSTRAINT)];
+        let exports = [
+            Export::plain(INITIAL_STATES),
+            Export::plain(INITIAL_CONSTRAINT),
+        ];
         let jit = Image::compile(&with, &exports, hosts.runtime.is_some())?.load(hosts)?;
         // SAFETY: the verifier fixed both functions' signatures: the sink and a state are
         // pointers, and each returns one word
@@ -140,7 +143,10 @@ impl InitialModel {
             resume_unwind(panic);
         }
         let end = InitialEnd::from_code(code).ok_or_else(|| {
-            Error::new(INITIAL_STATES, format!("no walk of Init ends with {code:#x}"))
+            Error::new(
+                INITIAL_STATES,
+                format!("no walk of Init ends with {code:#x}"),
+            )
         })?;
         Ok(match last {
             ControlFlow::Continue(()) => end,
@@ -153,8 +159,7 @@ impl InitialModel {
         assert_eq!(s.len(), self.words, "a state of the model's width");
         // SAFETY: `s` holds one state
         let code = unsafe { (self.judge)(s.as_ptr()) };
-        InitialJudgment::from_code(code).ok_or_else(|| {
-            Error::new(INITIAL_CONSTRAINT, format!("no judgment is {code:#x}"))
-        })
+        InitialJudgment::from_code(code)
+            .ok_or_else(|| Error::new(INITIAL_CONSTRAINT, format!("no judgment is {code:#x}")))
     }
 }

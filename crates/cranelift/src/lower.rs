@@ -32,8 +32,8 @@ use warpspec_lir::ir::{
 };
 
 use crate::image::{Import, Syms};
-use crate::sink_layout;
 use crate::initial::initial_layout;
+use crate::sink_layout;
 use crate::traced::trace_layout;
 
 type R<T> = Result<T, String>;
@@ -2052,9 +2052,7 @@ impl<'a> Tr<'a, '_> {
         self.b.set_cold_block(flush);
         let stop = self.b.append_block_param(done, types::I8);
         let go_on = self.bool_const(false);
-        self.b
-            .ins()
-            .brif(full, flush, &[], done, &[go_on.into()]);
+        self.b.ins().brif(full, flush, &[], done, &[go_on.into()]);
         self.terminate();
         self.open(flush);
         let mut sig = Signature::new(self.syms.call_conv());

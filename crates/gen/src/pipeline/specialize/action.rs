@@ -55,7 +55,7 @@ const LOOPED: usize = 256;
 type A = R<Action>;
 
 /// One alternative, none, or a choice between several in order
-fn choose(mut alts: Vec<Action>) -> Action {
+pub(super) fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),
@@ -958,6 +958,9 @@ impl<'a> Spec<'a> {
                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
             }
+            Stream::Static(ms) if self.runs_init(&st) => {
+                self.each_listed(&ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()))
+            }
             Stream::Static(ms) => {
                 if st.mode == Mode::Init
                     && matches!(binding, Binding::Stored)
@@ -1008,6 +1011,9 @@ impl<'a> Spec<'a> {
                 };
                 self.assign_kept(v, *base, &tests, binding, k, st)
             }
+            Stream::Walked(set) => self.each(&set, None, &|s, x| {
+                s.assign(v, x, binding, k.clone(), st.clone())
+            }),
         }
     }
 
@@ -1044,6 +1050,13 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
+            Stream::Static(ms) if self.runs_init(&st) && ms.len() > self.unroll => self
+                .each_listed(&ms, &|s, x| {
+                    s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
+                }),
+            Stream::Walked(set) => self.each(&set, None, &|s, x| {
+                s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
+            }),
             Stream::Static(ms) => {
                 let mut alts = Vec::new();
                 for m in ms {
@@ -1161,12 +1174,28 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let domains = if st.mode.action() {
             self.bind_domains(binds, env, &st, id)?
+        } else if self.runs_init(&st) {
+            match self.attempt(|s| s.bind_domains(binds, env, &st, id)) {
+                Err(Halt::Decline(whole)) => {
+                    let walked = self.attempt(|s| {
+                        s.each_context(binds, env, &st, id, &|s, members| {
+                            let benv = s.bind_members(binds, members, env, id)?;
+                            s.act(body, &benv, k.clone(), st.clone())
+                        })
+                    });
+                    return match walked {
+                        Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                        walked => walked,
+                    };
+                }
+                domains => domains?,
+            }
         } else {
             // Init runs over listed members alone
             let sets = self.listed_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
-        let statics = if st.mode.action() {
+        let statics = if self.loops_over_sets(&st) {
             self.unrolled(&domains)
         } else {
             static_domains(&domains)
@@ -1226,7 +1255,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let domains = if st.mode.action() {
+        let domains = if self.loops_over_sets(&st) {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
@@ -1314,7 +1343,7 @@ impl<'a> Spec<'a> {
         st: St<'a>,
         id: Option<ExprId>,
     ) -> A {
-        if !st.mode.action() {
+        if !self.loops_over_sets(&st) {
             return unsupported("a universal action over a set known only at run time in Init");
         }
         let (domains, reversed) = match domains {
@@ -1555,11 +1584,12 @@ impl<'a> Spec<'a> {
             .collect();
         let stmts = self.close();
         let checks = &self.input.checks;
-        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = checks
-            .constraints
-            .iter()
-            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
-            .collect();
+        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = if self.runs_init(&st) {
+            // the walk hands over each state as Init reaches it, and the run judges it then
+            Vec::new()
+        } else {
+            self.constraints()
+        };
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next

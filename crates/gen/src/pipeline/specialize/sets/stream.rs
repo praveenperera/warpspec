@@ -31,6 +31,8 @@ pub(in crate::pipeline::specialize) enum Stream<'a> {
     /// The members of a lazy set that pass its test. TLC tests each member as it reaches it,
     /// once the members before it are states, so the test runs in the member's own path
     Tested(Box<Stream<'a>>, MemberTest<'a>),
+    /// A set too large to list, whose members nested loops visit in TLC's order
+    Walked(SetVal<'a>),
 }
 
 /// The test a lazy `\cap`, `\` or filter at `at` puts to each member it enumerates
@@ -211,6 +213,7 @@ impl<'a> Spec<'a> {
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
             if st.mode == super::super::Mode::Init
+                && !self.runs_init(st)
                 && !self.facts.effects.at(e.id()).any()
                 && let Some(rows) = self.product_filter(b, p, env, st)?
             {
@@ -551,12 +554,13 @@ impl<'a> Spec<'a> {
                 }
                 Ok(())
             }
-            Stream::Dynamic(_) => Err(LazyDecline::RuntimeTest.at(at)),
+            Stream::Walked(_) if tests.is_none() => Ok(()),
+            Stream::Dynamic(_) | Stream::Walked(_) => Err(LazyDecline::RuntimeTest.at(at)),
         }
     }
 
     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
-    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream<'a>> {
+    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Stream<'a>> {
         let id = Some(e.id());
         // a set taken out of another value, such as a field or a chosen member, is walked as
         // its operation left it, a lazy union's repeats included
@@ -565,14 +569,17 @@ impl<'a> Spec<'a> {
         {
             return Err(LazyDecline::MayRepeat.at(e.id()));
         }
-        let v = self.value_by(e, env, st, Demand::Assignment)?;
-        match self.enumerable(v, id)? {
-            CoreVal::Static(c) => {
-                let ms = self.set_members(&c, id)?;
-                Ok(Stream::Static(ms.to_vec()))
+        let list = |s: &mut Self| {
+            let v = s.value_by(e, env, st, Demand::Assignment)?;
+            match s.enumerable(v, id)? {
+                CoreVal::Static(c) => {
+                    let ms = s.set_members(&c, id)?;
+                    Ok(Stream::Static(ms.to_vec()))
+                }
+                v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
             }
-            v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
-        }
+        };
+        self.listed_or_walked(st, e, env, list, Stream::Walked)
     }
 
     /// The constant definition a walk of `e` reaches through the wrappers

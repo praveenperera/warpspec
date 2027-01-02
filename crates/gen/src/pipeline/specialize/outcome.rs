@@ -7,8 +7,8 @@ use warpspec_value::canon::{AdmissionError, Decline as ValueDecline};
 use super::super::admission::Decline;
 use super::super::control;
 use super::super::control::ControlledError;
-use super::super::types::LowerError;
 use super::super::core_ir::{Action, Block, End, Judge, Stmt};
+use super::super::types::LowerError;
 use super::super::types::{CoreVal, DeclineReason, FaultSiteId};
 use super::R;
 

@@ -711,9 +711,9 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
+        let most = match self.regs {
+            Some(_) => INIT_LISTED,
+            None => super::super::MAX_UNROLL,
         };
         let rows = ops::product_rows(factors, most, what);
         let rows = self.op(rows, id)?;

@@ -131,7 +131,11 @@ mod tests {
     fn faults() -> [InitialFault; 4] {
         [
             (FaultCause::EvalError, FaultStage::Next, Some(0)),
-            (FaultCause::AssertFalse, FaultStage::Constraint, Some(u32::MAX - 1)),
+            (
+                FaultCause::AssertFalse,
+                FaultStage::Constraint,
+                Some(u32::MAX - 1),
+            ),
             (FaultCause::EncodingLimit, FaultStage::Next, None),
             (
                 FaultCause::Trap(TrapReason::UnsupportedBuiltin),
@@ -164,7 +168,10 @@ mod tests {
             .into_iter()
             .chain(raised)
         {
-            assert_eq!(InitialJudgment::from_code(judgment.to_code()), Some(judgment));
+            assert_eq!(
+                InitialJudgment::from_code(judgment.to_code()),
+                Some(judgment)
+            );
         }
     }
 

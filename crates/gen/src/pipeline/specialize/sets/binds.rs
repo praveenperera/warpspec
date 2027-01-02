@@ -154,7 +154,12 @@ impl<'a> Spec<'a> {
     }
 
     /// `lo..hi`, a set where both bounds are known and few enough members lie between them
-    fn walked_interval(&mut self, lo: CoreVal, hi: CoreVal, id: Option<ExprId>) -> R<Domain> {
+    pub(super) fn walked_interval(
+        &mut self,
+        lo: CoreVal,
+        hi: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<Domain> {
         let lo = self.integer(lo, FaultCause::EvalError, id)?;
         let hi = self.integer(hi, FaultCause::EvalError, id)?;
         let (Some(l), Some(h)) = (static_int(&lo), static_int(&hi)) else {

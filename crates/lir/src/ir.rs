@@ -815,9 +815,7 @@ impl SinkCall {
 /// Which sink a function takes: the search's, which `successors` reports to, the one
 /// `initial_states` gives each initial state, or a trace walk's ([`crate::traced`]). A function
 /// calls only one
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SinkProtocol {
     Search,
     Initial,

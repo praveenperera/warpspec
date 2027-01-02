@@ -3,15 +3,15 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use warpspec_abi::initial::InitialEnd;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedVal,
 };
-use warpspec_abi::initial::InitialEnd;
 use warpspec_lir::ir::{HostFn, Int, Pass, Ty};
 use warpspec_lir::verify::{INITIAL_CONSTRAINT, INITIAL_STATES};
 
-use super::super::core_ir::{CoreProgram, Initial};
 use super::super::core_ir::emission::{Batch, ExecutableSlot, Prefix, Storage};
+use super::super::core_ir::{CoreProgram, Initial};
 use super::super::types::LayoutPlan;
 use super::stop::{LR, carry};
 use super::walk::{

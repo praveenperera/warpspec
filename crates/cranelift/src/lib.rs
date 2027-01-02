@@ -62,10 +62,10 @@ use crate::image::{Code, Export, Image, Loaded};
 pub mod bfs;
 mod exec;
 mod image;
+pub mod initial;
 mod intern;
 mod live;
 mod lower;
-pub mod initial;
 mod traced;
 pub mod wscode;
 

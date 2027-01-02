@@ -29,6 +29,7 @@ mod masks;
 mod members;
 mod stream;
 mod structure;
+mod walk;
 
 use filter::union;
 use stream::UNSIZED_ROOM;

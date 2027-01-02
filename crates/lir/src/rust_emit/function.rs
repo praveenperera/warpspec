@@ -10,7 +10,9 @@ use super::scope::{BindingKind, Scope};
 use super::sink;
 use super::{EmittedFeatures, R, RustOptions, SINK_PARAM, VISIT_PARAM};
 use crate::build::{is_rust_keyword, reachable_stmts};
-use crate::ir::{Arm, Block, Expr, ExprKind, Func, HostFn, Label, Local, Pass, Place, SinkProtocol, Stmt, Ty};
+use crate::ir::{
+    Arm, Block, Expr, ExprKind, Func, HostFn, Label, Local, Pass, Place, SinkProtocol, Stmt, Ty,
+};
 use crate::walk::{Node, Walk};
 
 pub(super) struct FnEmitter<'a> {

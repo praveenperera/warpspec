@@ -12,14 +12,14 @@ use super::super::analysis;
 use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
-    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Generated, Initial, Invariant,
-    Judge, LiveProgram, Slot, StateAtom, StateValue, StepAtom, action_needs_runtime, action_raises,
+    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Initial, Invariant, Judge,
+    LiveProgram, Slot, StateAtom, StateValue, StepAtom, action_needs_runtime, action_raises,
     judge_needs_runtime,
 };
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, declined, judge_prefix, refused, unsupported};
 use super::sites::Raising;
-use super::{Mode, R, Spec, St, env, static_bool};
+use super::{MAX_UNROLL, Mode, NodeBudget, R, Spec, St, env, static_bool};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
 /// different subsets of the slots. Index each result by exactly the inputs
@@ -77,6 +77,11 @@ impl<'a> InitTest<'a> {
     }
 }
 
+/// How many members of a known set the walk of Init writes out one by one. It runs once, so a
+/// small program comes first, then a loop over every set, then a region for each member where
+/// only that lets the walk be written
+const INIT_UNROLLS: [usize; 3] = [16, 1, MAX_UNROLL];
+
 impl<'a> Spec<'a> {
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
@@ -95,12 +100,12 @@ impl<'a> Spec<'a> {
         r
     }
 
-    /// Init as a run walks it, once its listed form `init` is known
+    /// Init as a run walks it: bare states in TLC's order, each judged as the run reaches it
     pub(super) fn initial(
         &mut self,
-        init: &Action,
+        init: &'a Expr,
     ) -> Result<Result<Initial, DeclineReason>, ControlledError> {
-        let walk = match unjudged(init, &mut LISTED.clone()) {
+        let walk = match self.init_walk(init)? {
             Ok(walk) => walk,
             Err(why) => return Ok(Err(why)),
         };
@@ -108,18 +113,15 @@ impl<'a> Spec<'a> {
         self.open();
         let state: Vec<CoreVal> = (0..self.vars())
             .map(VarId::from_index)
-            .map(|v| match self.fixed(v) {
-                Some(value) => value,
+            .map(|v| match self.fixed.get(&v) {
+                Some(value) => CoreVal::Static(value.clone()),
                 None => {
                     let sort = self.var_sort(v);
                     self.bind(CoreExpr::ReadVar(v), sort)
                 }
             })
             .collect();
-        let constraints: Vec<_> = (self.input.checks.constraints.iter())
-            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
-            .collect();
-        let judge = self.judge(&constraints, &state);
+        let judge = self.judge(&self.constraints(), &state);
         let reads = self.close();
         let judge = match judge {
             Ok(judge) => judge_prefix(reads, judge),
@@ -132,6 +134,52 @@ impl<'a> Spec<'a> {
             }));
         }
         Ok(Ok(Initial { walk, judge }))
+    }
+
+    /// The walk of Init under the first limit on unrolling it fits. Init and the search share
+    /// neither their limit nor their allowance, so neither takes the other's
+    fn init_walk(
+        &mut self,
+        init: &'a Expr,
+    ) -> Result<Result<Action, DeclineReason>, ControlledError> {
+        self.phase = EffectPhase::Init;
+        let search = (self.budget, self.unroll, self.unrolled);
+        // Init gives these variables their values, so its walk cannot read them as known
+        let fixed = std::mem::take(&mut self.fixed);
+        let mut first = None;
+        let mut walk = None;
+        for unroll in INIT_UNROLLS {
+            self.budget = NodeBudget::default();
+            self.unroll = unroll;
+            let st = St {
+                mode: Mode::Init,
+                primed: vec![None; self.vars()],
+            };
+            match self.region(|s| s.attempt(|s| s.action_root(init, &None, st))) {
+                Ok(action) => {
+                    walk = Some(action);
+                    break;
+                }
+                Err(halt) => {
+                    let why = declined(halt)?;
+                    first.get_or_insert(why);
+                }
+            }
+        }
+        (self.budget, self.unroll, self.unrolled) = search;
+        self.fixed = fixed;
+        Ok(match (walk, first) {
+            (Some(walk), _) => Ok(walk),
+            (None, Some(why)) => Err(why),
+            (None, None) => unreachable!("Init is walked under some limit"),
+        })
+    }
+
+    /// The constraints TLC puts to each candidate state, in order
+    pub(super) fn constraints(&self) -> Vec<(&'a Expr, FaultStage, Mode)> {
+        (self.input.checks.constraints.iter())
+            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
+            .collect()
     }
 
     pub(super) fn next(
@@ -390,37 +438,4 @@ impl<'a> Spec<'a> {
         let stmts = self.close();
         Ok(Block { stmts, end: end? })
     }
-}
-
-/// The most parts of a listed Init a run walks as written out
-const LISTED: usize = 256;
-
-/// `init` with every state it generates kept, none judged, where it has at most `room` parts
-fn unjudged(init: &Action, room: &mut usize) -> Result<Action, DeclineReason> {
-    *room = room.checked_sub(1).ok_or_else(|| DeclineReason::UnsupportedFeature {
-        why: "an Init of more parts than a walk writes out".into(),
-    })?;
-    Ok(match init {
-        Action::Disabled | Action::Raise(_) | Action::Found => init.clone(),
-        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => init.clone(),
-        Action::Generate(Generated::Complete { state, .. }) => {
-            Action::Generate(Generated::Complete {
-                state: state.clone(),
-                judge: Judge::Keep,
-            })
-        }
-        Action::Do(stmts, rest) => Action::Do(stmts.clone(), Box::new(unjudged(rest, room)?)),
-        Action::Choose(xs) => {
-            Action::Choose(xs.iter().map(|x| unjudged(x, room)).collect::<Result<_, _>>()?)
-        }
-        Action::If { cond, then, els } => Action::If {
-            cond: cond.clone(),
-            then: Box::new(unjudged(then, room)?),
-            els: Box::new(unjudged(els, room)?),
-        },
-        Action::ForEach { plan, body } => Action::ForEach {
-            plan: plan.clone(),
-            body: Box::new(unjudged(body, room)?),
-        },
-    })
 }

@@ -45,7 +45,9 @@ mod view;
 mod walk;
 mod weight;
 
-use entry::{batch_fits, fingerprints, initial_fns, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
+use entry::{
+    batch_fits, fingerprints, initial_fns, invariants_fn, mix, slot_fn, slot_parts, successors_fn,
+};
 use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,

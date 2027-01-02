@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use warpspec_abi::initial::{InitialEnd, InitialFault, InitialJudgment};
 use warpspec_cranelift::Hosts;
 use warpspec_cranelift::initial::InitialModel;
-use warpspec_gen::pipeline::core_ir::verify_core;
+use warpspec_gen::pipeline::core_ir::{FaultSite, verify_core};
 use warpspec_gen::pipeline::lower::init::{InitEnd, InitStage, InitStates};
 use warpspec_gen::pipeline::lower::{init_states, lower_raw};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
@@ -65,6 +65,35 @@ fn listed(init: &InitStates) -> Walked {
     Walked {
         states: rows.into_iter().map(|(_, words, j)| (words, j)).collect(),
         end,
+    }
+}
+
+fn same_error(a: &FaultSite, b: &FaultSite) -> bool {
+    (a.cause, &a.label, a.expr) == (b.cause, &b.label, b.expr)
+}
+
+impl Walked {
+    /// Each fault at the first site that reports the same error, as the listing and the walk
+    /// each have sites of their own
+    fn settled(mut self, sites: &[FaultSite]) -> Self {
+        let first = |f: InitialFault| InitialFault {
+            kind: f.kind,
+            site: f.site.map(|at| {
+                let same = sites
+                    .iter()
+                    .position(|s| same_error(s, &sites[at as usize]));
+                u32::try_from(same.unwrap()).unwrap()
+            }),
+        };
+        for (_, judgment) in &mut self.states {
+            if let InitialJudgment::Fault { fault, .. } = judgment {
+                *fault = first(*fault);
+            }
+        }
+        if let InitialEnd::Fault(fault) = &mut self.end {
+            *fault = first(*fault);
+        }
+        self
     }
 }
 
@@ -140,7 +169,8 @@ fn walks(name: &str, body: &str, cfg: &str) -> Walked {
     if let Err(why) = &core.program().initial {
         panic!("{name}: no walk of Init: {why:?}");
     }
-    let expected = listed(&init_states(&core).unwrap());
+    let sites = &core.program().sites;
+    let expected = listed(&init_states(&core).unwrap()).settled(sites);
     let (CompiledArtifact::Verdict(m), _) = lower_raw(&core).unwrap() else {
         panic!("{name}: a probe")
     };
@@ -156,14 +186,19 @@ fn walks(name: &str, body: &str, cfg: &str) -> Walked {
         judge: &judge,
         states: Vec::new(),
     };
-    let code = interp.call(INITIAL_STATES, &mut [], Some(&mut sink)).unwrap();
+    let code = interp
+        .call(INITIAL_STATES, &mut [], Some(&mut sink))
+        .unwrap();
     let interpreted = Walked {
         states: sink.states,
         end: InitialEnd::from_code(word(&code)).unwrap(),
-    };
+    }
+    .settled(sites);
     assert_eq!(interpreted, expected, "{name}: interpreted");
 
-    let native = InitialModel::compile(&m, &Hosts::default()).unwrap().unwrap();
+    let native = InitialModel::compile(&m, &Hosts::default())
+        .unwrap()
+        .unwrap();
     for block in [1, 2, 3, 64] {
         let judge = |s: &[u64]| native.judge(s).unwrap();
         let mut sink = Collect {
@@ -179,7 +214,8 @@ fn walks(name: &str, body: &str, cfg: &str) -> Walked {
         let native = Walked {
             states: sink.states,
             end,
-        };
+        }
+        .settled(sites);
         assert_eq!(native, expected, "{name}: native, in blocks of {block}");
     }
     expected
@@ -225,7 +261,11 @@ fn constraints_answer_for_each_state_as_listed() {
     assert_eq!(judged, [Prune, Keep, Prune, Keep, Prune]);
 
     // the second constraint raises on x = 3, which the first keeps
-    let w = walks("Raises", body, "INIT Init\nNEXT Next\nCONSTRAINTS Odd Small");
+    let w = walks(
+        "Raises",
+        body,
+        "INIT Init\nNEXT Next\nCONSTRAINTS Odd Small",
+    );
     assert_eq!(w.end, InitialEnd::Stopped);
     assert_eq!(w.states.len(), 4);
     assert!(matches!(w.states[3].1, Fault { index: 1, .. }));
@@ -244,4 +284,53 @@ fn structured_values_are_stored_as_listed() {
     );
     assert_eq!(w.end, InitialEnd::Complete);
     assert_eq!(w.states.len(), 4 * 3 * 8);
+}
+
+#[test]
+fn sets_too_large_to_write_out_keep_their_order() {
+    let last = |w: &Walked| w.states.last().unwrap().0.clone();
+    let functions = walks(
+        "Functions",
+        "VARIABLE f\nInit == f \\in [1..7 -> 1..4]\nNext == UNCHANGED f",
+        INIT_NEXT,
+    );
+    assert_eq!(functions.states.len(), 16_384);
+    assert_ne!(functions.states[0].0, last(&functions));
+    let nested = walks(
+        "Nested",
+        "VARIABLES t, n\n\
+         Init == /\\ t \\in (1..20) \\X [a: BOOLEAN, b: SUBSET {1, 2, 3}] \\X {\"p\", \"q\"}\n\
+         \x20       /\\ n \\in 1..9\n\
+         Next == UNCHANGED <<t, n>>",
+        INIT_NEXT,
+    );
+    assert_eq!(nested.states.len(), 20 * 16 * 2 * 9);
+}
+
+#[test]
+fn a_filter_of_a_large_set_keeps_its_members_as_listed() {
+    let w = walks(
+        "Filtered",
+        "VARIABLE f\n\
+         Init == f \\in {g \\in [1..7 -> 1..4] : \\A i \\in 1..6 : g[i] <= g[i + 1]}\n\
+         Next == UNCHANGED f",
+        INIT_NEXT,
+    );
+    // multisets of size 7 over 4 values
+    assert_eq!(w.states.len(), 120);
+}
+
+#[test]
+fn quantifiers_of_init_visit_contexts_as_listed() {
+    let w = walks(
+        "Contexts",
+        "VARIABLES x, y, f\n\
+         Init == \\E a \\in 1..30, b \\in {3, 1, 2}, g \\in [1..2 -> 0..1] :\n\
+         \x20         /\\ x = a + b\n\
+         \x20         /\\ y = b\n\
+         \x20         /\\ f = g\n\
+         Next == UNCHANGED <<x, y, f>>",
+        INIT_NEXT,
+    );
+    assert_eq!(w.states.len(), 30 * 3 * 4);
 }

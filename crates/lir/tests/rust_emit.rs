@@ -2130,7 +2130,10 @@ fn main() {
             },
         )
         .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(emitted.features.sinks.contains(&SinkProtocol::Trace), "{name}");
+        assert!(
+            emitted.features.sinks.contains(&SinkProtocol::Trace),
+            "{name}"
+        );
         let indented: String = emitted.code.lines().map(|l| format!("    {l}\n")).collect();
         let literal: Vec<String> = states
             .iter()

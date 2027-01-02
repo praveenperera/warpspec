@@ -201,7 +201,18 @@ fn specialize_search<'i, 's>(
     s.fold_spent = 0;
     let live = s.live(search)?;
     s.fold_spent = 0;
-    let initial = s.initial(&init)?;
+    let initial = s.initial(search.init)?;
+    if std::env::var_os("INIT_READERS").is_some()
+        && let Ok(walk) = &initial
+    {
+        let vars: Vec<_> = (0..vars)
+            .map(warpspec_sema::hir::VarId::from_index)
+            .collect();
+        let listed = super::super::core_ir::agreed(&init, &vars, s.control)?;
+        let fails = super::super::core_ir::init_only_fails(&init, s.control)?;
+        let same = listed == walk.agreed(&vars);
+        println!("READERS\tagreed {same}\tfails {fails} {:?}", walk.opening());
+    }
     let init_reads = s.init_reads;
     let budget = s.budget;
     let unrolled = s.unrolled;
