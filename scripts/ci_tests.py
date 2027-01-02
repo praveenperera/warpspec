@@ -231,6 +231,10 @@ GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 # its proofs at a time leave 3 GB of a hosted runner, and four run out of memory
 KANI_FLAGS = {"tableau": "--no-default-features --jobs 2 --output-format terse"}
 
+# the crates whose proofs take longest, which start first: kani.yml runs three jobs at a time on a
+# pull request, and a long one that started last would end the run late
+KANI_LONGEST = {"gpu", "tableau"}
+
 # what every proof and Miri run depends on beside the sources it builds: how cargo resolves and
 # builds them, and the scripts that choose which run
 PROOF_INPUTS = (".cargo/config.toml", "Cargo.lock", "Cargo.toml", "scripts/ci_impact.py", "scripts/ci_tests.py")
@@ -530,7 +534,7 @@ def kani_matrix(root: Path, base: str | None = None) -> None:
         selected = affected_kani_crates(root, changed_or_all(base))
     jobs = [{"package": tomllib.loads((root / "crates" / crate / "Cargo.toml").read_text())
              ["package"]["name"], "flags": KANI_FLAGS.get(crate, "")}
-            for crate in selected]
+            for crate in sorted(selected, key=lambda crate: crate not in KANI_LONGEST)]
     print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")))
 
 
