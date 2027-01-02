@@ -150,18 +150,25 @@ impl<'a> Spec<'a> {
         Ok(())
     }
 
-    /// Writes an ordered effect where the walk stands
+    /// Writes an ordered effect where the walk stands. One inside a run-time loop of Init has no
+    /// place in Init's order, where a read there needs none
     pub(super) fn effect(&mut self, effect: Effect, mode: Mode) -> R<()> {
         self.require_effects()?;
         self.effect_gate(mode)?;
+        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) && self.loops > 0 {
+            return Err(Halt::from(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "an effect of Init inside a loop over a set known only at run time".into(),
+            }));
+        }
         let site = self.b.effect_site(self.phase);
         self.b.effect(effect, site);
         Ok(())
     }
 
-    /// Declines an effect where the runtime cannot run it as TLC does: in an atom the search
-    /// evaluates as often as it likes, inside a run-time loop of Init, whose effects have no place
-    /// in Init's order, or in an entry of a function TLC may leave unbuilt
+    /// Declines an effect or a register read where the runtime cannot do it as TLC does: in an
+    /// atom the search evaluates as often as it likes, or in an entry of a function TLC may leave
+    /// unbuilt
     fn effect_gate(&self, mode: Mode) -> R<()> {
         let why = match self.phase {
             _ if self.raising == Raising::Entry => {
@@ -180,9 +187,6 @@ impl<'a> Spec<'a> {
             }
             EffectPhase::State if matches!(mode, Mode::Edge | Mode::Post) => {
                 return Err(outside_the_search());
-            }
-            EffectPhase::Init | EffectPhase::InitCheck if self.loops > 0 => {
-                "an effect of Init inside a loop over a set known only at run time"
             }
             EffectPhase::Init
             | EffectPhase::InitCheck
