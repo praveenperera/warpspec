@@ -751,7 +751,11 @@ impl<'p> Machine<'p> {
             Ok(None) => Members::normalized(&set, self.budget()),
             Err(f) => Err(f),
         };
-        let members = members.inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+        let members = members.inspect_err(|f| {
+            // the message prints only a value that is no set
+            let formatted: &[&Value] = if set.is_set() { &[] } else { &[&set] };
+            self.raised_on(self.listing_source(&set), formatted, f)
+        })?;
         if let (Some((memo, key)), Members::Listed(xs)) = (keep, &members) {
             memo.keep_walk(key, xs);
         }

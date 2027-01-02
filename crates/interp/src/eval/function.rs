@@ -235,7 +235,7 @@ impl<'p> Machine<'p> {
             })
             || single
                 && matches!(
-                    self.member_sources(&binds[0].set, env, cx),
+                    self.key_sources(&binds[0].set, env, cx),
                     MemberSources::All(ValueSource::Unsourced | ValueSource::Decoded)
                 );
         let built = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {

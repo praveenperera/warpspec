@@ -1,11 +1,12 @@
 //! What a check reports after an evaluation error on an initial state. TLC's second pass over
 //! `Init` stops at a `RuntimeException`, and goes past a `FingerprintException`, counting every
 //! later initial state. A value's operation raises the second where its call-stack tool gave the
-//! value a source, which it gives the tuples, records and sets the pass builds and never a
-//! function (`toFcnRcd` makes a new value). So an error a function raises itself, or one of its
-//! scalar or function parts does, has the same totals however the spec is written, and one
-//! leaving through a tuple, record or set can change when the set holding it is named in a
-//! definition, which TLC computes at startup with no source.
+//! value a source. It gives one to the tuples, records and sets the pass builds and to what
+//! `\cup` and `DOMAIN` return, and none to a function it builds. So an error a function raises
+//! itself, or one of its scalar or function parts does, has the same totals however the spec is
+//! written, unless `{} \cup f` returned the function. One leaving through a tuple, record or set
+//! can change when the set holding it is named in a definition, which TLC computes at startup
+//! with no source.
 //!
 //! Every case was checked with TLC 2026.11.28 twice, with Init's set written in place and named.
 //! Where the two agree the check gives that answer both ways, and where they do not no run may
@@ -124,4 +125,35 @@ fn an_error_a_tuple_inside_a_function_raises_is_refused() {
 fn a_function_on_keys_tlc_cannot_sort_is_an_error() {
     let inv = r"[k \in {[a |-> 0], <<1, 2>>} |-> 0] # [k \in {1} |-> 0]";
     stays("unsorted keys", "{1, 2}", inv, (1, 2));
+}
+
+/// `{} \cup f` returns `f` itself with a source, so its error counts every initial state. The
+/// check counted to the failing one
+#[test]
+fn an_error_a_function_a_union_returned_raises_counts_every_state() {
+    let three = r"{[i \in {5, 6} |-> k] : k \in 1..3}";
+    let inv = r#"({} \cup x) = [i \in {5, 6} |-> "a"]"#;
+    stays("a returned function", three, inv, (1, 3));
+}
+
+/// A recursive function keeps the functions its entries build unbuilt, whose keys TLC then never
+/// sorts. The check reported the error of that sort
+#[test]
+fn a_function_held_unbuilt_sorts_no_keys() {
+    let inv = r"LET h[i \in {1, 2}] == IF i = 1 THEN [k \in {[a |-> 0], <<1, 2>>} |-> x] ELSE h[1] IN h # <<>>";
+    for named in [false, true] {
+        for (run, code, v) in check_every_run(&module("1..3", inv, named), CFG, &[], &[]) {
+            let at = format!("named: {named} on {run:?}");
+            match run {
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc if code == Some(1) => {
+                    assert_refused(&at, code, &v);
+                }
+                _ => {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(counts(&v), (3, 6, 0), "{at}: {v}");
+                }
+            }
+        }
+    }
 }

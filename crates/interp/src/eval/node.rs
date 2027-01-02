@@ -336,7 +336,7 @@ impl<'p> Machine<'p> {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
                 let members = Members::normalized(&set, budget)
-                    .inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+                    .inspect_err(|f| self.raised_on(self.listing_source(&set), &[], f))?;
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i, budget)?;

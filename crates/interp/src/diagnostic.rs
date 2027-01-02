@@ -903,6 +903,15 @@ impl Machine<'_> {
         }
     }
 
+    /// The source of an error listing what `set` holds, for a bound or a `CHOOSE`: a set lists
+    /// itself, and `Tool` refuses any other value
+    pub(crate) fn listing_source(&self, set: &Value) -> ValueSource {
+        match set.is_set() {
+            true => self.source_of(set),
+            false => ValueSource::Unsourced,
+        }
+    }
+
     /// Notes that the result of an operator TLC gives a source is `v` itself, a value other
     /// expressions share, which holds that source from here on
     pub(crate) fn adopt(&self, v: &Value) {
@@ -1063,12 +1072,14 @@ impl Machine<'_> {
                 Err(_) => false,
             },
             Value::Rec(xs, RecordForm::Record) => match y {
+                // the record refuses what it cannot convert to one itself, once it has sorted the
+                // keys of a function
                 Value::Rec(ys, _) => {
                     xs.len() == ys.len()
                         && self
                             .refused_pair(xs.iter().zip(ys.iter()).map(|((_, p), (_, q))| (p, q)))
                 }
-                _ => !y.is_fcn(),
+                _ => self.sorts_without_source(y),
             },
             // the set refuses a value of any other kind itself
             Value::Set(_) => !y.is_set(),
@@ -1134,6 +1145,11 @@ impl Machine<'_> {
         if self.calls.pass.get().is_none() {
             return;
         }
+        let own = match own {
+            ValueSource::Built(_) => own,
+            _ if self.adopted(f) => ValueSource::Unknown,
+            _ => own,
+        };
         match own {
             ValueSource::Built(_) | ValueSource::Closure(_) | ValueSource::Unknown => {
                 self.raised_on(own, &[f, k], fault);
@@ -1160,7 +1176,7 @@ impl Machine<'_> {
         // a longer domain is searched by comparing, whose order decides which key refuses `k`
         let in_turn = pairs.len() < LINEAR_SEARCH_THRESHOLD || keys().all(is_scalar);
         let prints = formats_without_source(k) && keys().all(formats_without_source);
-        if f.unbuilt() || self.lazy.built_early.get() || !prints || !in_turn {
+        if f.unbuilt() || self.lazy.built_early.get() || !prints {
             self.raised_on(ValueSource::Unknown, &[], fault);
             return;
         }
@@ -1174,14 +1190,22 @@ impl Machine<'_> {
         }
         let refuses = |key: &&Value| crate::value::eq(key, k, self.budget()).is_err();
         let refusing: Vec<&Value> = keys().filter(refuses).collect();
-        if refusing.is_empty() {
+        let compares = |key: &Value| crate::value::cmp(key, k, self.budget()).is_ok();
+        if refusing.is_empty() && (in_turn || keys().all(compares)) {
             self.raised_on(ValueSource::Unsourced, &[f, k], fault);
             return;
         }
+        let converts = self.converts_without_source(k);
         let known = |key: &&Value| self.refused_part(key, k);
+        let unsourced = |key: &Value| key_source(key) == ValueSource::Unsourced;
         let source = match &refusing[..] {
-            keys if keys.iter().all(known) => ValueSource::Unsourced,
-            [key] if self.converts_without_source(k) => key_source(key),
+            [] => ValueSource::Unknown,
+            asked if in_turn && asked.iter().all(known) => ValueSource::Unsourced,
+            asked if in_turn && converts && asked.iter().all(|key| unsourced(key)) => {
+                ValueSource::Unsourced
+            }
+            _ if converts && keys().all(unsourced) => ValueSource::Unsourced,
+            [key] if in_turn && converts => key_source(key),
             _ => ValueSource::Unknown,
         };
         self.raised_on(source, &[k], fault);
@@ -1213,10 +1237,11 @@ impl Machine<'_> {
         let sourceless = matches!(
             own,
             ValueSource::Unsourced | ValueSource::Decoded | ValueSource::Parts
-        ) && (is_scalar(v) || is_built_function(v));
-        if !self.raised_on_path((v, keys), key_source, fault) || !sourceless {
+        );
+        if !self.raised_on_path((v, keys), own, key_source, fault) || !sourceless {
             let through = match own {
-                ValueSource::Built(_) => own,
+                // a `\cup` returned the function, however the set it came from is written
+                ValueSource::Built(_) if is_built_function(v) => own,
                 _ => ValueSource::Unknown,
             };
             self.raised_on(through, &[], fault);
@@ -1228,6 +1253,7 @@ impl Machine<'_> {
     fn raised_on_path(
         &self,
         (v, keys): (&Value, &[Value]),
+        own: ValueSource,
         key_source: impl Fn(&Value) -> ValueSource,
         fault: &Fault,
     ) -> bool {
@@ -1241,20 +1267,32 @@ impl Machine<'_> {
                 self.raised_on(ValueSource::Unsourced, &[&at], fault);
                 return true;
             }
-            if !is_built_function(&at) {
-                return false;
-            }
+            let record = match &at {
+                Value::Seq(_, Dom::Tuple) | Value::Rec(_, RecordForm::Record) => true,
+                at if is_built_function(at) => false,
+                _ => return false,
+            };
             if let Ok(Some(next)) = at.apply(k, self.budget()) {
                 at = next;
                 continue;
+            }
+            if record {
+                // a tuple or record a set made refuses the key itself, and holds no source
+                // however that set is written
+                let unsourced = depth == 0 && own == ValueSource::Parts;
+                if unsourced {
+                    self.raised_on(ValueSource::Unsourced, &[&at, k], fault);
+                }
+                return unsourced;
             }
             let known = |key: &Value| match depth {
                 0 => key_source(key),
                 _ => ValueSource::Unknown,
             };
             // the handler of `v` is the caller's, and one further down may be adopted
-            let own = match depth {
-                0 => ValueSource::Parts,
+            let own = match (depth, own) {
+                (0, ValueSource::Unsourced | ValueSource::Decoded) => own,
+                (0, _) => ValueSource::Parts,
                 _ => self.source_of(&at),
             };
             self.raised_by_lookup((&at, k), own, known, fault);

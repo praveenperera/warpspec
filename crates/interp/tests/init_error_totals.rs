@@ -1,11 +1,12 @@
 //! The totals of an evaluation error on an initial state, for each operation that can raise it.
 //! TLC's second pass over `Init` stops at a `RuntimeException`, and goes past a
 //! `FingerprintException`, counting every later initial state. A value's operation raises the
-//! second where TLC's call-stack tool gave the value a source, which it gives the tuples,
-//! records and sets it builds and never a function (`toFcnRcd` makes a new value). So an error a
-//! function raises itself, or one of its scalar or function parts does, has the same totals
-//! however the spec is written, and one leaving through a tuple, record or set can change when
-//! the set holding it is named in a definition, which TLC computes at startup with no source.
+//! second where TLC's call-stack tool gave the value a source. It gives one to the tuples,
+//! records and sets it builds and to what `\cup` and `DOMAIN` return, and none to a function it
+//! builds. So an error a function raises itself, or one of its scalar or function parts does, has
+//! the same totals however the spec is written, unless `{} \cup f` returned the function. One
+//! leaving through a tuple, record or set can change when the set holding it is named in a
+//! definition, which TLC computes at startup with no source.
 //!
 //! Every case was checked with TLC 2026.11.28 twice, with Init's set written in place and named.
 //! Where the two agree the check gives that answer both ways, and where they do not it stops.
@@ -17,14 +18,15 @@ use warpspec_interp::{
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
-/// Checks module `M` whose `x` starts in `set`, written in Init or `named` in a definition
+/// Checks module `M`, which names the sets `K` and `D`, whose `x` starts in `set`, written in Init or `named` in a definition
 fn run(set: &str, inv: &str, named: bool) -> Result<Report, Stop> {
     let (definition, init) = match named {
         true => (format!("S == {set}\n"), "S"),
         false => (String::new(), set),
     };
     let text = format!(
-        "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\n{definition}\
+        "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n\
+         K == {{<<1>>, <<2>>}}\nD == 5..6\n{definition}\
          Init == x \\in {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
     );
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -57,7 +59,23 @@ fn stays(name: &str, set: &str, inv: &str, want: (u64, u64)) {
     }
 }
 
-/// The case has other totals in TLC once its set is named, and the check stops either way
+/// The case passes with the totals `want`, distinct then generated, however its set is written
+#[track_caller]
+fn passes(name: &str, set: &str, inv: &str, want: (u64, u64)) {
+    for named in [false, true] {
+        let at = format!("{name}, named: {named}");
+        let r = run(set, inv, named).unwrap_or_else(|stop| panic!("{at}: {stop:?}"));
+        assert!(
+            matches!(r.verdict, Verdict::Passed),
+            "{at}: {:?}",
+            r.verdict
+        );
+        assert_eq!((r.stats.distinct, r.stats.generated), want, "{at}");
+    }
+}
+
+/// The check stops either way: TLC has other totals once the set is named, or they depend on a
+/// source the interpreter does not follow
 #[track_caller]
 fn moves(name: &str, set: &str, inv: &str) {
     for named in [false, true] {
@@ -289,4 +307,119 @@ fn a_function_on_keys_it_cannot_sort_is_an_error() {
         &format!(r"[k \in {nested} |-> 0] # {other}"),
         (1, 2),
     );
+}
+
+/// The functions `(5 :> k @@ 6 :> k)` for `k` in `1..3`
+const PAIRS: &str = r"{[i \in {5, 6} |-> k] : k \in 1..3}";
+
+/// A function with keys TLC cannot sort
+const UNSORTED: &str = r"[k \in {[a |-> 0], <<1, 2>>} |-> x]";
+
+/// TLC evaluates the entries of a function under the control its constructor captured. Under
+/// `KeepLazy`, as in a recursive function or one applied where it is written, a function an entry
+/// builds stays unbuilt and its keys are never sorted. The check raised the error of that sort
+#[test]
+fn a_function_held_inside_an_unbuilt_one_sorts_no_keys() {
+    let recursive = format!(r"LET h[i \in {{1, 2}}] == IF i = 1 THEN {UNSORTED} ELSE h[1] IN ");
+    let different = format!("{recursive} h # <<>>");
+    passes("compared", "1..3", &different, (3, 6));
+    let counted = format!("{recursive} Len(h) = 2");
+    passes("converted to a tuple", "1..3", &counted, (3, 6));
+    let taken = format!(r"<<[i \in {{2}} |-> {UNSORTED}]>>[1] # <<>>");
+    passes("taken from a tuple", "1..3", &taken, (3, 6));
+}
+
+/// The error sorting a function's keys raises leaves through the source of the key asked, which
+/// the right operand of a comparison, a key looked up and a function built late hold too
+#[test]
+fn an_error_sorting_keys_leaves_through_a_key() {
+    let keys = "((<<[a |-> 0]>> :> 2) @@ (<<<<1, 2>>>> :> 1))";
+    let right = format!("x = {keys}");
+    stays("the right operand", PAIRS, &right, (1, 3));
+    let key = format!(r"[[i \in {{[j \in {{5, 6}} |-> 1]}} |-> x] EXCEPT ![{keys}] = 1] # x");
+    stays("a key looked up", "1..3", &key, (1, 3));
+    let late = r"<<[k \in {<<[a |-> 0]>>, <<<<1, 2>>>>} |-> x]>>[1] = <<>>";
+    stays("built late", "1..3", late, (1, 3));
+    // a number refuses the function before TLC sorts anything
+    let value = format!(r"x = [i \in {{5, 6}} |-> {keys}]");
+    stays("asked by a number", PAIRS, &value, (1, 1));
+}
+
+/// `\cup` with an empty set returns its other operand, whatever that is, and the call-stack tool
+/// gives it a source. The check took a function or a number for holding none
+#[test]
+fn a_value_a_union_returns_holds_a_source() {
+    stays(
+        "on the left",
+        PAIRS,
+        r#"({} \cup x) = [i \in {5, 6} |-> "a"]"#,
+        (1, 3),
+    );
+    stays(
+        "on the right",
+        PAIRS,
+        r#"(x \cup {}) = [i \in {5, 6} |-> "a"]"#,
+        (1, 3),
+    );
+    stays("looked up", PAIRS, r"({} \cup x)[9] = 1", (1, 3));
+    stays("a number", "1..3", r"({} \cup x) = {1}", (1, 3));
+    stays("a set", r"SUBSET {<<1>>, <<2>>}", r"x \cup 5 = {}", (1, 4));
+    // the source stays on the state's own value, and on a domain `DOMAIN` hands out
+    moves("shared", PAIRS, r"({} \cup x) = x /\ x[9] = 1");
+    let on_d = r"{[i \in D |-> k] : k \in 1..3}";
+    moves("a shared domain", on_d, r#"DOMAIN x = {5, 6} /\ "a" \in D"#);
+    stays("a domain", on_d, r#""a" \in DOMAIN x"#, (1, 3));
+}
+
+/// A set, record or tuple that a set made holds no source itself, so what it refuses without
+/// asking a part stops the count. The check stopped with no answer
+#[test]
+fn a_value_refusing_another_kind_itself_stops_the_count() {
+    let sets = r"{s \in SUBSET {<<1>>, <<2>>} : s # {}}";
+    for inv in [
+        "x = 5",
+        r"5 \in x",
+        r"x \cap 5 = {}",
+        r"x \ 5 = {}",
+        r"5 \subseteq x",
+    ] {
+        stays(inv, sets, inv, (1, 1));
+    }
+    let records = "[a : {<<1>>, <<2>>}]";
+    for inv in [
+        "x = <<1>>",
+        r"x = [i \in {5} |-> 1]",
+        "[x EXCEPT ![7] = 1] = x",
+    ] {
+        stays(inv, records, inv, (1, 1));
+    }
+}
+
+/// `Tool` itself refuses a bound or a `CHOOSE` over a value that is no set, whatever it holds
+#[test]
+fn a_bound_that_is_no_set_stops_the_count() {
+    for set in [PAIRS, "{<<1>>, <<2>>}", "[a : {<<1>>, <<2>>}]"] {
+        for inv in [r"\A y \in x : y = 1", r"(CHOOSE y \in x : y = 1) = 1"] {
+            stays(&format!("{inv} over {set}"), set, inv, (1, 1));
+        }
+    }
+}
+
+/// A key from a set startup computed, or the tuple TLC makes of several bounds, holds no source
+#[test]
+fn an_unsourced_tuple_key_stops_the_count() {
+    let named = r#"[[i \in K |-> x] EXCEPT ![<<"a">>] = 1] = x"#;
+    stays("keys of a definition", "1..3", named, (1, 1));
+    let two = r#"[[i, j \in {1} |-> x] EXCEPT !["a", 1] = 1] = x"#;
+    stays("two bounds", "1..3", two, (1, 1));
+}
+
+/// A Java method replaces an error of its own work, and a function outside whose domain a key
+/// lies is printed as its constructor where printing what it holds fails
+#[test]
+fn an_error_replaced_as_it_leaves_stops_the_count() {
+    let merged = "((<<1, 2>> :> 1) @@ ([a |-> 0] :> 2)) # x";
+    stays("`@@`", r"{[i \in {0} |-> k] : k \in 1..3}", merged, (1, 1));
+    let printed = r#"[i \in {5} |-> {x, "a"}][6] = 1"#;
+    stays("printing", "1..3", printed, (1, 1));
 }

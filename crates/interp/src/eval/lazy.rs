@@ -20,7 +20,7 @@ use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::fingerprint::State;
-use crate::value::{self, Conversion, FunctionView, Items, Lazy, LazySet, Value};
+use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
 /// Forwarding a lazy argument shares the original partial state, even
 /// through another parameter or an alias selected by an expression.
@@ -207,14 +207,32 @@ impl<'p> Machine<'p> {
             FunctionTarget::Reduce
         };
         match self.eval_lazy_mode(e, env, cx, mode)? {
-            Callable::Lambda { sets, .. } => {
+            Callable::Lambda {
+                binds, sets, env, ..
+            } => {
                 if sets.len() == 1 {
-                    Ok(sets.into_iter().next().expect("one bound"))
+                    let set = sets.into_iter().next().expect("one bound");
+                    self.returned_operand(&binds[0].set, &set, &env, cx);
+                    Ok(set)
                 } else {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
             }
-            Callable::Val(v, _) => v.domain(self.budget()),
+            Callable::Val(v, _) => {
+                let domain = v.domain(self.budget())?;
+                // TLC hands out the interval or the bound a function was built on itself
+                let shared = v.unbuilt()
+                    || matches!(
+                        v,
+                        Value::LazyFun(_)
+                            | Value::Fun(_, Dom::Interval)
+                            | Value::Seq(_, Dom::Interval)
+                    );
+                if shared {
+                    self.adopt(&domain);
+                }
+                Ok(domain)
+            }
         }
     }
 
@@ -471,13 +489,20 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()
                     .map_or(unknown, MemberSources::Listed)
             }
-            // what startup computed holds no source at any depth
-            ExprKind::Call(..)
-                if self.built_by(at.e, &at.env, &at.cx) == ValueSource::Unsourced =>
-            {
-                MemberSources::All(ValueSource::Unsourced)
-            }
             _ => unknown,
+        }
+    }
+
+    /// The sources of the keys of a function built on the set `set` in `env` and `cx`. What
+    /// startup computed holds no source at any depth
+    pub(super) fn key_sources(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> MemberSources {
+        match self.built_by(set, env, cx) {
+            ValueSource::Unsourced => MemberSources::All(ValueSource::Unsourced),
+            ValueSource::Built(_)
+            | ValueSource::Parts
+            | ValueSource::Decoded
+            | ValueSource::Closure(_)
+            | ValueSource::Unknown => self.member_sources(set, env, cx),
         }
     }
 
@@ -489,6 +514,8 @@ impl<'p> Machine<'p> {
             | ExprKind::RecordSet(_)
             | ExprKind::Product(_)
             | ExprKind::Builtin(BuiltinId::Subset, _) => true,
+            // a filter passes on the members of its base
+            ExprKind::SetFilter(bind, _) => self.makes_members(&bind.set),
             ExprKind::Call(id, args) if args.is_empty() => {
                 let op = &self.prog.hir.ops[*id];
                 op.params.is_empty() && !op.rec_fn && self.makes_members(&op.body)
@@ -651,8 +678,13 @@ impl<'p> Machine<'p> {
             return ValueSource::Unknown;
         };
         match &at.e.kind {
+            // TLC makes the tuple of a key of several bounds with no source
+            ExprKind::FuncCons(binds, _) if binds.len() > 1 => match key {
+                Value::Seq(parts, _) if parts.iter().all(is_scalar) => ValueSource::Unsourced,
+                _ => ValueSource::Unknown,
+            },
             ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
-                let keys = self.member_sources(&binds[0].set, &at.env, &at.cx);
+                let keys = self.key_sources(&binds[0].set, &at.env, &at.cx);
                 self.member_source(&keys, key).of(key)
             }
             _ => ValueSource::Unknown,
@@ -680,7 +712,10 @@ impl<'p> Machine<'p> {
                 ValueSource::Unsourced | ValueSource::Parts | ValueSource::Unknown,
                 built @ ValueSource::Built(_),
             ) => built,
-            _ if self.adopted(v) => ValueSource::Unknown,
+            (_, built) if self.adopted(v) => match self.makes_anew(e, env, cx) {
+                true => built,
+                false => ValueSource::Unknown,
+            },
             (ValueSource::Unknown, built) => built,
             // the whole of it was built outside the pass
             (ValueSource::Parts, built @ (ValueSource::Unsourced | ValueSource::Decoded)) => built,
@@ -732,16 +767,24 @@ impl<'p> Machine<'p> {
         self.eval(e, env, cx).map(|value| (e, value))
     }
 
-    /// Notes that TLC returns `v`, the value of `e`, as the result of a `\cup` with an empty set,
-    /// unless nothing but the union can reach it
+    /// Notes that TLC returns `v`, the value of `e`, as the result of an operator it gives a
+    /// source, a `\cup` with an empty set or a `DOMAIN`, unless nothing else can reach it
     pub(crate) fn returned_operand(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) {
-        if self.in_diagnostic()
-            && !self
-                .origin(e, env, cx)
-                .is_ok_and(|at| builds_with_source(at.e))
-        {
+        if self.in_diagnostic() && !self.makes_anew(e, env, cx) {
             self.adopt(v);
         }
+    }
+
+    /// Whether `e` makes the value it evaluates to in `env` and `cx` anew, so nothing else
+    /// shares it
+    fn makes_anew(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> bool {
+        self.origin(e, env, cx).is_ok_and(|at| match &at.e.kind {
+            // these may return an operand itself
+            ExprKind::Builtin(BuiltinId::Union | BuiltinId::Domain, _) => false,
+            ExprKind::FuncCons(..)
+            | ExprKind::Builtin(BuiltinId::ColonGt | BuiltinId::Range, _) => true,
+            _ => builds_with_source(at.e),
+        })
     }
 
     /// The source an error comparing two operands leaves through. TLC compares through the left
