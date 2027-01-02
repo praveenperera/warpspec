@@ -1,6 +1,9 @@
-HANDOVER: aebaa757d432722d2ea0a4e3b1d0cc3eb0888022
+WORKING
+Mode: 1 "permissionMode":"auto"
 
 # Removal of the production rustc CPU backend
+
+**A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` could not be installed yet (no candidate). Now: step 1 below is edited (`tests/generate_mode.rs`), its test run is next, then steps 2 to 7.
 
 Written for a session that has the brief and none of my memory. The product work is finished. What is left is one small test fix, the rest of the audit modules, and the final checks. Nothing is running and nothing is uncommitted. `cloud/cranelift-only` is at the commit above, and it builds.
 
