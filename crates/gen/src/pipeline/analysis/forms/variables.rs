@@ -175,20 +175,33 @@ impl Naming {
     }
 }
 
-/// The parameter that `e` names, and how its argument has to name a variable for `e` to name
-/// it as `naming`
-fn formal<'a>(e: &'a Expr, naming: Naming, scope: &Scope<'a>) -> Option<((ExprId, u32), Naming)> {
-    let (slot, naming) = match (&e.kind, naming) {
-        (ExprKind::Local(slot), _) => (*slot, naming),
-        (ExprKind::Prime(x), Naming::Primed) if let ExprKind::Local(slot) = x.kind => {
-            (slot, Naming::Plain)
+/// The parameter that `e` names, here or through the names of a LET, and how its argument has to
+/// name a variable for `e` to name it as `naming`
+fn formal<'a>(
+    mut e: &'a Expr,
+    mut naming: Naming,
+    scope: &Scope<'a>,
+) -> Option<((ExprId, u32), Naming)> {
+    let mut scope = scope.clone();
+    for _ in 0..DEPTH {
+        let slot = match &e.kind {
+            ExprKind::Label(x) => {
+                e = x;
+                continue;
+            }
+            ExprKind::Prime(x) if naming == Naming::Primed => {
+                (e, naming) = (x, Naming::Plain);
+                continue;
+            }
+            ExprKind::Local(slot) => *slot,
+            _ => return None,
+        };
+        if let Origin::Parameter(body, index) = scope.origin(slot) {
+            return Some(((body, index), naming));
         }
-        _ => return None,
-    };
-    match scope.origin(slot) {
-        Origin::Parameter(body, index) => Some(((body, index), naming)),
-        _ => None,
+        (e, scope) = scope.alias(slot)?;
     }
+    None
 }
 
 /// What the assignments of the search say of each variable

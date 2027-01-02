@@ -1697,3 +1697,50 @@ Inv == {inv}
     let [spec, cfg] = ["tla", "cfg"].map(|ext| path(ext).to_str().unwrap().to_string());
     (dir, spec, cfg)
 }
+
+/// A LET that names a parameter assigns the variable the call passes, and no other
+#[test]
+fn an_operator_assigns_through_a_name_of_its_parameter() {
+    models(&[
+        Model {
+            name: "AliasAssigns",
+            defs: "Keep(v, S) == LET u == v IN u' = S",
+            init: r"s = {x \in {1, 2} : x = 1}",
+            next: r"Keep(s, {x \in {1, a} : x = a})",
+            test: r"(n = 1 /\ s = {1}) \/ a \in s",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (5, 7, 3)),
+        },
+        Model {
+            name: "AliasOfAlias",
+            defs: "Keep(v, S) == LET u == v IN LET w == u IN w' = S",
+            init: r"s = {x \in {1, 2} : x = 1}",
+            next: r"Keep(s, {x \in {1, a} : x = a})",
+            test: r"1 \in s \/ a \in s",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "AliasCompares",
+            defs: "Same(v) == LET u == v IN u = {1}",
+            init: r"s = {x \in {1, 2} : x = 1}",
+            next: r"s' = {x \in {1, 2} : x = n}",
+            test: r"Same(s) \/ 2 \in s",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "AliasPrimed",
+            defs: "Keep(v, S) == LET u == v IN u = S",
+            init: r"s = {x \in {1, 2} : x = 1}",
+            next: r"Keep(s', {x \in {1, a} : x = a})",
+            test: r"1 \in s \/ a \in s",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+    ]);
+}
