@@ -25,6 +25,8 @@ mod project;
 mod span;
 mod widen;
 
+pub use self::project::Seen;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
@@ -667,7 +669,7 @@ mod tests {
             assert_eq!(right, first);
         }
         assert!(matches!(s.get(first), Shape::Atoms(vs) if vs.len() == 9));
-        let (sort, bounds) = s.project_with(first, None, Maps::Stored);
+        let (sort, bounds) = s.project_with(first, Seen::NOTHING, Maps::Stored);
         assert_eq!(sort, Sort::Dynamic);
         assert!(matches!(bounds, Bounds::FiniteDomain(vs) if vs.len() == 9));
 
@@ -692,7 +694,7 @@ mod tests {
             assert_eq!(s.join(xy, z), h_first);
             assert_eq!(s.join(x, yz), h_first);
         }
-        let (h_sort, h_bounds) = s.project_with(h_first, None, Maps::Stored);
+        let (h_sort, h_bounds) = s.project_with(h_first, Seen::NOTHING, Maps::Stored);
         assert_eq!(h_sort, Sort::Seq(Box::new(Sort::Int)));
         assert!(matches!(
             h_bounds,
@@ -834,7 +836,7 @@ mod tests {
             "expected 4-element Atoms regardless of join order, got {:?}",
             s.get(joined)
         );
-        let (sort, bounds) = s.project_with(joined, None, Maps::Stored);
+        let (sort, bounds) = s.project_with(joined, Seen::NOTHING, Maps::Stored);
         assert_eq!(sort, Sort::Dynamic);
         assert!(matches!(bounds, Bounds::FiniteDomain(vs) if vs.len() == 4));
 

@@ -129,3 +129,33 @@ fn a_set_that_outgrows_its_guess_gets_a_bit_for_each_integer() {
         assert_eq!(widened(&v), [true], "{v}");
     }
 }
+
+/// How many records there are says nothing of how many the sets hold
+#[test]
+fn a_small_set_of_many_possible_members_starts_small() {
+    for (name, totals, body) in [
+        (
+            "Few",
+            (5, 11, 4),
+            "VARIABLE s\n\
+             Msg == [from : 1..100, to : 1..100]\n\
+             Init == s = {[from |-> 1, to |-> 2], [from |-> 3, to |-> 99]}\n\
+             Next == \\/ s' = {[from |-> m.to, to |-> m.from] : m \\in s} \\cup {m \\in s : m.from > 1}\n\
+             \x20       \\/ s' = {m \\in s : m.from < m.to}\n\
+             Inv == s \\subseteq Msg\n",
+        ),
+        (
+            "Filtered",
+            (7, 7, 4),
+            "VARIABLE s, n\n\
+             Msg == (1..60) \\X (1..60)\n\
+             Init == n \\in {0, 1} /\\ s = {m \\in Msg : m[1] + m[2] < 4 + n}\n\
+             Next == n < 3 /\\ n' = n + 1 /\\ s' = {<<(m[2] % 50) + 1, m[1]>> : m \\in s} \\cup s\n\
+             Inv == Cardinality(s) < 30\n",
+        ),
+    ] {
+        for v in answers((name, body, ""), 0, totals) {
+            assert!(widened(&v).is_empty(), "{name}");
+        }
+    }
+}

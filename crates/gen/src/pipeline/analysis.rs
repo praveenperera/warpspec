@@ -48,7 +48,7 @@ pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
-use self::shape::{Guessed, GuessedShape};
+use self::shape::{Guessed, GuessedShape, Seen};
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{
     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
@@ -567,13 +567,12 @@ pub(super) struct LayoutHints<'i> {
     vars: Vec<GuessedShape>,
     /// How each of `vars` was arrived at
     proofs: Vec<BoundProof>,
-    /// Pre-widen shapes observed in the initial exact rounds, preserving concrete integer bounds
-    /// when a growing side is later left open
-    exact_vars: Vec<GuessedShape>,
+    /// What each of `vars` held before it was widened
+    seen: Vec<Seen>,
     /// What the VIEW gives on those states, where the cfg names one
     view: Option<GuessedShape>,
-    /// What the VIEW gives on the states of [`Self::exact_vars`]
-    exact_view: Option<GuessedShape>,
+    /// What the VIEW gives on those values
+    seen_view: Seen,
 }
 
 /// What one variable or the VIEW is laid out for
@@ -598,8 +597,8 @@ impl LayoutHints<'_> {
     pub(super) fn project(mut self, maps: Maps, symbols: bool) -> Projection {
         self.shapes.symbols = symbols;
         let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
-        let mut one = |v: GuessedShape, exact: Option<GuessedShape>, maps: Maps, proof| {
-            let (sort, bounds) = self.shapes.project_with(v, exact, maps);
+        let mut one = |v: GuessedShape, seen: Seen, maps: Maps, proof| {
+            let (sort, bounds) = self.shapes.project_with(v, seen, maps);
             (sort != Sort::Bottom).then_some(Hint {
                 sort,
                 bounds,
@@ -607,7 +606,14 @@ impl LayoutHints<'_> {
             })
         };
         let vars = (self.vars.iter().zip(&self.proofs).enumerate())
-            .map(|(i, (v, proof))| one(*v, self.exact_vars.get(i).copied(), maps, *proof))
+            .map(|(i, (v, proof))| {
+                one(
+                    *v,
+                    self.seen.get(i).copied().unwrap_or(Seen::NOTHING),
+                    maps,
+                    *proof,
+                )
+            })
             .collect();
         // the VIEW is read off the variables' shapes, so it is known no better than the worst
         let worst = (self.proofs.iter().copied())
@@ -618,7 +624,7 @@ impl LayoutHints<'_> {
             })
             .unwrap_or(BoundProof::Settled);
         // a map in a VIEW is one the layout refuses by name
-        let view = (self.view).map(|v| one(v, self.exact_view, Maps::Stored, worst));
+        let view = (self.view).map(|v| one(v, self.seen_view, Maps::Stored, worst));
         Projection {
             vars,
             view,

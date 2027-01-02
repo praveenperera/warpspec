@@ -25,7 +25,7 @@ use warpspec_sema::startup::CompilerInput;
 
 use super::LayoutHints;
 use super::search::SearchPlan;
-use super::shape::{Shape, ShapeId, Shapes};
+use super::shape::{Seen, Shape, ShapeId, Shapes};
 use crate::pipeline::control::{Halt, Polling};
 use crate::pipeline::symmetry::Group;
 
@@ -121,40 +121,45 @@ pub(super) fn infer<'a>(
     };
     let Searched {
         states,
-        exact: exact_states,
+        exact,
+        first,
         proofs,
     } = run.search(search);
-    let mut vars = run.parts(states);
-    let mut exact_vars = run.parts(exact_states);
-    if let Some(group) = symmetry {
-        vars = vars.into_iter().map(|v| run.s.closed(v, group)).collect();
-        exact_vars = exact_vars
-            .into_iter()
-            .map(|v| run.s.closed(v, group))
-            .collect();
-    }
-    let states = run.state(vars.clone());
-    let exact_states = run.state(exact_vars.clone());
-    let [view, exact_view] = [states, exact_states].map(|states| {
-        input.plan.view.as_ref().map(|view| {
-            let read = Cx {
-                env: ROOT,
-                now: states,
-                next: states,
-                init: false,
-            };
-            run.eval(view, read)
-        })
-    });
+    let [(vars, view), (exact, exact_view), (first, first_view)] =
+        [states, exact, first].map(|s| {
+            let mut vars = run.parts(s);
+            if let Some(group) = symmetry {
+                vars = vars.into_iter().map(|v| run.s.closed(v, group)).collect();
+            }
+            let states = run.state(vars.clone());
+            let view = input.plan.view.as_ref().map(|view| {
+                let read = Cx {
+                    env: ROOT,
+                    now: states,
+                    next: states,
+                    init: false,
+                };
+                run.eval(view, read)
+            });
+            (vars, view)
+        });
     match run.halted {
         Some(halt) => Err(halt),
         None => Ok(LayoutHints {
             shapes: run.s,
             vars,
             proofs,
-            exact_vars,
+            seen: (exact.into_iter().zip(first))
+                .map(|(exact, first)| Seen {
+                    exact: Some(exact),
+                    first: Some(first),
+                })
+                .collect(),
             view,
-            exact_view,
+            seen_view: Seen {
+                exact: exact_view,
+                first: first_view,
+            },
         }),
     }
 }
