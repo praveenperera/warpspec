@@ -317,8 +317,9 @@ fn files_go_to_the_cache_where_no_spill_directory_is_named() {
 
 /// Every table under every memory option, with the temporal graph's own budget at its default and
 /// at nothing: TLC's counts and verdicts each time, and every file in the one directory the run's
-/// files go to. A budget too small for the search or its graph must fill that directory, and a
-/// default one must leave it alone. The system's temporary directory is a regular file
+/// files go to. A budget too small for the search or its graph must fill that directory, and one
+/// with room must leave it alone. A default budget is a share of the memory free just then, so
+/// only the place of its files is known. The system's temporary directory is a regular file
 #[cfg(unix)]
 #[test]
 fn every_storage_option_keeps_tlcs_answer_and_one_place_for_files() {
@@ -363,11 +364,14 @@ fn every_storage_option_keeps_tlcs_answer_and_one_place_for_files() {
         for table in tables {
             let growing = !table.contains(&"--slots") && !table.contains(&"--compact");
             let compact = table.contains(&"--compact");
+            // whether the user names the directory, and whether the budget is too small if known
             for (memory, named, small) in [
-                (&[][..], false, false),
-                (&["--spill"], true, false),
-                (&["--spill", "--spill-ram", "4K"], true, true),
-                (&["--auto-ram", "4K"], false, true),
+                (&[][..], false, None),
+                (&["--spill"], true, None),
+                (&["--spill", "--spill-ram", "4G"], true, Some(false)),
+                (&["--spill", "--spill-ram", "4K"], true, Some(true)),
+                (&["--auto-ram", "4G"], false, Some(false)),
+                (&["--auto-ram", "4K"], false, Some(true)),
             ] {
                 if !growing && memory.first() == Some(&"--auto-ram") {
                     continue;
@@ -402,18 +406,24 @@ fn every_storage_option_keeps_tlcs_answer_and_one_place_for_files() {
                     // the graph has a budget of its own beside a compact table or where no
                     // option sets one, and a share of the search's otherwise
                     let graph_small = if compact || memory.is_empty() {
-                        graph_ram.is_some()
+                        graph_ram.map(|_| true)
                     } else {
                         small
                     };
-                    if *temporal {
+                    if let (true, Some(want)) = (*temporal, graph_small) {
                         let spilled = &v["runner"]["extra"]["liveness"]["spilled"];
-                        assert_eq!(*spilled, graph_small, "{at}: {v}");
+                        assert_eq!(*spilled, want, "{at}: {v}");
                     }
-                    let used = small || *temporal && graph_small;
                     let in_dir = made(&dir).expect("the spill directory") != before;
                     let in_cache = spills_in(&cache).exists();
-                    assert_eq!((in_dir, in_cache), (used && named, used && !named), "{at}");
+                    let elsewhere = if named { in_cache } else { in_dir };
+                    assert!(!elsewhere, "{at}: the wrong place");
+                    let parts = [small, if *temporal { graph_small } else { Some(false) }];
+                    if parts.contains(&Some(true)) {
+                        assert!(in_dir || in_cache, "{at}: no files");
+                    } else if parts == [Some(false); 2] {
+                        assert!(!in_dir && !in_cache, "{at}: files nothing needed");
+                    }
                     assert_eq!(left_in(&dir), Vec::<String>::new(), "{at}");
                     if in_cache {
                         assert_spilled_in(&cache, &at);
@@ -423,7 +433,7 @@ fn every_storage_option_keeps_tlcs_answer_and_one_place_for_files() {
             }
         }
     }
-    assert_eq!(ran, 126);
+    assert_eq!(ran, 180);
 }
 
 /// A compact table's search and its graph both spill under the user's directory, and the graph
