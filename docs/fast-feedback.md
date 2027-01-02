@@ -67,7 +67,9 @@ crate it builds from, or the models. `ci.yml` runs the slice's tests again and d
 The job starts from the crates the last push to `master` compiled. Cargo rebuilds a crate whose
 files are newer than its build, and a checkout makes every file new, so `scripts/ci_mtimes.py`
 gives each file whose Git object is in the cached record the time its content first came in. A
-changed or unknown file stays new and its crate is compiled. `ci.yml` does not use this cache.
+changed or unknown file stays new and its crate is compiled. That push compiles the unit tests with
+`ci_tests.py slice-units`, which builds them as the slice does, so that the slice can use them.
+`ci.yml` does not use this cache.
 
 Measured on January 2, 2027, on GitHub's free `ubuntu-24.04` runners: one run for each change, in
 seconds from the start of the run, its queue included.

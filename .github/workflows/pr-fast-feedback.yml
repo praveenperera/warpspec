@@ -123,9 +123,7 @@ jobs:
         if: steps.plan.outputs.rust == 'true' && github.event_name == 'push'
         run: |
           cargo test --locked --no-run -p warpspec --test alias --test soundness_audit
-          for crate in gen interp tableau; do
-            cargo test --locked --no-run -p "warpspec-$crate" --lib
-          done
+          python3 scripts/ci_tests.py slice-units warpspec-gen warpspec-interp warpspec-tableau
           cargo test --locked --no-run --manifest-path xtask/Cargo.toml --lib --test completion_gate
       - name: Save our own crates
         if: github.event_name == 'push'
