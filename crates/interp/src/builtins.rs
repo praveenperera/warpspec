@@ -264,6 +264,13 @@ impl<'p> Machine<'p> {
         if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
             if replay == Replay::ReadRegister {
                 self.tlc_get_key(args, env, cx)?;
+            } else if matches!(bi, BuiltinId::Print | BuiltinId::PrintT) {
+                let shown: Vec<_> = (args.iter())
+                    .map(|arg| self.held(arg, env, cx))
+                    .collect::<R<_>>()?;
+                shown
+                    .iter()
+                    .try_for_each(|v| self.print_operand(v).map(drop))?;
             } else {
                 for arg in args {
                     self.eval(arg, env, cx)?;
