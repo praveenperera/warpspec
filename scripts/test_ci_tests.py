@@ -2150,12 +2150,25 @@ class TimingWeightedShards(unittest.TestCase):
                  for group in split]
         self.assertLess(max(loads), 1.05 * min(loads))
 
+    def test_the_recorded_audit_times_leave_no_shard_idle(self):
+        suite = "soundness_audit"
+        self.enterContext(patch.dict(os.environ, {ci.TEST_RUSTC: "1"}))
+        timings = ci.load_timings(suite)
+        split = ci.suite_shards(suite, sorted(timings), ci.ALL_SHARDED[suite], timings)
+        self.assertEqual(sorted(n for shard in split for n in shard), sorted(timings))
+        # a shard ends no sooner than its longest test, nor than its threads share the work
+        ends = [max(sum(timings[n] for n in group) / ci.SHARD_THREADS[suite], *(timings[n] for n in group), 0)
+                for group in split]
+        self.assertGreater(min(ends), 0.95 * statistics.median(ends))
+
     def test_audit_isolates_the_longest_case_and_balances_the_rest(self):
         suite = "soundness_audit"
         self.enterContext(patch.dict(os.environ, {ci.TEST_RUSTC: "1"}))
         timings = ci.load_timings(suite)
         longest = max(timings, key=timings.get)
-        self.assertGreaterEqual(timings[longest], 40 * 60)
+        # longer than each other shard takes on both its threads
+        timings[longest] = 1.2 * sum(timings.values()) / 34
+        self.enterContext(patch.object(ci, "load_timings", return_value=timings))
         fallback = statistics.median(timings.values())
         names = sorted([*timings, *(f"new::{i}" for i in range(150))])
         split = ci.suite_shards(suite, names, ci.ALL_SHARDED[suite], timings)

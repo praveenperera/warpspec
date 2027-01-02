@@ -25,6 +25,13 @@ class Durations(unittest.TestCase):
                    (13, "test result: ok. 1 passed; 0 failed; finished in 1.00s"))
         self.assertEqual(ci_timings.test_seconds(text, 1), {"a": 3, "b": 6, "c": 1})
 
+    def test_a_failed_test_keeps_its_recorded_time(self):
+        text = log((0, "running 3 tests"), (2, "test a ... ok"), (3, "test b ... FAILED"), (4, "test c ... FAILED"),
+                   (4, "test result: FAILED. 1 passed; 2 failed; finished in 4.00s"))
+        measured = ci_timings.test_seconds(text, 1)
+        self.assertEqual(measured, {"a": 2})
+        self.assertEqual(ci_timings.unmeasured(text, measured, {"a": 50, "b": 60, "gone": 70}), {"b": 60})
+
     def test_suites_take_their_own_totals_and_unit_tests_take_none(self):
         text = log((0, f"\x1b[1m\x1b[92m     Running\x1b[0m unittests src/main.rs (target/warpspec-{HASH})"),
                    (1, f"\x1b[1m\x1b[92m     Running\x1b[0m tests/alias.rs (target/alias-{HASH})"),
