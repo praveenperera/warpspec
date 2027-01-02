@@ -204,6 +204,15 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             IntegrationTest,
             SimulationInitialProperty,
         ),
+        ("InitProp", IntegrationTest, SimulationInitialProperty),
+        ("LiveFrontier", IntegrationTest, SimulationInitialProperty),
+        ("LiveStop", IntegrationTest, SimulationInitialProperty),
+        (
+            "PropRuntimeNotBoolean",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        ("LiveInitPrint", IntegrationTest, SimulationInitialProperty),
     ]
 };
 

@@ -42,6 +42,7 @@ import tlc2.value.impl.Value;
 import util.Assert.TLCRuntimeException;
 import util.SimpleFilenameToStream;
 import util.ToolIO;
+import util.WrongInvocationException;
 
 public final class TraceValidateDriver {
     private static final Gson JSON = new GsonBuilder()
@@ -764,6 +765,9 @@ public final class TraceValidateDriver {
                             if (failed != null && failed.kind == Kind.Evaluation) return;
                     }
                 }
+            } catch (WrongInvocationException e) {
+                if (!e.getMessage().contains("too many elements")) throw e;
+                return;
             } catch (EvalException | TLCRuntimeException | FingerprintException e) {
                 requireEvaluationError(e);
                 return;

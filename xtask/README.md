@@ -651,7 +651,9 @@ case and part (`counts`, `depth`, `trace`, `prints`, `repeated-prints`, `registe
 v0.4.0 gave, and fails once it is TLC's. An entry for a `trace` also holds where TLC replayed the
 build's, and `shows`, the states of one trace, allows that trace alone. None can name a wrong verdict. A release also needs
 `documented`, a heading of `docs/tlc-compatibility.md`. Where TLC's answer is a
-bug listed in `docs/tlc-compatibility.md`, giving it fails. These rules cover what TLC does not
+bug listed in `docs/tlc-compatibility.md`, giving it fails. TLC's simulator never checks an initial
+property, so a walk of such a model must fail as TLC's breadth-first search does, or in an initial
+state that TLC confirms. These rules cover what TLC does not
 decide:
 
 - The reference is TLC with `-noGenerateSpecTE`. By default TLC loads `_TLCTrace` and the modules
@@ -690,7 +692,7 @@ build that ends so is held to. `null` means that TLC's own runs differ there, so
 | Field | What is checked |
 |---|---|
 | `trace.only` | Eight runs or more showed this trace and no other, so the build must show it |
-| `trace: "replayed"` | TLC showed several traces, or ran too seldom to rule out another. TLC replays the build's: it must start in an initial state, take only steps of the model, stay within the constraints, and have the failure in its last state and in none before. A trace TLC refuses is `WRONG`, and one it could not replay is `BROKEN` |
+| `trace: "replayed"` | TLC showed several traces, or ran too seldom to rule out another. TLC replays the build's: it must start in an initial state, take only steps of the model, stay within the constraints, and have the failure in its last state and in none before. A trace TLC refuses is `WRONG`, and one it could not replay is `BROKEN`. TLC replays the variables, so the names a state shows are compared with the breadth-first trace's, where an `ALIAS` changes them |
 | `trace.unjudged` | TLC cannot replay a trace of its own here, and this says why. The trace is not checked |
 | `states` | The trace's length, for `-dfid` only. With one worker TLC explores everything up to a level before it goes one deeper, so it finds the failure at the least depth that has one |
 | `prints`, `trace_prints`, `registers` | What each run printed and the values of its registers |

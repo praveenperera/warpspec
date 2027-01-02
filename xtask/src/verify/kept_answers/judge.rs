@@ -15,7 +15,7 @@ use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
 use super::record::{Case, CaseId, Digests, Mode, Record, Row, Scope, Tlc, Was};
 use super::replay::Replay;
-use super::walks::{beside_lasso, beside_one, shows_another_lasso};
+use super::walks::{beside_lasso, beside_one, names_other_values, shows_another_lasso};
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 
@@ -366,7 +366,7 @@ impl fmt::Display for Loss {
             Self::TlcsWrongAnswer(bug) => write!(f, "TLC's wrong answer ({bug})"),
             Self::NotSound(bug) => write!(
                 f,
-                "not the failure TLC finds in the model without what its bug needs ({bug})"
+                "not the failure TLC finds where its bug does not apply ({bug})"
             ),
             Self::IllegalTrace(why) => write!(f, "TLC refuses the trace: {why}"),
             Self::UnjudgedTrace(why) => write!(f, "TLC could not replay the trace: {why}"),
@@ -842,6 +842,11 @@ enum Reference<'a> {
         answer: &'a Answer,
         bug: Option<TlcBug>,
     },
+    /// That of TLC's breadth-first search, as its walks ignore a false initial property
+    Breadth {
+        answer: &'a Answer,
+        bug: TlcBug,
+    },
     /// None is known to be sound: TLC's is a documented bug's, and the baseline gave it too or
     /// gave none
     OnlyTlcsWrong(TlcBug),
@@ -854,6 +859,11 @@ impl<'a> Reference<'a> {
         match (tlc, row.was.get(mode)) {
             (Tlc::Answered(_) | Tlc::Walks(_), was) => {
                 match (row.case.tlc_bug(mode.search()), was) {
+                    (Some(bug @ TlcBug::SimulationInitialProperty), _)
+                        if let Tlc::Answered(answer) = &row.tlc.breadth =>
+                    {
+                        Self::Breadth { answer, bug }
+                    }
                     (Some(bug), Was::Answered { answer, .. })
                         if !same_verdict(tlc, answer, mode) =>
                     {
@@ -890,7 +900,11 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                 (Was::NotCaptured(limit), _) => {
                     return Finding::Excused(Excuse::NotCaptured(*limit));
                 }
-                (_, Reference::OnlyTlcsWrong(_)) => false,
+                (_, Reference::OnlyTlcsWrong(_))
+                | (Was::MatchedTlc(_), Reference::Breadth { .. }) => false,
+                (Was::Answered { answer, .. }, Reference::Breadth { answer: sound, .. }) => {
+                    answer.verdict() == sound.verdict().in_mode(mode)
+                }
                 (Was::MatchedTlc(_), _) | (Was::Answered { .. }, Reference::Baseline { .. }) => {
                     true
                 }
@@ -926,7 +940,9 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                     (Some(beside_lasso(known, got, mode)), Loss::NotTlcs)
                 }
                 Reference::Tlc(tlc) => (tlc.differences(got, mode), Loss::NotTlcs),
-                Reference::Baseline { bug: Some(bug), .. } | Reference::OnlyTlcsWrong(bug)
+                Reference::Baseline { bug: Some(bug), .. }
+                | Reference::Breadth { bug, .. }
+                | Reference::OnlyTlcsWrong(bug)
                     if same_verdict(tlc, got, mode) =>
                 {
                     return Finding::Lost(Loss::TlcsWrongAnswer(bug));
@@ -941,8 +957,21 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                 {
                     return Finding::Lost(Loss::NotSound(bug));
                 }
+                Reference::Breadth { answer, bug } => {
+                    if !fails_at_once(answer, got, mode) {
+                        return Finding::Lost(Loss::NotSound(bug));
+                    }
+                    (None, Loss::NotTlcs)
+                }
                 Reference::OnlyTlcsWrong(_) | Reference::None => (None, Loss::NotTlcs),
             };
+            if let (Some(differs), Tlc::Answered(breadth)) = (&mut differs, &row.tlc.breadth)
+                && got.replay == Replay::Legal
+                && names_other_values(&breadth.trace, &got.trace)
+                && !differs.contains(&Aspect::Part(Part::Trace))
+            {
+                differs.push(Aspect::Part(Part::Trace));
+            }
             if let Some(differs) = &mut differs
                 && is_shown
             {
@@ -975,6 +1004,14 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
             }
         }
     }
+}
+
+/// Whether the walk `got` fails as `breadth` does, which checks the initial properties, or in one
+/// that TLC replayed. A search may meet an error in another part of the model first
+fn fails_at_once(breadth: &Answer, got: &Answer, mode: Mode) -> bool {
+    let replayed = got.replay == Replay::Legal && got.trace.len() == 1 && got.back_to.is_none();
+    got.verdict() == breadth.verdict().in_mode(mode)
+        || replayed && matches!(got.failure, Some(AnswerFailure::Properties(_)))
 }
 
 /// Whether `got` passes or fails as TLC does, whatever else it leaves out

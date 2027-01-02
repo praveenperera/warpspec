@@ -1,6 +1,7 @@
 //! What a search shows that TLC draws at random: each way it ended under several seeds, and the
 //! parts of the answer that no seed changed
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fmt;
 
@@ -208,7 +209,24 @@ pub(super) fn beside_one(known: &Answer, got: &Answer, search: Search, mode: Mod
     if let Replay::Illegal(_) = got.replay {
         differs.push(Aspect::IllegalTrace);
     }
+    if got.replay == Replay::Legal
+        && names_other_values(&known.trace, &got.trace)
+        && !differs.contains(&Aspect::Part(Part::Trace))
+    {
+        differs.push(Aspect::Part(Part::Trace));
+    }
     differs
+}
+
+/// Whether the states of `got` have none of the names that those of `known` have, as where one shows
+/// the cfg's `ALIAS` and the other the variables. TLC replays variables, so it does not see that
+pub(super) fn names_other_values(known: &[State], got: &[State]) -> bool {
+    let names = |states: &[State]| -> BTreeSet<Vec<String>> {
+        (states.iter())
+            .map(|state| state.keys().cloned().collect())
+            .collect()
+    };
+    !known.is_empty() && !got.is_empty() && names(known).is_disjoint(&names(got))
 }
 
 /// Whether `got` shows another cycle than TLC does, which TLC replayed: any fair behavior that

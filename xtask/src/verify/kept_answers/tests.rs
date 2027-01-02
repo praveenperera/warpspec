@@ -58,6 +58,10 @@ fn parsed(answer: serde_json::Value) -> Answer {
     serde_json::from_value(answer).unwrap()
 }
 
+fn parsed_tlc(tlc: serde_json::Value) -> Tlc {
+    serde_json::from_value(tlc).unwrap()
+}
+
 fn by(engine: Answering) -> By {
     By {
         engine: Some(engine),
@@ -874,6 +878,105 @@ fn tlcs_answer_fails_where_it_is_a_documented_bugs() {
             |failure| matches!(failure, Failure::Mode { mode, .. } if mode.way() == Way::Simulate)
         ),
         "a walk does not use the graph of orbits"
+    );
+}
+
+#[test]
+fn a_walk_shows_what_the_alias_names() {
+    let aliased = answer();
+    let mut walked = answer();
+    walked["trace"] = serde_json::json!([{"x": "0"}, {"x": "2"}]);
+    walked["replay"] = "legal".into();
+    let mut plain = walked.clone();
+    plain["trace"] = serde_json::json!([{"y": "0"}, {"y": "2"}]);
+    let differs = |got: &serde_json::Value| {
+        let [known, got] = [&aliased, got].map(|one| parsed(one.clone()));
+        walks::beside_one(&known, &got, Search::Simulate, Mode::AutoSimulate)
+    };
+    assert_eq!(differs(&walked), []);
+    assert_eq!(differs(&plain), [Aspect::Part(Part::Trace)]);
+
+    let walk = |got| {
+        let mut record = record();
+        let tlc = parsed_tlc(serde_json::json!({"walks": [{
+            "exit": 12, "failure": {"invariant": "Inv"}, "trace": "replayed", "states": null,
+            "prints": null, "trace_prints": null, "registers": null,
+        }]}));
+        case(&mut record).tlc.simulate = tlc;
+        let evidence = kept_but(&record, Mode::AutoSimulate, gave(got));
+        (judged(&record, &evidence).into_iter())
+            .filter(|one| {
+                matches!(
+                    one,
+                    Failure::Mode {
+                        mode: Mode::AutoSimulate,
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(walk(walked), []);
+    assert_eq!(
+        walk(plain),
+        [lost(
+            Mode::AutoSimulate,
+            Loss::NotTlcs(vec![Aspect::Part(Part::Trace)])
+        )]
+    );
+}
+
+/// TLC's simulator never checks an initial property, and its breadth-first search does
+#[test]
+fn a_walk_fails_as_a_false_initial_property_demands() {
+    let of = |exit: i32, failure: serde_json::Value, states: usize, replay: &str| {
+        let states: Vec<_> = (0..states)
+            .map(|x| serde_json::json!({"x": x.to_string()}))
+            .collect();
+        serde_json::json!({
+            "exit": exit, "counts": null, "failure": failure, "trace": states, "back_to": null,
+            "prints": [], "trace_prints": [], "registers": [], "replay": replay,
+        })
+    };
+    let property = |name: &str| serde_json::json!({"properties": [name]});
+    let mut record = record();
+    let row = case(&mut record);
+    row.case.cfg = "InitProp".to_owned();
+    row.tlc.breadth = Tlc::Answered(parsed(of(13, property("NoZero"), 1, "not_asked")));
+    row.tlc.simulate = Tlc::Answered(parsed(of(0, serde_json::Value::Null, 0, "not_asked")));
+    let walk = |answer| -> Vec<Failure> {
+        judged(
+            &record,
+            &kept_but(&record, Mode::AutoSimulate, gave(answer)),
+        )
+        .into_iter()
+        .filter(|one| {
+            matches!(
+                one,
+                Failure::Mode {
+                    mode: Mode::AutoSimulate,
+                    ..
+                }
+            )
+        })
+        .collect()
+    };
+    let bug = TlcBug::SimulationInitialProperty;
+    let lost = |why| vec![lost(Mode::AutoSimulate, why)];
+
+    assert_eq!(walk(of(13, property("NoZero"), 1, "legal")), []);
+    assert_eq!(walk(of(13, property("Other"), 1, "legal")), []);
+    assert_eq!(
+        walk(of(13, property("Other"), 2, "legal")),
+        lost(Loss::NotSound(bug))
+    );
+    assert_eq!(
+        walk(of(12, serde_json::json!({"invariant": "Inv"}), 1, "legal")),
+        lost(Loss::NotSound(bug))
+    );
+    assert_eq!(
+        walk(of(0, serde_json::Value::Null, 0, "not_asked")),
+        lost(Loss::TlcsWrongAnswer(bug))
     );
 }
 
