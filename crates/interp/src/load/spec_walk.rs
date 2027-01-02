@@ -39,6 +39,13 @@ pub(super) enum Part<'a> {
     Opaque { name: String, ast: &'a Ast },
 }
 
+/// Whether the source writes `n` with no arguments: each of `args` is a parameter of an
+/// instance around the definition that names `n`, which the loader passes on and TLC keeps in the
+/// instance's substitutions
+fn names_alone(n: &lower::Name, args: &[Ast]) -> bool {
+    n.synthetic_args() as usize == args.len()
+}
+
 impl Loader<'_> {
     pub(super) fn init_source(&self, a: &Ast) -> Option<InitSource> {
         self.init_node(a, true)
@@ -208,9 +215,10 @@ impl Loader<'_> {
             Ast::Apply(n, args) => {
                 match self.spec_operator(n, scope, args)? {
                     // TLC keeps an application inside an INSTANCE's substitutions whole
-                    Some(op) if !*substituted => {
+                    Some(op) if !*substituted || names_alone(n, args) => {
                         let body = op.body;
-                        let substituted = op.def.is_some_and(|d| self.substitutes(d));
+                        let wrapped = op.def.is_some_and(|d| self.substitutes(d));
+                        let substituted = wrapped || (*substituted && names_alone(n, args));
                         let scope = op.call(args, scope).ok_or_else(|| {
                             unsupported(format!(
                                 "the SPECIFICATION's {n} applied to an operator the \
@@ -622,7 +630,7 @@ impl Loader<'_> {
                 // operator inside an INSTANCE's substitutions whole, so they are a state
                 // predicate or nothing TLC can check
                 let op = match self.spec_operator(n, scope, args)? {
-                    Some(op) if !*substituted => op,
+                    Some(op) if !*substituted || names_alone(n, args) => op,
                     _ => return leaf(out),
                 };
                 let (body, def) = (op.body, op.def);
@@ -632,7 +640,8 @@ impl Loader<'_> {
                 let inner = SpecPart {
                     ast: body,
                     scope: inner,
-                    substituted: def.is_some_and(|d| self.substitutes(d)),
+                    substituted: def.is_some_and(|d| self.substitutes(d))
+                        || (*substituted && names_alone(n, args)),
                 };
                 self.spec_unfold(&inner, ops, out, depth + 1)
             }
