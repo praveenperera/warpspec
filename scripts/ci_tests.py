@@ -705,10 +705,15 @@ def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: b
     if claim is None:
         return plan_jobs("full", linux_matrix(include_soundness=include_soundness),
                          macos=platform_jobs("macos"), windows=platform_jobs("windows"), host=True, action=True)
-    return focused_plan(workspace, claim)
+    return focused_plan(workspace, claim, soundness=needs_soundness(workspace, changed, claim))
 
 
-def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
+def needs_soundness(workspace: Workspace, changed: set[str], claim: Claim) -> bool:
+    """Whether select-audit can pick a module, or a test the release inventory lists can change"""
+    return bool(claim.whole or claim.linked) or any(map(workspace.audited, changed))
+
+
+def focused_plan(workspace: Workspace, claim: Claim, *, soundness: bool = True) -> dict[str, object]:
     """The jobs that hold a changed test, and those that build against a changed package"""
     whole, linked = claim.whole, claim.linked
     touched = {target.package for target in whole if target.suite is None}
@@ -738,7 +743,7 @@ def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
         windows=[core_job("windows")] if ported - {METAL} or core & whole else [],
         host=HOST in linked or any(target.package == HOST for target in whole),
         action=any(target.package == ACTION for target in whole),
-        soundness=bool(whole or linked))
+        soundness=soundness)
 
 
 def plan_jobs(scope: str, linux: list[dict[str, object]], *, macos: list[dict[str, object]],

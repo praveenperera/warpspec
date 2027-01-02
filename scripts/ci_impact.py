@@ -51,6 +51,9 @@ UNTESTED = {
 # the xtask job runs `gen models --check`, which reads the specs and models its catalog names
 CHECKED_TOOLS = ("xtask/src/gen.rs", "xtask/src/gen/")
 
+AUDIT_RULES = "xtask/src/audit.rs"
+AUDIT_SOURCES = "tests/soundness_audit"
+
 SKIPPED_DIRS = {"target", "node_modules"}
 LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 INCLUDE = re.compile(
@@ -346,6 +349,19 @@ class Workspace:
             and (read.search(text) or names & set(re.findall(r"\w+", text)))
             for target in self.read_by(Mention(path, False)).whole)
 
+    @cached_property
+    def audit_rules(self) -> tuple[str, ...]:
+        """The path prefixes for which `cargo xtask select-audit` picks soundness modules"""
+        source = (self.root / AUDIT_RULES).read_text()
+        table = source.partition("const RULES: ")[2].partition("= &[")[2].partition("\n];")[0]
+        return tuple(re.findall(r'\(\s*"([^"]+)",\s*(?:&\[|[A-Z_]+\b)', table))
+
+    def audited(self, path: str) -> bool:
+        """Whether select-audit can pick a module for `path`"""
+        return not path.endswith(".md") and path.startswith(
+            (AUDIT_SOURCES, *self.audit_rules))
+
+    @cache
     def claim(self, path: str) -> Claim | Everything | Untested:
         if path.startswith(PLAN_INPUTS):
             return Everything(f"{path} can change any job")
