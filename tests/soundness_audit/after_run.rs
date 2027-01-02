@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, tlc, write_spec};
 
@@ -362,10 +362,6 @@ Next == UNCHANGED x
 Inv == x = 1
 ====
 ";
-
-/// Why a compiled walk asked for by name leaves TLC's `-seed` draws alone
-const WALK_LEFT_TO_INTERPRETER: &str =
-    "this walk requires the interpreter for random or host values";
 
 #[test]
 fn a_simulation_reports_its_traces_times_the_workers() {
@@ -765,7 +761,7 @@ fn dfid_constraint_fault_exits_255_and_names_constraint() {
 /// FALSE)`) is rejected by `getPostConditionSpec()` before `-dumpTrace` or `-postCondition`
 /// run: after a BFS violation it leaves `trace.json` absent and keeps exit 12 without printing
 /// `Postcondition ... is false`; after a clean BFS run it exits 255; under `-simulate` it
-/// exits 151, where a compiled walk asked for by name leaves TLC's `-seed` to the interpreter
+/// exits 151
 #[test]
 fn constant_cfg_postcondition_skips_dumps_and_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -873,14 +869,6 @@ fn constant_cfg_postcondition_skips_dumps_and_matches_tlc() {
                 "PostFalseOk",
             ],
         );
-        if forced(b) {
-            assert_eq!(code, Some(1), "{b} PostFalseOk Sim: {text}");
-            assert!(
-                text.contains(WALK_LEFT_TO_INTERPRETER) && !text.contains("The post condition"),
-                "{b} PostFalseOk Sim: {text}"
-            );
-            continue;
-        }
         assert_eq!(code, Some(151), "{b} PostFalseOk Sim: {text}");
         assert!(
             text.contains("The post condition Post cannot be a constant."),

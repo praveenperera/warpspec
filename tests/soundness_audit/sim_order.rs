@@ -34,15 +34,6 @@ fn simulation_checks_invariants_before_constraint_errors() {
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{name} {b}: {text}");
-                assert!(
-                    text.contains("requires the interpreter")
-                        && !text.contains("The number of states generated:"),
-                    "{text}"
-                );
-                continue;
-            }
             assert_eq!(code, Some(12), "{name} {b}: {text}");
             assert!(
                 text.contains("Invariant Inv is violated.")
@@ -67,15 +58,6 @@ fn simulation_checks_invariants_before_constraint_errors() {
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{name} {b}: {text}");
-                assert!(
-                    text.contains("requires the interpreter")
-                        && !text.contains("The number of states generated:"),
-                    "{text}"
-                );
-                continue;
-            }
             assert_eq!(code, Some(255), "{name} {b}: {text}");
             assert!(
                 text.contains("TLC threw an unexpected exception.")
@@ -141,16 +123,11 @@ Second == x # 1
                 "SimInitialProperty",
             ],
         );
-        if matches!(b, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{b}: {text}");
-            assert!(text.contains("requires the interpreter"), "{text}");
-        } else {
-            assert_eq!(code, Some(13), "SimInitialProperty {b}: {text}");
-            assert!(
-                text.contains("InitProp") && !text.contains("No error has been found"),
-                "SimInitialProperty {b}: {text}"
-            );
-        }
+        assert_eq!(code, Some(13), "SimInitialProperty {b}: {text}");
+        assert!(
+            text.contains("InitProp") && !text.contains("No error has been found"),
+            "SimInitialProperty {b}: {text}"
+        );
 
         let (code, text) = tlc(d, b, &["-simulate", "num=2", "-depth", "4", "SimRank"]);
         assert_eq!(code, Some(12), "SimRank {b}: {text}");

@@ -251,7 +251,9 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
 
 /// TLC 2026.11.28 reads the old VIEW from its trace. After Inv changes the register,
 /// recovering x = 1 fails with exit 1. A changed initial view gives a null initial
-/// state and exit 12, or 255 with -continue. Neither run prints a complete trace
+/// state and exit 12 with 4 states, or 255 with -continue. No run prints a complete trace, so
+/// the check reports the search's own for the exit TLC keeps and stops without an answer for
+/// the others, as the compiled engine does for every VIEW that reads a register
 #[test]
 fn recovery_uses_the_view_stored_before_the_register_changed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -267,6 +269,15 @@ fn recovery_uses_the_view_stored_before_the_register_changed() {
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for flags in [vec![], vec!["--continue".into()]] {
                 let (code, v) = check(&p, &c, b, &flags);
+                if x == 0 && flags.is_empty() && !crate::evaluation_order::forces_compiled(b) {
+                    assert_eq!(code, Some(12), "{b}: {v}");
+                    assert_eq!(crate::support::stopped_counts(&v), (4, 4, 4), "{b}: {v}");
+                    let trace: Vec<_> = (v["trace"].as_array().unwrap().iter())
+                        .map(|s| s["vars"]["x"].as_u64())
+                        .collect();
+                    assert_eq!(trace, [0, 1, 2, 3].map(Some), "{b}: {v}");
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{flags:?} {b}: {v}");
                 assert_eq!(v["result"], "stopped", "{b}: {v}");
                 assert_eq!(
@@ -543,9 +554,8 @@ fn continue_refuses_a_trace_tlc_recovers_another_way() {
 /// left); and in `ContinueRecoveryPrints` Next prints register 1 as 4 and 5 for `x = 2` and
 /// `x = 3`, past the trace. The search once undid the recovery's writes, so it missed Inv's
 /// error and Late and printed 2 and 3. Tier 0 replays the step from the register values
-/// left by recovery and skips Inv on the successor already seen. The compiled
-/// searches, which do not run the recovery, refuse even with `--no-trace`, as TLC recovers
-/// every trace it meets
+/// left by recovery and skips Inv on the successor already seen. `--no-trace` changes none of
+/// it, as TLC recovers every trace it meets
 #[test]
 fn continue_keeps_the_registers_tlc_s_trace_recovery_writes() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -563,21 +573,15 @@ fn continue_keeps_the_registers_tlc_s_trace_recovery_writes() {
     );
     for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", writes]);
-        if matches!(b, "interp" | AUTO_COLD) {
-            assert_eq!(code, Some(255), "{writes} on {b}: {text}");
-            assert!(
-                text.contains(
-                    "3 states generated, 3 distinct states found, 0 states left on queue"
-                ),
-                "{text}"
-            );
-            assert!(
-                text.contains("State 3:") && text.contains("x = 2"),
-                "{text}"
-            );
-        } else {
-            assert_eq!(code, Some(1), "{writes} on {b}: {text}");
-        }
+        assert_eq!(code, Some(255), "{writes} on {b}: {text}");
+        assert!(
+            text.contains("3 states generated, 3 distinct states found, 0 states left on queue"),
+            "{text}"
+        );
+        assert!(
+            text.contains("State 3:") && text.contains("x = 2"),
+            "{text}"
+        );
         assert!(
             !text.contains("No error has been found"),
             "{writes} on {b}: {text}"
@@ -606,14 +610,6 @@ fn continue_keeps_the_registers_tlc_s_trace_recovery_writes() {
         let (pcode, ptext) = tlc(d, b, &["-continue", prints]);
         let quiet = ["--continue", "--no-trace", "--threads", "1"].map(String::from);
         let (qcode, v) = check(&p, &c, b, &quiet);
-        if matches!(b, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{late} on {b}: {text}");
-            assert!(!text.contains("Late is violated"), "{late} on {b}: {text}");
-            assert_eq!(pcode, Some(1), "{prints} on {b}: {ptext}");
-            assert_eq!(qcode, Some(1), "{late} --no-trace on {b}: {v}");
-            assert_eq!(v["result"], "stopped", "{late} --no-trace on {b}: {v}");
-            continue;
-        }
         assert_eq!(code, Some(0), "{late} on {b}: {text}");
         assert!(
             text.contains("Error: Invariant Inv is violated.")
@@ -654,8 +650,7 @@ fn continue_keeps_the_registers_tlc_s_trace_recovery_writes() {
 /// state, so TLC runs Init again there: exit 0 with 4 generated and 4 distinct. Tier 0 once
 /// ran Init for the first too, reaching a third state. Without -continue, an Init that
 /// reads the register TLC's Init again would not give the same state: TLC prints the two-state
-/// trace and exits 12, where tier 0 once refused. The compiled searches refuse a model that
-/// writes registers past a false invariant under -continue
+/// trace and exits 12, where tier 0 once refused
 #[test]
 fn tlc_holds_an_initial_state_it_prints_a_successor_s_trace_from() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -686,10 +681,6 @@ fn tlc_holds_an_initial_state_it_prints_a_successor_s_trace_from() {
         );
         for b in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(d, b, &["-continue", "-deadlock", name]);
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{name} on {b}: {text}");
-                continue;
-            }
             assert_eq!(code, Some(0), "{name} on {b}: {text}");
             assert!(
                 text.contains("Error: Invariant Inv is violated.") && text.contains(totals),
@@ -1636,29 +1627,25 @@ Next == A \/ B"#,
         }
         for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{v}");
-                assert_eq!(v["prints"], serde_json::json!([]), "{v}");
-                assert!(v["trace"].is_null() && v["stats"].is_null(), "{v}");
-            } else {
-                assert_eq!(code, Some(exit), "{backend}: {v}");
-                assert_eq!(v["prints"], serde_json::json!(prints), "{v}");
-                assert_eq!(v["stopped_bfs"]["generated"], generated, "{v}");
-                assert_eq!(v["stopped_bfs"]["distinct"], 2, "{v}");
-                assert_eq!(v["stopped_bfs"]["queue"], 1, "{v}");
-                assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
-                if exit != 255 {
-                    assert_eq!(v["trace"][1]["vars"]["x"], 2, "{v}");
-                }
-                if exit == 75 {
-                    assert_eq!(v["trace"][1]["tla"]["y"], "null", "{v}");
-                }
+            assert_eq!(code, Some(exit), "{backend}: {v}");
+            assert_eq!(v["prints"], serde_json::json!(prints), "{v}");
+            let totals = crate::support::stop_totals(&v);
+            assert_eq!(totals["generated"], generated, "{v}");
+            assert_eq!(totals["distinct"], 2, "{v}");
+            assert_eq!(totals["queue"], 1, "{v}");
+            assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+            if exit != 255 {
+                assert_eq!(v["trace"][1]["vars"]["x"], 2, "{v}");
+            }
+            if exit == 75 {
+                assert_eq!(v["trace"][1]["tla"]["y"], "null", "{v}");
             }
         }
     }
     // the trace walks increment the register, so the same failing slot follows a
-    // different successor. TLC adds it to the queue during the diagnostic pass
+    // different successor. TLC adds it to the queue during the diagnostic pass. A compiled
+    // claim does not tell whether the search had seen it, so the JIT stops and an automatic
+    // check searches again with the interpreter
     let write = r"TLCSet(1, TLCGet(1) + 1) /\ ";
     for (init, next, inv) in [
         (write, "", ""),

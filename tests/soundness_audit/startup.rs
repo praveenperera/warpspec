@@ -84,15 +84,6 @@ Inv == y = {expected}
                 assert_eq!(counts(&v), (257, 514, 1), "{at}");
                 assert_eq!(v["stats"]["init"], 257, "{at}");
                 assert_eq!(v["stats"]["init_generated"], 257, "{at}");
-            } else if forced(b) {
-                // Witness verification replays the live TLCGet in Init.
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                for field in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
-                    assert!(v[field].is_null(), "{field}: {at}");
-                }
             } else {
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["result"], "violation", "{at}");
@@ -817,7 +808,7 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
 
     let prime = "unsupported feature: a primed expression outside an action";
     let compose = INIT_COMPOSITION;
-    let enabled = "unsupported feature: an ENABLED outside a predicate over a stored state";
+    let enabled = INIT_ENABLED;
     for (init, want, decline) in [
         (
             r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 0)')"#,
@@ -884,9 +875,7 @@ Inv == x < 2
 }
 
 const INIT_COMPOSITION: &str = "unsupported feature: a composition tested outside a step";
-const INIT_ENABLED: &str =
-    "unsupported feature: an ENABLED outside a predicate over a stored state";
-const INTERPRETED_WALK: &str = "this walk requires the interpreter for random or host values";
+const INIT_ENABLED: &str = "unsupported effect: an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED";
 
 #[test]
 fn init_arguments_share_cached_values_with_callbacks_and_composition() {
@@ -1075,7 +1064,7 @@ Inv == x < 1"#,
             &[0, 1][..],
             (2, 3, 2),
             Some((2, 2, 2)),
-            None,
+            Some("unsupported feature: an action argument evaluated as a value on only some paths"),
         ),
     ] {
         let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n");
@@ -1089,12 +1078,7 @@ Inv == x < 1"#,
             for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
                 let (code, v) = crate::support::check(&spec, &conf, b, &extra);
                 let at = format!("{body} {b} {args:?}");
-                let declined = if args == simulation {
-                    Some(INTERPRETED_WALK)
-                } else {
-                    decline
-                };
-                if let Some(why) = declined.filter(|_| forced(b)) {
+                if let Some(why) = decline.filter(|_| forced(b)) {
                     audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 } else if args == simulation {
                     assert_eq!(code, Some(12), "{at}: {v}");
@@ -1265,7 +1249,7 @@ fn init_evaluates_action_operators_as_guards() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLES {vars}\nInit == {init}\nNext == UNCHANGED <<{vars}>>\n====\n"
         );
-        check_init_modes(&tla, cfg, want, Some(decline), decline);
+        check_init_modes(&tla, cfg, want, Some(decline));
     }
     let compose = r"---- MODULE M ----
 EXTENDS TLC, Integers
@@ -1274,7 +1258,7 @@ Init == ((x' = 1) \cdot (x = 1)) /\ x = 0
 Next == UNCHANGED x
 ====";
     let decline = "unsupported feature: no state the search generates gives variable x a value";
-    check_init_modes(compose, cfg, Pass(&[]), Some(decline), decline);
+    check_init_modes(compose, cfg, Pass(&[]), Some(decline));
 }
 
 /// A value read under ENABLED keeps Enabled when primed. The witness
@@ -1282,27 +1266,22 @@ Next == UNCHANGED x
 #[test]
 fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
     let cfg = "INIT Init\nNEXT Next\n";
-    let decline = "unsupported feature: an ENABLED outside a predicate over a stored state";
-    for (action, message) in [
+    for (action, message, decline) in [
         (
             "IF UNCHANGED x THEN x' = x ELSE FALSE",
             "In evaluation, the identifier x is either undefined",
+            "unsupported feature: an Init value known only at run time",
         ),
         (
             "UNCHANGED (x + 0)",
             "The action formula A appearing in a WF_v(A) or SF_v(A) operator does not specify the primed value of the variable x",
+            "unsupported feature: UNCHANGED of an expression on an intermediate state",
         ),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ ENABLED ({action})\nNext == UNCHANGED x\n====\n"
         );
-        check_init_modes(
-            &tla,
-            cfg,
-            InitResult::Error(message),
-            Some(decline),
-            decline,
-        );
+        check_init_modes(&tla, cfg, InitResult::Error(message), Some(decline));
     }
 }
 
@@ -1328,7 +1307,7 @@ Init == UNCHANGED <<TLCSet(1, TLCGet(1) + 1) /\ TLCGet(1) = 1, Assert(FALSE, "bo
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\n{body}\nNext == UNCHANGED x\n====\n"
         );
-        check_init_modes(&tla, cfg, want, Some(decline), INTERPRETED_WALK);
+        check_init_modes(&tla, cfg, want, Some(decline));
     }
 }
 
@@ -1348,16 +1327,10 @@ enum InitResult {
 /// `decline`, why it refuses the spec
 fn check_init_control(tla: &str, want: InitResult, decline: Option<&'static str>) {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    check_init_modes(tla, cfg, want, decline, INTERPRETED_WALK);
+    check_init_modes(tla, cfg, want, decline);
 }
 
-fn check_init_modes(
-    tla: &str,
-    cfg: &str,
-    want: InitResult,
-    decline: Option<&'static str>,
-    simulation_decline: &'static str,
-) {
+fn check_init_modes(tla: &str, cfg: &str, want: InitResult, decline: Option<&'static str>) {
     use InitResult::{Empty, Error, Pass, ViolatesAt, WorkerError, WorkerRegister};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1387,12 +1360,7 @@ fn check_init_modes(
                 }
                 continue;
             }
-            let declined = if args == simulation {
-                Some(simulation_decline)
-            } else {
-                decline
-            };
-            if let Some(why) = declined.filter(|_| forced(b)) {
+            if let Some(why) = decline.filter(|_| forced(b)) {
                 audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 assert_eq!(v["error"]["message"], why, "{at}: {v}");
                 continue;

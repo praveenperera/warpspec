@@ -1405,15 +1405,6 @@ fn nonstandard_specification_shapes_and_tlcget_distinct_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(
-                "SpecEnabled",
-                out.status.code(),
-                &v,
-                Decline::Generation("an ENABLED outside a predicate over a stored state"),
-            );
-            continue;
-        }
         assert_eq!(out.status.code(), Some(11), "SpecEnabled [{backend}]: {v}");
         assert_eq!(v["result"], "deadlock", "SpecEnabled [{backend}]: {v}");
         let totals = crate::support::stop_totals(&v);

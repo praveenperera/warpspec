@@ -750,7 +750,7 @@ fn statement_write_spec(decl: &str, call: &str, key: &str) -> String {
 /// TLC never computes a named theorem's or assumption's statement, or a subexpression of
 /// a definition, at startup, so each use writes the register again (exit 0, 5 distinct, 10
 /// generated, TLC 2026.11.28). A numeric write in an operator definition fails to fold and
-/// writes at each use too. The compiled checks refuse every register written during the search
+/// writes at each use too. The compiled checks refuse the named register
 #[test]
 fn a_statement_writes_its_register_at_each_use() {
     for (decl, call, key) in [
@@ -771,6 +771,7 @@ fn a_statement_writes_its_register_at_each_use() {
             let at = format!("{decl} on {run:?}: {v}");
             match run {
                 Run::Interp | Run::AutoCold | Run::AutoWarm => {}
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc if key == "1" => {}
                 Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
                     assert_report(&at, code, v, &Tlc::Unsupported);
                     continue;

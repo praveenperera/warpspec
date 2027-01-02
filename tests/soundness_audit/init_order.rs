@@ -19,7 +19,7 @@ use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{
     AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
 };
-use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
+use crate::support::{BACKENDS, arg, stop_totals, write_spec};
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
 fn check(
@@ -765,9 +765,6 @@ Prop == (p \\in {a, b}) /\\ []<>(p \\in {a, b})
     for b in EVERY_BACKEND {
         for cfg in [safety, live.as_str()] {
             let (code, v) = check(dir.path(), "SimOrbit", tla, cfg, b, &sim);
-            if left_to_interpreter("SimOrbit", (b, &sim), cfg == live, code, &v) {
-                continue;
-            }
             assert_eq!(v["simulation"]["states_generated"], 2, "{b} {cfg}: {v}");
             assert_eq!(code, Some(12), "{b} {cfg}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{b} {cfg}: {v}");
@@ -1174,9 +1171,6 @@ P == (x # 0) /\\ []<>(x = 1)
     let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY P\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimChecks", tla, cfg, b, &SIM_ONE);
-        if left_to_interpreter("SimChecks", (b, &SIM_ONE), true, code, &v) {
-            continue;
-        }
         assert_eq!(v["simulation"]["states_generated"], 2, "{b}: {v}");
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
@@ -1376,21 +1370,15 @@ I == (1 \\div x) > 0
             b,
             &SIM_ONE,
         );
-        if !left_to_interpreter("SimPrunedPropError", (b, &SIM_ONE), true, code, &v) {
-            assert_eq!(code, Some(12), "prop {b}: {v}");
-            assert_eq!(v["violation"]["property"], "I", "prop {b}: {v}");
-            assert_eq!(xs(&v), vec![2], "prop {b}: {v}");
-            assert_eq!(v["simulation"]["states_generated"], 3, "prop {b}: {v}");
-        }
+        assert_eq!(code, Some(12), "prop {b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "prop {b}: {v}");
+        assert_eq!(xs(&v), vec![2], "prop {b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 3, "prop {b}: {v}");
 
         let mut no_trace = SIM_ONE.to_vec();
         no_trace.push("--no-trace");
         for args in [SIM_ONE.as_slice(), &no_trace] {
             let (code, v) = check(dir.path(), "SimPrunedFatal", fatal_tla, fatal_cfg, b, args);
-            if left_to_interpreter("SimPrunedFatal", (b, args), true, code, &v) {
-                assert!(prints(&v).is_empty());
-                continue;
-            }
             assert_eq!(code, Some(255), "fatal {b}: {v}");
             assert_eq!(v["error"]["kind"], "evaluation", "fatal {b}: {v}");
             assert_eq!(v["error"]["invariant"], "I", "fatal {b}: {v}");

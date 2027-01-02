@@ -413,12 +413,6 @@ Inv == PrintT(<<"inv", C>>) /\ x = 0
         java(d, &[], 12, &prints);
         for b in ENGINES {
             let (code, v) = check(&p, &c, b, &[]);
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-                assert_eq!(v["prints"], serde_json::json!(&prints[..prints.len() - 2]));
-                continue;
-            }
             assert_eq!(code, Some(12), "{b} {next}: {v}");
             assert_eq!(v["prints"], serde_json::json!(prints), "{b} {next}: {v}");
             assert_eq!(v["trace"][1]["vars"]["x"], 1, "{b} {next}: {v}");
