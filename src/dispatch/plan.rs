@@ -5,9 +5,10 @@
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
 use crate::request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
-use crate::runner::storage::{self, Memory, Storage, Table as Keys};
+use crate::runner::storage::{Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use warpspec_gen::pipeline::types::GenerationLimit;
+use warpspec_host::Memory;
 use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
 
 pub(super) enum Refusal {
@@ -77,7 +78,6 @@ impl NeedsCompiled {
 pub(super) struct Plan {
     pub(super) storage: Storage,
     pub(super) depth: Option<NonZeroU32>,
-    live_spill_ram: Option<u64>,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -140,7 +140,7 @@ impl Plan {
         if self.storage.checkpoint.active() {
             Err(NeedsCompiled::Checkpoint)
         } else if matches!(self.storage.table, Keys::Compact(_))
-            || self.storage.spill.is_some()
+            || self.storage.memory != Memory::Automatic
             || self.storage.frontier.is_some()
         {
             Err(NeedsCompiled::Storage)
@@ -152,7 +152,7 @@ impl Plan {
     /// Whether a spec that builds a temporal graph, as `has_liveness` says, builds it under a
     /// memory budget, which only the compiled CPU search can spill past
     pub(super) fn spills_graph(&self, has_liveness: bool) -> bool {
-        has_liveness && self.live_spill_ram.is_some()
+        has_liveness && self.storage.live_ram.is_some()
     }
 
     /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
@@ -322,24 +322,21 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             "checkpoint recovery is not supported with simulation".into(),
         ));
     }
-    let storage = storage::policy(
-        Storage {
-            table,
-            slots: slots.and_then(NonZeroU64::new),
-            frontier: frontier.and_then(NonZeroU64::new),
-            workers: NonZeroUsize::new(workers as usize),
-            spill: None,
-            checkpoint,
-            graph: graph.is_some(),
-            live_dir: None,
-        },
+    let storage = Storage {
+        table,
+        slots: slots.and_then(NonZeroU64::new),
+        frontier: frontier.and_then(NonZeroU64::new),
+        workers: NonZeroUsize::new(workers as usize),
         memory,
-    )
+        live_ram: r.storage.live_spill_ram,
+        checkpoint,
+        graph: graph.is_some(),
+    }
+    .admit()
     .map_err(|e| Refusal::Storage(e.to_string()))?;
     let mut plan = Plan {
         storage,
         depth,
-        live_spill_ram: r.storage.live_spill_ram,
         cpu_only,
         graph,
         draws_graph: r

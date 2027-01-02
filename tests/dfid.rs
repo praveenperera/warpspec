@@ -748,7 +748,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
         },
     };
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
-    use warpspec_host::SeenStates;
+    use warpspec_host::{Memory, SeenStates};
 
     for (name, depth, generated, distinct, path, deadlock) in [
         ("Countdown", 4, 7, 4, &[][..], true),
@@ -792,12 +792,18 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             Table::Compact(16.try_into().unwrap()),
             Table::Wide,
         ] {
-            for spill in [None, Some((dir.path().to_owned(), 0))] {
+            for memory in [
+                Memory::Automatic,
+                Memory::Spill {
+                    dir: dir.path().to_owned(),
+                    ram: Some(0),
+                },
+            ] {
                 let storage = Storage {
                     table,
                     slots: matches!(table, Table::Compact(_)).then(|| width.try_into().unwrap()),
                     frontier: Some(width.try_into().unwrap()),
-                    spill,
+                    memory,
                     ..Default::default()
                 };
                 let (claim, _, states) = run.search_with(&storage).unwrap().into_parts();

@@ -19,7 +19,8 @@ use warpspec_abi::{CapacityKind, INV_EVAL_ERROR, INV_OVERFLOW};
 
 use crate::check_order::KeepCallStack;
 use crate::checkpoint::{CheckpointArgs, Session};
-use crate::storage::{BucketCount, Storage, Table, default_ram};
+use crate::storage::{BucketCount, ResolvedStorage, Storage, Table};
+use crate::Memory;
 use crate::fair::LiveEngine;
 use crate::generated::{
     Cause, Cutoff, GenArgs, LevelCut, Narrow, RUNTIME_OPERATORS, RaisedOn, ReplayArgs, Spec, Stopped, Wide, WithModel,
@@ -51,9 +52,8 @@ pub struct AutoArgs {
 }
 
 impl AutoArgs {
-    /// The directory and the budget, filled in
-    fn config(&self) -> (PathBuf, u64) {
-        (self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir), self.auto_ram.unwrap_or_else(default_ram))
+    fn memory(&self) -> Memory {
+        Memory::Spill { dir: self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir), ram: self.auto_ram }
     }
 }
 
@@ -143,7 +143,7 @@ impl CpuBfs<'_> {
     }
 
     /// Where the search keeps what it finds
-    fn storage(&self) -> Result<Storage> {
+    fn storage(&self) -> Result<ResolvedStorage> {
         let table = match (self.compact, self.args.fp128, self.dense) {
             (Some(_), true, _) => {
                 return Err(fp128_refused(if self.spill.spill.is_some() { "the spill tier (--compact with --spill)" } else { "the compact set (--compact)" }));
@@ -153,24 +153,24 @@ impl CpuBfs<'_> {
             (None, false, true) => Table::Automatic,
             (None, false, false) => Table::Exact,
         };
-        let spill = match (self.spill.config()?, self.slots, self.compact) {
-            (Some(cfg), _, _) => Some((cfg.dir, cfg.ram)),
-            (None, None, None) => Some(self.auto.config()),
-            (None, _, _) => None,
+        let memory = match (self.spill.config()?, self.slots, self.compact) {
+            (Some(cfg), _, _) => Memory::Spill { dir: cfg.dir, ram: Some(cfg.ram) },
+            (None, None, None) => self.auto.memory(),
+            (None, _, _) => Memory::Automatic,
         };
-        Ok(Storage {
+        Storage {
             checkpoint: self.ck.clone(),
             table,
             slots: self.slots,
             workers: Some(self.threads),
-            spill,
-            live_dir: self.live_dir.map(Path::to_path_buf),
+            memory,
             ..Default::default()
-        })
+        }
+        .resolve()
     }
 
     /// Searches the model, checking `properties`
-    fn search<P: Spec>(&self, storage: &Storage, properties: Properties) -> Result<Value> {
+    fn search<P: Spec>(&self, storage: &ResolvedStorage, properties: Properties) -> Result<Value> {
         P::ordered_support()?;
         let start = Instant::now();
         let mut seen = Discoveries::<P>::new(storage)?;
@@ -229,7 +229,7 @@ impl CpuBfs<'_> {
     }
 
     /// What a finished run measured
-    fn extra(&self, storage: &Storage, index: VisitedIndex, distinct: u64) -> Value {
+    fn extra(&self, storage: &ResolvedStorage, index: VisitedIndex, distinct: u64) -> Value {
         let mut extra = json!({"threads": self.threads, "index": index, "peak_rss": peak_rss()});
         if let Table::Compact(buckets) = storage.table {
             let g = crate::cset::Geo::new(buckets.get());
@@ -258,7 +258,7 @@ impl CpuBfs<'_> {
         let (args, threads) = (self.args, self.threads.get());
         let spill = || match self.spill.config()? {
             Some(cfg) => Ok(LiveSpill { dir: cfg.dir, ram: cfg.ram }),
-            None => LiveSpill::auto(self.live_dir.map(Path::to_path_buf)),
+            None => LiveSpill::standalone(self.live_dir.map(Path::to_path_buf)),
         };
         let (decode, deadlock) = (!args.trace.no_trace, args.deadlock::<P>());
         let coloring = |cross: Option<&LiveSpill>| {
@@ -316,7 +316,7 @@ impl<P: Spec> Narrow<P> for Coloring<'_> {
 }
 
 /// What a breadth-first search of the model answers
-fn answer<P: Spec>(seen: &mut Discoveries<P>, args: &GenArgs, storage: &Storage, properties: Properties) -> Result<ExitClaim> {
+fn answer<P: Spec>(seen: &mut Discoveries<P>, args: &GenArgs, storage: &ResolvedStorage, properties: Properties) -> Result<ExitClaim> {
     let request = Request {
         startup: StartupId::fresh(),
         execution: ExecutionId::fresh(),
@@ -536,7 +536,7 @@ fn place(out: &mut Value, cutoff: Option<Cutoff>, why: &str) -> Result<()> {
 /// `run`, the liveness pass's, with TLC's totals at a stop, which the pass does not count. The
 /// search runs again for them with its effects muted, and they are TLC's only where it stops on
 /// the same failure
-fn place_pass<P: Spec>(run: Result<Value>, bfs: &CpuBfs<'_>, storage: &Storage) -> Result<Value> {
+fn place_pass<P: Spec>(run: Result<Value>, bfs: &CpuBfs<'_>, storage: &ResolvedStorage) -> Result<Value> {
     let again = || -> Result<(Failure, Option<Cutoff>)> {
         crate::progress::quiet(|| {
             exploring_again::<P, _>(bfs.threads.get(), |_| {
@@ -1040,7 +1040,7 @@ mod tests {
             assert_eq!(cut["distinct"], 4);
         }
         // strict claim search keeps refusing missing Init occurrences
-        let storage = Storage::default();
+        let storage = Storage::default().resolve().unwrap();
         let mut seen = Discoveries::<PrunedInit<false>>::new(&storage).unwrap();
         let request = Request {
             startup: StartupId::fresh(),
@@ -1406,7 +1406,7 @@ mod tests {
         let _runtime = crate::rt::test_support::runtime_alone();
         let a = args("two_action_props");
         let bfs = breadth_first(&a, 1);
-        let storage = Storage::default();
+        let storage = Storage::default().resolve().unwrap();
 
         // search stops on P1 violated: matching P1 verdict gets stopped_bfs
         let p1_violated = PropertyStatus::PropertyViolated { kind: Property::Action, property: "P1".into() }.record();

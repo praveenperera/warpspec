@@ -1224,6 +1224,7 @@ mod tests {
     };
     use crate::search::{Discoveries, InitEvidence, Properties, run_sized};
     use crate::storage::{Storage, Table};
+    use crate::Memory;
     use crate::trace::PrunedChecks;
 
     /// Level 1 has rows 1..=64; row 1 produces a failing state (setting `limit == 0`), while rows
@@ -1440,9 +1441,9 @@ mod tests {
         let storage = Storage {
             table: Table::Exact,
             workers: NonZeroUsize::new(2),
-            spill: Some((sentinel.clone(), 256 * 1024)),
+            memory: Memory::Spill { dir: sentinel.clone(), ram: Some(256 * 1024) },
             ..Default::default()
-        };
+        }.resolve().unwrap();
         let request = Request {
             startup: StartupId::fresh(),
             execution: ExecutionId::fresh(),
@@ -1455,7 +1456,7 @@ mod tests {
             search: Search::Bfs,
         };
         let sizes = Sizes { claims: 1 << 14, successors: 1 << 13, small: 0 };
-        let mut seen = Discoveries::<SpeculativeFail>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen = Discoveries::<SpeculativeFail>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, Some(sizes)).unwrap();
         let _ = std::fs::remove_file(&sentinel);
         assert!(
@@ -1661,7 +1662,7 @@ mod tests {
     #[test]
     fn commit_seals_blocks_at_frontier_block_size() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<WidePiece>::new(None).unwrap();
         let mut visited = Visited::new::<WidePiece>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -1922,7 +1923,7 @@ mod tests {
     #[test]
     fn a_full_claim_table_stops_probes_but_keeps_counting_the_row() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let visited = Visited::new::<FanSpike>(&Storage::default(), super::super::visited::Numbering::KeysAlone).unwrap();
+        let visited = Visited::new::<FanSpike>(&Storage::default().resolve().unwrap(), super::super::visited::Numbering::KeysAlone).unwrap();
         let shared = Shared {
             parents: &Parents::Loaded(0, vec![[301]]),
             visited: &visited,
@@ -1948,7 +1949,7 @@ mod tests {
         FAN_SPIKE_ORDERED.store(0, Ordering::Relaxed);
 
         // Exercise Spans::span directly with unfixed default sizes (initial MIN_CLAIMS = 2048)
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<FanSpike>::new(None).unwrap();
         let mut visited = Visited::new::<FanSpike>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2004,7 +2005,7 @@ mod tests {
             seen_states: false,
             search: Search::Bfs,
         };
-        let mut seen = Discoveries::<FanSpike>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen = Discoveries::<FanSpike>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, None).unwrap();
         match exit {
             SearchExit::Bfs(BfsExit::Finished { totals, roots }) => {
@@ -2323,7 +2324,7 @@ mod tests {
         HIGH_FANOUT_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         HIGH_FANOUT_WAIT_FOR.store(4, Ordering::Relaxed);
 
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<HighFanout>::new(None).unwrap();
         let mut visited = Visited::new::<HighFanout>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2380,21 +2381,21 @@ mod tests {
             seen_states: true,
             search: Search::Bfs,
         };
-        let mut seen1 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen1 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit1 = run_sized(
             &mut seen1,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             None,
         )
         .unwrap();
-        let mut seen4 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen4 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit4 = run_sized(
             &mut seen4,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             None,
@@ -2437,14 +2438,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let expected: Vec<_> = (0..=284).chain(10_000..13_950).chain([9_000_040]).map(|x| vec![x]).collect();
         let mut reference = None;
-        for (table, slots, spill) in [
-            (Table::Exact, None, None),
-            (Table::Exact, std::num::NonZeroU64::new(4235), None),
-            (Table::Compact(1024.try_into().unwrap()), std::num::NonZeroU64::new(3950), None),
-            (Table::Exact, std::num::NonZeroU64::new(4235), Some((dir.clone(), 0))),
+        for (table, slots, memory) in [
+            (Table::Exact, None, Memory::Automatic),
+            (Table::Exact, std::num::NonZeroU64::new(4235), Memory::Automatic),
+            (Table::Compact(1024.try_into().unwrap()), std::num::NonZeroU64::new(3950), Memory::Automatic),
+            (Table::Exact, std::num::NonZeroU64::new(4235), Memory::Spill { dir: dir.clone(), ram: Some(0) }),
         ] {
             for threads in [1, 4] {
-                let storage = Storage { table, slots, workers: NonZeroUsize::new(threads), spill: spill.clone(), ..Default::default() };
+                let storage = Storage { table, slots, workers: NonZeroUsize::new(threads), memory: memory.clone(), ..Default::default() }.resolve().unwrap();
                 let mut seen = Discoveries::<HighFanout>::new(&storage).unwrap();
                 let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, Some(sizes)).unwrap();
                 let SearchExit::Bfs(BfsExit::ExpansionStop(stop)) = exit else { panic!("{storage:?}: {exit:?}") };
@@ -2463,7 +2464,7 @@ mod tests {
     #[test]
     fn single_piece_span_reports_single_worker_on_four_worker_pool() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<WidePiece>::new(None).unwrap();
         let mut visited = Visited::new::<WidePiece>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2725,7 +2726,7 @@ mod tests {
 
         WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         WIDE_LOW_WAIT_FOR.store(4, Ordering::Relaxed);
-        let storage4 = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let storage4 = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<WideLowFanout>::new(None).unwrap();
         let mut visited = Visited::new::<WideLowFanout>(&storage4, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2780,11 +2781,11 @@ mod tests {
             seen_states: true,
             search: Search::Bfs,
         };
-        let mut seen1 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen1 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit1 = run_sized(
             &mut seen1,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             Some(sizes),
@@ -2793,11 +2794,11 @@ mod tests {
 
         WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         WIDE_LOW_WAIT_FOR.store(4, Ordering::Relaxed);
-        let mut seen4 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen4 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit4 = run_sized(
             &mut seen4,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             Some(sizes),

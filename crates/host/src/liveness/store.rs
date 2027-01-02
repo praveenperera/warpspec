@@ -103,7 +103,7 @@ pub(super) fn write_elems<T: Pod>(f: &File, data: &[T], at: usize) -> Result<()>
 }
 
 /// Where and within how much memory the liveness pass runs
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSpill {
     /// The directory the pass makes its own spill directory in
     pub dir: PathBuf,

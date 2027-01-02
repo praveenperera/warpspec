@@ -15,7 +15,7 @@ use super::frontier::Discovered;
 use super::lineage::Lineage;
 use super::row::check_ordered_walk;
 use super::visited::{Admitted, IndexStop, Numbering, Visited};
-use crate::Storage;
+use crate::ResolvedStorage;
 use crate::check_order::Item;
 use crate::generated::{BuildOutcome, Spec};
 use crate::init_order::{ClaimRoot, claim_roots};
@@ -56,7 +56,7 @@ fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
 }
 
 /// Checks temporal PROPERTIES over the full concrete state graph
-pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
+pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
     let meta = P::meta();
     if meta.runtime.is_some_and(|rt| rt.one_worker) {
         return Err(crate::HostStop::unsupported(
@@ -65,8 +65,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         .into());
     }
     let _mute = MuteGuard::enter::<P>();
-    let spill = storage.live_spill()?;
-    let mut recorder = Recorder::<P>::new_full_states(&spill)?;
+    let mut recorder = Recorder::<P>::new_full_states(storage.live_spill())?;
     let mut table = Visited::new_concrete(storage, Numbering::Numbered)?;
     let mut states = Discovered::<P>::new(storage.state_spill().as_ref())?;
     let mut lineage = Lineage::new(storage.lineage_spill().as_ref())?;
@@ -235,6 +234,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Storage;
     use crate::generated::{
         GenSink, InitReplay, LiveMeta, ModelCode, OrderedBuild, OrderedWalk, OverflowAction,
         SpecMeta,
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn unreduced_check_rejects_truncated_and_saturated_walks() {
-        let storage = Storage::default();
+        let storage = Storage::default().resolve().unwrap();
         let err_trunc = match check::<BadWalkSpec<0>>(&storage) {
             Err(e) => e,
             Ok(_) => panic!("expected truncated walk error"),
@@ -585,11 +585,11 @@ mod tests {
     #[test]
     fn unreduced_check_terminates_on_zero_fingerprint_preimages() {
         for storage in [
-            Storage::default(),
+            Storage::default().resolve().unwrap(),
             Storage {
                 table: crate::storage::Table::Wide,
                 ..Default::default()
-            },
+            }.resolve().unwrap(),
         ] {
             match check::<ZeroPreimageSpec>(&storage).expect("unreduced check") {
                 Outcome::Passed { stats } => {

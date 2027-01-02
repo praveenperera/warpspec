@@ -20,15 +20,8 @@ use warpspec_store::dense::{AtomicBitmap, Insert};
 use super::pool::Pool;
 use super::route::Quiet;
 use super::span::Checks;
-use crate::Storage;
 use crate::check_order::eval_action_props;
 use crate::generated::{GenSink, Spec};
-
-/// Whether `storage` keeps a bitmap search in memory, without a frontier file or a spill, as the
-/// lock-free fast path needs
-pub(super) fn in_memory(storage: &Storage) -> bool {
-    storage.frontier.is_none() && storage.spill.is_none()
-}
 
 /// Maximum states a worker claims at a time during a wide level
 const MAX_CHUNK: usize = 256;
@@ -247,14 +240,14 @@ pub(super) fn run<P: Spec>(
     remaining_in_level: Vec<P::St>,
     seeded_next_level: Vec<P::St>,
     mut fanout: usize,
+    buffer_bytes: usize,
     checks: Checks,
     _: Quiet,
 ) -> Result<Option<FastTotals>> {
     let workers = pool.workers().get();
     let has_invariants = !P::meta().invariant_names.is_empty();
     let step_words = P::meta().live.step_atoms.div_ceil(64).max(1);
-    let budget = crate::storage::bitmap_budget().bitmap_buffers();
-    let Some(buffers) = Buffers::fit::<P::St>(budget, workers, step_words) else {
+    let Some(buffers) = Buffers::fit::<P::St>(buffer_bytes, workers, step_words) else {
         return Ok(None);
     };
     let mut cur_shards = Vec::new();
@@ -435,6 +428,7 @@ pub(super) fn run<P: Spec>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Memory, ResolvedStorage, Storage};
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
 
@@ -749,7 +743,7 @@ mod tests {
         }
     }
 
-    fn run_model<const MODE: u8>(storage: &Storage) -> SearchExit {
+    fn run_model<const MODE: u8>(storage: &ResolvedStorage) -> SearchExit {
         let request = Request {
             startup: StartupId::fresh(),
             execution: ExecutionId::fresh(),
@@ -771,7 +765,7 @@ mod tests {
             None,
         )
         .unwrap();
-        if storage.table == StorageTable::Automatic && storage.spill.is_none() {
+        if storage.table == StorageTable::Automatic && storage.memory == Memory::Automatic {
             assert_eq!(seen.index, Some(warpspec_abi::wire::VisitedIndex::Bitmap));
         }
         exit
@@ -784,10 +778,9 @@ mod tests {
         assert_eq!(rows, [1, 1, 1]);
         assert!(Buffers::fit::<[u64; 1]>(usize::MAX, 2, usize::MAX).is_none());
         let storage = Storage { workers: NonZeroUsize::new(2), ..Default::default() };
-        let expected = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });
-        let resolved = storage.resolve_with(|| crate::memory::MemorySnapshot::Available(64 << 10)).unwrap();
-        assert!(in_memory(&resolved));
-        let buffers = Buffers::fit::<[u64; 1]>(crate::storage::bitmap_budget().bitmap_buffers(), 2, 1).unwrap();
+        let expected = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
+        let resolved = storage.resolve_with(crate::memory::MemorySnapshot::Available(64 << 10)).unwrap();
+        let buffers = Buffers::fit::<[u64; 1]>(resolved.bitmap_buffers().unwrap(), 2, 1).unwrap();
         assert!(buffers.shard.0 < 512);
         assert_eq!(run_model::<0>(&resolved), expected);
     }
@@ -798,22 +791,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // --spill must disable the bitmap fast path even when the bitmap fits in RAM
-        let plain_storage = Storage::default();
-        assert!(in_memory(&plain_storage));
+        let plain_storage = Storage::default().resolve().unwrap();
+        assert!(plain_storage.bitmap_buffers().is_some());
         let spill_storage = Storage {
-            spill: Some((PathBuf::from(&dir), 64 << 20)),
+            memory: Memory::Spill { dir: PathBuf::from(&dir), ram: Some(64 << 20) },
             ..Default::default()
-        };
-        assert!(!in_memory(&spill_storage));
+        }.resolve().unwrap();
+        assert!(spill_storage.bitmap_buffers().is_none());
 
         // 0: passing wide graph (> 512 states per level), 1: invariant, 2: deadlock, 3: action property
-        let ref_pass = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let ref_pass = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
         assert!(matches!(ref_pass, SearchExit::Bfs(BfsExit::Finished { totals, .. }) if totals.distinct == 1500));
-        let ref_inv = run_model::<1>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let ref_inv = run_model::<1>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
         assert!(matches!(ref_inv, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
-        let ref_dead = run_model::<2>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let ref_dead = run_model::<2>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
         assert!(matches!(ref_dead, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
-        let ref_act = run_model::<3>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let ref_act = run_model::<3>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
         assert!(matches!(ref_act, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
 
         for workers in [1usize, 2, 4] {
@@ -821,7 +814,7 @@ mod tests {
                 table: StorageTable::Automatic,
                 workers: NonZeroUsize::new(workers),
                 ..Default::default()
-            };
+            }.resolve().unwrap();
             assert_eq!(run_model::<0>(&auto), ref_pass, "pass workers={workers}");
             assert_eq!(run_model::<1>(&auto), ref_inv, "inv workers={workers}");
             assert_eq!(run_model::<2>(&auto), ref_dead, "deadlock workers={workers}");
@@ -832,9 +825,9 @@ mod tests {
         let spilled = Storage {
             table: StorageTable::Automatic,
             workers: NonZeroUsize::new(4),
-            spill: Some((dir.clone(), 64 << 20)),
+            memory: Memory::Spill { dir: dir.clone(), ram: Some(64 << 20) },
             ..Default::default()
-        };
+        }.resolve().unwrap();
         assert_eq!(run_model::<0>(&spilled), ref_pass, "spilled pass");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -859,12 +852,12 @@ mod tests {
         let small_chunk = parallel_chunk_rows(100, 50, 4).expect("100-row dense level parallelizes");
         assert!(100usize.div_ceil(small_chunk) >= 4, "chunk={small_chunk}");
 
-        let ref_pass = run_model::<4>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let ref_pass = run_model::<4>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
         assert!(
             matches!(ref_pass, SearchExit::Bfs(BfsExit::Finished { totals, .. }) if totals.distinct == 301 && totals.diameter == 4),
             "unexpected dense small-row pass: {ref_pass:?}"
         );
-        let ref_inv = run_model::<5>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let ref_inv = run_model::<5>(&Storage { table: StorageTable::Exact, ..Default::default() }.resolve().unwrap());
         assert!(matches!(ref_inv, SearchExit::Bfs(BfsExit::ExpansionStop(_))));
 
         for workers in [1usize, 2, 4] {
@@ -872,7 +865,7 @@ mod tests {
                 table: StorageTable::Automatic,
                 workers: NonZeroUsize::new(workers),
                 ..Default::default()
-            };
+            }.resolve().unwrap();
             assert_eq!(run_model::<4>(&auto), ref_pass, "dense small pass workers={workers}");
             assert_eq!(run_model::<5>(&auto), ref_inv, "dense small inv workers={workers}");
         }

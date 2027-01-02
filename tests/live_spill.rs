@@ -1,6 +1,7 @@
 //! The CPU liveness pass with its state graph and product in files: `--spill DIR --spill-ram 0`
 //! without `--compact` sends every array the pass can spill to disk, and
-//! `WARPSPEC_LIVE_SPILL_RAM=0` does the same where the pass spills on its own under the cache.
+//! `WARPSPEC_LIVE_SPILL_RAM=0` does the same where the pass has a budget of its own: under the
+//! cache, or in `DIR` beside a compact table.
 //! The verdicts, counts and counterexamples must be the in-memory pass's, and the files go when
 //! the run ends
 
@@ -12,7 +13,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{counts, json, repo, run, stdout, target};
+use harness::{cache_dir, counts, json, repo, run, stdout, target, warpspec};
 
 /// An empty directory for `name` under the test target
 fn fresh_dir(name: &str) -> PathBuf {
@@ -200,6 +201,56 @@ fn forced_spills_match_the_pass_in_memory() {
     assert!(alias.ends_with("AliasLasso.cfg"));
 }
 
+/// A compact table's search and its graph both spill under the user's directory. A regular file
+/// where the cache's spill directory would be stops any graph sent there, as the run with no
+/// `--spill` shows
+#[test]
+fn a_compact_search_spills_its_graph_where_the_user_says() {
+    let dir = fresh_dir("compact");
+    let d = dir.to_str().expect("utf-8 path");
+    let cache = fresh_dir("compact-cache");
+    std::fs::write(cache.join("spill"), "").expect("block the cache's spill directory");
+    let (spec, cfg) = (
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+    );
+    let shared = cache_dir();
+    let shared = shared.to_str().expect("utf-8 path");
+    for backend in ["jit", "rustc"] {
+        let on = |extra: &[&str]| {
+            let args = [
+                &["check", spec, cfg, "--cpu", "--json"][..],
+                &["--cache-dir", shared],
+                &["--cpu-backend", backend, "--compact", "64"],
+                extra,
+            ]
+            .concat();
+            let out = warpspec(&args)
+                .env("WARPSPEC_CACHE_DIR", &cache)
+                .env("WARPSPEC_LIVE_SPILL_RAM", "0")
+                .output()
+                .expect("run warpspec");
+            (out.status.code(), json(&out))
+        };
+        let (code, v) = on(&["--spill", d, "--spill-ram", "0"]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (4, 5, 4), "{backend}: {v}");
+        let live = &v["runner"]["extra"]["liveness"];
+        assert_eq!(live["spilled"], true, "{backend}: {v}");
+        assert_eq!(live["ram_budget"], 0, "{backend}: {v}");
+        assert!(
+            live["spill_bytes"].as_u64().is_some_and(|n| n > 0),
+            "{backend}: {v}"
+        );
+        assert_eq!(left_in(&dir), Vec::<String>::new(), "{backend}");
+
+        let (code, v) = on(&[]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert!(v["stats"].is_null(), "{backend}: {v}");
+    }
+}
+
 /// A state the spilled map moved to a run is still known, so the cycle back to x = 0 closes on
 /// the state the search found first. No compiled search reads a level, which an invariant that
 /// held only on a new state would need, so that check stops with no answer
@@ -279,7 +330,7 @@ fn a_spilled_lasso_without_its_trace_and_under_a_budget() {
     for k in ["violation", "stats"] {
         assert_eq!(c[k], a[k], "{k}: {c}");
     }
-    assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
+    assert_eq!(left_in(&cache.join("spill")), Vec::<String>::new());
 
     // the interpreter writes TLC's messages about a temporal check, and its graph cannot spill
     let framed = budget(

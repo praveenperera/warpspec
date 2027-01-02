@@ -8,7 +8,7 @@ use warpspec_abi::wire::claim::{BfsExit, Encoding, ExecutionId, Request, Search,
 
 use super::{Discoveries, InitEvidence, Properties, Sizes, run_sized};
 use crate::generated::{BuildOutcome, GenSink, Models, OrderedWalk, Registry, Spec, WithModel};
-use crate::{BucketCount, Storage, StorageTable as Table};
+use crate::{BucketCount, Memory, ResolvedStorage, Storage, StorageTable as Table};
 
 /// Models of over a hundred thousand states, which a debug build takes too long over
 const LARGE: &[&str] = &["ewd998", "german", "kvs_", "lm_", "pc_", "live_ewd998", "live_aba"];
@@ -37,7 +37,7 @@ struct Answer {
 struct Ask<'a> {
     search: Search,
     deadlock: bool,
-    storage: &'a Storage,
+    storage: &'a ResolvedStorage,
     sizes: Option<Sizes>,
 }
 
@@ -64,7 +64,7 @@ impl WithModel for Ask<'_> {
     }
 }
 
-fn ask(name: &str, search: Search, deadlock: bool, storage: &Storage, sizes: Option<Sizes>) -> Answer {
+fn ask(name: &str, search: Search, deadlock: bool, storage: &ResolvedStorage, sizes: Option<Sizes>) -> Answer {
     Models::with(name, Ask { search, deadlock, storage, sizes }).unwrap()
 }
 
@@ -76,7 +76,7 @@ fn compiled_claims_distinguish_unmeasured_walks_from_serial_bfs() {
     use warpspec_abi::wire::claim::{Dispatch, WalkEnd, WalkRequest};
 
     let _runtime = crate::rt::test_support::runtime_alone();
-    let storage = Storage::default();
+    let storage = Storage::default().resolve().unwrap();
     let run = |search| {
         let model = Params::meta().name;
         let request = Request {
@@ -113,13 +113,13 @@ fn compiled_claims_distinguish_unmeasured_walks_from_serial_bfs() {
 /// Every table a search keeps, by name. The one that spills goes to `dir` from its first state
 fn tables(dir: &std::path::Path) -> Vec<(&'static str, Storage)> {
     let compact = |n: u64| Table::Compact(BucketCount::try_from(n).unwrap());
-    let spill = |ram| Some((PathBuf::from(dir), ram));
-    let one = |table, spill| Storage { table, spill, ..Default::default() };
+    let spill = |ram| Memory::Spill { dir: PathBuf::from(dir), ram: Some(ram) };
+    let one = |table, memory| Storage { table, memory, ..Default::default() };
     vec![
-        ("automatic", one(Table::Automatic, None)),
-        ("exact", one(Table::Exact, None)),
-        ("wide", one(Table::Wide, None)),
-        ("compact", one(compact(1 << 14), None)),
+        ("automatic", one(Table::Automatic, Memory::Automatic)),
+        ("exact", one(Table::Exact, Memory::Automatic)),
+        ("wide", one(Table::Wide, Memory::Automatic)),
+        ("compact", one(compact(1 << 14), Memory::Automatic)),
         ("spilled", one(Table::Exact, spill(0))),
         ("spilled as it fills", one(compact(16), spill(4096))),
     ]
@@ -133,7 +133,7 @@ fn every_model_answers_the_same_on_any_workers_table_and_span() {
     let (mut finished, mut failed, mut refused) = (0, 0, 0);
     for name in small() {
         for deadlock in [false, true] {
-            let want = ask(name, Search::Bfs, deadlock, &Storage { table: Table::Exact, ..Default::default() }, None);
+            let want = ask(name, Search::Bfs, deadlock, &Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap(), None);
             match &want.exit {
                 Ok(SearchExit::Bfs(BfsExit::Finished { .. })) => finished += 1,
                 Ok(SearchExit::Stopped(_)) => refused += 1,
@@ -144,7 +144,7 @@ fn every_model_answers_the_same_on_any_workers_table_and_span() {
                 // a debug build takes too long to walk a larger graph under every combination
                 let small = want.states.len() <= 1_000;
                 for &threads in if small { &THREADS[..] } else { &THREADS[2..] } {
-                    let storage = Storage { workers: NonZeroUsize::new(threads), ..storage.clone() };
+                    let storage = Storage { workers: NonZeroUsize::new(threads), ..storage.clone() }.resolve().unwrap();
                     for sizes in HOSTILE[if small { 0 } else { 2 }..].iter().copied().map(Some).chain([None]) {
                         let got = ask(name, Search::Bfs, deadlock, &storage, sizes);
                         assert!(got == want, "{name}, deadlock {deadlock}, {table}, {threads} workers, {sizes:?}: {:?} is not {:?}", got.exit, want.exit);

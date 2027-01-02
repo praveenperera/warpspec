@@ -79,6 +79,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused.
 - Long searches show progress with several threads and with redirected output. On Unix, SIGTERM reports partial counts when possible and exits without a verdict.
 - On Unix, an interrupted check tries to remove its temporary spill directories before it exits.
+- `--compact N --spill DIR` writes a temporal check's state graph under `DIR`. It went to the cache directory.
 - A spec, cfg or imported module can be a named pipe or another input that can be read only once. `check`, `check --gpu-report`, `gen` and `warpspec tlc` read each file once, where they waited forever for a second copy.
 - A source edited during a check, or a `_TLCTrace.tla`, `_Possible.tla` or Java override class added, no longer leaves tier 0 or the code cache with an answer for other files, even if the change is undone before the check ends.
 - `warpspec tlc -tool -simulate` prints the messages about the initial states before the first progress message on every backend.

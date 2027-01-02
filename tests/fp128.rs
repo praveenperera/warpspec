@@ -207,6 +207,7 @@ fn ordered_runner_keeps_counts_and_capacity_stops_across_storage_modes() {
         wire::claim::{Request, Search, SearchExit, Stop},
     };
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_host::Memory;
 
     let fixture = pipeline::Fixture::load(
         "Ring",
@@ -244,14 +245,20 @@ Next == x' = (x + 1) % 3
         Table::Wide,
         Table::Compact(16.try_into().unwrap()),
     ] {
-        for spill in [
-            None,
-            Some((dir.path().to_owned(), 0)),
-            Some((dir.path().to_owned(), 32)),
+        for memory in [
+            Memory::Automatic,
+            Memory::Spill {
+                dir: dir.path().to_owned(),
+                ram: Some(0),
+            },
+            Memory::Spill {
+                dir: dir.path().to_owned(),
+                ram: Some(32),
+            },
         ] {
             let policy = Storage {
                 table,
-                spill,
+                memory,
                 workers: std::num::NonZeroUsize::new(2),
                 ..Default::default()
             };
@@ -281,7 +288,7 @@ Next == x' = (x + 1) % 3
 fn ordered_runner_keeps_the_first_parent_when_workers_find_two_failures() {
     use runner::{
         jit::JitRun,
-        storage::{Memory, Storage, Table, policy, search},
+        storage::{Storage, Table, search},
     };
     use warpspec_abi::{
         CapacityKind,
@@ -289,6 +296,7 @@ fn ordered_runner_keeps_the_first_parent_when_workers_find_two_failures() {
         wire::claim::{BfsExit, ExpansionFault, Request, Search, SearchExit, Stop},
     };
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_host::Memory;
     let fixture = pipeline::Fixture::load(
         "Branch",
         r"---- MODULE Branch ----
@@ -331,15 +339,12 @@ Inv == x < 3
             },
         ),
     ] {
-        let mut storage = policy(
-            Storage {
-                table,
-                workers: std::num::NonZeroUsize::new(2),
-                ..Default::default()
-            },
+        let mut storage = Storage {
+            table,
             memory,
-        )
-        .unwrap();
+            workers: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        };
         let exit = search(&run, &storage).unwrap();
         let ClosingTotals::Bfs(t) = exit.claim().unverified_totals() else {
             panic!("{exit:?}")

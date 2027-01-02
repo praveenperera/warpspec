@@ -56,15 +56,14 @@ use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
 impl LiveSpill {
-    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
-    /// directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM` bytes, else three
-    /// quarters of the memory available when the run began, so a graph too large for this
-    /// machine goes to disk rather than to the OOM killer, which may take other processes with
-    /// it; no budget where the system does not report its available memory
-    pub fn auto(dir: Option<std::path::PathBuf>) -> Result<Self> {
+    /// The pass of a standalone driver without `--spill`: spilling under `dir` (the warpspec
+    /// cache's spill directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM`
+    /// bytes, else the budget of a graph that shares memory with no search. `warpspec check`
+    /// settles its graph's in [`crate::Storage::resolve`]
+    pub fn standalone(dir: Option<std::path::PathBuf>) -> Result<Self> {
         let ram = match std::env::var("WARPSPEC_LIVE_SPILL_RAM") {
             Ok(v) => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3),
+            Err(std::env::VarError::NotPresent) => crate::storage::graph_alone(crate::memory::MemorySnapshot::capture()),
             Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
         };
         Ok(Self { dir: dir.unwrap_or_else(default_spill_root), ram })

@@ -72,8 +72,8 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 
 ### Memory, spill files and the cache
 
-- **Must hold:** one budget covers the visited index, the queue, the trace log and the liveness graph, and no cache entry is removed while a program in it runs.
-- **Owners:** `Storage::resolve` in `crates/host/src/storage.rs` turns a request and one memory reading (`crates/store/src/memory.rs`) into a `ResolvedStorage`. `src/cache/lease.rs` holds the cache rights, such as `ArtifactLease`.
+- **Must hold:** a user's `--spill` directory holds every file the search and its temporal graph spill, all budgets come from one memory reading, and no cache entry is removed while a program in it runs.
+- **Owners:** `Storage::resolve` in `crates/host/src/storage.rs` turns a request and one memory reading (`crates/store/src/memory.rs`) into a `ResolvedStorage`, which holds the directory and budget of the index, the states, the trace log and the temporal graph. No search reads the memory or the override again. `src/cache/lease.rs` holds the cache rights, such as `ArtifactLease`.
 - **On failure:** a full fixed table or frontier stops with a capacity error and no verdict. A spill file that cannot be written is a runner fault. Neither starts a new search with other settings. Trimming skips a leased entry.
 - **Affects:** `src/runner/storage.rs`, `crates/host/src/search.rs`, `crates/store/src/spill.rs` and every command that reads or trims the cache.
 - **Tests:** `tests/live_spill.rs`, `crates/host/tests/spill.rs`, `tests/cache_eviction.rs` and `tests/code_cache.rs`.
@@ -1287,9 +1287,19 @@ The run prints one JSON object. `"status"` is `"ok"`, `"liveness_violated"` with
 
 A graph too large for memory goes to files rather than to the OOM killer. The pass has one code path: every large array is a slice over either a `Vec` or a shared memory map of an unlinked file (`crates/host/src/liveness/store.rs`), so a spilled run executes the same algorithms in the same order as one in memory and reports the same verdict, counts and lasso, by construction rather than by a second implementation.
 
-`warpspec check --cpu` supports liveness with `--compact` on both the JIT and rustc backends. The compact table stores visited keys. The search records the graph separately. With `--compact N --spill DIR`, the spill budget applies to the search, and the graph uses its own automatic budget. A cfg with `VIEW` still rules out `--compact`.
+`warpspec check --cpu` supports liveness with `--compact` on both the JIT and rustc backends. The compact table stores visited keys. The search records the graph separately. With `--compact N --spill DIR`, both spill under `DIR`. The spill budget applies to the search, and the graph has a budget of its own on top of it. A cfg with `VIEW` still rules out `--compact`.
 
-Without `--compact`, `warpspec check --cpu --spill DIR` gives the graph one quarter of the spill budget. The standalone `gen-cpu-bfs` Tarjan pass uses the full spill budget. The default spill budget is half the available memory; `--spill-ram 0` sends all eligible arrays to files. With automatic graph storage, the budget is `$WARPSPEC_LIVE_SPILL_RAM` when set, else three quarters of the memory available when the run starts. Automatic liveness spill ignores `--cache-dir`. It uses the `spill/` subdirectory of the first available location: `WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec`, `$HOME/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on Windows), or the system temporary directory. Use `--spill DIR` or set `WARPSPEC_CACHE_DIR` to redirect these files. Each run makes its own `warpspec-spill-<pid>-<nanos>` directory there, unlinks each file as soon as it creates it, and removes the directory when the pass ends; `warpspec check` also removes the directory of a runner a signal killed.
+`Storage::resolve` settles the graph's directory and budget before the search starts:
+
+| Request | Graph's directory | Graph's budget |
+| --- | --- | --- |
+| No spill flag, growing table | cache | `$WARPSPEC_LIVE_SPILL_RAM`, else 3/16 of the memory available |
+| No spill flag, `--slots` or `--compact` | cache | `$WARPSPEC_LIVE_SPILL_RAM`, else 3/4 of the memory available |
+| `--auto-ram N` | system temporary directory | `N / 4` |
+| `--spill DIR` without `--compact` | `DIR` | 1/4 of the spill budget |
+| `--compact N --spill DIR` | `DIR` | `$WARPSPEC_LIVE_SPILL_RAM`, else 3/4 of the memory available |
+
+The default spill budget is half the available memory; `--spill-ram 0` sends all eligible arrays of a graph that takes a share of it to files. The standalone `gen-cpu-bfs` Tarjan pass uses the full spill budget, or without `--spill` the override or 3/4 of the memory available. Graph files in the cache ignore `--cache-dir`. They use the `spill/` subdirectory of the first available location: `WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec`, `$HOME/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on Windows), or the system temporary directory. Use `--spill DIR` or set `WARPSPEC_CACHE_DIR` to redirect these files. Each run makes its own `warpspec-spill-<pid>-<nanos>` directory there, unlinks each file as soon as it creates it, and removes the directory when the pass ends; `warpspec check` also removes the directory of a runner a signal killed.
 
 Layout. The graph is columns: the states' words, a byte of state atoms per state and a byte of step atoms per edge (bit-packed; one more byte per further 8 atoms), the edges' 4-byte targets and an 8-byte offset per state, about 5 bytes per edge and 9 plus 8 per state word per state. A column appends to a tail in memory and, once the run spills, writes full tails to its file. The fingerprint index is a hash map while the run fits; once it spills, the map is capped and moves to sorted runs of (fingerprint, id) in files when full, with a fence key per 4,096 records, and runs merge while the newer is at least half the older, so there are O(log n) of them. A spilled level is expanded in chunks of about a fifth of the budget: the chunk's successors the map lacks are sorted and looked up in the runs together, reading only the blocks that may hold them, and new states get ids in the order the one-worker search gives them, so the graph is the same graph.
 

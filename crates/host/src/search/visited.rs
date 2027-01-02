@@ -16,7 +16,7 @@ use warpspec_store::spill::{Config, DiscoveryRuns, Entry as Filed, FindScratch};
 use super::Discoveries;
 use super::claims::fetch;
 use super::pool::{Pool, WorkerId};
-use crate::Storage;
+use crate::ResolvedStorage;
 use crate::storage::Table as Policy;
 use crate::generated::{CSet, Fp128, FpKey, FpTable, Inserted, SlotHash, Spec, Wide, slot_hash, zeroed_atomics};
 
@@ -267,7 +267,7 @@ pub(crate) struct Visited {
 }
 
 impl Visited {
-    pub(crate) fn new<P: Spec>(policy: &Storage, numbering: Numbering) -> Result<Self> {
+    pub(crate) fn new<P: Spec>(policy: &ResolvedStorage, numbering: Numbering) -> Result<Self> {
         let meta = P::meta();
         let spill = policy.index_spill();
         if matches!(policy.table, Policy::Wide) {
@@ -291,12 +291,12 @@ impl Visited {
 
     /// A visited set keyed on raw concrete state words (without SYMMETRY canonicalization),
     /// for full-state temporal checks under SYMMETRY
-    pub(crate) fn new_concrete(policy: &Storage, numbering: Numbering) -> Result<Self> {
+    pub(crate) fn new_concrete(policy: &ResolvedStorage, numbering: Numbering) -> Result<Self> {
         Self::init_store(policy, numbering, None, None, true)
     }
 
     fn init_store(
-        policy: &Storage,
+        policy: &ResolvedStorage,
         numbering: Numbering,
         dense: Option<DenseKey>,
         hash: SlotHash,
@@ -1043,23 +1043,24 @@ impl Visited {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Memory, Storage};
     use crate::generated::trace_hanoi::Params;
 
     #[test]
-    fn automatic_storage_stays_in_memory_and_takes_the_key_the_model_allows() {
+    fn automatic_storage_starts_in_memory_and_takes_the_key_the_model_allows() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage::default();
+        let storage = Storage::default().resolve().unwrap();
         let dense = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
-        assert!(matches!(dense.store, Store::Bitmap { .. }) && dense.spill.is_none());
-        let storage = Storage { table: Policy::Exact, ..storage };
+        assert!(matches!(dense.store, Store::Bitmap { .. }));
+        let storage = Storage { table: Policy::Exact, ..Default::default() }.resolve().unwrap();
         let exact = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
-        assert!(matches!(exact.store, Store::Narrow(_)) && exact.spill.is_none());
+        assert!(matches!(exact.store, Store::Narrow(_)));
     }
 
     #[test]
     fn slots_limit_admits_exact_budget_past_load_factor_and_stops_on_next() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage { table: Policy::Exact, slots: std::num::NonZeroU64::new(8), ..Default::default() };
+        let storage = Storage { table: Policy::Exact, slots: std::num::NonZeroU64::new(8), ..Default::default() }.resolve().unwrap();
         let mut visited = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
         // 8 distinct states exceed 75% load of an 8-slot backing table, so the table grows to
         // hold all 8 admitted states, then stops with TableFull on the 9th
@@ -1086,7 +1087,7 @@ mod tests {
         ];
         for (name, table, numbering, ram, count, expect_file) in cases {
             let sub = dir.join(name);
-            let storage = Storage { table, spill: Some((sub, ram)), ..Default::default() };
+            let storage = Storage { table, memory: Memory::Spill { dir: sub, ram: Some(ram) }, ..Default::default() }.resolve().unwrap();
             let mut visited = Visited::new::<Params>(&storage, numbering).unwrap();
             assert!(!visited.files(), "{name} should begin in memory");
             for id in 0..count {
@@ -1126,9 +1127,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage {
             table: Policy::Exact,
-            spill: Some((dir.clone(), 140 << 10)),
+            memory: Memory::Spill { dir: dir.clone(), ram: Some(140 << 10) },
             ..Default::default()
-        };
+        }.resolve().unwrap();
         let mut visited = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
         for id in 0..3000u64 {
             assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);

@@ -984,7 +984,7 @@ fn fresh_runtime() {
 /// # Safety
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
 /// callbacks run must stay valid until this returns, and are never called after
-pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> Result<crate::HostExit> {
+pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::ResolvedStorage) -> Result<crate::HostExit> {
     // SAFETY: the caller keeps the table alive for this call
     unsafe { run_alone(vt, width, code, extras, crate::generated::ClaimSearch { model: request.model.as_str(), request, storage }) }
 }
@@ -3092,7 +3092,7 @@ mod tests {
                     unsafe { install(vt, None, P::meta().code) }.unwrap();
                     let got = outcome(search(&wide, 4, None));
                     assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
-                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() };
+                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() }.resolve().unwrap();
                     let refusal = with_dynamic!(D, crate::search::Visited::new::<D>(&policy, crate::search::Numbering::KeysAlone)).err().expect("no wide key");
                     assert_eq!(format!("error: {refusal}"), got);
                     unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
@@ -3255,7 +3255,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         for decode in [true, false] {
-            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap()).unwrap_err();
+            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::standalone(None).unwrap()).unwrap_err();
             assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
         }
     }
@@ -3295,7 +3295,7 @@ mod tests {
                 install(vt, None, P::meta().code).unwrap();
             }
             for decode in [true, false] {
-                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap());
+                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::standalone(None).unwrap());
                 if mismatch {
                     let err = result.unwrap_err();
                     assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
@@ -3641,7 +3641,7 @@ mod tests {
             seen_states: false,
             search: Search::Bfs,
         };
-        let storage = crate::Storage::default();
+        let storage = crate::Storage::default().resolve().unwrap();
         let run = |unanswered| {
             let arena = ModelIntern {
                 export: Some(noop_export),
@@ -3997,7 +3997,7 @@ mod tests {
                 ModelCode::Library(0),
                 Extras::default(),
                 &req,
-                &crate::Storage::default(),
+                &crate::Storage::default().resolve().unwrap(),
             )
         }
         .expect_err("claim_alone must refuse while another model is installed");

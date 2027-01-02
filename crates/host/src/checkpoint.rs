@@ -1104,7 +1104,7 @@ mod tests {
     #[test]
     fn claim_reports_name_the_index_the_search_ended_with() {
         use crate::generated::{ClaimSearch, WithModel};
-        use crate::{Storage, StorageTable};
+        use crate::{Memory, Storage, StorageTable};
         use warpspec_abi::wire::claim::{ArtifactId, Encoding, ExecutionId, Request, Search, StartupId};
 
         type P = crate::generated::trace_diehard::Params;
@@ -1122,23 +1122,23 @@ mod tests {
         };
         let root = std::env::temp_dir().join(format!("warpspec-ck-index-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let spill = |ram| Some((root.join("runs"), ram));
+        let spill = |ram| Memory::Spill { dir: root.join("runs"), ram: Some(ram) };
         let compact = StorageTable::Compact(crate::cset::MIN_NB.try_into().expect("bucket count"));
-        let run = |checkpoint: CheckpointArgs, table, spill| {
-            let storage = Storage { checkpoint, table, spill, ..Default::default() };
+        let run = |checkpoint: CheckpointArgs, table, memory| {
+            let storage = Storage { checkpoint, table, memory, ..Default::default() }.resolve().expect("storage");
             let exit = ClaimSearch { model: P::meta().name, request: &request, storage: &storage }.run::<P>().expect("search");
             exit.checkpoint().expect("checkpointing report").clone()
         };
-        for (name, table, spill, mode) in [
-            ("exact", StorageTable::Exact, None, "plain"),
-            ("wide", StorageTable::Wide, None, "plain"),
-            ("compact", compact, None, "compact"),
+        for (name, table, memory, mode) in [
+            ("exact", StorageTable::Exact, Memory::Automatic, "plain"),
+            ("wide", StorageTable::Wide, Memory::Automatic, "plain"),
+            ("compact", compact, Memory::Automatic, "compact"),
             ("in-memory", StorageTable::Exact, spill(1 << 30), "plain"),
             ("spilled", StorageTable::Exact, spill(32), "spill"),
         ] {
             let dir = root.join(name);
             let saving = CheckpointArgs { checkpoint: Some(dir.clone()), checkpoint_interval: Some(0), recover: None };
-            let saved = run(saving, table, spill);
+            let saved = run(saving, table, memory);
             assert_eq!(saved.mode.as_deref(), Some(mode), "{name}");
             assert!(saved.saves.is_some_and(|n| n > 1), "{name}: {saved:?}");
             let manifest: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).expect("manifest")).expect("json");
@@ -1149,7 +1149,9 @@ mod tests {
                     checkpoint: CheckpointArgs { recover: Some(dir.clone()), ..Default::default() },
                     table: compact,
                     ..Default::default()
-                };
+                }
+                .resolve()
+                .expect("storage");
                 let err = ClaimSearch { model: P::meta().name, request: &request, storage: &wrong }
                     .run::<P>()
                     .expect_err("64-bit resume of 128-bit checkpoint must fail");
@@ -1158,7 +1160,7 @@ mod tests {
             } else {
                 (compact, "compact")
             };
-            let resumed = run(CheckpointArgs { recover: Some(dir), ..Default::default() }, resume_table, None);
+            let resumed = run(CheckpointArgs { recover: Some(dir), ..Default::default() }, resume_table, Memory::Automatic);
             assert_eq!(resumed.mode.as_deref(), Some(want_mode), "{name}");
             assert_eq!(resumed.recovered_depth, saved.depth, "{name}");
         }

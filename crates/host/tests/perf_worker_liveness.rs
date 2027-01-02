@@ -5,9 +5,9 @@ use warpspec_abi::wire::claim::{
     TemporalStatus,
 };
 use warpspec_host::generated::{ClaimSearch, Spec, live_ewd998_atd, live_weak};
-use warpspec_host::{HostExit, Storage, StorageTable, WithModel};
+use warpspec_host::{HostExit, Memory, ResolvedStorage, Storage, StorageTable, WithModel};
 
-fn search<P: Spec>(storage: &Storage) -> HostExit {
+fn search<P: Spec>(storage: &ResolvedStorage) -> HostExit {
     let model = P::meta().name;
     let request = Request {
         startup: StartupId::fresh(),
@@ -28,18 +28,21 @@ fn temporal_search_keeps_fair_cycles_and_discovery_counts() {
     let dir = std::env::temp_dir().join(format!("warpspec-temporal-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut expected = None;
-    for (table, spill) in [
-        (StorageTable::Exact, None),
-        (StorageTable::Compact(1024.try_into().unwrap()), None),
-        (StorageTable::Exact, Some((dir.clone(), 0))),
+    let files = Memory::Spill { dir: dir.clone(), ram: Some(0) };
+    for (table, memory, spilled) in [
+        (StorageTable::Exact, Memory::Automatic, false),
+        (StorageTable::Compact(1024.try_into().unwrap()), Memory::Automatic, false),
+        (StorageTable::Exact, files, true),
     ] {
         for threads in [1, 4] {
             let storage = Storage {
                 workers: NonZeroUsize::new(threads),
                 table,
-                spill: spill.clone(),
+                memory: memory.clone(),
                 ..Default::default()
-            };
+            }
+            .resolve()
+            .unwrap();
             let finished = search::<live_ewd998_atd::Params>(&storage);
             let claim = finished.claim();
             let SearchExit::Bfs(BfsExit::Finished { totals, roots }) = claim.outcome() else {
@@ -48,7 +51,7 @@ fn temporal_search_keeps_fair_cycles_and_discovery_counts() {
             assert_eq!((*roots, totals.generated, totals.distinct, totals.diameter), (17, 53271, 4097, 14));
             let live = finished.liveness().unwrap();
             assert_eq!((live.states, live.checks, live.fairness), (4097, 2, 1));
-            assert_eq!(live.spilled, spill.is_some());
+            assert_eq!(live.spilled, spilled);
             let dispatch = claim.dispatch().unwrap();
             assert!((1..=threads as u64).contains(&dispatch.workers_ran()));
             assert_eq!(dispatch.workers_ran() == 1, dispatch.parallel_batches() == 0);
@@ -56,7 +59,7 @@ fn temporal_search_keeps_fair_cycles_and_discovery_counts() {
             let exit = search::<live_weak::Params>(&storage);
             let live = exit.liveness().unwrap();
             assert_eq!((live.states, live.edges, live.fairness), (3, 6, 2));
-            assert_eq!(live.spilled, spill.is_some());
+            assert_eq!(live.spilled, spilled);
             let claim = exit.claim();
             assert_eq!(claim.dispatch(), Some(Dispatch::Serial));
             let SearchExit::Bfs(BfsExit::LassoStop(hit)) = claim.outcome() else {

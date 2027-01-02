@@ -55,7 +55,7 @@ pub struct ClaimSearch<'a> {
     /// The model and search to run
     pub request: &'a warpspec_abi::wire::claim::Request,
     /// Limits and key representation for this run
-    pub storage: &'a crate::Storage,
+    pub storage: &'a crate::ResolvedStorage,
 }
 impl WithModel for ClaimSearch<'_> {
     type Out = Result<crate::HostExit>;
