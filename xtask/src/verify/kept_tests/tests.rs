@@ -90,10 +90,15 @@ fn a_deleted_test_fails_by_name() {
 fn a_test_that_no_longer_runs_fails() {
     for (attribute, by) in [
         ("#[ignore = \"slow\"]", "#[ignore]"),
-        ("#[cfg(windows)]", "#[cfg(windows)]"),
+        ("#[cfg(windows)]", "#[cfg(windows)] not met on linux, macos"),
+        ("#[cfg(unix)]", "#[cfg(unix)] not met on windows"),
+        (
+            "#[cfg(feature = \"slow\")]",
+            "#[cfg(feature = \"slow\")] not met on linux, macos, windows",
+        ),
         (
             "#[cfg_attr(debug_assertions, ignore = \"slow\")]",
-            "#[cfg(not (debug_assertions))]",
+            "#[cfg(not (debug_assertions))] not met on linux, macos, windows",
         ),
     ] {
         let found = after(
@@ -107,6 +112,13 @@ fn a_test_that_no_longer_runs_fails() {
                 by: by.to_owned(),
             }
         );
+    }
+    for met in ["#[cfg(any(not(unix), test))]", "#[cfg(not(miri))]"] {
+        let found = after(
+            "#[test]\n    fn an_assert",
+            &format!("#[test]\n    {met}\n    fn an_assert"),
+        );
+        assert!(found.is_empty(), "{met}: {found:?}");
     }
     let undone = after("#[test]\n    fn an_assert", "fn an_assert");
     assert_eq!(only(undone).change, DELETED);
@@ -154,6 +166,102 @@ fn an_answer_that_became_a_refusal_fails() {
         };
         assert_eq!((gone.len(), now.len()), (1, 1), "{from}");
         assert_eq!(inputs, named, "{from}");
+    }
+}
+
+#[test]
+fn a_test_that_also_accepts_a_stop_fails() {
+    let source = |check: &str| {
+        inventory(&format!(
+            r#"
+            #[test]
+            fn exact_violation() {{
+                let (code, v) = check();
+                {check}
+            }}
+            #[test]
+            fn model_answers() {{
+                let (code, v) = check();
+                assert_eq!(code, Some(0));
+            }}
+            "#
+        ))
+    };
+    let was = source("assert_eq!(code, Some(12));");
+    let either = source(
+        r#"if code == Some(1) { assert_eq!(v["result"], "stopped"); } else { assert_eq!(code, Some(12)); }"#,
+    );
+    let problem = only(problems(&was, &either, &BTreeMap::new()));
+    assert_eq!(problem.test, id("exact_violation"));
+    assert!(
+        problem.to_string().contains("+ if code = = Some ( 1 )"),
+        "{problem}"
+    );
+    assert_eq!(problems(&either, &was, &BTreeMap::new()), []);
+}
+
+#[test]
+fn a_stop_that_became_an_answer_and_a_new_test_are_kept() {
+    let source = |code: &str, result: &str, more: &str| {
+        inventory(&format!(
+            r#"
+            #[test]
+            fn restored() {{
+                assert_eq!(code, Some({code}));
+                assert_eq!(v["result"], "{result}");
+            }}
+            {more}
+            "#
+        ))
+    };
+    let was = source("1", "stopped", "");
+    let added = "#[test] fn brand_new() { assert_eq!(code, Some(12)); }";
+    assert_eq!(
+        source("1", "stopped", added).tests.len(),
+        was.tests.len() + 1
+    );
+    for now in [
+        source("0", "ok", ""),
+        source("1", "stopped", added),
+        source("0", "ok", added),
+    ] {
+        assert_eq!(problems(&was, &now, &BTreeMap::new()), []);
+    }
+    let back = only(problems(&source("0", "ok", ""), &was, &BTreeMap::new()));
+    assert_eq!(back.test, id("restored"));
+}
+
+/// A case of a table names its exit code by a field the check does not know
+#[test]
+fn an_exit_code_of_an_answer_that_became_a_stops_fails() {
+    let source = |tlc: &str| {
+        inventory(&format!(
+            r#"
+            macro_rules! exits {{
+                ($($name:ident => $case:expr),+ $(,)?) => {{
+                    $(#[test] fn $name() {{ check($case); }})+
+                }};
+            }}
+            exits! {{
+                core => Case {{ raise: Raise::Core, tlc: [{tlc}] }},
+                module => Case {{ raise: Raise::Module, tlc: [255, 255, 255] }},
+            }}
+            "#
+        ))
+    };
+    let was = source("75, 255, 255");
+    for stop in ["1, 255, 255", "75, 1, 255", "1, 1, 1"] {
+        let problem = only(problems(&was, &source(stop), &BTreeMap::new()));
+        assert_eq!(problem.test, id("core"), "{stop}");
+        let Change::Weakened {
+            how: Weaker::AnswerBecameRefusal(refused),
+            ..
+        } = &problem.change
+        else {
+            panic!("{stop}: {problem}")
+        };
+        assert_eq!(refused.len(), 1, "{stop}: {problem}");
+        assert_eq!(problems(&source(stop), &was, &BTreeMap::new()), []);
     }
 }
 

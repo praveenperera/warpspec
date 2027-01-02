@@ -45,7 +45,7 @@ impl fmt::Display for Problem {
                 }
                 Ok(())
             }
-            Change::NotRun { now, by } => write!(f, "NOT RUN {test}: {by} on {now}"),
+            Change::NotRun { now, by } => write!(f, "NOT RUN {test}: {by}, in {now}"),
             Change::Weakened {
                 now,
                 how,

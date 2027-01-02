@@ -101,26 +101,40 @@ pub(super) struct Runs {
 }
 
 impl Runs {
-    /// What keeps a test from running now and did not before
+    /// What keeps a test from running now, on some platform CI tests, and did not before
     pub fn stopped_by(&self, now: &Self) -> Option<String> {
         if now.ignored && !self.ignored {
             return Some("#[ignore]".to_owned());
         }
-        let new: Vec<_> = now
-            .conditions
-            .difference(&self.conditions)
-            .cloned()
-            .collect();
-        (!new.is_empty()).then(|| format!("#[cfg({})]", new.join(", ")))
+        let (mut conditions, mut platforms) = (BTreeSet::new(), BTreeSet::new());
+        for platform in Platform::ALL {
+            if self.may_run_on(platform) {
+                let unmet: Vec<_> = (now.conditions.difference(&self.conditions))
+                    .filter(|c| holds(c, platform) != Some(true))
+                    .collect();
+                if !unmet.is_empty() {
+                    conditions.extend(unmet);
+                    platforms.insert(platform);
+                }
+            }
+        }
+        let list = |names: Vec<String>| names.join(", ");
+        (!platforms.is_empty()).then(|| {
+            format!(
+                "#[cfg({})] not met on {}",
+                list(conditions.into_iter().cloned().collect()),
+                list(platforms.iter().map(Platform::to_string).collect())
+            )
+        })
     }
 
     /// Whether the Linux CI jobs run it
     pub fn in_ci(&self) -> bool {
-        !self.ignored
-            && self
-                .conditions
-                .iter()
-                .all(|c| syn::parse_str::<Meta>(c).is_ok_and(|meta| holds_on_linux(&meta)))
+        !self.ignored && self.may_run_on(Platform::Linux)
+    }
+
+    fn may_run_on(&self, platform: Platform) -> bool {
+        (self.conditions.iter()).all(|c| holds(c, platform) != Some(false))
     }
 
     fn with(&self, attrs: &[Attribute]) -> Self {
@@ -168,34 +182,72 @@ impl Runs {
     }
 }
 
-/// Whether a `cfg` condition holds for the Linux x86-64 build CI tests, which has every feature and
-/// debug assertions
-fn holds_on_linux(meta: &Meta) -> bool {
+/// A system CI runs tests on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum_macros::Display)]
+#[strum(serialize_all = "lowercase")]
+enum Platform {
+    Linux,
+    Macos,
+    Windows,
+}
+
+impl Platform {
+    const ALL: [Self; 3] = [Self::Linux, Self::Macos, Self::Windows];
+
+    fn arch(self) -> &'static str {
+        match self {
+            Self::Linux | Self::Windows => "x86_64",
+            Self::Macos => "aarch64",
+        }
+    }
+
+    fn family(self) -> &'static str {
+        match self {
+            Self::Linux | Self::Macos => "unix",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// Whether a `cfg` condition holds in `platform`'s tests. None for one the source does not
+/// settle, such as a feature
+fn holds(condition: &str, platform: Platform) -> Option<bool> {
+    meta_holds(&syn::parse_str(condition).ok()?, platform)
+}
+
+fn meta_holds(meta: &Meta, platform: Platform) -> Option<bool> {
     match meta {
-        Meta::Path(path) => !["windows", "kani", "miri"]
-            .iter()
-            .any(|name| path.is_ident(name)),
+        Meta::Path(path) => match path.get_ident()?.to_string().as_str() {
+            "test" | "debug_assertions" => Some(true),
+            "kani" | "miri" => Some(false),
+            family @ ("unix" | "windows") => Some(family == platform.family()),
+            _ => None,
+        },
         Meta::NameValue(pair) => {
             let value = pair.value.to_token_stream().to_string();
-            let is = |key: &str| pair.path.is_ident(key);
-            if is("target_os") {
-                value == "\"linux\""
-            } else if is("target_arch") {
-                value == "\"x86_64\""
-            } else {
-                true
+            let is = |want: &str| Some(value.trim_matches('"') == want);
+            match pair.path.get_ident()?.to_string().as_str() {
+                "target_os" => is(&platform.to_string()),
+                "target_arch" => is(platform.arch()),
+                "target_family" => is(platform.family()),
+                _ => None,
             }
         }
         Meta::List(list) => {
-            let Ok(inner) = metas(list) else {
-                return false;
-            };
+            let inner = metas(list).ok()?;
+            let mut each = inner.iter().map(|meta| meta_holds(meta, platform));
             if list.path.is_ident("not") {
-                !inner.iter().any(holds_on_linux)
-            } else if list.path.is_ident("any") {
-                inner.iter().any(holds_on_linux)
+                each.next()?.map(|holds| !holds)
             } else {
-                inner.iter().all(holds_on_linux)
+                let settles = list.path.is_ident("any");
+                let each: Vec<_> = each.collect();
+                if each.contains(&Some(settles)) {
+                    Some(settles)
+                } else if each.contains(&None) {
+                    None
+                } else {
+                    Some(!settles)
+                }
             }
         }
     }
@@ -247,7 +299,7 @@ impl Inventory {
 
     /// Adds each program `trybuild` compiles for the target, which no function names
     fn add_compile_fixtures(&mut self, target: &Target, sources: &Sources) {
-        let uses_trybuild = (sources.files.get(&target.root)).is_some_and(|file| {
+        let uses_trybuild = (sources.parse(&target.root)).is_ok_and(|file| {
             let tokens = file.to_token_stream().to_string();
             tokens.contains("trybuild")
         });
@@ -255,8 +307,12 @@ impl Inventory {
             return;
         }
         let dir = target.root.with_extension("");
-        for (path, file) in &sources.files {
+        for path in sources.texts.keys() {
             let Some(name) = path.file_stem().filter(|_| path.parent() == Some(&dir)) else {
+                continue;
+            };
+            // a fixture need not parse
+            let Ok(file) = sources.parse(path) else {
                 continue;
             };
             let id = format!(
@@ -275,9 +331,9 @@ impl Inventory {
 
     /// The tests written in one test file, its submodules left out
     pub fn of_file(path: &str, text: &str) -> Result<Self> {
-        let file = syn::parse_file(text).wrap_err_with(|| format!("parsing {path}"))?;
         let path = PathBuf::from(path);
-        let sources = Sources::of([(path.clone(), file)].into())?;
+        let sources = Sources::of([(path.clone(), text.to_owned())].into());
+        let file = sources.parse(&path)?;
         let mut inventory = Self::default();
         let scope = Scope {
             id: TestId(path.display().to_string()),
@@ -288,7 +344,7 @@ impl Inventory {
             sources: &sources,
             inventory: &mut inventory,
         }
-        .items(&sources.files[&path].items, &path, None, &scope)?;
+        .items(&file.items, &path, None, &scope)?;
         Ok(inventory)
     }
 
@@ -313,16 +369,17 @@ impl Inventory {
     }
 }
 
-/// Every parsed file, and the macros that write tests
+/// Every file, and the macros that write tests. A parsed file takes far more room than
+/// its text, so each is parsed where it is read and dropped after
 struct Sources {
-    files: BTreeMap<PathBuf, syn::File>,
+    texts: BTreeMap<PathBuf, String>,
     /// By name, with the file each definition is in
     macros: BTreeMap<String, Vec<(PathBuf, Macro)>>,
 }
 
 impl Sources {
     fn read(root: &Path) -> Result<Self> {
-        let mut files = BTreeMap::new();
+        let mut texts = BTreeMap::new();
         let mut open = vec![root.to_path_buf()];
         while let Some(dir) = open.pop() {
             for entry in fs::read_dir(&dir)? {
@@ -330,20 +387,23 @@ impl Sources {
                 if path.is_dir() {
                     open.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    // a fixture need not parse; a module that is loaded must, in `Walk::file`
-                    if let Ok(file) = syn::parse_file(&fs::read_to_string(&path)?) {
-                        files.insert(path, file);
-                    }
+                    let text = fs::read_to_string(&path)?;
+                    texts.insert(path, text);
                 }
             }
         }
-        Self::of(files)
+        Ok(Self::of(texts))
     }
 
-    fn of(files: BTreeMap<PathBuf, syn::File>) -> Result<Self> {
+    fn of(texts: BTreeMap<PathBuf, String>) -> Self {
         let mut found = Vec::new();
-        for (path, file) in &files {
-            definitions(&file.items, path, &mut found);
+        for (path, text) in &texts {
+            // a fixture need not parse; a module that is loaded must, in `Walk::file`
+            if text.contains("macro_rules")
+                && let Ok(file) = syn::parse_file(text)
+            {
+                definitions(&file.items, path, &mut found);
+            }
         }
         let mut writers: BTreeSet<String> = BTreeSet::new();
         let parsed: Vec<_> = found
@@ -372,7 +432,12 @@ impl Sources {
                 macros.entry(name).or_default().push((path, parsed));
             }
         }
-        Ok(Self { files, macros })
+        Self { texts, macros }
+    }
+
+    fn parse(&self, path: &Path) -> Result<syn::File> {
+        let text = (self.texts.get(path)).ok_or_else(|| eyre!("{} is missing", path.display()))?;
+        syn::parse_file(text).wrap_err_with(|| format!("parsing {}", path.display()))
     }
 
     /// The test-writing macro a call in `file` means: its own, else the nearest one
@@ -609,11 +674,7 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn file(&mut self, path: &Path, is_root: bool, scope: &Scope) -> Result<()> {
-        let file = self
-            .sources
-            .files
-            .get(path)
-            .ok_or_else(|| eyre!("{} is missing or does not parse", path.display()))?;
+        let file = self.sources.parse(path)?;
         let scope = Scope {
             id: scope.id.clone(),
             runs: scope.runs.with(&file.attrs),

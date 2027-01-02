@@ -766,3 +766,26 @@ test = "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_p
 change = { weakened = "3e7afa299ea6f333cea9a506f8bd6c97e77c2fa489b31ba7d77c8504ff4a3597" }
 protected_by = ["warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"]
 reason = "It compared the exit codes of two backends. It now requires exit 1 from each one it runs, beside the same stop and error kind"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::detects_deleted_test_function"
+change = "deleted"
+protected_by = ["xtask/lib::verify::kept_tests::tests::a_deleted_test_fails_by_name"]
+reason = "A file that loses one of its two tests fails by the lost one's name"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::detects_weakened_answer_to_stop_and_disjunctive_branch"
+change = "deleted"
+protected_by = [
+    "xtask/lib::verify::kept_tests::tests::an_answer_that_became_a_refusal_fails",
+    "xtask/lib::verify::kept_tests::tests::a_test_that_also_accepts_a_stop_fails",
+]
+reason = "An expected exit or result that became a stop's fails, and so does a branch that accepts a stop beside the answer"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::strengthening_or_adding_tests_passes"
+change = "deleted"
+protected_by = [
+    "xtask/lib::verify::kept_tests::tests::a_stop_that_became_an_answer_and_a_new_test_are_kept",
+]
+reason = "A test whose expected stop became an answer passes, and so does a new test beside it"
