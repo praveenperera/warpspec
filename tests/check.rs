@@ -15681,40 +15681,49 @@ mod runtime_builtins {
             stdout(&human)
         );
         assert_eq!(human.status.code(), Some(1), "{err}");
-        let why = "unsupported effect: a GPU target performs no print, register or random effect";
-        for want in [why, "run with --cpu"] {
+        for want in [
+            "`PrintT` is a CPU-only runtime builtin: it prints as states are explored",
+            "(RuntimePrint.tla:7:12)",
+            "`Print` is a CPU-only runtime builtin",
+            "(RuntimePrint.tla:10:12)",
+            "run with --cpu",
+        ] {
             assert!(err.contains(want), "{want}: {err}");
         }
 
-        let blocker = |v: &Value| {
-            let b = &v["gpu_ineligible"]["blockers"][0];
-            assert_eq!(b["kind"], "cpu_only_builtin", "{v}");
-            assert_eq!(b["reason"], why, "{v}");
+        // a check and the report name each builtin and where the spec calls it
+        let named = |v: &Value, blockers: &Value| {
+            let placed: Vec<_> = blockers
+                .as_array()
+                .expect("blockers")
+                .iter()
+                .map(|b| {
+                    assert_eq!(b["kind"], "cpu_only_builtin", "{v}");
+                    (
+                        b["subject"]["name"].as_str().expect("name").to_owned(),
+                        b["location"]["line"].as_u64().expect("line"),
+                        b["location"]["column"].as_u64().expect("column"),
+                    )
+                })
+                .collect();
+            let calls = [("PrintT".into(), 7, 12), ("Print".into(), 10, 12)];
+            assert_eq!(placed, calls, "{v}");
         };
-        let out = check(&["--gpu", "--json"]);
-        let v = json(&out);
-        assert_stopped("--gpu", &out, &v, ("generation", why));
-        assert_eq!(v["error"]["hint"], "run with --cpu", "{v}");
-        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
-        blocker(&v);
-
-        // the report names each builtin and where the spec calls it
+        for walks in [&[][..], &["--simulate"]] {
+            let out = check(&[&["--gpu", "--json"], walks].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert_eq!(
+                v["error"]["hint"], "remove the PrintT calls, or run with --cpu",
+                "{v}"
+            );
+            assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+            named(&v, &v["gpu_ineligible"]["blockers"]);
+        }
         let spec = "specs/regress/RuntimePrint";
         let v = gpu_report(&format!("{spec}.tla"), &format!("{spec}.cfg"));
-        let placed: Vec<_> = v["blockers"]
-            .as_array()
-            .expect("blockers")
-            .iter()
-            .map(|b| {
-                assert_eq!(b["kind"], "cpu_only_builtin", "{v}");
-                (
-                    b["subject"]["name"].as_str().expect("name"),
-                    b["location"]["line"].as_u64().expect("line"),
-                    b["location"]["column"].as_u64().expect("column"),
-                )
-            })
-            .collect();
-        assert_eq!(placed, [("PrintT", 7, 12), ("Print", 10, 12)], "{v}");
+        named(&v, &v["blockers"]);
 
         // without --gpu or --cpu the check goes to the CPU and prints as TLC does
         let out = check(&["--threads", "1", "--json"]);
@@ -15722,7 +15731,7 @@ mod runtime_builtins {
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(v["backend"], "cpu", "{v}");
         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-        blocker(&v);
+        named(&v, &v["gpu_ineligible"]["blockers"]);
         assert_eq!(prints(&v), runtime_print_tlc(), "{v}");
     }
 }

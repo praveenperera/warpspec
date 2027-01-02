@@ -1,7 +1,9 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
     CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Engine, Fallback,
-    MayInterpret, Path, Plan, deadline_from_gpu, execute, interpret, tier0,
+    MayInterpret, Path, Plan, deadline_from_gpu, execute, interpret,
+    places::{Places, placed},
+    tier0,
 };
 use crate::{
     cache::{CodeUse, Installs, KernelSession, Store, key::Key},
@@ -14,19 +16,21 @@ use crate::{
     request::{Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
-use std::{ops::ControlFlow, sync::Arc, time::Instant};
+use std::{ops::ControlFlow, path::Path as FsPath, sync::Arc, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
 use warpspec_cuda::driver::{Driver, DriverError};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
+    RuntimeUse,
     control::{ControlledError, Halt},
     lower::LowerError,
+    survey::{JavaOverride, OverrideEffect},
 };
 use warpspec_interp::{
-    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput, LiveEffects,
-    ReadyRun, Registers, SeenStates, StartupSnapshot, Stop, UnusedProof,
+    self as interp, BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput,
+    LiveEffects, ReadyRun, Registers, SeenStates, StartupSnapshot, Stop, UnusedProof,
 };
 use warpspec_lir::{
     Blocker, VerifiedModule,
@@ -84,45 +88,60 @@ enum Stage {
 }
 
 /// What keeps a check off the GPU, the blocker to act on first
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Blockers {
-    One([Blocker; 1]),
-    Two([Blocker; 2]),
+struct Blockers {
+    lead: Blocker,
+    others: Vec<Blocker>,
+}
+
+impl Serialize for Blockers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.all())
+    }
 }
 
 impl Blockers {
-    fn all(&self) -> &[Blocker] {
-        match self {
-            Self::One(one) => one,
-            Self::Two(two) => two,
-        }
+    fn of(all: impl IntoIterator<Item = Blocker>) -> Option<Self> {
+        let mut all = all.into_iter();
+        Some(Self {
+            lead: all.next()?,
+            others: all.collect(),
+        })
     }
 
-    fn lead(&self) -> &Blocker {
-        match self {
-            Self::One([lead]) | Self::Two([lead, _]) => lead,
-        }
+    fn all(&self) -> impl Iterator<Item = &Blocker> {
+        std::iter::once(&self.lead).chain(&self.others)
     }
 
     fn reasons(&self) -> String {
-        let reasons: Vec<&str> = self.all().iter().map(|b| b.reason.as_str()).collect();
+        let reasons: Vec<String> = self.all().map(placed).collect();
         reasons.join("; ")
     }
 
     /// Nothing in the spec or the flags lets a blocker without a hint run on the GPU, so the CPU
     /// is the way to run the check
     fn or_cpu(self) -> Self {
-        match self {
-            Self::One([one]) => Self::One([or_cpu(one)]),
-            Self::Two([lead, also]) => Self::Two([or_cpu(lead), or_cpu(also)]),
+        Self {
+            lead: or_cpu(self.lead),
+            others: self.others.into_iter().map(or_cpu).collect(),
         }
     }
 }
 
 impl From<Blocker> for Blockers {
-    fn from(one: Blocker) -> Self {
-        Self::One([one])
+    fn from(lead: Blocker) -> Self {
+        Self {
+            lead,
+            others: Vec::new(),
+        }
+    }
+}
+
+impl From<[Blocker; 2]> for Blockers {
+    fn from([lead, also]: [Blocker; 2]) -> Self {
+        Self {
+            lead,
+            others: vec![also],
+        }
     }
 }
 
@@ -146,7 +165,7 @@ impl Decline {
 
     /// How a report names this refusal, which leaves a check no answer
     pub(crate) fn stop_tag(&self) -> StopTag {
-        match (&self.blockers.lead().kind, self.stage) {
+        match (&self.blockers.lead.kind, self.stage) {
             (Kind::Device, _) => StopTag::Kind(StopKind::GpuUnavailable),
             (Kind::KernelCompile, _) => StopTag::Kind(StopKind::Build),
             (Kind::Capacity, _) => StopTag::Kind(StopKind::Capacity),
@@ -167,7 +186,7 @@ impl Decline {
     }
 
     pub(crate) fn hint(&self) -> Option<&str> {
-        let hint = self.blockers.lead().hint.as_str();
+        let hint = self.blockers.lead.hint.as_str();
         (!hint.is_empty()).then_some(hint)
     }
 
@@ -243,7 +262,7 @@ enum Refusal {
     /// Neither CUDA compiler makes kernels for the model
     Unbuilt([Blocker; 2]),
     /// The model has no GPU search, found before a device ran any of its code
-    Uncompiled(Blocker),
+    Uncompiled(Blockers),
     /// Broken evidence or an internal device or claim defect, which the CPU never covers for
     Damaged(String),
 }
@@ -262,8 +281,8 @@ impl Refusal {
                 return ControlFlow::Break(Ok(report::Completion::RunnerFault(message)));
             }
             Self::Declined(why) => (Blockers::from(why), Stage::Run),
-            Self::Unbuilt(why) => (Blockers::Two(why), Stage::Run),
-            Self::Uncompiled(why) => (Blockers::from(why), Stage::Compile),
+            Self::Unbuilt(why) => (Blockers::from(why), Stage::Run),
+            Self::Uncompiled(why) => (why, Stage::Compile),
         };
         let blockers = blockers.or_cpu();
         match choice {
@@ -352,7 +371,7 @@ pub(super) fn dispatch_walks<'a>(
     ready: ReadyRun<'a, LiveEffects>,
     selection: Selection,
     cpu_option: Option<CpuOnly>,
-    opts: CompileOptions,
+    model: &Modeled<'_>,
     cache: Option<&Store>,
     output: &mut report::Output,
     on_cpu: impl FnOnce(
@@ -376,11 +395,11 @@ pub(super) fn dispatch_walks<'a>(
         Ok(snapshot) => snapshot,
         Err(refusal) => return unanswered(refusal, ready, output),
     };
-    let input = match walk_input(&snapshot) {
+    let input = match walk_input(&ready, &snapshot, model, backend) {
         Ok(input) => input,
         Err(refusal) => return unanswered(refusal, ready, output),
     };
-    let walked = compiled(&input, opts, output).and_then(|package| {
+    let walked = compiled(&ready, &input, model, backend, output).and_then(|package| {
         let walked = walks(&ready, cuda, &input, &package, cache, output)?;
         Ok((package, walked))
     });
@@ -409,31 +428,42 @@ fn walk_snapshot(
     if let Some(why) = cpu_option.map(cpu_only).or_else(|| behavior_files(ready)) {
         return Err(Refusal::Declined(why));
     }
-    match walk_runtime(ready) {
-        Some(why) => Err(Refusal::Uncompiled(why)),
-        None => snapshot(ready),
+    snapshot(ready).map_err(|refusal| needs_runtime(ready).unwrap_or(refusal))
+}
+
+fn walk_input<'s>(
+    ready: &ReadyRun<'_, LiveEffects>,
+    snapshot: &'s StartupSnapshot,
+    model: &Modeled<'_>,
+    platform: Platform,
+) -> Result<CompilerInput<'s>, Refusal> {
+    let input = gpu_input(snapshot).map_err(|refusal| needs_runtime(ready).unwrap_or(refusal))?;
+    if let Some(refusal) = needs_runtime(ready) {
+        return Err(model
+            .runtime_operators(ready, &input, platform)
+            .map_or(refusal, Refusal::Uncompiled));
+    }
+    match walk_view(&input).or_else(|| walk_liveness(&input)) {
+        Some(why) => Err(Refusal::Uncompiled(why.into())),
+        None => Ok(input),
     }
 }
 
-fn walk_input(snapshot: &StartupSnapshot) -> Result<CompilerInput<'_>, Refusal> {
-    let input = gpu_input(snapshot)?;
-    match walk_view(&input).or_else(|| walk_liveness(&input)) {
-        Some(why) => Err(Refusal::Uncompiled(why)),
-        None => Ok(input),
-    }
+fn needs_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Refusal> {
+    walk_runtime(ready).map(|why| Refusal::Uncompiled(why.into()))
 }
 
 fn snapshot(ready: &ReadyRun<'_, LiveEffects>) -> Result<Arc<StartupSnapshot>, Refusal> {
     ready
         .snapshot()
         .cloned()
-        .map_err(|e| Refusal::Uncompiled(unsupported(e)))
+        .map_err(|e| Refusal::Uncompiled(unsupported(e).into()))
 }
 
 fn gpu_input(snapshot: &StartupSnapshot) -> Result<CompilerInput<'_>, Refusal> {
     snapshot
         .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
-        .map_err(|e| Refusal::Uncompiled(unsupported(e)))
+        .map_err(|e| Refusal::Uncompiled(unsupported(e).into()))
 }
 
 pub(super) fn behavior_files(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker> {
@@ -470,10 +500,12 @@ fn walks<'run, 's>(
     let (bound, request) = walk_request(ready, input, package)?;
     let claim = on_device(
         cuda,
-        package,
-        request,
-        ConstraintNames::default(),
-        &SearchOptions::default(),
+        Asked {
+            package,
+            request,
+            constraints: ConstraintNames::default(),
+            options: &SearchOptions::default(),
+        },
         cache,
         |_| {},
         output,
@@ -495,7 +527,9 @@ fn walk_request<'run, 's>(
     let request = ready.walk_request(&bound, package).map_err(damaged)?;
     // walk admission reads no device, so its refusal names the walk rather than a missing GPU
     if !lir(package)?.meta.walkable_init() {
-        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
+        return Err(Refusal::Uncompiled(
+            unsupported(WalkDecline::Initial).into(),
+        ));
     }
     Ok((bound, request))
 }
@@ -520,15 +554,24 @@ fn damaged(stop: Stop) -> Refusal {
     Refusal::Damaged(stop.message().into_owned())
 }
 
-/// Runs `request` on the device `cuda` picks, a search of it under `options`, and gives the
-/// claim of an answer, naming the device in the report; `starts` runs once the device is found,
-/// right before its search
-fn on_device(
-    cuda: Cuda,
-    package: &CompiledPackage,
+/// A run a device is asked for, a search of it under `options`
+struct Asked<'a> {
+    package: &'a CompiledPackage,
     request: Request,
     constraints: ConstraintNames,
-    options: &SearchOptions,
+    options: &'a SearchOptions,
+}
+
+/// Runs what is asked on the device `cuda` picks and gives the claim of an answer, naming the
+/// device in the report; `starts` runs once the device is found, right before its search
+fn on_device(
+    cuda: Cuda,
+    Asked {
+        package,
+        request,
+        constraints,
+        options,
+    }: Asked<'_>,
     cache: Option<&Store>,
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
@@ -761,20 +804,101 @@ pub(crate) fn compile_deadline(backend: Platform) -> Decline {
     }
 }
 
-fn uncompiled(error: LowerError) -> Refusal {
-    match super::lower_decline(error) {
-        Ok(reason) => Refusal::Uncompiled(compile_error(reason)),
-        Err(stop) => damaged(stop),
+/// How a check's model compiles for a GPU, with the sources that hold what a refusal names
+pub(super) struct Modeled<'a> {
+    pub(super) compile: CompileOptions,
+    pub(super) spec: &'a FsPath,
+    pub(super) libraries: interp::Options,
+}
+
+impl Modeled<'_> {
+    /// Each TLC runtime operator the search of `input` applies, which no kernel runs
+    fn runtime_operators(
+        &self,
+        ready: &ReadyRun<'_, LiveEffects>,
+        input: &CompilerInput<'_>,
+        platform: Platform,
+    ) -> Option<Blockers> {
+        let uses = RuntimeUse::all(input, self.compile);
+        if uses.is_empty() {
+            return None;
+        }
+        let places = Places::of(self.spec, ready.source_deps(), &self.libraries);
+        Blockers::of(uses.iter().map(|used| {
+            let mut why = runtime_operator(platform, used, input, &places);
+            why.hint += ", or run with --cpu";
+            why
+        }))
+    }
+
+    fn refused(
+        &self,
+        ready: &ReadyRun<'_, LiveEffects>,
+        input: &CompilerInput<'_>,
+        platform: Platform,
+        error: LowerError,
+    ) -> Refusal {
+        let reason = match super::lower_decline(error) {
+            Ok(reason) => reason,
+            Err(stop) => return damaged(stop),
+        };
+        let named = match &reason {
+            DeclineReason::UnsupportedEffect { .. } => {
+                self.runtime_operators(ready, input, platform)
+            }
+            _ => None,
+        };
+        Refusal::Uncompiled(named.unwrap_or_else(|| compile_error(reason).into()))
     }
 }
 
-fn compiled(
+/// The TLC runtime operator `used` names, which the kernels of `platform` do not run
+pub(super) fn runtime_operator(
+    platform: Platform,
+    used: &RuntimeUse,
     input: &CompilerInput<'_>,
-    opts: CompileOptions,
+    places: &Places,
+) -> Blocker {
+    let catalog = used.operator.operator();
+    let name = catalog.name;
+    let does = match (used.operator, catalog.effect) {
+        (JavaOverride::Print | JavaOverride::PrintT, _) => "prints as states are explored",
+        (_, OverrideEffect::Write) => "writes a file as states are explored",
+        (_, OverrideEffect::Process) => "runs a process as states are explored",
+        (_, OverrideEffect::Read) => "reads the world outside the spec",
+        (_, OverrideEffect::Registers) => "uses TLC's registers",
+        (_, OverrideEffect::Random) => "draws from TLC's random source",
+        (_, OverrideEffect::Names) => "makes model values",
+        (_, OverrideEffect::State) => "reads the running search",
+        (_, OverrideEffect::Pure) => "runs in Java",
+    };
+    let kernels = platform.title();
+    let within: Vec<&str> = used
+        .within
+        .iter()
+        .map(|id| &*input.program.ops[*id].name)
+        .collect();
+    Blocker::new(
+        Kind::CpuOnlyBuiltin,
+        format!(
+            "`{name}` is a CPU-only runtime builtin: it {does}, which the {kernels} kernels do not"
+        ),
+        format!("remove the {name} calls"),
+    )
+    .about(SubjectKind::Operator, name)
+    .at(places.call(name, &within))
+}
+
+fn compiled(
+    ready: &ReadyRun<'_, LiveEffects>,
+    input: &CompilerInput<'_>,
+    model: &Modeled<'_>,
+    platform: Platform,
     output: &mut report::Output,
 ) -> Result<CompiledPackage, Refusal> {
     let generating = Instant::now();
-    let package = pipeline::compile(input, opts).map_err(uncompiled)?;
+    let package = pipeline::compile(input, model.compile)
+        .map_err(|error| model.refused(ready, input, platform, error))?;
     output.generated(&package, generating.elapsed());
     Ok(package)
 }
@@ -782,14 +906,16 @@ fn compiled(
 /// [`compiled`] beside tier 0's probe, which may settle the check first or outlast the time
 /// compilation has
 fn compiled_beside(
+    ready: &ReadyRun<'_, LiveEffects>,
     input: &CompilerInput<'_>,
-    opts: CompileOptions,
+    model: &Modeled<'_>,
+    platform: Platform,
     tier0: &mut tier0::Race,
     output: &mut report::Output,
 ) -> Result<CompiledPackage, Unclaimed> {
     let generating = Instant::now();
     let watch = tier0::CompileWatch::new(tier0, output);
-    let compiled = pipeline::compile_under(input, opts, &watch);
+    let compiled = pipeline::compile_under(input, model.compile, &watch);
     if let Some(settled) = watch.into_settled() {
         return Err(Unclaimed::Settled(Box::new(settled)));
     }
@@ -798,7 +924,9 @@ fn compiled_beside(
             "compilation halted as answered without a tier-0 answer".into(),
         )),
         ControlledError::Halted(Halt::Deadline) => Unclaimed::Deadline,
-        ControlledError::Lower(error) => Unclaimed::Refused(uncompiled(error)),
+        ControlledError::Lower(error) => {
+            Unclaimed::Refused(model.refused(ready, input, platform, error))
+        }
     })?;
     output.generated(&package, generating.elapsed());
     Ok(package)
@@ -851,26 +979,30 @@ pub(super) fn dispatch(
     ready: ReadyRun<'_, LiveEffects>,
     selection: Selection,
     plan: &DispatchPlan<'_>,
-    opts: CompileOptions,
+    model: &Modeled<'_>,
     mut engines: super::Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     let (cuda, choice) = match Route::of(selection) {
-        Route::Cpu(cpu) => return execute(ready, cpu, plan, opts, engines, output),
+        Route::Cpu(cpu) => return execute(ready, cpu, plan, model.compile, engines, output),
         Route::Device { cuda, choice } => (cuda, choice),
     };
     let backend = platform(cuda);
-    match claim(&ready, cuda, choice, opts, plan, &mut engines, output) {
+    match claim(&ready, cuda, choice, model, plan, &mut engines, output) {
         Ok(claim) => {
             let (run, verified) = ready.accept_claim(claim)?;
             Ok(report::Completion::finished(run.finish(verified)?))
         }
         Err(Unclaimed::Settled(settled)) => *settled,
-        Err(Unclaimed::Deadline) => deadline_from_gpu(ready, backend, plan, opts, engines, output),
+        Err(Unclaimed::Deadline) => {
+            deadline_from_gpu(ready, backend, plan, model.compile, engines, output)
+        }
         Err(Unclaimed::Rerun(may, why)) => interpret(ready, may, Some(why), output),
         Err(Unclaimed::Refused(refusal)) => match refusal.settle(choice, backend, output) {
             ControlFlow::Break(stop) => stop,
-            ControlFlow::Continue(()) => execute(ready, Cpu::Auto, plan, opts, engines, output),
+            ControlFlow::Continue(()) => {
+                execute(ready, Cpu::Auto, plan, model.compile, engines, output)
+            }
         },
     }
 }
@@ -1034,7 +1166,7 @@ fn claim<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     cuda: Cuda,
     choice: Choice,
-    opts: CompileOptions,
+    model: &Modeled<'_>,
     plan: &DispatchPlan<'_>,
     engines: &mut super::Engines<'_>,
     output: &mut report::Output,
@@ -1049,7 +1181,7 @@ fn claim<'a>(
             }
             // a validated warm CPU .wscode image gives up the tier-0 probe before GPU or CPU
             // compilation starts so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS
-            if engines.tier0.is_running() && check_warm_cpu_image(ready, opts, engines) {
+            if engines.tier0.is_running() && check_warm_cpu_image(ready, model.compile, engines) {
                 engines.tier0.give_up_for_warm_cache();
             }
             if let Some(settled) = engines.tier0.look(output) {
@@ -1060,10 +1192,13 @@ fn claim<'a>(
     }
     let snapshot = snapshot(ready)?;
     let input = gpu_input(&snapshot)?;
-    let constraints = constraint_names(input.constraint_names()).map_err(Refusal::Uncompiled)?;
+    let constraints = constraint_names(input.constraint_names())
+        .map_err(|why| Refusal::Uncompiled(why.into()))?;
     let package = match choice {
-        Choice::Preferred => compiled_beside(&input, opts, engines.tier0, output)?,
-        Choice::Required => compiled(&input, opts, output)?,
+        Choice::Preferred => {
+            compiled_beside(ready, &input, model, platform(cuda), engines.tier0, output)?
+        }
+        Choice::Required => compiled(ready, &input, model, platform(cuda), output)?,
     };
     let (bound, request) = search_request(ready, &input, &package)?;
     if let Some(settled) = engines.tier0.look(output) {
@@ -1073,10 +1208,12 @@ fn claim<'a>(
     let starts = |output: &mut report::Output| engines.tier0.promote(output);
     let claim = on_device(
         cuda,
-        &package,
-        request,
-        constraints,
-        &plan.options.gpu,
+        Asked {
+            package: &package,
+            request,
+            constraints,
+            options: &plan.options.gpu,
+        },
         engines.cache,
         starts,
         output,
@@ -1113,10 +1250,10 @@ fn unused_by_finalizers<'run>(
     }
     let registers = ready
         .prove_unused()
-        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers()))?;
+        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers().into()))?;
     let seen = ready
         .prove_unused()
-        .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states()))?;
+        .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states().into()))?;
     Ok((registers, seen))
 }
 
@@ -1128,7 +1265,9 @@ fn search_request<'run, 's>(
 ) -> Result<(BoundInput<'run, 's>, Request), Refusal> {
     // initial VIEW evaluation errors have no fault record the GPU can report
     if lir(package)?.meta.view_init_error() {
-        return Err(Refusal::Uncompiled(unsupported(DeviceStop::InitView)));
+        return Err(Refusal::Uncompiled(
+            unsupported(DeviceStop::InitView).into(),
+        ));
     }
     let bound = bind(ready, input)?;
     let request = ready.packed_request(&bound, package).map_err(damaged)?;
@@ -1158,7 +1297,7 @@ pub(super) fn build(
     selection: Selection,
     work: Work,
     plan: &Plan,
-    opts: CompileOptions,
+    model: &Modeled<'_>,
     cache: Option<&Store>,
     output: &mut report::Output,
 ) -> BuildStep {
@@ -1166,7 +1305,7 @@ pub(super) fn build(
         Route::Cpu(cpu) => return BuildStep::Cpu(cpu),
         Route::Device { cuda, choice } => (cuda, choice),
     };
-    match build_on_device(ready, cuda, work, plan, opts, cache, output) {
+    match build_on_device(ready, cuda, work, plan, model, cache, output) {
         Ok(()) => BuildStep::Built,
         Err(refusal) => match refusal.settle(choice, platform(cuda), output) {
             ControlFlow::Break(stop) => BuildStep::Ended(stop),
@@ -1180,7 +1319,7 @@ fn build_on_device(
     cuda: Cuda,
     work: Work,
     plan: &Plan,
-    opts: CompileOptions,
+    model: &Modeled<'_>,
     cache: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<(), Refusal> {
@@ -1190,16 +1329,16 @@ fn build_on_device(
             unused_by_finalizers(ready, plan)?;
             let snapshot = snapshot(ready)?;
             let input = gpu_input(&snapshot)?;
-            let constraints =
-                constraint_names(input.constraint_names()).map_err(Refusal::Uncompiled)?;
-            let package = compiled(&input, opts, output)?;
+            let constraints = constraint_names(input.constraint_names())
+                .map_err(|why| Refusal::Uncompiled(why.into()))?;
+            let package = compiled(ready, &input, model, platform(cuda), output)?;
             let (_, request) = search_request(ready, &input, &package)?;
             (package, request, constraints)
         }
         Work::Walks => {
             let snapshot = walk_snapshot(ready, plan.cpu_only.first().copied())?;
-            let input = walk_input(&snapshot)?;
-            let package = compiled(&input, opts, output)?;
+            let input = walk_input(ready, &snapshot, model, platform(cuda))?;
+            let package = compiled(ready, &input, model, platform(cuda), output)?;
             let (_, request) = walk_request(ready, &input, &package)?;
             (package, request, ConstraintNames::default())
         }

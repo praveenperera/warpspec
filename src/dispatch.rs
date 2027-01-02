@@ -45,6 +45,7 @@ use warpspec_value::canon::MadeStrings;
 mod build;
 mod effects;
 mod gpu_report;
+mod places;
 mod simulate;
 mod warm;
 mod withheld;
@@ -174,6 +175,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+    };
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -245,7 +251,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     };
                     execute(ready, cpu, &plan, r.compile, engines, &mut output)
                 } else {
-                    eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                    eligibility::dispatch(ready, r.backend, &plan, &model, engines, &mut output)
                 };
                 race.finish_compare(outcome, &mut output)
             }

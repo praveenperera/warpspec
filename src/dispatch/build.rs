@@ -83,6 +83,11 @@ pub(super) fn run(
         },
         Mode::Bfs | Mode::Continue | Mode::Dfid(_) => None,
     };
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+    };
     let config = RunConfig {
         grant: LiveEffects::new(Arc::clone(&withheld) as Arc<dyn EffectObserver>),
         limits: Default::default(),
@@ -94,7 +99,7 @@ pub(super) fn run(
         ))),
         StartupOutcome::Ready(ready) => {
             let step =
-                eligibility::build(&ready, r.backend, work, plan, r.compile, store, &mut output);
+                eligibility::build(&ready, r.backend, work, plan, &model, store, &mut output);
             Ok(StartupBuild::Ready(match step {
                 BuildStep::Built => Ok(Outcome::Kernels),
                 BuildStep::Ended(stop) => Ok(Outcome::Refused(stop)),

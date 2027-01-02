@@ -55,7 +55,7 @@ pub(crate) use self::shape::{
     Row, Shape, Span, joined,
 };
 use crate::pipeline::control::{ControlledError, Polling};
-use crate::pipeline::survey::GpuRefusal;
+use crate::pipeline::survey::{GpuRefusal, RuntimeUse};
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
     BitOp, Bounds, CompileOptions, CompilePlan, CompileTarget, DeclineReason, DeclineRule,
@@ -700,7 +700,10 @@ pub(super) fn survey<'i, 's>(
     control: Polling<'_>,
 ) -> Result<(PipelineFacts<'i, 's>, Vec<GpuRefusal>), ControlledError> {
     let program = ProgramFacts::read(input, options.into())?;
-    let mut refusals = runtime_operators(&program);
+    let mut refusals: Vec<GpuRefusal> = runtime_operators(&program)
+        .into_iter()
+        .map(GpuRefusal::Runtime)
+        .collect();
     if let Err(reason) = effects(&program)
         && refusals.is_empty()
     {
@@ -709,9 +712,16 @@ pub(super) fn survey<'i, 's>(
     Ok((with_hints(program, control)?, refusals))
 }
 
+/// What [`RuntimeUse::all`] gives
+pub(super) fn runtime_uses(input: &CompilerInput<'_>, options: CompileOptions) -> Vec<RuntimeUse> {
+    ProgramFacts::read(input, options.into())
+        .map(|program| runtime_operators(&program))
+        .unwrap_or_default()
+}
+
 /// Each TLC runtime operator the search may perform an effect with, once with every
 /// definition that calls it
-fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<GpuRefusal> {
+fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<RuntimeUse> {
     let mut found: Vec<(JavaOverride, Vec<OpId>)> = Vec::new();
     let mut visit = |within: OpId, e: &Expr| {
         let ExprKind::Builtin(b, _) = &e.kind else {
@@ -732,7 +742,7 @@ fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<GpuRefusal> {
     }
     found
         .into_iter()
-        .map(|(operator, within)| GpuRefusal::Runtime { operator, within })
+        .map(|(operator, within)| RuntimeUse { operator, within })
         .collect()
 }
 

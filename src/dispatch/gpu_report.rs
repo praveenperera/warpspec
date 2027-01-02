@@ -8,16 +8,16 @@
 //! report ([`Withheld`]). What startup prints is never shown, even where it stops or settles the
 //! check
 
+use super::places::{Places, placed, shown};
 use super::withheld::{Withheld, Without};
 use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
 use crate::device::ConstraintNames;
 use crate::report;
 use crate::request::{Backend, Cuda, Mode, Output as Format, Request};
 use serde::Serialize;
-use std::path::{Path, PathBuf, absolute};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use warpspec_gen::pipeline::survey::{JavaOverride, OpId, OverrideEffect};
 use warpspec_gen::pipeline::types::{Budget, EncodingLimit};
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
@@ -27,10 +27,9 @@ use warpspec_interp::{
     SeenStates, SourceDeps, StartupOutcome, Stop,
 };
 use warpspec_lir::Blocker;
-use warpspec_lir::gpu::{Kind, Location, SubjectKind};
+use warpspec_lir::gpu::{Kind, SubjectKind};
 use warpspec_lir::meta::ViewMode;
-use warpspec_syntax::ast::{Def, ExprKind, Ident, Module, PathKind, Unit};
-use warpspec_syntax::{Checked, cfg};
+use warpspec_syntax::cfg;
 
 /// What startup left to report on
 enum Surveyed {
@@ -166,15 +165,7 @@ fn print(platform: eligibility::Platform, blockers: &[Blocker], device: &Result<
         n => println!("GPU eligible: no ({name}): {n} blockers"),
     }
     for b in blockers {
-        match &b.location {
-            Some(at) => {
-                let file = Path::new(&at.file);
-                let file = file.file_name().unwrap_or(file.as_os_str());
-                let (reason, line, column) = (&b.reason, at.line, at.column);
-                println!("  - {reason} ({}:{line}:{column})", file.display());
-            }
-            None => println!("  - {}", b.reason),
-        }
+        println!("  - {}", placed(b));
         if !b.hint.is_empty() {
             println!("    to run on the GPU: {}", b.hint);
         }
@@ -188,14 +179,6 @@ fn print(platform: eligibility::Platform, blockers: &[Blocker], device: &Result<
             }
         }
     }
-}
-
-/// The path from the filesystem's root, or as given where the current directory has none
-fn shown(path: &Path) -> String {
-    absolute(path)
-        .unwrap_or_else(|_| path.to_owned())
-        .display()
-        .to_string()
 }
 
 /// The GPU a check on this machine would run on
@@ -373,9 +356,13 @@ impl Report<'_> {
 
     fn refused(&self, why: GpuRefusal, input: &CompilerInput<'_>, places: &Places) -> Blocker {
         let reason = match why {
-            GpuRefusal::Runtime { operator, within } => {
-                let within: Vec<&str> = within.iter().map(|id| op_name(input, *id)).collect();
-                return self.runtime(operator, &within, places);
+            GpuRefusal::Runtime(used) => {
+                return eligibility::runtime_operator(
+                    eligibility::platform(self.cuda),
+                    &used,
+                    input,
+                    places,
+                );
             }
             GpuRefusal::Declined(reason) => reason,
         };
@@ -392,7 +379,7 @@ impl Report<'_> {
             | DeclineReason::Encoding { name, .. } => places.variable(name),
             DeclineReason::IdentitySensitive { op: Some(op), .. }
             | DeclineReason::UnsupportedEffect { op: Some(op), .. } => {
-                let name = op_name(input, *op);
+                let name = &*input.program.ops[*op].name;
                 let mut blocker = eligibility::compile_error(reason.clone())
                     .about(SubjectKind::Operator, name)
                     .at(places.definition(name));
@@ -418,38 +405,6 @@ impl Report<'_> {
         blocker.hint = hint;
         blocker
     }
-
-    /// The TLC runtime operator `operator`, applied in the definitions `within`
-    fn runtime(&self, operator: JavaOverride, within: &[&str], places: &Places) -> Blocker {
-        let catalog = operator.operator();
-        let name = catalog.name;
-        let does = match (operator, catalog.effect) {
-            (JavaOverride::Print | JavaOverride::PrintT, _) => "prints as states are explored",
-            (_, OverrideEffect::Write) => "writes a file as states are explored",
-            (_, OverrideEffect::Process) => "runs a process as states are explored",
-            (_, OverrideEffect::Read) => "reads the world outside the spec",
-            (_, OverrideEffect::Registers) => "uses TLC's registers",
-            (_, OverrideEffect::Random) => "draws from TLC's random source",
-            (_, OverrideEffect::Names) => "makes model values",
-            (_, OverrideEffect::State) => "reads the running search",
-            (_, OverrideEffect::Pure) => "runs in Java",
-        };
-        let kernels = eligibility::platform(self.cuda).title();
-        Blocker::new(
-            Kind::CpuOnlyBuiltin,
-            format!(
-                "`{name}` is a CPU-only runtime builtin: it {does}, which the {kernels} kernels \
-                 do not"
-            ),
-            format!("remove the {name} calls"),
-        )
-        .about(SubjectKind::Operator, name)
-        .at(places.call(name, within))
-    }
-}
-
-fn op_name<'a>(input: &'a CompilerInput<'_>, id: OpId) -> &'a str {
-    &input.program.ops[id].name
 }
 
 /// The blocker of an option only a CPU search has, whose hint for a spill tier with no compact
@@ -532,126 +487,6 @@ fn hint(reason: &DeclineReason) -> String {
         | DeclineReason::UnsupportedFeature { .. }
         | DeclineReason::DeviceLiveness(_)
         | DeclineReason::UncompiledTemporal { .. } => String::new(),
-    }
-}
-
-/// Where the spec's own modules declare, define and use names, read from their syntax
-struct Places {
-    checked: Checked,
-}
-
-impl Places {
-    /// The places in the sources startup loaded, which `deps` holds, without reading them again
-    fn of(spec: &Path, deps: &SourceDeps, options: &interp::Options) -> Self {
-        Self {
-            checked: deps.snapshot(spec).check(&options.library()),
-        }
-    }
-
-    /// Each module of the spec's own files, the root's first and the others as SANY parsed them
-    fn modules(&self) -> Vec<(PathBuf, &Module)> {
-        fn nested<'m>(path: &Path, module: &'m Module, found: &mut Vec<(PathBuf, &'m Module)>) {
-            found.push((path.to_owned(), module));
-            for unit in &module.units {
-                if let Unit::Module(inner) = unit {
-                    nested(path, inner, found);
-                }
-            }
-        }
-        let mut files: Vec<_> = self
-            .checked
-            .sources()
-            .iter()
-            .filter(|file| !file.standard)
-            .filter_map(|file| Some((file.parsed, file.path.as_ref()?, &file.module)))
-            .collect();
-        files.sort_by_key(|(parsed, ..)| *parsed);
-        let mut found = Vec::new();
-        for (_, path, module) in files {
-            nested(path, module, &mut found);
-        }
-        found
-    }
-
-    fn variable(&self, name: &str) -> Option<Location> {
-        self.modules().iter().find_map(|(path, module)| {
-            module
-                .units
-                .iter()
-                .filter_map(|unit| match unit {
-                    Unit::Variables { names, .. } => Some(names),
-                    _ => None,
-                })
-                .flatten()
-                .find(|declared| *declared.name == *name)
-                .map(|declared| at(path, declared))
-        })
-    }
-
-    fn definition(&self, name: &str) -> Option<Location> {
-        let name = unqualified(name);
-        self.modules().iter().find_map(|(path, module)| {
-            definitions(module)
-                .find(|def| *def.name.name == *name)
-                .map(|def| at(path, &def.name))
-        })
-    }
-
-    /// The first use of `operator` in the definitions `within`, else its first use in the spec's
-    /// modules, else the first use of the library definition that applies it
-    fn call(&self, operator: &str, within: &[&str]) -> Option<Location> {
-        let modules = self.modules();
-        let first = |sought: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool| {
-            modules.iter().find_map(|(path, module)| {
-                definitions(module)
-                    .filter(|def| inside(&def.name.name))
-                    .find_map(|def| first_use(def, sought))
-                    .map(|used| at(path, &used))
-            })
-        };
-        let within: Vec<&str> = within.iter().map(|name| unqualified(name)).collect();
-        let is_operator = |name: &str| name == operator;
-        let applies_it = |name: &str| within.contains(&name);
-        first(&is_operator, &applies_it)
-            .or_else(|| first(&is_operator, &|_| true))
-            .or_else(|| first(&applies_it, &|_| true))
-    }
-}
-
-/// The name an instance's definition `I!J!Op` has in its own module
-fn unqualified(name: &str) -> &str {
-    name.rsplit('!').next().unwrap_or(name)
-}
-
-fn definitions(module: &Module) -> impl Iterator<Item = &Def> {
-    module.units.iter().filter_map(|unit| match unit {
-        Unit::Def(def) => Some(def),
-        _ => None,
-    })
-}
-
-/// The first name in `def` that `sought` accepts, in reading order
-fn first_use(def: &Def, sought: &dyn Fn(&str) -> bool) -> Option<Ident> {
-    let mut first: Option<Ident> = None;
-    def.each_expr(&mut |e| {
-        if let ExprKind::Name(id) = &e.kind
-            && let PathKind::Name(ident) = &id.last().kind
-            && sought(&ident.name)
-        {
-            let place = |i: &Ident| (i.range.begin_line, i.range.begin_col);
-            if first.as_ref().is_none_or(|f| place(ident) < place(f)) {
-                first = Some(ident.clone());
-            }
-        }
-    });
-    first
-}
-
-fn at(path: &Path, ident: &Ident) -> Location {
-    Location {
-        file: shown(path),
-        line: ident.range.begin_line,
-        column: ident.range.begin_col,
     }
 }
 

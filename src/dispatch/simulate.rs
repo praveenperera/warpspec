@@ -31,6 +31,11 @@ pub(super) fn check(
         tlc.simulation_seed = Some(plan.options.startup_seed as i64);
     }
     let mut prints = Vec::new();
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+    };
     let config = RunConfig {
         grant: effects.grant(),
         limits: Default::default(),
@@ -59,7 +64,7 @@ pub(super) fn check(
                 ready,
                 r.backend,
                 cpu_option,
-                r.compile,
+                &model,
                 cache,
                 &mut output,
                 |ready, cpu, output| execute(ready, cpu, r.compile, cache, effects, output),
