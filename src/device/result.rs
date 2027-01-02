@@ -20,8 +20,8 @@ use warpspec_abi::wire::claim::{
     Acceptance, Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, Check,
     ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
     ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
-    Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop, SuccessorCheck,
-    TemporalStatus, TrapStage, Visit,
+    Later, Node, PartialState, Predicate, Progress, SearchExit, Standing, Stop as ClaimStop,
+    SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{
     DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, TrapReason,
@@ -35,8 +35,8 @@ use warpspec_gpu::{Inconsistency, LiveError, SearchError, Totals};
 use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
-    Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, OrderedEnd, OrderedPath,
-    reconstruct_graph, reconstruct_ordered,
+    Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, LaterBuild, LaterStanding,
+    OrderedEnd, OrderedPath, reconstruct_graph, reconstruct_ordered,
 };
 
 use super::sim::{WalkDecline, WalkMismatch};
@@ -233,11 +233,9 @@ impl DeviceStop {
             Self::InitView => Some(cpu_blocker(Kind::UnsupportedConstruct, self)),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no
             // effects, so automatic mode can fall back to the CPU safely
-            Self::Evidence(
-                e @ (Evidence::InitView
-                | Evidence::UnraisedInvariant(_)
-                | Evidence::PrunedProperty(_)),
-            ) => Some(cpu_blocker(Kind::UnsupportedConstruct, e)),
+            Self::Evidence(e @ (Evidence::InitView | Evidence::PrunedProperty(_))) => {
+                Some(cpu_blocker(Kind::UnsupportedConstruct, e))
+            }
             Self::Evidence(e @ Evidence::OrderedRecord(err)) if err.is_unsupported() => {
                 Some(cpu_blocker(Kind::UnsupportedConstruct, e))
             }
@@ -345,8 +343,6 @@ pub enum Evidence {
     /// The device stopped where the cfg's VIEW fails on an initial state, whose fault the
     /// ordered walk does not carry
     InitView,
-    /// An invariant evaluation raised, with no record of the raised kind or site
-    UnraisedInvariant(usize),
     /// A `PROPERTY` conjunct failed on a pruned state, which no named check describes here
     PrunedProperty(usize),
     /// An invariant code names no invariant of the model
@@ -396,11 +392,6 @@ impl fmt::Display for Evidence {
             Self::Disagree(d) => write!(f, "checker error: {d}"),
             Self::InitView => f.write_str(
                 "the GPU stopped where the cfg's VIEW fails on an initial state, which it cannot show",
-            ),
-            Self::UnraisedInvariant(i) => write!(
-                f,
-                "evaluating invariant {} raised an error the GPU does not record",
-                i + 1
             ),
             Self::PrunedProperty(i) => write!(
                 f,
@@ -1055,7 +1046,8 @@ fn build_stage(site: u64) -> Option<TrapStage> {
     }
 }
 
-/// An invariant failure from its code, kept or pruned
+/// An invariant failure from its code, kept or pruned. The code of one that raised names no
+/// exception class, which the replay of the claim supplies
 pub(super) fn invariant(
     request: &DeviceRequest<'_>,
     code: u32,
@@ -1080,23 +1072,22 @@ pub(super) fn invariant(
         },
         Fate::Kept | Fate::Seen => flags.decode_inv(code).ok_or(Evidence::Code(code))?,
     };
-    match decoded.kind {
-        InvFailureKind::Violated => Ok(Failure::Check {
-            check: (
-                request.invariant(decoded.index)?,
-                fate,
-                Predicate::Violated {},
-            ),
-            bits: ERR_INVARIANT,
-        }),
-        InvFailureKind::EvalError => Err(Evidence::UnraisedInvariant(decoded.index).into()),
-        InvFailureKind::Overflow => Ok(Failure::Encoding {
-            site: NO_SITE,
-            reason: decoded.trap,
-            stage: Some(TrapStage::Invariant),
-            bits: ERR_INVARIANT,
-        }),
-    }
+    let predicate = match decoded.kind {
+        InvFailureKind::Violated => Predicate::Violated {},
+        InvFailureKind::EvalError => Predicate::Unclassified {},
+        InvFailureKind::Overflow => {
+            return Ok(Failure::Encoding {
+                site: NO_SITE,
+                reason: decoded.trap,
+                stage: Some(TrapStage::Invariant),
+                bits: ERR_INVARIANT,
+            });
+        }
+    };
+    Ok(Failure::Check {
+        check: (request.invariant(decoded.index)?, fate, predicate),
+        bits: ERR_INVARIANT,
+    })
 }
 
 pub(super) fn fault(site: u64, raised: RaisedKind) -> Result<Fault, DeviceStop> {
@@ -1346,13 +1337,44 @@ fn initial_invariant(
     }
 }
 
+/// `later` is what the failed successor's parent generates after it, which the replay of a
+/// kept state's error expands again. A pruned one stops TLC a second time at the same state
 fn successor_invariant(
-    (which, fate, predicate): (warpspec_abi::wire::claim::Check, Fate, Predicate),
-) -> SuccessorCheck {
-    SuccessorCheck::Invariant {
-        which,
-        fate,
-        predicate,
+    later: &[LaterBuild],
+) -> impl FnOnce((warpspec_abi::wire::claim::Check, Fate, Predicate)) -> SuccessorCheck {
+    move |(which, fate, predicate)| match predicate {
+        Predicate::Unclassified {} => SuccessorCheck::Unclassified {
+            which,
+            fate,
+            later: match fate {
+                Fate::Kept => later.iter().map(claimed_later).collect(),
+                Fate::Pruned | Fate::Seen => Vec::new(),
+            },
+        },
+        Predicate::Violated {} | Predicate::EncodingOverflow { .. } | Predicate::Raised { .. } => {
+            SuccessorCheck::Invariant {
+                which,
+                fate,
+                predicate,
+            }
+        }
+    }
+}
+
+fn claimed_later(build: &LaterBuild) -> Later {
+    Later {
+        state: build.state.clone(),
+        standing: match &build.standing {
+            LaterStanding::Pruned => Standing::Pruned {},
+            LaterStanding::New => Standing::New {},
+            LaterStanding::Seen {
+                discovery,
+                representative,
+            } => Standing::Repeats {
+                discovery: *discovery,
+                representative: representative.clone(),
+            },
+        },
     }
 }
 
@@ -1424,7 +1446,7 @@ fn expansion_failure(
                 .filter(|e| !matches!(e.result, Candidate::Intermediate))
                 .map(|e| Ok(emission(e, passed(&e.result)?)))
                 .collect::<Result<Vec<_>, DeviceStop>>()?;
-            let failure = successor(request, failing, &mut emissions)?;
+            let failure = successor(request, failing, path.later(), &mut emissions)?;
             rows.push(Expansion {
                 intermediates: prefix
                     .iter()
@@ -1450,6 +1472,7 @@ fn expansion_failure(
 fn successor(
     request: &DeviceRequest<'_>,
     e: &Edge,
+    later: &[LaterBuild],
     emissions: &mut Vec<Emission>,
 ) -> Result<Failure<ExpansionFault>, DeviceStop> {
     Ok(match &e.result {
@@ -1459,11 +1482,13 @@ fn successor(
             code,
         } if *code != 0 => {
             emissions.push(emission(e, candidate(state, ClaimAdmission::New)));
-            invariant(request, *code, Fate::Kept)?.map(ExpansionFault::Check, successor_invariant)
+            invariant(request, *code, Fate::Kept)?
+                .map(ExpansionFault::Check, successor_invariant(later))
         }
         Candidate::Pruned { state, code } if *code != 0 => {
             emissions.push(emission(e, candidate(state, ClaimAdmission::Pruned)));
-            invariant(request, *code, Fate::Pruned)?.map(ExpansionFault::Check, successor_invariant)
+            invariant(request, *code, Fate::Pruned)?
+                .map(ExpansionFault::Check, successor_invariant(later))
         }
         Candidate::BeforeInsertion {
             check,

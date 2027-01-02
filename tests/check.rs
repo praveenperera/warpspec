@@ -6526,15 +6526,16 @@ State 6: <Send(p2, 0)>
             "{v}"
         );
 
-        // the device cannot record an error evaluating an invariant, which the CPU then traces
-        let choose = [
-            "check",
-            "specs/regress/ChooseNone.tla",
-            "specs/regress/ChooseNoneInv.cfg",
-        ];
-        let why = "evaluating invariant 1 raised an error the GPU does not record";
-        gpu_refuses(&choose, ("runner", why), "unsupported_construct");
-        let eval = run_without_rust(dir.path(), &choose);
+        // an error evaluating an invariant, on a lone variable
+        let eval = run_without_rust(
+            dir.path(),
+            &[
+                "check",
+                "specs/regress/ChooseNone.tla",
+                "specs/regress/ChooseNoneInv.cfg",
+                "--gpu",
+            ],
+        );
         assert_eq!(eval.status.code(), Some(76), "{}", stdout(&eval));
         assert_eq!(
             trace_text(&eval),

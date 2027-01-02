@@ -12,10 +12,11 @@
 mod device;
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/ordered_rows.rs"]
+mod ordered_rows;
 #[path = "../src/runner.rs"]
 pub mod runner;
 
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -28,10 +29,9 @@ use runner::jit::JitRun;
 use serde_json::{Value, json};
 use warpspec_abi::walk::Rng;
 use warpspec_abi::wire::claim::{
-    ExitClaim, ExpansionFault, Request, Search, SearchExit, SimulationExit, SuccessorCheck,
-    WalkEnd, WalkInit,
+    ExitClaim, ExpansionFault, InitialCheck, Request, Search, SearchExit, SimulationExit,
+    SuccessorCheck, WalkEnd, WalkInit,
 };
-use warpspec_abi::{FaultKind, wire::claim::InitialCheck};
 use warpspec_cranelift::{CompiledModel, TracedModel};
 use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, CompiledPackage, EffectGrant};
 use warpspec_gpu::SearchError;
@@ -42,8 +42,7 @@ use warpspec_interp::{
     WalkPlan, startup_walk,
 };
 use warpspec_lir::Dialect;
-use warpspec_lir::traced::{Event, Outcome, TraceWalk};
-use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
+use warpspec_trace::{Expand, Expansion, Row, States};
 
 const NEXT: &str = "INIT Init\nNEXT Next\n";
 
@@ -355,6 +354,50 @@ impl Device {
         }
     }
 
+    /// A device that reports behavior `id` failing as `failure` on its first step, from
+    /// `state`, with no successor counted but one that failed a check
+    fn failing(case: &Case<'_>, id: u64, state: Vec<u64>, failure: (u64, u32)) -> Self {
+        let module = case.package.lir().unwrap();
+        let meta = &module.meta;
+        let (err, code) = failure;
+        let generated = u64::from(code != 0);
+        Self {
+            codes: vec![0; meta.init.len() / meta.words as usize],
+            out: SimOutcome {
+                totals: Totals {
+                    generated,
+                    ..Totals::default()
+                },
+                failed: Some(Failed {
+                    id,
+                    steps: 0,
+                    err,
+                    code,
+                    generated,
+                }),
+                device: "mock".into(),
+                setup_s: 0.0,
+                seconds: 0.0,
+                gpu_s: 0.0,
+                chunks: 1,
+                command_buffers: 1,
+            },
+            states: vec![state],
+            record: Walk {
+                generated,
+                status: WALK_FAILED,
+                err: err as u32,
+                code,
+                ..Walk::default()
+            },
+            traced: TracedModel::compile(module).unwrap(),
+            model: CompiledModel::compile(module).unwrap(),
+            actions: meta.tlc_action_ids.clone(),
+            short_rows: false,
+            opened: 0,
+        }
+    }
+
     fn settle(&mut self, case: &Case<'_>) -> Result<DeviceExit, DeviceStop> {
         let gpu = case.package.runnable_gpu(Dialect::Cuda).unwrap();
         let request = WalkRequest::for_runnable(case.request.clone(), &gpu)?;
@@ -411,55 +454,7 @@ impl Expand for Rows<'_> {
     fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>, SearchError> {
         let d = self.0;
         let rows = states.chunks(self.words()).map(|s| {
-            let mut row = Vec::new();
-            d.traced.walk(TraceWalk::Ordered, s, &mut |ev| {
-                let Event::Build {
-                    slot,
-                    copies,
-                    outcome,
-                    cursor,
-                    state,
-                } = ev
-                else {
-                    panic!("the ordered walk reports only builds")
-                };
-                for copy in 0..copies {
-                    let state = state.to_vec();
-                    row.push(Build {
-                        slot,
-                        cursor: cursor.to_vec(),
-                        copy,
-                        result: match outcome {
-                            Outcome::Intermediate => Candidate::Intermediate,
-                            Outcome::Kept => Candidate::Kept {
-                                key: d.model.fingerprint(&state).into(),
-                                code: d.model.invariants_hold(&state),
-                                state,
-                            },
-                            Outcome::Pruned { code } => Candidate::Pruned { state, code },
-                            Outcome::Failed { fault, site } => {
-                                let kind = FaultKind::from_code(fault);
-                                let raised = kind.and_then(|k| k.raised());
-                                let state = vec![None; state.len()];
-                                match raised {
-                                    Some(raised) => Candidate::Fault {
-                                        state,
-                                        site,
-                                        raised,
-                                    },
-                                    None => Candidate::Overflow {
-                                        state,
-                                        site,
-                                        reason: kind.and_then(|k| k.trap_reason()),
-                                    },
-                                }
-                            }
-                            Outcome::Fork => panic!("no fixture forks"),
-                        },
-                    });
-                }
-                ControlFlow::Continue(())
-            });
+            let mut row = ordered_rows::row(&d.traced, &d.model, s);
             if d.short_rows {
                 row.pop();
             }
@@ -723,36 +718,7 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
                 let state = meta.init[ordinal * words..][..words].to_vec();
                 // only a behavior whose first step meets the fault
                 traced.first_failure(&state, None)?;
-                let mut device = Device {
-                    codes: vec![0; meta.init.len() / words],
-                    out: SimOutcome {
-                        totals: Totals::default(),
-                        failed: Some(Failed {
-                            id: replay,
-                            steps: 0,
-                            err: ERR_ENCODING,
-                            code: 0,
-                            generated: 0,
-                        }),
-                        device: "mock".into(),
-                        setup_s: 0.0,
-                        seconds: 0.0,
-                        gpu_s: 0.0,
-                        chunks: 1,
-                        command_buffers: 1,
-                    },
-                    states: vec![state],
-                    record: Walk {
-                        status: WALK_FAILED,
-                        err: ERR_ENCODING as u32,
-                        ..Walk::default()
-                    },
-                    traced,
-                    actions: meta.tlc_action_ids.clone(),
-                    model: CompiledModel::compile(module).unwrap(),
-                    short_rows: false,
-                    opened: 0,
-                };
+                let mut device = Device::failing(case, replay, state, (ERR_ENCODING, 0));
                 stop = Some(device.settle(case).expect_err("an unjudged step settled"));
                 None
             });
@@ -761,6 +727,51 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
         assert!(matches!(stop, DeviceStop::Walk(w) if w == why), "{stop:?}");
         assert!(stop.decline_blocker().is_some());
     }
+}
+
+/// The replay of a walk supplies no exception class, as a search's does. The same walk under an
+/// invariant that is false settles
+#[test]
+fn a_walk_whose_invariant_raises_is_declined() {
+    let src = LINE.replace("Inv == x # 3", r"Inv == 1 \div (x - 1) # 5");
+    let failing_first_step = |src: &str, cfg: &str| {
+        let mut settled = None;
+        with_case(src, cfg, ask(WalkKind::Simulate, 1, 9, 3), |case| {
+            let module = case.package.lir().unwrap();
+            let code = CompiledModel::compile(module)
+                .unwrap()
+                .invariants_hold(&[1]);
+            assert_ne!(code, 0);
+            let state = module.meta.init.clone();
+            settled = Some(Device::failing(case, 0, state, (ERR_INVARIANT, code)).settle(case));
+            None
+        });
+        settled.unwrap()
+    };
+    let stop = failing_first_step(&src, INV).expect_err("a raised invariant settled");
+    assert!(
+        matches!(stop, DeviceStop::Walk(WalkDecline::Invariant)),
+        "{stop:?}"
+    );
+    assert!(stop.decline_blocker().is_some());
+    let violated = LINE.replace("Inv == x # 3", "Inv == x # 1");
+    let exit = failing_first_step(&violated, INV).unwrap();
+    assert_eq!(label(exit.claim().outcome()), "invariant");
+
+    with_case(
+        &src.replace("Init == x = 0", "Init == x = 1"),
+        INV,
+        ask(WalkKind::Simulate, 1, 9, 3),
+        |case| {
+            let mut device = Device::failing(case, 0, vec![1], (ERR_INVARIANT, 1));
+            device.codes = vec![device.model.invariants_hold(&[1])];
+            assert!(matches!(
+                device.settle(case),
+                Err(DeviceStop::Walk(WalkDecline::Invariant))
+            ));
+            None
+        },
+    );
 }
 
 #[test]

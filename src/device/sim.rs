@@ -44,6 +44,8 @@ pub enum WalkDecline {
     Retries,
     /// The failing step's record names a fault the GPU's evidence cannot carry
     Fault,
+    /// An invariant raised, and the replay of a walk supplies no exception class
+    Invariant,
 }
 
 impl fmt::Display for WalkDecline {
@@ -60,6 +62,9 @@ impl fmt::Display for WalkDecline {
             Self::Copies => "GPU --generate cannot draw from a build with several copies",
             Self::Retries => "the GPU walk has too many pruned successors to draw retries from",
             Self::Fault => "the GPU walk's evaluation error lacks the evidence to report it",
+            Self::Invariant => {
+                "evaluating an invariant raised an error, whose class a GPU walk does not record"
+            }
         })
     }
 }
@@ -215,7 +220,7 @@ where
             } => InitialCheck::Invariant {
                 which,
                 fate,
-                predicate,
+                predicate: classified(predicate)?,
             },
             Failure::Encoding {
                 reason: Some(reason),
@@ -452,7 +457,7 @@ impl End {
                     which,
                     // the simulator checks an invariant before it runs the constraint
                     fate: Fate::Kept,
-                    predicate,
+                    predicate: classified(predicate)?,
                 })),
                 Failure::Encoding {
                     reason: Some(reason),
@@ -465,6 +470,16 @@ impl End {
             Self::Deadlock => Ok(ExpansionFault::Deadlock),
             Self::Raised(fault) => Ok(fault),
             Self::Lost(why) => Err(DeviceStop::Walk(why)),
+        }
+    }
+}
+
+/// The predicate of a walk's claim, which must name its class
+fn classified(predicate: Predicate) -> Result<Predicate, DeviceStop> {
+    match predicate {
+        Predicate::Unclassified {} => Err(DeviceStop::Walk(WalkDecline::Invariant)),
+        Predicate::Violated {} | Predicate::EncodingOverflow { .. } | Predicate::Raised { .. } => {
+            Ok(predicate)
         }
     }
 }

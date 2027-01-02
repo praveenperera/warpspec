@@ -1075,6 +1075,7 @@ mod tests {
             WalkDecline::Copies,
             WalkDecline::Retries,
             WalkDecline::Fault,
+            WalkDecline::Invariant,
         ] {
             let Refusal::Declined(b) = classify_device_stop(DeviceStop::Walk(why)) else {
                 panic!("expected Declined for {why:?}");
@@ -1089,7 +1090,6 @@ mod tests {
         for evidence in [
             Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
             Evidence::InitView,
-            Evidence::UnraisedInvariant(0),
             Evidence::PrunedProperty(0),
             Evidence::OrderedRecord(OrderedRecordError::Constraint { at: 0 }),
             Evidence::OrderedRecord(OrderedRecordError::Unassigned { at: 0 }),

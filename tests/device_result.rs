@@ -22,8 +22,8 @@ use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, BfsExit, Candidate as Checked, Check, ClaimError, Edge, Emission,
     EngineStop, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault,
-    InitTail, InitialCheck, Lasso, Node, Occurrence, Predicate, Progress, Request, Search,
-    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
+    InitTail, InitialCheck, Lasso, Later, Node, Occurrence, Predicate, Progress, Request, Search,
+    SearchExit, Standing, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{CapacityKind, RaisedKind};
 use warpspec_gpu::abi::{
@@ -655,6 +655,125 @@ fn initial_failures_resolve_in_init_order_for_kept_and_pruned_states() {
             checked: vec![new(5), new(6)],
             tail: InitTail::Immediate,
         }))
+    );
+}
+
+/// A code for an invariant that raised names no exception class, so the claim leaves the class
+/// to its replay
+#[test]
+fn an_initial_invariant_that_raises_is_claimed_without_a_class() {
+    const RAISED: u32 = 1 | warpspec_abi::INV_EVAL_ERROR;
+    let raised = |fate, checked| {
+        SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+            failure: InitFault::Check(InitialCheck::Invariant {
+                which: safe(),
+                fate,
+                predicate: Predicate::Unclassified {},
+            }),
+            checked,
+            tail: InitTail::Immediate,
+        }))
+    };
+    let dev = Device {
+        stream: None,
+        next: counter,
+        inv: |s| if s == 6 { RAISED } else { 0 },
+    };
+    assert_eq!(
+        answer(&meta(vec![5, 6, 7], true), dev),
+        raised(Fate::Kept, vec![new(5), new(6)])
+    );
+
+    let m = with_pruned_init(meta(vec![5], true), vec![RAISED], vec![1, 0], 2);
+    let dev = Device {
+        stream: Some(vec![
+            Candidate::Pruned {
+                state: vec![50],
+                code: RAISED,
+            },
+            Candidate::Kept {
+                state: vec![5],
+                key: key(5),
+                code: 0,
+            },
+        ]),
+        next: counter,
+        inv: no_inv,
+    };
+    assert_eq!(
+        answer(&m, dev),
+        raised(
+            Fate::Pruned,
+            vec![Checked {
+                state: vec![50],
+                admission: Admission::Pruned,
+            }]
+        )
+    );
+}
+
+/// The replay of a kept successor's error expands the parent again, so the claim lists what
+/// follows the failed state. The replay of a pruned one stops at the same state
+#[test]
+fn a_successor_invariant_that_raises_is_claimed_with_what_follows_it() {
+    const RAISED: u32 = 1 | warpspec_abi::INV_EVAL_ERROR;
+    let end = |next| {
+        let dev = Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        answer(&meta(vec![0], true), dev)
+    };
+    let raised = |emissions, fate, later| {
+        SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+            history: History {
+                roots: vec![new(0)],
+                rows: vec![row(0, emissions)],
+            },
+            failure: ExpansionFault::Check(SuccessorCheck::Unclassified {
+                which: safe(),
+                fate,
+                later,
+            }),
+            step: None,
+        }))
+    };
+    let later = |s, standing| Later {
+        state: vec![s],
+        standing,
+    };
+    let repeats = |s| Standing::Repeats {
+        discovery: s,
+        representative: vec![s],
+    };
+    assert_eq!(
+        end(|_| vec![
+            kept(0, 1, 0),
+            kept(1, 2, RAISED),
+            copy(1, 1, 2, RAISED),
+            pruned(1, 20, 0),
+            kept(2, 1, 0),
+            kept(2, 3, 1),
+        ]),
+        raised(
+            vec![at(0, 0, 1, Admission::New), at(1, 0, 2, Admission::New)],
+            Fate::Kept,
+            vec![
+                later(2, repeats(2)),
+                later(20, Standing::Pruned {}),
+                later(1, repeats(1)),
+                later(3, Standing::New {}),
+            ]
+        )
+    );
+    assert_eq!(
+        end(|_| vec![kept(0, 1, 0), pruned(1, 20, RAISED), kept(2, 3, 0)]),
+        raised(
+            vec![at(0, 0, 1, Admission::New), at(1, 0, 20, Admission::Pruned)],
+            Fate::Pruned,
+            Vec::new()
+        )
     );
 }
 
