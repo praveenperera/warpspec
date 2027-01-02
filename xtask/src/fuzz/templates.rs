@@ -1757,9 +1757,14 @@ fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
         ("scalar_part", "k"),
         ("tuple_part", "<<k>>"),
         ("function_part", r"[j \in {0} |-> k]"),
+        // `SUBSET` makes these as it lists them, with no source
+        ("subset_part", "{k}"),
     ]);
     let wrong = value.replace('k', "\"a\"");
-    let states = format!(r"{{[i \in {{0}} |-> {value}] : k \in 1..N}}");
+    let states = match part {
+        "subset_part" => r"[{0} -> SUBSET (1..2)]".to_string(),
+        _ => format!(r"{{[i \in {{0}} |-> {value}] : k \in 1..N}}"),
+    };
     let operations = [
         ("part_compare", format!(r"x = [i \in {{0}} |-> {wrong}]")),
         ("part_lookup", "x[0][7] = 0".to_string()),
@@ -1767,6 +1772,10 @@ fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
         ("part_update", r#"[x EXCEPT ![0]["a"] = 1] = x"#.to_string()),
         ("part_cast", "x + 1 = 2".to_string()),
         ("part_set", format!("x = {{x, {wrong}}}")),
+        // TLC lists the value a filter draws from only where something lists the filter
+        ("part_filtered", r"{j \in x[0] : j = 7} = {7}".to_string()),
+        ("part_filter_unused", r"{} \cap {j \in x[0] : j = 7} = {}".to_string()),
+        ("part_constructed", r"[j \in x[0] |-> j][7] = 1".to_string()),
         // `\cup` returns the function itself, with a source
         ("part_returned", format!(r"({{}} \cup x) = [i \in {{0}} |-> {wrong}]")),
         // TLC sorts no keys of a function an unbuilt one holds
@@ -6860,12 +6869,16 @@ mod tests {
                     "scalar_part",
                     "tuple_part",
                     "function_part",
+                    "subset_part",
                     "part_compare",
                     "part_lookup",
                     "part_missing",
                     "part_update",
                     "part_cast",
                     "part_set",
+                    "part_filtered",
+                    "part_filter_unused",
+                    "part_constructed",
                     "part_returned",
                     "part_held",
                     "named_states",
