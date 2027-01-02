@@ -623,6 +623,12 @@ impl<'a> Spec<'a> {
                 }
             },
             SetVal::FuncSet(d, r) => {
+                // SetOfFcnsValue.member asks whether `x` is a function before it reads the
+                // domain or the range
+                let whole = matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic));
+                if !whole && !self.function_like(&x, id)? {
+                    return Ok(self.bool(false));
+                }
                 let dom = match &**d {
                     SetVal::Value(dom) => dom.clone(),
                     // an interval equals the enumeration of its members
@@ -648,31 +654,24 @@ impl<'a> Spec<'a> {
                     }
                 };
                 let keys = match &dom {
-                    CoreVal::Static(c) => match members(c) {
-                        Some(keys) => Some(keys),
-                        None => {
-                            return self.fail(
-                                FaultCause::EvalError,
-                                format!("the domain {c} of a function set is no set"),
-                                id,
-                            );
-                        }
-                    },
+                    CoreVal::Static(c) => members(c),
                     CoreVal::Dynamic(..) => None,
                 };
-                if matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic)) {
-                    return self.unless_model(&x, id, |s| {
-                        let have = s.domain(x.clone(), id)?;
-                        let same = s.eq(have, dom.clone(), id)?;
-                        s.short(true, same, |s| s.ranged(&x, keys, dom.clone(), r, st, id))
-                    });
+                // TLC compares the function's domain with any value, and no function has one
+                // that is no set
+                let no_set = matches!(&dom, CoreVal::Static(_)) && keys.is_none();
+                let ranged = |s: &mut Self, x: CoreVal| {
+                    let have = s.domain(x.clone(), id)?;
+                    let same = s.eq(have, dom.clone(), id)?;
+                    s.short(true, same, |s| match no_set {
+                        true => Ok(s.bool(false)),
+                        false => s.ranged(&x, keys, dom, r, st, id),
+                    })
+                };
+                match whole {
+                    true => self.unless_model(&x, id, |s| ranged(s, x.clone())),
+                    false => ranged(self, x),
                 }
-                if !self.function_like(&x, id)? {
-                    return Ok(self.bool(false));
-                }
-                let have = self.domain(x.clone(), id)?;
-                let dom_ok = self.eq(have, dom.clone(), id)?;
-                self.short(true, dom_ok, |s| s.ranged(&x, keys, dom, r, st, id))
             }
             SetVal::Either { test, yes, no } => {
                 let other = x.clone();

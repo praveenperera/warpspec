@@ -225,7 +225,12 @@ impl Policy {
                 Self::CompiledOnly(barred) => Some(barred.why().into()),
                 Self::Require(_) => Some(fallback.why.clone()),
             },
-            DeclineReason::UnsupportedEffect { .. } | DeclineReason::UnsupportedFeature { .. } => {
+            // the compiler cannot tell what TLC does with some expression, which the initial
+            // states may already meet
+            DeclineReason::IdentitySensitive { .. } | DeclineReason::UnsupportedFeature { .. } => {
+                Some(fallback.why.clone())
+            }
+            DeclineReason::UnsupportedEffect { .. } => {
                 reads_registers.then(|| fallback.why.clone())
             }
             DeclineReason::UnboundedSet { entries, .. } => {
@@ -242,7 +247,6 @@ impl Policy {
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
             | DeclineReason::StateArithmetic
-            | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }

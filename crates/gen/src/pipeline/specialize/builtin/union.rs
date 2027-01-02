@@ -115,61 +115,18 @@ impl<'a> Spec<'a> {
         let walk = self.union_walk(sets, env, st);
         let (value, listed) = match v {
             CoreVal::Static(s) => {
-                let sizes = match s.node() {
-                    Node::Set(parts) => parts
-                        .iter()
-                        .map(|part| match part.node() {
-                            Node::Set(xs) => Some(xs.len() as u64),
-                            Node::Bool(_)
-                            | Node::Int(_)
-                            | Node::Str(_)
-                            | Node::Model(_)
-                            | Node::Seq(_)
-                            | Node::Rec(_)
-                            | Node::Fun(_) => None,
-                        })
-                        .collect::<Option<Vec<_>>>(),
-                    Node::Bool(_)
-                    | Node::Int(_)
-                    | Node::Str(_)
-                    | Node::Model(_)
-                    | Node::Seq(_)
-                    | Node::Rec(_)
-                    | Node::Fun(_) => None,
-                };
+                // a part that is no set is listed by nothing, so it has no members to charge
+                let parts = members(&s).unwrap_or_default();
+                let sizes: Vec<u64> = (parts.iter())
+                    .filter_map(|part| members(part).map(|xs| xs.len() as u64))
+                    .collect();
                 // TLC keeps a UNION lazily where a member is no set
-                let raising = match sizes {
-                    None if !d.tests_empty() => self.raising.entry(),
-                    Some(_) | None => self.raising,
+                let all_sets = members(&s).is_some() && sizes.len() == parts.len();
+                let raising = match all_sets || d.tests_empty() {
+                    true => self.raising,
+                    false => self.raising.entry(),
                 };
-                let charge = match &sizes {
-                    Some(sizes) => walk.charge_each(sizes),
-                    None => match s.node() {
-                        Node::Set(parts) => {
-                            let valid: Vec<u64> = parts
-                                .iter()
-                                .filter_map(|p| match p.node() {
-                                    Node::Set(xs) => Some(xs.len() as u64),
-                                    Node::Bool(_)
-                                    | Node::Int(_)
-                                    | Node::Str(_)
-                                    | Node::Model(_)
-                                    | Node::Seq(_)
-                                    | Node::Rec(_)
-                                    | Node::Fun(_) => None,
-                                })
-                                .collect();
-                            walk.charge_each(&valid)
-                        }
-                        Node::Bool(_)
-                        | Node::Int(_)
-                        | Node::Str(_)
-                        | Node::Model(_)
-                        | Node::Seq(_)
-                        | Node::Rec(_)
-                        | Node::Fun(_) => Some(0),
-                    },
-                };
+                let charge = walk.charge_each(&sizes);
                 let listed = self.charge_union(walk, charge, id)?;
                 let r = ops::big_union::<_, OpError>(self.tree, &s);
                 let all = self.raising(raising, |s| s.op(r, id))?;

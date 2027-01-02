@@ -10,7 +10,9 @@ use super::super::env::{Bound, Env, lookup};
 use super::super::sets::TupleWidth;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
-use super::super::{Halt, Mode, R, Spec, St, members, model_member, sorts, static_int, unsupported};
+use super::super::{
+    Halt, Mode, R, Spec, St, members, model_member, sorts, static_int, unsupported,
+};
 use super::build::{all_static, module_set};
 use super::{Demand, is_always_set};
 use crate::pipeline::analysis::{FuncKind, GraphKeys, LazyForm, SetClass};
@@ -210,17 +212,14 @@ impl<'a> Spec<'a> {
         let (x, y) = if let Some(c) = self.unbuilt(a, env, st) {
             self.forced_operands(&c, b, env, st, id)?
         } else {
-            let a_demand = if !self.facts.effects.at(b.id()).any()
-                && !self.may_raise_non_eval(b, st, 16)
-            {
-                eq_demand
-            } else {
-                Demand::Value
-            };
+            let a_demand =
+                if !self.facts.effects.at(b.id()).any() && !self.may_raise_non_eval(b, st, 16) {
+                    eq_demand
+                } else {
+                    Demand::Value
+                };
             let x = self.value_by(a, env, st, a_demand)?;
-            if sorts::of(&x) == Sort::Model
-                && model_member(&x, self.types.typed()) == Some(false)
-            {
+            if sorts::of(&x) == Sort::Model && model_member(&x, self.types.typed()) == Some(false) {
                 if let Some(c) = self.unbuilt(b, env, st) {
                     self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
                     return Ok(self.bool(false));
@@ -232,10 +231,7 @@ impl<'a> Spec<'a> {
             }
             let x_is_set = matches!(&x, CoreVal::Static(c) if members(c).is_some())
                 || matches!(sorts::of(&x), Sort::Set(_));
-            if is_always_set(b)
-                && !x_is_set
-                && disjoint_value_class(&sorts::of(&x)).is_some()
-            {
+            if is_always_set(b) && !x_is_set && disjoint_value_class(&sorts::of(&x)).is_some() {
                 self.value_by(b, env, st, Demand::Evaluated)?;
                 return self.fail(
                     FaultCause::EvalError,
@@ -298,9 +294,7 @@ impl<'a> Spec<'a> {
             ExprKind::SetFilter(b, p) | ExprKind::Choose(b, p) => rec(&b.set) || rec(p),
             ExprKind::SetMap(body, binds)
             | ExprKind::Quant(_, binds, body)
-            | ExprKind::FuncCons(binds, body) => {
-                binds.iter().any(|b| rec(&b.set)) || rec(body)
-            }
+            | ExprKind::FuncCons(binds, body) => binds.iter().any(|b| rec(&b.set)) || rec(body),
             ExprKind::Builtin(b, args)
                 if matches!(
                     b,

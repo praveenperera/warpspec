@@ -333,12 +333,10 @@ impl<'a> Spec<'a> {
             }
             (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d, id),
             (BuiltinId::Subset, [set]) => self.power_of(set, env, st, d, id).map(Evaluated::from),
-            (BuiltinId::Domain, [operand]) => {
-                self.function_domain(operand, env, st, d, id).map(Evaluated::from)
-            }
-            (BuiltinId::Len, [operand]) => {
-                self.len_of(operand, env, st, id).map(Evaluated::from)
-            }
+            (BuiltinId::Domain, [operand]) => self
+                .function_domain(operand, env, st, d, id)
+                .map(Evaluated::from),
+            (BuiltinId::Len, [operand]) => self.len_of(operand, env, st, id).map(Evaluated::from),
             _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
             (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary

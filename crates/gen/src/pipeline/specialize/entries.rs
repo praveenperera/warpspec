@@ -1142,7 +1142,9 @@ impl<'a> Spec<'a> {
             && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
         {
             let a = self.operand_by(left, left_env, st, inner)?;
-            if d.is_evaluated() && static_bool(&self.reduces(&a.value, forms[0].basis, id)?) == Some(false) {
+            if d.is_evaluated()
+                && static_bool(&self.reduces(&a.value, forms[0].basis, id)?) == Some(false)
+            {
                 self.value_by(right, right_env, st, Demand::Evaluated)?;
                 return self.discarded_set(id).map(Evaluated::from);
             }
@@ -1160,7 +1162,9 @@ impl<'a> Spec<'a> {
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
             let target = self.set_val(left, left_env, st)?;
             let b = self.operand(right, right_env, st)?;
-            if d.is_evaluated() && static_bool(&self.reduces(&b.value, forms[1].basis, id)?) == Some(false) {
+            if d.is_evaluated()
+                && static_bool(&self.reduces(&b.value, forms[1].basis, id)?) == Some(false)
+            {
                 return self.discarded_set(id).map(Evaluated::from);
             }
             if ca.is_none() {
