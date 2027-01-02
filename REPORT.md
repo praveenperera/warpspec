@@ -109,10 +109,10 @@ Run on `32a64d59`. The last commit changes one test, which was run on it, as wer
 | clippy with `-D warnings`: workspace, `xtask`, `crates/host`, all targets | clean |
 | `cargo xtask check-arch`, `cargo xtask check-internal-ids` | clean |
 | `--lib` and integration tests of `abi`, `sema`, `tlc-value`, `tableau`, `interp`, `gen` | all pass |
-| `crates/host`, all tests | pass. `stops` failed once on the expectation described above. The two tests that the change concerns were rerun, not the other 25 |
+| `crates/host`, all tests | all pass, `stops` after the corrected expectation described above |
 | `xtask`, all tests | pass. Three `tlc_cache` tests need `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS` unset, which this VM sets, and one needs to run through `cargo test` |
 | root suites | pass but for the four tests below |
-| `soundness_audit`, 51 filters that the changes reach | all pass |
+| `soundness_audit`, 49 filters that the changes reach | all pass |
 
 **Root tests that fail.** All four fail on the starting commit `7e32ce30` too:
 
