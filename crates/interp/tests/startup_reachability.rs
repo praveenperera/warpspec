@@ -118,25 +118,29 @@ fn refusal(report: Result<Report, Stop>) -> String {
 }
 
 /// A compiler learns from startup whether TLC has built a function yet, whatever definitions
-/// read it later
+/// read it later. Startup keeps none that is only applied to keys, which each use reads from its
+/// text
 #[test]
 fn a_compiler_is_told_what_startup_built_of_a_function() {
-    for (name, reader, shared) in [
-        ("none", "", "G[0, 0, 0] = 1 + 0 * n"),
+    for (name, reader, shared, unbuilt) in [
+        ("none", "", "G[0, 0, 0] = 1 + 0 * n", None),
         (
             "parameters",
             "K(y) == [G EXCEPT ![<<0, 0, 0>>] = y]",
             "K(1)[0, 0, 0] = 1 + 0 * n",
+            Some(LazyState::Unbuilt),
         ),
         (
             "recursive",
             "RECURSIVE R(_)\nR(y) == IF y = 0 THEN G ELSE R(y - 1)",
             "R(1)[0, 0, 0] = 1 + 0 * n",
+            Some(LazyState::Unbuilt),
         ),
         (
             "function",
             "F[y \\in 0..n] == IF y = 0 THEN G ELSE F[y - 1]",
             "F[0][0, 0, 0] = 1 + 0 * n",
+            Some(LazyState::Unbuilt),
         ),
     ] {
         let text = format!(
@@ -149,9 +153,13 @@ fn a_compiler_is_told_what_startup_built_of_a_function() {
             let cfg = "INIT Init\nNEXT Next\nINVARIANT Applied Shared\n";
             Dir::new(&format!("{name}_{tag}"), &[("M", &text)], cfg).held(2)
         };
-        let g = |state| vec![("G".to_string(), state)];
-        assert_eq!(held("unbuilt", ""), g(LazyState::Unbuilt), "{name}");
-        assert_eq!(held("built", "ASSUME G = G"), g(LazyState::Built), "{name}");
+        let g = |state: Option<LazyState>| Vec::from_iter(state.map(|s| ("G".to_string(), s)));
+        assert_eq!(held("unbuilt", ""), g(unbuilt), "{name}");
+        assert_eq!(
+            held("built", "ASSUME G = G"),
+            g(Some(LazyState::Built)),
+            "{name}"
+        );
     }
 }
 
