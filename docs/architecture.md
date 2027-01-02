@@ -70,6 +70,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** `crates/interp/src/builtins/operators.rs` and `crates/tlc-value/src/java_call.rs` for the interpreter, and `crates/gen/src/pipeline/specialize/builtin/java.rs` for compiled code.
 - **Tests:** `tests/java_operators.rs` and the unit tests beside the table.
 
+### Sets of the standard modules
+
+- **Must hold:** `Nat`, `Int`, `STRING`, `Seq(S)` and `Any` have no value the compiler can store, and answer membership and equality as TLC's `UserValue` does. Two sets of one module compare, two of different modules are an error, and so is such a set against any other value but a model value. TLC asks the left operand, and a listed member rather than the value looked for.
+- **Owners:** `ModuleSet` in `crates/gen/src/pipeline/analysis/forms.rs` names the set an expression stands for. `Comparison` in `crates/gen/src/pipeline/specialize/value/compare.rs` holds the operands of an equality, apart as far as they hold such a set, and `SetVal` in `crates/gen/src/pipeline/specialize/sets.rs` tests members.
+- **On failure:** a comparison TLC refuses raises its error. A use that needs the set as a value stops the compiled run.
+- **Affects:** every compiled backend. The interpreter compares TLC's own representations.
+- **Tests:** `tests/module_sets.rs` and `tests/soundness_audit/membership_eval.rs`.
+
 ### Universals in an action
 
 - **Must hold:** an action takes the first member of `\A x \in S : P`, then the last member back to the second, since TLC conses each onto the conjuncts left. The first member's assignments hold for the others, and the member that fails or raises first in this order decides.

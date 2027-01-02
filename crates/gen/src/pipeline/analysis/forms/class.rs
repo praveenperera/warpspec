@@ -170,7 +170,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 _ => held(),
             },
             B::Subset => lazy(LazyForm::Subset),
-            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => lazy(LazyForm::Infinite),
+            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq | B::Any => lazy(LazyForm::Infinite),
             B::Union => match args {
                 [a, b] => self.union_class(a, b, frames, next),
                 _ => held(),
@@ -235,7 +235,6 @@ impl<'a, 'v> Forms<'a, 'v> {
             | B::AtAt
             | B::SortSeq
             | B::RandomElement
-            | B::Any
             | B::FoldSet
             | B::FoldFunction
             | B::FoldSeq

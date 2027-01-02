@@ -15,6 +15,7 @@ mod fold;
 mod injective;
 mod java;
 mod sequence;
+mod text;
 mod union;
 
 pub(super) use java::Operand;
@@ -303,11 +304,11 @@ impl<'a> Spec<'a> {
                 op: None,
                 why: "RandomElement draws from the run's random stream".into(),
             })),
+            B::ToString => self.to_string(&arg(0), id),
             B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => Err(unplanned(b, id)),
             B::JavaTime
             | B::TlcEval
             | B::Any
-            | B::ToString
             | B::Permutations
             | B::SortSeq
             | B::SelectSeq
@@ -585,6 +586,7 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         | B::Head
         | B::Tail
         | B::TlcEval
+        | B::ToString
         | B::PrintT
         | B::TlcGet
         | B::RandomElement => 1,
@@ -618,7 +620,6 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         | B::Seq
         | B::JavaTime
         | B::Any
-        | B::ToString
         | B::Permutations
         | B::SortSeq
         | B::SelectSeq

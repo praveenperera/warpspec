@@ -184,6 +184,8 @@ pub(super) enum SetVal<'a> {
     Nat,
     Int,
     Strings,
+    /// `Any` of the TLC module, which holds every value
+    Any,
     Interval(CoreVal, CoreVal),
     Sequences(Box<SetVal<'a>>),
     Subset(Box<SetVal<'a>>),
@@ -536,7 +538,7 @@ impl<'a> Spec<'a> {
         form
     }
 
-    fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+    pub(super) fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
         self.charge(1)?;
         match form {
             SetForm::SharedDomain => {
@@ -545,6 +547,7 @@ impl<'a> Spec<'a> {
             SetForm::Nat => Ok(SetVal::Nat),
             SetForm::Int => Ok(SetVal::Int),
             SetForm::Strings => Ok(SetVal::Strings),
+            SetForm::Any => Ok(SetVal::Any),
             SetForm::Interval(lo, hi, env) => {
                 let lo_val = self.value(lo, &env, st)?;
                 let lo_val = self.integer(lo_val, FaultCause::EvalError, Some(lo.id()))?;

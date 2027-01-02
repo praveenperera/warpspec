@@ -53,6 +53,8 @@ pub(crate) enum SetForm<'a, F> {
     Int,
     /// `STRING`
     Strings,
+    /// `Any` of the TLC module, which holds every value
+    Any,
     /// `lo..hi`
     Interval(&'a Expr, &'a Expr, F),
     /// `Seq(base)`
@@ -96,7 +98,7 @@ impl<'a, F> SetForm<'a, F> {
     /// Whether testing membership in this form may enter a powerset or an opaque non-reducible set
     pub(crate) fn tests_subsets(&self) -> bool {
         match self {
-            Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
+            Self::Nat | Self::Int | Self::Strings | Self::Any | Self::Interval(..) => false,
             Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
             Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
@@ -108,6 +110,30 @@ impl<'a, F> SetForm<'a, F> {
             }
             Self::Filter { base, .. } => base.tests_subsets(),
             Self::Value { class, .. } => class.reduces() != Some(true),
+        }
+    }
+
+    /// The set of a standard module this is, which TLC holds as a `UserValue`
+    pub(crate) fn module_set(&self) -> Option<ModuleSet> {
+        match self {
+            Self::Nat => Some(ModuleSet::Nat),
+            Self::Int => Some(ModuleSet::Int),
+            Self::Strings => Some(ModuleSet::Strings),
+            Self::Any => Some(ModuleSet::Any),
+            Self::Sequences(_) => Some(ModuleSet::Sequences),
+            Self::SharedDomain
+            | Self::Interval(..)
+            | Self::Subset(_)
+            | Self::FuncSet(..)
+            | Self::RecordSet(_)
+            | Self::Product(_)
+            | Self::Union { .. }
+            | Self::Intersect(..)
+            | Self::Difference(..)
+            | Self::Filter { .. }
+            | Self::Sourced(_)
+            | Self::BigUnionProduct { .. }
+            | Self::Value { .. } => None,
         }
     }
 
@@ -126,7 +152,7 @@ impl<'a, F> SetForm<'a, F> {
     /// Visits every frame captured by this form so a caller can register untracked frames
     pub(crate) fn for_each_frame(&self, f: &mut impl FnMut(&F)) {
         match self {
-            Self::SharedDomain | Self::Nat | Self::Int | Self::Strings => {}
+            Self::SharedDomain | Self::Nat | Self::Int | Self::Strings | Self::Any => {}
             Self::Interval(_, _, frames)
             | Self::BigUnionProduct { frames, .. }
             | Self::Value { frames, .. } => f(frames),
@@ -155,6 +181,17 @@ impl<'a, F> SetForm<'a, F> {
     }
 }
 
+/// A set of a standard module. It has no value: TLC tests a member against it, compares it with
+/// another set of its own module, and fails to list it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModuleSet {
+    Nat,
+    Int,
+    Strings,
+    Any,
+    Sequences,
+}
+
 /// The lazy class TLC keeps a set in
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LazyForm {
@@ -170,7 +207,7 @@ pub(crate) enum LazyForm {
     Filter,
     /// `SetOfRcdsValue`, `SetOfFcnsValue` or `SetOfTuplesValue`
     Product,
-    /// `Nat`, `Int`, `STRING`, `Seq(S)`
+    /// `Nat`, `Int`, `STRING`, `Seq(S)`, `Any`
     Infinite,
 }
 
@@ -793,6 +830,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::Nat, args) if args.is_empty() => SetForm::Nat,
             ExprKind::Builtin(B::IntSet, args) if args.is_empty() => SetForm::Int,
             ExprKind::Builtin(B::Strings, args) if args.is_empty() => SetForm::Strings,
+            ExprKind::Builtin(B::Any, args) if args.is_empty() => SetForm::Any,
             ExprKind::Builtin(B::Range, args) if args.len() == 2 => {
                 SetForm::Interval(&args[0], &args[1], frames.clone())
             }

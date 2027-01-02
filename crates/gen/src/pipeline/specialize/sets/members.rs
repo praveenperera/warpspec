@@ -175,6 +175,15 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
+        if let ExprKind::SetEnum(items) = &s.kind
+            && items.len() <= MAX_UNROLL
+            && (self.holds_module_set(x, env, st)
+                || items
+                    .iter()
+                    .any(|item| self.holds_module_set(item, env, st)))
+        {
+            return self.listed_apart(x, items, env, st, Some(s.id()));
+        }
         let xv = self.value(x, env, st)?;
         self.value_member_of((x, xv), s, env, st)
     }
@@ -225,11 +234,11 @@ impl<'a> Spec<'a> {
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(self.comparison_value(item, env, st)?);
+                values.push(self.compared_value(item, env, st)?);
             }
             let mut found = self.bool(false);
             for item in values {
-                found = self.short(false, found, |s| s.compare_value(xv.clone(), item, id))?;
+                found = self.short(false, found, |s| s.eq(xv.clone(), item, id))?;
             }
             return Ok(found);
         }
@@ -240,6 +249,25 @@ impl<'a> Spec<'a> {
         let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
         self.unlisted = outer;
         r
+    }
+
+    /// Whether the value of `x` is one of `items`, where one of them or `x` holds a set of a
+    /// standard module. TLC evaluates all of them and asks each item in turn
+    fn listed_apart(
+        &mut self,
+        x: &'a Expr,
+        items: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let x = self.comparison(x, env, st)?;
+        let items = items.iter().map(|item| self.comparison(item, env, st));
+        let items = items.collect::<R<Vec<_>>>()?;
+        let no = self.bool(false);
+        (items.iter()).try_fold(no, |found, item| {
+            self.short(false, found, |s| s.equals(item, &x, id))
+        })
     }
 
     /// Whether `key` is in the domain `set` of a function applied to it, TLC's error where it
@@ -367,6 +395,7 @@ impl<'a> Spec<'a> {
                 }
                 Ok(found)
             }
+            SetVal::Any => Ok(self.bool(true)),
             SetVal::Strings if varies(&x) => self.unless_model(&x.clone(), id, |sp| {
                 let label = "Attempted to check if a value that is no string is in STRING";
                 let _ = sp.of_kind(x, Sort::Str, (FaultCause::ModuleError, label.into()), id);
@@ -414,6 +443,7 @@ impl<'a> Spec<'a> {
                     }
                     SetVal::Int
                     | SetVal::Strings
+                    | SetVal::Any
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
                     | SetVal::Opaque
@@ -530,6 +560,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Nat
                     | SetVal::Int
                     | SetVal::Strings
+                    | SetVal::Any
                     | SetVal::Sequences(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
@@ -907,7 +938,11 @@ impl<'a> Spec<'a> {
 
     /// TLC's error comparing a typed model value with a value of another kind, or a decline
     /// where whether it is typed is known only at run time
-    pub(super) fn model_fault<T>(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<T> {
+    pub(in crate::pipeline::specialize) fn model_fault<T>(
+        &mut self,
+        x: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<T> {
         match x {
             CoreVal::Static(c) => self.fail(
                 FaultCause::EvalError,
@@ -916,9 +951,22 @@ impl<'a> Spec<'a> {
                 ),
                 id,
             ),
+            CoreVal::Dynamic(..) if self.always_typed(x) => self.fail(
+                FaultCause::EvalError,
+                "Attempted to compare a typed model value with a value of another kind".into(),
+                id,
+            ),
             CoreVal::Dynamic(..) => {
                 unsupported("a model value that may be typed, compared with another kind")
             }
         }
+    }
+
+    /// Whether every value `x` can have is a model value with a type of its own
+    fn always_typed(&mut self, x: &CoreVal) -> bool {
+        let shape = self.shape(x);
+        self.shapes.list(shape, MAX_UNROLL).is_some_and(|values| {
+            (values.iter()).all(|v| matches!(v.node(), Node::Model(m) if m.model_type().is_some()))
+        })
     }
 }

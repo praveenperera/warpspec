@@ -820,16 +820,6 @@ pub(super) fn ranked(tree: &Tree, name: &str) -> Result<CanonValue, OpError> {
     }
 }
 
-pub(super) fn module_set(e: &Expr) -> bool {
-    matches!(
-        e.kind,
-        ExprKind::Builtin(
-            BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings | BuiltinId::Seq,
-            _
-        )
-    )
-}
-
 /// The values of `vs` when every one is known at compile time
 pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<CanonValue>> {
     vs.iter()

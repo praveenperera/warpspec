@@ -1611,7 +1611,7 @@ fn auto_cold_falls_back_to_interp() {
     for backend in CPU_SELECTIONS {
         let (code, v) = case(
             dir.path(),
-            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == ToString(x) # \"\"",
+            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == ToString(<<x>>) # \"\"",
             "INVARIANT Inv",
             &[r#"{"x":0}"#, r#"{"x":1}"#],
             &["--behavior"],

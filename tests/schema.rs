@@ -806,10 +806,10 @@ Next == y = 0 /\ y' = 1 /\ n' = n /\ x' \in (IF n = 2 THEN S(n) \cup S(n) ELSE S
     );
     let builtin = make(
         "Builtin",
-        r"EXTENDS SequencesExt, Naturals
+        r#"EXTENDS Naturals, TLC
 VARIABLE x
 Init == x = 0
-Next == x = 0 /\ Contains(<<x>>, x) /\ x' = 1",
+Next == x = 0 /\ ToString(<<x>>) # "" /\ x' = 1"#,
     );
     let depth = make(
         "Depth",

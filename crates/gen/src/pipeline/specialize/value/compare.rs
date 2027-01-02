@@ -3,7 +3,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Name, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
@@ -11,8 +11,8 @@ use super::super::sets::TupleWidth;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
-use super::build::{all_static, module_set};
-use crate::pipeline::analysis::{FuncKind, GraphKeys};
+use super::build::all_static;
+use crate::pipeline::analysis::{FuncKind, GraphKeys, ModuleSet};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
@@ -86,44 +86,254 @@ impl<'a> Spec<'a> {
 
     // equality and membership
 
-    /// A module set can participate in a comparison without being enumerated
-    pub(in crate::pipeline::specialize) fn comparison_value(
+    /// The set of a standard module `e` stands for, through the names that stand for one
+    fn module_set(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> Option<ModuleSet> {
+        if !may_be_module_set(e) {
+            return None;
+        }
+        self.inspected(e, env, st).module_set()
+    }
+
+    /// Whether `e` is the set of a standard module or a literal holding one, which has no value
+    pub(in crate::pipeline::specialize) fn holds_module_set(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> bool {
+        match &e.kind {
+            ExprKind::Label(x) => self.holds_module_set(x, env, st),
+            ExprKind::Tuple(xs) => xs.iter().any(|x| self.holds_module_set(x, env, st)),
+            ExprKind::Record(fs) => fs.iter().any(|(_, x)| self.holds_module_set(x, env, st)),
+            ExprKind::SetEnum(xs) if let [x] = &xs[..] => self.holds_module_set(x, env, st),
+            _ => self.module_set(e, env, st).is_some(),
+        }
+    }
+
+    /// `e` as TLC compares it with an operand that [holds a module set](Self::holds_module_set):
+    /// the parts of a literal apart
+    pub(in crate::pipeline::specialize) fn comparison(
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
         st: &St,
     ) -> R<Comparison> {
-        if module_set(e) {
-            self.set_val(e, env, st)?;
-            return Ok(Comparison::ModuleSet);
+        match &e.kind {
+            ExprKind::Label(x) => return self.comparison(x, env, st),
+            ExprKind::Tuple(xs) => {
+                let parts = xs.iter().map(|x| self.comparison(x, env, st));
+                return parts.collect::<R<_>>().map(Comparison::Tuple);
+            }
+            ExprKind::Record(fs) => {
+                let mut fields = Vec::with_capacity(fs.len());
+                for (name, x) in fs {
+                    let name = self.ranked_name(self.input.program.names.text(*name))?;
+                    fields.push((name, self.comparison(x, env, st)?));
+                }
+                // TLC compares two records in the order it first saw the field names
+                fields.sort_by(|(a, _), (b, _)| a.rank().cmp(&b.rank()));
+                return Ok(Comparison::Record(fields));
+            }
+            ExprKind::SetEnum(xs) if let [x] = &xs[..] => {
+                let member = self.comparison(x, env, st)?;
+                return Ok(Comparison::Singleton(Box::new(member)));
+            }
+            _ => {}
         }
+        if let Some(set) = self.module_set(e, env, st) {
+            let ExprKind::Builtin(BuiltinId::Seq, bases) = &e.kind else {
+                let form = self.inspected(e, env, st);
+                self.form_val(form, st)?;
+                return Ok(Comparison::ModuleSet(set, None));
+            };
+            let [base] = &bases[..] else {
+                return unsupported("Seq without one operand");
+            };
+            let base = self.comparison(base, env, st)?;
+            return Ok(Comparison::ModuleSet(set, Some(Box::new(base))));
+        }
+        self.compared_value(e, env, st).map(Comparison::Value)
+    }
+
+    /// The value of `e` for a comparison by its members, which TLC does not make of a set it
+    /// has not listed
+    pub(in crate::pipeline::specialize) fn compared_value(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
         let value = self.value(e, env, st)?;
         if self.may_be_unlisted(st, e, env, &value) {
             return unsupported("a comparison with an unlisted set");
         }
-        Ok(Comparison::Value(value))
+        Ok(value)
     }
 
-    pub(in crate::pipeline::specialize) fn compare_value(
+    /// Whether `a` equals `b`, which TLC asks of `a`
+    pub(in crate::pipeline::specialize) fn equals(
         &mut self,
-        x: CoreVal,
-        item: Comparison,
+        a: &Comparison,
+        b: &Comparison,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        match item {
-            Comparison::Value(y) => self.eq(x, y, id),
-            Comparison::ModuleSet
-                if sorts::of(&x) == Sort::Model
-                    && model_member(&x, self.types.typed()) == Some(false) =>
+        use Comparison as C;
+        match (a, b) {
+            (C::Value(x), C::Value(y)) => {
+                self.compared(&sorts::of(x), &sorts::of(y), id, |_| false)?;
+                self.eq(x.clone(), y.clone(), id)
+            }
+            (C::ModuleSet(x, xs), C::ModuleSet(y, ys)) => {
+                self.equal_module_sets([(*x, xs.as_deref()), (*y, ys.as_deref())], id)
+            }
+            (C::ModuleSet(set, _), C::Value(x)) => {
+                self.equals_module_set((*set, Receiver::Set), x, id)
+            }
+            (C::Value(x), C::ModuleSet(set, _)) => {
+                self.equals_module_set((*set, Receiver::Other), x, id)
+            }
+            (C::Tuple(xs), C::Tuple(ys)) if xs.len() != ys.len() => Ok(self.bool(false)),
+            (C::Tuple(xs), C::Tuple(ys)) => self.equal_parts(xs.iter().zip(ys), id),
+            (C::Record(xs), C::Record(ys)) if xs.len() != ys.len() => Ok(self.bool(false)),
+            (C::Record(xs), C::Record(ys)) => {
+                let alike = (xs.iter().zip(ys))
+                    .take_while(|((m, _), (n, _))| m == n)
+                    .map(|((_, x), (_, y))| (x, y))
+                    .collect::<Vec<_>>();
+                let differs = alike.len() < xs.len();
+                let same = self.equal_parts(alike.into_iter(), id)?;
+                if differs {
+                    return self.short(true, same, |s| Ok(s.bool(false)));
+                }
+                Ok(same)
+            }
+            (C::Singleton(x), C::Singleton(y)) => self.equals(x, y, id),
+            // a model value with no type of its own is unequal to any other value
+            (C::Value(x), C::Tuple(_) | C::Record(_) | C::Singleton(_))
+            | (C::Tuple(_) | C::Record(_) | C::Singleton(_), C::Value(x))
+                if sorts::of(x) == Sort::Model =>
             {
-                Ok(self.bool(false))
+                match model_member(x, self.types.typed()) {
+                    Some(false) => Ok(self.bool(false)),
+                    Some(true) | None => self.model_fault(x, id),
+                }
             }
-            Comparison::ModuleSet if matches!(sorts::of(&x), Sort::Dynamic | Sort::Symbol) => {
-                unsupported("a module set compared with a value of varying kind")
+            (C::Tuple(xs), C::Value(y)) => match self.tuple_of(y, id)? {
+                Some(ys) => self.equals(a, &ys, id),
+                None => unsupported(format!(
+                    "a tuple of {} holding a module set compared with a value",
+                    xs.len()
+                )),
+            },
+            (C::Value(x), C::Tuple(_)) => match self.tuple_of(x, id)? {
+                Some(xs) => self.equals(&xs, b, id),
+                None => unsupported("a value compared with a tuple holding a module set"),
+            },
+            (C::Value(_), C::Record(_) | C::Singleton(_))
+            | (C::Record(_) | C::Singleton(_), C::Value(_)) => {
+                unsupported("a value compared with a record or set holding a module set")
             }
-            Comparison::ModuleSet => self.fail(
+            (C::ModuleSet(..) | C::Singleton(_), C::Tuple(_) | C::Record(_))
+            | (C::ModuleSet(..), C::Singleton(_))
+            | (C::Tuple(_) | C::Record(_), C::ModuleSet(..) | C::Singleton(_))
+            | (C::Singleton(_), C::ModuleSet(..)) => self.fail(
+                FaultCause::EvalError,
+                "Attempted to compare a set with a value of another kind".into(),
+                id,
+            ),
+            (C::Tuple(_), C::Record(_)) | (C::Record(_), C::Tuple(_)) => {
+                unsupported("a tuple compared with a record, one holding a module set")
+            }
+        }
+    }
+
+    /// Whether the two of every pair are equal, up to the first that are not
+    fn equal_parts<'c>(
+        &mut self,
+        mut pairs: impl Iterator<Item = (&'c Comparison, &'c Comparison)>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let yes = self.bool(true);
+        pairs.try_fold(yes, |same, (x, y)| {
+            self.short(true, same, |s| s.equals(x, y, id))
+        })
+    }
+
+    /// The elements of `v` apart where it is a tuple of known length
+    fn tuple_of(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<Option<Comparison>> {
+        let Sort::Tuple(parts) = sorts::of(v) else {
+            return Ok(None);
+        };
+        let mut elems = Vec::with_capacity(parts.len());
+        for i in 1..=parts.len() {
+            let key = self.int(i)?;
+            elems.push(Comparison::Value(self.apply(v.clone(), key, id)?));
+        }
+        Ok(Some(Comparison::Tuple(elems)))
+    }
+
+    /// Whether the value `x` equals the set of a standard module `set`. `UserValue` compares
+    /// only with a set of its own module, and a model value with no type of its own is unequal
+    /// to it. `Any` finds itself unequal to a typed one too, where its `equals` is asked
+    fn equals_module_set(
+        &mut self,
+        (set, receiver): (ModuleSet, Receiver),
+        x: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let refuse = |s: &mut Self| {
+            s.fail(
                 FaultCause::EvalError,
                 "Attempted to compare a module set with a non-overridden value".into(),
+                id,
+            )
+        };
+        match sorts::of(x) {
+            Sort::Model => match model_member(x, self.types.typed()) {
+                Some(false) => Ok(self.bool(false)),
+                Some(true) | None if set == ModuleSet::Any && receiver == Receiver::Set => {
+                    Ok(self.bool(false))
+                }
+                Some(true) | None => self.model_fault(x, id),
+            },
+            Sort::Dynamic | Sort::Symbol if self.has_arena() => {
+                let x = self.whole(x.clone(), id);
+                self.unless_model(&x, id, refuse)
+            }
+            Sort::Dynamic | Sort::Symbol => {
+                unsupported("a module set compared with a value of varying kind")
+            }
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Variants(_)
+            | Sort::Record(_)
+            | Sort::Function { .. } => refuse(self),
+        }
+    }
+
+    /// Whether two sets of standard modules are equal, which each module's `compareTo` answers
+    /// for its own sets alone, and `Any` for none. Two `Seq` compare what they are sequences of
+    fn equal_module_sets(
+        &mut self,
+        [a, b]: [(ModuleSet, Option<&Comparison>); 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        use ModuleSet as M;
+        match (a.0, b.0) {
+            (M::Nat, M::Nat) | (M::Int, M::Int) | (M::Strings, M::Strings) => Ok(self.bool(true)),
+            (M::Nat, M::Int) | (M::Int, M::Nat) => Ok(self.bool(false)),
+            (M::Sequences, M::Sequences) => match (a.1, b.1) {
+                (Some(x), Some(y)) => self.equals(x, y, id),
+                _ => unsupported("a comparison of sets of sequences through a name"),
+            },
+            (M::Nat | M::Int | M::Strings | M::Any | M::Sequences, _) => self.fail(
+                FaultCause::ModuleError,
+                "Attempted to compare a module set with one of another module".into(),
                 id,
             ),
         }
@@ -188,10 +398,10 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        if module_set(b) && !module_set(a) {
-            let x = self.value(a, env, st)?;
-            let item = self.comparison_value(b, env, st)?;
-            return self.compare_value(x, item, id);
+        if self.holds_module_set(a, env, st) || self.holds_module_set(b, env, st) {
+            let x = self.comparison(a, env, st)?;
+            let y = self.comparison(b, env, st)?;
+            return self.equals(&x, &y, id);
         }
         if let Some(bases) = self.power_bases([a, b], env, st) {
             return self.equal_powersets(bases, st, id);
@@ -674,9 +884,42 @@ pub(in crate::pipeline::specialize) fn comparable(a: &Sort, b: &Sort, types: Mod
     !sorts::has_dynamic(&j) && !(types.clash() && contains_model(&j))
 }
 
+/// An operand of a comparison, apart as far as it can hold a set of a standard module, which
+/// has no value
 pub(in crate::pipeline::specialize) enum Comparison {
-    ModuleSet,
+    /// The set of a module, with what a `Seq` is the sequences of
+    ModuleSet(ModuleSet, Option<Box<Comparison>>),
     Value(CoreVal),
+    Tuple(Vec<Comparison>),
+    /// The fields in the order TLC compares them
+    Record(Vec<(Name, Comparison)>),
+    Singleton(Box<Comparison>),
+}
+
+/// Whose `equals` TLC asks where one operand is a set of a standard module
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receiver {
+    Set,
+    Other,
+}
+
+/// Whether `e` has a form that can stand for a set of a standard module
+fn may_be_module_set(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Label(x) => may_be_module_set(x),
+        ExprKind::Builtin(b, _) => matches!(
+            b,
+            BuiltinId::Nat
+                | BuiltinId::IntSet
+                | BuiltinId::Strings
+                | BuiltinId::Seq
+                | BuiltinId::Any
+        ),
+        kind => matches!(
+            kind,
+            ExprKind::Local(_) | ExprKind::Call(..) | ExprKind::Let(..) | ExprKind::Var(_)
+        ),
+    }
 }
 
 /// Whether a sort holds model values anywhere

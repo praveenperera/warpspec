@@ -18,18 +18,24 @@ fn spec(inv: &str) -> String {
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS a_A = a_A u = u\n";
 
-const ANY: Decline = Decline::Generation("unsupported feature: the operator Any");
+/// Asserts every backend and storage gives TLC's `want`
+fn assert_answered(name: &str, tla: &str, cfg: &str, want: &Answer) {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            assert_answer(&format!("{name} on {mode}"), code, &v, want);
+        }
+    }
+}
 
 /// TLC compares Any with the query before it finds the matching model value
 /// (exit 0, 1 distinct, 2 generated)
 #[test]
 fn a_listed_member_is_asked_whether_it_equals_the_value() {
-    assert_verdict_declined(
+    assert_answered(
         "Any first",
         &spec("<<a_A>> \\in {<<Any>>, <<a_A>>, 0}"),
         CFG,
-        ANY,
-        Answer::passed((1, 2, 1)),
+        &Answer::passed((1, 2, 1)),
     );
 }
 
@@ -85,27 +91,25 @@ fn membership_uses_member_as_left_operand_in_aggregates() {
         "[f |-> y] \\notin {[f |-> Any]}",
         "{y} \\notin {{Any}}",
     ] {
-        assert_verdict_declined(inv, &vary(inv), cfg, ANY, Answer::passed((2, 3, 2)));
+        assert_answered(inv, &vary(inv), cfg, &Answer::passed((2, 3, 2)));
     }
     let trace = [json!({"x":"0", "y":"a_A"})];
-    assert_verdict_declined(
+    assert_answered(
         "member Any then matching y violates",
         &vary("<<a_A>> \\notin {<<Any>>, <<y>>}"),
         cfg,
-        ANY,
-        Answer::violated_initially("Inv", &trace),
+        &Answer::violated_initially("Inv", &trace),
     );
     for inv in [
         "<<Any>> \\notin {<<y>>}",
         "[f |-> Any] \\notin {[f |-> y]}",
         "{Any} \\notin {{y}}",
     ] {
-        assert_verdict_declined(
+        assert_answered(
             inv,
             &vary(inv),
             cfg,
-            ANY,
-            Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+            &Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
         );
     }
 }
