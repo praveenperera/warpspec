@@ -51,6 +51,16 @@ jobs:
       - name: Plan
         id: plan
         run: python3 scripts/ci_tests.py slice-plan ${BASE:+--base "$BASE"} >> "$GITHUB_OUTPUT"
+      # beside the steps that wait for the network. The runner's own compiler builds the program
+      # first, as the next step replaces it
+      - name: Start to fetch the corpus and libraries the tests parse
+        if: steps.plan.outputs.rust == 'true'
+        run: |
+          cargo build --quiet --locked --manifest-path xtask/fetch-corpus/Cargo.toml
+          (
+            xtask/fetch-corpus/target/debug/fetch-corpus && echo 0 > "$RUNNER_TEMP/corpus.exit" \
+              || echo 1 > "$RUNNER_TEMP/corpus.exit"
+          ) > "$RUNNER_TEMP/corpus.log" 2>&1 &
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: steps.plan.outputs.rust == 'true'
         with:
@@ -67,9 +77,12 @@ jobs:
       - name: Optimize the interpreter
         if: steps.plan.outputs.rust == 'true'
         run: printf '[profile.dev.package.warpspec-interp]\nopt-level = 2\n' >> "$CARGO_HOME/config.toml"
-      - name: Fetch the corpus and libraries the tests parse
+      - name: Wait for the corpus and libraries
         if: steps.plan.outputs.rust == 'true'
-        run: cargo fetch-corpus
+        run: |
+          for _ in $(seq 1500); do [ -s "$RUNNER_TEMP/corpus.exit" ] && break; sleep 0.2; done
+          cat "$RUNNER_TEMP/corpus.log"
+          [ "$(cat "$RUNNER_TEMP/corpus.exit")" = 0 ]
       - name: Run the tests this change reaches
         if: env.BASE != ''
         env:
