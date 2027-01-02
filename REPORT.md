@@ -15,14 +15,22 @@ Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faaf
 | `b0d20929` Let a constant sequence grow as large as a set | The limit of 4,096 was for members with code of their own |
 | `473d1260` Give two tests values that still have no room | The two `pipeline_e2e` tests and one `pipeline_init` test whose specs the compiler answers now. The first two specs are answers in `tests/large_values.rs` |
 | `287682bb` Ask whether a bound is a set before walking it | `\E i \in n` over a value that is no set is TLC's exit 75 on `jit` again (`InternActionBadDom`), no longer a typed stop. The expected stop in `tests/check.rs` is gone |
+| `d5e6a5c1` Test no field of a record of another length | `UnionGuardedBesideBitset`: TLC answers from the number of fields first |
+| `e3ba361a` Look records of two shapes up in their set | A record with a sequence, looked up in a set with records of another shape |
+| `2eca4f09` Keep three tests' states as wide as they were | See below. It also gives the `VIEW` test its answer |
 | `d84e07f8` Assign each subset of a set of up to 16 | `x \in SUBSET S` in an assignment read its own limit of 12. It reads the one owner's limit of 16 now |
 
 - All 17 rows on `47dba732` give TLC's exit, counts and depth on `jit`, `interp` and `auto`.
 - Root suites `widen`, `set_room`, `set_widths`, `slot_widths`, `wide_functions`, `inferred_layouts` passed on `74d73647`. `large_values` passes on `b0d20929`.
 - `warpspec-gen` on the code of `473d1260`: `pipeline_e2e` 18, `pipeline_init` 21 and `context_matrix` 10 passed. All suites run again on the final commit.
 - Running now: `tests/check.rs` in full on `d84e07f8`.
-- In progress: a record is looked up in a set that holds records of two shapes (`UnionGuardedBesideBitset`, a loss against v0.4.0). Two rules:
-  a record with more or fewer fields than a record set fails no test of a field, and a sequence in a record is brought to the form the set holds.
+- `tests/check.rs` in full on `d84e07f8` takes about an hour here. It found three tests whose specs the compiler stores in less room or answers now. None was weakened:
+  - `a_wide_frontier_spills_within_a_byte_budget`: 11 of its 12 functions never change, which now takes no room (1 word, 390 at the base). Every entry of 13 functions
+    varies over 31 bits now, 417 words. TLC gives 20,001/20,001/2.
+  - `checkpoints_resume_under_every_cpu_backend`: 17 words, where it wants 18. It has 36 entries, where it had 34.
+  - `initial_states_sharing_a_view_cost_one_state_without_temporal_properties` expected a stop ("an interval of 80000 is too large"). It expects TLC's 80,001/1/1 on `jit`, `rustc`, `auto` and `interp`.
+- In progress: the last step of the retry, which keeps a set of any size in the arena (`DESIGN.md` 9). 20 specs in `scratch/specs/op` equal TLC on `jit`, `auto` and, without `VIEW`,
+  `--compact` and `--spill`. v0.4.0 answers 4 of them on `jit`.
 - **Decision, integers past 32 bits.** `Cardinality(SUBSET (1..31))` is TLC's exit 75, and v0.4.0's. The project's integer policy since then is 64 bits, so the
   interpreter answers it with the number. With `--tlc-ints` forced `jit` gives TLC's exit 75 at the same state. Without it, forced `jit` stops (exit 1), as for
   every other constant past 32 bits. `auto` gives the interpreter's answer.
@@ -33,14 +41,13 @@ I ran each spec of the 27 CPU tests on both binaries with forced `jit` (`scratch
 - **Better:** `SeqLimit` gives TLC's violation where v0.4.0 stopped. `FamilyCut` prints TLC's trace of one state; v0.4.0 printed two. `IntShrinksSeq` needs no wider search.
 - **Still lost on forced `jit`, answered by `auto`:** `ListedSeqOps`, `ListedSubSeqAlwaysError`, `ListedSubSeqEdgeCases`, `ListedSubSeqError`. The stop is
   "membership in a set whose lazy TLC form the syntax does not show", a rule on identity, not on size. It belongs to the branch that owns those stops.
-- `UnionGuardedBesideBitset`: fixed in the work in progress.
+- `UnionGuardedBesideBitset`: fixed (`d5e6a5c1`).
 
 ### Losses against v0.4.0 on forced `jit` still open, for the owner of the project
 | Spec | Stop | Whose |
 | --- | --- | --- |
 | The four `Listed*` above, `SubsetFilterForms` | a set's lazy TLC form | identity rules |
 | `RuntimeTupleModelKey` (exit 75 in v0.4.0) | "an EXCEPT whose key's kind depends on the function's form", on `auto` and `interp` too. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails for it at the base `7e32ce302` already | identity rules |
-| `IvSt5000` | a set of the state that grows past 64 members with no bound known. v0.4.0 kept a handle. `auto` answers | this task, open |
 | `RecDataWalk`, `RecTreeSplit`, `RecRunaway`, `RecCacheGuard`, `DeepRecursion` | depth of recursion; they stop at the base too | recursion, not size |
 | `IntOverflow` | TLC's exit 76 with `--tlc-ints`. By default the 64-bit policy applies and `jit` stops | the integer policy, no fix wanted |
 

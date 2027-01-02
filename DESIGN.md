@@ -10,7 +10,7 @@ source. Each rule below has one owner. No row gets a case of its own and no limi
 - A store that overflows names its variable. Only that variable's guesses grow. The user's options are kept apart from
   the added room (`CompileOptions::wider: Room`), so a report can say what was asked and what was added.
 - The next layout is compiled before the stopped search is given up. No wider layout means the same typed stop.
-- **One function for the walks:** `Widening::wider`. The random walks' thread calls it with the stop it got.
+- **One function for the walks:** `Widening::search_again`. The random walks' thread calls it with the stop it got.
 
 ## 2. A temporary's members are its own (rows 11, 13): written
 - **Owner:** `Stored::set_members` in `specialize/stored.rs`, beside `set_integers`, which already did this for integers.
@@ -107,6 +107,11 @@ v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two 
 - A set of a few members drawn from many starts at Init's size plus room, and the retry grows it. How many members it could be
   drawn from says nothing about how many it has.
 - Where the guess stops, the retry first tries one bit for each integer of a closed range, then a longer list.
+- **The last step** (`Room::set_whole`). A set that outgrows 64 members goes whole into the run's arena. v0.4.0 held such a set as a handle
+  only where the analysis knew its range to be too wide for bits. `schema::whole_sets` changes the *sort* to `Dynamic` with the bounds, so that every
+  operator already takes the set by its handle. Changing only the storage was tried and declined: a register of 64 members cannot read a handle.
+  With it, an interval with an end nothing bounds is made in the arena too (`ArenaOp::Interval`).
+  Small sets keep the packed form, since only a search that stopped gets this step. Not on a GPU, which has no arena.
 
 ## 10. Values of many slots: written
 - **Lowering.** `state/table.rs`: from 64 scalar slots on, the fields of a sequence or function are read, written and compared by
@@ -115,7 +120,7 @@ v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two 
 - **JIT.** A value of more than 64 scalars lives in memory and is copied by loops (`Val::Mem` in `crates/cranelift/src/lower.rs`).
   Its time was quadratic in the register allocator before.
 
-## 11. How many parts get code of their own, and how many exist: work in progress, see REPORT.md
+## 11. How many parts get code of their own, and how many exist: written
 `MAX_UNROLL` (4,096) answered two questions: how many members the compiler writes code for, and how many a value may have. Only the first is a matter of code size.
 
 - **Code for each part:** `MAX_UNROLL`, unchanged. Above it `unrolled_sets`, `MemberTests` and `walked` choose a loop.
@@ -126,6 +131,19 @@ v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two 
 - A length both operands prove is the room of `Append` and `\o`. Only a loop's accumulator, which may grow each turn, keeps the old cap.
 - A loop that appends to a sequence or puts a key into a function does so in place (`Block::growth_of`). It copied the whole value each turn.
 - An interval with two proven ends is as large as they say. The guess of 256 is left for an end nothing bounds.
+
+- **Counting** (`specialize/sets/count.rs`). `Cardinality` of an interval, power set, function set, product or record set is worked out from the sizes of
+  its parts, as TLC does. No member is listed. Past 32 bits it follows the integer policy of the run.
+- **A filtered power set** (`narrowed_power` in `specialize/sets/filter.rs`). `{E \in SUBSET S : \A e \in E : P(e)}` is `SUBSET {e \in S : P(e)}`. It applies where `P`
+  reads neither `E` nor the state and answers for every member of `S`. Where `P` fails on a member, the filter keeps its form, since TLC may never test that member.
+- **Is it a set?** (`enumerable` in `specialize/sets.rs`). A bound over a value of varying kind asks the arena for its size first, which is TLC's error for a value
+  that is no set. Before, the walk reached a conversion, which is a typed stop.
+
+## 12. A value looked up in a set of another form: written
+- **Field counts first** (`whole_record` in `specialize/sets/structure.rs`). TLC answers that a record of two fields is not one of three before it tests a field.
+  Testing the fields both have gave a stop on a field of another kind.
+- **One conversion** (`place_form` in `lower/walk/sets.rs`). A value looked up in a universe is brought to the form the universe holds, whatever its parts. Only parts that
+  were sets were converted. A sequence longer than the universe's, or with an integer past its bits, is no member (`fits`), not an overflow.
 
 ## States of more than 512 words
 Nothing here needs them: rows 9 and 10 need exactly 512 once the length is gone. The session that measures wider states
