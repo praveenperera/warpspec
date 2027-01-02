@@ -322,10 +322,10 @@ impl Evaluated {
         match &self.raw {
             RawEntries::Distinct => spec.most(&self.value).map(u64::from),
             RawEntries::Listed(items) => Some(items.len() as u64),
-            RawEntries::Exact(v, _) => static_int(v).and_then(|n| u64::try_from(n).ok()),
-            RawEntries::FewRepeats(most) => spec
-                .most(&self.value)
-                .map(|n| u64::from(n) + u64::from(MAX_REPEATS))
+            RawEntries::Exact(v, repeats) => static_int(v)
+                .and_then(|n| u64::try_from(n).ok())
+                .or_else(|| repeats.upper(spec, &self.value)),
+            RawEntries::FewRepeats(most) => (Repeats::Few.upper(spec, &self.value))
                 .into_iter()
                 .chain(*most)
                 .min(),
@@ -398,6 +398,16 @@ pub(super) enum Repeats {
 }
 
 impl Repeats {
+    /// The most entries of the set `value` that repeats its members as this says
+    fn upper(self, spec: &mut Spec, value: &CoreVal) -> Option<u64> {
+        let more = match self {
+            Repeats::None => 0,
+            Repeats::Few => u64::from(MAX_REPEATS),
+            Repeats::Unknown => return None,
+        };
+        Some(u64::from(spec.most(value)?) + more)
+    }
+
     pub(super) fn of(self, value: CoreVal) -> Evaluated {
         let raw = match self {
             Self::None => RawEntries::Distinct,
@@ -765,6 +775,15 @@ impl<'a> Spec<'a> {
                         Err(Halt::Fails(_) | Halt::Decline(_)) => None,
                     }
                 }
+                // a filter lists the entries of its set that pass
+                ExprKind::SetFilter(b, _) => {
+                    let most = self.trial(|s| Ok(s.operand(&b.set, env, st)?.upper(s)));
+                    match most {
+                        Ok(n) => n,
+                        Err(h @ Halt::Halted(_)) => return Err(h),
+                        Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                    }
+                }
                 _ => self.kept_entries(expr, env, st),
             };
             if let Some(n) = bound {
@@ -829,6 +848,20 @@ impl<'a> Spec<'a> {
                 return Ok(yes.zip(no).map(|(yes, no)| yes.max(no)));
             }
             _ => {}
+        }
+        let repeats = self.part_repeats(current, &scope, st);
+        if !path.is_empty() && repeats != Repeats::Unknown {
+            let mut part = self.value(current, &scope, st)?;
+            for step in path.iter().rev() {
+                let key = match step {
+                    Selector::Field(name) => CoreVal::Static(self.string(*name)?),
+                    Selector::Key(key, at) => self.key(key, at, st, None)?.value,
+                };
+                part = self.apply(part, key, None)?;
+            }
+            if let Some(n) = repeats.upper(self, &part) {
+                return Ok(Some(n));
+            }
         }
         let (value, at) = match (&current.kind, path.pop()) {
             (_, None) => return Ok(self.operand(current, &scope, st)?.upper(self)),

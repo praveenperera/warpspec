@@ -207,8 +207,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                     self.settled_parts(&b.set, frames, next)
                 } else {
                     of(&b.set)
+                        // a filter repeats no member its set does not
                         && (built
                             || tuples
+                            || counted
                             || self.class(&b.set, frames, next).reduces() == Some(true))
                 }
             }

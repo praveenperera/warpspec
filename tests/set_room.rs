@@ -110,6 +110,11 @@ fn a_set_taken_out_of_a_function_keeps_its_bound() {
         ("tests/specs/room/VoteSym.tla", 0, (10, 41, 5)),
         ("tests/specs/room/VoteBad.tla", 13, (4, 4, 2)),
         ("tests/specs/room/Ring.tla", 0, (27, 55, 5)),
+        // the set is narrowed, or built and narrowed, before the next clause adds to it
+        ("tests/specs/room/FilterRing.tla", 0, (27, 55, 5)),
+        ("tests/specs/room/FilterUnion.tla", 0, (72, 120, 5)),
+        ("tests/specs/room/FilterMap.tla", 0, (203, 289, 5)),
+        ("tests/specs/room/CapUnion.tla", 0, (51, 142, 5)),
     ] {
         let spill = tempfile::tempdir().unwrap();
         let spill = spill.path().to_str().unwrap();
