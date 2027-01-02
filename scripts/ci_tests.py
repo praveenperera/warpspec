@@ -1610,7 +1610,8 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
         yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
     yield from slice_checks(paths, edits)
     prof = tuple(profile_args())
-    if paths and (claim := combined_claim(workspace_at(ROOT), paths)):
+    claim = combined_claim(workspace_at(ROOT), paths)
+    if claim or changes_rust(paths):
         yield from ratchet_checks(claim)
     xtask_cmd = (
         ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--")

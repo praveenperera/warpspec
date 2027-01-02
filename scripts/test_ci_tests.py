@@ -125,6 +125,11 @@ class FastLocal(unittest.TestCase):
                          [("audit-modules", "lazy_apply", "membership")])
         self.assertIn("gpu-ratchet", [c.name for c in checks])
         self.assertIn("metamorphic-ratchet", [c.name for c in checks])
+        # a file that reaches every job must not hide the contracts of the source beside it
+        wide = {c.name for c in ci.impact({"docs/schema/check-v1.json", "crates/gen/src/act.rs"})}
+        self.assertLessEqual({"gpu-ratchet", "refusal-ratchet", "metamorphic-ratchet"}, wide)
+        script = {c.name for c in ci.impact({"scripts/ci_tests.py"})}
+        self.assertFalse({name for name in script if name.endswith("-ratchet")})
         quick = list(ci.impact({
             "crates/host/tests/model_abi.rs",
             "crates/gen/src/pipeline/specialize.rs",
