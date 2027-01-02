@@ -81,6 +81,7 @@ impl List {
             spec: self.spec.clone(),
             cfg: self.cfg.clone(),
             flags: Flags::default(),
+            for_tlc: None,
         }
     }
 

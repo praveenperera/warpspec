@@ -696,7 +696,8 @@ closes an entry keeps it while its build does.
 
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
 with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails
-while a cfg of `specs/regress` has no case. If a spec changes, capture its row again with
+while a cfg of `specs/regress` has no case. Where TLC cannot read a model, or its numbers leave TLC's 32 bits, `for_tlc = {spec = ..., cfg = ...}`
+names one with the same states for TLC to answer. If a spec changes, capture its row again with
 `--case ID`, and add an entry to `results/kept-answers/changes.toml` with the row's new digest and
 the reason.
 

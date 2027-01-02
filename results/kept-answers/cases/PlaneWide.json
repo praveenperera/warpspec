@@ -2,42 +2,86 @@
   "case": {
     "id": "PlaneWide",
     "spec": "results/kept-answers/specs/plane/Plane.tla",
-    "cfg": "PlaneWide"
+    "cfg": "PlaneWide",
+    "for_tlc": {
+      "spec": "results/kept-answers/specs/plane/PlaneForTlc.tla",
+      "cfg": "PlaneForTlc"
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
     "Plane.tla": "7dfdc1d057fadc681a61355f56a60b4e9e1385bd40165fbee333a0b90c133a36",
+    "PlaneForTlc.cfg": "c8f0b63d1fccb2b3d25eac8c1ede3129d603fa50a1d6caa9d8b262a5358e121f",
+    "PlaneForTlc.tla": "65caab87c3cc79344d5f03698f68b675d3237b2b2f9b1a91f1f829f3865be763",
     "PlaneWide.cfg": "3488f4ac2e9f4e82082ca251cd0b7c0b808a67259b961f4c43e5a3fc0deed150"
   },
   "tlc": {
     "breadth": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 43120000*50"
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 453963,
+          "distinct": 3721,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "continue": {
-      "no_answer": {
-        "exit": 11,
-        "message": "Overflow when computing 43120000*50"
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 453963,
+          "distinct": 3721,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "deepening": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 172480000*50"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "simulate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 161210000*50"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "generate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 74200000*50"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     }
   },

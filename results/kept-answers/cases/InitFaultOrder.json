@@ -41,11 +41,7 @@
             "invariant": null
           }
         },
-        "trace": [
-          {
-            "x": "0"
-          }
-        ],
+        "trace": [],
         "back_to": null,
         "prints": [],
         "trace_prints": [],

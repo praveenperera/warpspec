@@ -7031,6 +7031,7 @@ cfg = "CfgSymbolsUndefined"
 id = "CfgValues"
 spec = "tests/specs/tlc/CfgValues.tla"
 cfg = "CfgValues"
+for_tlc = { spec = "results/kept-answers/specs/cfg-values/CfgValuesForTlc.tla", cfg = "CfgValuesForTlc" }
 
 [[case]]
 id = "CompetingFaults"
@@ -7693,6 +7694,7 @@ cfg = "Plane"
 id = "PlaneWide"
 spec = "results/kept-answers/specs/plane/Plane.tla"
 cfg = "PlaneWide"
+for_tlc = { spec = "results/kept-answers/specs/plane/PlaneForTlc.tla", cfg = "PlaneForTlc" }
 
 [[case]]
 id = "PossibleActionConstraint"

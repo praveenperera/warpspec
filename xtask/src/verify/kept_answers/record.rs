@@ -49,6 +49,17 @@ pub(super) struct Case {
     pub cfg: String,
     #[serde(default, skip_serializing_if = "Flags::is_default")]
     pub flags: Flags,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_tlc: Option<ForTlc>,
+}
+
+/// A model with the same states as the case's, for one that TLC cannot read or whose numbers leave
+/// its 32 bits. Its module may extend the case's
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ForTlc {
+    pub spec: PathBuf,
+    pub cfg: String,
 }
 
 /// A case's name, which is also its file's
@@ -711,27 +722,41 @@ pub(super) fn inputs(root: &Path, case: &Case) -> Result<Inputs> {
     inputs_naming(root, case, &[])
 }
 
-/// The same, with the modules `words` mention
+/// The same, with the modules `words` mention and those of the model TLC answers
 pub(super) fn inputs_naming(root: &Path, case: &Case, words: &[String]) -> Result<Inputs> {
+    let mut files = model_files(root, &case.id, (&case.spec, &case.cfg), words)?;
+    if let Some(ForTlc { spec, cfg }) = &case.for_tlc {
+        for (name, bytes) in model_files(root, &case.id, (spec, cfg), &[])? {
+            let same = files.get(&name).is_none_or(|known| *known == bytes);
+            ensure!(same, "{}: two files are named {name}", case.id);
+            files.insert(name, bytes);
+        }
+    }
+    Ok(Inputs(files))
+}
+
+fn model_files(
+    root: &Path,
+    id: &CaseId,
+    (spec, cfg): (&Path, &str),
+    words: &[String],
+) -> Result<BTreeMap<String, Vec<u8>>> {
     ensure!(
-        case.spec
-            .components()
-            .all(|c| matches!(c, Component::Normal(_))),
-        "{}: {} is not a path inside the repository",
-        case.id,
-        case.spec.display()
+        spec.components().all(|c| matches!(c, Component::Normal(_))),
+        "{id}: {} is not a path inside the repository",
+        spec.display()
     );
-    let spec = root.join(&case.spec);
+    let spec = root.join(spec);
     let dir = spec.parent().ok_or_else(|| eyre!("no spec directory"))?;
     let module = spec
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| eyre!("{}: no module name", case.id))?;
+        .ok_or_else(|| eyre!("{id}: no module name"))?;
     let read = |name: &str| {
         let path = dir.join(name);
-        fs::read(&path).wrap_err_with(|| format!("{}: reading {}", case.id, path.display()))
+        fs::read(&path).wrap_err_with(|| format!("{id}: reading {}", path.display()))
     };
-    let cfg = format!("{}.cfg", case.cfg);
+    let cfg = format!("{cfg}.cfg");
     let mut files = BTreeMap::from([(cfg.clone(), read(&cfg)?)]);
     let mentioned = |text: &str| -> Vec<String> {
         text.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -750,7 +775,7 @@ pub(super) fn inputs_naming(root: &Path, case: &Case, words: &[String]) -> Resul
         open.extend(mentioned(&String::from_utf8_lossy(&bytes)));
         files.insert(name, bytes);
     }
-    Ok(Inputs(files))
+    Ok(files)
 }
 
 impl Inputs {
@@ -811,8 +836,20 @@ impl Case {
     }
 
     pub fn module(&self) -> Result<&str> {
-        self.spec
-            .file_stem()
+        self.module_of(&self.spec)
+    }
+
+    /// The module and cfg TLC answers
+    pub fn asked_of_tlc(&self) -> Result<(&str, &str)> {
+        let (spec, cfg) = match &self.for_tlc {
+            Some(ForTlc { spec, cfg }) => (spec, cfg),
+            None => (&self.spec, &self.cfg),
+        };
+        Ok((self.module_of(spec)?, cfg))
+    }
+
+    fn module_of<'a>(&self, spec: &'a Path) -> Result<&'a str> {
+        spec.file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| eyre!("{}: no module name", self.id))
     }

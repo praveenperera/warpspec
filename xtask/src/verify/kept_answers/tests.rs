@@ -12,11 +12,11 @@ use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed
 use super::open_losses::{self, Cell, OpenLosses};
 use super::options::{self, Ran};
 use super::record::{
-    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
-    sha256,
+    self, CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way,
+    classify, sha256,
 };
 use super::reuse::{self, MustRun, Passed, Seconds};
-use super::run::without_dir;
+use super::run::{self, without_dir};
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 use crate::verify::trace_validate::oracle::ToolRun;
@@ -1323,6 +1323,59 @@ fn only_the_binary_built_from_the_commit_is_checked() {
             out.join("warpspec").display()
         ))
     );
+}
+
+#[test]
+fn a_resumed_search_finds_no_file_its_first_start_wrote() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let [bin, seen] = ["warpspec", "seen"].map(|name| dir.path().join(name));
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*--checkpoint*) echo state > saved; echo row > log.csv ;;\n\
+         *--recover*) ls > {} ;;\nesac\n",
+        seen.display()
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let case = record().rows.remove(&id("Case")).unwrap().case;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let inputs = record::inputs(root, &case).unwrap();
+    let warpspec = run::Warpspec { bin };
+    warpspec.run(&case, &inputs, Mode::JitRecover).unwrap();
+    let names = std::fs::read_to_string(&seen).unwrap();
+    let models: Vec<_> = inputs.digests().into_keys().collect();
+    let expected = [&["cache".to_owned()][..], &models, &["saved".to_owned()]].concat();
+    let mut names: Vec<_> = names.lines().collect();
+    names.sort_by_key(|name| expected.iter().position(|known| known == name));
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn a_case_may_ask_tlc_a_model_that_says_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("own/Wide.tla", "the model"),
+        ("own/Wide.cfg", "its cfg"),
+        ("tlc/ForTlc.tla", "EXTENDS Wide"),
+        ("tlc/ForTlc.cfg", "cfg for TLC"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let case: record::Case = toml::from_str(
+        "id = \"Wide\"\nspec = \"own/Wide.tla\"\ncfg = \"Wide\"\n\
+         for_tlc = {spec = \"tlc/ForTlc.tla\", cfg = \"ForTlc\"}",
+    )
+    .unwrap();
+    assert_eq!(case.asked_of_tlc().unwrap(), ("ForTlc", "ForTlc"));
+    assert_eq!(case.module().unwrap(), "Wide");
+    let files = || record::inputs(dir.path(), &case);
+    let names: Vec<_> = files().unwrap().digests().into_keys().collect();
+    assert_eq!(names, ["ForTlc.cfg", "ForTlc.tla", "Wide.cfg", "Wide.tla"]);
+    std::fs::write(dir.path().join("tlc/Wide.tla"), "another").unwrap();
+    let refused = files().err().unwrap().to_string();
+    assert_eq!(refused, "Wide: two files are named Wide.tla");
 }
 
 #[test]

@@ -22,6 +22,10 @@ const TLC_INT_OVERFLOW: &str = "Overflow when computing";
 /// The signal the kernel ends a process with when memory runs out
 const OOM_KILL: i32 = 9;
 
+/// The checkpoint a search is resumed from, and the compiled models
+const SAVED: &str = "saved";
+const CACHE: &str = "cache";
+
 const DFID_DEPTH: &str = "8";
 const WALKS: &str = "30";
 const WALK_DEPTH: &str = "8";
@@ -43,8 +47,9 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         let flags: Vec<String> = (["-tool", "-fp", "0", "-aril", "0"].iter().chain(flags))
             .map(|&flag| flag.to_owned())
             .collect();
-        let spec = dir.path().join(format!("{}.tla", case.module()?));
-        let cfg = dir.path().join(format!("{}.cfg", case.cfg));
+        let (module, cfg) = case.asked_of_tlc()?;
+        let spec = dir.path().join(format!("{module}.tla"));
+        let cfg = dir.path().join(format!("{cfg}.cfg"));
         let ran = match oracle.tool_run(&spec, &cfg, &flags)? {
             ToolRun::Exited { exit, stdout } => ToolRun::Exited {
                 exit,
@@ -140,10 +145,20 @@ impl Warpspec {
         if mode.engine() == Engine::AutoWarm {
             self.capture(case, mode, mode.way(), &["--build-only"], dir.path())?;
         }
-        if mode.way() == Way::Recover {
-            self.capture(case, mode, Way::Checkpoint, &[], dir.path())?;
+        if mode.way() != Way::Recover {
+            return self.capture(case, mode, mode.way(), &[], dir.path());
         }
-        self.capture(case, mode, mode.way(), &[], dir.path())
+        self.capture(case, mode, Way::Checkpoint, &[], dir.path())?;
+        // the model starts again, so it must not find the files its first start wrote
+        let resumed = tempfile::tempdir()?;
+        inputs.write(resumed.path())?;
+        for kept in [SAVED, CACHE] {
+            let from = dir.path().join(kept);
+            if from.exists() {
+                fs::rename(from, resumed.path().join(kept))?;
+            }
+        }
+        self.capture(case, mode, mode.way(), &[], resumed.path())
     }
 
     fn capture(
@@ -209,7 +224,7 @@ impl Warpspec {
         if no_auto_widen {
             cmd.arg("--no-auto-widen");
         }
-        let cache = dir.join("cache");
+        let cache = dir.join(CACHE);
         fs::create_dir_all(&cache)?;
         cmd.arg("--cache-dir").arg(cache);
         cmd.args(["--cpu-backend", engine_flag(engine)]);
@@ -237,8 +252,8 @@ fn way_flags(way: Way) -> Vec<&'static str> {
         Way::Fp128 => vec!["--fp128"],
         Way::Compact => vec!["--compact", "65536"],
         Way::Spill => vec!["--compact", "64", "--spill", "spill", "--spill-ram", "0"],
-        Way::Checkpoint => vec!["--checkpoint", "saved", "--checkpoint-interval", "0"],
-        Way::Recover => vec!["--recover", "saved"],
+        Way::Checkpoint => vec!["--checkpoint", SAVED, "--checkpoint-interval", "0"],
+        Way::Recover => vec!["--recover", SAVED],
         Way::Continue => vec!["--continue"],
         Way::Dfid => vec!["--dfid", DFID_DEPTH],
         Way::Simulate => walks("--simulate"),
