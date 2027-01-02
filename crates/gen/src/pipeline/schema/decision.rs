@@ -292,10 +292,6 @@ impl StateSchema {
             return Ok(best);
         }
         let reprs: Vec<&VarRepr> = vars.iter().map(|v| &v.repr).collect();
-        eprintln!(
-            "DBG {:.600}",
-            format!("{:?} {:?}", vars[0].proof, vars[0].bounds)
-        );
         Ok(match Placement::first_fit(&reprs, best.state_words)? {
             Some(placed) => Self::of(
                 (vars.iter().zip(placed))
