@@ -37,7 +37,7 @@ use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
 use super::sets::Stream;
-use super::value::{Demand, static_domains};
+use super::value::{Demand, operator, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
     WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
@@ -235,13 +235,19 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
         &mut self,
         callee: &Self::Frames,
         _site: ExprId,
-        _arities: &[u32],
+        arities: &[u32],
         args: &'a [Expr],
         caller: &Self::Frames,
     ) -> Result<Self::Frames, Self::Error> {
-        let slots = args
-            .iter()
-            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.loops)))
+        let slots = (arities.iter().zip(args))
+            .map(|(&arity, a)| {
+                if arity > 0
+                    && let Some(op) = operator(a, caller)
+                {
+                    return Bound::Op(op);
+                }
+                Bound::Lazy(LazyArgument::new(a, caller, self.loops))
+            })
             .collect();
         Ok(push(self.frames, callee, slots))
     }

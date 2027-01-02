@@ -22,6 +22,7 @@ mod quantify;
 mod update;
 
 use names::Entered;
+pub(super) use names::operator;
 use warpspec_abi::FaultCause;
 use warpspec_sema::builtin::Replay;
 use warpspec_sema::hir::{BuiltinId, ConstId, Expr, ExprId, ExprKind, Literal, Name, OpId, VarId};

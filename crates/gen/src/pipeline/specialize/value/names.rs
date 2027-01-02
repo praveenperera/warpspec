@@ -116,6 +116,22 @@ impl EnabledState {
     }
 }
 
+/// The operator `a`, an argument of an operator parameter written in `env`, stands for
+pub(in crate::pipeline::specialize) fn operator<'a>(
+    a: &'a Expr,
+    env: &Env<'a>,
+) -> Option<Callable<'a>> {
+    match OperatorSource::of(a)? {
+        OperatorSource::Global(id) => Some(Callable::Global(id)),
+        OperatorSource::Lambda(l) => Some(Callable::Lambda(l, env.clone())),
+        OperatorSource::Local(slot) => match lookup(env, slot)? {
+            (Bound::Op(c), _) => Some(c),
+            (Bound::Let(def), at) => Some(Callable::Let(def, at)),
+            (Bound::Val(_) | Bound::Lazy(..), _) => None,
+        },
+    }
+}
+
 impl<'a> Spec<'a> {
     /// The value of a form whose arms or body take the demand. An unfolded recursion nests
     /// these, so none of them holds room for what [`Self::form_value`] computes
@@ -474,18 +490,9 @@ impl<'a> Spec<'a> {
         a: &'a Expr,
         env: &Env<'a>,
     ) -> R<Callable<'a>> {
-        let slot = match OperatorSource::of(a) {
-            Some(OperatorSource::Global(id)) => return Ok(Callable::Global(id)),
-            Some(OperatorSource::Lambda(l)) => return Ok(Callable::Lambda(l, env.clone())),
-            Some(OperatorSource::Local(s)) => s,
-            None => return unsupported("an operator argument that names no operator"),
-        };
-        match lookup(env, slot) {
-            Some((Bound::Op(c), _)) => Ok(c),
-            Some((Bound::Let(def), at)) => Ok(Callable::Let(def, at)),
-            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => {
-                unsupported("an operator argument that is no operator")
-            }
+        match operator(a, env) {
+            Some(c) => Ok(c),
+            None => unsupported("an operator argument that names no operator"),
         }
     }
 
