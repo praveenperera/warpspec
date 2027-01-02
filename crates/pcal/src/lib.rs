@@ -34,7 +34,10 @@ mod translate;
 pub use error::{ErrorKind, PcalError, PcalResult, Span};
 pub use file::{FileOptions, FileReport, translate_file};
 pub use params::{FairnessOption, Params, ParseFlags, VERSION};
-pub use trans::{CfgOutput, LineOrigin, SourceMap, Translation, build_cfg, perform_translation};
+pub use trans::{
+    BEGIN_XLATION, CfgOutput, ChecksumMatch, END_XLATION, LineOrigin, SourceMap, Translation,
+    build_cfg, find_token_pair, match_checksum_line, perform_translation,
+};
 
 /// Splits text into lines as Java's `Files.readAllLines` does: at `\n`, `\r\n` or `\r`, with
 /// no empty last line for a final line break

@@ -15,8 +15,8 @@ use crate::{fix_ids, parse, tlagen, translate};
 
 const BEGIN_ALG: &str = "--algorithm";
 const BEGIN_FAIR_ALG: &str = "--fair";
-const BEGIN_XLATION: (&str, &str) = ("BEGIN", "TRANSLATION");
-const END_XLATION: (&str, &str) = ("END", "TRANSLATION");
+pub const BEGIN_XLATION: (&str, &str) = ("BEGIN", "TRANSLATION");
+pub const END_XLATION: (&str, &str) = ("END", "TRANSLATION");
 const PCAL_TRANSLATION_PREFIX: &str = "\\* BEGIN TRANSLATION";
 const TLA_TRANSLATION_PREFIX: &str = "\\* END TRANSLATION";
 /// The checksum `FAIR` stands in for the AST of a `--fair algorithm` (`Validator.FAIR`)
@@ -251,7 +251,11 @@ pub fn remove_tabs(input: &[String]) -> Vec<String> {
 
 /// `trans.findTokenPair`: the first line at or after `from` where `first` is followed, after
 /// spaces only, by the first occurrence of `second` on that line
-fn find_token_pair(lines: &[String], from: usize, (first, second): (&str, &str)) -> Option<usize> {
+pub fn find_token_pair(
+    lines: &[String],
+    from: usize,
+    (first, second): (&str, &str),
+) -> Option<usize> {
     lines.iter().enumerate().skip(from).find_map(|(i, line)| {
         let col = line.find(first)?;
         let after = &line[col + first.len()..];
@@ -315,6 +319,18 @@ pub fn checksum_template(pcal: &str, tla: &str) -> String {
 pub struct ChecksumMatch {
     pub pcal: Option<Range<usize>>,
     pub tla: Option<Range<usize>>,
+}
+
+impl ChecksumMatch {
+    /// The `chksum(pcal)` hex digest in `line`, or `None` when written `\in STRING`
+    pub fn pcal_in<'a>(&self, line: &'a str) -> Option<&'a str> {
+        self.pcal.as_ref().map(|r| &line[r.clone()])
+    }
+
+    /// The `chksum(tla)` hex digest in `line`, or `None` when written `\in STRING`
+    pub fn tla_in<'a>(&self, line: &'a str) -> Option<&'a str> {
+        self.tla.as_ref().map(|r| &line[r.clone()])
+    }
 }
 
 /// `Validator.CHECKSUM_PATTERN.matcher(line).find()`, written out by hand:
@@ -467,22 +483,25 @@ mod tests {
         let line =
             r#"\* BEGIN TRANSLATION (chksum(pcal) = "1dcb31ed" /\ chksum(tla) = "734d137a")"#;
         let m = match_checksum_line(line).unwrap();
-        assert_eq!(&line[m.pcal.clone().unwrap()], "1dcb31ed");
-        assert_eq!(&line[m.tla.clone().unwrap()], "734d137a");
+        assert_eq!(m.pcal_in(line), Some("1dcb31ed"));
+        assert_eq!(m.tla_in(line), Some("734d137a"));
 
         let ignore = r#"\* BEGIN TRANSLATION (chksum(pcal) \in STRING /\ chksum(tla) \in STRING)"#;
+        let m_ignore = match_checksum_line(ignore).unwrap();
         assert_eq!(
-            match_checksum_line(ignore),
-            Some(ChecksumMatch {
+            m_ignore,
+            ChecksumMatch {
                 pcal: None,
                 tla: None
-            })
+            }
         );
+        assert_eq!(m_ignore.pcal_in(ignore), None);
+        assert_eq!(m_ignore.tla_in(ignore), None);
 
         let spelled = r#"\* BEGIN TRANSLATION ( CheckSum(PlusCal)= "" /\ checksum(TLA+) ="ab" )"#;
         let m = match_checksum_line(spelled).unwrap();
-        assert_eq!(&spelled[m.pcal.unwrap()], "");
-        assert_eq!(&spelled[m.tla.unwrap()], "ab");
+        assert_eq!(m.pcal_in(spelled), Some(""));
+        assert_eq!(m.tla_in(spelled), Some("ab"));
 
         assert_eq!(match_checksum_line(r"\* BEGIN TRANSLATION"), None);
         assert_eq!(
