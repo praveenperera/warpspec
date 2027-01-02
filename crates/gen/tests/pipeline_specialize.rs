@@ -18,8 +18,8 @@ use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
-    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
-    VarRepr, Width,
+    DeclineRule, EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort,
+    StateSchema, VarRepr, Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -3033,6 +3033,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     let program = |body: Vec<Stmt>, temps: Vec<Sort>, last: Action| CoreProgram {
         vars: 1,
         init: keep(one.clone()),
+        initial: Err(DeclineRule::MissingInit.into_reason()),
         next: vec![Slot {
             tlc_action_id: 0,
             split: 0,
@@ -3439,7 +3440,6 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             def: Def::ReadRegister {
                 key: register(),
                 site: state,
-                unset: None,
             },
         }]),
         None

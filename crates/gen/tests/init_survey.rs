@@ -23,13 +23,15 @@ fn survey(spec: &Path, cfg: &Path) -> String {
         cfg,
         RunConfig::recorded(Options::default(), Limits::default()),
         |outcome| match outcome {
-            StartupOutcome::Ready(ready) => Some(ready.snapshot().map(|s| s.clone())),
-            StartupOutcome::Settled(_) => None,
+            StartupOutcome::Ready(ready) => Ok(Some(
+                ready.snapshot().cloned().map_err(|e| format!("{e:?}")),
+            )),
+            StartupOutcome::Settled(_) => Ok(None),
         },
     );
     let snapshot = match started {
         Ok(Some(Ok(s))) => s,
-        Ok(Some(Err(e))) => return format!("SNAPSHOT\t{e:?}"),
+        Ok(Some(Err(e))) => return format!("SNAPSHOT\t{e}"),
         Ok(None) => return "SETTLED".into(),
         Err(e) => return format!("STARTUP\t{e:?}"),
     };
@@ -39,11 +41,11 @@ fn survey(spec: &Path, cfg: &Path) -> String {
         Err(e) => return format!("INPUT\t{e:?}"),
     };
     let t = Instant::now();
-    let core = analyze(&input, CompileOptions::default())
-        .and_then(infer_schema)
-        .and_then(specialize)
-        .and_then(verify_core);
-    let core = match core {
+    let front_end = || -> Result<_, Box<dyn std::error::Error>> {
+        let layout = infer_schema(analyze(&input, CompileOptions::default())?)?;
+        Ok(verify_core(specialize(layout)?)?)
+    };
+    let core = match front_end() {
         Ok(c) => c,
         Err(e) => return format!("DECLINED\t{e:?}"),
     };

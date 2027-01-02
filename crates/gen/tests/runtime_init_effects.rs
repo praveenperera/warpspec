@@ -35,15 +35,15 @@ fn world<T>(f: impl FnOnce(&mut World) -> T) -> T {
 extern "C" fn level() -> i64 {
     unreachable!("no case reads the level")
 }
-extern "C" fn reg_has(fx: u64, i: i64) -> bool {
+extern "C" fn reg_has(fx: u64, _at: u64, i: i64) -> bool {
     assert_eq!(fx, 0);
     world(|w| w.registers.contains_key(&i))
 }
-extern "C" fn reg_get(fx: u64, i: i64) -> i64 {
+extern "C" fn reg_get(fx: u64, _at: u64, i: i64) -> i64 {
     assert_eq!(fx, 0);
     world(|w| w.registers[&i])
 }
-extern "C" fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
+extern "C" fn reg_set(on: bool, fx: u64, _at: u64, i: i64, v: i64) -> u64 {
     assert_eq!((on, fx), (true, 0));
     world(|w| {
         w.registers.insert(i, v);
@@ -51,7 +51,7 @@ extern "C" fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
     });
     0
 }
-extern "C" fn pr_begin(on: bool, fx: u64) -> u64 {
+extern "C" fn pr_begin(on: bool, fx: u64, _at: u64) -> u64 {
     assert_eq!((on, fx), (true, 0));
     0
 }

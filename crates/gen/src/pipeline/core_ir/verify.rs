@@ -1462,6 +1462,7 @@ fn runtime_sort(temp: TempId, declared: &Sort, used: Sort) -> Result<(), CoreVer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::DeclineRule;
     use crate::pipeline::core_ir::{
         AtomEval, Bound, Effect, LiveProgram, LoopPlan, Loops, Seek, StateAtom, StepAtom,
         WitnessPlan,
@@ -1478,6 +1479,7 @@ mod tests {
         let program = |value| CoreProgram {
             vars: 1,
             init: Action::Disabled,
+            initial: Err(DeclineRule::MissingInit.into_reason()),
             next: vec![Slot {
                 tlc_action_id: 0,
                 split: 0,
@@ -1538,6 +1540,7 @@ mod tests {
         let program = |view, live| CoreProgram {
             vars: 1,
             init: Action::Disabled,
+            initial: Err(DeclineRule::MissingInit.into_reason()),
             next: vec![],
             invariants: vec![],
             view,
@@ -1597,6 +1600,7 @@ mod tests {
         let program = |plan| CoreProgram {
             vars: 1,
             init: Action::Disabled,
+            initial: Err(DeclineRule::MissingInit.into_reason()),
             next: vec![],
             invariants: vec![],
             view: Some(Block {
