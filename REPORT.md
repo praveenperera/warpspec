@@ -3,7 +3,13 @@ Mode: 1 auto
 
 GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 
-**Ready to merge early.** Since `9994c7a` only test expectations changed, in `cdad665`, `7c4b435` and `2f5163a`; no product code. The `warpspec-gen` suite is through for `1ff8fd8` and for the tree just before the last refactor of `9994c7a`. The audit modules, the root suites and the crate suites are running on `9994c7a`.
+**Please read before you release: `95f4d04f6` has one lost answer on `auto` and tests that fail.** I had not named it READY. Both were found today, after READY `2f5163a`, and both are in `9994c7a` and `2f5163a` too. No model gives a wrong answer that the base gives right.
+
+1. **Lost answer: `Len` of a set TLC cannot write into its message.** For `Next == x' = Len(SUBSET {1, TRUE})` TLC exits 75 (1 generated, 1 distinct). The base answers so on `auto`. This branch claims TLC's *not a sequence* error (exit 255) in compiled code without asking whether TLC can first write the set. The check of compiled evidence catches the false claim, so the run stops with reason `fault` ("compiled evidence differs from the started interpreter") and gives no wrong answer. Forced `jit` stops there on any such set, where the base stopped too, with a proper refusal. On `auto` it depends on which engine is ready first: of 26 such formulas one stopped. It came with `319925f`. None of the random or earlier models has this form, so the sweeps did not show it; the audit tests `evaluation_order::{printed_sets::nested, printed_sets::runtime, sequence_arguments::unlisted}` do, and I had not run that module.
+2. **Older, in the base as well: `Len({V, 1})`** with a model value `V` exits 75 on `auto` and `interp`, where TLC and v0.4.0 exit 255. `check_diagnostic` takes every unsorted literal for one that fails to sort.
+3. **Audit tests with outdated expectations.** They ask for a stop where a forced backend now gives an answer. The list is under *Audit modules on `95f4d04f6`*.
+
+A fix for 1 and 2 is at the end of this section as a patch. It is **not on the code branch**, as you asked for no new work there. It builds, and on the 67 `Len` formulas I compared with TLC an earlier state of it had no wrong answer; no test suite has run on it. Your call whether to take it.
 
 **Commit author.** `0f473d3`, `f63a16a` and `9994c7a` carry the container's default git identity, as I had not set the author. Root took the same tree with the right author, so the branch stays as it is. Commits since then have the right author.
 
@@ -22,6 +28,10 @@ GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 - `cdad665` Expect no trace where TLC prints none: in the new test `a_selected_function_over_no_set_fails_where_tlc_converts_it` of `9994c7a`, the case `DroppedEntry` asked for a trace that TLC does not print, so **the test failed on `9994c7a`**. TLC and every engine agree on exit 75, counts (1, 1, 1) and no trace; the test now says so and passes. Take this commit with `9994c7a`.
 - `7c4b435` Expect TLC's violation in an initial state: `domain_forms::a_function_keeps_the_form_of_the_domain_it_was_built_on` expected forced `jit` to stop on `DomainFalsePass`. Since `f5962366` the interpreter then checks the initial states and gives TLC's answer, exit 12. The test **failed on `9994c7a`**, and by that reasoning on every commit since; it now asks for that answer. Its two models whose initial states pass still have to stop.
 - `2f5163a` Expect TLC's error in an initial state: the same cause in `tlc_eval::a_function_over_sets_it_lists_fails_where_an_entry_fails`, which **failed on `9994c7a`**. For `DOMAIN [z \in TLCEval(SUBSET {x}) |-> 1 \div Cardinality(z)] # {}` as an invariant it expected forced `jit` to stop; the base does, this branch gives TLC's exit 75, counts (1, 1, 1) and trace. The test now asks for that and passes. The guard form still stops on `jit`, as on the base, and the test still checks it. 71 more audit modules and root suites that can expect such a stop are queued, to find any other.
+
+- `95f4d04` Share the rule for a failing initial state: the shared checks of the audit ask for TLC's whole answer where an initial state fails and a forced backend declines, and for a stop elsewhere. It corrects ten `value_order` tests, of which eight pass so far and two still fail on a further expectation.
+
+**The 83 models** are in `lost83/` on this branch, with TLC's exit code, generated and distinct states in `lost83/tlc.tsv`. Each was called `Fuzz`; only the module name changed, so that it matches the file. The numbers are from my earlier TLC runs (`-workers 1`), not new ones.
 
 **Checks that ran**
 
@@ -68,6 +78,181 @@ v0.4.0's *same* includes the answers with TLC's exit code but without counts or 
 Only the base answers `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` and 15 formulas of Appendix B. No random model has any of these forms.
 
 **For whoever merges**: `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. `finite_lazy` takes one more argument, the `IsFiniteSet` expression. The one edit in `specialize/builtin.rs` since `d9eaee6d` is that call; `builtin/fold.rs` is unchanged since then. The base is not merged here.
+
+**Patch for `Len`, not applied**
+
+```diff
+diff --git a/crates/gen/src/pipeline/specialize/builtin.rs b/crates/gen/src/pipeline/specialize/builtin.rs
+index 642d01e..6c94772 100644
+--- a/crates/gen/src/pipeline/specialize/builtin.rs
++++ b/crates/gen/src/pipeline/specialize/builtin.rs
+@@ -224,12 +224,17 @@ impl<'a> Spec<'a> {
+         }
+         if is_always_set(inner) {
+             self.value_by(inner, env, st, Demand::Evaluated)?;
++            self.write_set(inner, env, st)?;
+             return self.fail(
+                 FaultCause::ModuleError,
+                 "Attempted to apply Len to a non-sequence".into(),
+                 id,
+             );
+         }
++        if self.may_keep_unlisted(operand, env, st)? {
++            self.value_by(operand, env, st, Demand::Evaluated)?;
++            return unsupported("Len of a lazy set that TLC may fail to list");
++        }
+         let v = self.value_by(operand, env, st, Demand::Normalized)?;
+         if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
+         {
+diff --git a/crates/gen/src/pipeline/specialize/sets/walk.rs b/crates/gen/src/pipeline/specialize/sets/walk.rs
+index 22ff0b0..5eab5d8 100644
+--- a/crates/gen/src/pipeline/specialize/sets/walk.rs
++++ b/crates/gen/src/pipeline/specialize/sets/walk.rs
+@@ -7,7 +7,8 @@ use warpspec_value::canon::{self, CanonValue, CheckError, ops};
+ 
+ use super::super::entries::CardinalityCharge;
+ use super::super::env::Env;
+-use super::super::{Fails, Halt, MAX_UNROLL, R, Spec, St, Trial, members, sorts};
++use super::super::value::Demand;
++use super::super::{Fails, Halt, MAX_UNROLL, R, Spec, St, Trial, members, sorts, unsupported};
+ use crate::pipeline::core_ir::{CoreVal, FaultSite, SiteCause, stmts_need_runtime};
+ 
+ /// What one member's test does on every path
+@@ -487,6 +488,109 @@ impl<'a> Spec<'a> {
+         Ok(Some(set.members))
+     }
+ 
++    /// Raises what TLC does as it writes `set`, which is no sequence, into an error, and
++    /// declines where the syntax does not tell. TLC lists the set. Where it cannot list a set
++    /// operation it keeps lazily, it writes the operands instead
++    pub(in crate::pipeline::specialize) fn write_set(
++        &mut self,
++        set: &'a Expr,
++        env: &Env<'a>,
++        st: &St,
++    ) -> R<()> {
++        let written = match &set.kind {
++            ExprKind::Label(inner) => return self.write_set(inner, env, st),
++            // TLC has nothing else to write, so what listing these raises stands
++            ExprKind::Builtin(BuiltinId::BigUnion, _) | ExprKind::SetMap(..) => true,
++            ExprKind::SetEnum(xs) => {
++                let mut written = true;
++                for x in xs {
++                    written = written && self.surely_listed(x, env, st)?;
++                }
++                written
++            }
++            _ if self.surely_written(set, env, st)? => return Ok(()),
++            _ => false,
++        };
++        if !written {
++            return unsupported("a set that TLC may fail to write into an error");
++        }
++        self.value_by(set, env, st, Demand::Normalized).map(drop)
++    }
++
++    /// Whether TLC surely writes `set` into an error
++    fn surely_written(&mut self, set: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
++        let operands: Vec<&'a Expr> = match &set.kind {
++            ExprKind::Label(inner) => vec![inner],
++            ExprKind::Builtin(
++                BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings | BuiltinId::Boolean,
++                _,
++            ) => return Ok(true),
++            ExprKind::Builtin(
++                BuiltinId::Union
++                | BuiltinId::Intersect
++                | BuiltinId::SetMinus
++                | BuiltinId::Subset
++                | BuiltinId::Seq,
++                args,
++            ) => args.iter().collect(),
++            ExprKind::Product(sets) => sets.iter().collect(),
++            ExprKind::RecordSet(fields) => fields.iter().map(|(_, s)| s).collect(),
++            ExprKind::FuncSet(from, to) => vec![from, to],
++            _ => return self.surely_listed(set, env, st),
++        };
++        for operand in operands {
++            if !self.surely_written(operand, env, st)? {
++                return Ok(false);
++            }
++        }
++        Ok(true)
++    }
++
++    /// Whether a value of `e` may be a set TLC keeps lazily and cannot surely list
++    pub(in crate::pipeline::specialize) fn may_keep_unlisted(
++        &mut self,
++        e: &'a Expr,
++        env: &Env<'a>,
++        st: &St,
++    ) -> R<bool> {
++        let arms: Vec<&'a Expr> = match &e.kind {
++            ExprKind::Label(inner) => vec![inner],
++            ExprKind::If(_, then, other) => vec![then, other],
++            ExprKind::Case(arms, other) => {
++                (arms.iter().map(|(_, arm)| arm).chain(other.as_deref())).collect()
++            }
++            _ => {
++                let lazy = self.form(st, e, env).reduces() == Some(false);
++                return Ok(lazy && !self.surely_listed(e, env, st)?);
++            }
++        };
++        for arm in arms {
++            if self.may_keep_unlisted(arm, env, st)? {
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
++
++    /// Whether listing `set` can neither fail nor stop the run where evaluating it does not
++    fn surely_listed(&mut self, set: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
++        let mut stops = |demand| {
++            self.probe(|s| {
++                let first = s.b.sites().len();
++                let r = s.value_by(set, env, st, demand);
++                let runs = !stmts_need_runtime(s.b.top_stmts());
++                Ok(Trial::Proof(match r {
++                    Ok(_) if runs => Some(s.b.sites().len() - first),
++                    Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => None,
++                    Err(h @ Halt::Halted(_)) => return Err(h),
++                }))
++            })
++        };
++        // listing makes every check that evaluating does, so as many are the same ones
++        let listed = stops(Demand::Normalized)?;
++        Ok(listed.is_some() && listed == stops(Demand::Evaluated)?)
++    }
++
+     /// What `test` does by itself, its code thrown away
+     fn tested_alone(&mut self, test: impl FnOnce(&mut Self) -> R<CoreVal>) -> R<Tested> {
+         self.probe(|s| {
+diff --git a/crates/tlc-value/src/val/report.rs b/crates/tlc-value/src/val/report.rs
+index db9c7bc..a2ac385 100644
+--- a/crates/tlc-value/src/val/report.rs
++++ b/crates/tlc-value/src/val/report.rs
+@@ -113,9 +113,16 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
+             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
+             Lazy::Filter(_) => Err(opaque()),
+             Lazy::FailedFilter(_, _, err) => Err(err.error().to_fault()),
+-            Lazy::Unreduced(_, _, Origin::Enum) => Err(Fault::eval(format!(
+-                "Failed to compare members when printing {v}"
+-            ))),
++            // TLC sorts the literal first, which fails only where two members do not compare
++            Lazy::Unreduced(xs, _, Origin::Enum) => {
++                match l.normalize_literal(xs, Budget::DIAGNOSTIC.pure_check()) {
++                    Ok(sorted) => sorted.iter().try_for_each(check_diagnostic),
++                    Err(Fault::Eval(_)) => Err(Fault::eval(format!(
++                        "Failed to compare members when printing {v}"
++                    ))),
++                    Err(fault) => Err(fault),
++                }
++            }
+             Lazy::Union(_) | Lazy::Unreduced(_, _, Origin::Filter(..)) => {
+                 if v.has_opaque_lazy() {
+                     return Err(opaque());
+```
 
 Everything below is the earlier session's report, not yet checked again.
 
