@@ -1,0 +1,586 @@
+//! An ENABLED, WF or SF stated in a module that a parameterized INSTANCE copies, as in
+//! `P(k) == INSTANCE D WITH c <- k, d <- k`, primes D's own `c` and `d` as it does through an
+//! instance with no parameters: apart from each other, from the argument and from what the
+//! argument reads. WarpSpec primed the argument itself, so `P(x)!CanGo` for
+//! `CanGo == ENABLED (c' = 1 /\ d' = 2)` was false and passed a violated invariant.
+//!
+//! TLC evaluates an operator argument, and a LET operator with parameters, where it is used.
+//! One written outside an ENABLED and used inside it is primed apart there too, while a value
+//! argument and a LET definition without parameters keep the context they were written in.
+//!
+//! Each case runs on the interpreter, a cold default check, the JIT and the rustc runner, and
+//! on the compiled ones under `--compact` and `--spill`, with TLC's exit code, counts and trace
+//! (TLC 2026.11.28), except where a case says TLC is wrong
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::harness::{AUTO_COLD, counts};
+use crate::support::{check, modes, write_spec};
+
+const ALL: &[&str] = &["interp", AUTO_COLD, "jit", "rustc"];
+/// Without the rustc runner, which compiles the JIT's program again for each storage mode
+const JIT: &[&str] = &["interp", AUTO_COLD, "jit"];
+/// The engines that evaluate an ENABLED in a CONSTRAINT or Init, inside a composition under
+/// another ENABLED, or under a prime. A compiled engine stops there
+const INTERPRETED: &[&str] = &["interp", AUTO_COLD];
+
+/// What a check must answer
+#[derive(Clone, Copy, Debug)]
+enum Want {
+    /// Exit 0 with distinct and generated states and the depth
+    Passes(u64, u64, u64),
+    /// Exit 12 for the invariant, in the state `x` holds this value in, the last of the trace
+    /// that counts up to it from 0
+    Breaks(&'static str, i64),
+    /// Exit 13 for the temporal PROPERTY, and without liveness exit 0 with distinct and
+    /// generated states
+    Live(&'static str, u64, u64),
+}
+
+/// Writes module M, whose body is `main`, and its `cfg` beside the modules `others`
+fn spec(dir: &Path, main: &str, cfg: &str, others: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    for (name, body) in others {
+        let text = format!("---- MODULE {name} ----\nEXTENDS Naturals\n{body}\n====\n");
+        std::fs::write(dir.join(format!("{name}.tla")), text).expect("write a module");
+    }
+    let text = format!("---- MODULE M ----\nEXTENDS Naturals\n{main}\n====\n");
+    write_spec(dir, "M", &text, cfg)
+}
+
+/// Checks module M, whose body is `main`, with `cfg` beside the modules `others`, on each of
+/// `backends` and in every storage mode it has
+fn assert_answer(
+    what: &str,
+    main: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    backends: &[&str],
+    want: Want,
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = spec(dir.path(), main, cfg, others);
+    for &backend in backends {
+        let runs = match backend {
+            "jit" | "rustc" => modes(dir.path(), backend).to_vec(),
+            // tier 0 runs no compact or spilled search
+            _ => vec![Vec::new()],
+        };
+        for extra in runs {
+            let skipped = extra.iter().any(|a| a == "--skip-liveness");
+            let (code, v) = check(&tla, &cfg, backend, &extra);
+            let at = format!("{what} on {backend} {extra:?}: {v}");
+            match want {
+                Want::Passes(distinct, generated, depth) => {
+                    assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
+                    assert_eq!(counts(&v), (distinct, generated, depth), "{at}");
+                }
+                Want::Breaks(invariant, last) => {
+                    assert_eq!(code, Some(12), "{at}");
+                    assert_eq!(v["violation"]["property"], invariant, "{at}");
+                    let counting: Vec<Value> = (0..=last).map(|n| n.to_string().into()).collect();
+                    let trace = v["trace"].as_array().expect("a trace");
+                    let held: Vec<Value> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
+                    assert_eq!(held, counting, "{at}");
+                }
+                Want::Live(_, distinct, generated) if skipped => {
+                    assert_eq!(code, Some(0), "{at}");
+                    let (d, g, _) = counts(&v);
+                    assert_eq!((d, g), (distinct, generated), "{at}");
+                }
+                Want::Live(property, ..) => {
+                    assert_eq!(code, Some(13), "{at}");
+                    assert_eq!(v["violation"]["property"], property, "{at}");
+                }
+            }
+        }
+    }
+}
+
+const STEPS: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+/// `x` counts from 0 to 2
+const COUNT: &str = "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n";
+
+/// A module with an ENABLED over its own variables of each form
+const D: &str = r"VARIABLES c, d
+vars == <<c, d>>
+Step == c' = 1 /\ d' = 2
+CanGo == ENABLED Step
+Low == ENABLED (c' = c /\ d' = c + 1 /\ c < 2)
+Weak == WF_c(Step)
+Strong == SF_vars(Step)
+Square == ENABLED [Step]_c
+Angle == ENABLED <<c' = c + 1 /\ d' = c>>_vars
+Keep == ENABLED (UNCHANGED vars /\ d' = d)
+Change == ENABLED (UNCHANGED c /\ d' = d + 1)
+Again == ENABLED (c' = 1 /\ ENABLED (c' = 2 /\ d' = 3) /\ d' = 2)
+Bound == ENABLED (\E i \in 0..1 : c' = i /\ d' = i + 1)
+Both(v, w) == ENABLED (v' = 1 /\ w' = 2)
+Own == Both(c, d)
+Clash == ENABLED (c' = 1 /\ c' = 2)";
+
+/// TLC: `c'` and `d'` are two variables in D's ENABLED, whatever `P` substitutes for them (exit 13
+/// for the fairness, 12 for the negated invariant and 0 for the rest). WarpSpec primed the
+/// argument, which made every one of these ENABLEDs false
+#[test]
+fn a_parameter_primes_apart_as_a_plain_instance_does() {
+    let d = "VARIABLES c, d
+Step == c' = 1 /\\ d' = 2
+CanGo == ENABLED Step
+Fair == WF_c(Step)";
+    let count = "Next == x < 2 /\\ x' = x + 1";
+    let (one, all) = (Want::Passes(1, 2, 1), Want::Passes(3, 3, 3));
+    for (with, next, check, want) in [
+        ("c <- k, d <- k", count, "PROPERTY L", Want::Live("L", 3, 3)),
+        (
+            "c <- k, d <- k",
+            "Next == P(x)!CanGo /\\ x < 2 /\\ x' = x + 1",
+            "",
+            all,
+        ),
+        (
+            "c <- k, d <- k",
+            "Next == UNCHANGED x",
+            "INVARIANT Inv",
+            one,
+        ),
+        (
+            "c <- k, d <- x",
+            "Next == UNCHANGED x",
+            "INVARIANT Const",
+            one,
+        ),
+        (
+            "c <- k, d <- x",
+            "Next == UNCHANGED x",
+            "INVARIANT Neg",
+            Want::Breaks("Neg", 0),
+        ),
+        (
+            "c <- k + 1, d <- k",
+            "Next == UNCHANGED x",
+            "INVARIANT Inv",
+            one,
+        ),
+    ] {
+        let main = format!(
+            "VARIABLE x\nP(k) == INSTANCE D WITH {with}\nInit == x = 0\n{next}
+L == P(x)!Fair\nInv == P(x)!CanGo\nConst == P(5)!CanGo\nNeg == ~P(5)!CanGo"
+        );
+        let cfg = format!("{STEPS}{check}\n");
+        let what = format!("{with} with {next} and {check}");
+        assert_answer(&what, &main, &cfg, &[("D", d)], JIT, want);
+    }
+}
+
+/// TLC: through each parameterized form D's `c` and `d` are its own, so every ENABLED over them
+/// but `Clash` holds on all three states and `Low` tells the arguments apart; an ENABLED stated
+/// outside D primes the argument, and is false
+#[test]
+fn every_form_of_enabled_primes_apart_from_the_argument() {
+    let instances = [
+        // both the argument, a constant, an expression, two parameters, an operator parameter,
+        // parameters named like the variables and a definition substituted implicitly
+        ("A(k) == INSTANCE D WITH c <- k, d <- k", "A(x)"),
+        ("B(k) == INSTANCE D WITH c <- k, d <- x", "B(1)"),
+        ("C(k) == INSTANCE D WITH c <- k + 1, d <- k", "C(x * 2)"),
+        ("E(j, k) == INSTANCE D WITH c <- j, d <- k + j", "E(x, x)"),
+        (
+            "F(Op(_)) == INSTANCE D WITH c <- Op(x), d <- Op(0)",
+            "F(LAMBDA v : v + 1)",
+        ),
+        ("G(c, d) == INSTANCE D", "G(x, x)"),
+        ("d == x + 1\nH(c) == INSTANCE D", "H(x)"),
+    ];
+    let definitions = instances.map(|(instance, _)| instance).join("\n");
+    let holds = instances.map(|(_, p)| {
+        format!(
+            "/\\ {p}!CanGo /\\ {p}!Square /\\ {p}!Angle /\\ {p}!Keep /\\ {p}!Change
+       /\\ {p}!Again /\\ {p}!Bound /\\ ~{p}!Clash"
+        )
+    });
+    let main = format!("{COUNT}{definitions}\nInv == {}", holds.join("\n       "));
+    let cfg = format!("{STEPS}INVARIANT Inv\n");
+    let want = Want::Passes(3, 3, 3);
+    assert_answer("every form", &main, &cfg, &[("D", D)], ALL, want);
+}
+
+const PARAM: &str = "P(k) == INSTANCE D WITH c <- k, d <- k\n";
+
+/// TLC: a value argument keeps the context it was written in, so `Both(c, d)` primes the one `x`
+/// that `c` and `d` stand for there, and is false. One instance applied to different arguments in one formula keeps them apart, an unprimed
+/// `c` under the ENABLED reads the argument, and an ENABLED that Main states primes `x`
+#[test]
+fn each_argument_of_one_instance_is_read_in_its_own_enabled() {
+    let main = format!(
+        "{COUNT}{PARAM}
+Inv == /\\ P(x)!CanGo /\\ P(1)!CanGo /\\ P(0)!Low /\\ ~P(3)!Low
+       /\\ P(x)!Low <=> x < 2
+       /\\ \\A q \\in 0..3 : P(q)!Low <=> q < 2
+       /\\ LET low(z) == P(z)!Low  now == P(x)!Low IN low(0) /\\ ~low(3) /\\ (now <=> x < 2)
+       /\\ P(x)!Both(x, 2) /\\ ~P(x)!Both(x, x) /\\ ~P(x)!Own /\\ ~ENABLED P(x)!Step
+       /\\ ENABLED (P(x)!CanGo /\\ x' = 3)"
+    );
+    let cfg = format!("{STEPS}INVARIANT Inv\n");
+    assert_answer(
+        "several arguments",
+        &main,
+        &cfg,
+        &[("D", D)],
+        ALL,
+        Want::Passes(3, 3, 3),
+    );
+}
+
+/// TLC reports each negated invariant in the first state it is false in, after the steps that
+/// reach it, and counts the steps an ENABLED guards
+#[test]
+fn a_violated_invariant_and_a_guard_read_the_instance_enabled() {
+    for (what, inv, last) in [
+        ("in the initial state", "~P(5)!CanGo", 0),
+        ("after two steps", "x < 2 \\/ ~P(x)!CanGo", 2),
+        ("where the argument ends it", "P(x)!Low", 2),
+    ] {
+        let main = format!("{COUNT}{PARAM}Inv == {inv}");
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        assert_answer(
+            what,
+            &main,
+            &cfg,
+            &[("D", D)],
+            JIT,
+            Want::Breaks("Inv", last),
+        );
+    }
+    let main = format!(
+        "VARIABLE x\n{PARAM}Init == x = 0
+Next == \\/ P(x)!CanGo /\\ x < 2 /\\ x' = x + 1
+        \\/ ~P(x)!CanGo /\\ x' = 10
+        \\/ ~P(x)!Low /\\ x' = 3"
+    );
+    assert_answer(
+        "a guard",
+        &main,
+        STEPS,
+        &[("D", D)],
+        JIT,
+        Want::Passes(4, 5, 4),
+    );
+}
+
+/// TLC: D's fairness implies an ENABLED over its own variables, while no step of `x` is D's step,
+/// so as a PROPERTY it fails by stuttering. As an assumption `SF_vars(Step)`, always enabled,
+/// leaves no behavior, and `WF_c(Step)` those that stop at 1; `[A]_v` and `<<A>>_v` of a step read both states through the argument
+#[test]
+fn fairness_and_actions_read_the_argument_only_in_states() {
+    let others = [("D", D)];
+    for (fair, never) in [
+        // no step changes `c` where the argument is 1, so WF lets the behavior stop there
+        ("Weak", Want::Live("Never", 3, 3)),
+        ("Strong", Want::Passes(3, 3, 3)),
+    ] {
+        let main = format!(
+            "{COUNT}{PARAM}L == P(x)!{fair}
+Spec == Init /\\ [][Next]_x /\\ P(x)!{fair}
+Never == <>(x = 7)"
+        );
+        let cfg = format!("{STEPS}PROPERTY L\n");
+        assert_answer(fair, &main, &cfg, &others, JIT, Want::Live("L", 3, 3));
+        let cfg = "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n";
+        assert_answer(fair, &main, cfg, &others, JIT, never);
+    }
+    let main = format!(
+        "{COUNT}{PARAM}Up == [][P(x)!CanGo /\\ P(x)!Low /\\ x' = x + 1]_x
+Ends == [](P(x)!Low => <>(~P(x)!Low \\/ P(x)!CanGo))"
+    );
+    let cfg = format!("{STEPS}PROPERTY Up Ends\n");
+    assert_answer(
+        "properties",
+        &main,
+        &cfg,
+        &others,
+        JIT,
+        Want::Passes(3, 3, 3),
+    );
+}
+
+const NESTED: &str = r"VARIABLES c, d
+J == INSTANCE E WITH e <- c, f <- c
+Q(j) == INSTANCE E WITH e <- j, f <- c
+R(j) == INSTANCE E WITH e <- j, f <- d
+Deep == J!CanGo /\ Q(c)!CanGo /\ Q(3)!CanGo /\ R(d)!CanGo /\ Q(c)!Of(c)
+One == ENABLED J!Step \/ ENABLED Q(c)!Step
+Two == ENABLED R(c)!Step /\ ENABLED (R(c)!CanGo /\ R(c)!Step)
+Fair == Q(c)!Weak";
+
+/// TLC: an ENABLED primes apart the variables of every instance around the module that states it
+/// and no others, whichever of the nested instances takes the parameter
+#[test]
+fn nested_instances_prime_apart_what_encloses_the_enabled() {
+    let inner = r"VARIABLES e, f
+Step == e' = 1 /\ f' = 2
+CanGo == ENABLED Step
+Of(v) == ENABLED (v' = 1 /\ e' = 2)
+Weak == WF_<<e, f>>(Step)";
+    let others = [("D", NESTED), ("E", inner)];
+    for (what, instance, p) in [
+        ("both parameterized", PARAM, "P(x)"),
+        (
+            "the inner one parameterized",
+            "I == INSTANCE D WITH c <- x, d <- x\n",
+            "I",
+        ),
+    ] {
+        let main = format!(
+            "{COUNT}{instance}Inv == {p}!Deep /\\ ~{p}!One /\\ {p}!Two /\\ {p}!Q(x)!CanGo\nL == {p}!Fair"
+        );
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        assert_answer(what, &main, &cfg, &others, JIT, Want::Passes(3, 3, 3));
+        let cfg = format!("{STEPS}PROPERTY L\n");
+        assert_answer(what, &main, &cfg, &others, JIT, Want::Live("L", 3, 3));
+    }
+}
+
+/// Operators passed into an ENABLED and LET operators applied in one
+const OPERATORS: &str = r"VARIABLES c, d
+One(v) == v' = 1
+SetC(v) == c' = v
+SetD(v) == d' = v
+With(A(_)) == ENABLED (A(c) /\ d' = 2)
+Apart(A(_)) == ENABLED (A(1) /\ c' = 2)
+Pass(B(_)) == Apart(B)
+Wrap(B(_)) == Apart(LAMBDA v : B(v))
+Twice(A(_)) == ENABLED (c' = 1 /\ Apart(A) /\ d' = 2)
+InLet(B(_)) == LET T(v) == B(v) IN ENABLED (T(1) /\ c' = 2)
+LetTakes(B(_)) == LET F(A(_)) == ENABLED (A(1) /\ c' = 2) IN F(B)
+Passed == /\ With(One) /\ With(LAMBDA v : c' = 1)
+          /\ ~Apart(SetC) /\ Apart(SetD) /\ ~Pass(SetC) /\ Pass(SetD)
+          /\ ~Wrap(SetC) /\ Wrap(SetD) /\ ~Twice(SetC) /\ Twice(SetD)
+          /\ ~InLet(SetC) /\ InLet(SetD) /\ ~LetTakes(SetC) /\ LetTakes(SetD)
+Lets == /\ LET S(v, n) == v' = n IN ENABLED (S(c, 1) /\ S(d, 2))
+        /\ LET S(v) == c' = v  T(w) == S(w) IN ~ENABLED (T(1) /\ c' = 2)
+        /\ LET S(v) == c' = v IN ~Apart(S)
+        /\ LET S(v) == c' = v IN ENABLED (S(1) /\ d' = 2)
+        /\ LET S == c' = 1 IN ENABLED (S /\ d' = 2)
+        /\ ENABLED (LET S(n) == c' = n IN S(1) /\ d' = 2)
+Early == LET S == c' = 1 IN ENABLED (S /\ c' = 2)
+Fair(A(_)) == WF_c(A(1))
+FairC == Fair(SetC)
+FairLet == LET F(A(_)) == WF_c(A(1)) IN F(SetC)";
+
+/// TLC: an operator argument is evaluated where the ENABLED uses it, through any number of
+/// operators, LAMBDAs and LETs, and so is a LET operator with parameters; a LET definition
+/// without any keeps its own context, where `c'` is the argument's `x'` (`Early` holds)
+#[test]
+fn operators_an_enabled_uses_are_read_where_it_uses_them() {
+    let others = [("D", OPERATORS)];
+    for (what, instance, p) in [
+        ("parameterized", PARAM, "P(x)"),
+        ("plain", "I == INSTANCE D WITH c <- x, d <- x\n", "I"),
+    ] {
+        let main = format!(
+            "{COUNT}{instance}Mine(v) == v' = 1
+Spec == Init /\\ [][Next]_x /\\ {p}!FairC
+SpecLet == Init /\\ [][Next]_x /\\ {p}!FairLet
+End == <>(x = 2)
+Inv == {p}!Passed /\\ {p}!Early /\\ {p}!With(Mine) /\\ {p}!Apart(Mine)"
+        );
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        assert_answer(what, &main, &cfg, &others, JIT, Want::Passes(3, 3, 3));
+        for spec in ["Spec", "SpecLet"] {
+            let cfg = format!("SPECIFICATION {spec}\nPROPERTY End\nCHECK_DEADLOCK FALSE\n");
+            let on = INTERPRETED;
+            assert_answer(what, &main, &cfg, &others, on, Want::Live("End", 3, 3));
+        }
+        let main = format!("{COUNT}{instance}Inv == {p}!Lets");
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        assert_answer(what, &main, &cfg, &others, JIT, Want::Passes(3, 3, 3));
+    }
+}
+
+/// TLC: the instance's ENABLED holds in Init, in a CONSTRAINT and under a prime, in an action, an
+/// ACTION_CONSTRAINT and `[A]_v`. A CONSTRAINT whose ENABLED hides the action a LET defines is a
+/// state predicate to SANY
+#[test]
+fn constraints_init_and_primes_read_the_instance_enabled() {
+    let hides = format!("{D}\nHides == LET S == c' = 1 IN ENABLED (S /\\ d' = 2)");
+    let others = [("D", hides.as_str())];
+    for (what, body, cfg, want) in [
+        (
+            "Init",
+            "Init == x \\in 0..3 /\\ P(x)!CanGo /\\ P(x)!Low\nNext == x' = x",
+            "INIT Init\nNEXT Next\n",
+            Want::Passes(2, 4, 1),
+        ),
+        (
+            "a constraint",
+            "Init == x = 0\nNext == x < 5 /\\ x' = x + 1\nCon == P(x)!CanGo /\\ P(x)!Low",
+            "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
+            Want::Passes(2, 3, 2),
+        ),
+        (
+            "a constraint over a LET action",
+            "Init == x = 0\nNext == x < 5 /\\ x' = x + 1
+Con == x < 2 /\\ P(x)!Hides /\\ (LET A == x' = 1 IN ENABLED A)",
+            "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
+            Want::Passes(2, 3, 2),
+        ),
+        (
+            "a primed use in an action",
+            "Init == x = 0\nNext == x < 5 /\\ x' = x + 1 /\\ (P(x)!CanGo /\\ P(x)!Low)'",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            Want::Passes(2, 2, 2),
+        ),
+        (
+            "an action constraint",
+            "Init == x = 0\nNext == x < 5 /\\ x' = x + 1\nAct == P(x)!Low'",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT Act\nCHECK_DEADLOCK FALSE\n",
+            Want::Passes(2, 3, 2),
+        ),
+        (
+            "a primed use in a property",
+            "Init == x = 0\nNext == x < 5 /\\ x' = x + 1\nL == [][P(x)!Low => P(x)!Low']_x",
+            "INIT Init\nNEXT Next\nPROPERTY L\nCHECK_DEADLOCK FALSE\n",
+            Want::Live("L", 3, 3),
+        ),
+    ] {
+        let main = format!("VARIABLE x\n{PARAM}{body}");
+        assert_answer(what, &main, cfg, &others, INTERPRETED, want);
+    }
+}
+
+/// TLC: the instance's ENABLED beside and inside `\cdot` reads the state between the two actions.
+/// The interpreter stopped on one in an action composed under another ENABLED, plain or
+/// parameterized, with "ENABLED outside a state"
+#[test]
+fn compositions_read_the_instance_enabled_between_their_actions() {
+    let others = [("D", D)];
+    for (instance, p) in [
+        (PARAM, "P(x)"),
+        ("I == INSTANCE D WITH c <- x, d <- x\n", "I"),
+    ] {
+        let main = format!(
+            "VARIABLE x\n{instance}Init == x = 0
+Next == x < 2 /\\ ((x' = x + 1 /\\ {p}!CanGo) \\cdot ({p}!Low /\\ x' = x + 1))"
+        );
+        assert_answer(
+            "a composed Next",
+            &main,
+            STEPS,
+            &others,
+            INTERPRETED,
+            Want::Passes(2, 3, 2),
+        );
+        let main = format!(
+            "{COUNT}{instance}
+Inv == /\\ ENABLED ((x' = 1 /\\ {p}!CanGo) \\cdot (x' = x + 1 /\\ {p}!Low))
+       /\\ ~ENABLED ((x' = 2) \\cdot (x' = x + 1 /\\ {p}!Low))"
+        );
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        assert_answer(
+            "a composed ENABLED",
+            &main,
+            &cfg,
+            &others,
+            INTERPRETED,
+            Want::Passes(3, 3, 3),
+        );
+    }
+}
+
+/// Between two actions composed under D's ENABLED, one that has assigned D's own `c` leaves the
+/// argument's `x` unassigned. An ENABLED there, which reads an unprimed `c` as the argument, is
+/// refused on every engine, as v0.4.0 refused it, and answered before that assignment
+#[test]
+fn an_enabled_after_an_instance_variable_is_assigned_is_refused() {
+    let composed = r"VARIABLES c, d
+Step == c' = 1 /\ d' = 2
+CanGo == ENABLED Step
+Before == ENABLED ((CanGo /\ c' = 1) \cdot (c' = 1 /\ d' = 1))
+After == ENABLED (Step \cdot (CanGo /\ c' = 2 /\ d' = d))";
+    let main = format!("{COUNT}{PARAM}Before == P(x)!Before\nAfter == P(x)!After");
+    let others = [("D", composed)];
+    let cfg = format!("{STEPS}INVARIANT Before\n");
+    let want = Want::Passes(3, 3, 3);
+    assert_answer("before", &main, &cfg, &others, INTERPRETED, want);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = spec(
+        dir.path(),
+        &main,
+        &format!("{STEPS}INVARIANT After\n"),
+        &others,
+    );
+    for &backend in JIT {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(
+            (code, &v["result"]),
+            (Some(1), &"stopped".into()),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["error"]["kind"], "unsupported", "{backend}: {v}");
+        assert!(
+            v["violation"].is_null() && v["stats"].is_null(),
+            "{backend}: {v}"
+        );
+    }
+}
+
+/// D's `Step \cdot Step` can be taken, by the state `c = 1, d = 2` between the two, and D's
+/// ENABLED primes `c` and `d` apart. TLC looks for the steps of the left action with its search
+/// for successors, which follows the substitution past the ENABLED and primes `x` twice, so it
+/// finds none and reports the invariant violated (exit 12). `docs/tlc-compatibility.md` records
+/// the bug
+#[test]
+fn a_composition_an_instance_states_keeps_its_variables_apart() {
+    let composed = r"VARIABLES c, d
+Step == c' = 1 /\ d' = 2
+Twice == ENABLED (Step \cdot Step)
+Reads == ENABLED (Step \cdot (c' = c + d /\ c' = 3))
+Wrong == ENABLED (Step \cdot (c' = c + d /\ c' = 2))";
+    for (instance, p) in [
+        (PARAM, "P(x)"),
+        ("I == INSTANCE D WITH c <- x, d <- x\n", "I"),
+    ] {
+        let main = format!("{COUNT}{instance}Inv == {p}!Twice /\\ {p}!Reads /\\ ~{p}!Wrong");
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        let others = [("D", composed)];
+        assert_answer(
+            "TLC is wrong",
+            &main,
+            &cfg,
+            &others,
+            INTERPRETED,
+            Want::Passes(3, 3, 3),
+        );
+    }
+}
+
+/// `v' = 1 /\ c' = 2` can be taken where `v` is Main's variable `c` and `c` is D's, which are two
+/// variables. TLC's witness of an ENABLED names its variables by their spelling alone, takes both
+/// for one and reports the invariant violated (exit 12); with Main's `c` renamed it passes.
+/// `docs/tlc-compatibility.md` records the bug
+#[test]
+fn a_variable_passed_in_is_not_the_instance_variable_of_its_name() {
+    let other = "VARIABLES c, d\nOf(v) == ENABLED (v' = 1 /\\ c' = 2 /\\ d' = 3)";
+    for name in ["c", "b"] {
+        for (instance, p) in [
+            ("P(k) == INSTANCE D WITH c <- x, d <- k", "P(x)"),
+            ("I == INSTANCE D WITH c <- x, d <- x", "I"),
+        ] {
+            let main = format!(
+                "VARIABLES x, {name}\n{instance}\nInit == x = 0 /\\ {name} = 0
+Next == x < 2 /\\ x' = x + 1 /\\ UNCHANGED {name}\nInv == {p}!Of({name})"
+            );
+            let cfg = format!("{STEPS}INVARIANT Inv\n");
+            assert_answer(
+                name,
+                &main,
+                &cfg,
+                &[("D", other)],
+                JIT,
+                Want::Passes(3, 3, 3),
+            );
+        }
+    }
+}
