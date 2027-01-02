@@ -32,6 +32,11 @@ const SEEDS: [&str; 16] = [
 
 /// TLC's answers to the case, which `inputs` holds
 pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
+    let oracle = &if inputs.use_proofs() {
+        oracle.clone()
+    } else {
+        oracle.clone().without_library()
+    };
     let run = |search: Search, flags: &[&str]| {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
@@ -163,14 +168,20 @@ impl Warpspec {
             .arg(format!("{}.tla", case.module()?))
             .arg(format!("{}.cfg", case.cfg))
             .args(["--cpu", "--json"]);
-        cmd.args(["--threads", if way == Way::Table { "4" } else { "1" }]);
         let Flags {
             tlc_ints,
             slots,
             int_bits,
             set_cap,
             no_auto_widen,
+            one_worker,
         } = case.flags;
+        let threads = if way == Way::Table && !one_worker {
+            "4"
+        } else {
+            "1"
+        };
+        cmd.args(["--threads", threads]);
         if tlc_ints {
             cmd.arg("--tlc-ints");
         }

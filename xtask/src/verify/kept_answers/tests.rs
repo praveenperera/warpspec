@@ -1220,6 +1220,79 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
 }
 
 #[test]
+fn an_error_on_an_initial_state_is_no_violation_of_what_tlc_names_after_it() {
+    let violated = message(
+        2108,
+        1,
+        "Property P is violated by the initial state:\nx = 1\n",
+    );
+    let asked = "Attempted to access index 3.\nWhile working on the initial state:\nx = 0\n";
+    let quoted = message(
+        1000,
+        1,
+        &message(2179, 0, "The second argument of \\div is 0."),
+    );
+    for (error, trace) in [
+        (message(2102, 1, asked), serde_json::json!([{"x": "0"}])),
+        (quoted, serde_json::json!([])),
+    ] {
+        let output = started() + &error + &violated;
+        let Tlc::Answered(read) = of_tlc(255, &output, Search::Breadth).unwrap() else {
+            panic!("no answer")
+        };
+        let read = serde_json::to_value(read).unwrap();
+        assert_eq!(
+            read["failure"],
+            serde_json::json!({"error": {"invariant": null}})
+        );
+        assert_eq!(read["trace"], trace);
+    }
+}
+
+#[test]
+fn an_alias_is_read_where_it_fails_and_where_it_formats_the_state() {
+    let traced = |state: &str| {
+        let output = started()
+            + &message(2110, 1, "Invariant Inv is violated.")
+            + &message(2217, 4, &format!("1: <Initial predicate>\n{state}\n"));
+        match of_tlc(12, &output, Search::Breadth).unwrap() {
+            Tlc::Answered(answer) => answer,
+            other => panic!("no answer: {other:?}"),
+        }
+    };
+    let failing = traced(
+        r#"/\ E = "@!@!@STARTMSG 2132:0 @!@!@\nIt is FALSE:\n\"x\"\n@!@!@ENDMSG 2132 @!@!@""#,
+    );
+    let plain = traced(r#"/\ E = "It is FALSE:\n\"x\"""#);
+    assert_eq!(failing, plain);
+    let formatted = traced("x=0y=1");
+    assert_eq!(formatted.differences(&plain, Mode::Interp), []);
+    assert_eq!(
+        plain.differences(&formatted, Mode::Interp),
+        [Aspect::Part(Part::Trace)]
+    );
+}
+
+#[test]
+fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invariant() {
+    let with = |exit: i32| {
+        let mut changed = answer();
+        changed["exit"] = exit.into();
+        changed["failure"] = serde_json::json!({"invariant": "Inv"});
+        serde_json::from_value::<Answer>(changed).unwrap()
+    };
+    let tlc = Tlc::Walks(vec![with(0).verdict()]);
+    assert_eq!(
+        tlc.differences(&with(12), Mode::JitContinue),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        tlc.differences(&with(12), Mode::Jit),
+        Some(vec![Aspect::Exit, Aspect::Failure])
+    );
+}
+
+#[test]
 fn a_continued_search_gives_the_failure_it_exits_for() {
     let state = |at: u32, x: u32| message(2217, 4, &format!("{at}: <Next>\nx = {x}"));
     let failed = |code: u32, text: &str, states: String| {

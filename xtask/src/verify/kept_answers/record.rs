@@ -80,7 +80,7 @@ impl fmt::Display for CaseId {
     }
 }
 
-/// WarpSpec options that could change the answer, none of which TLC has
+/// What a case's runs need beside its mode
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct Flags {
@@ -99,6 +99,9 @@ pub(super) struct Flags {
     /// WarpSpec's `--no-auto-widen`: a value past its room stops the check
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_auto_widen: bool,
+    /// The model reads how many workers run, so every mode has one, as TLC does
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_worker: bool,
 }
 
 impl Flags {
@@ -352,6 +355,8 @@ impl Tlc {
             Self::Answered(tlc) => Some(tlc.differences(got, mode)),
             Self::Walks(verdicts) => {
                 let verdict = got.verdict();
+                let verdicts: Vec<_> =
+                    (verdicts.iter().cloned().map(|v| v.in_mode(mode))).collect();
                 Some(if verdicts.contains(&verdict) {
                     Vec::new()
                 } else if verdicts.iter().any(|v| v.exit == verdict.exit) {
@@ -716,8 +721,18 @@ impl Inputs {
 
     /// Whether the model may draw values at random, with an operator of `TLC` or `Randomization`
     pub fn draw_values(&self) -> bool {
-        const DRAWS: &[u8] = b"Random";
-        (self.0.values()).any(|text| text.windows(DRAWS.len()).any(|word| word == DRAWS))
+        self.mention("Random")
+    }
+
+    /// Whether the model loads TLAPS's library, which holds other versions of `Bags` and
+    /// `FiniteSets` than TLC does
+    pub fn use_proofs(&self) -> bool {
+        self.mention("TLAPS")
+    }
+
+    fn mention(&self, word: &str) -> bool {
+        let word = word.as_bytes();
+        (self.0.values()).any(|text| text.windows(word.len()).any(|found| found == word))
     }
 
     /// Writes a private copy, since runs leave files beside the spec

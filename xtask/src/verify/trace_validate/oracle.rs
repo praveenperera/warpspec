@@ -30,6 +30,14 @@ impl Oracle {
         self.jar.parent()
     }
 
+    /// The same TLC, with only the modules its jars hold
+    pub(crate) fn without_library(self) -> Self {
+        Self {
+            library: Vec::new(),
+            ..self
+        }
+    }
+
     pub fn in_tools(tools: &Path, timeout: Duration) -> Result<Self, String> {
         Self::with_cache(
             tools,

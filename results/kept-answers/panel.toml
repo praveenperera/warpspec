@@ -7326,11 +7326,13 @@ cfg = "HiddenWitness"
 id = "IniFalsePass"
 spec = "tests/specs/tlc/IniFalsePass.tla"
 cfg = "IniFalsePass"
+flags = { one_worker = true }
 
 [[case]]
 id = "IniNested"
 spec = "tests/specs/tlc/IniNested.tla"
 cfg = "IniNested"
+flags = { one_worker = true }
 
 [[case]]
 id = "InitBadBox"
@@ -7726,6 +7728,7 @@ cfg = "PossibleConfigDeadlock"
 id = "PossibleConfigWorkers"
 spec = "tests/specs/tlc/PossibleConfig.tla"
 cfg = "PossibleConfigWorkers"
+flags = { one_worker = true }
 
 [[case]]
 id = "PossibleConstant"
@@ -7756,6 +7759,7 @@ cfg = "PossibleCountsStuck"
 id = "PossibleCountsSum"
 spec = "tests/specs/tlc/PossibleCounts.tla"
 cfg = "PossibleCountsSum"
+flags = { one_worker = true }
 
 [[case]]
 id = "PossibleInitCopies"
@@ -7881,6 +7885,7 @@ cfg = "PostConfig"
 id = "PostConfigFields"
 spec = "tests/specs/tlc/Post.tla"
 cfg = "PostConfigFields"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostContinue"
@@ -7926,6 +7931,7 @@ cfg = "PostLiveStats"
 id = "PostMode"
 spec = "tests/specs/tlc/PostMode.tla"
 cfg = "PostMode"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamed"
@@ -7936,21 +7942,25 @@ cfg = "PostNamed"
 id = "PostNamedExec"
 spec = "tests/specs/tlc/PostNamedExec.tla"
 cfg = "PostNamedExec"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedHelper"
 spec = "tests/specs/tlc/PostNamedHelper.tla"
 cfg = "PostNamedHelper"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedPossible"
 spec = "tests/specs/tlc/PostNamed.tla"
 cfg = "PostNamedPossible"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedRead"
 spec = "tests/specs/tlc/PostNamedRead.tla"
 cfg = "PostNamedRead"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedSearch"
@@ -8396,11 +8406,13 @@ cfg = "WidePlane"
 id = "WorkerDefault"
 spec = "tests/specs/tlc/WorkerDefault.tla"
 cfg = "WorkerDefault"
+flags = { one_worker = true }
 
 [[case]]
 id = "WorkerInit"
 spec = "tests/specs/tlc/WorkerInit.tla"
 cfg = "WorkerInit"
+flags = { one_worker = true }
 
 [[case]]
 id = "Wrapper"

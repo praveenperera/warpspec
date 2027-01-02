@@ -118,6 +118,22 @@ pub(super) struct Verdict {
     pub failure: Option<Failure>,
 }
 
+impl Verdict {
+    /// What `warpspec check` documents for this verdict of TLC's. TLC's `-continue` passes over
+    /// violated invariants, and `check --continue` exits 12 for them (`docs/cli.md`)
+    pub fn in_mode(self, mode: Mode) -> Self {
+        let passed_over = mode.way() == Way::Continue
+            && matches!(self.failure, Some(Failure::Invariant(_)))
+            && matches!(self.exit, VerdictExit::PASSED | VerdictExit::POSTCONDITION);
+        let exit = if passed_over {
+            VerdictExit::INVARIANT
+        } else {
+            self.exit
+        };
+        Self { exit, ..self }
+    }
+}
+
 /// Something two answers can differ in
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Aspect {
@@ -259,12 +275,12 @@ impl Answer {
         };
         let same = |same: bool, aspect| (!same).then_some(aspect);
         [
-            same(self.exit_in(mode) == got.exit, Aspect::Exit),
+            same(self.verdict().in_mode(mode).exit == got.exit, Aspect::Exit),
             self.failure_difference(got),
             same(states, Aspect::Part(Part::Counts)),
             same(depth, Aspect::Part(Part::Depth)),
             same(
-                self.trace == got.trace && self.back_to == got.back_to,
+                self.shows_trace(&got.trace) && self.back_to == got.back_to,
                 Aspect::Part(Part::Trace),
             ),
             self.print_difference(got, resumed),
@@ -275,17 +291,11 @@ impl Answer {
         .collect()
     }
 
-    /// The exit code `warpspec check` documents for this answer of TLC's. TLC's `-continue` passes
-    /// over violated invariants, and `check --continue` exits 12 for them (`docs/cli.md`)
-    fn exit_in(&self, mode: Mode) -> VerdictExit {
-        let passed_over = mode.way() == Way::Continue
-            && matches!(self.failure, Some(Failure::Invariant(_)))
-            && matches!(self.exit, VerdictExit::PASSED | VerdictExit::POSTCONDITION);
-        if passed_over {
-            VerdictExit::INVARIANT
-        } else {
-            self.exit
-        }
+    /// Whether `got` is this trace. An `ALIAS` with a `_format` prints a state as text without its
+    /// variables, which a report still names
+    fn shows_trace(&self, got: &[State]) -> bool {
+        self.trace.len() == got.len()
+            && (self.trace.iter().zip(got)).all(|(want, got)| want.is_empty() || want == got)
     }
 
     fn failure_difference(&self, got: &Self) -> Option<Aspect> {
@@ -366,7 +376,8 @@ const STUTTERING: &str = "2218";
 const BACK_TO_STATE: &str = "2122";
 const TOTALS: &str = "2199";
 const DEPTH: &str = "2194";
-const UNEXPECTED_EXCEPTION: &str = "1000";
+/// How TLC reports an exception it has no message for
+const THREW: &str = "TLC threw an unexpected exception.";
 const STACK_OVERFLOW: &str = "1005";
 /// What TLC says of a search that does not take the model's properties
 const UNSUPPORTED: &str = " mode does not support ";
@@ -385,6 +396,11 @@ const MODEL_EXCEPTIONS: [&str; 3] = [
 static EXCEPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^The exception was an? (\S+)").expect("static regex"));
 
+/// `-tool` framing around an error message that a printed value quotes, as `_ALIASEvalError` does
+static QUOTED_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"@!@!@STARTMSG \d+:\d+ @!@!@\\n|\\n@!@!@ENDMSG \d+ @!@!@").expect("static regex")
+});
+
 /// Reads TLC's answer to `search` from a run
 pub(super) fn of_tool_run(run: ToolRun, search: Search) -> Result<Tlc> {
     match run {
@@ -396,7 +412,7 @@ pub(super) fn of_tool_run(run: ToolRun, search: Search) -> Result<Tlc> {
 
 /// Reads TLC's answer to `search` from its exit code and `-tool` output
 pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
-    let output = tool_output(stdout)?;
+    let output = tool_output(&QUOTED_FRAME.replace_all(stdout, ""))?;
     let first_error = output.messages.iter().find(|m| m.severity == 1);
     let exit = match VerdictExit::try_from(exit) {
         Ok(exit) if exit != VerdictExit::GENERAL_ERROR => exit,
@@ -418,7 +434,7 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     let (failure, reported) = match search {
         Search::Continue => last_failure(&output.messages, exit),
         Search::Breadth | Search::Deepening | Search::Simulate | Search::Generate => {
-            first_failure(&output.messages)
+            first_failure(&output.messages, exit)
         }
     };
     let error = reported.iter().find(|m| m.severity == 1);
@@ -440,6 +456,7 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
         }
     }
     if trace.is_empty()
+        && !matches!(failure, Some(Failure::Error { .. }))
         && let Some(alone) = reported
             .iter()
             .find(|m| m.severity == 1 && initial_failure(m))
@@ -474,13 +491,16 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     }))
 }
 
-/// The failure a search stopped at, and the messages from it on
-fn first_failure(messages: &[ToolMessage]) -> (Option<Failure>, &[ToolMessage]) {
+/// The failure a search stopped at, and the messages from it on. After an error in the model TLC
+/// still names what the initial state violates, but exits for the error
+fn first_failure(messages: &[ToolMessage], exit: VerdictExit) -> (Option<Failure>, &[ToolMessage]) {
     let Some(at) = messages.iter().position(|m| m.severity == 1) else {
         return (None, &[]);
     };
     let errors = messages.iter().filter(|m| m.severity == 1);
-    let named = errors.into_iter().find_map(|m| named_failure(&m.text));
+    let named = errors
+        .filter_map(|m| named_failure(&m.text))
+        .find(|found| exit != VerdictExit::GENERAL_ERROR || matches!(found, Failure::Error { .. }));
     let failure = named.unwrap_or(Failure::Error { invariant: None });
     (Some(failure), &messages[at..])
 }
@@ -502,7 +522,7 @@ fn last_failure(messages: &[ToolMessage], exit: VerdictExit) -> (Option<Failure>
         };
         ended(&failure).then(|| (Some(failure), &messages[at..]))
     });
-    last.unwrap_or_else(|| first_failure(messages))
+    last.unwrap_or_else(|| first_failure(messages, exit))
 }
 
 /// Whether TLC's general error is one in the model, and no crash of TLC's or refused search
@@ -517,7 +537,7 @@ fn models_error(messages: &[ToolMessage], search: Search) -> bool {
         && search != Search::Continue;
     let crashed = errors().any(|m| {
         m.code == STACK_OVERFLOW
-            || m.code == UNEXPECTED_EXCEPTION
+            || m.text.starts_with(THREW)
                 && !EXCEPTION
                     .captures(&m.text)
                     .is_some_and(|found| MODEL_EXCEPTIONS.contains(&&found[1]))
