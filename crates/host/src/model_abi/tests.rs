@@ -1217,3 +1217,5 @@ unsafe extern "C" fn undefined_batch_event(_: *mut c_void, s: *const u64, out: *
     unsafe { out.write(SuccessorBatch { kept: s, n_kept: 1, events: EVENTS.as_ptr(), n_events: 2 }) };
     0
 }
+
+mod session;
