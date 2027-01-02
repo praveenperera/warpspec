@@ -22,6 +22,7 @@ use super::super::symmetry;
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
 use super::{Ctx, Ending, Lowering, u64v};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
 use crate::pipeline::types::Sort;
@@ -428,7 +429,10 @@ impl<'m> Ctx<'m> {
                 let Some(index) = (u32::try_from(*index).ok())
                     .filter(|i| *i < warpspec_abi::initial::MAX_INITIAL_CONSTRAINTS)
                 else {
-                    return self.l.no("more constraints than a judgment names");
+                    return self.l.no(
+                        DeclineRule::LoweringCapacityLimit,
+                        "more constraints than a judgment names",
+                    );
                 };
                 let mut cx = self.clone();
                 cx.role = Role::InitialConstraint(Some(index));

@@ -404,7 +404,7 @@ impl<'a> Spec<'a> {
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let (id, ctx) = (Some(pred.id()), std::slice::from_ref(member));
         let inner = self.bind_walked(std::slice::from_ref(bind), ctx, width, env, id)?;

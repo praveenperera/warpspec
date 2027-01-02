@@ -15,6 +15,7 @@ use super::super::{
     static_str, unsupported,
 };
 
+use crate::pipeline::DeclineRule;
 use crate::pipeline::admission::Decline;
 use crate::pipeline::core_ir::{
     CoreBinOp, CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Sort, run_register,
