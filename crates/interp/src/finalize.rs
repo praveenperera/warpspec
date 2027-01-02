@@ -1773,7 +1773,7 @@ fn prints_state(verdict: &Verdict) -> bool {
         Verdict::InitTemporalError { reported, .. } => reported.is_some(),
         Verdict::InitError { at, .. } => match at {
             InitStep::Predicate => false,
-            InitStep::Incomplete | InitStep::Unprintable | InitStep::State(_) => true,
+            InitStep::Incomplete | InitStep::Unprintable | InitStep::State(..) => true,
         },
         Verdict::Violated { .. }
         | Verdict::InvariantError { .. }

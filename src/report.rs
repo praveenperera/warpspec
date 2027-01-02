@@ -42,7 +42,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stop};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -226,6 +226,7 @@ pub(crate) struct Output {
     no_trace: bool,
     continued: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     trace_limit: Option<u64>,
+    integers: IntegerPolicy,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -607,6 +608,7 @@ impl Output {
             no_trace: r.effects.no_trace,
             continued: matches!(r.mode, Mode::Continue).then_some(r.options.continue_policy),
             trace_limit: r.features.trace_limit,
+            integers: r.options.integers,
         }
     }
 

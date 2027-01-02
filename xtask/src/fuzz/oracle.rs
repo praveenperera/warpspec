@@ -1376,7 +1376,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     // before a runner exists. Keep the actual backend in the coverage report
     let init_probe = report.result == "error"
         && report.exit_code == 75
-        && error.kind == "init_evaluation"
+        && util::raised_in_init(&error.kind, error.site.as_deref())
         && report.cpu_backend.as_deref() == Some("interp")
         && raw["runner"].is_null()
         && raw["compiled_bfs"].is_null();

@@ -1227,7 +1227,7 @@ impl<'a> Builder<'a> {
                 ..
             } if message.exception().is_some() => replay(),
             Verdict::InitError {
-                at: InitStep::Predicate | InitStep::State(_),
+                at: InitStep::Predicate | InitStep::State(..),
                 ..
             }
             | Verdict::InvariantError {

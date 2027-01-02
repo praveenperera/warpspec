@@ -30,7 +30,7 @@ struct Case {
 struct Error {
     /// The JSON report's `error.kind`
     kind: &'static str,
-    /// What an overflow was computing
+    /// What an overflow was computing, the JSON report's `error.computing`
     computing: Option<&'static str>,
     /// TLC's message, which TLC and `warpspec tlc` print
     message: &'static str,
@@ -242,13 +242,15 @@ fn assert_check(c: &Case, backend: &str, extra: &[&str]) {
         }
     }
     if let Some(e) = &c.error {
-        let kind = match c.cfg {
-            "InitOver" => "init_evaluation",
-            "InvInit" | "PropInit" | "InvLater" | "PropLater" => "evaluation",
-            _ => e.kind,
+        let site = match c.cfg {
+            "InitOver" => "init",
+            "InvInit" | "PropInit" | "InvLater" | "PropLater" => "invariant",
+            _ => "next",
         };
         assert_eq!(v["result"], "error", "{at}");
-        assert_eq!(v["error"]["kind"], kind, "{at}");
+        assert_eq!(v["error"]["kind"], e.kind, "{at}");
+        assert_eq!(v["error"]["site"], site, "{at}");
+        assert_eq!(v["error"]["computing"].as_str(), e.computing, "{at}");
         let message = e
             .computing
             .map(|x| format!("Overflow when computing {x}"))
@@ -506,7 +508,8 @@ Next == UNCHANGED x
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation");
+        assert_eq!(v["error"]["kind"], "int_overflow");
+        assert_eq!(v["error"]["site"], "init");
         assert_eq!(
             v["error"]["message"],
             "Overflow when computing 2147483647+1"

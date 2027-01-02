@@ -4480,7 +4480,7 @@ fn view_error_on_an_initial_state_exits_75() {
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
         assert_eq!(v["result"], "error", "{cfg} {backend}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{cfg} {backend}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{cfg} {backend}");
         assert_eq!(v["error"]["message"], message, "{cfg} {backend}");
         assert_eq!(counts(&v), tlc, "{cfg} {backend}: {v}");
         assert!(
@@ -4821,7 +4821,7 @@ fn view_specs_match_tlc_on_every_backend() {
         // invariant an initial state before the failing view violates comes first. Forced --gpu
         // declines cleanly without a wrong verdict because GPU records omit VIEW fault sites
         for (cfg, code, kind) in [
-            ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+            ("ViewEvalErrorInit", 75, Some("view_evaluation")),
             ("ViewEvalError", 75, Some("next_evaluation")),
             ("ViewEvalErrorInitInv", 12, None),
         ] {
@@ -4874,7 +4874,7 @@ fn view_specs_match_tlc_on_every_backend() {
             assert!(v["stats"].is_null(), "{backend}: {v}");
         } else {
             assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-            assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "view_evaluation", "{backend}: {v}");
             assert_eq!(counts(&v), (41, 42, 1), "{backend}: {v}");
             assert_eq!(v["trace"][0]["tla"]["x"], "41", "{backend}: {v}");
         }
@@ -4883,7 +4883,7 @@ fn view_specs_match_tlc_on_every_backend() {
     // default auto mode falls back cleanly from the GPU and matches TLC on all four VIEW
     // evaluation-error cases
     for (cfg, code, kind) in [
-        ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+        ("ViewEvalErrorInit", 75, Some("view_evaluation")),
         ("ViewEvalError", 75, Some("next_evaluation")),
         ("ViewEvalErrorInitInv", 12, None),
     ] {
@@ -4914,7 +4914,7 @@ fn view_specs_match_tlc_on_every_backend() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(75), "auto ViewInitGrow: {v}");
     assert_eq!(
-        v["error"]["kind"], "init_evaluation",
+        v["error"]["kind"], "view_evaluation",
         "auto ViewInitGrow: {v}"
     );
 }
@@ -11836,7 +11836,7 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{v}");
     }
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives

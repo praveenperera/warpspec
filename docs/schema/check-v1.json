@@ -615,7 +615,7 @@
       "properties": {
         "kind": {
           "enum": [
-            "assumption", "evaluation",
+            "assumption", "evaluation", "view_evaluation",
             "int_overflow", "int_error", "number_too_big",
             "assert", "next_evaluation", "composed_evaluation", "incomplete_successor",
             "init_evaluation", "possible_evaluation", "no_next_action", "action_property_assert",
@@ -623,7 +623,7 @@
             "property_evaluation", "temporal_evaluation", "spec_evaluation",
             "invariant_level", "tautology"
           ],
-          "description": "possible_evaluation is historical and retained for schema v1 compatibility. v0.5.0 does not emit it."
+          "description": "view_evaluation, possible_evaluation and init_evaluation: an error on an initial state, in the VIEW, in a _POSSIBLE predicate, or in Init or a CONSTRAINT. int_overflow and int_error: an error of TLC's 32-bit integers, under `--tlc-ints`"
         },
         "invariant": { "type": ["string", "null"], "description": "evaluation and int errors in an invariant, and invariant_level: the INVARIANT; temporal_evaluation on an initial state: the predicate that raised" },
         "action": { "type": ["string", "null"], "description": "int_overflow and int_error at next, assert, next_evaluation, composed_evaluation and incomplete_successor: the action whose successor failed, when known" },

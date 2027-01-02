@@ -317,7 +317,7 @@ fn closing_stats(
             ..
         } => return None,
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {
@@ -832,7 +832,9 @@ mod tests {
     use serde_json::json;
     use warpspec_abi::check_order::KeepCallStack;
     use warpspec_interp::CheckError;
-    use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt, NextCause, TableauError};
+    use warpspec_interp::{
+        InitStep, InitTotals, InvariantErrorAt, NextCause, StateCheck, TableauError,
+    };
 
     #[test]
     fn trace_and_alias_must_cover_the_same_schedule() {
@@ -1104,7 +1106,7 @@ mod tests {
         for at in [
             InitStep::Incomplete,
             InitStep::Unprintable,
-            InitStep::State(InitTotals::Unknown),
+            InitStep::State(StateCheck::Constraint, InitTotals::Unknown),
         ] {
             assert_eq!(
                 closing_stats(
@@ -1121,7 +1123,7 @@ mod tests {
         let totals = InitTotals::Replayed(5);
         for verdict in [
             Verdict::InitError {
-                at: InitStep::State(totals),
+                at: InitStep::State(StateCheck::Constraint, totals),
                 message: CheckError::Raised(TlcError::Eval("bad".into())),
             },
             Verdict::InvariantError {

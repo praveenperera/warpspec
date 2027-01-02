@@ -298,9 +298,21 @@ pub enum InitStep {
     /// `errState.toString()`, throwing an uncaught `RuntimeException` with exit 255 and no
     /// closing totals
     Unprintable,
-    /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, with TLC's
-    /// totals there
-    State(InitTotals),
+    /// Checking an initial state the predicate gave, with TLC's totals there
+    State(StateCheck, InitTotals),
+}
+
+/// What TLC evaluates on an initial state to decide whether to keep it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateCheck {
+    /// A CONSTRAINT the cfg names
+    Constraint,
+    /// A `_POSSIBLE` predicate
+    Possible,
+    /// The cfg's VIEW
+    View,
+    /// The state's own fingerprint, where the cfg names no VIEW
+    Fingerprint,
 }
 
 /// Where TLC reports a failure during initial state generation

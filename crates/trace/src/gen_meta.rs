@@ -30,11 +30,16 @@ impl IntError {
     const NEG_EXPONENT: &str =
         "The second argument of ^ should be a natural number, but instead it is:";
 
+    /// The operation TLC's message `m` says overflowed, if it reports an overflow
+    pub fn computing(m: &str) -> Option<&str> {
+        let computing = m.strip_prefix(Self::OVERFLOW)?;
+        Some(computing.lines().next().unwrap_or_default().trim())
+    }
+
     /// The error TLC's message `m` reports, as the generator words it (gen/src/stage.rs's
     /// `is_int_error`), if it is one
     pub fn parse(m: &str) -> Option<Self> {
-        if let Some(computing) = m.strip_prefix(Self::OVERFLOW) {
-            let computing = computing.lines().next().unwrap_or_default().trim();
+        if let Some(computing) = Self::computing(m) {
             return Some(Self::Overflow {
                 computing: computing.to_string(),
             });

@@ -15,7 +15,7 @@ mod effects;
 use warpspec_interp::{
     AfterAssigned, Cancel, ConfigError, ConfigFault, InitCount, InitStep, InitTotals,
     IntegerPolicy, InvariantErrorAt, Limits, NextCause, Options, PossibleRegisters, PropertyKind,
-    Pruner, Replay, Report, SpecError, Stop, Verdict, check,
+    Pruner, Replay, Report, SpecError, StateCheck, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -343,7 +343,7 @@ fn an_init_error_says_whether_init_or_a_state_check_raised_it() {
     // `FingerprintException`, which it counts past, every one of the 3 initial states
     assert_eq!(
         at("InitConstraintListed"),
-        InitStep::State(InitTotals::Replayed(3))
+        InitStep::State(StateCheck::Constraint, InitTotals::Replayed(3))
     );
     // `x \div 0` in an initial state's invariant is a standard module's error, which keeps
     // TLC's totals
@@ -1757,7 +1757,7 @@ fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() 
             &r.verdict,
             Verdict::InitError {
                 message,
-                at: InitStep::State(InitTotals::SoFar),
+                at: InitStep::State(StateCheck::Fingerprint, InitTotals::SoFar),
             } if message.contains("too many elements (>11)")
         ),
         "StateProductBound: {:?}",
@@ -1937,7 +1937,7 @@ fn a_non_boolean_constraint_on_an_initial_state_stops_with_totals_so_far() {
         matches!(
             &r.verdict,
             Verdict::InitError {
-                at: InitStep::State(InitTotals::SoFar),
+                at: InitStep::State(StateCheck::Constraint, InitTotals::SoFar),
                 ..
             }
         ),
@@ -2534,7 +2534,7 @@ Next == UNCHANGED x
             &r.verdict,
             Verdict::InitError {
                 message,
-                at: InitStep::State(InitTotals::SoFar),
+                at: InitStep::State(StateCheck::Fingerprint, InitTotals::SoFar),
             } if message.contains("Overflow")
         ),
         "{:?}",
@@ -2559,7 +2559,7 @@ Next == UNCHANGED x
         matches!(
             &r.verdict,
             Verdict::InitError {
-                at: InitStep::State(InitTotals::Replayed(3)),
+                at: InitStep::State(StateCheck::Fingerprint, InitTotals::Replayed(3)),
                 ..
             }
         ),
@@ -2593,7 +2593,7 @@ Next == UNCHANGED x
             matches!(
                 &r.verdict,
                 Verdict::InitError {
-                    at: InitStep::State(InitTotals::SoFar),
+                    at: InitStep::State(StateCheck::Fingerprint, InitTotals::SoFar),
                     ..
                 }
             ),

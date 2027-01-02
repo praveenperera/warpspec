@@ -14,7 +14,7 @@ use super::{SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
 use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init, enumerate_named};
 use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, NextCause, PrintPhase,
-    PropertyKind, Stop, Verdict, mismatch, replay_matches, stop_without_verdict,
+    PropertyKind, StateCheck, Stop, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
@@ -148,7 +148,7 @@ pub(super) fn walk<'a>(
                     SimFail::Constraint(_, f) => (
                         Verdict::InitError {
                             message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
-                            at: InitStep::State(InitTotals::SoFar),
+                            at: InitStep::State(StateCheck::Constraint, InitTotals::SoFar),
                         },
                         render_sim_trace(
                             m,

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use warpspec_sema::hir::{Expr, OpDef};
 use warpspec_sema::startup::ActiveConstraint;
 
+use crate::check::StateCheck;
 use crate::early::{self, Conjunct};
 use crate::eval::Machine;
 
@@ -64,6 +65,14 @@ impl WrittenConstraints {
     /// The state constraint a conjunct of the active set stands for
     pub(crate) fn conjunct(&self, at: usize) -> &Expr {
         &self.state.0[at].expr
+    }
+
+    /// What the state constraint at `at` checks
+    pub(crate) fn checks(&self, at: usize) -> StateCheck {
+        match self.state.0[at].name {
+            Some(_) => StateCheck::Constraint,
+            None => StateCheck::Possible,
+        }
     }
 }
 

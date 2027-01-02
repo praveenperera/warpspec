@@ -315,7 +315,7 @@ pub(super) enum Origin {
     NoStates,
     /// The check itself, on its backend
     Check,
-    /// Init's own evaluation fault (`init_evaluation`) on the interpreter. The compiler
+    /// An evaluation fault in Init or in a check of one of its states, on the interpreter. The compiler
     /// declines a model whose Init fails before the first state, so the interpreter reports
     /// the fault whatever backend was requested (`src/dispatch.rs`)
     InitFault,

@@ -83,7 +83,7 @@ pub use check::{
     InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit,
     NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
     PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace,
-    Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    Replay, Report, SpecError, StateCheck, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -567,7 +567,7 @@ mod tests {
                 matches!(
                     done.report.verdict,
                     Verdict::InitError {
-                        at: InitStep::State(InitTotals::Replayed(3)),
+                        at: InitStep::State(StateCheck::Constraint, InitTotals::Replayed(3)),
                         ..
                     }
                 ),
