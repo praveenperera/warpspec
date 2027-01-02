@@ -1,6 +1,7 @@
 //! Child processes run under a time limit
 
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -56,23 +57,30 @@ fn started(name: &str, script: &str) -> Option<(Child, libc::pid_t)> {
     }
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("child.pid");
-    let inner = Command::new(std::env::current_exe().unwrap())
+    let mut inner = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name])
         .env(INNER, &pidfile)
         .spawn()
         .unwrap();
+    let Some(child) = written(&pidfile) else {
+        inner.kill().unwrap();
+        let status = inner.wait().unwrap();
+        panic!("no child started: {status:?}");
+    };
+    Some((inner, child))
+}
+
+/// The process id that appears in `pidfile`
+fn written(pidfile: &Path) -> Option<libc::pid_t> {
     let start = Instant::now();
-    loop {
-        let written = std::fs::read_to_string(&pidfile);
-        if let Some(pid) = written.ok().and_then(|t| t.trim().parse().ok()) {
-            return Some((inner, pid));
+    while start.elapsed() < Duration::from_secs(20) {
+        let text = std::fs::read_to_string(pidfile).unwrap_or_default();
+        if let Ok(pid) = text.trim().parse() {
+            return Some(pid);
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "no child started"
-        );
         std::thread::sleep(Duration::from_millis(20));
     }
+    None
 }
 
 /// Sends `signal` to the process that runs `child`, and fails if `child` stays
