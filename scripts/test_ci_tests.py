@@ -1750,8 +1750,8 @@ class TimingWeightedShards(unittest.TestCase):
                      for name in ("ci.yml", "soundness-audit.yml")]
         unpacks = [shlex.split(line) for text in workflows for line in text.splitlines()
                    if "tar -I" in line]
-        self.assertEqual(len(unpacks), sum(text.count("uses: actions/download-artifact")
-                                           - text.count("pattern: audit-result-") for text in workflows))
+        downloads = re.compile(r"uses: actions/download-artifact.*\n +with:\n +name: (?:linux|audit)-test-bins\n")
+        self.assertEqual(len(unpacks), sum(len(downloads.findall(text)) for text in workflows))
         suites = {"alias", "check"}
         with tempfile.TemporaryDirectory() as tmp:
             root, archive = Path(tmp) / "repo", Path(tmp) / "linux-test-bins.tar.zst"
@@ -1782,6 +1782,31 @@ class TimingWeightedShards(unittest.TestCase):
                 for rel in (manifest["warpspec"], *manifest["suites"].values()):
                     ran = subprocess.run([checkout / rel], capture_output=True, text=True, check=True)
                     self.assertEqual(ran.stdout, f"{Path(rel).name}\n")
+
+    def test_the_inventory_step_takes_only_an_xtask_of_its_own_commit(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        step = workflow.split("- name: Check the Linux release inventory\n", 1)[1].split("      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root, kept = Path(tmp) / "repo", Path(tmp) / "xtask-bin"
+            (root / "results").mkdir(parents=True)
+            kept.mkdir()
+            (root / "results/release-inventory.json").write_text("the list\n")
+            git = ("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(root))
+            for args in (("init", "-q"), ("add", "."), ("commit", "-qm", "one")):
+                subprocess.run([*git, *args], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout
+
+            def outcome(commit, listed):
+                (kept / "commit").write_text(commit)
+                (kept / "xtask").write_text(f"#!/bin/sh\necho \"{listed}\"\n")
+                (kept / "xtask").chmod(0o644)
+                return subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
+                                      env=os.environ | {"RUNNER_TEMP": tmp}).returncode
+
+            self.assertEqual(outcome(head, "the list"), 0)
+            self.assertEqual(outcome("b" * 40 + "\n", "the list"), 1)
+            self.assertEqual(outcome(head, "another list"), 1)
 
     def test_prebuilt_manifest_bypasses_cargo_build_and_profile_forwards(self):
         with tempfile.TemporaryDirectory() as tmp:

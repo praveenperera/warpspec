@@ -7,8 +7,8 @@
 #
 #   preflight checks script, workflow and audit exclusion rules before starting builds
 #   quick-gate formatting, internal-ID lint, the architecture rules (cargo xtask check-arch), the
-#            release inventory against the sources, a pull request's kept tests, and the unit
-#            tests of the crates it changes
+#            release inventory against the sources, package-check, a pull request's kept tests,
+#            and the unit tests of the crates it changes
 #   lint     clippy with warnings denied, and lockfiles that match the manifests (the
 #            workspace, xtask and the standalone host crate), on Linux
 #   tests    cargo test for the workspace and for xtask on Linux, with the tlaplus/Examples
@@ -188,8 +188,26 @@ jobs:
       - name: Check the architecture rules
         run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-arch
 
+      - name: Package check
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- package-check
+
       - name: Check the release inventory against the sources
         run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify release-inventory
+
+      # the soundness job needs the same program and would spend three minutes building it
+      - name: Keep xtask for the soundness job
+        run: |
+          mkdir "$RUNNER_TEMP/xtask-bin"
+          cp xtask/target/ci-test/xtask "$RUNNER_TEMP/xtask-bin/"
+          git rev-parse HEAD > "$RUNNER_TEMP/xtask-bin/commit"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+          compression-level: 1
 
       - name: Check PR commits, title, and kept tests
         if: github.event_name == 'pull_request'
@@ -299,9 +317,6 @@ jobs:
           cargo clippy --locked -p warpspec-value -p warpspec-intern --no-default-features --lib -- -D warnings
           cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/fetch-corpus/Cargo.toml --all-targets -- -D warnings
-
-      - name: Package check
-        run: cargo run --locked --manifest-path xtask/Cargo.toml -- package-check
 
   build-linux:
     if: needs.test-plan.outputs.run_build_linux == 'true'
@@ -568,14 +583,12 @@ jobs:
         with:
           name: linux-test-bins
           path: ${{ runner.temp }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Download xtask
         if: startsWith(matrix.shard, '1/')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          workspaces: |
-            . -> target
-            xtask -> target
-          shared-key: test-xtask-ci-test
-          save-if: false
+          name: xtask-bin
+          path: ${{ runner.temp }}/xtask-bin
       - name: Report failing shell checks
         run: |
           printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
@@ -589,7 +602,9 @@ jobs:
       - name: Check the Linux release inventory
         if: startsWith(matrix.shard, '1/')
         run: |
-          cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
+          test "$(cat "$RUNNER_TEMP/xtask-bin/commit")" = "$(git rev-parse HEAD)"
+          chmod +x "$RUNNER_TEMP/xtask-bin/xtask"
+          "$RUNNER_TEMP/xtask-bin/xtask" release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
           diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
         if: startsWith(matrix.shard, '1/')
