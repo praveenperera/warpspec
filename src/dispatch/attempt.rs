@@ -25,7 +25,7 @@ use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
-use warpspec_host::{HostExit, Registers, SeenStates};
+use warpspec_host::{HostExit, SeenStates};
 use warpspec_interp::{
     self as interp, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };

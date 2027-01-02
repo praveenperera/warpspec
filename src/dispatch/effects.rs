@@ -23,10 +23,9 @@ use warpspec_abi::effect_gate::{
 use warpspec_abi::wire::ProposedEffects;
 use warpspec_host::Registers;
 use warpspec_interp::{
-    CommandRunner, CompiledRegisters, EffectObserver, HeldUpdate, HeldWrite, LiveEffects,
-    PendingWrites, ProbeAnswer, ProcessGrant, ReadyRun, StartupWrite, Stop,
+    CommandRunner, CompiledRegisters, CompilerInput, EffectObserver, HeldUpdate, HeldWrite,
+    LiveEffects, PendingWrites, ProbeAnswer, ProcessGrant, ReadyRun, StartupWrite, Stop,
 };
-use warpspec_sema::startup::CompilerInput;
 
 use super::{Engine, Fallback, FallbackKind};
 

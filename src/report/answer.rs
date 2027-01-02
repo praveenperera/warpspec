@@ -398,7 +398,9 @@ fn lacks_states(trace: &Trace) -> bool {
         };
         match failure.phase() {
             RecoveryPhase::PrefixRecovery => failure.kind() == NoMatchingInitialState,
-            RecoveryPhase::LastStateRecovery => false,
+            RecoveryPhase::LastStateRecovery
+            | RecoveryPhase::EnginePathRebuild
+            | RecoveryPhase::Formatting => false,
             RecoveryPhase::FinalActionRebuild => {
                 matches!(failure.kind(), NullSuccessor | RecoveredNull)
             }
@@ -407,8 +409,8 @@ fn lacks_states(trace: &Trace) -> bool {
 }
 
 /// Whether `shown` rows are what TLC prints of a trace of `found` states: one for each, or fewer
-/// where TLC could not recover the initial state or rebuild the last step. The states without a row stay in the report as
-/// the search found them
+/// where TLC could not recover the initial state or rebuild the last step. The states without a
+/// row stay in the report as the search found them
 pub(super) fn covers_trace(trace: &Trace, shown: usize, found: usize) -> bool {
     shown == found || (shown < found && lacks_states(trace))
 }
