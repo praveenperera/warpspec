@@ -2960,8 +2960,9 @@ View == {view}
     }
 }
 
-/// Multi-factor `SYMMETRY` direct products exercising separable sets/tuples/functions,
-/// cross-factor coupled relations and functions, overlapping sets, and asymmetric invariants.
+/// `SYMMETRY` over two sets of model values: independent ones, ones that share a member and
+/// ones a permutation moves together. The state holds sets, functions, sequences and pairs that
+/// relate no two sets, and relations and functions that do, under asymmetric invariants
 fn factored_symmetry_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["symmetry", "factored_symmetry"]);
     let na = rng.range(2, 3) as usize;
@@ -2969,7 +2970,7 @@ fn factored_symmetry_spec(rng: &mut Rng) -> TextSpec {
     let a_names: Vec<String> = (1..=na).map(|i| format!("a{i}")).collect();
     let b_names: Vec<String> = (1..=nb).map(|i| format!("b{i}")).collect();
     let all_names: Vec<String> = if rng.chance(1, 2) {
-        // Interleave constant declaration order so TLC rank order interleaves both factors
+        // TLC orders model values as they are declared, so this interleaves the two sets
         features.insert("interleaved_factors");
         let mut out = Vec::with_capacity(na + nb);
         for i in 0..na.max(nb) {
@@ -2991,9 +2992,20 @@ fn factored_symmetry_spec(rng: &mut Rng) -> TextSpec {
     let _ = writeln!(body, "A == {a_set}");
     let _ = writeln!(body, "B == {b_set}");
     let _ = writeln!(body, "S == A \\cup B");
-    let _ = writeln!(body, "Perms == Permutations(A) \\cup Permutations(B)");
+    let perms = match rng.below(5) {
+        0 => {
+            features.insert("overlapping_factors");
+            "Permutations(A) \\cup Permutations(B \\cup {a1})"
+        }
+        1 => {
+            features.insert("linked_factors");
+            "Permutations(A) \\cup {(a1 :> a2) @@ (a2 :> a1) @@ (b1 :> b2) @@ (b2 :> b1)}"
+        }
+        _ => "Permutations(A) \\cup Permutations(B)",
+    };
+    let _ = writeln!(body, "Perms == {perms}");
     let mut cfg_invs = Vec::new();
-    match rng.below(4) {
+    match rng.below(5) {
         0 => {
             features.insert("separable_set");
             body.push_str(
@@ -3013,6 +3025,16 @@ fn factored_symmetry_spec(rng: &mut Rng) -> TextSpec {
             cfg_invs.push("Asym".into());
         }
         2 => {
+            features.insert("separable_sequence");
+            body.push_str(
+                "VARIABLES q, p\n\
+                 Init == q = <<>> /\\ p \\in A \\X B\n\
+                 Next == Len(q) < 2 /\\ \\E v \\in S, a \\in A : q' = Append(q, v) /\\ p' = <<a, p[2]>>\n",
+            );
+            let _ = writeln!(body, "Asym == ~(Len(q) = 2 /\\ p = <<a2, b2>>)");
+            cfg_invs.push("Asym".into());
+        }
+        3 => {
             features.insert("coupled_relation");
             body.push_str(
                 "VARIABLE r\n\

@@ -254,20 +254,22 @@ pub(super) fn canon(
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
-    // any state of an orbit can key it, but a VIEW is of the least image, and a factor is walked
-    // or sorted alone only where no value relates it to another
-    let apart = l.view.is_none()
-        && match mode {
-            CanonMode::Factored { .. } => true,
-            CanonMode::Whole => group.factors() == 1,
-        };
+    // any state of an orbit can key it, but a VIEW is of the least image. No value relates two
+    // factors of a large group here, since `canon_mode` would have stopped
+    let large = group.whole_len().is_none();
+    let function = match moving[..] {
+        [i] => matches!(l.var_reps[i], Rep::Fun(Keys::Scalar(Kind::Model), _)),
+        _ => false,
+    };
+    let sorts = l.view.is_none() && (large || function && group.factors() == 1);
     let (mut sorted, mut left) = (Vec::new(), Vec::new());
     for f in 0..group.factors() {
-        let columns = match apart {
+        let columns = match sorts {
             true => Columns::of(l, group, &moving, f)?,
             false => None,
         };
-        match columns {
+        // a group walked whole keeps its least image unless the sort is of one leaf a value
+        match columns.filter(|c| large || c.is_narrow()) {
             Some(columns) => sorted.push(columns),
             None => left.push(f),
         }

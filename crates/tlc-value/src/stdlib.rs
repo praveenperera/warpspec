@@ -1,4 +1,6 @@
 //! Pure standard operators with caller-supplied TLA+ operator arguments
+use std::collections::HashSet;
+
 use crate::diagnostic::{Method, Position, argument};
 use crate::vect::ValueVec;
 use crate::{Budget, Dom, Lazy, Value, eq, fun_sorted, member};
@@ -187,14 +189,55 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
             b.items_from(left.len() + 1, entries.cloned())?,
         ));
     }
+    let maps = model_maps(&left, &right);
     let mut xs = ValueVec::from_entries(b.vec_of(&left)?, b)?;
-    for x in right.iter() {
+    for (i, x) in right.iter().enumerate() {
         b.tick()?;
-        if !member(x, &a, b).map_err(b.on_source(Fault::demote_module))? {
+        let held = match &maps {
+            // the first search leaves the set as TLC's does, and no later one changes it
+            Some(maps) if i > 0 => model_map(x).is_some_and(|x| maps.contains(&x)),
+            _ => member(x, &a, b).map_err(b.on_source(Fault::demote_module))?,
+        };
+        if !held {
             xs.push(x.clone(), b)?
         }
     }
     Value::enumeration(xs.into_entries(), b)
+}
+
+/// The fewest comparisons a union makes one by one before [`model_maps`] is worth its memory
+const MANY_COMPARISONS: usize = 1 << 16;
+
+/// The members of `left` by what they map, where there are many on both sides and each is a
+/// function from untyped model values to untyped model values, as the sets of permutations a
+/// SYMMETRY unites are. Comparing two of those never fails, so looking one up gives what
+/// comparing it with every member does
+fn model_maps(left: &[Value], right: &[Value]) -> Option<HashSet<ModelMap>> {
+    if left.len().saturating_mul(right.len()) < MANY_COMPARISONS
+        || !right.iter().all(|x| model_map(x).is_some())
+    {
+        return None;
+    }
+    left.iter().map(model_map).collect()
+}
+
+/// A function between untyped model values, by their ranks in the order of its keys
+type ModelMap = Vec<(usize, usize)>;
+
+fn model_map(x: &Value) -> Option<ModelMap> {
+    let untyped = |x: &Value| match x {
+        Value::Model(m) if crate::model_type(m).is_none() => Some(m.rank()),
+        _ => None,
+    };
+    let Value::Fun(entries, _) = x else {
+        return None;
+    };
+    let pairs = entries
+        .iter()
+        .map(|(k, v)| Some((untyped(k)?, untyped(v)?)));
+    let mut map: ModelMap = pairs.collect::<Option<_>>()?;
+    map.sort_unstable();
+    Some(map)
 }
 
 /// Left-biased function override, preserving construction order for subsequent folds

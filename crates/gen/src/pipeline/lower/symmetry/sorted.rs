@@ -54,6 +54,11 @@ impl Columns {
         Ok(fits.then_some(Self(leaves)))
     }
 
+    /// Whether each of the model values has one leaf at most
+    pub(super) fn is_narrow(&self) -> bool {
+        self.0.iter().all(|leaves| leaves.len() < 2)
+    }
+
     /// Puts what the state `t` holds for each of the model values in order
     pub(super) fn sort(&self, b: &mut BlockBuilder<'_, '_>, t: &StagedLocal) -> BuildResult<()> {
         if self.0.iter().all(Vec::is_empty) {

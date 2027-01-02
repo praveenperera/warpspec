@@ -569,28 +569,24 @@ Next == UNCHANGED <<f, x>>"
     case("SymOrdered", &body("(3 :> 1 @@ 4 :> 1)"), "").compiles(End::Pass, (1, 2, 1));
 }
 
-/// Every permutation of each of some sets of model values, as many as `sizes` gives, over the
-/// subsets of their union with at most `bound` members
-fn subsets(name: &str, sizes: &[usize], bound: usize) -> Case {
+/// `body` under every permutation of each of the sets `S1`, `S2` and so on, which hold as many
+/// model values as `sizes` gives and whose union is `S`
+fn product(name: &str, sizes: &[usize], body: &str) -> Case {
     let (mut names, mut sets, mut permutations) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, &size) in sizes.iter().enumerate() {
-        let members: Vec<_> = (1..=size).map(|k| format!("m{i}_{k}")).collect();
-        let set = format!("{{{}}}", members.join(", "));
-        permutations.push(format!("Permutations({set})"));
-        sets.push(set);
+    let mut defined = String::new();
+    for (&size, n) in sizes.iter().zip(1..) {
+        let members: Vec<_> = (1..=size).map(|k| format!("m{n}_{k}")).collect();
+        defined += &format!("S{n} == {{{}}}\n", members.join(", "));
+        permutations.push(format!("Permutations(S{n})"));
+        sets.push(format!("S{n}"));
         names.extend(members);
     }
     let constants: Vec<_> = names.iter().map(|n| format!("{n} = {n}")).collect();
     Case::new(
         name,
         &format!(
-            r"EXTENDS FiniteSets, Naturals, TLC
-CONSTANTS {}
-VARIABLE s
-S == {}
-Init == s = {{}}
-Next == Cardinality(s) < {bound} /\ \E v \in S \ s : s' = s \cup {{v}}
-Perms == {}",
+            "EXTENDS FiniteSets, Sequences, Naturals, TLC\nCONSTANTS {}\n{defined}S == {}\n\
+             Perms == {}\n{body}",
             names.join(", "),
             sets.join(r" \cup "),
             permutations.join(r" \cup ")
@@ -602,15 +598,32 @@ Perms == {}",
     )
 }
 
+/// The subsets of the union with at most `bound` members
+fn subsets(name: &str, sizes: &[usize], bound: usize) -> Case {
+    let body = format!(
+        r"VARIABLE s
+Init == s = {{}}
+Next == Cardinality(s) < {bound} /\ \E v \in S \ s : s' = s \cup {{v}}"
+    );
+    product(name, sizes, &body)
+}
+
 /// Groups of more than 40,320 permutations compile where no value of the layout relates two of
-/// their factors, and every GPU backend takes the same `canon`
+/// their factors, and every GPU backend takes the same `canon`. It sorts the members of a set
+/// and walks the permutations of each factor for sequences and pairs
 #[test]
-fn a_large_group_is_walked_by_its_factors() {
+fn a_large_group_is_taken_by_its_factors() {
+    let pairs = r"VARIABLES q, p
+Init == q = <<>> /\ p \in S1 \X S2
+Next == /\ Len(q) < 2
+        /\ \E v \in S : q' = Append(q, v)
+        /\ \E v \in S1 : p' = <<v, p[2]>>";
     let models = [
         subsets("Sym553", &[5, 5, 3], 3).compiles(End::Pass, (20, 116, 4)),
         subsets("Sym4443", &[4, 4, 4, 3], 3).compiles(End::Pass, (35, 202, 4)),
         subsets("Sym65", &[6, 5], 3).compiles(End::Pass, (10, 59, 4)),
         subsets("SymPairs", &[2; 16], 2).compiles(End::Pass, (153, 529, 3)),
+        product("SymWalked", &[4, 4, 4, 3], pairs).compiles(End::Pass, (47, 436, 3)),
     ];
     for m in &models {
         m.runs_on_gpus();
