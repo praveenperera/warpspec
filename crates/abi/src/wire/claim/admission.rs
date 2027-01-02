@@ -417,8 +417,6 @@ impl<'a> AdmissionContext<'a> {
                 VisitEnd::Incomplete
             }
             Some(ExpansionFault::Fingerprint { occurrence, fault }) => {
-                // as for a constraint's error
-                require(self.mode != CheckMode::Dfid)?;
                 builds.incomplete(&mut self.index, occurrence)?;
                 fault.admit(FaultContext::SuccessorState)?;
                 VisitEnd::Incomplete
@@ -456,7 +454,11 @@ impl<'a> AdmissionContext<'a> {
             unchecked == 0
                 || matches!(
                     end,
-                    Some(ExpansionFault::Check(_) | ExpansionFault::SuccessorUnassigned { .. })
+                    Some(
+                        ExpansionFault::Check(_)
+                            | ExpansionFault::SuccessorUnassigned { .. }
+                            | ExpansionFault::Fingerprint { .. }
+                    )
                 ),
         )?;
         ExpansionDelta::from_visit(

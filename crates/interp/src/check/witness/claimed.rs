@@ -732,13 +732,14 @@ impl WireReplay {
                     })
             }
             (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {
+                // only the depth-first worker traces the successor, here and below
                 self.admission_fault == Some(AdmissionFault::View(fault.raised))
-                    && b.successor.is_none()
+                    && b.generated() == s.deepens()
                     && b.raised() == fault.raised
             }
             (Failure::Next(b), _, Some(X::Fingerprint { fault, .. })) => {
                 self.admission_fault == Some(AdmissionFault::Fingerprint(fault.raised))
-                    && b.successor.is_none()
+                    && b.generated() == s.deepens()
                     && b.raised() == fault.raised
             }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
