@@ -70,10 +70,17 @@ impl<'p> Machine<'p> {
                 .map(Value::Int)
         };
         match key {
-            // a partial witness cannot reconstruct counters or worker context
-            Value::Str(s) if self.effects() == Effects::Rehearsed && s.as_str() != "level" => Err(
-                Fault::unsupported("TLCGet of a string in compiled witness verification"),
-            ),
+            // a partial witness cannot reconstruct counters or worker context. The level and the
+            // JVM's properties are the same in it
+            Value::Str(s)
+                if self.effects() == Effects::Rehearsed
+                    && s.as_str() != "level"
+                    && !s.as_str().starts_with("-D") =>
+            {
+                Err(Fault::unsupported(
+                    "TLCGet of a string in compiled witness verification",
+                ))
+            }
             // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)
             Value::Str(s) if s.as_str() == "action" && self.stage.get() == Stage::Startup => {
                 self.spec_entry_record(&unnamed_action())

@@ -126,6 +126,39 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
     }
 }
 
+/// An invariant reads a Java property on a successor CONSTRAINT prunes, which the check evaluates
+/// again for its witness. TLC 2026.11.28 raises Java's error for the empty name (exit 75), and
+/// gives the key itself for a name the JVM does not have, which breaks the invariant (exit 12)
+#[test]
+fn a_property_is_read_again_on_a_pruned_successor() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let defs = "Init == x = 0\nNext == x' = x + 1\nKeep == x < 1\n\
+                Inv == x = 0 \\/ TLCGet(@K@) = \"\"";
+    for (name, key, exit) in [
+        ("PrunedEmptyKey", "\"-D\"", 75),
+        ("PrunedUnknownKey", "\"-Dnope\"", 12),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(name, defs, key),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n",
+        );
+        for backend in EVERY_BACKEND {
+            for mode in modes(dir.path(), name) {
+                if backend == "interp" && !mode.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let at = format!("{name} {mode:?} {backend}");
+                Answer::new(exit, (1, 2, 1))
+                    .trace(&["x = 0", "x = 1"])
+                    .assert(&at, code, &v);
+            }
+        }
+    }
+}
+
 /// A key whose evaluation prints is evaluated once: TLC 2026.11.28 prints `<<"c", 1>>` once
 /// for the CONSTRAINT on the successor `x = 1` and passes, where the generator once evaluated
 /// a constant key again after it named no register
