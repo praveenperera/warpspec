@@ -12,7 +12,9 @@ mod arith;
 
 use std::collections::HashMap;
 
-use crate::ir::{BinOp, Expr, ExprKind, Func, Intrinsic, Local, Module, Pass, Place, Stmt, Ty};
+use crate::ir::{
+    BinOp, Expr, ExprKind, Func, Intrinsic, Local, Module, Param, Pass, Place, Stmt, Ty,
+};
 use crate::walk::{Access, Node, Walk};
 
 pub(crate) use arith::{Bounds, bits_of, may_trap};
@@ -63,6 +65,34 @@ pub fn in_memory(m: &Module, pick_limit: u64) -> HashMap<&str, Vec<bool>> {
             return mem;
         }
     }
+}
+
+/// Per function, per parameter, whether the body may change what it was given: it assigns to a
+/// part of it, borrows one mutably or hands one to a call that takes it by mutable reference
+pub fn written_params(m: &Module) -> HashMap<&str, Vec<bool>> {
+    let passes: HashMap<&str, &Func> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let written = |f: &Func| {
+        let mut locals = vec![false; f.locals.len()];
+        Node::Block(&f.body).visit(Walk::All, |n| {
+            let Node::Place(p, access) = n else { return };
+            let writes = match access {
+                Access::Assign | Access::MutableBorrow => true,
+                Access::Shared => false,
+                Access::Argument { function, index } => (passes.get(function))
+                    .and_then(|f| f.params.get(index))
+                    .is_none_or(|p| p.pass == Pass::RefMut),
+            };
+            if writes && let Some(w) = locals.get_mut(p.root().0 as usize) {
+                *w = true;
+            }
+        });
+        let of = |p: &Param| locals.get(p.local.0 as usize).copied().unwrap_or(true);
+        f.params.iter().map(of).collect()
+    };
+    m.funcs
+        .iter()
+        .map(|f| (f.name.as_str(), written(f)))
+        .collect()
 }
 
 struct Analysis<'a, 'm> {

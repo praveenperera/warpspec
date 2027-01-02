@@ -5,9 +5,12 @@
 //! A local lives in Cranelift variables, one per scalar leaf, which
 //! cranelift-frontend's SSA construction keeps in registers. Only a local written through an
 //! index not known at compile time, or read through one over a large array (here or in a
-//! callee that takes it by reference), lives in a stack slot instead; a small array read
-//! through such an index picks the element with selects. An aggregate constant folds where its
-//! indices are constants and is read from read-only data elsewhere
+//! callee that takes it by reference), or one of many leaves, lives in a stack slot instead; a
+//! small array read through such an index picks the element with selects. An aggregate constant
+//! folds where its indices are constants and is read from read-only data elsewhere
+//!
+//! A value of many leaves never passes through variables: [`Tr::write_into`] computes it where
+//! it is kept, and moves one that is in memory already in one loop over its bytes
 //!
 //! Integer operations keep Rust's release semantics: Cranelift's arithmetic wraps and its
 //! shifts mask the amount to the width as Rust's do, division traps where Rust panics, and
@@ -25,6 +28,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use warpspec_lir::analysis::{
     CallMode, Division, DivisionOp, Trap, TrapTest, call_modes, in_memory, leaf_count, pure_within,
+    written_params,
 };
 use warpspec_lir::ir::{
     ArenaFn, Arg, BinOp, Block as LBlock, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int,
@@ -43,6 +47,17 @@ const IMPORTS_GV: &str = " imports";
 /// Elements times leaves up to which an array read through an unknown index stays in variables
 /// and is picked with selects
 const PICK_LIMIT: u64 = 16;
+
+/// Leaves past which a value stays in memory and moves as bytes
+const BULK_LEAVES: u64 = 64;
+
+/// The bytes one step of a loop over memory moves, and the most moved without one
+const BULK_STEP: u32 = 128;
+
+/// Whether a value of type `t` stays in memory and moves as bytes
+fn bulk(t: &Ty) -> bool {
+    leaf_count(t) > BULK_LEAVES
+}
 
 /// The trap for code Rust would have rejected or that cannot run
 fn unreachable_trap() -> TrapCode {
@@ -135,6 +150,8 @@ pub(crate) struct ModuleCx<'m> {
     data: HashMap<String, u32>,
     /// Per function, per local: whether it lives in a stack slot
     mem: HashMap<&'m str, Vec<bool>>,
+    /// Per function, per parameter: whether the body may change it
+    written: HashMap<&'m str, Vec<bool>>,
     /// Words per state, the width of every emitted state
     words: usize,
     /// Whether the code may call the checker's runtime, which a model that does needs
@@ -169,6 +186,7 @@ impl<'m> ModuleCx<'m> {
             consts,
             data,
             mem,
+            written: written_params(m),
             words: usize::try_from(m.meta.words)
                 .map_err(|_| ("module".to_string(), "too many words per state".to_string()))?,
             runtime,
@@ -285,11 +303,12 @@ struct Frame<'m> {
     locals: Vec<Option<Loc>>,
     /// Per local, whether it names a place behind a shared reference, which nothing may write
     shared: Vec<bool>,
-    labels: HashMap<u32, (ir::Block, Option<Vars>)>,
+    labels: HashMap<u32, (ir::Block, Option<Loc>)>,
     /// (continue, break) of each enclosing loop
     loops: Vec<(ir::Block, ir::Block)>,
     ret: ir::Block,
-    ret_vars: Option<Vars>,
+    /// Where the value returned goes
+    ret_loc: Option<Loc>,
 }
 
 struct Tr<'a, 'b> {
@@ -391,8 +410,18 @@ impl<'a> Tr<'a, '_> {
         }
         .to_vec();
         let ret = self.b.create_block();
-        let ret_vars = self.declare_ret(&f.ret)?;
-        self.push_frame(f, ret, ret_vars.clone())?;
+        // the caller gives storage for an aggregate, which nothing else it passes reaches
+        let out = match abi {
+            Entry::Internal if indirect(&f.ret) => {
+                Some(*params.last().ok_or("missing result pointer")?)
+            }
+            Entry::Internal | Entry::Export { .. } => None,
+        };
+        let ret_loc = match out {
+            Some(out) if bulk(&f.ret) => Some(Loc::Mem(Mem::pointer(out))),
+            _ => self.declare_ret(&f.ret)?,
+        };
+        self.push_frame(f, ret, ret_loc.clone())?;
         for (p, &v) in f.params.iter().zip(&params) {
             let ty = self.local_ty(p.local)?;
             let by_pointer = match abi {
@@ -420,22 +449,20 @@ impl<'a> Tr<'a, '_> {
         self.frames.pop();
         self.open_if_reached(ret);
         if self.live {
-            match &ret_vars {
-                Some(v) => {
-                    let val = self.read_vars(v);
-                    let mut leaves = Vec::new();
-                    if abi == Entry::Internal && indirect(&f.ret) {
-                        let out = *params.last().ok_or("missing result pointer")?;
-                        self.store(Mem::pointer(out), &f.ret, val)?;
-                    } else {
-                        val.leaves(&mut leaves);
+            let mut leaves = Vec::new();
+            match (&ret_loc, out) {
+                // the body returned into the caller's storage
+                (Some(_), Some(_)) if bulk(&f.ret) => {}
+                (Some(l), out) => {
+                    let val = self.read(l, &f.ret)?;
+                    match out {
+                        Some(out) => self.store(Mem::pointer(out), &f.ret, val)?,
+                        None => val.leaves(&mut leaves),
                     }
-                    self.b.ins().return_(&leaves);
                 }
-                None => {
-                    self.b.ins().return_(&[]);
-                }
+                (None, _) => {}
             }
+            self.b.ins().return_(&leaves);
             self.terminate();
         }
         // a diverging subexpression may have left code in the unreachable block, which
@@ -444,7 +471,7 @@ impl<'a> Tr<'a, '_> {
         Ok(())
     }
 
-    fn push_frame(&mut self, f: &'a Func, ret: ir::Block, ret_vars: Option<Vars>) -> R<()> {
+    fn push_frame(&mut self, f: &'a Func, ret: ir::Block, ret_loc: Option<Loc>) -> R<()> {
         let mem = self
             .cx
             .mem
@@ -458,7 +485,7 @@ impl<'a> Tr<'a, '_> {
             labels: HashMap::new(),
             loops: Vec::new(),
             ret,
-            ret_vars,
+            ret_loc,
         });
         Ok(())
     }
@@ -505,10 +532,20 @@ impl<'a> Tr<'a, '_> {
         Ok(())
     }
 
-    fn declare_ret(&mut self, t: &Ty) -> R<Option<Vars>> {
+    fn declare_ret(&mut self, t: &Ty) -> R<Option<Loc>> {
         Ok(match t {
             Ty::Unit => None,
-            t => Some(self.declare(t)?),
+            t => Some(self.storage(t, false)?),
+        })
+    }
+
+    /// New storage for a value of type `t`, in memory where `in_mem` or where it is large
+    fn storage(&mut self, t: &Ty, in_mem: bool) -> R<Loc> {
+        let in_mem = in_mem && scalar_type(t).is_none() && leaf_count(t) > 0;
+        Ok(if in_mem || bulk(t) {
+            Loc::Mem(self.slot(t)?)
+        } else {
+            Loc::Vars(self.declare(t)?)
         })
     }
 
@@ -612,12 +649,7 @@ impl<'a> Tr<'a, '_> {
         if let Some(loc) = self.frame().locals.get(i).ok_or("an undeclared local")? {
             return Ok(loc.clone());
         }
-        let in_mem = self.frame().mem[i] && scalar_type(t).is_none() && leaf_count(t) > 0;
-        let loc = if in_mem {
-            Loc::Mem(self.slot(t)?)
-        } else {
-            Loc::Vars(self.declare(t)?)
-        };
+        let loc = self.storage(t, self.frame().mem[i])?;
         self.frame_mut().locals[i] = Some(loc.clone());
         Ok(loc)
     }
@@ -760,6 +792,153 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
+    // ---- large values
+
+    /// Computes `e` into `loc`, which `e` does not read
+    fn write_into(&mut self, loc: &Loc, e: &'a Expr) -> R<()> {
+        let to = match loc {
+            Loc::Mem(to) if bulk(&e.ty) => *to,
+            Loc::Mem(_) | Loc::Vars(_) => {
+                let v = self.eval(e)?;
+                return self.write(loc, &e.ty, v);
+            }
+        };
+        if zero(e) {
+            let (size, _) = size_align(&e.ty)?;
+            return self.clear(to, size);
+        }
+        match &e.kind {
+            ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::Index(..) | ExprKind::Field(..) => {
+                let Some(from) = self.expr_src(e)? else {
+                    return Err("a large value that is no place".into());
+                };
+                self.copy_src(to, from, &e.ty)
+            }
+            ExprKind::Tuple(parts) => {
+                let Ty::Tuple(ts) = &e.ty else {
+                    return Err("a tuple of another type".into());
+                };
+                for (j, x) in parts.iter().enumerate() {
+                    let at = to.at(u64::from(field_offset(ts, j)?))?;
+                    self.write_into(&Loc::Mem(at), x)?;
+                }
+                Ok(())
+            }
+            ExprKind::Array(parts) => {
+                let (et, _) = e.ty.array().ok_or("an array of another type")?;
+                let (stride, _) = size_align(et)?;
+                for (k, x) in parts.iter().enumerate() {
+                    let at = to.at(u64::from(stride) * k as u64)?;
+                    self.write_into(&Loc::Mem(at), x)?;
+                }
+                Ok(())
+            }
+            ExprKind::Call { func, args, .. } => self.call_into(func, args, Some(to)).map(drop),
+            ExprKind::Select(c, a, b) => {
+                let cv = self.eval_scalar(c)?;
+                let (yes, no, merge) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.branch(cv, yes, no);
+                for (blk, x) in [(yes, a), (no, b)] {
+                    self.open_if_reached(blk);
+                    self.write_into(loc, x)?;
+                    self.goto(merge);
+                }
+                self.open_if_reached(merge);
+                Ok(())
+            }
+            ExprKind::Block { label, body } => self.labeled(label.0, body, Some(loc.clone())),
+            _ => {
+                let v = self.eval(e)?;
+                self.store(to, &e.ty, v)
+            }
+        }
+    }
+
+    /// Writes what `from` reads, of type `t`, to memory it does not partly overlap
+    fn copy_src(&mut self, to: Mem, from: Src<'a>, t: &Ty) -> R<()> {
+        let from = match from {
+            Src::Loc(Loc::Mem(from)) => from,
+            Src::Const { name, off, .. } => self.const_mem(name, off)?,
+            from @ (Src::Loc(Loc::Vars(_)) | Src::Val(_)) => {
+                let v = self.read_src(from, t)?;
+                return self.store(to, t, v);
+            }
+        };
+        let (size, _) = size_align(t)?;
+        self.copy(to, from, size)
+    }
+
+    /// Copies `size` bytes to memory that is `from` itself or no part of it
+    fn copy(&mut self, to: Mem, from: Mem, size: u32) -> R<()> {
+        if !self.live {
+            return Ok(());
+        }
+        let (to_at, from_at) = (self.addr(&to), self.addr(&from));
+        self.by_step(size, |b, at, off, ty| {
+            let (x, y) = (b.ins().iadd(from_at, at), b.ins().iadd(to_at, at));
+            let v = b.ins().load(ty, step_flags(), x, from.off + off);
+            b.ins().store(step_flags(), v, y, to.off + off);
+        })
+    }
+
+    /// Writes `size` zero bytes
+    fn clear(&mut self, to: Mem, size: u32) -> R<()> {
+        if !self.live {
+            return Ok(());
+        }
+        let to_at = self.addr(&to);
+        self.by_step(size, |b, at, off, ty| {
+            let zero = if ty == types::I8X16 {
+                let byte = b.ins().iconst(types::I8, 0);
+                b.ins().splat(types::I8X16, byte)
+            } else {
+                b.ins().iconst(ty, 0)
+            };
+            let y = b.ins().iadd(to_at, at);
+            b.ins().store(step_flags(), zero, y, to.off + off);
+        })
+    }
+
+    /// Visits `size` bytes, each part as a type at a constant offset past a running one: whole
+    /// steps in a loop, then the rest
+    fn by_step(
+        &mut self,
+        size: u32,
+        mut part: impl FnMut(&mut FunctionBuilder<'_>, Value, i32, Type),
+    ) -> R<()> {
+        let looped = size - size % BULK_STEP;
+        let start = self.b.ins().iconst(types::I64, 0);
+        if looped > 0 {
+            let (body, done) = (self.b.create_block(), self.b.create_block());
+            let at = self.b.append_block_param(body, types::I64);
+            self.b.ins().jump(body, &[start.into()]);
+            self.terminate();
+            self.switch_to(body);
+            for off in (0..BULK_STEP as i32).step_by(16) {
+                part(&mut self.b, at, off, types::I8X16);
+            }
+            let next = self.b.ins().iadd_imm_s(at, i64::from(BULK_STEP));
+            let more = (self.b.ins()).icmp_imm_s(IntCC::NotEqual, next, i64::from(looped));
+            self.b.ins().brif(more, body, &[next.into()], done, &[]);
+            self.terminate();
+            self.b.seal_block(body);
+            self.open(done);
+        }
+        let mut off = looped;
+        for ty in [types::I8X16, types::I64, types::I32, types::I16, types::I8] {
+            while size - off >= ty.bytes() {
+                let at = i32::try_from(off).map_err(|_| "a value beyond 2 GiB")?;
+                part(&mut self.b, start, at, ty);
+                off += ty.bytes();
+            }
+        }
+        Ok(())
+    }
+
     /// A constant's read-only data, `off` bytes in
     fn const_mem(&mut self, name: &str, off: u64) -> R<Mem> {
         let gv = match self.gvs.get(name) {
@@ -841,8 +1020,12 @@ impl<'a> Tr<'a, '_> {
     fn stmt(&mut self, s: &'a Stmt) -> R<()> {
         match s {
             Stmt::Let { local, init } => {
-                let v = self.eval(init)?;
                 let t = self.local_ty(*local)?;
+                if bulk(t) {
+                    let loc = self.new_local(*local, t)?;
+                    return self.write_into(&loc, init);
+                }
+                let v = self.eval(init)?;
                 let loc = self.new_local(*local, t)?;
                 self.write(&loc, t, v)?;
             }
@@ -873,6 +1056,21 @@ impl<'a> Tr<'a, '_> {
             }
             Stmt::Assign { place, value } => {
                 self.writable(place)?;
+                if bulk(&value.ty) {
+                    // only a place or a constant is known not to read what it replaces in part
+                    let from = match zero(value) {
+                        true => None,
+                        false => Some(self.large(value)?),
+                    };
+                    let (loc, t) = self.place(place)?;
+                    let Loc::Mem(to) = loc else {
+                        return Err("a large place outside memory".into());
+                    };
+                    return match from {
+                        Some(from) => self.copy_src(to, from, &t),
+                        None => self.clear(to, size_align(&t)?.0),
+                    };
+                }
                 let v = self.eval(value)?;
                 let (loc, t) = self.place(place)?;
                 self.write(&loc, &t, v)?;
@@ -949,15 +1147,11 @@ impl<'a> Tr<'a, '_> {
             Stmt::Return(v) => {
                 match v {
                     Some(v) => {
-                        let val = self.eval(v)?;
-                        let vars = self
-                            .frame()
-                            .ret_vars
-                            .clone()
+                        let loc = (self.frame().ret_loc.clone())
                             .ok_or("a value returned from a unit function")?;
-                        self.write_vars(&vars, val)?;
+                        self.write_into(&loc, v)?;
                     }
-                    None if self.frame().ret_vars.is_some() => {
+                    None if self.frame().ret_loc.is_some() => {
                         return Err("a return without the function's value".into());
                     }
                     None => {}
@@ -975,17 +1169,14 @@ impl<'a> Tr<'a, '_> {
                 self.open_if_reached(exit);
             }
             Stmt::Exit { label, value } => {
-                let (blk, vars) = self
+                let (blk, loc) = self
                     .frame()
                     .labels
                     .get(&label.0)
                     .cloned()
                     .ok_or_else(|| format!("an exit to label {} outside it", label.0))?;
-                match (value, vars) {
-                    (Some(v), Some(vars)) => {
-                        let val = self.eval(v)?;
-                        self.write_vars(&vars, val)?;
-                    }
+                match (value, loc) {
+                    (Some(v), Some(loc)) => self.write_into(&loc, v)?,
                     (None, None) => {}
                     (Some(v), None) => {
                         // a statement block's exit with a unit value
@@ -1276,8 +1467,35 @@ impl<'a> Tr<'a, '_> {
                 };
                 Some(self.field_src(s, ts, *j as usize)?)
             }
+            _ if bulk(&e.ty) => Some(self.computed(e)?),
             _ => None,
         })
+    }
+
+    /// Where the large value of `e` is: its place, or a slot of its own
+    fn large(&mut self, e: &'a Expr) -> R<Src<'a>> {
+        self.expr_src(e)?
+            .ok_or_else(|| "a large value without a place".into())
+    }
+
+    /// Computes `e` into a slot of its own
+    fn computed(&mut self, e: &'a Expr) -> R<Src<'a>> {
+        let loc = Loc::Mem(self.slot(&e.ty)?);
+        self.write_into(&loc, e)?;
+        Ok(Src::Loc(loc))
+    }
+
+    /// A block that gives its value to `loc` where it exits
+    fn labeled(&mut self, label: u32, body: &'a LBlock, loc: Option<Loc>) -> R<()> {
+        let exit = self.b.create_block();
+        self.frame_mut().labels.insert(label, (exit, loc));
+        let r = self.block(body);
+        self.frame_mut().labels.remove(&label);
+        r?;
+        // every path that does not diverge exits
+        self.trap();
+        self.open_if_reached(exit);
+        Ok(())
     }
 
     fn read_src(&mut self, s: Src<'a>, t: &Ty) -> R<Val> {
@@ -1357,7 +1575,7 @@ impl<'a> Tr<'a, '_> {
                     v
                 }))
             }
-            ExprKind::Call { func, args, .. } => self.call(func, args),
+            ExprKind::Call { func, args, .. } => self.call_into(func, args, None),
             ExprKind::Host(f, args) => self.host(*f, args),
             ExprKind::Arena(f, args) => self.arena(*f, args),
             ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
@@ -1406,18 +1624,9 @@ impl<'a> Tr<'a, '_> {
                 Ok(Val::Agg(vec![x; n as usize]))
             }
             ExprKind::Block { label, body } => {
-                let vars = self.declare(&e.ty)?;
-                let exit = self.b.create_block();
-                self.frame_mut()
-                    .labels
-                    .insert(label.0, (exit, Some(vars.clone())));
-                let r = self.block(body);
-                self.frame_mut().labels.remove(&label.0);
-                r?;
-                // every path that does not diverge exits
-                self.trap();
-                self.open_if_reached(exit);
-                Ok(self.read_vars(&vars))
+                let loc = self.storage(&e.ty, false)?;
+                self.labeled(label.0, body, Some(loc.clone()))?;
+                self.read(&loc, &e.ty)
             }
         }
     }
@@ -1860,7 +2069,9 @@ impl<'a> Tr<'a, '_> {
         })
     }
 
-    fn call(&mut self, func: &str, args: &'a [Arg]) -> R<Val> {
+    /// Calls `func`, giving a large result to `to` where the caller has storage for it that no
+    /// argument reads
+    fn call_into(&mut self, func: &str, args: &'a [Arg], to: Option<Mem>) -> R<Val> {
         let f: &'a Func = self
             .cx
             .funcs
@@ -1878,12 +2089,19 @@ impl<'a> Tr<'a, '_> {
         if !outlined && self.frames.iter().any(|fr| fr.f.name == f.name) {
             return Err(format!("a recursive reference call of {func}"));
         }
+        // nothing changes a place the call reads while it runs, so the callee may read it there
+        let steady = f.params.iter().all(|p| p.pass != Pass::RefMut) && args.iter().all(steady);
+        let written = &self.cx.written[f.name.as_str()];
         let mut bound = Vec::new();
-        for (a, p) in args.iter().zip(&f.params) {
+        for ((a, p), written) in args.iter().zip(&f.params).zip(written) {
             let ty = &f.locals[p.local.0 as usize].ty;
             bound.push(match a {
                 Arg::Value(_) if p.pass == Pass::RefMut => {
                     return Err(format!("{func}: a value for a &mut parameter"));
+                }
+                Arg::Value(x) if x.ty == *ty && bulk(ty) => {
+                    let src = self.large(x)?;
+                    Bound::Loc(Loc::Mem(self.lent(src, ty, steady && !written)?))
                 }
                 Arg::Value(x) if x.ty == *ty => Bound::Val(self.eval(x)?),
                 Arg::Value(_) => return Err(format!("{func}: incompatible value argument")),
@@ -1897,7 +2115,10 @@ impl<'a> Tr<'a, '_> {
                             "{func}: a reference to a {actual:?} for a parameter of type {ty:?}"
                         ));
                     }
-                    if p.pass == Pass::Value {
+                    if p.pass == Pass::Value && bulk(ty) {
+                        let lent = self.lent(Src::Loc(loc), ty, steady && !written)?;
+                        Bound::Loc(Loc::Mem(lent))
+                    } else if p.pass == Pass::Value {
                         Bound::Val(self.read(&loc, ty)?)
                     } else {
                         Bound::Loc(loc)
@@ -1906,11 +2127,14 @@ impl<'a> Tr<'a, '_> {
             });
         }
         if outlined {
-            return self.outlined(f, bound);
+            return self.outlined(f, bound, to);
         }
         let ret = self.b.create_block();
-        let ret_vars = self.declare_ret(&f.ret)?;
-        self.push_frame(f, ret, ret_vars.clone())?;
+        let ret_loc = match to {
+            Some(to) => Some(Loc::Mem(to)),
+            None => self.declare_ret(&f.ret)?,
+        };
+        self.push_frame(f, ret, ret_loc.clone())?;
         let r = (|| -> R<()> {
             for (p, b) in f.params.iter().zip(bound) {
                 let t = self.local_ty(p.local)?;
@@ -1928,20 +2152,32 @@ impl<'a> Tr<'a, '_> {
         self.frames.pop();
         r.map_err(|e| format!("{func}: {e}"))?;
         self.open_if_reached(ret);
-        Ok(match &ret_vars {
-            Some(v) => self.read_vars(v),
-            None => Val::Unit,
-        })
+        match &ret_loc {
+            Some(l) if to.is_none() => self.read(l, &f.ret),
+            Some(_) | None => Ok(Val::Unit),
+        }
     }
 
-    fn outlined(&mut self, f: &'a Func, args: Vec<Bound>) -> R<Val> {
+    /// Memory a callee may take as a large by-value argument of type `t`: the source itself
+    /// where the callee only reads it and nothing else changes it, or a copy
+    fn lent(&mut self, src: Src<'a>, t: &Ty, only_read: bool) -> R<Mem> {
+        if let (Src::Loc(Loc::Mem(m)), true) = (&src, only_read) {
+            return Ok(*m);
+        }
+        let own = self.slot(t)?;
+        self.copy_src(own, src, t)?;
+        Ok(own)
+    }
+
+    /// Calls `f`, which gives a large result to `to` where there is one
+    fn outlined(&mut self, f: &'a Func, args: Vec<Bound>, to: Option<Mem>) -> R<Val> {
         let mut vals = vec![self.import_table()];
         for (arg, p) in args.into_iter().zip(&f.params) {
             let ty = &f.locals[p.local.0 as usize].ty;
             let v = match arg {
                 Bound::Val(v) => v,
                 // shared places outlive the call and need no per-frame aggregate copy
-                Bound::Loc(Loc::Mem(m)) if p.pass == Pass::Ref && indirect(ty) => {
+                Bound::Loc(Loc::Mem(m)) if indirect(ty) && (p.pass == Pass::Ref || bulk(ty)) => {
                     let base = self.addr(&m);
                     vals.push(self.b.ins().iadd_imm_s(base, i64::from(m.off)));
                     continue;
@@ -1960,8 +2196,12 @@ impl<'a> Tr<'a, '_> {
             vals.push(self.sink.ok_or("missing sink for internal call")?);
         }
         let result = if indirect(&f.ret) {
-            let slot = self.slot(&f.ret)?;
-            vals.push(self.addr(&slot));
+            let slot = match to {
+                Some(to) => to,
+                None => self.slot(&f.ret)?,
+            };
+            let base = self.addr(&slot);
+            vals.push(self.b.ins().iadd_imm_s(base, i64::from(slot.off)));
             Some(slot)
         } else {
             None
@@ -1976,6 +2216,7 @@ impl<'a> Tr<'a, '_> {
         });
         let call = self.b.ins().call(callee, &vals);
         match result {
+            Some(_) if to.is_some() => Ok(Val::Unit),
             Some(slot) => self.load(slot, &f.ret),
             None if f.ret == Ty::Unit => Ok(Val::Unit),
             None => Ok(Val::S(self.b.inst_results(call)[0])),
@@ -2065,9 +2306,21 @@ impl<'a> Tr<'a, '_> {
                 self.b.ins().call_indirect(sig, f, &[sink, code]);
             }
             SinkCall::Emit(x) => {
-                let v = self.eval(x)?;
                 let mut words = Vec::new();
-                v.leaves(&mut words);
+                let whole = match bulk(&x.ty) {
+                    true => Some(self.large(x)?),
+                    false => {
+                        self.eval(x)?.leaves(&mut words);
+                        None
+                    }
+                };
+                let count = match &whole {
+                    Some(_) if matches!(x.ty.array(), Some((Ty::Int(Int::U64), _))) => {
+                        leaf_count(&x.ty) as usize
+                    }
+                    Some(_) => return Err("an emitted state that is not u64 words".into()),
+                    None => words.len(),
+                };
                 if words
                     .iter()
                     .any(|w| self.b.func.dfg.value_type(*w) != types::I64)
@@ -2075,10 +2328,9 @@ impl<'a> Tr<'a, '_> {
                     return Err("an emitted state that is not u64 words".into());
                 }
                 // the sink's buffer holds states of exactly the model's width
-                if words.len() != self.cx.words {
+                if count != self.cx.words {
                     return Err(format!(
-                        "an emitted state of {} words in a model of {}",
-                        words.len(),
+                        "an emitted state of {count} words in a model of {}",
                         self.cx.words
                     ));
                 }
@@ -2129,10 +2381,13 @@ impl<'a> Tr<'a, '_> {
                 self.terminate();
                 self.open(put);
                 let states = self.b.ins().load(types::I64, fl, sink, sink_layout::STATES);
-                let off = self.b.ins().imul_imm_u(offset, 8 * words.len() as i64);
+                let off = self.b.ins().imul_imm_u(offset, 8 * count as i64);
                 let at = self.b.ins().iadd(states, off);
                 for (k, w) in words.iter().enumerate() {
                     self.b.ins().store(fl, *w, at, 8 * k as i32);
+                }
+                if let Some(whole) = whole {
+                    self.copy_src(Mem::pointer(at), whole, &x.ty)?;
                 }
                 let len1 = self.b.ins().iadd_imm_s(offset, 1);
                 self.b.ins().store(fl, len1, sink, sink_layout::LEN);
@@ -2224,6 +2479,38 @@ fn cc(op: BinOp, signed: bool) -> IntCC {
 /// Nodes up to which a side-effect-free operand is computed outright rather than behind a
 /// branch
 const SAFE_BUDGET: u32 = 48;
+
+/// A bulk move's accesses, which need no more alignment than what they move has
+fn step_flags() -> MemFlagsData {
+    MemFlagsData::new().with_notrap()
+}
+
+/// Whether every bit of `e` is zero
+fn zero(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(x) => *x == 0,
+        ExprKind::Bool(x) => !x,
+        ExprKind::Fill(x) => zero(x),
+        ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().all(zero),
+        _ => false,
+    }
+}
+
+/// Whether reading the argument `a` runs nothing that could change another
+fn steady(a: &Arg) -> bool {
+    match a {
+        Arg::Value(x) => safe(x),
+        Arg::Place(p) => steady_place(p),
+    }
+}
+
+fn steady_place(p: &Place) -> bool {
+    match p {
+        Place::Local(_) => true,
+        Place::Field(p, _) => steady_place(p),
+        Place::Index(p, i) => steady_place(p) && safe(i),
+    }
+}
 
 /// Whether `e` can be computed whether or not Rust would have: it cannot trap or act and is
 /// small, so `&&`, `||` and `if` over it need no branch
