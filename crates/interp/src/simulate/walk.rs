@@ -74,8 +74,8 @@ pub(super) fn walk<'a>(
     let mut raw_init: BudgetedVec<Option<Vec<Value>>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     // the check that failed may depend on all Init did, and on the checks of the states before it
-    let in_order =
-        witness.is_some_and(|w| matches!(w.end, Claimed::Init(_))) && !exec.initial.is_pure();
+    let in_order = witness.is_some_and(|w| matches!(w.end, Claimed::Init(_)))
+        && !(exec.initial.is_pure() && exec.successors.is_pure());
     let mut ordinal = 0;
     m.enter_stage(Stage::Init);
     let init_res = {
