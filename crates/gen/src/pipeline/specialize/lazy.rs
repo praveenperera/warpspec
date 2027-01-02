@@ -101,9 +101,7 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         let evaluate = |s: &mut Self, d| s.unfold(|s| s.evaluated(expr, env, st, d));
-        if frame.evaluates_per_use()
-            || matches!(st.mode, Mode::Primed | Mode::Post | Mode::WitnessPrime)
-        {
+        if anew(frame, st) {
             return evaluate(self, d);
         }
         let Some(id) = frame.id() else {
@@ -157,6 +155,48 @@ impl<'a> Spec<'a> {
             });
         }
         self.demanded(result, d, None)
+    }
+
+    /// Whether walking the arms of the name `idx` of `frame` does its effects where TLC does,
+    /// in the one evaluation TLC does of it
+    pub(super) fn evaluates_here(&self, (frame, idx): (&Frame<'a>, u32), st: &St<'a>) -> bool {
+        if anew(frame, st) {
+            return true;
+        }
+        // no walk entered an untracked frame yet, so none evaluated a name in it
+        let Some(id) = frame.id() else {
+            return true;
+        };
+        let name = (id, idx);
+        self.frames.loops == frame.loops
+            && self.evaluations.of(name).is_empty()
+            && self.kept_name(name, st).is_none()
+    }
+
+    /// Notes the evaluation of the name `idx` of `frame` the walk of its arms starts. Nothing
+    /// numbers its effects, so a later use TLC has the value for is declined
+    pub(super) fn enter_evaluation(&mut self, (frame, idx): (&Frame<'a>, u32), st: &St<'a>) {
+        if let Some(id) = frame.id()
+            && !anew(frame, st)
+        {
+            let evaluation = self.evaluation(st, 0, None);
+            self.evaluations.push((id, idx), evaluation);
+        }
+    }
+
+    fn evaluation(&self, st: &St<'a>, sharing: u64, numbers: Option<Numbers>) -> Evaluation {
+        Evaluation {
+            mode: st.mode,
+            primed: (st.primed.iter())
+                .map(|a| a.as_ref().map(|a| a.value.clone()))
+                .collect(),
+            composed: self.intermediate.is_some(),
+            source: self.level_source(),
+            loops: self.frames.loops,
+            sharing,
+            numbers,
+            register_writes: self.register_writes,
+        }
     }
 
     /// The value TLC keeps for `name` wherever the walk stands. The states only grow along a
@@ -261,21 +301,9 @@ impl<'a> Spec<'a> {
                 );
             }
         }
-        self.evaluations.push(
-            name,
-            Evaluation {
-                mode: st.mode,
-                primed: (st.primed.iter())
-                    .map(|a| a.as_ref().map(|a| a.value.clone()))
-                    .collect(),
-                composed: self.intermediate.is_some(),
-                source: self.level_source(),
-                loops: self.frames.loops,
-                sharing,
-                numbers: result.is_ok().then_some(numbers),
-                register_writes: self.register_writes,
-            },
-        );
+        let numbers = result.is_ok().then_some(numbers);
+        let evaluation = self.evaluation(st, sharing, numbers);
+        self.evaluations.push(name, evaluation);
         result
     }
 
@@ -312,6 +340,11 @@ impl<'a> Spec<'a> {
     fn level_source(&self) -> Option<u32> {
         self.action_levels.map(|levels| levels.source)
     }
+}
+
+/// Whether TLC keeps no value of a name in `frame` between its uses in `st`
+fn anew(frame: &Frame<'_>, st: &St<'_>) -> bool {
+    frame.evaluates_per_use() || matches!(st.mode, Mode::Primed | Mode::Post | Mode::WitnessPrime)
 }
 
 /// The evaluations of names with effects that may come before a point of the walk

@@ -10,7 +10,7 @@ use super::super::env::Env;
 use super::super::{Halt, Mode, R, Spec, St, sorts, unsupported};
 use super::stream::{Members, Stream};
 use crate::pipeline::DeclineRule;
-use crate::pipeline::analysis::UnionOrder;
+use crate::pipeline::analysis::{UnionForm, UnionOrder};
 use crate::pipeline::core_ir::{Action, CoreVal};
 use crate::pipeline::types::DeclineReason;
 
@@ -140,7 +140,7 @@ impl<'a> Spec<'a> {
                 reduces: Some(true),
             });
         }
-        let Some(order) = UnionOrder::of(a.reduces, b.reduces) else {
+        let UnionForm::Lazy(Some(order)) = UnionForm::of(a.reduces, b.reduces) else {
             return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: id,

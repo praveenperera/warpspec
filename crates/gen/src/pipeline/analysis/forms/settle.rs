@@ -360,7 +360,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         || self.class(e, frames, next) == SetClass::Enumerated
                             && self.settled_parts(x, frames, next)
                 }),
-                B::Print if built => args.last().is_some_and(of),
+                B::Print => args.last().is_some_and(of),
                 B::RandomElement if built => self.settled_parts(&args[0], frames, next),
                 // UNION keeps the repeats of every set it lists, not of one
                 B::BigUnion if self.asked == Asked::FewRepeats => {

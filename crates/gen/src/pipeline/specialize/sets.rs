@@ -34,7 +34,6 @@ mod structure;
 mod walk;
 
 use crate::pipeline::DeclineRule;
-use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
@@ -191,7 +190,7 @@ pub(super) enum SetVal<'a> {
     Value(CoreVal),
     /// A set TLC may hold lazily without a syntactic structure this pass decomposes: testing
     /// any member against it declines or traps instead of guessing canonical membership
-    Opaque,
+    Opaque(CoreVal),
     /// A set TLC may test in another order, or compute where this tests it by its parts
     Doubtful(Box<SetVal<'a>>),
     Listed(Vec<CoreVal>),
@@ -675,12 +674,12 @@ impl<'a> Spec<'a> {
                 }
                 Ok(SetVal::Product(out))
             }
-            SetForm::Union { order, parts } => {
+            SetForm::Union { held, parts } => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
                     out.push(self.form_val(p, st)?);
                 }
-                Ok(union(order, out))
+                self.union_val(held, out)
             }
             SetForm::Intersect(a, b) => {
                 let a = self.form_val(*a, st)?;
@@ -721,7 +720,7 @@ impl<'a> Spec<'a> {
                     if !matches!(sorts::of(&val), Sort::Set(_) | Sort::Dynamic | Sort::Bottom) {
                         return Ok(SetVal::Value(val));
                     }
-                    return Ok(SetVal::Opaque);
+                    return Ok(SetVal::Opaque(val));
                 }
                 let known = self.computed_val(st, expr, &env, &val);
                 let set = SetVal::Value(val);

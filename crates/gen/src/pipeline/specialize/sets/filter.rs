@@ -13,7 +13,7 @@ use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_boo
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::structure::ranked_fields;
-use crate::pipeline::analysis::{FuncKind, UnionOrder};
+use crate::pipeline::analysis::{FuncKind, UnionForm};
 use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
     Sort, Stmt,
@@ -517,14 +517,6 @@ impl<'a> Spec<'a> {
             acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
         }
         Ok(acc)
-    }
-}
-
-/// A union TLC tests `parts` of in `order`, or in one the syntax does not tell
-pub(super) fn union<'a>(order: Option<UnionOrder>, parts: Vec<SetVal<'a>>) -> SetVal<'a> {
-    match order {
-        Some(order) => SetVal::Union(order.arrange(parts)),
-        None => SetVal::Doubtful(Box::new(SetVal::Union(parts))),
     }
 }
 

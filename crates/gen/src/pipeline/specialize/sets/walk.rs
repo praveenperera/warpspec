@@ -34,7 +34,7 @@ impl SetVal<'_> {
             | SetVal::Subset(_) => true,
             SetVal::Product(factors) => !factors.is_empty(),
             SetVal::Value(_)
-            | SetVal::Opaque
+            | SetVal::Opaque(_)
             | SetVal::Doubtful(_)
             | SetVal::Listed(_)
             | SetVal::Nat
@@ -132,7 +132,7 @@ impl<'a> Spec<'a> {
                 let base = self.static_members(base, id)?;
                 self.each_subset(base, id, visit)
             }
-            SetVal::Opaque
+            SetVal::Opaque(_)
             | SetVal::Doubtful(_)
             | SetVal::Union(_)
             | SetVal::Intersect(..)
@@ -154,7 +154,7 @@ impl<'a> Spec<'a> {
             SetVal::Sourced(set) => return self.static_members(set, id),
             SetVal::Value(set) => Domain::Set(set.clone()),
             SetVal::Interval(lo, hi) => self.walked_interval(lo.clone(), hi.clone(), id)?,
-            SetVal::Opaque
+            SetVal::Opaque(_)
             | SetVal::Doubtful(_)
             | SetVal::Listed(_)
             | SetVal::Nat

@@ -120,7 +120,6 @@ const INIT_DECLINES: [Option<Decline>; 5] = [
     INCOMPLETE_WALK,
     None,
 ];
-const DFID: Option<Decline> = Some(Decline::Runner("incomplete depth-first action vector"));
 const GENERATE: Option<Decline> = Some(Decline::Runner(
     "generation where a failed build leaves the choices incomplete",
 ));
@@ -198,7 +197,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, DFID, None, GENERATE, None],
+        declines: [None, None, None, GENERATE, None],
     },
     // successor: a pruned successor skips its ACTION_CONSTRAINT
     pruned_action => Case {
@@ -228,7 +227,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, DFID, None, GENERATE, None],
+        declines: [None, None, None, GENERATE, None],
     },
     // successor: a pruned successor's invariants are still checked
     pruned_inv => Case {
@@ -303,7 +302,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, DFID, None, GENERATE, None],
+        declines: [None, None, None, GENERATE, None],
     },
     // successor: CONSTRAINT before the action properties in the search, after them in
     // simulation
@@ -325,7 +324,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, DFID, WALK, WALK, PROPERTY[4]],
+        declines: [None, None, WALK, WALK, PROPERTY[4]],
     },
     // successor: an action property's error is the property's failure in simulation (exit
     // 13), traced through the step
@@ -366,7 +365,7 @@ crate::support::case_tests! {
         ],
         counts: Some((2, 3, 1, 1)),
         walked: 2,
-        declines: [None, DFID, WALK, WALK, PROPERTY[4]],
+        declines: [None, None, WALK, WALK, PROPERTY[4]],
     },
     // initial state: TLC's -continue reports the false invariant and then the false initial
     // PROPERTY predicate on one state (exit 13), which every engine refuses rather than
