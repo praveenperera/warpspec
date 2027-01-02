@@ -124,7 +124,7 @@ impl Gather<'_> {
     fn add(&mut self, field: &Field) -> LR<bool> {
         match field {
             Field::BitSet { leaves, universe } => self.add_bits(leaves, universe),
-            Field::Fun { keys, range } => self.add_slots(keys, range),
+            Field::Fun { keys, range } => self.add_slots(keys, range.as_slice()),
             Field::Map {
                 present,
                 universe,
@@ -166,12 +166,11 @@ impl Gather<'_> {
     }
 
     /// Adds what is held at each of `keys`
-    fn add_slots(&mut self, keys: &[CanonValue], slots: &Slots) -> LR<bool> {
+    fn add_slots(&mut self, keys: &[CanonValue], slots: &[Field]) -> LR<bool> {
         let Some(owned) = self.group.owned(self.f, keys, self.l.tree)? else {
             return Ok(false);
         };
         if let [first, others @ ..] = owned.as_slice() {
-            let slots = slots.as_slice();
             let slots = |keys: &[usize]| keys.iter().map(|&i| &slots[i]).collect::<Vec<_>>();
             let first = slots(first);
             let alike = |other: &Vec<usize>| {
@@ -186,7 +185,7 @@ impl Gather<'_> {
         for (column, owned) in self.leaves.iter_mut().zip(owned) {
             for i in owned {
                 held[i] = true;
-                slots.as_slice()[i].each_leaf(&mut |leaf| {
+                slots[i].each_leaf(&mut |leaf| {
                     column.push(leaf);
                     Ok(())
                 })?;
@@ -211,7 +210,7 @@ impl Gather<'_> {
             Field::Fun { keys, range } => !self.moved(keys) && all(range.as_slice()),
             Field::Map {
                 universe, range, ..
-            } => !self.moved(universe) && all(range.as_slice()),
+            } => !self.moved(universe) && all(range),
         }
     }
 }
@@ -271,7 +270,7 @@ pub(super) fn same_encoding(a: &Field, b: &Field) -> bool {
                 universe: b,
                 range: y,
             },
-        ) => leaf(m, n) && a == b && slots(x, y),
+        ) => m.iter().map(|l| l.width()).eq(n.iter().map(|l| l.width())) && a == b && all(x, y),
         (Field::Seq { len: m, elems: x }, Field::Seq { len: n, elems: y }) => {
             let alike = match (m, n) {
                 (Length::Stored(m), Length::Stored(n)) => m.width() == n.width(),
