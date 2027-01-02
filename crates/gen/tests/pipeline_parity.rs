@@ -1799,8 +1799,7 @@ Inv == x \subseteq x",
     .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
-/// Always-raising TLC evaluation errors in invariants compile, while non-boolean invariants
-/// decline cleanly so replay never sees an unclaimed NotBoolean error
+/// Invariants TLC always fails to evaluate compile, those whose value is no Boolean among them
 #[test]
 fn raising_and_non_boolean_invariants_match_tlc() {
     case(
@@ -1822,7 +1821,7 @@ Next == x' = 1 - x
 Inv == x + 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    .compiles(invariant_error("Inv"), (1, 1, 1));
     case(
         "NonBooleanInvConditional",
         r"EXTENDS Integers
@@ -1832,11 +1831,7 @@ Next == x' = 1 - x
 Inv == IF x = 0 THEN TRUE ELSE 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .gives(Answer::Stops(
-        invariant_error("Inv"),
-        (2, 2, 2),
-        Some(TrapReason::Unsupported),
-    ));
+    .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
 /// Non-empty tuples stored in sequence-sorted temporaries prove Head/Tail total without
