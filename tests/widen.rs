@@ -154,6 +154,23 @@ fn intermediate_sequences_and_pruned_successors_keep_every_element() {
     }
 }
 
+/// A record is looked up in a set that holds another shape too, whatever its sequence's length
+#[test]
+fn a_record_is_found_among_records_of_two_shapes() {
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        // only a compiled search keeps a compact table
+        let ways = if backend == "interp" { 1 } else { 2 };
+        for flags in &[&[][..], &["--compact", "65536"]][..ways] {
+            let v = check("TwoShapes", backend, flags, 0);
+            assert_eq!(counts(&v), (4, 4, 4), "{backend} {flags:?}");
+            let v = check("TwoShapesClash", backend, flags, 76);
+            assert_eq!(counts(&v), (2, 2, 2), "{backend} {flags:?}");
+            assert_eq!(v["error"]["invariant"], "Clash", "{v}");
+            assert_eq!(trace_of(&v, "n"), [0, 1]);
+        }
+    }
+}
+
 /// Infinite domains and identity-sensitive values require the interpreter
 #[test]
 fn wide_and_mixed_values_keep_tlc_counts() {

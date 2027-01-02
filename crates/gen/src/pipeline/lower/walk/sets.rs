@@ -4,7 +4,7 @@ use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, Ty};
 use warpspec_value::canon::CanonValue;
 
-use super::super::compare::eq;
+use super::super::compare::{PackedTuple, eq};
 use super::super::mask;
 use super::super::mask::{Bits, UniverseId};
 use super::super::rep::{Kind, Rep, SetRep};
@@ -18,6 +18,23 @@ use crate::pipeline::types::Sort;
 
 /// The most members a set computed at run time may have for its subsets to be listed
 pub(super) const POWER_ROOM: u32 = 12;
+
+/// Whether a form can hold a value, as the run tells
+enum Fit {
+    Always,
+    If(StagedVal),
+    Never,
+}
+
+impl Fit {
+    fn and(self, other: Self) -> LR<Self> {
+        Ok(match (self, other) {
+            (Self::Never, _) | (_, Self::Never) => Self::Never,
+            (Self::Always, fit) | (fit, Self::Always) => fit,
+            (Self::If(a), Self::If(b)) => Self::If(a.and(b)?),
+        })
+    }
+}
 
 impl<'m> Ctx<'m> {
     pub(in crate::pipeline::lower) fn contains(
@@ -161,15 +178,71 @@ impl<'m> Ctx<'m> {
         if let Ok(coerced) = self.coerce(&mut Conversion::Pure, x.clone(), rep, sort, target) {
             return self.place_value(b, target, coerced, set);
         }
-        // a part that is a set takes statements to convert, as `{<<1, 2>>}` into a set of sets
-        // of sequences
-        match (rep, target) {
-            (Rep::Set(_) | Rep::Mask(_) | Rep::Members(..), _) => {
-                let coerced = self.coerce(&mut Conversion::Block(b), x, rep, sort, target)?;
-                self.place_value(b, target, coerced, set)
-            }
-            _ => self.place_value(b, rep, x, set),
+        // the universe finds some tuples packed in another form itself
+        if PackedTuple::new(listed, rep, self.u()).is_some() {
+            return self.place_value(b, rep, x, set);
         }
+        // a part that is a set or a sequence takes statements to convert, as `{<<1, 2>>}` into a
+        // set of sets of sequences
+        let x = b.share("sought", x)?;
+        let place = |b: &mut BlockBuilder<'_, '_>| {
+            let form = self.coerce(&mut Conversion::Block(b), x.clone(), rep, sort, target)?;
+            self.place_value(b, target, form, set)
+        };
+        match self.fits(&x, rep, target)? {
+            Fit::Always => place(b),
+            Fit::Never => Ok((Some(StagedVal::bool(false)), u64v(0))),
+            Fit::If(fits) => {
+                let found = b.let_val("found", StagedVal::bool(false))?;
+                let at = b.let_val("at", u64v(0))?;
+                carry(|held| {
+                    b.if_then(fits, |b| {
+                        let (hit, position) = held.hold(place(b))?;
+                        b.assign_local(&found, hit.unwrap_or_else(|| StagedVal::bool(true)))?;
+                        b.assign_local(&at, position)
+                    })
+                })?;
+                Ok((Some(found.get()), at.get()))
+            }
+        }
+    }
+
+    /// Whether `target` has a form for the value `x` of form `rep`, as far as the tuples in it
+    /// tell: no member of a universe of sequences is longer than its room, or has an element
+    /// past the bits of one
+    fn fits(&self, x: &StagedVal, rep: &Rep, target: &Rep) -> LR<Fit> {
+        let part =
+            |i: usize| -> LR<StagedVal> { Ok(x.clone().field(super::super::rep::index(i)?)?) };
+        let mut all = Fit::Always;
+        match (rep, target) {
+            (Rep::Record(from), Rep::Record(to)) => {
+                for (i, ((_, from), (_, to))) in from.iter().zip(to).enumerate() {
+                    all = all.and(self.fits(&part(i)?, from, to)?)?;
+                }
+            }
+            (Rep::Tuple(from), Rep::Tuple(to)) => {
+                for (i, (from, to)) in from.iter().zip(to).enumerate() {
+                    all = all.and(self.fits(&part(i)?, from, to)?)?;
+                }
+            }
+            (Rep::Tuple(from), Rep::Seq(_, spec)) if from.len() > spec.cap as usize => {
+                return Ok(Fit::Never);
+            }
+            (Rep::Tuple(from), Rep::Seq(to, spec)) => {
+                let code = spec.pack.map(|id| &self.u().seq_pack(id).elem);
+                for (i, from) in from.iter().enumerate() {
+                    let item = part(i)?;
+                    all = all.and(self.fits(&item, from, to)?)?;
+                    if let Some(code) = code.filter(|code| !code.always_fits())
+                        && *from == **to
+                    {
+                        all = all.and(Fit::If(code.fits(&item)?))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(all)
     }
 
     /// [`Self::place_form`] for a record of any of the forms `rows`. A universe that holds no
