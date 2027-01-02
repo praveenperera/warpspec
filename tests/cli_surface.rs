@@ -2297,3 +2297,237 @@ Live == <> (x = 5)
         assert!(r["speculative"].is_null(), "no_gpu={no_gpu}: {r}");
     }
 }
+
+#[test]
+fn restored_option_conflicts_limits_and_dfid() {
+    let dir = model();
+    for flag in ["--checkpoint", "--recover"] {
+        for other in [&["--continue"][..], &["--dfid", "5"], &["--gpu"]] {
+            let mut args = vec![flag, "d"];
+            args.extend_from_slice(other);
+            let r = run(check(&dir).args(&args), 1);
+            assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+            assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
+        }
+    }
+    let ck_dir = dir.path().join("ck");
+    let ck = run(
+        check(&dir).args(["--checkpoint", ck_dir.to_str().unwrap(), "--cpu"]),
+        0,
+    );
+    assert_eq!(ck["result"], "ok", "{ck}");
+    assert_eq!(ck["stats"]["generated"], 4, "{ck}");
+    assert_eq!(ck["stats"]["distinct"], 3, "{ck}");
+
+    for other in [
+        &["--slots", "64"][..],
+        &["--spill", "s"],
+        &["--frontier", "64"],
+        &["--trace-limit", "64"],
+        &["--dfid", "3"],
+        &["--checkpoint", "c"],
+        &["--recover", "c"],
+    ] {
+        let mut args = vec!["--simulate"];
+        args.extend_from_slice(other);
+        let r = run(check(&dir).args(&args), 1);
+        assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+        assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
+    }
+    for other in [
+        &["--dfid", "3"][..],
+        &["--checkpoint", "c"],
+        &["--recover", "c"],
+    ] {
+        let mut args = vec!["--generate"];
+        args.extend_from_slice(other);
+        let r = run(check(&dir).args(&args), 1);
+        assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+        assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
+    }
+    for bad in ["4294967297", "2^61", "2^63", "9223372036854775809"] {
+        let r = run(check(&dir).args(["--slots", bad]), 1);
+        assert_eq!(r["result"], "stopped", "{bad}: {r}");
+        assert_eq!(r["error"]["kind"], "usage", "{bad}: {r}");
+        let msg = r["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("at most 2^32 slots"), "{bad}: {msg}");
+    }
+    let jit_env = run(
+        check(&dir)
+            .arg("--cpu")
+            .env("WARPSPEC_CPU_BACKEND", " JIT "),
+        0,
+    );
+    assert_eq!(jit_env["cpu_backend"], "jit", "{jit_env}");
+    assert_eq!(jit_env["stats"]["distinct"], 3, "{jit_env}");
+    assert_eq!(jit_env["stats"]["generated"], 4, "{jit_env}");
+    let bad_env = run(check(&dir).arg("--cpu").env("WARPSPEC_CPU_BACKEND", "c"), 1);
+    assert_eq!(bad_env["result"], "stopped", "{bad_env}");
+    assert_eq!(bad_env["error"]["kind"], "usage", "{bad_env}");
+    let msg = bad_env["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("WARPSPEC_CPU_BACKEND") && msg.contains("expected auto, jit, rustc or interp"),
+        "{msg}"
+    );
+
+    let spec = dir.path().join("Ring.tla");
+    let cfg = dir.path().join("Ring.cfg");
+    let (spec_s, cfg_s) = (spec.to_str().unwrap(), cfg.to_str().unwrap());
+    for backend in [harness::AUTO_COLD, "interp", "jit"] {
+        for threads in ["4", "3"] {
+            let out = harness::run(&[
+                "check",
+                spec_s,
+                cfg_s,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--num-traces",
+                "10",
+                "--depth",
+                "4",
+                "--seed",
+                "5",
+                "--threads",
+                threads,
+                "--json",
+            ]);
+            let r = harness::json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} t={threads}: {r}");
+            assert_eq!(r["mode"], "simulate", "{backend} t={threads}: {r}");
+            assert_eq!(
+                r["threads"],
+                threads.parse::<u64>().unwrap(),
+                "{backend} t={threads}: {r}"
+            );
+            assert_eq!(r["simulation"]["traces"], 10, "{backend} t={threads}: {r}");
+            assert_eq!(
+                r["simulation"]["traces_completed"], 10,
+                "{backend} t={threads}: {r}"
+            );
+            assert_eq!(r["simulation"]["depth"], 4, "{backend} t={threads}: {r}");
+            assert_eq!(r["simulation"]["seed"], 5, "{backend} t={threads}: {r}");
+            assert_eq!(
+                r["simulation"]["states_generated"], 41,
+                "{backend} t={threads}: {r}"
+            );
+            if backend == "jit" {
+                assert_eq!(r["cpu_backend"], "jit", "{r}");
+            }
+        }
+        let out = harness::run(&[
+            "check",
+            spec_s,
+            cfg_s,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--generate",
+            "--num-traces",
+            "8",
+            "--depth",
+            "12",
+            "--seed",
+            "7",
+            "--aril",
+            "3",
+            "--json",
+        ]);
+        let r = harness::json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {r}");
+        assert_eq!(r["mode"], "simulate", "{backend}: {r}");
+        assert_eq!(r["simulation"]["traces"], 8, "{backend}: {r}");
+        assert_eq!(r["simulation"]["traces_completed"], 8, "{backend}: {r}");
+        assert_eq!(r["simulation"]["depth"], 12, "{backend}: {r}");
+        assert_eq!(r["simulation"]["seed"], 7, "{backend}: {r}");
+        assert_eq!(r["simulation"]["states_generated"], 97, "{backend}: {r}");
+        if backend == "jit" {
+            assert_eq!(r["cpu_backend"], "jit", "{r}");
+        }
+    }
+
+    let dfid_dir = tempfile::tempdir().unwrap();
+    let dfid_spec = dfid_dir.path().join("DfidFlags.tla");
+    let pass_cfg = dfid_dir.path().join("Pass.cfg");
+    let fail_cfg = dfid_dir.path().join("Fail.cfg");
+    fs::write(
+        &dfid_spec,
+        "---- MODULE DfidFlags ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 5\nInvBad == x < 2\nLive == <>(x = 4)\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        &pass_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Live\n",
+    )
+    .unwrap();
+    fs::write(
+        &fail_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT InvBad\nPROPERTY Live\n",
+    )
+    .unwrap();
+    for backend in [harness::AUTO_COLD, "interp", "jit"] {
+        let out = harness::run(&[
+            "check",
+            dfid_spec.to_str().unwrap(),
+            pass_cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--dfid",
+            "5",
+            "--threads",
+            "8",
+            "--skip-liveness",
+            "--no-deadlock",
+            "--no-trace",
+            "--json",
+        ]);
+        let r = harness::json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {r}");
+        assert_eq!(r["mode"], "dfid", "{backend}: {r}");
+        assert_eq!(r["threads"], 1, "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 10, "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 4, "{backend}: {r}");
+        assert_eq!(r["stats"]["depth"], 4, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["max_depth"], 5, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["complete"], true, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["deadlock"], false, "{backend}: {r}");
+        assert!(r["trace"].is_null(), "{backend}: {r}");
+        if backend == "jit" {
+            assert_eq!(r["cpu_backend"], "jit", "{r}");
+        }
+
+        let out = harness::run(&[
+            "check",
+            dfid_spec.to_str().unwrap(),
+            fail_cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--dfid",
+            "5",
+            "--threads",
+            "8",
+            "--skip-liveness",
+            "--no-deadlock",
+            "--no-trace",
+            "--json",
+        ]);
+        let r = harness::json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {r}");
+        assert_eq!(r["mode"], "dfid", "{backend}: {r}");
+        assert_eq!(r["threads"], 1, "{backend}: {r}");
+        assert_eq!(r["violation"]["property"], "InvBad", "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 4, "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{backend}: {r}");
+        assert_eq!(r["stats"]["depth"], 3, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["max_depth"], 5, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["complete"], false, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["deadlock"], false, "{backend}: {r}");
+        assert!(r["trace"].is_null(), "{backend}: {r}");
+        if backend == "jit" {
+            assert_eq!(r["cpu_backend"], "jit", "{r}");
+        }
+    }
+}
