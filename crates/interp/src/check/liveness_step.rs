@@ -193,8 +193,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
         let steps = if g.view {
-            let steps = ViewReplay::new(self).safety_path(path)?;
-            if !self.violates(&g.plan, &property, &steps) {
+            let replay = ViewReplay::new(self);
+            let steps = replay.safety_path(path)?;
+            if !self.violates(&g.plan, &property, &steps) && !replay.merges_nothing(path, &steps)? {
                 return Err(Fault::unsupported(format!(
                     "TLC's counterexample to {property} is a path of merged states, and the \
                      behavior recovered from it does not violate {property}"
@@ -273,8 +274,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let Some(g) = self.live.as_ref().filter(|_| self.by_orbits()) else {
             return Ok(false);
         };
-        let steps = ViewReplay::new(self).safety_path(path)?;
-        if self.violates(&g.plan, property, &steps) {
+        let replay = ViewReplay::new(self);
+        let steps = replay.safety_path(path)?;
+        if self.violates(&g.plan, property, &steps) || replay.merges_nothing(path, &steps)? {
             return Ok(false);
         }
         let plan = self.live.take().map(|g| Box::new(g.plan));

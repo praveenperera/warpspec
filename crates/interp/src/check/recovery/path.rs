@@ -21,6 +21,21 @@ use crate::check::verdict::CheckRaised;
 use crate::check::witness::Evidence;
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Whether `generated` is the state `kept`. A state kept under a VIEW still holds its sets
+    /// as its step built them, so the values are compared, not their forms
+    pub(super) fn same_state(&self, generated: &List<Value>, kept: &List<Value>) -> R<bool> {
+        if generated == kept {
+            return Ok(true);
+        }
+        let m = self.m;
+        let _deferred = m.defer(Deferral::Verification);
+        let same = m.fast_tool(|| compare_held_state(kept, generated, m.budget()));
+        Ok(matches!(
+            same.map_err(recovered_fault)?,
+            HeldComparison::Equal
+        ))
+    }
+
     /// The states from an initial one to `at`, each with the action into it
     pub(in crate::check) fn path(&self, at: &At) -> Vec<Step> {
         let mut out = Vec::new();
@@ -94,19 +109,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             key
         };
-        // A state kept under a VIEW still holds its sets as its step built them, so the values
-        // are compared, not their forms
-        let same_state = |generated: &List<Value>, kept: &List<Value>| -> R<bool> {
-            if generated == kept {
-                return Ok(true);
-            }
-            let _deferred = m.defer(Deferral::Verification);
-            let same = m.fast_tool(|| compare_held_state(kept, generated, m.budget()));
-            Ok(matches!(
-                same.map_err(recovered_fault)?,
-                HeldComparison::Equal
-            ))
-        };
         if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
             m.set_rng_state(self.init_rng);
             let want = stored(first);
@@ -130,7 +132,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(true);
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
-                    if !same_state(effective, want_state)? {
+                    if !self.same_state(effective, want_state)? {
                         *problem = Some("an earlier initial state that fingerprints alike");
                         return Ok(false);
                     }
@@ -265,7 +267,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         if key != *want {
                             return Ok(true);
                         }
-                        same_state(norm_t.as_ref().unwrap_or(&t), to)?
+                        self.same_state(norm_t.as_ref().unwrap_or(&t), to)?
                     };
                     let named = label
                         .as_ref()

@@ -8162,37 +8162,39 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
             }
         }
     }
-    // two trips around the view cycle return to the initial concrete state, which a compiled
-    // search's replay, one trip long, does not reach
-    let v = declined_then_answered_with(
-        &[
+    // two trips around the view cycle return to the initial concrete state, on every engine
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let spec = [
             "specs/regress/ViewLive.tla",
             "specs/regress/ViewLiveFail.cfg",
-        ],
-        ("runner", "replay of the counterexample to Settles reaches"),
-        13,
-        (2, 3, 2),
-    );
-    let lasso = &v["lasso_trace"];
-    let states: Vec<_> = lasso["cycle"]
-        .as_array()
-        .expect("a cycle")
-        .iter()
-        .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
-        .collect();
-    assert_eq!(
-        states,
-        [
-            (serde_json::json!(0), serde_json::json!(0)),
-            (serde_json::json!(1), serde_json::json!(1)),
-            (serde_json::json!(0), serde_json::json!(2)),
-            (serde_json::json!(1), serde_json::json!(3))
-        ],
-        "{v}"
-    );
-    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
-    assert_eq!(lasso["back_to"]["state"], 1, "{v}");
-    assert_eq!(lasso["back_to"]["action"], "Next", "{v}");
+        ];
+        let on = ["--cpu", "--cpu-backend", backend, "--json"];
+        let o = run(&[&["check"][..], &spec, &on].concat());
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Settles", "{backend}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<_> = lasso["cycle"]
+            .as_array()
+            .expect("a cycle")
+            .iter()
+            .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (serde_json::json!(0), serde_json::json!(0)),
+                (serde_json::json!(1), serde_json::json!(1)),
+                (serde_json::json!(0), serde_json::json!(2)),
+                (serde_json::json!(1), serde_json::json!(3))
+            ],
+            "{backend}: {v}"
+        );
+        assert_eq!(lasso["stem"], serde_json::json!([]), "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["state"], 1, "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "Next", "{backend}: {v}");
+    }
 }
 
 #[test]

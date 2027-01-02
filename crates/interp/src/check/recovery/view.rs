@@ -338,6 +338,32 @@ impl<'s, 'm, 'p, E: Evidence> ViewReplay<'s, 'm, 'p, E> {
         Ok(steps)
     }
 
+    /// Whether no other state is merged into the ones `path` keeps: `steps` recovered each
+    /// node's own, and so is every successor of one that stays on the path. The tableau then
+    /// followed this very behavior, in whatever form each step built its values
+    pub(in crate::check) fn merges_nothing(&self, path: &[u32], steps: &[Step]) -> R<bool> {
+        let kept = |node: u32| &self.search.nodes[node as usize].state;
+        for (&node, step) in path.iter().zip(steps) {
+            if !self.search.same_state(&step.0, kept(node))? {
+                return Ok(false);
+            }
+            let from = live::Replay::number(self, &step.0)?;
+            let Some(all) = self.successors(from)? else {
+                return Ok(false);
+            };
+            for x in all.iter() {
+                let Some(to) = x.node.filter(|n| path.contains(n)) else {
+                    continue;
+                };
+                let t = live::Replay::state(self, x.number);
+                if !self.search.same_state(&t, kept(to))? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(path.len() == steps.len())
+    }
+
     /// The successors of the state numbered `from`, all of them, as [`ViewReplay::succs`]
     /// keeps them
     fn successors(&self, from: u32) -> R<Option<Rc<[ViewSucc]>>> {
