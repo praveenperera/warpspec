@@ -1796,6 +1796,7 @@ fn pinned_set_error(ctx: Context, probe: &Probe) -> Option<(Reference, Option<Ve
             end,
             counts: Some(counts),
             prints: Vec::new(),
+            trace: Vec::new(),
         },
         verdict,
     ))
