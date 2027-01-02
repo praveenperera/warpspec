@@ -224,6 +224,45 @@ crate::support::case_tests! {
     measured => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len([a : {x, "a"}]) = 1"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
 }
 
+/// TLC sorts a successor only once every constraint has let it through, so one that holds a set
+/// it cannot list is an error only where it is kept
+#[test]
+fn a_pruned_successor_is_never_listed() {
+    for set in [
+        r#"SUBSET {x, "a"}"#,
+        r#"SUBSET {0, "a"}"#,
+        r#"[{1} -> {x, "a"}]"#,
+        r#"[{x, "a"} -> {1}]"#,
+        r#"(SUBSET {x, "a"}) \cup {{1}}"#,
+        r#"<<{x, "a"}, 1>>"#,
+    ] {
+        for (constraint, want) in [
+            ("x # 1", Answer::new(0, (2, 3, 2))),
+            (
+                "y = {} \\/ x = 1",
+                Answer::new(75, (1, 2, 1)).trace(&["x = 0, y = {}"]),
+            ),
+        ] {
+            let tla = format!(
+                "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = {{}}\n\
+                 Next == (x = 0 /\\ x' = 1 /\\ y' = {set}) \\/ (x = 0 /\\ x' = 2 /\\ y' = {{}})\n\
+                 Con == {constraint}\n====\n"
+            );
+            let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
+            for backend in BACKENDS.into_iter().chain(["interp"]) {
+                for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                    want.assert_on(
+                        backend,
+                        &format!("{set} under {constraint} on {at}"),
+                        code,
+                        &v,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `Assert` writes its message before it raises, so a set there that TLC cannot sort is the
 /// error it reports. A compiled search stops at any other message known only at run time
 #[test]
