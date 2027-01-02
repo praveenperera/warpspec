@@ -19,7 +19,7 @@ pub(crate) mod collect;
 #[path = "refusals.rs"]
 mod refusals;
 const BASELINE: &str = include_str!("../../../../results/tlc-suite/baseline.tsv");
-const MODELS: &str = include_str!("../../../../results/examples-models.tsv");
+pub(super) const MODELS: &str = include_str!("../../../../results/examples-models.tsv");
 const EXAMPLES: &str = include_str!("../../../../results/examples-revision.txt");
 const ORACLE: &str = include_str!("../../../../results/examples-oracle.tsv");
 
@@ -193,7 +193,8 @@ pub(super) enum RequestedCpu {
 
 #[derive(strum_macros::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Side {
     Baseline,
     Candidate,
@@ -215,6 +216,8 @@ impl Version {
 }
 
 impl Side {
+    pub(super) const BOTH: [Self; 2] = [Self::Baseline, Self::Candidate];
+
     pub(super) fn label(self) -> &'static str {
         self.into()
     }
@@ -273,6 +276,8 @@ pub(super) enum TlcPrints {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Outcome {
     Timeout,
+    /// The run was ended at the memory limit, which is no answer either
+    Memory,
     Stopped {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy: Option<LegacyReport>,
@@ -378,7 +383,7 @@ impl Outcome {
     fn answer(&self) -> Option<&Answer> {
         match self {
             Self::Answer(a) => Some(a),
-            Self::Timeout | Self::Stopped { .. } => None,
+            Self::Timeout | Self::Memory | Self::Stopped { .. } => None,
         }
     }
 
@@ -386,14 +391,14 @@ impl Outcome {
         match self {
             Self::Answer(a) => Observed::Answer(a.clone()),
             Self::Stopped { .. } => Observed::Refused,
-            Self::Timeout => Observed::Timeout,
+            Self::Timeout | Self::Memory => Observed::Timeout,
         }
     }
 
     /// Why this cannot be a run of `config`, if it cannot
     pub(super) fn inconsistency(&self, config: CorpusConfig, side: Side) -> Option<String> {
         let (policy, backend) = match self {
-            Self::Timeout => return None,
+            Self::Timeout | Self::Memory => return None,
             Self::Stopped {
                 legacy,
                 backend,
@@ -888,7 +893,7 @@ impl Corpus {
             {
                 invalid(format!("incomplete {label} corpus inventory"));
             }
-            let verified = runs.judge(config, &oracles, invalid);
+            let verified = runs.judge(config, &self.previous, &oracles, invalid)?;
             if verified < 25 {
                 invalid(format!(
                     "{label} verified only {verified} corpus answers against TLC"
@@ -903,7 +908,7 @@ impl Corpus {
     pub(super) fn regressions(&self, invalid: &mut impl FnMut(String)) -> Result<()> {
         let oracles = oracles()?;
         for (config, runs) in self.configs() {
-            runs.judge(config, &oracles, invalid);
+            runs.judge(config, &self.previous, &oracles, invalid)?;
         }
         Ok(())
     }
@@ -914,9 +919,10 @@ impl CorpusRuns {
     fn judge(
         &self,
         config: CorpusConfig,
+        previous: &CommitSha,
         oracles: &BTreeMap<&str, OracleResult>,
         invalid: &mut impl FnMut(String),
-    ) -> u64 {
+    ) -> Result<u64> {
         let label = config.label();
         let mut verified = 0;
         for (name, pair) in &self.rows {
@@ -925,11 +931,25 @@ impl CorpusRuns {
                 continue;
             };
             match judge_pair(name, config, pair, result.success()) {
-                Ok(ok) => verified += u64::from(ok),
+                Ok(PairResult::Verified) => verified += 1,
+                Ok(PairResult::NoEvidence) => {}
+                Ok(PairResult::StoppedAtLimit { limit, stop }) => {
+                    match refusals::accepted_stop(name, config, stop, previous)? {
+                        Some(reason) => eprintln!(
+                            "note: accepted {label} stop ({stop}) of {name}, where the baseline \
+                             reached the {limit} limit: {}",
+                            reason.as_str()
+                        ),
+                        None => invalid(format!(
+                            "{label} corpus run of {name}: the candidate stopped ({stop}) where \
+                             the baseline reached the {limit} limit, and no accepted stop covers it"
+                        )),
+                    }
+                }
                 Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
             }
         }
-        verified
+        Ok(verified)
     }
 }
 
@@ -1003,6 +1023,26 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
     Ok(oracles)
 }
 
+/// What a pair that is no failure by itself shows
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PairResult {
+    /// The candidate gave TLC's answer
+    Verified,
+    /// Nothing was lost, and nothing was verified either
+    NoEvidence,
+    /// The candidate stopped where the baseline only ran out of time or memory. Whether the
+    /// baseline would have answered is unknown, so only a listed stop is acceptable
+    StoppedAtLimit { limit: Limit, stop: SuiteStop },
+}
+
+/// A limit on every corpus run
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum_macros::Display)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum Limit {
+    Time,
+    Memory,
+}
+
 /// One pair of `model`'s runs in `config`, against TLC's success where the oracle records one:
 /// whether the candidate is verified evidence, or why the pair fails. A candidate that
 /// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
@@ -1016,7 +1056,7 @@ pub(super) fn judge_pair(
     config: CorpusConfig,
     pair: &Pair,
     oracle: Option<&Totals>,
-) -> Result<bool, String> {
+) -> Result<PairResult, String> {
     for (side, run) in [
         (Side::Baseline, &pair.baseline),
         (Side::Candidate, &pair.candidate),
@@ -1029,6 +1069,14 @@ pub(super) fn judge_pair(
         return Err("TLC refutes the candidate's counterexample".into());
     }
     let corrects_prints = pair.corrects_prints()?;
+    let limit = match pair.baseline {
+        Outcome::Timeout => Some(Limit::Time),
+        Outcome::Memory => Some(Limit::Memory),
+        Outcome::Stopped { .. } | Outcome::Answer(_) => None,
+    };
+    if let (Some(limit), Outcome::Stopped { stop, .. }) = (limit, &pair.candidate) {
+        return Ok(PairResult::StoppedAtLimit { limit, stop: *stop });
+    }
     let expected = match (oracle, pair.baseline.answer()) {
         // TLC's answer, once given, must stay
         (Some(tlc), Some(b)) if tlc.agrees(b) => oracle::Expected::MatchTlc(tlc.clone()),
@@ -1045,22 +1093,24 @@ pub(super) fn judge_pair(
             Some(b) if oracle.is_some_and(|t| t.agrees(b)) && !same(b) => {
                 Err("the prints, failure or counterexample changed".into())
             }
-            _ => Ok(true),
+            _ => Ok(PairResult::Verified),
         },
         Judgment::Unjudged => match (pair.baseline.answer(), pair.candidate.answer()) {
             (Some(b), None) if b.refuted() && matches!(pair.candidate, Outcome::Stopped { .. }) => {
-                Ok(false)
+                Ok(PairResult::NoEvidence)
             }
-            (Some(_), None) if refusals::accepts(model, config, pair) => Ok(false),
-            (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(false),
+            (Some(_), None) if refusals::accepts(model, config, pair) => Ok(PairResult::NoEvidence),
+            (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(PairResult::NoEvidence),
             (Some(b), _) if !same(b) => Err("changed an answer no oracle can judge".into()),
-            _ => Ok(false),
+            _ => Ok(PairResult::NoEvidence),
         },
         // a timeout loses even a wrong answer, which only TLC's answer or a stop may replace
         Judgment::Unanswered if pair.baseline.answer().is_some() => {
-            Err("the baseline's answer was lost to a timeout".into())
+            Err("the baseline's answer was lost to the time or memory limit".into())
         }
-        Judgment::Refused | Judgment::Unanswered | Judgment::Deviation => Ok(false),
+        Judgment::Refused | Judgment::Unanswered | Judgment::Deviation => {
+            Ok(PairResult::NoEvidence)
+        }
     }
 }
 

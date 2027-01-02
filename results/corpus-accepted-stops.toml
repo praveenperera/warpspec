@@ -1,0 +1,8 @@
+# Stops of the release candidate that the corpus comparison accepts although the previous
+# release, on the same model and configuration, only reached the time or memory limit. Without
+# an entry such a stop fails, since the previous release might have answered with more room.
+#
+# Each [[stop]] requires model (the Examples configuration path), configs (any of "default",
+# "jit", "cpu" and "cpu_jit"), stop (the candidate's stop, e.g. "generation:unsupported"),
+# previous (the commit of the previous release, whose limit it excuses) and reason.
+stop = []

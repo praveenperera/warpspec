@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{env, process::Stdio, time::Duration};
 use summaries::{
-    Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
+    Backend, CorpusConfig, LegacyReport, Limit, Origin, Outcome, Pair, Side, TlcPrints, Witness,
     WitnessCheck,
 };
 
@@ -324,19 +324,16 @@ fn campaign(path: &Path, commit_sha: CommitSha) -> Result<Campaign> {
     })
 }
 
+/// The release build, besides its target directory
+const BUILD: [&str; 5] = ["build", "--locked", "--release", "-p", "warpspec"];
+
 fn build(root: &Path) -> Result<PathBuf> {
     let target = root.join("target/release-evidence");
     util::run_checked(
         util::cargo()
             .current_dir(root)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "warpspec",
-                "--target-dir",
-            ])
+            .args(BUILD)
+            .arg("--target-dir")
             .arg(&target)
             .stdout(Stdio::null()),
     )?;
@@ -568,7 +565,9 @@ impl Witnesses {
             Outcome::Answer(answer) if Pair::needs_tlc_prints(baseline, candidate) => {
                 Some(self.prints(spec, cfg, answer))
             }
-            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout => None,
+            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout | Outcome::Memory => {
+                None
+            }
         }
     }
 
@@ -784,33 +783,153 @@ fn check_command(bin: &Path, spec: &Path, cfg: &Path, config: CorpusConfig) -> C
     check_command_with_env(bin, spec, cfg, config, env::vars_os().map(|(key, _)| key))
 }
 
-fn check(
-    side: Side,
+/// How often a run's memory is read. v0.4.0 can take another GiB within 300 ms, and a run must be
+/// ended before it takes the memory of the command that runs it
+const MEMORY_WATCH: Duration = Duration::from_millis(20);
+
+/// The process `root` and all it started, directly or not, and their resident memory in KiB
+#[cfg(target_os = "linux")]
+fn process_tree(root: libc::pid_t) -> Result<(Vec<libc::pid_t>, u64)> {
+    // SAFETY: sysconf(3) only reads a constant
+    let page_kib = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })? / 1024;
+    let (mut tree, mut rss_kib) = (Vec::new(), 0);
+    let mut next = vec![root];
+    while let Some(pid) = next.pop() {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        // any of these files can be gone, as the process can end at any moment
+        let Ok(statm) = fs::read_to_string(process.join("statm")) else {
+            continue;
+        };
+        let pages = statm.split_whitespace().nth(1);
+        let pages = pages.ok_or_else(|| eyre!("unexpected statm {statm:?}"))?;
+        tree.push(pid);
+        rss_kib += pages.parse::<u64>()? * page_kib;
+        let Ok(threads) = fs::read_dir(process.join("task")) else {
+            continue;
+        };
+        for thread in threads.flatten() {
+            let children = fs::read_to_string(thread.path().join("children")).unwrap_or_default();
+            for child in children.split_whitespace() {
+                next.push(child.parse()?);
+            }
+        }
+    }
+    Ok((tree, rss_kib))
+}
+
+/// The process `root` and all it started, directly or not, and their resident memory in KiB
+#[cfg(not(target_os = "linux"))]
+fn process_tree(root: libc::pid_t) -> Result<(Vec<libc::pid_t>, u64)> {
+    let processes = output(Command::new("ps").args(["-axo", "pid=,ppid=,rss="]))?
+        .lines()
+        .map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [pid, parent, rss] = fields[..] else {
+                bail!("unexpected ps row {line:?}");
+            };
+            Ok((pid.parse()?, parent.parse()?, rss.parse()?))
+        })
+        .collect::<Result<Vec<(libc::pid_t, libc::pid_t, u64)>>>()?;
+    let (mut tree, mut rss_kib) = (Vec::new(), 0);
+    let mut next = vec![root];
+    while let Some(id) = next.pop() {
+        for &(pid, parent, rss) in &processes {
+            if pid == id {
+                tree.push(pid);
+                rss_kib += rss;
+            } else if parent == id {
+                next.push(pid);
+            }
+        }
+    }
+    Ok((tree, rss_kib))
+}
+
+/// Captures `cmd`, or nothing if it and all it started came to hold more than `memory_mib` and
+/// were killed. Following parents finds the search v0.4.0 runs in a process group of its own
+fn capture_within(
+    cmd: &mut Command,
+    time: Duration,
+    memory_mib: NonZeroU64,
+) -> Result<Option<Waited<util::Captured>>> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (started, start) = channel();
+    let (ended, end) = channel::<()>();
+    std::thread::scope(|scope| {
+        let watch = scope.spawn(move || -> Result<bool> {
+            let Ok(root) = start.recv() else {
+                return Ok(false);
+            };
+            let root = libc::pid_t::try_from(root)?;
+            while end.recv_timeout(MEMORY_WATCH) == Err(RecvTimeoutError::Timeout) {
+                let (tree, rss_kib) = process_tree(root)?;
+                if rss_kib > memory_mib.get() * 1024 {
+                    for pid in tree {
+                        // SAFETY: kill(2) on a process of the command, which is still waited on
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        let captured = util::capture_started(cmd, Some(time), |pid| {
+            // the watch ends only after this command does
+            let _ = started.send(pid);
+        });
+        drop(ended);
+        let over = watch.join().map_err(|_| eyre!("memory watch panicked"))??;
+        if over { Ok(None) } else { captured.map(Some) }
+    })
+}
+
+/// Runs one configuration of a model with the GPU hidden and `cache` as its only cache, so no
+/// code another command compiled can take part
+fn run_check(
     bin: &Path,
-    examples: &Path,
-    spec: &str,
-    cfg: &str,
+    spec: &Path,
+    cfg: &Path,
     config: CorpusConfig,
-    witnesses: &Witnesses,
-) -> Result<corpus::Run> {
-    let (spec, cfg_path) = (examples.join(spec), examples.join(cfg));
-    let mut cmd = check_command(bin, &spec, &cfg_path, config);
-    let Waited::Done(out) = util::capture(&mut cmd, Some(corpus::TIMEOUT))? else {
-        return Ok(corpus::Run::Timeout);
+    cache: &Path,
+) -> Result<corpus::RawRun> {
+    let mut cmd = check_command(bin, spec, cfg, config);
+    cmd.env("XDG_CACHE_HOME", cache).envs(corpus::HIDDEN_GPU);
+    let out = match capture_within(&mut cmd, corpus::TIMEOUT, corpus::MEMORY_MIB)? {
+        None => return Ok(corpus::RawRun::Memory),
+        Some(Waited::TimedOut) => return Ok(corpus::RawRun::Timeout),
+        Some(Waited::Done(out)) => out,
     };
     crate::verify::check_diagnostic(&out.stderr)?;
-    let line = out
+    let report = out
         .stdout
         .lines()
         .next_back()
-        .ok_or_else(|| eyre!("no report ({})", out.status))?;
-    // a run its configuration rules out is kept, so the capture reports every such run at once
-    answer(
-        side,
-        serde_json::from_str(line)?,
-        out.status.code(),
-        |raw| witnesses.check(&spec, &cfg_path, raw),
-    )
+        .ok_or_else(|| eyre!("no report ({})", out.status))?
+        .to_owned();
+    let exit_code = out
+        .status
+        .code()
+        .ok_or_else(|| eyre!("the run was killed ({})", out.status))?;
+    Ok(corpus::RawRun::Report { exit_code, report })
+}
+
+/// What a raw run says, with its counterexample replayed by `witness`. A run its configuration
+/// rules out is kept, so the capture reports every such run at once
+fn read_run(
+    side: Side,
+    raw: &corpus::RawRun,
+    witness: impl FnOnce(&Value) -> WitnessCheck,
+) -> Result<corpus::Run> {
+    match raw {
+        corpus::RawRun::Timeout => Ok(corpus::Run::Timeout),
+        corpus::RawRun::Memory => Ok(corpus::Run::Memory),
+        corpus::RawRun::Report { exit_code, report } => answer(
+            side,
+            serde_json::from_str(report)?,
+            Some(*exit_code),
+            witness,
+        ),
+    }
 }
 
 fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
@@ -1040,6 +1159,30 @@ mod tests {
         assert_eq!(origin(report("jit", "init_evaluation")), Origin::Check);
     }
 
+    #[test]
+    fn a_run_over_its_memory_is_ended_with_everything_it_started() {
+        let limit = NonZeroU64::new(40).unwrap();
+        let time = Duration::from_secs(50);
+        // `tail` holds an input without a newline until its end, here in its own process group
+        let hungry =
+            "set -m; (head -c 200000000 /dev/zero; sleep 50.0417) | tail -n 1 >/dev/null & wait";
+        let over = capture_within(Command::new("bash").args(["-c", hungry]), time, limit);
+        assert!(over.unwrap().is_none());
+        let left = Command::new("pgrep")
+            .args(["-fx", "sleep 50.0417"])
+            .status()
+            .unwrap();
+        assert_eq!(left.code(), Some(1), "no process matches");
+
+        let small = "sleep 0.6; echo done";
+        let Some(Waited::Done(out)) =
+            capture_within(Command::new("sh").args(["-c", small]), time, limit).unwrap()
+        else {
+            panic!("a small run ends by itself")
+        };
+        assert_eq!(out.stdout, "done\n");
+    }
+
     /// The fields v0.5.0's report of an ASSUME-only model has
     fn no_states() -> Value {
         json!({
@@ -1206,7 +1349,11 @@ mod tests {
                 };
                 summaries::judge_pair("model", CorpusConfig::Jit, &pair, None)
             };
-            assert_eq!(judge(&one_line, &wrapped), Ok(false), "{spec:?}");
+            assert_eq!(
+                judge(&one_line, &wrapped),
+                Ok(summaries::PairResult::NoEvidence),
+                "{spec:?}"
+            );
             assert_eq!(
                 judge(&wrapped, &one_line),
                 Err("the prints changed, and TLC does not print the candidate's".into()),
@@ -1228,7 +1375,7 @@ mod tests {
 
     #[test]
     fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
-        use summaries::judge_pair;
+        use summaries::{PairResult, judge_pair};
         // the fields of both releases' reports of the model
         let baseline = json!({
             "tool": "warpspec", "version": "0.4.0", "result": "violation", "exit_code": 13,
@@ -1257,7 +1404,7 @@ mod tests {
             let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
             judge_pair(model, CorpusConfig::Cpu, &pair, None)
         };
-        assert_eq!(judge(&baseline), Ok(false));
+        assert_eq!(judge(&baseline), Ok(PairResult::NoEvidence));
         let mut other = baseline;
         other["violation"]["property"] = json!("AllExtending");
         assert!(judge(&other).is_err());
@@ -1397,7 +1544,7 @@ mod tests {
                     assert_eq!(stop.to_string(), kind);
                     assert_eq!(backend, gpu.then_some(Backend::Cuda));
                 }
-                Outcome::Timeout => panic!("expected {kind}"),
+                Outcome::Timeout | Outcome::Memory => panic!("expected {kind}"),
             }
             assert!(run(Side::Candidate, raw.clone()).is_err());
             raw["version"] = json!("0.5.0");

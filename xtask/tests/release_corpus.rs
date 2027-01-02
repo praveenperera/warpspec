@@ -73,6 +73,13 @@ echo 'rustc 1.90.0 (stub)'"#,
         r#"
 test "$1" = check
 cfg=$3
+# hidden from the GPU, and with a cache that only this model's runs on this release share
+test "${CUDA_VISIBLE_DEVICES-unset}" = ""
+case "$XDG_CACHE_HOME" in "$ROOT"/inputs/*) ;; *) exit 1 ;; esac
+mkdir -p "$XDG_CACHE_HOME"
+echo "$0 $cfg" > "$XDG_CACHE_HOME/now"
+test ! -f "$XDG_CACHE_HOME/first" || cmp "$XDG_CACHE_HOME/now" "$XDG_CACHE_HOME/first"
+mv "$XDG_CACHE_HOME/now" "$XDG_CACHE_HOME/first"
 test "$4 $5 $6" = "--json --threads 1"
 shift 6
 case "$*" in
@@ -310,11 +317,12 @@ fn release_record_reuses_only_complete_unchanged_captures() {
         "missing field `cpu_jit`",
     );
     for (key, value) in [
-        ("threads", json!(2)),
-        ("hardware_sha256", json!("b".repeat(64))),
+        ("/settings/threads", json!(2)),
+        ("/settings/memory_mib", json!(1)),
+        ("/hardware_sha256", json!("b".repeat(64))),
     ] {
         let mut bad = saved.clone();
-        bad["execution"][key] = value;
+        *bad["execution"].pointer_mut(key).unwrap() = value;
         reject(
             &serde_json::to_vec(&bad).unwrap(),
             "platform or hardware differs",
@@ -347,7 +355,20 @@ fn release_record_reuses_only_complete_unchanged_captures() {
     wrong["answer"]["totals"]["counts"]["depth"] = json!(29);
     let stop =
         |kind: &str, exit| json!({"result":"stopped","stop":kind,"backend":"jit","exit_code":exit});
-    for baseline in [wrong, stop("capacity", 1), json!({"result":"timeout"})] {
+    // a valid change reaches the independent receipt check
+    let unchanged = "no matching capture checksum";
+    for (baseline, accepted) in [
+        (wrong, unchanged),
+        (stop("capacity", 1), unchanged),
+        (
+            json!({"result":"timeout"}),
+            "the candidate stopped (runner:unsupported) where the baseline reached the time limit",
+        ),
+        (
+            json!({"result":"memory"}),
+            "the candidate stopped (runner:unsupported) where the baseline reached the memory limit",
+        ),
+    ] {
         let mut changed = saved.clone();
         changed["checks"]["jit"]["rows"][passing]["baseline"] = baseline;
         for (kind, exit, reason) in [
@@ -357,8 +378,7 @@ fn release_record_reuses_only_complete_unchanged_captures() {
             ("usage", 1, "invalid corpus stop usage"),
             ("spec", 150, "invalid stopped exit code 150"),
             ("config", 151, "invalid stopped exit code 151"),
-            // a valid change reaches the independent receipt check
-            ("runner:unsupported", 1, "no matching capture checksum"),
+            ("runner:unsupported", 1, accepted),
         ] {
             changed["checks"]["jit"]["rows"][passing]["candidate"] = stop(kind, exit);
             reject(&serde_json::to_vec(&changed).unwrap(), reason);

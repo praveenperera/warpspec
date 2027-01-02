@@ -4,6 +4,9 @@
 //! only that release's exact answer giving way to the candidate's exact refusal, in the listed
 //! configurations. A timeout, another stop, another previous answer or an unlisted model is
 //! still a lost answer, and no entry applies where TLC's success is on record
+//!
+//! `results/corpus-accepted-stops.toml` lists the other accepted stops: those where the previous
+//! release only reached the time or memory limit, so that nobody knows whether it had an answer
 
 use serde_json::{Value, json};
 
@@ -29,6 +32,74 @@ const ACCEPTED: &[AcceptedRefusal] = &[AcceptedRefusal {
         backend: Backend::Interp,
     },
 }];
+
+const STOPS: &str = include_str!("../../../../results/corpus-accepted-stops.toml");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedStops {
+    stop: Vec<AcceptedStop>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedStop {
+    model: String,
+    configs: BTreeSet<CorpusConfig>,
+    stop: SuiteStop,
+    previous: CommitSha,
+    reason: Label,
+}
+
+impl AcceptedStops {
+    fn parse(text: &str) -> Result<Self> {
+        let list: Self = toml::from_str(text)?;
+        let models = models(MODELS)?;
+        let mut seen = BTreeSet::new();
+        for entry in &list.stop {
+            if !models.contains_key(&entry.model) || entry.configs.is_empty() {
+                bail!("no corpus run of {} to accept a stop of", entry.model);
+            }
+            for &config in &entry.configs {
+                if !seen.insert((&entry.model, config)) {
+                    bail!("two accepted {} stops of {}", config.label(), entry.model);
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    /// The reason to accept the candidate's `stop`, if it is listed
+    fn reason(
+        &self,
+        model: &str,
+        config: CorpusConfig,
+        stop: SuiteStop,
+        previous: &CommitSha,
+    ) -> Option<&Label> {
+        self.stop
+            .iter()
+            .find(|entry| {
+                entry.model == model
+                    && entry.configs.contains(&config)
+                    && entry.stop == stop
+                    && entry.previous == *previous
+            })
+            .map(|entry| &entry.reason)
+    }
+}
+
+/// Why `stop` of `model` is acceptable where the release at `previous` only reached a limit
+pub(super) fn accepted_stop(
+    model: &str,
+    config: CorpusConfig,
+    stop: SuiteStop,
+    previous: &CommitSha,
+) -> Result<Option<Label>> {
+    Ok(AcceptedStops::parse(STOPS)?
+        .reason(model, config, stop, previous)
+        .cloned())
+}
 
 struct AcceptedRefusal {
     /// The Examples configuration, as the corpus rows name it
@@ -139,7 +210,7 @@ mod tests {
         config: CorpusConfig,
         baseline: Value,
         candidate: Value,
-    ) -> Result<bool, String> {
+    ) -> Result<PairResult, String> {
         let pair: Pair =
             serde_json::from_value(json!({"baseline": baseline, "candidate": candidate})).unwrap();
         judge_pair(model, config, &pair, oracles().unwrap()[model].success())
@@ -165,7 +236,7 @@ mod tests {
             for config in [CorpusConfig::Default, CorpusConfig::Cpu] {
                 assert_eq!(
                     judge(MODEL, config, baseline.clone(), refusal()),
-                    Ok(false),
+                    Ok(PairResult::NoEvidence),
                     "{config:?} {check}"
                 );
             }
@@ -249,5 +320,70 @@ mod tests {
             }
         }
         assert_eq!(models, 36);
+    }
+
+    /// Two models whose compiled search v0.4.0 never finished, and the candidate refuses
+    #[test]
+    fn a_stop_at_the_baselines_limit_passes_only_as_a_listed_row() {
+        let model = "specifications/NanoBlockchain/MCNanoLarge.cfg";
+        let stopped = with(refusal(), "/stopped/backend", Value::Null);
+        for (baseline, limit) in [("timeout", Limit::Time), ("memory", Limit::Memory)] {
+            let judged = judge(model, CorpusConfig::Jit, json!(baseline), stopped.clone());
+            let stop = SuiteStop::DECLINED;
+            assert_eq!(judged, Ok(PairResult::StoppedAtLimit { limit, stop }));
+            // two runs without an answer are no such case
+            for candidate in ["timeout", "memory"] {
+                assert_eq!(
+                    judge(model, CorpusConfig::Jit, json!(baseline), json!(candidate)),
+                    Ok(PairResult::NoEvidence)
+                );
+            }
+        }
+        // with room to end by itself the baseline stopped too, so nothing can be lost
+        let itself = json!({"stopped": {
+            "legacy": {"version": "0.4.0", "cpu_backend": null},
+            "backend": null, "stop": "generation", "exit_code": 1,
+        }});
+        assert_eq!(
+            judge(model, CorpusConfig::Jit, itself, stopped),
+            Ok(PairResult::NoEvidence)
+        );
+
+        let previous: CommitSha = "a".repeat(40).parse().unwrap();
+        let listed = format!(
+            "[[stop]]\nmodel = \"{model}\"\nconfigs = [\"jit\"]\n\
+             stop = \"generation:unsupported\"\nprevious = \"{}\"\nreason = \"known\"\n",
+            previous.as_str()
+        );
+        let list = AcceptedStops::parse(&listed).unwrap();
+        let reason = |model, config, stop, previous| {
+            list.reason(model, config, stop, previous)
+                .map(Label::as_str)
+        };
+        let declined = SuiteStop::DECLINED;
+        assert_eq!(
+            reason(model, CorpusConfig::Jit, declined, &previous),
+            Some("known")
+        );
+        let other: CommitSha = "b".repeat(40).parse().unwrap();
+        let capacity = serde_json::from_value(json!("capacity")).unwrap();
+        for unlisted in [
+            reason(MODEL, CorpusConfig::Jit, declined, &previous),
+            reason(model, CorpusConfig::CpuJit, declined, &previous),
+            reason(model, CorpusConfig::Jit, capacity, &previous),
+            reason(model, CorpusConfig::Jit, declined, &other),
+        ] {
+            assert_eq!(unlisted, None);
+        }
+        for (from, to) in [
+            (model, "specifications/Other.cfg"),
+            ("[\"jit\"]", "[]"),
+            ("\"known\"", "\"\""),
+            ("reason", "because"),
+        ] {
+            assert!(AcceptedStops::parse(&listed.replace(from, to)).is_err());
+        }
+        assert!(AcceptedStops::parse(&listed.repeat(2)).is_err());
+        AcceptedStops::parse(STOPS).unwrap();
     }
 }

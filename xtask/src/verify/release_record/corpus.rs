@@ -6,6 +6,11 @@ use std::io::Write;
 
 pub(super) const THREADS: NonZeroU32 = NonZeroU32::MIN;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+/// The memory of a run and everything it starts. v0.4.0 uses more than 8 GiB on some models, and
+/// a free GitHub runner has 16
+pub(super) const MEMORY_MIB: NonZeroU64 = NonZeroU64::new(9 << 10).expect("not zero");
+/// The corpus compares CPU answers, so no run may find an NVIDIA GPU
+pub(super) const HIDDEN_GPU: [(&str, &str); 1] = [("CUDA_VISIBLE_DEVICES", "")];
 
 json_objects!(
     Evidence,
@@ -14,7 +19,8 @@ json_objects!(
     Toolchain,
     Checks,
     ConfigChecks,
-    Comparison
+    Comparison,
+    Settings
 );
 
 #[derive(Serialize, Deserialize)]
@@ -40,16 +46,62 @@ struct Inputs {
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Execution {
     profile: Profile,
-    threads: NonZeroU32,
-    timeout_secs: NonZeroU64,
+    settings: Settings,
     platform: Platform,
     arch: Label,
     hardware_sha256: Sha256Digest,
     toolchain: Toolchain,
 }
 
-/// What cargo compiles both releases with, besides their own sources
+/// Everything besides the binary, the model and the machine that could change a run
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Settings {
+    threads: NonZeroU32,
+    timeout_secs: NonZeroU64,
+    memory_mib: NonZeroU64,
+    cache: Cache,
+    environment: BTreeMap<String, String>,
+    arguments: BTreeMap<CorpusConfig, Vec<String>>,
+}
+
+/// The cache the runs of one model on one release share, empty before the first of them
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Cache {
+    /// On purpose, `cpu_jit` loads the code `jit` compiled just before, so that the corpus also
+    /// checks loading it. The other two configurations pass `--no-cache`
+    PerModelSoCpuJitLoadsTheCodeOfJit,
+}
+
+impl Cache {
+    fn dir(base: &Path, side: Side, cfg: &str) -> PathBuf {
+        base.join(side.label()).join(cfg.replace('/', "_"))
+    }
+}
+
+impl Settings {
+    fn current() -> Result<Self> {
+        Ok(Self {
+            threads: THREADS,
+            timeout_secs: TIMEOUT.as_secs().try_into()?,
+            memory_mib: MEMORY_MIB,
+            cache: Cache::PerModelSoCpuJitLoadsTheCodeOfJit,
+            environment: HIDDEN_GPU
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into(),
+            arguments: CorpusConfig::ALL
+                .map(|config| {
+                    let args = config.args().iter().map(|&arg| arg.to_owned());
+                    (config, args.collect())
+                })
+                .into(),
+        })
+    }
+}
+
+/// What cargo compiles both releases with, besides their own sources
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Toolchain {
     rustc: String,
@@ -91,7 +143,46 @@ struct Comparison {
     tlc_prints: Option<TlcPrints>,
 }
 
+impl Comparison {
+    fn run(&self, side: Side) -> &Run {
+        match side {
+            Side::Baseline => &self.baseline,
+            Side::Candidate => &self.candidate,
+        }
+    }
+}
+
 impl Checks {
+    /// Names every run a limit ended, which is no answer and is never compared as one
+    fn report_limits(&self) {
+        for (config, checks) in [
+            (CorpusConfig::Default, &self.default),
+            (CorpusConfig::Jit, &self.jit),
+            (CorpusConfig::Cpu, &self.cpu),
+            (CorpusConfig::CpuJit, &self.cpu_jit),
+        ] {
+            for side in Side::BOTH {
+                for limit in [Limit::Time, Limit::Memory] {
+                    let names: Vec<_> = checks
+                        .rows
+                        .iter()
+                        .filter(|(_, row)| row.run(side).limit() == Some(limit))
+                        .map(|(cfg, _)| cfg.as_str())
+                        .collect();
+                    if !names.is_empty() {
+                        eprintln!(
+                            "note: {} {} {} runs reached the {limit} limit and gave no answer: {}",
+                            names.len(),
+                            config.label(),
+                            side.label(),
+                            names.join(", ")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn take(&mut self, config: CorpusConfig) -> ConfigChecks {
         let slot = match config {
             CorpusConfig::Default => &mut self.default,
@@ -113,6 +204,7 @@ impl Checks {
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Run {
     Timeout,
+    Memory,
     Stopped {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy: Option<LegacyReport>,
@@ -125,10 +217,28 @@ pub(super) enum Run {
     },
 }
 
+/// How a process ended, before anything reads its report
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RawRun {
+    Timeout,
+    Memory,
+    Report { exit_code: i32, report: String },
+}
+
 impl Run {
+    fn limit(&self) -> Option<Limit> {
+        match self {
+            Self::Timeout => Some(Limit::Time),
+            Self::Memory => Some(Limit::Memory),
+            Self::Stopped { .. } | Self::Answer { .. } => None,
+        }
+    }
+
     pub(super) fn outcome(&self) -> Outcome {
         match self {
             Self::Timeout => Outcome::Timeout,
+            Self::Memory => Outcome::Memory,
             Self::Stopped {
                 legacy,
                 backend,
@@ -158,22 +268,29 @@ enum Mismatch {
     Checksum,
 }
 
-impl fmt::Display for Mismatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let reason = match self {
+impl Mismatch {
+    fn reason(&self) -> &str {
+        match self {
             Self::Previous => "previous_commit differs from the previous release",
             Self::Candidate => "candidate_commit differs from HEAD",
             Self::Revision => "corpus_rev differs from the pinned Examples checkout",
             Self::Inventory => "spec/config inventory differs from the candidate",
-            Self::Execution => "build profile, threads, timeout, platform or hardware differs",
+            Self::Execution => {
+                "build profile, arguments, threads, limits, cache, platform or hardware differs"
+            }
             Self::Toolchain => "rustc, RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS differs",
             Self::NoToolchain => {
                 "the capture does not record its toolchain, so capture the corpus again"
             }
             Self::Invalid(detail) => detail,
             Self::Checksum => "no matching capture checksum in this Git repository",
-        };
-        write!(f, "invalid corpus evidence: {reason}")
+        }
+    }
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid corpus evidence: {}", self.reason())
     }
 }
 
@@ -197,31 +314,62 @@ impl Inputs {
         Ok(inputs)
     }
 
-    /// Runs every model under every configuration on both releases. Fails only once all of them
-    /// have run, naming each run that gave no usable report and each regression among the rest
-    fn compare(&self, root: &Path, work: &Path) -> Result<Checks> {
-        let examples = root.join("corpus/examples");
+    /// Builds both releases, then compares them one run at a time
+    fn compare_here(&self, root: &Path, work: &Path) -> Result<Checks> {
         let old = isolated(root, &self.previous_commit, &work.join("previous"))?;
         let new = isolated(root, &self.candidate_commit, &work.join("candidate"))?;
+        let (examples, cache) = (root.join("corpus/examples"), work.join("cache"));
+        self.compare(root, work, |config, spec, cfg| {
+            let run = |side, bin: &Path| {
+                let cache = Cache::dir(&cache, side, cfg);
+                run_check(
+                    bin,
+                    &examples.join(spec),
+                    &examples.join(cfg),
+                    config,
+                    &cache,
+                )
+            };
+            (run(Side::Baseline, &old), run(Side::Candidate, &new))
+        })
+    }
+
+    /// Takes the baseline's and the candidate's run of every model under every configuration
+    /// from `run`. Fails only once it has read them all, naming each run that gave no usable
+    /// report and each regression among the rest
+    fn compare(
+        &self,
+        root: &Path,
+        work: &Path,
+        mut run: impl FnMut(CorpusConfig, &str, &str) -> (Result<RawRun>, Result<RawRun>),
+    ) -> Result<Checks> {
+        let examples = root.join("corpus/examples");
         let witnesses = Witnesses::new(root, work.join("witnesses"))?;
         let mut configs = BTreeMap::new();
         let mut failures = Vec::new();
         for config in CorpusConfig::ALL {
             let mut rows = BTreeMap::new();
             for (cfg, spec) in &self.models {
-                let mut run = |side: Side, bin: &Path| {
-                    check(side, bin, &examples, spec, cfg, config, &witnesses)
-                        .map_err(|e| {
-                            let (label, side) = (config.label(), side.label());
-                            failures.push(format!("{label} {side} run of {cfg}: {e:#}"));
+                let (spec_path, cfg_path) = (examples.join(spec), examples.join(cfg));
+                let mut read = |side: Side, raw: Result<RawRun>| {
+                    raw.and_then(|raw| {
+                        read_run(side, &raw, |report| {
+                            witnesses.check(&spec_path, &cfg_path, report)
                         })
-                        .ok()
+                    })
+                    .map_err(|e| {
+                        let (label, side) = (config.label(), side.label());
+                        failures.push(format!("{label} {side} run of {cfg}: {e:#}"));
+                    })
+                    .ok()
                 };
-                let (baseline, candidate) = (run(Side::Baseline, &old), run(Side::Candidate, &new));
+                let (baseline, candidate) = run(config, spec, cfg);
+                let baseline = read(Side::Baseline, baseline);
+                let candidate = read(Side::Candidate, candidate);
                 if let (Some(baseline), Some(candidate)) = (baseline, candidate) {
                     let tlc_prints = witnesses.differing_prints(
-                        &examples.join(spec),
-                        &examples.join(cfg),
+                        &spec_path,
+                        &cfg_path,
                         &baseline.outcome(),
                         &candidate.outcome(),
                     );
@@ -250,6 +398,7 @@ impl Inputs {
             cpu: take(CorpusConfig::Cpu),
             cpu_jit: take(CorpusConfig::CpuJit),
         };
+        checks.report_limits();
         // the same check as before the run, untracked files included
         ensure!(
             corpus_revision(root)? == self.corpus_rev,
@@ -311,43 +460,50 @@ impl Toolchain {
     }
 }
 
+fn arch() -> Result<Label> {
+    env::consts::ARCH.parse().map_err(Report::msg)
+}
+
+/// This machine, as a fingerprint that never exports its identifier
+fn hardware(platform: Platform) -> Result<Sha256Digest> {
+    let machine = match platform {
+        Platform::Linux => fs::read_to_string("/etc/machine-id")?,
+        Platform::Macos => {
+            output(Command::new("ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]))?
+                .lines()
+                .find_map(|line| {
+                    line.split_once("\"IOPlatformUUID\" = ")
+                        .map(|(_, id)| id.to_owned())
+                })
+                .ok_or_else(|| eyre!("missing Mac hardware UUID"))?
+        }
+    };
+    ensure!(!machine.trim().is_empty(), "empty machine identity");
+    let mut hardware = Sha256::new();
+    hardware.update(HARDWARE_KEY);
+    hardware.update(machine.trim());
+    if platform == Platform::Linux {
+        // a Linux installation can move between CPUs without changing its machine ID
+        let cpu = fs::read_to_string("/proc/cpuinfo")?;
+        for line in cpu
+            .lines()
+            .filter(|line| line.starts_with("model name") || line.starts_with("CPU part"))
+        {
+            hardware.update(line);
+        }
+    }
+    Ok(Sha256Digest::from_hasher(hardware))
+}
+
 impl Execution {
     fn current(root: &Path) -> Result<Self> {
         let platform = platform()?;
-        // never export a machine identifier in release inputs
-        let machine = match platform {
-            Platform::Linux => fs::read_to_string("/etc/machine-id")?,
-            Platform::Macos => {
-                output(Command::new("ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]))?
-                    .lines()
-                    .find_map(|line| {
-                        line.split_once("\"IOPlatformUUID\" = ")
-                            .map(|(_, id)| id.to_owned())
-                    })
-                    .ok_or_else(|| eyre!("missing Mac hardware UUID"))?
-            }
-        };
-        ensure!(!machine.trim().is_empty(), "empty machine identity");
-        let mut hardware = Sha256::new();
-        hardware.update(HARDWARE_KEY);
-        hardware.update(machine.trim());
-        if platform == Platform::Linux {
-            // a Linux installation can move between CPUs without changing its machine ID
-            let cpu = fs::read_to_string("/proc/cpuinfo")?;
-            for line in cpu
-                .lines()
-                .filter(|line| line.starts_with("model name") || line.starts_with("CPU part"))
-            {
-                hardware.update(line);
-            }
-        }
         Ok(Self {
             profile: Profile::Release,
-            threads: THREADS,
-            timeout_secs: TIMEOUT.as_secs().try_into()?,
+            settings: Settings::current()?,
             platform,
-            arch: env::consts::ARCH.parse().map_err(Report::msg)?,
-            hardware_sha256: Sha256Digest::from_hasher(hardware),
+            arch: arch()?,
+            hardware_sha256: hardware(platform)?,
             toolchain: Toolchain::current(root)?,
         })
     }
@@ -358,7 +514,7 @@ impl Evidence {
     fn gather(root: &Path, head: &CommitSha, work: &Path) -> Result<Self> {
         let inputs = Inputs::pinned(root, head)?;
         let execution = Execution::current(root)?;
-        let checks = inputs.compare(root, work)?;
+        let checks = inputs.compare_here(root, work)?;
         Ok(Self {
             inputs,
             execution,
@@ -420,25 +576,35 @@ impl Evidence {
 
 // a checksum supplied by the JSON itself could be replaced along with the
 // answers. Keep a local receipt for each capture, shared by Git worktrees
-fn receipt(root: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let common = crate::util::git_common_dir(root)?;
-    Ok(common
-        .join("warpspec/corpus")
-        .join(format!("{:x}", Sha256::digest(bytes))))
+fn receipts(root: &Path) -> Result<PathBuf> {
+    Ok(crate::util::git_common_dir(root)?.join("warpspec/corpus"))
 }
 
-pub(super) fn capture(root: &Path, head: &CommitSha, work: &Path, path: &Path) -> Result<()> {
-    let evidence = Evidence::gather(root, head, work)?;
+fn receipt(root: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    Ok(receipts(root)?.join(format!("{:x}", Sha256::digest(bytes))))
+}
+
+fn keep_receipt(root: &Path, bytes: &[u8]) -> Result<()> {
+    let receipt = receipt(root, bytes)?;
+    fs::create_dir_all(receipt.parent().expect("receipt directory"))?;
+    File::options().create(true).append(true).open(receipt)?;
+    Ok(())
+}
+
+/// Saves a comparison only if `load` would accept it
+fn finish(root: &Path, evidence: Evidence, path: &Path) -> Result<()> {
     let bytes = serde_json::to_vec(&evidence)?;
     evidence.verify(
         &Inputs::pinned(root, &revision(root)?)?,
         &Execution::current(root)?,
     )?;
-    let receipt = receipt(root, &bytes)?;
-    fs::create_dir_all(receipt.parent().expect("receipt directory"))?;
-    File::options().create(true).append(true).open(receipt)?;
+    keep_receipt(root, &bytes)?;
     File::create_new(path)?.write_all(&bytes)?;
     Ok(())
+}
+
+pub(super) fn capture(root: &Path, head: &CommitSha, work: &Path, path: &Path) -> Result<()> {
+    finish(root, Evidence::gather(root, head, work)?, path)
 }
 
 pub(super) fn load(root: &Path, head: &CommitSha, path: &Path) -> Result<Corpus> {
