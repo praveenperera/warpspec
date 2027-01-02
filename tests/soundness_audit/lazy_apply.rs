@@ -48,7 +48,6 @@ fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, 
 }
 
 const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
-const UNPLANNED: Decline = Decline::Runner("unsupported builtin in compiled model");
 const SHARED_UPDATE: Decline =
     Decline::Generation("EXCEPT without a fresh, repeatable lazy function domain");
 const FAILING_ENTRY: Decline = Decline::Generation(
@@ -642,7 +641,14 @@ fn an_action_comparison_cannot_hide_a_successor() {
     let tla = shared_model("LetHidden", "", "x = 0", next, "x = 0");
     let trace = [json!({"x":"0"}), json!({"x":"1"})];
     let want = Answer::violated("Inv", (2, 2, 2), &trace);
-    check_conversion(dir.path(), "LetHidden", &tla, SHARED_CFG, UNPLANNED, want);
+    check_conversion(
+        dir.path(),
+        "LetHidden",
+        &tla,
+        SHARED_CFG,
+        Decline::SetOrder,
+        want,
+    );
     let (spec, cfg) = write_spec(dir.path(), "LetHidden", &tla, SHARED_CFG);
     for flags in [["--threads", "4"], ["--dfid", "5"]] {
         let (code, v) = crate::support::check(&spec, &cfg, "interp", &flags.map(String::from));
@@ -2513,9 +2519,9 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
     ];
     for (name, first) in stay_lazy {
         let (why, prints): (_, &[&str]) = match name {
-            "PrintReturn" => (Decline::SetOrder, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
-            "PrintTArgLazy" => (Decline::SetOrder, &["({} :> 0 @@ {1} :> 0)"]),
-            "FuncDomainNorm" | "SubsetFirstHitNorm" => (Decline::SetOrder, &[]),
+            "PrintReturn" => (UNBUILT, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
+            "PrintTArgLazy" => (UNBUILT, &["({} :> 0 @@ {1} :> 0)"]),
+            "FuncDomainNorm" => (Decline::SetOrder, &[]),
             _ => (UNBUILT, &[]),
         };
         let trace = [json!({"v":"0"}), json!({"v":"1"})];
@@ -2529,15 +2535,12 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("DupSetPrintTNorm", r"PrintT({f, f})"),
     ] {
         let pass = Answer::passed((2, 2, 2));
-        let (why, want) = if name == "DupSetPrintTNorm" {
-            (
-                Decline::SetOrder,
-                pass.printing(&["{({} :> 0 @@ {1} :> 0)}"]),
-            )
+        let want = if name == "DupSetPrintTNorm" {
+            pass.printing(&["{({} :> 0 @@ {1} :> 0)}"])
         } else {
-            (UNBUILT, pass)
+            pass
         };
-        check_conversion(dir.path(), name, &module(name, first), cfg, why, want);
+        check_conversion(dir.path(), name, &module(name, first), cfg, UNBUILT, want);
     }
 }
 
@@ -2684,7 +2687,7 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
                 name,
                 &tla,
                 cfg,
-                Decline::SetOrder,
+                UNBUILT,
                 Answer::passed((2, 2, 2)).printing(&["{({} :> 0 @@ {{1}} :> 0)}"]),
             );
         }

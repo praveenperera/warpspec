@@ -1228,7 +1228,7 @@ crate::support::case_tests! {
     end => ("SubSeq(<<1>>, 1, UNION {Nat})", 75, Decline::InfiniteSet),
     sequence_first => ("SubSeq(UNION {Nat}, TRUE, 1)", 75, Decline::InfiniteSet),
     unlisted => ("Len(UNION {Nat})", 75, Decline::InfiniteSet),
-    sort => ("SortSeq(UNION {Nat}, <)", 75, Decline::UnnamedJavaMethod),
+    sort => ("SortSeq(UNION {Nat}, <)", 75, Decline::InfiniteSet),
     select => ("SelectSeq(0 :> UNION {Nat}, LAMBDA a: TRUE)", 75, Decline::InfiniteSet),
     concat_left => (r"(0 :> UNION {Nat}) \o <<1>>", 75, Decline::InfiniteSet),
     concat_right => (r"<<1>> \o (0 :> UNION {Nat})", 75, Decline::InfiniteSet),
