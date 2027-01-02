@@ -6,9 +6,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::allowed::{Entry, Ground};
-use super::answer::{Answer, Aspect, Fallback, Run};
+use super::answer::{Answer, Aspect, Fallback, Limit, Run};
 use super::options::Ran;
-use super::record::{CaseId, Mode, PerMode, Record, Row, Tlc, Was};
+use super::record::{CaseId, Mode, Record, Row, Scope, Tlc, Was};
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::{CommitSha, Sha256Digest};
 
@@ -20,9 +20,12 @@ pub(super) struct Evidence {
     pub commit: CommitSha,
     /// The record the cases came from
     pub record_sha256: Sha256Digest,
-    pub runs: BTreeMap<CaseId, PerMode<Run>>,
+    pub runs: BTreeMap<CaseId, Runs>,
     pub options: BTreeMap<CaseId, Ran>,
 }
+
+/// One case's run in each mode of the check's scope
+pub(super) type Runs = BTreeMap<Mode, Run>;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Judgement {
@@ -40,6 +43,10 @@ pub(super) enum Failure {
     },
     OtherRecord,
     MissingCase(CaseId),
+    MissingMode {
+        case: CaseId,
+        mode: Mode,
+    },
     UnknownCase(CaseId),
     Mode {
         case: CaseId,
@@ -66,7 +73,7 @@ pub(super) enum Loss {
     NotTheBaselines(Vec<Aspect>),
     /// TLC's answer, where it is a documented soundness bug's
     TlcsWrongAnswer(TlcBug),
-    TimedOut,
+    CutOff(Limit),
     NoReport(String),
     /// The right answer, but from the interpreter, where the baseline's compiled model gave it
     NoLongerCompiled(Fallback),
@@ -90,6 +97,8 @@ pub(super) struct Excused {
 pub(super) enum Excuse {
     /// The baseline's verdict was not TLC's, or was TLC's documented wrong one
     BaselineWrong,
+    /// The baseline ran out of time or memory, so whether it had an answer is not known
+    NotCaptured(Limit),
     Allowed(Ground),
 }
 
@@ -101,6 +110,7 @@ impl fmt::Display for Failure {
             }
             Self::OtherRecord => f.write_str("STALE: the evidence is of another record"),
             Self::MissingCase(case) => write!(f, "MISSING {case}: no run"),
+            Self::MissingMode { case, mode } => write!(f, "MISSING {case} {mode}: no run"),
             Self::UnknownCase(case) => write!(f, "UNKNOWN {case}: not in the record"),
             Self::Mode { case, mode, why } => write!(f, "{} {case} {mode}: {why}", why.label()),
             Self::Options { list, why } => write!(f, "{} {list}: {why}", why.label()),
@@ -117,7 +127,7 @@ impl Loss {
             | Self::NoLongerCompiled(_) => "LOST",
             Self::StaleEntry => "STALE",
             Self::NotTlcs(_) | Self::NotTheBaselines(_) | Self::TlcsWrongAnswer(_) => "WRONG",
-            Self::TimedOut | Self::NoReport(_) => "BROKEN",
+            Self::CutOff(_) | Self::NoReport(_) => "BROKEN",
         }
     }
 }
@@ -139,7 +149,7 @@ impl fmt::Display for Loss {
                 list(aspects)
             ),
             Self::TlcsWrongAnswer(bug) => write!(f, "TLC's wrong answer ({bug})"),
-            Self::TimedOut => f.write_str("timed out"),
+            Self::CutOff(limit) => write!(f, "ran out of {limit}"),
             Self::NoLongerCompiled(Fallback { kind, reason }) => write!(
                 f,
                 "the baseline's compiled model answered, now the interpreter does ({}): {reason}",
@@ -161,6 +171,9 @@ impl fmt::Display for Excused {
         write!(f, "EXCUSED {} {}: ", self.case, self.mode)?;
         match &self.why {
             Excuse::BaselineWrong => f.write_str("stops where the baseline's verdict was wrong"),
+            Excuse::NotCaptured(limit) => {
+                write!(f, "stops where the baseline ran out of {limit}")
+            }
             Excuse::Allowed(ground) => {
                 let (document, _) = ground.rule();
                 write!(f, "an allowed stop ({ground}; {document})")
@@ -174,7 +187,7 @@ impl fmt::Display for Excused {
 pub(super) fn judge(
     record: &Record,
     record_sha256: &Sha256Digest,
-    shard: Shards,
+    (scope, shard): (Scope, Shards),
     commit: &CommitSha,
     evidence: &Evidence,
     entries: &[Entry],
@@ -202,9 +215,13 @@ pub(super) fn judge(
             judgement.failures.push(Failure::MissingCase((*id).clone()));
             continue;
         };
-        for &mode in Mode::ALL {
+        for &mode in scope.modes() {
             let case = (*id).clone();
-            match with_entries(row, runs, mode, entries) {
+            let Some(run) = runs.get(&mode) else {
+                judgement.failures.push(Failure::MissingMode { case, mode });
+                continue;
+            };
+            match with_entries(row, runs, mode, run, entries) {
                 Finding::Kept => {}
                 Finding::Lost(why) => judgement.failures.push(Failure::Mode { case, mode, why }),
                 Finding::Excused(why) => judgement.excused.push(Excused { case, mode, why }),
@@ -242,8 +259,8 @@ enum Finding {
     Excused(Excuse),
 }
 
-fn with_entries(row: &Row, runs: &PerMode<Run>, mode: Mode, entries: &[Entry]) -> Finding {
-    let found = finding(row, mode, runs.get(mode));
+fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, entries: &[Entry]) -> Finding {
+    let found = finding(row, mode, run);
     if let Finding::Lost(Loss::NoLongerCompiled(_)) = found {
         return match entries
             .iter()
@@ -269,13 +286,13 @@ fn with_entries(row: &Row, runs: &PerMode<Run>, mode: Mode, entries: &[Entry]) -
     }
 }
 
-fn holds(ground: Ground, row: &Row, runs: &PerMode<Run>, mode: Mode) -> bool {
+fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode) -> bool {
     let tlc = row.tlc.get(mode.search());
     match ground {
         Ground::JavaStringOrder { .. } => [Mode::Interp, Mode::AutoCold, Mode::AutoWarm]
             .into_iter()
-            .all(|mode| {
-                let run = runs.get(mode);
+            .filter_map(|mode| Some((mode, runs.get(&mode)?)))
+            .all(|(mode, run)| {
                 matches!(run, Run::Answered { .. })
                     && matches!(
                         finding(row, mode, run),
@@ -285,9 +302,10 @@ fn holds(ground: Ground, row: &Row, runs: &PerMode<Run>, mode: Mode) -> bool {
         Ground::InitErrorTotals { .. } => match row.was.get(mode) {
             Was::Answered { answer, .. } => (tlc.differences(answer, mode))
                 .is_some_and(|differs| differs.contains(&Aspect::Counts)),
-            Was::MatchedTlc(_) | Was::Stopped { .. } | Was::TimedOut | Was::NoReport { .. } => {
-                false
-            }
+            Was::MatchedTlc(_)
+            | Was::Stopped { .. }
+            | Was::NotCaptured(_)
+            | Was::NoReport { .. } => false,
         },
         Ground::TlcBug { bug, .. } => row.case.tlc_bug(mode.search()) == Some(bug),
     }
@@ -325,10 +343,10 @@ impl<'a> Reference<'a> {
                     (None, _) => Self::Tlc(tlc),
                 }
             }
-            (Tlc::NoAnswer { .. }, Was::Answered { answer, .. }) => {
+            (Tlc::NoAnswer { .. } | Tlc::NotCaptured(_), Was::Answered { answer, .. }) => {
                 Self::Baseline { answer, bug: None }
             }
-            (Tlc::NoAnswer { .. }, _) => Self::None,
+            (Tlc::NoAnswer { .. } | Tlc::NotCaptured(_), _) => Self::None,
         }
     }
 }
@@ -336,12 +354,13 @@ impl<'a> Reference<'a> {
 fn finding(row: &Row, mode: Mode, run: &Run) -> Finding {
     let reference = Reference::of(row, mode);
     match run {
-        Run::TimedOut => Finding::Lost(Loss::TimedOut),
+        Run::CutOff(limit) => Finding::Lost(Loss::CutOff(*limit)),
         Run::NoReport { detail } => Finding::Lost(Loss::NoReport(detail.clone())),
         Run::Stopped { kind, message } => {
             let baseline_right = match (row.was.get(mode), &reference) {
-                (Was::Stopped { .. } | Was::TimedOut | Was::NoReport { .. }, _) => {
-                    return Finding::Kept;
+                (Was::Stopped { .. } | Was::NoReport { .. }, _) => return Finding::Kept,
+                (Was::NotCaptured(limit), _) => {
+                    return Finding::Excused(Excuse::NotCaptured(*limit));
                 }
                 (_, Reference::OnlyTlcsWrong(_)) => false,
                 (Was::MatchedTlc(_), _) | (Was::Answered { .. }, Reference::Baseline { .. }) => {

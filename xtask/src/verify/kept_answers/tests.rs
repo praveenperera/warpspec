@@ -3,15 +3,18 @@
 use std::path::Path;
 
 use super::allowed::{ENTRIES, Entry, Flip, Ground};
-use super::answer::{Answer, Answering, Aspect, By, Fallback, Run, of_report, of_tlc};
+use super::answer::{
+    Answer, Answering, Aspect, By, Fallback, Limit, Run, of_report, of_tlc, of_tool_run,
+};
 use super::history::{self, Change, Rows};
 use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Shards, judge};
 use super::options::{self, Ran};
 use super::record::{
-    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Search, Tlc, Was, Way, sha256,
+    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, sha256,
 };
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
+use crate::verify::trace_validate::oracle::ToolRun;
 
 const MODULE: &str = "results/kept-answers/specs/registers/RegisterBreaksInvariant.tla";
 
@@ -118,13 +121,15 @@ fn record() -> Record {
 
 /// Evidence in which every mode gave TLC's answer
 fn kept(record: &Record) -> Evidence {
-    let runs = PerMode::try_from_fn(|mode| {
-        Ok::<_, ()>(Run::Answered {
-            answer: parsed(answer()),
-            by: by(engine_of(mode)),
+    let runs = (Mode::ALL.iter())
+        .map(|&mode| {
+            let run = Run::Answered {
+                answer: parsed(answer()),
+                by: by(engine_of(mode)),
+            };
+            (mode, run)
         })
-    })
-    .unwrap();
+        .collect();
     Evidence {
         commit: commit('a'),
         record_sha256: record.digest().unwrap(),
@@ -167,7 +172,7 @@ fn judgement_with(record: &Record, evidence: &Evidence, entries: &[Entry]) -> Ju
     judge(
         record,
         &digest,
-        Shards::ALL,
+        (Scope::Full, Shards::ALL),
         &commit('a'),
         evidence,
         entries,
@@ -181,7 +186,8 @@ fn judged(record: &Record, evidence: &Evidence) -> Vec<Failure> {
 /// Evidence in which `mode` gave `run` and every other mode TLC's answer
 fn kept_but(record: &Record, mode: Mode, run: Run) -> Evidence {
     let mut evidence = kept(record);
-    *evidence.runs.get_mut(&id("Case")).unwrap().get_mut(mode) = run;
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    runs.insert(mode, run);
     evidence
 }
 
@@ -513,7 +519,7 @@ fn a_jit_entry_never_covers_the_default_engine_and_needs_its_answer() {
         let mut evidence = kept(&record);
         let runs = evidence.runs.get_mut(&id("Case")).unwrap();
         for &mode in modes {
-            *runs.get_mut(mode) = stop();
+            runs.insert(mode, stop());
         }
         judgement_with(&record, &evidence, &[JAVA_ORDER])
     };
@@ -550,7 +556,10 @@ fn an_entry_whose_case_answers_or_never_answered_is_stale() {
     let answers = judgement_with(&record, &kept(&record), &[JAVA_ORDER]);
     assert_eq!(answers.failures, stale);
 
-    *case(&mut record).was.get_mut(Mode::Jit) = Was::TimedOut;
+    *case(&mut record).was.get_mut(Mode::Jit) = Was::Stopped {
+        kind: "unsupported".to_owned(),
+        message: "no".to_owned(),
+    };
     let evidence = kept_but(&record, Mode::Jit, stop());
     let unneeded = judgement_with(&record, &evidence, &[JAVA_ORDER]);
     assert_eq!(unneeded.failures, stale);
@@ -717,7 +726,9 @@ fn a_report_names_the_engine_and_why_the_compiled_one_gave_up() {
 
 #[test]
 fn a_run_without_an_answer_to_read_is_broken() {
-    assert_eq!(with_jit(Run::TimedOut), jit(Loss::TimedOut));
+    for limit in [Limit::Time, Limit::Memory] {
+        assert_eq!(with_jit(Run::CutOff(limit)), jit(Loss::CutOff(limit)));
+    }
     let unread = of_report(0, "no report", Search::Breadth).unwrap_err();
     let detail = format!("{unread:#}");
     assert!(detail.starts_with("no JSON report"), "{detail}");
@@ -789,8 +800,16 @@ fn evidence_without_a_mode_or_a_case_is_refused() {
     let mut evidence = serde_json::to_value(kept(&record)).unwrap();
     let case = evidence["runs"]["Case"].as_object_mut().unwrap();
     assert!(case.remove("jit_spill").is_some());
-    let skipped = serde_json::from_value::<Evidence>(evidence).unwrap_err();
-    assert!(skipped.to_string().contains("missing field `jit_spill`"));
+    let skipped: Evidence = serde_json::from_value(evidence).unwrap();
+    let missing = judged(&record, &skipped);
+    assert_eq!(
+        missing,
+        [Failure::MissingMode {
+            case: id("Case"),
+            mode: Mode::JitSpill,
+        }]
+    );
+    assert_eq!(missing[0].to_string(), "MISSING Case jit-spill: no run");
 
     let mut evidence = kept(&record);
     let runs = evidence.runs.remove(&id("Case")).unwrap();
@@ -946,4 +965,75 @@ fn every_regression_and_effect_model_has_a_case() {
         }
     }
     assert!(seen > 900, "{seen}");
+}
+
+#[test]
+fn the_engines_scope_judges_its_four_modes_and_names_the_rest() {
+    let record = record();
+    let in_scope = |evidence: &Evidence| {
+        judge(
+            &record,
+            &record.digest().unwrap(),
+            (Scope::Engines, Shards::ALL),
+            &commit('a'),
+            evidence,
+            &[],
+        )
+        .failures
+    };
+    let mut evidence = kept(&record);
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    for mode in Scope::Engines.leaves_out() {
+        runs.remove(&mode);
+    }
+    assert_eq!(runs.len(), 4);
+    assert_eq!(in_scope(&evidence), []);
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    runs.insert(Mode::AutoUnprobed, stop());
+    runs.remove(&Mode::Interp);
+    assert_eq!(
+        in_scope(&evidence),
+        [
+            Failure::MissingMode {
+                case: id("Case"),
+                mode: Mode::Interp,
+            },
+            lost(Mode::AutoUnprobed, stopped()),
+        ]
+    );
+    assert_eq!(Scope::Engines.leaves_out().count(), 20);
+    assert_eq!(Scope::Full.leaves_out().count(), 0);
+}
+
+#[test]
+fn a_run_cut_short_is_not_captured_and_never_an_answer_or_a_stop() {
+    let out_of_memory =
+        "@!@!@STARTMSG 1001:1 @!@!@\nJava ran out of memory.\n@!@!@ENDMSG 1001 @!@!@\n";
+    let tlc = |run| of_tool_run(run, Search::Breadth).unwrap();
+    let exited = ToolRun::Exited {
+        exit: 255,
+        stdout: format!(
+            "@!@!@STARTMSG 2219:0 @!@!@\nSANY finished.\n@!@!@ENDMSG 2219 @!@!@\n{out_of_memory}"
+        ),
+    };
+    assert_eq!(tlc(exited), Tlc::NotCaptured(Limit::Memory));
+    assert_eq!(tlc(ToolRun::Killed), Tlc::NotCaptured(Limit::Memory));
+    assert_eq!(tlc(ToolRun::TimedOut), Tlc::NotCaptured(Limit::Time));
+
+    let mut record = record();
+    *case(&mut record).was.get_mut(Mode::Jit) = Was::NotCaptured(Limit::Time);
+    let stops = judgement(&record, &kept_but(&record, Mode::Jit, stop()));
+    assert_eq!(stops.failures, []);
+    assert_eq!(
+        stops.excused,
+        [Excused {
+            case: id("Case"),
+            mode: Mode::Jit,
+            why: Excuse::NotCaptured(Limit::Time),
+        }]
+    );
+    assert_eq!(
+        stops.excused[0].to_string(),
+        "EXCUSED Case jit: stops where the baseline ran out of time"
+    );
 }

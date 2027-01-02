@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::answer::{Answer, Aspect, By, Run, Verdict};
+use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
 use super::options::{self, List, Lists};
 use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 use crate::verify::release_record::Sha256Digest;
@@ -165,7 +165,11 @@ pub(super) enum Search {
 macro_rules! every_mode {
     ($($field:ident: $mode:ident = ($engine:ident, $way:ident)),+ $(,)?) => {
         /// One way to run a check: an engine and a way to search
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum_macros::Display)]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+            strum_macros::Display,
+        )]
+        #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "kebab-case")]
         pub(super) enum Mode {
             $($mode,)+
@@ -256,6 +260,34 @@ impl Mode {
     }
 }
 
+/// The modes one check runs every case in
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, strum_macros::Display)]
+#[strum(serialize_all = "kebab-case")]
+pub enum Scope {
+    /// Each engine's plain search, for pull requests
+    Engines,
+    /// Every engine, storage and search, for releases
+    #[default]
+    Full,
+}
+
+impl Scope {
+    pub(super) fn modes(self) -> &'static [Mode] {
+        match self {
+            Self::Engines => &[Mode::Interp, Mode::AutoCold, Mode::AutoUnprobed, Mode::Jit],
+            Self::Full => Mode::ALL,
+        }
+    }
+
+    pub(super) fn leaves_out(self) -> impl Iterator<Item = Mode> {
+        let runs = self.modes();
+        Mode::ALL
+            .iter()
+            .copied()
+            .filter(|mode| !runs.contains(mode))
+    }
+}
+
 /// What TLC answered to one search
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -268,6 +300,8 @@ pub(super) enum Tlc {
         exit: i32,
         message: String,
     },
+    /// TLC ran out of time or memory, so whether it has an answer is not known
+    NotCaptured(Limit),
 }
 
 impl Tlc {
@@ -278,13 +312,16 @@ impl Tlc {
         {
             return first.clone();
         }
+        if let Some(cut) = answers.iter().find(|a| matches!(a, Self::NotCaptured(_))) {
+            return cut.clone();
+        }
         let mut verdicts = Vec::new();
         let mut none = None;
         for answer in answers {
             match answer {
                 Self::Answered(answer) => verdicts.push(answer.verdict()),
                 Self::Walks(more) => verdicts.extend(more),
-                Self::NoAnswer { .. } => none = Some(answer),
+                Self::NoAnswer { .. } | Self::NotCaptured(_) => none = Some(answer),
             }
         }
         verdicts.sort();
@@ -309,7 +346,7 @@ impl Tlc {
                     vec![Aspect::Exit, Aspect::Failure]
                 })
             }
-            Self::NoAnswer { .. } => None,
+            Self::NoAnswer { .. } | Self::NotCaptured(_) => None,
         }
     }
 }
@@ -346,8 +383,8 @@ pub(super) enum Was {
     Answered { answer: Answer, by: By },
     /// No answer: the release refused the mode
     Stopped { kind: String, message: String },
-    /// No answer within the time limit
-    TimedOut,
+    /// The release ran out of time or memory, so what it gives is not known
+    NotCaptured(Limit),
     /// No answer: the release crashed or wrote no report
     NoReport { detail: String },
 }
@@ -357,7 +394,7 @@ impl Was {
     pub fn by(&self) -> Option<&By> {
         match self {
             Self::MatchedTlc(by) | Self::Answered { by, .. } => Some(by),
-            Self::Stopped { .. } | Self::TimedOut | Self::NoReport { .. } => None,
+            Self::Stopped { .. } | Self::NotCaptured(_) | Self::NoReport { .. } => None,
         }
     }
 }
@@ -383,14 +420,14 @@ impl Row {
             let tlc = self.tlc.get(mode.search());
             match was {
                 Was::MatchedTlc(_) => ensure!(
-                    !matches!(tlc, Tlc::NoAnswer { .. }),
+                    !matches!(tlc, Tlc::NoAnswer { .. } | Tlc::NotCaptured(_)),
                     "{mode}: nothing to match, as TLC gave no answer"
                 ),
                 Was::Answered { answer, .. } => ensure!(
                     tlc.differences(answer, mode).is_none_or(|d| !d.is_empty()),
                     "{mode}: recorded apart from TLC's answer without differing from it"
                 ),
-                Was::Stopped { .. } | Was::TimedOut | Was::NoReport { .. } => {}
+                Was::Stopped { .. } | Was::NotCaptured(_) | Was::NoReport { .. } => {}
             }
         }
         Ok(())
@@ -412,7 +449,7 @@ impl Row {
                 Was::MatchedTlc(_)
                 | Was::Answered { .. }
                 | Was::Stopped { .. }
-                | Was::TimedOut
+                | Was::NotCaptured(_)
                 | Was::NoReport { .. },
                 _,
             ) => *was == now,
@@ -429,7 +466,7 @@ pub(super) fn classify(tlc: &Tlc, mode: Mode, run: Run) -> Was {
             Some(_) | None => Was::Answered { answer, by },
         },
         Run::Stopped { kind, message } => Was::Stopped { kind, message },
-        Run::TimedOut => Was::TimedOut,
+        Run::CutOff(limit) => Was::NotCaptured(limit),
         Run::NoReport { detail } => Was::NoReport { detail },
     }
 }

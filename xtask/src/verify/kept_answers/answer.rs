@@ -2,6 +2,7 @@
 //! answers differ
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::LazyLock;
 
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
@@ -12,6 +13,7 @@ use serde_json::Value;
 use super::record::{Mode, Search, Tlc, Way};
 use crate::tlc_cache::is_verdict_exit_code;
 use crate::verify::trace_validate::driver::{ToolMessage, tool_output};
+use crate::verify::trace_validate::oracle::ToolRun;
 use crate::verify::traces::canon_tla;
 
 /// A finished check's answer. It has no form for a stop
@@ -181,8 +183,25 @@ impl By {
 pub(super) enum Run {
     Answered { answer: Answer, by: By },
     Stopped { kind: String, message: String },
-    TimedOut,
+    CutOff(Limit),
     NoReport { detail: String },
+}
+
+/// What ended a run that had not finished, so that it shows nothing about the model
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Limit {
+    Time,
+    Memory,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Time => "time",
+            Self::Memory => "memory",
+        })
+    }
 }
 
 impl Answer {
@@ -305,12 +324,27 @@ const STUTTERING: &str = "2218";
 const BACK_TO_STATE: &str = "2122";
 const TOTALS: &str = "2199";
 const DEPTH: &str = "2194";
+const OUT_OF_MEMORY: [&str; 3] = ["1001", "1002", "1003"];
+/// What an error holds that TLC wrote inside another message
+const JAVA_OUT_OF_MEMORY: &str = "java.lang.OutOfMemoryError";
+
+/// Reads TLC's answer to `search` from a run
+pub(super) fn of_tool_run(run: ToolRun, search: Search) -> Result<Tlc> {
+    match run {
+        ToolRun::Exited { exit, stdout } => of_tlc(exit, &stdout, search),
+        ToolRun::TimedOut => Ok(Tlc::NotCaptured(Limit::Time)),
+        ToolRun::Killed => Ok(Tlc::NotCaptured(Limit::Memory)),
+    }
+}
 
 /// Reads TLC's answer to `search` from its exit code and `-tool` output
 pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     let output = tool_output(stdout)?;
     let error = output.messages.iter().find(|m| m.severity == 1);
     let Ok(exit) = VerdictExit::try_from(exit) else {
+        if out_of_memory(&output.messages) {
+            return Ok(Tlc::NotCaptured(Limit::Memory));
+        }
         return Ok(Tlc::NoAnswer {
             exit,
             message: error
@@ -371,6 +405,12 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
         trace_prints,
         registers,
     }))
+}
+
+fn out_of_memory(messages: &[ToolMessage]) -> bool {
+    messages
+        .iter()
+        .any(|m| OUT_OF_MEMORY.contains(&m.code.as_str()) || m.text.contains(JAVA_OUT_OF_MEMORY))
 }
 
 fn named_failure(text: &str) -> Option<Failure> {

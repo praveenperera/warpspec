@@ -8,7 +8,7 @@ use std::process::Command;
 use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::answer::{self, By, Run};
+use super::answer::{self, By, Limit, Run};
 use super::judge::{Loss, same_verdict};
 use super::record::{Case, CaseId, Flags, Inputs, Mode, Search, Tlc, inputs_naming};
 use super::run::{TIMEOUT, hermetic};
@@ -143,8 +143,7 @@ impl List {
         let mut flags = vec!["-tool".to_owned()];
         flags.extend_from_slice(args);
         flags.extend(["-config".to_owned(), cfg, spec]);
-        let (exit, stdout) = oracle.run_in(dir.path(), &flags)?;
-        answer::of_tlc(exit, &stdout, self.search()).map(Some)
+        answer::of_tool_run(oracle.run_in(dir.path(), &flags)?, self.search()).map(Some)
     }
 
     pub fn run(&self, bin: &Path, inputs: &Inputs) -> Result<Ran> {
@@ -165,7 +164,7 @@ impl List {
             }
         }
         let run = match util::capture(&mut cmd, Some(TIMEOUT))? {
-            Waited::TimedOut => Run::TimedOut,
+            Waited::TimedOut => Run::CutOff(Limit::Time),
             Waited::Done(out) => self
                 .read(out.status.code(), &out.stdout, &out.stderr)
                 .unwrap_or_else(|e| Run::NoReport {
@@ -182,7 +181,7 @@ impl List {
 
     fn read(&self, exit: Option<i32>, stdout: &str, stderr: &str) -> Result<Run> {
         let Some(exit) = exit else {
-            color_eyre::eyre::bail!("killed by a signal");
+            color_eyre::eyre::bail!("ended by a signal");
         };
         if let Ask::Check { .. } = self.ask
             && let Ok(run) = answer::of_report(exit, stdout, self.search())
@@ -210,6 +209,7 @@ impl List {
                 Tlc::NoAnswer { exit, message } => {
                     color_eyre::eyre::bail!("exit {exit}: {message}")
                 }
+                Tlc::NotCaptured(limit) => Ok(Run::CutOff(limit)),
                 Tlc::Walks(_) => color_eyre::eyre::bail!("one run gives one answer"),
             },
         }
@@ -231,9 +231,12 @@ impl Row {
     /// What is wrong with a build's run of this list, if anything
     pub fn loss(&self, now: &Ran) -> Option<Loss> {
         let mode = self.list.mode();
-        let tlc = (self.tlc.as_ref()).filter(|tlc| !matches!(tlc, Tlc::NoAnswer { .. }));
+        let tlc = (self.tlc.as_ref()).filter(|tlc| match tlc {
+            Tlc::Answered(_) | Tlc::Walks(_) => true,
+            Tlc::NoAnswer { .. } | Tlc::NotCaptured(_) => false,
+        });
         match &now.run {
-            Run::TimedOut => return Some(Loss::TimedOut),
+            Run::CutOff(limit) => return Some(Loss::CutOff(*limit)),
             Run::NoReport { detail } => {
                 let was_too = matches!(self.was.run, Run::NoReport { .. });
                 return (!was_too).then(|| Loss::NoReport(detail.clone()));
@@ -255,7 +258,7 @@ impl Row {
                     (None, Run::Answered { answer: was, .. }) => {
                         Some(Loss::NotTheBaselines(was.differences(got, mode)))
                     }
-                    (None, Run::Stopped { .. } | Run::TimedOut | Run::NoReport { .. }) => None,
+                    (None, Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. }) => None,
                 };
                 if let Some(Loss::NotTlcs(d) | Loss::NotTheBaselines(d)) = &wrong
                     && !d.is_empty()

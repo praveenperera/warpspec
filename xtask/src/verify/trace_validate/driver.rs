@@ -9,7 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::oracle::{
-    Claim, InitialCandidate, Model, ModelTraits, Oracle, ReportedFailure, Search, Trace, Walk,
+    Claim, InitialCandidate, Model, ModelTraits, Oracle, ReportedFailure, Search, ToolRun, Trace,
+    Walk,
 };
 use crate::tlc_cache::{Jar, JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg};
 use crate::util::{Waited, capture};
@@ -428,11 +429,7 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
 }
 
 /// Runs TLC on `model` with `flags` and returns its exit code and `-tool` output
-pub(super) fn tool_run(
-    oracle: &Oracle,
-    model: &Model<'_>,
-    flags: &[String],
-) -> Result<(i32, String)> {
+pub(super) fn tool_run(oracle: &Oracle, model: &Model<'_>, flags: &[String]) -> Result<ToolRun> {
     pinned_jars(oracle)?;
     let scratch = tempfile::tempdir()?;
     let mut invocation = invocation(oracle, model, scratch.path())?;
@@ -443,14 +440,18 @@ pub(super) fn tool_run(
     invocation
         .tlc
         .extend(TlcArg::flags(flags.iter().map(String::as_str)));
-    match crate::tlc::cached_oracle(&oracle.cache, &invocation, oracle.timeout, |_| true)? {
-        Outcome::Exited(out) => Ok((out.exit_code, out.stdout)),
-        Outcome::Killed { .. } => bail!("TLC killed"),
-        Outcome::TimedOut { .. } => bail!("TLC timed out"),
-    }
+    let ran = crate::tlc::cached_oracle(&oracle.cache, &invocation, oracle.timeout, |_| true)?;
+    Ok(match ran {
+        Outcome::Exited(out) => ToolRun::Exited {
+            exit: out.exit_code,
+            stdout: out.stdout,
+        },
+        Outcome::Killed { .. } => ToolRun::Killed,
+        Outcome::TimedOut { .. } => ToolRun::TimedOut,
+    })
 }
 
-pub(super) fn run_in(oracle: &Oracle, dir: &Path, args: &[String]) -> Result<(i32, String)> {
+pub(super) fn run_in(oracle: &Oracle, dir: &Path, args: &[String]) -> Result<ToolRun> {
     pinned_jars(oracle)?;
     let classpath = std::env::join_paths([&oracle.jar, &oracle.community])?;
     let mut cmd = Command::new(&oracle.java);
@@ -461,13 +462,16 @@ pub(super) fn run_in(oracle: &Oracle, dir: &Path, args: &[String]) -> Result<(i3
         .arg(classpath)
         .arg("tlc2.TLC")
         .args(args);
-    match capture(&mut cmd, Some(oracle.timeout))? {
-        Waited::TimedOut => bail!("TLC timed out"),
-        Waited::Done(out) => {
-            let exit = (out.status.code()).ok_or_else(|| eyre!("TLC killed: {}", out.status))?;
-            Ok((exit, out.stdout))
-        }
-    }
+    Ok(match capture(&mut cmd, Some(oracle.timeout))? {
+        Waited::TimedOut => ToolRun::TimedOut,
+        Waited::Done(out) => match out.status.code() {
+            Some(exit) => ToolRun::Exited {
+                exit,
+                stdout: out.stdout,
+            },
+            None => ToolRun::Killed,
+        },
+    })
 }
 
 pub(super) struct Driver<'a> {

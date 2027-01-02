@@ -1,22 +1,26 @@
 //! Running one case: TLC once for each search, and a WarpSpec binary once in each mode
 
 use std::fs;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, ensure};
 
-use super::answer::{self, Run};
+use super::answer::{self, Limit, Run};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
 use crate::util::{self, Waited};
-use crate::verify::trace_validate::oracle::Oracle;
+use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
 /// One run's limit
 pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
 
 /// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
 const TLC_INT_OVERFLOW: &str = "Overflow when computing";
+
+/// The signal the kernel ends a process with when memory runs out
+const OOM_KILL: i32 = 9;
 
 const DFID_DEPTH: &str = "8";
 const WALKS: &str = "30";
@@ -34,12 +38,14 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             .collect();
         let spec = dir.path().join(format!("{}.tla", case.module()?));
         let cfg = dir.path().join(format!("{}.cfg", case.cfg));
-        let (exit, stdout) = oracle.tool_run(&spec, &cfg, &flags)?;
-        ensure!(
-            case.flags.tlc_ints || !stdout.contains(TLC_INT_OVERFLOW),
-            "TLC's 32-bit integers overflow, so it decides only a case with tlc_ints"
-        );
-        answer::of_tlc(exit, &stdout, search)
+        let ran = oracle.tool_run(&spec, &cfg, &flags)?;
+        if let ToolRun::Exited { stdout, .. } = &ran {
+            ensure!(
+                case.flags.tlc_ints || !stdout.contains(TLC_INT_OVERFLOW),
+                "TLC's 32-bit integers overflow, so it decides only a case with tlc_ints"
+            );
+        }
+        answer::of_tool_run(ran, search)
     };
     let walks = |search: Search, flag: &str| -> Result<Tlc> {
         let num = format!("num={WALKS}");
@@ -100,12 +106,13 @@ impl Warpspec {
         let mut cmd = self.command(case, mode.engine(), way, dir)?;
         cmd.args(extra);
         let out = match util::capture(&mut cmd, Some(TIMEOUT))? {
-            Waited::TimedOut => return Ok(Run::TimedOut),
+            Waited::TimedOut => return Ok(Run::CutOff(Limit::Time)),
             Waited::Done(out) => out,
         };
         let read = match out.status.code() {
             Some(exit) => answer::of_report(exit, &out.stdout, mode.search()),
-            None => Err(color_eyre::eyre::eyre!("killed: {}", out.status)),
+            None if out.status.signal() == Some(OOM_KILL) => Ok(Run::CutOff(Limit::Memory)),
+            None => Err(color_eyre::eyre::eyre!("ended by a signal: {}", out.status)),
         };
         Ok(read.unwrap_or_else(|e| Run::NoReport {
             detail: format!("{e:#}"),

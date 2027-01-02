@@ -28,10 +28,10 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use self::answer::Run;
-use self::judge::{Evidence, Failure, Judgement, Shards};
+use self::judge::{Evidence, Failure, Judgement, Runs, Shards};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
-use self::record::{Baseline, Case, CaseId, DIR, Panel, PerMode, Record, Row};
+use self::record::{Baseline, Case, CaseId, DIR, Panel, PerMode, Record, Row, Scope};
 use self::run::{TIMEOUT, Warpspec};
 use crate::util;
 use crate::verify::release_record::CommitSha;
@@ -57,6 +57,9 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    /// The modes to run each case in
+    #[arg(long, value_enum, default_value_t)]
+    scope: Scope,
     /// Check only the Kth of N parts of the cases
     #[arg(long, value_name = "K/N")]
     shard: Option<Shards>,
@@ -80,6 +83,8 @@ pub struct CheckArgs {
 #[derive(Debug, Args)]
 pub struct JudgeArgs {
     evidence: PathBuf,
+    #[arg(long, value_enum, default_value_t)]
+    scope: Scope,
     #[arg(long, value_name = "K/N")]
     shard: Option<Shards>,
     /// The commit the evidence must be of (default: the checkout's)
@@ -112,7 +117,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
             let evidence = serde_json::from_slice(&fs::read(&args.evidence)?)
                 .wrap_err_with(|| format!("parsing {}", args.evidence.display()))?;
             let shard = args.shard.unwrap_or(Shards::ALL);
-            report(&record, shard, &commit, &evidence)
+            report(&record, (args.scope, shard), &commit, &evidence)
         }
         Command::Baseline(args) => baseline(root, &args),
         Command::History { base } => history::check(root, &base),
@@ -162,14 +167,16 @@ fn runs(
     record: &Record,
     args: &RunArgs,
     bin: PathBuf,
-) -> Result<BTreeMap<CaseId, PerMode<Run>>> {
+) -> Result<BTreeMap<CaseId, Runs>> {
     let warpspec = Warpspec { bin };
     let rows: Vec<_> = args.shard().of(record).collect();
     pool(args.jobs)?.install(|| {
         rows.par_iter()
             .map(|row| {
                 let inputs = record::inputs(root, &row.case)?;
-                let runs = PerMode::try_from_fn(|mode| warpspec.run(&row.case, &inputs, mode))?;
+                let runs = (args.scope.modes().iter())
+                    .map(|&mode| Ok((mode, warpspec.run(&row.case, &inputs, mode)?)))
+                    .collect::<Result<_>>()?;
                 Ok((row.case.id.clone(), runs))
             })
             .collect()
@@ -195,14 +202,24 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
         fs::write(path, serde_json::to_vec_pretty(&evidence)?)
             .wrap_err_with(|| format!("writing {}", path.display()))?;
     }
-    report(&record, args.run.shard(), &commit, &evidence)
+    report(
+        &record,
+        (args.run.scope, args.run.shard()),
+        &commit,
+        &evidence,
+    )
 }
 
-fn report(record: &Record, shard: Shards, commit: &CommitSha, evidence: &Evidence) -> Result<bool> {
+fn report(
+    record: &Record,
+    (scope, shard): (Scope, Shards),
+    commit: &CommitSha,
+    evidence: &Evidence,
+) -> Result<bool> {
     let Judgement { failures, excused } = judge::judge(
         record,
         &record.digest()?,
-        shard,
+        (scope, shard),
         commit,
         evidence,
         allowed::ENTRIES,
@@ -216,11 +233,15 @@ fn report(record: &Record, shard: Shards, commit: &CommitSha, evidence: &Evidenc
     println!(
         "{commit}: {} cases in {} modes and {} option lists, {} failures, {} excused stops",
         evidence.runs.len(),
-        record::Mode::ALL.len(),
+        scope.modes().len(),
         evidence.options.len(),
         failures.len(),
         excused.len()
     );
+    let left_out: Vec<_> = scope.leaves_out().map(|mode| mode.to_string()).collect();
+    if !left_out.is_empty() {
+        println!("not run: {}", left_out.join(", "));
+    }
     Ok(failures.is_empty())
 }
 
@@ -244,7 +265,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
     let mut kept = true;
     let mut matched = 0;
     for row in shard.of(&record) {
-        for (mode, run) in evidence.runs[&row.case.id].iter() {
+        for (&mode, run) in &evidence.runs[&row.case.id] {
             if let Some(drift) = row.baseline_drift(mode, run) {
                 kept = false;
                 println!("DRIFT {} {mode}: {drift}", row.case.id);
@@ -263,7 +284,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
     let judged = judge::judge(
         &record,
         &evidence.record_sha256,
-        shard,
+        (args.scope, shard),
         &commit,
         &evidence,
         &[],
@@ -280,6 +301,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
             Failure::StaleCommit { .. }
             | Failure::OtherRecord
             | Failure::MissingCase(_)
+            | Failure::MissingMode { .. }
             | Failure::UnknownCase(_) => false,
         };
         if !excused {

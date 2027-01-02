@@ -571,7 +571,8 @@ A row also says what v0.4.0 did in each mode. A mode is an engine and a way to s
 | `auto` on a warm cache, `auto` without the interpreter's probe, `interp` | plain |
 | `jit` | the hash table in place of the bitmap, with four threads |
 
-A row names all 24 modes, and a mode v0.4.0 refused says so. Each answer names the engine that
+A row names all 24 modes, and a mode v0.4.0 refused says so. A run that
+ran out of time or memory is `not_captured`, which is neither an answer nor a stop. Each answer names the engine that
 gave it and, after a fallback, the reason. On a default check the interpreter's probe may finish
 first and hide that the compiled model stops, so `auto` also runs with `WARPSPEC_TIER0=off`.
 
@@ -582,20 +583,25 @@ must still work.
 
 ```bash
 cargo xtask verify kept-answers check                # build this checkout and judge it
+cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
 cargo xtask verify kept-answers history --base REF   # no row changed without an entry
 ```
 
-Pull requests and releases run every case in every mode.
+Pull requests run every case with `--scope engines`, which has four modes: `interp`, `auto` with
+and without the interpreter's probe, and `jit`. They cover the answers, the prints, the registers
+and the engine that answers. The scope leaves out a warm cache, the hash table, `--fp128`,
+`--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate` and
+`--generate`, and the check prints that list. The nightly run and releases run all 24 modes.
 
 | Result | Meaning |
 |---|---|
 | `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
-| `BROKEN` | The run timed out or wrote no readable report |
-| `MISSING`, `STALE` | The evidence lacks a case, or is of another commit or record. Evidence that lacks a mode cannot be read, which fails too |
-| `EXCUSED` | The build stops where v0.4.0's verdict was wrong, or where an entry allows the stop. It does not fail |
+| `BROKEN` | The run ran out of time or memory, or wrote no readable report |
+| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record |
+| `EXCUSED` | The build stops where v0.4.0's verdict was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
 
 TLC decides what is right, so an answer that differs from TLC's fails even where v0.4.0 gave the
 same one, and an answer must have the counts and names v0.4.0 left out. Where TLC's answer is a
