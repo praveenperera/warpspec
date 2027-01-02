@@ -514,6 +514,96 @@ impl AstPrinter {
     fn eq_or_in(&mut self, is_eq: bool) {
         self.s(if is_eq { "\"=\"" } else { "\"\\\\in\"" });
     }
+
+    fn str_field(&mut self, prefix: &str, value: &str, suffix: &str) {
+        self.s(prefix);
+        self.s(value);
+        self.s(suffix);
+        self.new_line();
+    }
+
+    fn field_seq<T: JPrint>(&mut self, prefix: &str, items: &[T]) {
+        self.indent(prefix);
+        self.seq(items);
+        self.s(",");
+        self.end_indent();
+        self.new_line();
+    }
+
+    fn last_field_seq<T: JPrint>(&mut self, prefix: &str, items: &[T]) {
+        self.indent(prefix);
+        self.seq(items);
+        self.s("]");
+        self.end_indent();
+    }
+
+    fn field_expr(&mut self, prefix: &str, e: &TLAExpr) {
+        self.indent(prefix);
+        self.expr(e);
+        self.s(",");
+        self.end_indent();
+        self.new_line();
+    }
+
+    fn label_and_call_fields(
+        &mut self,
+        minus_labels: &[String],
+        plus_labels: &[String],
+        procedures_called: &[String],
+    ) {
+        self.s("minusLabels |-> ");
+        self.quoted_seq(minus_labels);
+        self.s(", plusLabels |->");
+        self.quoted_seq(plus_labels);
+        self.s(", proceduresCalled |->");
+        self.quoted_seq(procedures_called);
+        self.s(",");
+        self.new_line();
+    }
+
+    fn decls_and_body<D: JPrint>(&mut self, decls: &[D], body: &[Stmt]) {
+        self.field_seq(" decls  |-> ", decls);
+        self.last_field_seq(" body   |-> ", body);
+    }
+
+    fn test_stmt_header(
+        &mut self,
+        meta: &Meta,
+        type_line: &str,
+        test_prefix: &str,
+        test: &TLAExpr,
+    ) {
+        self.indent_line_col(meta);
+        self.s(type_line);
+        self.new_line();
+        self.s(test_prefix);
+        self.expr(test);
+        self.s(",");
+        self.new_line();
+    }
+
+    fn call_header(
+        &mut self,
+        meta: &Meta,
+        kind: &str,
+        target_prefix: &str,
+        target: &str,
+        to: &str,
+    ) {
+        self.indent_line_col(meta);
+        self.str_field("[type     |-> \"", kind, "\",");
+        self.str_field(target_prefix, target, "\",");
+        self.str_field(" to       |-> \"", to, "\",");
+    }
+
+    fn call_tail_args(&mut self, args: &[TLAExpr]) {
+        self.indent("args     |-> ");
+        self.seq(args);
+        self.s("]");
+        self.new_line();
+        self.end_indent();
+        self.end_indent();
+    }
 }
 
 /// A value pcal.trans prints with `toString` inside `VectorToSeqString`
@@ -553,29 +643,11 @@ impl JPrint for Uniprocess {
         p.indent_line_col(&self.meta);
         p.s("[type     |-> \"uniprocess\", ");
         p.new_line();
-        p.s(" name  |-> \"");
-        p.s(&self.name);
-        p.s("\", ");
-        p.new_line();
-        p.indent(" decls  |-> ");
-        p.seq(&self.decls);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" defs   |-> ");
-        p.expr(&self.defs);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" prcds  |-> ");
-        p.seq(&self.prcds);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" body  |-> ");
-        p.seq(&self.body);
-        p.s("]");
-        p.end_indent();
+        p.str_field(" name  |-> \"", &self.name, "\", ");
+        p.field_seq(" decls  |-> ", &self.decls);
+        p.field_expr(" defs   |-> ", &self.defs);
+        p.field_seq(" prcds  |-> ", &self.prcds);
+        p.last_field_seq(" body  |-> ", &self.body);
         p.end_indent();
     }
 }
@@ -585,29 +657,11 @@ impl JPrint for Multiprocess {
         p.indent_line_col(&self.meta);
         p.s("[type    |-> \"multiprocess\", ");
         p.new_line();
-        p.s(" name  |-> \"");
-        p.s(&self.name);
-        p.s("\", ");
-        p.new_line();
-        p.indent(" decls |-> ");
-        p.seq(&self.decls);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" defs  |-> ");
-        p.expr(&self.defs);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" prcds |-> ");
-        p.seq(&self.prcds);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" procs |-> ");
-        p.seq(&self.procs);
-        p.s("]");
-        p.end_indent();
+        p.str_field(" name  |-> \"", &self.name, "\", ");
+        p.field_seq(" decls |-> ", &self.decls);
+        p.field_expr(" defs  |-> ", &self.defs);
+        p.field_seq(" prcds |-> ", &self.prcds);
+        p.last_field_seq(" procs |-> ", &self.procs);
         p.end_indent();
     }
 }
@@ -615,34 +669,16 @@ impl JPrint for Multiprocess {
 impl JPrint for Procedure {
     fn jprint(&self, p: &mut AstPrinter) {
         p.indent_line_col(&self.meta);
-        p.s("[name   |-> \"");
-        p.s(&self.name);
-        p.s("\", ");
-        p.new_line();
+        p.str_field("[name   |-> \"", &self.name, "\", ");
         if !p.pre_1_5 {
-            p.s("minusLabels |-> ");
-            p.quoted_seq(&self.minus_labels);
-            p.s(", plusLabels |->");
-            p.quoted_seq(&self.plus_labels);
-            p.s(", proceduresCalled |->");
-            p.quoted_seq(&self.procedures_called);
-            p.s(",");
-            p.new_line();
+            p.label_and_call_fields(
+                &self.minus_labels,
+                &self.plus_labels,
+                &self.procedures_called,
+            );
         }
-        p.indent(" params |-> ");
-        p.seq(&self.params);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" decls  |-> ");
-        p.seq(&self.decls);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" body   |-> ");
-        p.seq(&self.body);
-        p.s("]");
-        p.end_indent();
+        p.field_seq(" params |-> ", &self.params);
+        p.decls_and_body(&self.decls, &self.body);
         p.end_indent();
     }
 }
@@ -660,14 +696,12 @@ impl JPrint for Process {
             p.new_line();
             p.s(" fairness |-> \"");
             p.s(self.fairness.java_name());
-            p.s("\", minusLabels |-> ");
-            p.quoted_seq(&self.minus_labels);
-            p.s(", plusLabels |->");
-            p.quoted_seq(&self.plus_labels);
-            p.s(", proceduresCalled |->");
-            p.quoted_seq(&self.procedures_called);
-            p.s(",");
-            p.new_line();
+            p.s("\", ");
+            p.label_and_call_fields(
+                &self.minus_labels,
+                &self.plus_labels,
+                &self.procedures_called,
+            );
         }
         p.s(" eqOrIn |-> ");
         p.eq_or_in(self.is_eq);
@@ -677,15 +711,7 @@ impl JPrint for Process {
         p.expr(&self.id);
         p.s(",");
         p.new_line();
-        p.indent(" decls  |-> ");
-        p.seq(&self.decls);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" body   |-> ");
-        p.seq(&self.body);
-        p.s("]");
-        p.end_indent();
+        p.decls_and_body(&self.decls, &self.body);
         p.end_indent();
     }
 }
@@ -719,19 +745,9 @@ impl JPrint for PVarDecl {
 impl JPrint for Macro {
     fn jprint(&self, p: &mut AstPrinter) {
         p.indent_line_col(&self.meta);
-        p.s("[name   |-> \"");
-        p.s(&self.name);
-        p.s("\", ");
-        p.new_line();
-        p.indent(" params |-> ");
-        p.seq(&self.params);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" body   |-> ");
-        p.seq(&self.body);
-        p.s("]");
-        p.end_indent();
+        p.str_field("[name   |-> \"", &self.name, "\", ");
+        p.field_seq(" params |-> ", &self.params);
+        p.last_field_seq(" body   |-> ", &self.body);
         p.end_indent();
     }
 }
@@ -765,15 +781,8 @@ impl JPrint for Lhs {
 impl JPrint for Clause {
     fn jprint(&self, p: &mut AstPrinter) {
         p.indent_line_col(&self.meta);
-        p.indent("[unlabOr |-> ");
-        p.seq(&self.unlab_or);
-        p.s(",");
-        p.end_indent();
-        p.new_line();
-        p.indent(" labOr   |-> ");
-        p.seq(&self.lab_or);
-        p.s("]");
-        p.end_indent();
+        p.field_seq("[unlabOr |-> ", &self.unlab_or);
+        p.last_field_seq(" labOr   |-> ", &self.lab_or);
         p.new_line();
         p.end_indent();
     }
@@ -784,62 +793,32 @@ impl JPrint for Stmt {
         match self {
             Stmt::LabeledStmt(s) => {
                 p.indent_line_col(&s.meta);
-                p.s("[label |-> \"");
-                p.s(&s.label);
-                p.s("\",");
-                p.new_line();
-                p.indent(" stmts |-> ");
-                p.seq(&s.stmts);
-                p.s("]");
-                p.end_indent();
+                p.str_field("[label |-> \"", &s.label, "\",");
+                p.last_field_seq(" stmts |-> ", &s.stmts);
                 p.end_indent();
             }
             Stmt::While(s) => {
-                p.indent_line_col(&s.meta);
-                p.s("[type    |-> \"while\", ");
-                p.new_line();
-                p.s(" test    |-> ");
-                p.expr(&s.test);
-                p.s(",");
-                p.new_line();
-                p.indent(" labDo   |-> ");
-                p.seq(&s.lab_do);
-                p.s(",");
-                p.end_indent();
-                p.new_line();
-                p.indent(" unlabDo |-> ");
-                p.seq(&s.unlab_do);
-                p.s("]");
-                p.end_indent();
+                p.test_stmt_header(
+                    &s.meta,
+                    "[type    |-> \"while\", ",
+                    " test    |-> ",
+                    &s.test,
+                );
+                p.field_seq(" labDo   |-> ", &s.lab_do);
+                p.last_field_seq(" unlabDo |-> ", &s.unlab_do);
                 p.end_indent();
             }
             Stmt::Assign(s) => {
                 p.indent_line_col(&s.meta);
                 p.s("[type |-> \"assignment\",");
                 p.new_line();
-                p.indent(" ass  |-> ");
-                p.seq(&s.ass);
-                p.s("]");
-                p.end_indent();
+                p.last_field_seq(" ass  |-> ", &s.ass);
                 p.end_indent();
             }
             Stmt::If(s) => {
-                p.indent_line_col(&s.meta);
-                p.s("[type    |-> \"if\", ");
-                p.new_line();
-                p.s(" test    |-> ");
-                p.expr(&s.test);
-                p.s(",");
-                p.new_line();
-                p.indent(" then |-> ");
-                p.seq(&s.then);
-                p.s(",");
-                p.end_indent();
-                p.new_line();
-                p.indent(" else |-> ");
-                p.seq(&s.else_);
-                p.s("]");
-                p.end_indent();
+                p.test_stmt_header(&s.meta, "[type    |-> \"if\", ", " test    |-> ", &s.test);
+                p.field_seq(" then |-> ", &s.then);
+                p.last_field_seq(" else |-> ", &s.else_);
                 p.end_indent();
             }
             Stmt::Either(s) => {
@@ -856,10 +835,7 @@ impl JPrint for Stmt {
                 p.indent_line_col(&s.meta);
                 p.s("[type   |-> \"with\", ");
                 p.new_line();
-                p.s(" var    |-> \"");
-                p.s(&s.var);
-                p.s("\",");
-                p.new_line();
+                p.str_field(" var    |-> \"", &s.var, "\",");
                 p.s(" eqOrIn |-> ");
                 p.eq_or_in(s.is_eq);
                 p.s(",");
@@ -868,10 +844,7 @@ impl JPrint for Stmt {
                 p.expr(&s.exp);
                 p.s(",");
                 p.new_line();
-                p.indent(" do     |-> ");
-                p.seq(&s.do_);
-                p.s("]");
-                p.end_indent();
+                p.last_field_seq(" do     |-> ", &s.do_);
                 p.end_indent();
             }
             Stmt::When(s) => simple_exp(p, &s.meta, "when", &s.exp),
@@ -883,32 +856,16 @@ impl JPrint for Stmt {
                 p.s("[type |-> \"skip\"]");
             }
             Stmt::LabelIf(s) => {
-                p.indent_line_col(&s.meta);
-                p.s("[type      |-> \"labelIf\",");
-                p.new_line();
-                p.s(" test      |-> ");
-                p.expr(&s.test);
-                p.s(",");
-                p.new_line();
-                p.indent(" unlabThen |-> ");
-                p.seq(&s.unlab_then);
-                p.s(",");
-                p.end_indent();
-                p.new_line();
-                p.indent(" labThen   |-> ");
-                p.seq(&s.lab_then);
-                p.s(",");
-                p.end_indent();
-                p.new_line();
-                p.indent(" unlabElse |-> ");
-                p.seq(&s.unlab_else);
-                p.s(",");
-                p.end_indent();
-                p.new_line();
-                p.indent(" labElse   |-> ");
-                p.seq(&s.lab_else);
-                p.s("]");
-                p.end_indent();
+                p.test_stmt_header(
+                    &s.meta,
+                    "[type      |-> \"labelIf\",",
+                    " test      |-> ",
+                    &s.test,
+                );
+                p.field_seq(" unlabThen |-> ", &s.unlab_then);
+                p.field_seq(" labThen   |-> ", &s.lab_then);
+                p.field_seq(" unlabElse |-> ", &s.unlab_else);
+                p.last_field_seq(" labElse   |-> ", &s.lab_else);
                 p.new_line();
                 p.end_indent();
             }
@@ -916,29 +873,13 @@ impl JPrint for Stmt {
                 p.indent_line_col(&s.meta);
                 p.s("[type    |-> \"labelEither\",");
                 p.new_line();
-                p.indent(" clauses |-> ");
-                p.seq(&s.clauses);
-                p.s("]");
-                p.end_indent();
+                p.last_field_seq(" clauses |-> ", &s.clauses);
                 p.new_line();
                 p.end_indent();
             }
             Stmt::Call(s) => {
-                p.indent_line_col(&s.meta);
-                p.s("[type     |-> \"call\",");
-                p.new_line();
-                p.s(" returnTo |-> \"");
-                p.s(&s.return_to);
-                p.s("\",");
-                p.new_line();
-                p.s(" to       |-> \"");
-                p.s(&s.to);
-                p.s("\",");
-                p.new_line();
-                p.indent(" args     |-> ");
-                p.seq(&s.args);
-                p.s("]");
-                p.end_indent();
+                p.call_header(&s.meta, "call", " returnTo |-> \"", &s.return_to, &s.to);
+                p.last_field_seq(" args     |-> ", &s.args);
                 p.end_indent();
             }
             Stmt::Return(s) => {
@@ -949,42 +890,18 @@ impl JPrint for Stmt {
                 p.s("\"]");
             }
             Stmt::CallReturn(s) => {
-                p.indent_line_col(&s.meta);
-                p.s("[type     |-> \"callReturn\",");
-                p.new_line();
-                p.s(" from     |-> \"");
-                p.s(s.from.as_deref().unwrap_or("null"));
-                p.s("\",");
-                p.new_line();
-                p.s(" to       |-> \"");
-                p.s(&s.to);
-                p.s("\",");
-                p.new_line();
-                p.indent("args     |-> ");
-                p.seq(&s.args);
-                p.s("]");
-                p.new_line();
-                p.end_indent();
-                p.end_indent();
+                p.call_header(
+                    &s.meta,
+                    "callReturn",
+                    " from     |-> \"",
+                    s.from.as_deref().unwrap_or("null"),
+                    &s.to,
+                );
+                p.call_tail_args(&s.args);
             }
             Stmt::CallGoto(s) => {
-                p.indent_line_col(&s.meta);
-                p.s("[type     |-> \"callGoto\",");
-                p.new_line();
-                p.s(" after    |-> \"");
-                p.s(&s.after);
-                p.s("\",");
-                p.new_line();
-                p.s(" to       |-> \"");
-                p.s(&s.to);
-                p.s("\",");
-                p.new_line();
-                p.indent("args     |-> ");
-                p.seq(&s.args);
-                p.s("]");
-                p.new_line();
-                p.end_indent();
-                p.end_indent();
+                p.call_header(&s.meta, "callGoto", " after    |-> \"", &s.after, &s.to);
+                p.call_tail_args(&s.args);
             }
             Stmt::Goto(s) => {
                 let lc = p.line_col(&s.meta);
