@@ -731,14 +731,6 @@ fn a_possible_predicate_the_search_never_evaluates_is_unwitnessed() {
 /// in the same action after a CONSTRAINT fault still triggers trace rebuild failure
 #[test]
 fn a_later_constraint_fault_does_not_truncate_the_trace_rebuild() {
-    let declined = |code, v: &Value| {
-        crate::startup_checks::assert_unsupported(
-            code,
-            v,
-            "unsupported effect: an argument with effects, which TLC evaluates at each use",
-            &[],
-        );
-    };
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let spec = |name: &str| {
@@ -773,19 +765,15 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
         let src = spec(name);
         for b in BACKENDS {
             let (code, v) = check(d, name, &src, cfg, b);
-            if forces_compiled(b) {
-                declined(code, &v);
-            } else {
-                assert_eq!(code, Some(12), "{b} {name}: {v}");
-                assert_eq!(v["result"], "violation", "{b} {name}: {v}");
-                assert_eq!(v["violation"]["property"], "Inv", "{b} {name}: {v}");
-                assert_eq!(xs(&v), [json!(0), json!(1)], "{b} {name}: {v}");
-                assert_eq!(
-                    v["postcondition"]["printed"],
-                    json!(["<<\"REBUILD-POST\", 0>>"]),
-                    "{b} {name}: {v}"
-                );
-            }
+            assert_eq!(code, Some(12), "{b} {name}: {v}");
+            assert_eq!(v["result"], "violation", "{b} {name}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b} {name}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(1)], "{b} {name}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["<<\"REBUILD-POST\", 0>>"]),
+                "{b} {name}: {v}"
+            );
             let Some((code, text)) = transcript(d, b, &[name]) else {
                 continue;
             };
@@ -808,22 +796,18 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
     let mixed_src = spec("RebuildPruneThenNext");
     for b in BACKENDS {
         let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
-        if forces_compiled(b) {
-            declined(code, &v);
-        } else {
-            assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
-            assert_eq!(
-                v["trace_rebuild"], "assert",
-                "{b} RebuildPruneThenNext: {v}"
-            );
-            assert_eq!(
-                v["postcondition"],
-                Value::Null,
-                "{b} RebuildPruneThenNext: {v}"
-            );
-        }
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+        assert_eq!(
+            v["trace_rebuild"], "assert",
+            "{b} RebuildPruneThenNext: {v}"
+        );
+        assert_eq!(
+            v["postcondition"],
+            Value::Null,
+            "{b} RebuildPruneThenNext: {v}"
+        );
         let Some((code, text)) = transcript(d, b, &["RebuildPruneThenNext"]) else {
             continue;
         };

@@ -3549,12 +3549,9 @@ Next == UNCHANGED x
             let code = out.status.code();
             let v = json(&out);
             let case = format!("{name} on {backend}");
-            if forces_compiled(backend) {
+            if forces_compiled(backend) && name != "InitArg" {
                 let why = match name {
                     "OpArgAct" => Decline::SetOrder,
-                    "InitArg" => Decline::Generation(
-                        "unsupported effect: an argument with effects, which TLC evaluates at each use",
-                    ),
                     _ => Decline::Identity(
                         "an action applies a function TLC may or may not have built",
                     ),

@@ -532,12 +532,6 @@ const INIT_COPIES: [(&str, &str, (u64, u64, u64)); 8] = [
     ),
 ];
 
-/// `_Possible` counts its witnesses in registers, and passes a read of one as an argument that
-/// TLC evaluates at each use, which the compiled search does not reproduce
-const POSSIBLE_COUNTS: Decline = Decline::Generation(
-    "unsupported effect: an argument with effects, which TLC evaluates at each use",
-);
-
 #[test]
 fn init_forks_copies_only_until_every_variable_is_assigned() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -561,15 +555,6 @@ fn init_forks_copies_only_until_every_variable_is_assigned() {
                 "--json",
             ]);
             let v = json(&out);
-            if forced(b) {
-                assert_declined(
-                    &format!("{b} {init}"),
-                    out.status.code(),
-                    &v,
-                    POSSIBLE_COUNTS,
-                );
-                continue;
-            }
             Answer::new(11, *totals)
                 .prints(&[counts])
                 .trace(&["x = 0"])
@@ -627,18 +612,9 @@ C == PrintT(_Counts)
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_declined(
-                &format!("{b} CountVerdict"),
-                out.status.code(),
-                &v,
-                POSSIBLE_COUNTS,
-            );
-        } else {
-            let at = format!("{b} CountVerdict");
-            Answer::new(10, (1, 5, 1)).assert(&at, out.status.code(), &v);
-            assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
-        }
+        let at = format!("{b} CountVerdict");
+        Answer::new(10, (1, 5, 1)).assert(&at, out.status.code(), &v);
+        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
 
         let out = run(&[
             "check",
@@ -652,15 +628,6 @@ C == PrintT(_Counts)
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_declined(
-                &format!("{b} InitialBranchCount"),
-                out.status.code(),
-                &v,
-                POSSIBLE_COUNTS,
-            );
-            continue;
-        }
         let answer = Answer::new(0, (1, 5, 1)).prints(&["[P |-> 5]"]);
         answer.assert(&format!("{b} InitialBranchCount"), out.status.code(), &v);
         assert_eq!(
