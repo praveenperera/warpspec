@@ -72,6 +72,7 @@ Your second example is in the group that stays a stop. About 110 forms over four
 
 # Decisions
 
+- **One expected stop became an answer** in the interpreter's `view_aliases_preserve_temporal_atoms_and_close_at_a_concrete_entry`: `ViewLive` with `n' = n + 1`. TLC and v0.4.0 answer 13, 3/2, and so do we since item 2. The test now asserts the cycle, and a new case where TLC's cycle is false (`<>(n >= 5)`) stays a stop.
 - **Two expected stops became answers** in `records_sharing_their_names_stop_only_where_tlc_sorts_them`: `r = r` and `PrintT({r})` for a single `IOExec` result. TLC answers both. Five cases with two results replace them as stops.
 - **`BB` and `NoB` with both `VIEW` and `SYMMETRY` stop.** TLC's answers are wrong, and v0.4.0 refused them.
 - **Claim version is now 11**, since a lasso carries the trip through the views.
