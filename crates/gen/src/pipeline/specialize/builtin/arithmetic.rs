@@ -176,17 +176,14 @@ impl<'a> Spec<'a> {
         let ge = self.bind(CoreExpr::Binary(CoreBinOp::Ge, r.clone(), lo), Sort::Bool);
         let le = self.bind(CoreExpr::Binary(CoreBinOp::Le, r.clone(), hi), Sort::Bool);
         let ok = self.connect(true, ge, le);
+        let first = self.b.sites().len();
         match self.input.config.integers {
-            warpspec_sema::IntegerPolicy::Math => {
-                let first = self.b.sites().len();
-                self.trap_unless(
-                    ok,
-                    TrapReason::Capacity,
-                    "integer exceeds the canonical width",
-                    id,
-                )?;
-                (self.overflows).extend(self.b.sites()[first..].iter().map(|site| site.id));
-            }
+            warpspec_sema::IntegerPolicy::Math => self.trap_unless(
+                ok,
+                TrapReason::Capacity,
+                "integer exceeds the canonical width",
+                id,
+            )?,
             warpspec_sema::IntegerPolicy::Tlc32 => self.check(
                 ok,
                 FaultCause::ModuleError,
@@ -194,6 +191,7 @@ impl<'a> Spec<'a> {
                 id,
             )?,
         }
+        (self.overflows).extend(self.b.sites()[first..].iter().map(|site| site.id));
         Ok(r)
     }
 
@@ -232,10 +230,17 @@ impl<'a> Spec<'a> {
                 "The second argument of % should be a positive number",
             ),
         };
-        let zero = CoreVal::Static(self.tree.int(0));
-        let ok = self.bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
-        self.check(ok, FaultCause::ModuleError, label.into(), id)?;
+        let positive = self.range_of(&y).lo.is_some_and(|lo| lo > 0);
+        if !positive {
+            let zero = CoreVal::Static(self.tree.int(0));
+            let ok = self.bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
+            self.check(ok, FaultCause::ModuleError, label.into(), id)?;
+        }
         match div {
+            // it is no further from 0 than `x`
+            Division::Quotient if positive => {
+                Ok(self.bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int))
+            }
             Division::Quotient => {
                 let r = self.bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int);
                 self.in_range(r, id)
