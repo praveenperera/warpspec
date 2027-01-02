@@ -1,0 +1,131 @@
+//! What `--coverage` counts and `--dump-states` lists against TLC's `-coverage 1 -dump`, in
+//! every engine: each candidate Init rejects, and each state TLC generates again outside its
+//! search, stepping its liveness graph, rebuilding a counterexample and replaying an error
+//!
+//! `results/tlc/coverage/answers.jsonl` holds TLC's answers from `-workers 1`, each the same
+//! under `-fp 0` and `-fp 9`. A counterexample counts as the lasso it shows, so a check where
+//! TLC's choice of one differs between runs has no single answer and is left out
+
+#[path = "support/harness.rs"]
+mod harness;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use harness::{counts, json, repo, run};
+use serde_json::Value;
+
+/// A plain list of states, each as its sorted `variable=value`s
+fn states(text: &str) -> String {
+    let mut states: Vec<Vec<String>> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("State ") {
+            states.push(Vec::new());
+        } else if !line.is_empty() {
+            // a lone variable has no conjunction
+            let variable = line.strip_prefix("/\\ ").unwrap_or(line);
+            let variable = variable.split_whitespace().collect();
+            states.last_mut().expect("a state's head").push(variable);
+        }
+    }
+    let shown = states.into_iter().map(|mut state| {
+        state.sort();
+        state.join(";")
+    });
+    shown.collect::<Vec<_>>().join(" | ")
+}
+
+fn rows(report: &Value) -> BTreeMap<String, String> {
+    let rows = report["coverage"].as_array().expect("coverage rows").iter();
+    rows.map(|row| {
+        let count = |field: &str| row[field].as_u64().expect("a count");
+        let counts = format!("{}:{}", count("distinct"), count("generated"));
+        (row["action"].as_str().expect("a name").to_owned(), counts)
+    })
+    .collect()
+}
+
+/// What `engine` gets wrong of TLC's answer `want`
+fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
+    let text = |field: &str| want[field].as_str().expect("a text").to_owned();
+    let lines = want["cfg"].as_array().expect("cfg lines").iter();
+    let cfg: Vec<&str> = lines.map(|line| line.as_str().expect("a line")).collect();
+    let (path, list) = (dir.join("check.cfg"), dir.join("states.dump"));
+    std::fs::write(&path, cfg.join("\n")).expect("write the cfg");
+    let _ = std::fs::remove_file(&list);
+    let spec = text("spec");
+    let mut args = vec!["check", &spec, path.to_str().unwrap(), "--json"];
+    args.extend(["--coverage", "--dump-states", list.to_str().unwrap()]);
+    args.extend(engine);
+    let out = run(&args);
+    let exit = want["exit"].as_i64().map(|exit| exit as i32);
+    if out.status.code() != exit {
+        return Some(format!("exit {:?}, not {exit:?}: {out:?}", out.status));
+    }
+    let report = json(&out);
+    let total = |field: &str| want[field].as_u64().expect("a total");
+    let got = (
+        counts(&report),
+        rows(&report),
+        states(&std::fs::read_to_string(&list).expect("the list of states")),
+    );
+    let tlc: BTreeMap<String, String> =
+        serde_json::from_value(want["coverage"].clone()).expect("TLC's rows");
+    let want = (
+        (total("distinct"), total("generated"), total("depth")),
+        tlc,
+        text("states"),
+    );
+    (got != want).then(|| format!("\n   TLC {want:?}\n  here {got:?}"))
+}
+
+fn agree(spec: &str) {
+    let path = repo().join("results/tlc/coverage/answers.jsonl");
+    let text = std::fs::read_to_string(path).expect("TLC's answers");
+    let dir = tempfile::tempdir().expect("a directory");
+    let engines: [&[&str]; 3] = [
+        &["--cpu-backend", "interp"],
+        &["--cpu-backend", "jit"],
+        &["--cpu"],
+    ];
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for line in text.lines() {
+        let want: Value = serde_json::from_str(line).expect("an answer");
+        if !want["spec"].as_str().expect("a spec").ends_with(spec) {
+            continue;
+        }
+        checked += 1;
+        for engine in engines {
+            if let Some(why) = differences(dir.path(), &want, engine) {
+                wrong.push(format!("{} {engine:?}: {why}", want["name"]));
+            }
+        }
+    }
+    assert!(checked > 0, "no answer for {spec}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The two counters with and without fairness, for every kind of temporal PROPERTY
+#[test]
+fn a_liveness_check_counts_what_tlc_generates_again() {
+    agree("LiveCounter.tla");
+}
+
+/// Traces, errors, pruned successors and safety properties, with and without a tableau
+#[test]
+fn a_failure_counts_what_tlc_generates_again() {
+    agree("CoverAgain.tla");
+}
+
+/// TLC steps its graph over the states a SYMMETRY or a VIEW keeps
+#[test]
+fn merged_states_count_as_tlc_steps_them() {
+    agree("CoverKeyed.tla");
+}
+
+/// Init counts each state it gives, repeats, pruned and merged ones too, and then those with
+/// the candidates a later conjunct rejects
+#[test]
+fn init_counts_what_it_rejects() {
+    agree("CoverInit.tla");
+}
