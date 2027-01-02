@@ -1001,10 +1001,7 @@ mod tests {
         }
     }
 
-    /// Exhaustively checks one induced node subset mask (`nodes` in `1..8`) across all
-    /// `a, b in 0..8`, `promises in 0..=2`, `strong in 0..4`, `taken in 0..16`, `clauses in 1..=2`.
-    /// Builds the 8 fairness `Rules` fixtures once per subset and checks `gate` once per
-    /// `(a, b, strong, clauses)` because `gate` never inspects edge `taken` bits.
+    /// `gate` reads no edge, so it runs once for all sixteen choices of taken steps
     fn check_induced_subset(nodes: u8) {
         let fairness_rules: [[Rules; 2]; 4] = std::array::from_fn(|strong| {
             let base = decisions::Component {
@@ -1058,46 +1055,30 @@ mod tests {
         }
     }
 
-    const INDUCED_NODE_MASKS: [u8; 7] = [0b001, 0b010, 0b011, 0b100, 0b101, 0b110, 0b111];
+    macro_rules! induced_subsets {
+        ($($name:ident: $nodes:literal,)*) => {
+            mod induced_subsets_match_promise_and_fairness_quantifiers {
+                $(#[test]
+                fn $name() {
+                    super::check_induced_subset($nodes);
+                })*
 
-    #[test]
-    fn induced_subset_masks_cover_every_nonempty_subset() {
-        assert_eq!(INDUCED_NODE_MASKS.as_slice(), &(1..8).collect::<Vec<_>>());
+                #[test]
+                fn every_nonempty_subset_has_a_test() {
+                    assert!((1..8).eq([$($nodes),*]));
+                }
+            }
+        };
     }
 
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_node_a() {
-        check_induced_subset(INDUCED_NODE_MASKS[0]);
-    }
-
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_node_b() {
-        check_induced_subset(INDUCED_NODE_MASKS[1]);
-    }
-
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_ab() {
-        check_induced_subset(INDUCED_NODE_MASKS[2]);
-    }
-
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_node_c() {
-        check_induced_subset(INDUCED_NODE_MASKS[3]);
-    }
-
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_ac() {
-        check_induced_subset(INDUCED_NODE_MASKS[4]);
-    }
-
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_bc() {
-        check_induced_subset(INDUCED_NODE_MASKS[5]);
-    }
-
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_abc() {
-        check_induced_subset(INDUCED_NODE_MASKS[6]);
+    induced_subsets! {
+        node_a: 0b001,
+        node_b: 0b010,
+        nodes_ab: 0b011,
+        node_c: 0b100,
+        nodes_ac: 0b101,
+        nodes_bc: 0b110,
+        nodes_abc: 0b111,
     }
 
     #[test]
