@@ -166,7 +166,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/abi/src/effect",
-        &["startup_effects", "speculative", "runtime_effects"],
+        &[
+            "startup_effects",
+            "speculative",
+            "runtime_effects",
+            "compiled_effects",
+        ],
     ),
     (
         "crates/abi/src/fault",
@@ -461,7 +466,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/host/src/rt",
-        &["runtime_effects", "print_order", "tlcget_keys"],
+        &[
+            "runtime_effects",
+            "compiled_effects",
+            "print_order",
+            "tlcget_keys",
+        ],
     ),
     (
         "crates/host/src/generated",
@@ -1220,6 +1230,9 @@ mod tests {
             ("src/main.rs", "let_effects"),
             ("crates/host/src/dfid.rs", "tlcget_modes"),
             ("crates/host/src/rt.rs", "runtime_effects"),
+            ("crates/host/src/rt.rs", "compiled_effects"),
+            ("crates/abi/src/effect_gate.rs", "compiled_effects"),
+            ("src/dispatch/effects.rs", "compiled_effects"),
             ("crates/host/src/generated.rs", "emitted_stop"),
             ("crates/host/src/fair.rs", "liveness_atoms"),
             ("crates/host/src/lib.rs", "first_stop"),
