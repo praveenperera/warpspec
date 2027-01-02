@@ -72,12 +72,12 @@ impl Printer {
 
 /// How TLC prints the function whose present keys a mask holds: one on `1..n` as a sequence,
 /// one on names as a record, and any other key by key
-struct Shown {
+struct KeyedForm {
     sequence: StagedLocal,
     record: StagedLocal,
 }
 
-impl Shown {
+impl KeyedForm {
     fn of(
         b: &mut BlockBuilder<'_, '_>,
         held: &StagedLocal,
@@ -503,7 +503,7 @@ impl Ctx<'_> {
                 let keys = u.keys(*k);
                 let held = b.let_val("held", x.clone().field(0)?)?;
                 let cells = b.share("cells", x.field(1)?)?;
-                let shown = Shown::of(b, &held, keys)?;
+                let shown = KeyedForm::of(b, &held, keys)?;
                 b.if_else(
                     shown.sequence.get(),
                     |b| Printer::once(b, &out.tok, "<<"),

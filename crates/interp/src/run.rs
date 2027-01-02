@@ -1459,7 +1459,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 let pred = preds.and_then(|preds| preds.get(usize::try_from(place).ok()?));
                 match pred.map(|p| &p.literal.kind) {
                     Some(ExprKind::Lit(Literal::Str(name))) if n >= 0 => {
-                        Ok((Value::Str(name.clone()), Value::Int(n)))
+                        Ok((Value::Str(self.prog.atom(*name).clone()), Value::Int(n)))
                     }
                     Some(_) | None => Err(self.rejected()),
                 }

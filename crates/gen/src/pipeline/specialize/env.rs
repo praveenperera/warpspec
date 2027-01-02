@@ -564,21 +564,21 @@ mod tests {
 
         let st_assigned_and_missing = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
         let st_primed_mode = St {
             mode: Mode::Primed,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
         let st_slot0_changed = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(two.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(two.clone(), 0)), None],
         };
         let st_slot1_assigned = St {
             mode: Mode::Next,
             primed: vec![
-                Some(Binding::Stored.bind(one.clone())),
-                Some(Binding::Stored.bind(two)),
+                Some(Binding::Stored.bind(one.clone(), 0)),
+                Some(Binding::Stored.bind(two, 0)),
             ],
         };
 
@@ -666,7 +666,7 @@ mod tests {
         let one = CoreVal::Static(tree.int(1));
         let st = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
 
         // empty reads become PrimedDeps::None
@@ -730,13 +730,13 @@ mod tests {
         };
         let st_v0_set = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
         let st_both_set = St {
             mode: Mode::Next,
             primed: vec![
-                Some(Binding::Stored.bind(one.clone())),
-                Some(Binding::Stored.bind(two.clone())),
+                Some(Binding::Stored.bind(one.clone(), 0)),
+                Some(Binding::Stored.bind(two.clone(), 0)),
             ],
         };
 

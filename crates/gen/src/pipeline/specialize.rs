@@ -215,10 +215,10 @@ enum Binding<'a> {
 }
 
 impl<'a> Binding<'a> {
-    fn bind(&self, value: CoreVal) -> Assignment<'a> {
+    fn bind(&self, value: CoreVal, loops: u32) -> Assignment<'a> {
         Assignment {
             value,
-            loops: 0,
+            loops,
             facts: self.clone(),
         }
     }

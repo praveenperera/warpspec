@@ -1195,10 +1195,7 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         mut st: St<'a>,
     ) -> A {
-        st.primed[v.index()] = Some(Assignment {
-            loops: self.frames.loops,
-            ..binding.bind(x)
-        });
+        st.primed[v.index()] = Some(binding.bind(x, self.frames.loops));
         self.next_conj(k, st)
     }
 
@@ -1702,10 +1699,7 @@ impl<'a> Spec<'a> {
                         Part::Apart(f, env) => self.binding(Given::Value, f.sub, env, &st),
                         Part::Whole(..) => unreachable!(),
                     };
-                    st.primed[slot.index()] = Some(Assignment {
-                        loops: self.frames.loops,
-                        ..binding.bind(now)
-                    });
+                    st.primed[slot.index()] = Some(binding.bind(now, self.frames.loops));
                 }
                 // a variable assigned earlier on the path compares its value with the
                 // current one
