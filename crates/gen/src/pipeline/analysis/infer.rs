@@ -45,6 +45,9 @@ pub enum BoundProof {
 /// Calls nested before their arguments lose their known values
 const EXACT_DEPTH: u32 = 24;
 
+/// Calls nested before an argument that still grows is left open
+const STEP_DEPTH: u32 = 40;
+
 /// Calls nested before their result is given up on
 const MAX_DEPTH: u32 = 64;
 
@@ -87,6 +90,8 @@ pub(super) struct Infer<'a, 'c> {
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
     active: HashMap<(ExprId, Cx), (ShapeId, bool)>,
+    /// The same bodies from the outermost in, each with the frame of its arguments
+    calls: Vec<(ExprId, EnvId)>,
     /// Universally quantified bindings in scope during `assume`, each recording whether its
     /// domain may be empty
     univ: Vec<UnivBind<'a>>,
@@ -118,6 +123,7 @@ pub(super) fn infer<'a>(
         acted: HashMap::new(),
         log: Vec::new(),
         active: HashMap::new(),
+        calls: Vec::new(),
         univ: Vec::new(),
         depth: 0,
         steps: steps(input),

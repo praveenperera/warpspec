@@ -630,10 +630,14 @@ impl<'a> Infer<'a, '_> {
     /// `f[args]`, a constructor's body read for the key alone, as TLC reads it
     fn app(&mut self, f: &'a Expr, args: &'a [Expr], cx: Cx) -> ShapeId {
         let key = self.key(args, cx);
-        if let Some((cons_id, bind, body)) = self.constructor(f, cx.env, 32)
-            && let Some(env) = self.bind_key(bind, key, body.env, args.len(), cons_id)
-        {
-            return self.body(body.expr, Cx { env, ..cx });
+        if let Some((cons_id, bind, body)) = self.constructor(f, cx.env, 32) {
+            let read = match bind {
+                [_] => self.deep_key(body.expr.id(), key),
+                _ => key,
+            };
+            if let Some(env) = self.bind_key(bind, read, body.env, args.len(), cons_id) {
+                return self.body(body.expr, Cx { env, ..cx });
+            }
         }
         let f = self.eval(f, cx);
         self.s.apply(f, key)

@@ -10,7 +10,7 @@ use warpspec_sema::hir::{
 use super::super::callgraph::kept;
 use super::super::search::Capture;
 use super::super::shape::{ShapeId, Shapes};
-use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
+use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, STEP_DEPTH, reads_next};
 
 /// The lexical site that opened a frame of local names, so distinct binders can never alias
 /// in [`Infer::env_ids`] even when their parent environment and slot keys match
@@ -208,7 +208,7 @@ impl<'a> Infer<'a, '_> {
         // a name for a variable, which the definition may prime
         let named = |s: &mut Self, a| s.target(a, Cx { init: true, ..cx }, 0).is_some();
         let mut slots = Vec::with_capacity(args.len());
-        for (arity, a) in arities.into_iter().zip(args) {
+        for (at, (arity, a)) in arities.into_iter().zip(args).enumerate() {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
             } else if named(self, a) || reads_next(a, cx.init) {
@@ -219,7 +219,9 @@ impl<'a> Infer<'a, '_> {
             } else {
                 let mut shape = self.eval(a, cx);
                 if self.depth > EXACT_DEPTH {
-                    shape = self.s.open(shape);
+                    let outer = self.outer_arguments(body.id());
+                    let before = outer.and_then(|slots| slots.get(at).cloned());
+                    shape = self.deep_argument(before.as_ref(), shape);
                 }
                 Slot::Shape(shape)
             });
@@ -229,6 +231,39 @@ impl<'a> Infer<'a, '_> {
             false => self.push(outer, site, slots),
         };
         Some((body, Cx { env, ..cx }))
+    }
+
+    /// The arguments of the innermost call of `body` being read
+    fn outer_arguments(&self, body: ExprId) -> Option<Rc<[Slot<'a>]>> {
+        let (_, env) = self.calls.iter().rev().find(|(id, _)| *id == body)?;
+        Some(self.frames.get(env.0 as usize)?.slots.clone())
+    }
+
+    /// What is taken for an argument of a call nested deep, that holds `shape`. In a recursion
+    /// it holds the argument `before` of the call outside too, and is widened so that one which
+    /// counts up or down is soon the same at every level
+    fn deep_argument(&mut self, before: Option<&Slot<'a>>, shape: ShapeId) -> ShapeId {
+        let shape = self.s.open(shape);
+        let Some(Slot::Shape(before)) = before else {
+            return shape;
+        };
+        let steps = match self.depth < STEP_DEPTH {
+            true => self.steps.clone(),
+            false => Vec::new(),
+        };
+        self.s.widen(*before, shape, &steps)
+    }
+
+    /// As [`Self::deep_argument`], for the `key` a recursive function whose body is `body` is
+    /// applied to
+    pub(super) fn deep_key(&mut self, body: ExprId, key: ShapeId) -> ShapeId {
+        if self.depth <= EXACT_DEPTH {
+            return key;
+        }
+        match self.outer_arguments(body).as_deref() {
+            Some([before]) => self.deep_argument(Some(before), key),
+            Some(_) | None => key,
+        }
     }
 
     pub(super) fn enter_shapes(&mut self, c: Callee<'a>, args: Vec<ShapeId>) -> Scoped<'a> {
@@ -261,7 +296,9 @@ impl<'a> Infer<'a, '_> {
         let start = self.log.len();
         for _ in 0..8 {
             self.active.insert(key, (assumed, false));
+            self.calls.push((e.id(), cx.env));
             let got = self.eval(e, cx);
+            self.calls.pop();
             let used = self.active.remove(&key).is_some_and(|(_, used)| used);
             let grown = self.s.join(assumed, got);
             if !used || grown == assumed {
@@ -401,6 +438,7 @@ mod tests {
             acted: HashMap::new(),
             log: Vec::new(),
             active: HashMap::new(),
+            calls: Vec::new(),
             univ: Vec::new(),
             depth: 0,
             steps: steps(input),
