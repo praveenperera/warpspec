@@ -9,8 +9,8 @@ use super::super::env::{Bound, Env};
 use super::super::value::mixed;
 use super::super::varying::varies;
 use super::super::{
-    Fails, Halt, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts,
-    static_bool, too_large, unsupported,
+    MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
+    unsupported,
 };
 use super::SetVal;
 use super::choice::{Arm, Choice};
@@ -19,8 +19,8 @@ use super::stream::Stream;
 use super::structure::RecordNames;
 use crate::pipeline::analysis::{FuncKind, Shape};
 use crate::pipeline::core_ir::{
-    ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan,
-    SetSource, SiteCause, Sort, Stmt,
+    ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan, SetOp,
+    SetSource, Sort, Stmt,
 };
 
 impl<'a> Spec<'a> {
@@ -36,10 +36,45 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if let Some(choice) = self.unsettled_choice(left, env, st)? {
+            return self.choice_subset_of(&choice, (right, env), st, id);
+        }
+        self.settled_subset_of((left, env), (right, env), st, id)
+    }
+
+    /// Each branch of an `IF` between sets TLC holds in different forms, tested in its own
+    fn choice_subset_of(
+        &mut self,
+        choice: &Choice<'a>,
+        right: (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.cond(
+                    test,
+                    |s| s.settled_subset_of((set, &choice.env), right, st, id),
+                    |s| s.choice_subset_of(&rest, right, st, id),
+                )
+            }
+            Arm::Other(set) => self.settled_subset_of((set, &choice.env), right, st, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    fn settled_subset_of(
+        &mut self,
+        (left, env): (&'a Expr, &Env<'a>),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         let left_val = self.listed(left, env, st)?;
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
-        let target = self.set_val(right, env, st)?;
+        let target = self.set_val(right, right_env, st)?;
         // TLC evaluates both operands, then fails on a left one it cannot list before any test
         let left_val = self.enumerable(left_val, id)?;
         let pure_right = !self.facts.effects.at(right.id()).any();
@@ -48,77 +83,60 @@ impl<'a> Spec<'a> {
             matches!(&left_val, CoreVal::Static(c) if members(c).is_some_and(|xs| xs.len() <= 1));
         let order_known = known || (single_or_empty && pure_right);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let r = self.order_free(order_known, id, |s| {
-            // the set on the left tests each member, so its handler wraps what a test raises
-            s.raising(s.raising.source_demoted(), |s| {
-                s.all_members(left_val.clone(), &target, elem_kind, st, id)
-            })
-        });
-        let r = match r {
-            Err(Halt::Decline(_))
-                if !order_known
-                    && pure_right
-                    && let CoreVal::Static(s) = &left_val
-                    && let Ok(xs) = self.set_members(s, id)
-                    && !xs.is_empty()
-                    && self.every_member_faults(xs, &target, elem_kind, st, id) =>
-            {
-                self.raising(self.raising.source_demoted(), |s| {
-                    s.fail(
-                        FaultCause::EvalError,
-                        "Attempted to evaluate S \\subseteq T, and every member test fails".into(),
-                        id,
-                    )
+        // the set on the left tests each member, so its handler wraps what a test raises
+        let r = self.raising(self.raising.source_demoted(), |s| match &left_val {
+            CoreVal::Static(xs) if !order_known && pure_right => {
+                let xs = s.set_members(xs, id)?;
+                s.scanned(xs.len(), false, id, |s, i| {
+                    s.member(CoreVal::Static(xs[i].clone()), &target, elem_kind, st, id)
                 })
             }
-            other => other,
-        };
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => s.order_free(order_known, id, |s| {
+                s.all_members(left_val.clone(), &target, elem_kind, st, id)
+            }),
+        });
         self.unlisted = outer;
         r
     }
 
-    /// Whether testing every static member in `xs` against `target` under `source_demoted`
-    /// unconditionally raises `FaultCause::EvalError` without effects, so TLC fails on its
-    /// first member regardless of enumeration order
-    pub(in crate::pipeline::specialize) fn every_member_faults(
-        &mut self,
-        xs: &[CanonValue],
-        target: &SetVal<'a>,
-        elem_kind: FuncKind,
-        st: &St,
-        id: Option<ExprId>,
-    ) -> bool {
-        let demoted = self.raising.source_demoted();
-        let Ok(all_fail) = self.probe(|s| {
-            for x in xs {
-                s.open();
-                let res = s.raising(demoted, |s| {
-                    s.member(CoreVal::Static(x.clone()), target, elem_kind, st, id)
-                });
-                let stmts = s.close();
-                let has_effect = stmts.iter().any(|st| matches!(st, Stmt::Effect { .. }));
-                let is_eval_fault = matches!(
-                    res,
-                    Err(Halt::Fails(Fails::Raise(site)))
-                        if matches!(
-                            s.b.sites().get(site.0 as usize).map(|f| &f.cause),
-                            Some(SiteCause::Fault(fk)) if fk.cause() == FaultCause::EvalError
-                        )
-                );
-                if has_effect || !is_eval_fault {
-                    return Ok(Trial::Folded(false));
-                }
-            }
-            Ok(Trial::Folded(true))
-        }) else {
+    /// Whether TLC fails looking for `x` in `set` in whatever order it holds the members: no
+    /// member is of the kind of `x`, and one is neither that nor a model value
+    fn of_another_kind(&self, x: &CoreVal, set: &CoreVal) -> bool {
+        let CoreVal::Static(set) = set else {
             return false;
         };
-        all_fail
+        let (Some(kind), Some(xs)) = (sorts::kind(&sorts::of(x)), members(set)) else {
+            return false;
+        };
+        let mut kinds = xs
+            .iter()
+            .filter_map(|m| sorts::kind(&sorts::of_value(m)))
+            .peekable();
+        kinds.peek().is_some() && kinds.all(|k| k != kind)
+    }
+
+    /// Whether every member `op` tests is of another kind than those it tests it against
+    pub(in crate::pipeline::specialize) fn each_of_another_kind(
+        &self,
+        op: SetOp,
+        a: &CoreVal,
+        b: &CoreVal,
+    ) -> bool {
+        match (op, a) {
+            // `SetCupValue` lists its operands and tests nothing
+            (SetOp::Union, _) | (_, CoreVal::Dynamic(..)) => false,
+            (SetOp::Intersect | SetOp::Difference, CoreVal::Static(a)) => {
+                members(a).is_some_and(|xs| {
+                    !xs.is_empty()
+                        && (xs.iter()).all(|x| self.of_another_kind(&CoreVal::Static(x.clone()), b))
+                })
+            }
+        }
     }
 
     /// Whether `x`, a member of the set a `\cap` or `\` lists, is in the other operand `target`:
     /// the listed set runs the test, so its handler wraps what the test raises
-    pub(super) fn member_of_operand(
+    pub(in crate::pipeline::specialize) fn member_of_operand(
         &mut self,
         x: CoreVal,
         target: &SetVal<'a>,
@@ -439,7 +457,18 @@ impl<'a> Spec<'a> {
             ),
             SetVal::Doubtful(set) => {
                 let outer = std::mem::replace(&mut self.unlisted, true);
-                let r = self.order_free(false, id, |s| s.member(x, set, x_kind, st, id));
+                let r = match &**set {
+                    // UnionValue.member tests the sets in the order TLC lists them
+                    SetVal::Union(parts) => self.scanned(parts.len(), true, id, |s, i| {
+                        s.member(x.clone(), &parts[i], x_kind, st, id)
+                    }),
+                    set => {
+                        let fails = matches!(set, SetVal::Value(v) if self.of_another_kind(&x, v));
+                        self.walked(false, fails, id, |s| {
+                            s.member(x.clone(), set, x_kind, st, id)
+                        })
+                    }
+                };
                 self.unlisted = outer;
                 r
             }

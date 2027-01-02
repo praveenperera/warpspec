@@ -83,23 +83,46 @@ impl<'a> Spec<'a> {
         let v = if d.tests_empty()
             && let ExprKind::SetEnum(xs) = &inner.kind
         {
-            let mut vs = Vec::with_capacity(xs.len());
-            for (i, x) in xs.iter().enumerate() {
-                let later_can_preempt = xs[i + 1..].iter().any(|y| {
-                    self.facts.effects.at(y.id()).any() || self.may_raise_non_eval(y, st, 16)
-                });
-                let elem_d = match later_can_preempt {
-                    true => Demand::Value,
-                    false => Demand::Listed,
-                };
-                vs.push(self.value_by(x, env, st, elem_d)?);
-            }
-            self.members_compared(st, xs, &vs, env, Some(inner.id()))?;
-            self.make_set(vs, Some(inner.id()))?
+            let vs = self.listed_sets(xs, env, st)?;
+            self.set_of_sets(xs, vs, env, st, Some(inner.id()))?
         } else {
             self.union_operand(sets, env, st, d.of_operand())?
         };
         self.big_union(v, sets, env, st, d, id)
+    }
+
+    /// The values of `xs`, sets TLC lists whole once it has evaluated them all
+    pub(in crate::pipeline::specialize) fn listed_sets(
+        &mut self,
+        xs: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Vec<CoreVal>> {
+        let mut vs = Vec::with_capacity(xs.len());
+        for (i, x) in xs.iter().enumerate() {
+            let later_can_preempt = xs[i + 1..]
+                .iter()
+                .any(|y| self.facts.effects.at(y.id()).any() || self.may_raise_non_eval(y, st, 16));
+            let elem_d = match later_can_preempt {
+                true => Demand::Value,
+                false => Demand::Normalized,
+            };
+            vs.push(self.value_by(x, env, st, elem_d)?);
+        }
+        Ok(vs)
+    }
+
+    /// The set of `vs`, the values of `xs`, as TLC makes it where it compares them
+    pub(in crate::pipeline::specialize) fn set_of_sets(
+        &mut self,
+        xs: &'a [Expr],
+        vs: Vec<CoreVal>,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.members_compared(st, xs, &vs, env, id)?;
+        self.make_set(vs, id)
     }
 
     /// A lazy UNION can repeat both entire component sets and members within each one.

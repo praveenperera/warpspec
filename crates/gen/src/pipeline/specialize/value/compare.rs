@@ -205,7 +205,7 @@ impl<'a> Spec<'a> {
         let same_kind = may_skip_listing_eq(self.form(st, a, env), self.form(st, b, env));
         let eq_demand = match same_kind {
             true => Demand::SameKind,
-            false => Demand::Listed,
+            false => Demand::Normalized,
         };
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
@@ -781,6 +781,7 @@ fn may_skip_listing_eq(a: SetClass, b: SetClass) -> bool {
         | SetClass::Reduced
         | SetClass::Lazy(
             LazyForm::Union
+            | LazyForm::BigUnion
             | LazyForm::Intersect
             | LazyForm::Difference
             | LazyForm::Filter

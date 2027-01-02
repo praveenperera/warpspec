@@ -207,6 +207,7 @@ impl<'a> Spec<'a> {
                 Demand::Value
                 | Demand::Evaluated
                 | Demand::Listed
+                | Demand::Normalized
                 | Demand::SameKind
                 | Demand::Assignment => Ok(v),
                 Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
@@ -229,6 +230,7 @@ impl<'a> Spec<'a> {
             (
                 Demand::Value
                 | Demand::Listed
+                | Demand::Normalized
                 | Demand::SameKind
                 | Demand::Truth(_)
                 | Demand::Invariant,

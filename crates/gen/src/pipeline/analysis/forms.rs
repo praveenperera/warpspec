@@ -72,6 +72,13 @@ pub(crate) enum SetForm<'a, F> {
         order: Option<UnionOrder>,
         parts: Vec<SetForm<'a, F>>,
     },
+    /// `UNION {S1, ..., Sn}` TLC keeps lazily, as one of the sets is no `SetEnumValue`, with
+    /// the form of each. It tests them in the order of the normalized enumeration
+    BigUnion {
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, F>>,
+        frames: F,
+    },
     /// A lazy intersection whose operands are tested in order
     Intersect(Box<SetForm<'a, F>>, Box<SetForm<'a, F>>),
     /// A lazy difference whose operands are tested in order
@@ -140,7 +147,7 @@ impl<'a, F> SetForm<'a, F> {
                 d.tests_subsets() || r.tests_subsets()
             }
             Self::RecordSet(fields) => fields.iter().any(|(_, s)| s.tests_subsets()),
-            Self::Product(parts) | Self::Union { parts, .. } => {
+            Self::Product(parts) | Self::Union { parts, .. } | Self::BigUnion { parts, .. } => {
                 parts.iter().any(Self::tests_subsets)
             }
             Self::IfSets(form) => form.lazy.parts().iter().any(Self::tests_subsets),
@@ -185,6 +192,12 @@ impl<'a, F> SetForm<'a, F> {
                     p.for_each_frame(f);
                 }
             }
+            Self::BigUnion { parts, frames, .. } => {
+                for s in parts {
+                    s.for_each_frame(f);
+                }
+                f(frames);
+            }
             Self::Filter { base, frames, .. } => {
                 base.for_each_frame(f);
                 f(frames);
@@ -207,6 +220,8 @@ pub(crate) enum LazyForm {
     Subset,
     /// `SetCupValue`
     Union,
+    /// `UnionValue`
+    BigUnion,
     /// `SetCapValue`
     Intersect,
     /// `SetDiffValue`
@@ -895,6 +910,21 @@ impl<'a, 'v> Forms<'a, 'v> {
                             }
                             inner => return sourced(inner),
                         }
+                    }
+                    if let ExprKind::SetEnum(xs) = &arg.kind
+                        && xs.len() > 1
+                        && !effects.at(e.id()).any()
+                        && self.keeps_union(arg, &arg_env, next)
+                    {
+                        let parts = xs
+                            .iter()
+                            .map(|x| self.inspect(x, effects, &arg_env, false, next))
+                            .collect();
+                        return sourced(SetForm::BigUnion {
+                            sets: xs,
+                            parts,
+                            frames: arg_env,
+                        });
                     }
                     if self.is_big_union_of_products(arg, &arg_env, next) {
                         return SetForm::BigUnionProduct {

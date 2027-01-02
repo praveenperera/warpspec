@@ -459,6 +459,14 @@ fn copy_entries<T, E>(
     Ok(Copies::Built)
 }
 
+/// A `\cap` or `\` that keeps the members of one set TLC tests in another
+#[derive(Clone, Copy)]
+struct Narrowing {
+    op: SetOp,
+    /// Whether TLC tests every member, whatever the tests before it gave
+    every: bool,
+}
+
 impl<'a> Spec<'a> {
     /// Declines a walk of `charge`, or of no known size, that may pass what TLC lists
     fn charge_listing(
@@ -909,6 +917,16 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        // `cap` of a set TLC lists tests every member, and so does listing a `SetCapValue`.
+        // Its `isEmpty` ends at the first member left
+        let op = SetOp::Intersect;
+        let (eager, lazy) = (
+            Narrowing { op, every: true },
+            Narrowing {
+                op,
+                every: d.lists_whole(),
+            },
+        );
         let enumerate_lazy = |s: &mut Self, target_right: SetVal<'a>| -> R<Evaluated> {
             if d.is_evaluated() {
                 return s.discarded_set(id).map(Evaluated::from);
@@ -921,23 +939,11 @@ impl<'a> Spec<'a> {
                 left_enum,
                 |s| {
                     let a = s.operand_by(left, left_env, st, Demand::Listed)?;
-                    s.narrow_receiver(
-                        a,
-                        target_right.clone(),
-                        (left, left_env, st),
-                        SetOp::Intersect,
-                        id,
-                    )
+                    s.narrow_receiver(a, target_right.clone(), (left, left_env, st), lazy, id)
                 },
                 |s| {
                     let b = s.operand_by(right, right_env, st, Demand::Listed)?;
-                    s.narrow_receiver(
-                        b,
-                        target_left.clone(),
-                        (right, right_env, st),
-                        SetOp::Intersect,
-                        id,
-                    )
+                    s.narrow_receiver(b, target_left.clone(), (right, right_env, st), lazy, id)
                 },
             )
         };
@@ -948,13 +954,7 @@ impl<'a> Spec<'a> {
                 second,
                 |s| {
                     let b = s.operand(right, right_env, st)?;
-                    s.narrow_receiver(
-                        b,
-                        target_left.clone(),
-                        (right, right_env, st),
-                        SetOp::Intersect,
-                        id,
-                    )
+                    s.narrow_receiver(b, target_left.clone(), (right, right_env, st), eager, id)
                 },
                 |s| enumerate_lazy(s, target_right),
             );
@@ -969,7 +969,7 @@ impl<'a> Spec<'a> {
                         b.clone(),
                         target_left.clone(),
                         (right, right_env, st),
-                        SetOp::Intersect,
+                        eager,
                         id,
                     )
                 },
@@ -989,7 +989,7 @@ impl<'a> Spec<'a> {
                                 a,
                                 SetVal::Value(b.value.clone()),
                                 (left, left_env, st),
-                                SetOp::Intersect,
+                                lazy,
                                 id,
                             )
                         },
@@ -1010,23 +1010,11 @@ impl<'a> Spec<'a> {
             left_enum,
             |s| {
                 let a = s.operand_by(left, left_env, st, Demand::Listed)?;
-                s.narrow_by_set(
-                    a,
-                    (right, right_env),
-                    (left, left_env, st),
-                    SetOp::Intersect,
-                    id,
-                )
+                s.narrow_by_set(a, (right, right_env), (left, left_env, st), lazy, id)
             },
             |s| {
                 let b = s.operand_by(right, right_env, st, Demand::Listed)?;
-                s.narrow_receiver(
-                    b,
-                    target_left.clone(),
-                    (right, right_env, st),
-                    SetOp::Intersect,
-                    id,
-                )
+                s.narrow_receiver(b, target_left.clone(), (right, right_env, st), lazy, id)
             },
         )
     }
@@ -1063,6 +1051,15 @@ impl<'a> Spec<'a> {
             self.value_by(right, right_env, st, Demand::Evaluated)?;
             return self.discarded_set(id).map(Evaluated::from);
         }
+        // `SetEnumValue.cap` and `diff` test every member, and so does listing a lazy set.
+        // Its `isEmpty` ends at the first member left
+        let (eager, lazy) = (
+            Narrowing { op, every: true },
+            Narrowing {
+                op,
+                every: d.lists_whole(),
+            },
+        );
         if op == SetOp::Intersect
             && (reduces[1] || d.tests_empty())
             && (ca == Some(false) || self.may_stay_lazy(left, left_env, st)?)
@@ -1073,7 +1070,7 @@ impl<'a> Spec<'a> {
                 first,
                 |s| {
                     let a = s.operand(left, left_env, st)?;
-                    s.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id)
+                    s.narrow_by_set(a, (right, right_env), (left, left_env, st), eager, id)
                 },
                 |s| {
                     s.intersect_lazy_left(
@@ -1092,7 +1089,15 @@ impl<'a> Spec<'a> {
             let first = self.reduces(&a.value, forms[0].basis, id)?;
             return self.conditional_value(
                 first,
-                |s| s.narrow_by_set(a.clone(), (right, right_env), (left, left_env, st), op, id),
+                |s| {
+                    s.narrow_by_set(
+                        a.clone(),
+                        (right, right_env),
+                        (left, left_env, st),
+                        eager,
+                        id,
+                    )
+                },
                 |s| {
                     let target_right = s.set_val(right, right_env, st)?;
                     let second = s.reducible(&target_right, id)?;
@@ -1104,7 +1109,7 @@ impl<'a> Spec<'a> {
                                 b,
                                 SetVal::Value(a.value.clone()),
                                 (right, right_env, st),
-                                op,
+                                eager,
                                 id,
                             )
                         },
@@ -1120,7 +1125,7 @@ impl<'a> Spec<'a> {
                                 b,
                                 SetVal::Value(a.value.clone()),
                                 (right, right_env, st),
-                                op,
+                                lazy,
                                 id,
                             )
                         },
@@ -1149,7 +1154,7 @@ impl<'a> Spec<'a> {
                 return self.discarded_set(id).map(Evaluated::from);
             }
             self.computed_at_once(op, [Some((&a.value, forms[0].basis)), None], d, id)?;
-            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id);
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), eager, id);
         }
         if op == SetOp::Difference
             && !reduces[0]
@@ -1157,7 +1162,7 @@ impl<'a> Spec<'a> {
             && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
         {
             let a = self.operand_by(left, left_env, st, Demand::Listed)?;
-            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id);
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), lazy, id);
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
             let target = self.set_val(left, left_env, st)?;
@@ -1173,7 +1178,7 @@ impl<'a> Spec<'a> {
                 self.require_distinct(right, right_env, st, id)?;
             }
             self.computed_at_once(op, [None, Some((&b.value, forms[1].basis))], d, id)?;
-            return self.narrow_receiver(b, target, (right, right_env, st), op, id);
+            return self.narrow_receiver(b, target, (right, right_env, st), eager, id);
         }
         let a = self.operand_by(left, left_env, st, inner)?;
         let b = match op {
@@ -1203,6 +1208,10 @@ impl<'a> Spec<'a> {
             SetOp::Intersect => reduces != [false, false],
             SetOp::Difference => reduces[0],
         };
+        // a set TLC makes at once, or lists as soon as it has it, tests every member
+        let every = claimed
+            || d.lists_whole()
+            || d.tests_empty() && self.each_of_another_kind(op, &a.value, &b.value);
         if claimed {
             let [x, y] = forms.map(|f| f.basis);
             let operands = [
@@ -1225,7 +1234,9 @@ impl<'a> Spec<'a> {
         let possible = ca != Some(false) && (op != SetOp::Union || cb != Some(false));
         if !possible || !matches!(sa, Sort::Set(_) | Sort::Dynamic) {
             return self
-                .order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))
+                .walked(known, every, id, |s| {
+                    s.set_op(op, a.value.clone(), b.value.clone(), reduces, id)
+                })
                 .map(Evaluated::from);
         }
 
@@ -1287,8 +1298,9 @@ impl<'a> Spec<'a> {
                     Ok(s.bool(true))
                 })?;
             }
-            let value =
-                self.order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))?;
+            let value = self.walked(known, every, id, |s| {
+                s.set_op(op, a.value.clone(), b.value.clone(), reduces, id)
+            })?;
             if needs_count && !counted {
                 self.lists(most, id)?;
             }
@@ -1501,13 +1513,14 @@ impl<'a> Spec<'a> {
     }
 
     /// The members of `base` that `op` keeps against the set `other` denotes, in `other`'s own
-    /// frames. Each branch of an `IF` between sets TLC holds in different forms is tested in its own
+    /// frames. Each branch of an `IF` between sets TLC
+    /// holds in different forms is tested in its own
     fn narrow_by_set(
         &mut self,
         base: Evaluated,
         (other, env): (&'a Expr, &Env<'a>),
         at: (&'a Expr, &Env<'a>, &St),
-        op: SetOp,
+        op: Narrowing,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let (_, _, st) = at;
@@ -1523,7 +1536,7 @@ impl<'a> Spec<'a> {
         base: Evaluated,
         choice: &Choice<'a>,
         at: (&'a Expr, &Env<'a>, &St),
-        op: SetOp,
+        op: Narrowing,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         match choice.first() {
@@ -1546,7 +1559,7 @@ impl<'a> Spec<'a> {
         base: Evaluated,
         target: SetVal<'a>,
         (expr, env, st): (&'a Expr, &Env<'a>, &St),
-        op: SetOp,
+        Narrowing { op, every }: Narrowing,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let known = self.computed_val(st, expr, env, &base.value);
@@ -1559,7 +1572,18 @@ impl<'a> Spec<'a> {
         );
         let order_known = known || (single_or_empty && pure_op);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let result = self.order_free(order_known, id, |s| {
+        // a walk that ends early still fails where every member does
+        let every = every
+            || match &base.value {
+                CoreVal::Static(xs) if !order_known => {
+                    let xs = self.set_members(xs, id)?;
+                    self.each_raises(xs.len(), |s, i| {
+                        s.member_of_operand(CoreVal::Static(xs[i].clone()), &target, kind, st, id)
+                    })?
+                }
+                CoreVal::Static(_) | CoreVal::Dynamic(..) => false,
+            };
+        let result = self.walked(order_known, every && pure_op, id, |s| {
             s.filter_by_set_val(
                 base.value.clone(),
                 &target,
@@ -1569,26 +1593,6 @@ impl<'a> Spec<'a> {
                 id,
             )
         });
-        let result = match result {
-            Err(Halt::Decline(_))
-                if !order_known
-                    && pure_op
-                    && let CoreVal::Static(s) = &base.value
-                    && let Ok(xs) = self.set_members(s, id)
-                    && !xs.is_empty()
-                    && self.every_member_faults(xs, &target, kind, st, id) =>
-            {
-                self.raising(self.raising.source_demoted(), |s| {
-                    s.fail(
-                        FaultCause::EvalError,
-                        "Attempted to evaluate a set operation where every member test fails"
-                            .into(),
-                        id,
-                    )
-                })
-            }
-            other => other,
-        };
         self.unlisted = outer;
         Ok(self.survivors(base, result?, id)?.reducible(true))
     }

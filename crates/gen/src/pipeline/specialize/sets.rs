@@ -23,16 +23,22 @@
 mod binds;
 mod choice;
 mod filter;
+mod finite;
 mod masks;
 mod members;
 mod stream;
 mod structure;
+mod walk;
+
+use std::cmp::Ordering;
 
 use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, RankedFields, Reader, ops};
+use warpspec_value::canon::{
+    self, CanonValue, CheckError, Node, OpError, RankedFields, Reader, ops,
+};
 
 use super::builtin::holds_set;
 use super::env::{
@@ -40,6 +46,7 @@ use super::env::{
     push_untracked, push_untracked_from, track_env,
 };
 use super::undo::Trial;
+use super::value::all_static;
 use super::varying::varies;
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
@@ -660,6 +667,11 @@ impl<'a> Spec<'a> {
                 }
                 Ok(union(order, out))
             }
+            SetForm::BigUnion {
+                sets,
+                parts,
+                frames: env,
+            } => self.union_parts(sets, parts, &env, st),
             SetForm::Intersect(a, b) => {
                 let a = self.form_val(*a, st)?;
                 let b = self.form_val(*b, st)?;
@@ -711,6 +723,84 @@ impl<'a> Spec<'a> {
                 })
             }
         }
+    }
+
+    /// The sets of a union TLC keeps lazily, `parts` their forms, in the order it tests them in
+    /// where their values tell it
+    fn union_parts(
+        &mut self,
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, Env<'a>>>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<SetVal<'a>> {
+        let id = sets.first().map(Expr::id);
+        let values = self.listed_sets(sets, env, st)?;
+        let order = match all_static(&values) {
+            Some(values) => self.set_order(&values, id)?,
+            None => None,
+        };
+        let mut tested = Vec::with_capacity(parts.len());
+        for (form, value) in parts.into_iter().zip(&values) {
+            tested.push(match form {
+                // comparing the sets lists and normalizes each, and a listed filter tests the
+                // members it kept
+                SetForm::Filter { .. } | SetForm::Value { .. } => SetVal::Value(value.clone()),
+                form => self.form_val(form, st)?,
+            });
+        }
+        let Some(order) = order else {
+            self.set_of_sets(sets, values, env, st, id)?;
+            return Ok(union(None, tested));
+        };
+        let ordered = order.iter().map(|same| match same[..] {
+            [one] => tested[one].clone(),
+            // TLC keeps one of several equal sets, which may be of different forms
+            _ => union(None, same.iter().map(|&i| tested[i].clone()).collect()),
+        });
+        Ok(SetVal::Union(ordered.collect()))
+    }
+
+    /// The order TLC sorts `values` into, equal ones together, or none where the model does not
+    /// tell it. Sets of different sizes compare by size, whatever their members
+    fn set_order(
+        &mut self,
+        values: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<Option<Vec<Vec<usize>>>> {
+        let size = |v: &CanonValue| super::members(v).map(|xs| xs.len());
+        let mut order: Vec<Vec<usize>> = Vec::with_capacity(values.len());
+        for (i, value) in values.iter().enumerate() {
+            let mut at = 0;
+            while let Some(same) = order.get(at) {
+                let other = &values[same[0]];
+                let sizes = size(other).zip(size(value));
+                let compared = match sizes.map(|(a, b)| a.cmp(&b)) {
+                    Some(by_size @ (Ordering::Less | Ordering::Greater)) => by_size,
+                    Some(Ordering::Equal) | None => match canon::cmp(self.tree, other, value) {
+                        Ok(compared) => compared,
+                        // the only comparison there is fails
+                        Err(CheckError::Tlc(fault)) if values.len() == 2 => {
+                            return self.op(Err(OpError::Tlc(fault)), id);
+                        }
+                        Err(CheckError::Tlc(_) | CheckError::Decline(_)) => return Ok(None),
+                    },
+                };
+                match compared {
+                    Ordering::Less => at += 1,
+                    Ordering::Equal => break,
+                    Ordering::Greater => {
+                        order.insert(at, Vec::new());
+                        break;
+                    }
+                }
+            }
+            match order.get_mut(at) {
+                Some(same) => same.push(i),
+                None => order.push(vec![i]),
+            }
+        }
+        Ok(Some(order))
     }
 
     /// Whether TLC computes `op` at once, given which operands implement Reducible

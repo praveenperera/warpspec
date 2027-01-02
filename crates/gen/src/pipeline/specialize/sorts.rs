@@ -302,6 +302,33 @@ pub fn elem(s: &Sort) -> Sort {
     }
 }
 
+/// The kinds TLC never compares a value of with one of another
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    Int,
+    Str,
+    Set,
+    Function,
+}
+
+/// The kind every value of sort `s` is of, none for a model value, which compares with others,
+/// or where the sort does not tell
+pub fn kind(s: &Sort) -> Option<Kind> {
+    match s {
+        Sort::Bool => Some(Kind::Bool),
+        Sort::Int => Some(Kind::Int),
+        Sort::Str => Some(Kind::Str),
+        Sort::Set(_) => Some(Kind::Set),
+        Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => Some(Kind::Function),
+        Sort::Bottom | Sort::Model | Sort::Symbol | Sort::Dynamic => None,
+    }
+}
+
 /// Whether a sort holds values whose operations require an arena
 pub fn has_dynamic(s: &Sort) -> bool {
     contains(s, &Sort::Dynamic)

@@ -153,6 +153,7 @@ impl SetClass {
             | SetClass::Lazy(LazyForm::Subset) => true,
             SetClass::Lazy(
                 LazyForm::Union
+                | LazyForm::BigUnion
                 | LazyForm::Intersect
                 | LazyForm::Difference
                 | LazyForm::Filter
@@ -307,6 +308,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             // UNION is computed at once only over an enumeration of enumerations
             B::BigUnion => match args {
                 [x] if self.enumerates_sets(x, frames, next) => SetClass::Enumerated.into(),
+                [x] if self.keeps_union(x, frames, next) => lazy(LazyForm::BigUnion),
                 _ => held(),
             },
             B::Domain => match args {
@@ -585,7 +587,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .into_iter()
                     .all(|part| self.enumerates_distinct(part, effects, &env, next));
             }
-            SetClass::Lazy(LazyForm::Union | LazyForm::Infinite) => return false,
+            SetClass::Lazy(LazyForm::Union | LazyForm::BigUnion | LazyForm::Infinite) => {
+                return false;
+            }
             SetClass::Lazy(LazyForm::Intersect | LazyForm::Difference | LazyForm::Filter)
             | SetClass::Unknown => {}
         }
@@ -748,6 +752,29 @@ impl<'a, 'v> Forms<'a, 'v> {
             }
             _ => self.settled_as(Asked::EnumSets, e, frames, next),
         }
+    }
+
+    /// Whether TLC keeps `UNION e` lazily as `e` lists a set that is certainly no
+    /// `SetEnumValue`
+    pub(super) fn keeps_union<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        if let Some((e, frames)) = self.follow(e, frames) {
+            return self.keeps_union(e, &frames, next);
+        }
+        let ExprKind::SetEnum(xs) = &e.kind else {
+            return false;
+        };
+        xs.iter().any(|x| match self.class(x, frames, next) {
+            SetClass::Interval | SetClass::Lazy(_) => true,
+            SetClass::Enumerated | SetClass::Reduced | SetClass::Unknown => false,
+        })
     }
 
     /// Whether the literal of `xs` writes no member twice

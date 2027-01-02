@@ -96,6 +96,11 @@ impl<'a> Spec<'a> {
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
         }
+        if let (B::IsFiniteSet, [set]) = (b, args)
+            && let Some(finite) = self.finite_lazy(set, env, st, id)?
+        {
+            return Ok(finite);
+        }
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
         }
@@ -116,7 +121,9 @@ impl<'a> Spec<'a> {
         for (i, a) in args.iter().enumerate() {
             let val = if b == B::BigUnion {
                 self.union_operand(a, env, st, Demand::Value)?
-            } else if b == B::Cardinality || b == B::IsFiniteSet || (b == B::Subseteq && i == 0) {
+            } else if b == B::Cardinality {
+                self.value_by(a, env, st, Demand::Normalized)?
+            } else if b == B::IsFiniteSet || (b == B::Subseteq && i == 0) {
                 self.listed(a, env, st)?
             } else {
                 self.value(a, env, st)?
