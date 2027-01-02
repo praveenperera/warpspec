@@ -363,6 +363,11 @@ pub struct RustcTest {
 pub const RUSTC_TESTS: &[RustcTest] = &[
     RustcTest {
         path: "tests/check.rs",
+        test: "built_runner",
+        reason: "builds the runner whose own command line its callers test",
+    },
+    RustcTest {
+        path: "tests/check.rs",
         test: "second_run_reuses_the_cached_rustc_runner",
         reason: "tests the cached runner",
     },

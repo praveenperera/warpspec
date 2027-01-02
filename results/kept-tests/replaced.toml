@@ -1325,9 +1325,9 @@ reason = "The compiler no longer declines a model for a selected limit, so there
 
 [[replaced]]
 test = "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy"
-change = { weakened = "c3088b9f0a9e582d44b4783502d4fa6cacba684c685fc53e2bab976acebe039d" }
+change = { weakened = "e6886e2f1722dc001fa264a0eca682146d374d97444366e1364a50403830624a" }
 protected_by = ["warpspec/trap_reasons::a_stop_names_its_check_only_where_the_model_has_no_other_for_it"]
-reason = "The test makes the same checks on the one engine left, and adds that an unknown check number is a fault. The other test has the stop's text in a whole check"
+reason = "The test makes the same checks on the one engine left, and adds that an unknown check number is a fault. A full table is still a stop, and now keeps the prints that came before it. The other test has the stop's text in a whole check"
 
 [[replaced]]
 test = "warpspec/widen::locked_layout_names_the_first_field_before_search"

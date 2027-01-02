@@ -4,8 +4,10 @@
 #[path = "support/harness.rs"]
 mod harness;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -244,6 +246,43 @@ fn run_measured(args: &[&str]) -> (Output, u64) {
     }
 }
 
+/// The runner `warpspec check --build-only` builds for `spec`, and its one model's name, which
+/// the runner lists when asked for a model it does not have
+fn built_runner(spec: &str) -> (PathBuf, String) {
+    // one build for each spec, however often a test runs it
+    static BUILT: Mutex<BTreeMap<String, (PathBuf, String)>> = Mutex::new(BTreeMap::new());
+    if let Some(found) = BUILT.lock().expect("built runners").get(spec) {
+        return found.clone();
+    }
+    let built = run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--build-only",
+        "--json",
+    ]);
+    let v = json(&built);
+    assert_eq!(built.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "built", "{v}");
+    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let unknown = Command::new(&runner)
+        .args(["gen-cpu-bfs", "--model", "?"])
+        .output()
+        .expect("run the runner");
+    let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
+    let (_, names) = said.split_once("; have ").expect(&said);
+    // the report may end in a color code
+    let model = names.split(['\u{1b}', '\n']).next().expect("a model");
+    let found = (runner, model.trim().to_owned());
+    BUILT
+        .lock()
+        .expect("built runners")
+        .insert(spec.to_owned(), found.clone());
+    found
+}
+
 /// With the cache off `--build-only` still compiles the model on the JIT, and the reference
 /// keeps a usable runner
 #[test]
@@ -263,18 +302,9 @@ fn a_build_with_the_cache_off_compiles_the_model() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["result"], "built", "{v}");
-    let kept = json(&run(&[
-        "check",
-        spec,
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--build-only",
-        "--json",
-    ]));
-    assert_eq!(kept["result"], "built", "{kept}");
-    let runner = Path::new(kept["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let (runner, model) = built_runner(spec);
     assert!(runner.is_file(), "{}", runner.display());
+    assert!(!model.is_empty());
 }
 
 /// Asserts a check stopped with the `kind` of error naming `why` and gave no part of an answer.
