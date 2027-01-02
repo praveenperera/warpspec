@@ -33,27 +33,61 @@ with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a vari
 members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
 `pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
 
-Pushed up to `570ca77b`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
+Pushed up to `322a4bd9`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
 (section 6), one length kept through an update, the bound of a part an update narrows, the
 conversion to a set that never has a member, large literals, functions over more than 64 keys, constant domains, and
-functions over many possible keys whose domain changes (rows 1 and 2), and products a bound walks (row 16). **Each of the 16
-rows gives TLC's exit code, counts and depth on forced `jit`.** The full table over all modes is still to be run on the last commit.
+functions over many possible keys whose domain changes (rows 1 and 2), products a bound walks (row 16), and a width for each slot (`Near512`).
+**All 16 rows and `Near512` give TLC's exit code, counts and depth in every mode asked for.**
 
 The `warpspec-gen` suites ran on `1711d2a5` without its test row: every suite passed, `pipeline_parity` among them, except
 `misguess_context_operator_parity`. `%` of two known integers is exact now and the seeded mutation hits another hint, so
 its row names that hint, and it passes with no wrong answer among the mutations. The ten root suites run on that commit
-passed. The LIR, PTX and Cranelift suites are running. On `99fef6b8`: `warpspec-gen --lib`, clippy for that crate, `check-arch` and
+passed. So did the LIR, PTX and Cranelift suites, except `compile_fail` of Cranelift (this machine's `rustc` words a diagnostic
+differently). All `warpspec-gen` suites and nine root suites, `tests/check.rs` among them, are running on `322a4bd9`. On `99fef6b8`: `warpspec-gen --lib`, clippy for that crate, `check-arch` and
 `check-internal-ids` are clean, and `tests/wide_functions.rs` passes. Its other suites have not run yet.
 
-| Rows | State on forced `jit` |
-| --- | --- |
-| `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry, pushed |
-| 11, 12, 13 | TLC's counts, pushed |
-| 14, 15 | TLC's counts (82/25/9, 227/137/10), pushed |
-| 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, pushed |
-| 1, 2 | TLC's exit, counts, depth, trace length and property (32604/5566/13; exit 12, 24/24/3, `Calm`), pushed. Not yet run under `--compact` and `--spill` |
-| 16 | TLC's counts (376/305/23), on `jit` and the default check with `--compact`, pushed |
-| `Near512` (added later) | open: 540 words, v0.4.0 460. `DESIGN.md` section 8 |
+### The rows on `322a4bd9`: exit code, generated/distinct/depth
+The TLC column is the brief's table, which the interpreter also gives. The states of each trace (rows 2, 4, 8, 10) are equal to
+v0.4.0's and the interpreter's, value by value.
+
+| Model | TLC | v0.4.0 `jit` | `jit` | `interp` | `auto` | `--compact` | `--spill` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| RuntimeFcn | 0, 32604/5566/13 | 0, 32604/5566/13 | 0, 32604/5566/13 | 0, 32604/5566/13 | 0, 32604/5566/13 | 0, 32604/5566/13 | 0, 32604/5566/13 |
+| RuntimeFcn with RuntimeFcnTrace.cfg | 12, 24/24/3 | 12, 24/24/3 | 12, 24/24/3 | 12, 24/24/3 | 12, 24/24/3 | 12, 24/24/3 | 12, 24/24/3 |
+| WideTrace with WideTraceOk.cfg | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 |
+| WideTrace | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 |
+| WideFan | 0, 20001/20001/2 | 0, 20001/20001/2 | 0, 20001/20001/2 | 0, 20001/20001/2 | 0, 20001/20001/2 | 0, 20001/20001/2 | 0, 20001/20001/2 |
+| Width | 0, 3/3/3 | 0, 3/3/3 | 0, 3/3/3 | 0, 3/3/3 | 0, 3/3/3 | 0, 3/3/3 | 0, 3/3/3 |
+| SparseOverflow | 0, 131072/131072/18 | 0, 131072/131072/18 | 0, 131072/131072/18 | 0, 131072/131072/18 | 0, 131072/131072/18 | 0, 131072/131072/18 | 0, 131072/131072/18 |
+| Runaway | 12, 41/41/41 | 12, 41/41/41 | 12, 41/41/41 | 12, 41/41/41 | 12, 41/41/41 | 12, 41/41/41 | 12, 41/41/41 |
+| WideMax with WideMaxOk.cfg | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 | 0, 13/9/5 |
+| WideMax | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 | 12, 8/7/4 |
+| SparseBitsetUnion | 0, 301/301/301 | 0, 301/301/301 | 0, 301/301/301 | 0, 301/301/301 | 0, 301/301/301 | 0, 301/301/301 | 0, 301/301/301 |
+| LockHS | 0, 41/28/10 | 0, 41/28/10 | 0, 41/28/10 | 0, 41/28/10 | 0, 41/28/10 | 0, 41/28/10 | 0, 41/28/10 |
+| ChooseOrderVar | 0, 494/216/6 | 0, 494/216/6 | 0, 494/216/6 | 0, 494/216/6 | 0, 494/216/6 | 0, 494/216/6 | 0, 494/216/6 |
+| MCPaxos | 0, 82/25/9 | 0, 82/25/9 | 0, 82/25/9 | 0, 82/25/9 | 0, 82/25/9 | 0, 82/25/9 | 0, 82/25/9 |
+| MCChangRoberts | 0, 227/137/10 | 0, 227/137/10 | 0, 227/137/10 | 0, 227/137/10 | 0, 227/137/10 | 0, 227/137/10 | 0, 227/137/10 |
+| product | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 |
+| Near512 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 |
+
+### State sizes against v0.4.0
+`gen` on 937 corpus and regression models. v0.4.0 and this branch both lay out 712 of them, in 1559 and 1209 words in all. Against
+`7e32ce302` none is wider. 31 are wider than in v0.4.0, **all far below 512 words**:
+`MemberOrder` 5 to 37, `MemberSuffix` 5 to 37, `MemberSuffixView` 5 to 37, `SparseNested` 4 to 34, `SparseStoreWide` 2 to 24, `QuantPacked` 4 to 26, `SeqSubset` 1 to 20, `SlidingPuzzles` 1 to 19, `SlidingPuzzles_anim` 1 to 19, `CopySelect` 1 to 12, `SetUnrelated` 2 to 10, `RuntimeFcn` 2 to 9, `SparseMem` 6 to 12, `TraceValues` 2 to 8, `InternActionEarlyInv` 2 to 6, `SparseGuardedCup` 1 to 4, `SeqOfConstSet` 1 to 3, `SparseComp` 2 to 4, `MCCheckpointCoordination` 5 to 6, `MCEWD687a` 1 to 2, `APLamportMutex` 10 to 11, `IdentityInst` 1 to 2, `InternActionError` 1 to 2, `MixedKindLeaf` 1 to 2, `NestedHandles` 1 to 2, `SparseInts` 6 to 7, `SparseUnion` 4 to 5, `SymQueueGrow` 1 to 2, `VariantMsgs` 2 to 3, `PrunedTruncatedWide` 2 to 3, `SeqLimit` 16 to 17.
+The large steps are sets held as 32 listed members where v0.4.0 held the set as an interned handle or as a shorter list. I have
+not changed that rule: no model is refused for it.
+
+### Neighbours of `Near512`
+22 specs, compared with TLC on forced `jit`: slots at both ends, keys from 0, pairs as keys, counting down, every value replaced by
+another slot's, `CONSTRAINT`, `SYMMETRY`, a failing step, a violated invariant, a wide part beside Booleans, and the function in a
+tuple, a record and another function. 14 agree. The others:
+- `SymKeys` and `ViewAll` stop: "expansion needs 250005 nodes, exceeding the limit of 250000". **v0.4.0 answers `SymKeys`** (13/3/3). Open.
+- The function in a tuple, a record or another function (2,700 entries in all) gives no answer within 60 s in a debug build. Compile
+  time grows with the square of the entries, and did before this change (360 entries: 7 to 15 s, before and after). Release timing is next.
+- `Flip` and `Sets` need 541 and 1,650 words. v0.4.0 refused both for their width too.
+
+`specs/regress/SnapshotFold.tla` stops on forced `jit` ("comparison of mixed value kinds"), as it did before these changes. v0.4.0
+answers 1763/860/9. It belongs to the rule of mixed kinds.
 
 Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
 written as a product, a record set, a map, a filter, a union, a `LET` or a nested definition give TLC's counts on forced

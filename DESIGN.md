@@ -80,23 +80,26 @@ the widths of `a`, `b` and `c` allow.
 - The `SetRoom` type proposed here earlier is not written. The sets that are really built and pass 4,096 entries
   (`Cardinality` of a product of large counters, a map over one) are refused by v0.4.0 as well, so it would be new capability.
 
-## 8. Widths of a layout (`Near512`): next
+## 8. Widths of a layout (`Near512`): written
 v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two rules differ, and both can push a model past 512:
 - **A width for each slot.** v0.4.0 gave each entry the width of its own bound. Here all entries share the widest.
 - **First fit, widest first.** v0.4.0 put every leaf of the state in the first word with room, widest leaves first. Here
   leaves go in the order they are read, and one that would span two words leaves the rest of its word empty. 600 entries of
   `<<a 32-bit integer, a Boolean>>` take 600 words here and 310 there.
 
-- **Owner:** `StateSchema::pack`, which already tries two orders and keeps the one with fewer words. It gets a third: each slot's own
+- **Owner:** `StateSchema::pack`, which already tried two orders and keeps the one with fewer words. It has a third: each slot's own
   width, every leaf placed first fit, widest first, as in v0.4.0. It is taken only where it saves a word, so other states
   and their code stay as they are.
-- **Types.** `VarRepr::Seq` and `VarRepr::Function` keep the form all slots share, which the registers read, and hold the own forms of
-  their slots beside it (`own`). Only the placement and the state fields read those. `Parts::Listed` is a placement whose
-  leaves are not in a row.
-- **Own widths need settled bounds.** Where the analysis was cut off, or a CONSTRAINT lets a pruned successor differ, all slots
-  share one form, as today. Every store is checked against its slot, so a wrong width is the typed stop and never a wrapped value.
-- **Where the widths come from.** A function on `1..n` already has a shape for each position. A function on other keys has one shape for
-  all (`Shape::Fun`); it gets one for each key.
+- **Types.** `Slots<T>` in `schema/sort.rs` is what a sequence or function says of its slots: the form all share, which it
+  dereferences to, and optionally each slot's own. Registers read the shared one. Only the
+  placement and the state fields call `own()`. `Parts::Listed` is a placement whose leaves are not in a row.
+- **An own form is the same kind of form as the shared one, with no part that holds more** (`VarRepr::narrows`), so the register always
+  holds it. A side of an integer the analysis left open stays as all slots have it, since a retry widens that guess for all.
+- **Own widths need no proof.** Every store is checked against its slot, so a wrong width is the typed stop and never a wrapped value.
+  The seeded mutations of the analysis mutate own shapes too.
+- **Where the widths come from.** `Shape::Fun` keeps the shape at each key (`own`) beside the one for all. `SYMMETRY` joins the shapes of
+  the keys it swaps. A constructor over more than 256 members is read once for each of 64 runs of neighbouring keys.
+- **The layout check** tests each leaf against every other, since the variables share words now.
 
 ## States of more than 512 words
 Nothing here needs them: rows 9 and 10 need exactly 512 once the length is gone. The session that measures wider states
