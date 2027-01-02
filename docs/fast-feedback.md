@@ -55,6 +55,13 @@ depends on the policy. In `ci.yml`, `preflight` checks only the plan and its con
 every job waits for it. The tests of the scripts run beside the others in `script-tests`, on every
 pull request, and `ci-required` needs them. See [local audit limits](../xtask/README.md#select-soundness-tests).
 
+The interpreter's own unit tests run first and compile it unoptimized, since they take about a
+second at either level and the optimized build takes four times as long. Every suite that searches
+with the interpreter keeps it optimized there, and so do all tests of `ci.yml`.
+The checker that runs the sentinel models is built with the interpreter at level 1. Unoptimized, it
+would hide a slowdown that costs the same at every level, and the largest model would come too near
+its time limit.
+
 On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
 answers on one runner. It builds the product and runs the sentinel models only when the change
 can reach them. The tests of the sentinel's grader run only when the change can reach `xtask`, a
@@ -63,7 +70,9 @@ crate it builds from, or the models. `ci.yml` runs the slice's tests again and d
 The job starts from the crates the last push to `master` compiled. Cargo rebuilds a crate whose
 files are newer than its build, and a checkout makes every file new, so `scripts/ci_mtimes.py`
 gives each file whose Git object is in the cached record the time its content first came in. A
-changed or unknown file stays new and its crate is compiled. `ci.yml` does not use this cache.
+changed or unknown file stays new and its crate is compiled. That push compiles the unit tests with
+`ci_tests.py slice-units`, which builds them as the slice does, so that the slice can use them.
+`ci.yml` does not use this cache.
 
 Measured on January 2, 2027, on GitHub's free `ubuntu-24.04` runners: one run for each change, in
 seconds from the start of the run, its queue included.
@@ -105,7 +114,8 @@ does not exist.
 | --- | --- | --- | --- | --- |
 | Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `tlc` 1 of 1, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
 | The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
-| macOS suites | `cli` 1–2 of 2, `generator`, `metal-build` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal-build` for the Metal crate and the suites the job builds | Linux runs the same tests, and no job runs the Metal ones (see the holes below) | `ci.yml` `macos`: `full-ci` label or push to `master` |
+| macOS suites | `cli` 1–2 of 2, `generator` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator | Linux runs the same tests | `ci.yml` `macos`: `full-ci` label or push to `master` |
+| Build of the Metal tests | `metal-build` | The change touches the Metal crate or a suite the job builds. A change to a crate that they share with Linux does not start it | The full batch before the merge builds them, and no job runs them (see the holes below) | `ci.yml` `macos`: `full-ci` label or push to `master` |
 | Windows suites | `cli` 1–2 of 2, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
 | Standalone host and installed action | `action`, `host` | The change reaches the host crate, or what the action installs and checks | The change cannot fail them | `ci.yml` `action`, `ci.yml` `host`: `full-ci` label or push to `master` |
 | `rustc` comparison | `macos-rustc`, `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1, `windows-rustc` | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `platform-rustc`, `soundness-audit.yml` `shards`: by hand |

@@ -515,7 +515,7 @@ mod tests {
         for file in &names {
             fs::write(source.join(file), "input")?;
         }
-        let attempt = |probe, pass| {
+        let attempt = |probe, pass: bool| {
             fixed(Some(&cache()?), source, probe, &names, |_| {
                 ensure!(pass, "probe failed");
                 Ok(())

@@ -466,7 +466,8 @@ python3 scripts/ci_tests.py affected-audit modules.txt
 ```
 
 With `--run-parity`, changes to Rust emission, symmetry or direct lowering also run
-the Cranelift differential and direct lowering parity suites.
+the Cranelift differential and direct lowering parity suites. A note says that they cover
+the rustc runner only with `WARPSPEC_TEST_RUSTC=1`.
 The selector compares the base commit with HEAD, including both paths of renames.
 Each changed or deleted source file selects the tests from all matching path
 rules. Changes to value evaluation, formatting and staging share a set of tests

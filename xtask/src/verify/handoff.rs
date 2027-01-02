@@ -22,6 +22,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::util;
+use crate::verify::release_record::SuiteEngines;
 use crate::verify::workflows;
 
 /// The standalone crate excluded from the workspace that holds the GPU host
@@ -587,11 +588,7 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
         ));
     }
     if !opts.audits.is_empty() {
-        notes.push(
-            "the audits compare with the rustc runner only if WARPSPEC_TEST_RUSTC=1 is set; \
-             without it a test of that runner alone passes with nothing compared"
-                .into(),
-        );
+        notes.push(format!("the audits {}", SuiteEngines::NOT_REQUIRED));
     }
 
     if let Some(paths) = changes.by_owner.get(&Owner::RootTests)

@@ -51,6 +51,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py script-tests                  runs the tests of scripts/, each class on its own
   ci_tests.py slice-plan [--base REF]       says whether the changes since REF need Rust and the product
   ci_tests.py slice --base REF              runs the tests the changed lines since REF reach
+  ci_tests.py slice-units CRATE...          compiles the crates' unit tests as the slice does
   ci_tests.py fast-audit                    runs fixed soundness regressions
   ci_tests.py audit-matrix FILE             plans workers for the selected audit modules
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
@@ -1777,6 +1778,31 @@ def target_args(target: Target) -> tuple[str, ...]:
     return args
 
 
+INTERP_UNITS = Target("warpspec-interp", None)
+
+
+def unit_test_level(target: Target) -> tuple[str, ...]:
+    """Cargo's setting that compiles the interpreter's own unit tests unoptimized
+
+    The slice optimizes the interpreter for the suites that search with it. Its unit tests take a
+    second at either level, and four times as long to compile at that one.
+    """
+    if target != INTERP_UNITS or profile_args():
+        return ()
+    return ("--config", f"profile.dev.package.{target.package}.opt-level=0")
+
+
+def test_command(target: Target) -> tuple[str, ...]:
+    """How the slice builds and runs one test target"""
+    return ("cargo", "test", *profile_args(), *unit_test_level(target), *target_args(target))
+
+
+def slice_units(crates: list[str]) -> None:
+    """Compile the crates' own unit tests as the slice does, for the cache it starts from"""
+    for crate in crates:
+        cargo(*test_command(Target(crate, None))[1:], "--no-run")
+
+
 def target_owner(target: Target) -> str:
     package = workspace_at(ROOT).packages[target.package]
     if target.suite:
@@ -1824,7 +1850,6 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
         yield Check("workflows", ".github/workflows/", xtask_command("verify", "workflows"))
     if any(p.startswith("scripts/") for p in paths):
         yield Check("scripts", "scripts/", ("python3", "scripts/ci_tests.py", "script-tests"))
-    prof = tuple(profile_args())
     edited = {target for path in paths if (target := edited_target(path))}
     for whole in (*found.handed, *found.unclaimed):
         print(f"slice: all suites, run by ci.yml, because {whole.reason}", file=sys.stderr)
@@ -1837,8 +1862,8 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
     parts += tuple(Suite(target, "edited") for target in sorted(edited - held, key=target_owner))
     parts = join(parts)
     left = []
-    for part in sorted(parts, key=lambda p: (isinstance(p, Suite), target_owner(p.target)
-                                             if p.target.package != ACTION else "")):
+    for part in sorted(parts, key=lambda p: (p.target != INTERP_UNITS, isinstance(p, Suite),
+                                             target_owner(p.target) if p.target.package != ACTION else "")):
         target = part.target
         if target.package == ACTION:
             continue
@@ -1854,8 +1879,7 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
         match part:
             case Tests(names=names, reason=reason):
                 print(f"slice: {len(names)} tests of {owner}, reached from {reason}", file=sys.stderr)
-                yield Check("slice", owner, (
-                    "cargo", "test", *prof, *target_args(target), "--", "--exact", *names))
+                yield Check("slice", owner, (*test_command(target), "--", "--exact", *names))
             case Suite(reason=reason) if target not in edited:
                 left.append((target.package, reason, target.suite or "unit tests"))
             case Suite() if target == Target(CLI, "soundness_audit"):
@@ -1869,8 +1893,7 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
                     yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
             case Suite(reason=reason):
                 print(f"slice: all tests of {owner}, because of {reason}", file=sys.stderr)
-                yield Check("test", owner, ("cargo", "test", *prof, *target_args(target),
-                                            *(["--", *idle] if idle else [])))
+                yield Check("test", owner, (*test_command(target), *(["--", *idle] if idle else [])))
     for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
         names = [name for _, _, name in held]
         print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)
@@ -2192,6 +2215,8 @@ def dispatch(argv: list[str]) -> None:
             slice_plan(base)
         case ["slice", "--base", base] if not extra:
             run_slice(base)
+        case ["slice-units", *crates] if crates and not extra:
+            slice_units(crates)
         case ["kani-matrix"] if not extra:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:
