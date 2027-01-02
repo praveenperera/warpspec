@@ -59,6 +59,23 @@ P == ~<>(x = 2 /\ <>(x \in {0, 1}))
 
 TLC always reports that `P` is violated (exit 12, 6 states generated, 3 distinct). The trace is 0, 2, 1 with `-fp 0` and 0, 2, 0 with `-fp 3`. Both are behaviors of the model that violate `P`. Verdict, exit code and counts must match TLC, and WarpSpec may report any valid witness.
 
+## State dumps and coverage
+
+`--dump-states`, `--dump-dot` and `warpspec tlc -dump` write the states, edges and labels TLC writes, in the order of one TLC worker. Three differences of form remain, as in v0.4.0:
+
+- **Long values.** TLC breaks a value that is wider than 80 columns over several lines, in a state list and in a DOT label. WarpSpec writes each variable on one line. A program that reads a list line by line sees the difference. A program that parses TLA+ values does not.
+- **Order of variables.** TLC writes a state's variables in the order of SANY's symbol table, a Java hash table. WarpSpec writes them in the order the spec declares them. A program that finds a variable by its position sees the difference. One that reads its name does not.
+- **`rank` groups.** TLC writes every `{rank = same; ...}` line after the last edge of a DOT file. WarpSpec writes each one where its level ends. Graphviz reads the same groups. A program that compares the files line by line sees the difference.
+
+State fingerprints, which name the nodes of a DOT file, also differ from TLC's.
+
+`--coverage` gives TLC's counts for `Init` and for each action, including the states TLC generates again for temporal properties, counterexamples and error replays (see [State graph and coverage](architecture.md#state-graph-and-coverage)). Four differences remain:
+
+- TLC gives each unnamed disjunct of an action its own row. WarpSpec adds them up under the action's name.
+- TLC prints further rows for variables, constraints, invariants and subexpressions. WarpSpec prints none of them.
+- TLC prints no coverage when an initial state violates an invariant. WarpSpec prints the row of `Init`.
+- After a temporal violation, the counts include the steps that rebuild the counterexample. TLC can choose another lasso from run to run, even with the same `-fp`, so the counts can differ with the lasso.
+
 ## CommunityModules predicates
 
 The compiled backends check `IsInjective` when they can prove that comparing images is safe
