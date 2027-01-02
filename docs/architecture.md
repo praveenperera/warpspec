@@ -1350,7 +1350,7 @@ The syntax tests use pinned versions of tlaplus/Examples, CommunityModules and t
 
 The suites that compare with the `rustc` backend do so only under `WARPSPEC_TEST_RUSTC=1`. Every job of `.github/workflows/soundness-audit.yml` sets it: the soundness shards and the `rustc-check`, `rustc-tlc` and `rustc-cli` jobs, which hold every other suite that reads the variable. One job builds the test binaries under the `ci-test` profile, which optimizes them and keeps debug assertions and overflow checks. Each shard refuses binaries whose manifest names another commit, and the workflow refuses a commit too old to record one. It runs nightly and for a release tag, and `scripts/ci_tests.py validate` fails when such a suite has no job in it.
 
-On Windows, pull requests run `python3 scripts/ci_tests.py run windows-tlc-smoke` for exit codes, output frames, file access, views and compiled backends. Pushes to `master`, manual CI runs and nightly runs use the full `tests/tlc.rs` suite.
+On Windows, a focused plan runs the cache-file tests, the command’s unit tests and its core CLI suites. The full batch adds the generator’s tests and the whole `tests/tlc.rs` suite, on a pull request with the `full-ci` label as on a push to `master`.
 
 Two suites check that nothing but the spec decides what a check finds:
 

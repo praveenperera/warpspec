@@ -53,8 +53,7 @@ python3 scripts/ci_tests.py run soundness_audit 7/18 --full
 ```
 
 Preflight runs before the build matrices. Windows separates generator and
-cache-file tests from CLI tests. Pull requests run a Windows TLC smoke suite.
-Full runs balance the shards by the durations in `scripts/ci_test_timings.json`.
+cache-file tests from CLI tests. Full runs balance the shards by the durations in `scripts/ci_test_timings.json`.
 New cases get the suite median weight. Plan totals estimate serial work and
 exclude compilation and runner queues.
 

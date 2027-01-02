@@ -26,8 +26,8 @@
 #   macos    four hosted jobs run the core suites and TLC. Only the Metal job uses
 #            the selected Apple silicon runner and probes its GPU
 #   windows  generator, cache-file, unit and core CLI tests alongside TLC tests.
-#            Pull requests check Windows CLI and file handling. Full batches split all of
-#            tlc.rs across six parallel jobs
+#            A focused plan runs the CLI tests alone. Full batches add the generator and
+#            split all of tlc.rs across six parallel jobs
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -717,10 +717,11 @@ jobs:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
           PART: ${{ matrix.part }}
           SHARD: ${{ matrix.shard }}
+          SCOPE: ${{ needs.test-plan.outputs.scope }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           if [ "$PART" = "core-fast" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if [ "$SCOPE" = focused ]; then
               cargo test --locked --profile ci-test -p warpspec-gen --lib
             else
               cargo test --locked --profile ci-test -p warpspec-gen
@@ -797,20 +798,12 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          # Linux crates-gen runs the full pure-Rust generator suite on every PR; Windows runs
-          # generator unit tests on PRs and the full suite in full batches.
           if [ "$PART" = "core-slow" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-              cargo test --locked --profile ci-test -p warpspec-gen --lib --no-fail-fast
-            else
-              cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast
-            fi
-            cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast
+            cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast
           elif [ "$PART" = "core-fast" ]; then
+            cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast
             # shellcheck disable=SC2086 # the lists are words
             cargo test --locked --profile ci-test -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
-          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            python3 scripts/ci_tests.py run windows-tlc-smoke
           else
             python3 scripts/ci_tests.py run windows-tlc "$SHARD"
           fi

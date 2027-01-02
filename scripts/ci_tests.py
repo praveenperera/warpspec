@@ -11,8 +11,7 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
   widen, cache_eviction  paired CLI suites, each with its own cache
   macos-tlc K/2      half of tlc.rs on hosted macOS
   xtask              xtask's tests but the ones that need TLC
-  windows-tlc-smoke  Windows CLI, file and compiled backend checks for pull requests
-  windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
+  windows-tlc K/6    one sixth of tlc.rs on Windows
   rustc-check K/N, rustc-tlc K/N, rustc-cli K/N
                      the suites that compare with the rustc backend, with that comparison on;
                      soundness-audit.yml runs them nightly and before a release
@@ -36,7 +35,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py matrix --soundness-only       the audit shards and the rustc comparison
   ci_tests.py matrix --soundness-only IDS   only the audit shards with these numbers (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
-  ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
+  ci_tests.py windows-matrix                 Windows jobs as `windows_matrix=<json>`
   ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
   ci_tests.py build-linux-bins DIR          builds warpspec and sharded Linux test binaries once
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
@@ -143,22 +142,6 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
-# Windows PRs check process exits, stream framing, paths and both compiled CPU backends
-WINDOWS_TLC_SMOKE = {
-    "tlc_and_check_exit_as_tlc_does",
-    "tlc_continue_exits_as_tlc_does",
-    "tool_frames_every_message_as_tlc_does",
-    "tool_writes_nothing_outside_its_frames",
-    "user_file_takes_the_prints",
-    "dumps_are_written_among_the_postconditions",
-    "a_dump_that_cannot_be_written_stops_the_rest",
-    "checks_after_the_run_read_the_disk_and_startup_as_tlc",
-    "the_install_path_is_not_known",
-    "a_cfg_tlc_cannot_read_stops_it_before_sany",
-    "view_prints_the_states_as_tlc_does",
-    "the_config_record_is_the_runs",
-}
-
 # crates whose harnesses leave out the default features, which link the whole front end
 KANI_FLAGS = {"tableau": "--no-default-features"}
 
@@ -255,6 +238,8 @@ def validate_workflow(source):
     """Check the job dependencies in ci.yml's single-line needs lists."""
     blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
+    if "GITHUB_EVENT_NAME" in source:
+        fail("a step must follow the scope of the plan: a pull request can run the full batch")
     for line in source.splitlines():
         if re.search(r"--(?:skip|ignored)\b", line):
             if line == "  SKIP_SLOW: --skip real_rustc":
@@ -502,23 +487,19 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
     print("matrix=" + json.dumps({"include": parts}, separators=(",", ":")))
 
 
-def windows_parts(pull_request=False):
+def windows_parts():
     validate_groups()
     parts = [{"name": part, "part": part, "save": part == "core-fast"}
              for part in ("core-fast", "core-slow")]
-    if pull_request:
-        parts.append({"name": "tlc", "part": "tlc", "save": False})
-    else:
-        for k in range(1, WINDOWS_TLC_SHARDS + 1):
-            shard = f"{k}/{WINDOWS_TLC_SHARDS}"
-            parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
+    for k in range(1, WINDOWS_TLC_SHARDS + 1):
+        shard = f"{k}/{WINDOWS_TLC_SHARDS}"
+        parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
     check_jobs(parts)
     return parts
 
 
-def windows_matrix(pull_request=False):
-    parts = windows_parts(pull_request)
-    print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
+def windows_matrix():
+    print("windows_matrix=" + json.dumps(windows_parts(), separators=(",", ":")))
 
 
 MACOS_FULL_MATRIX = [
@@ -676,8 +657,7 @@ def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
     windows = ported - {METAL} or core & whole
     return plan_jobs(
         "focused", linux_parts, macos=macos,
-        windows=[job for job in windows_parts(pull_request=True)
-                 if windows and job["part"] == "core-fast"],
+        windows=[job for job in windows_parts() if windows and job["part"] == "core-fast"],
         host=HOST in linked or any(target.package == HOST for target in whole),
         action=any(target.package == ACTION for target in whole))
 
@@ -1125,10 +1105,7 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     if shard is not None:
         fail(f"{part} is not sharded")
     tail = ["--", *extra] if extra else []
-    if part == "windows-tlc-smoke":
-        check_shard_args(extra)
-        run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
-    elif part == "crates":
+    if part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
         with every_command() as attempt:
             attempt("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
@@ -1621,8 +1598,6 @@ def dispatch(argv: list[str]) -> None:
             matrix(soundness_only=True)
         case ["windows-matrix"] if not extra:
             windows_matrix()
-        case ["windows-matrix", "--pull-request"] if not extra:
-            windows_matrix(pull_request=True)
         case ["pr-plan", "--full"] if not extra:
             emit_pr_plan(full_batch=True)
         case ["pr-plan", "--full", "--include-soundness"] if not extra:
@@ -1658,8 +1633,6 @@ def ci_check(argv: list[str]) -> Check:
         case ["run", part, *_]:
             if part in SHARDED_PARTS:
                 owner = f"tests/{SHARDED_PARTS[part][0]}.rs"
-            elif part == "windows-tlc-smoke":
-                owner = "tests/tlc.rs"
             elif part in CRATE_JOBS:
                 owner = ", ".join(CRATE_JOBS[part])
             elif part in {"crates", "xtask"}:

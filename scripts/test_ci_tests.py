@@ -384,6 +384,7 @@ class Preflight(unittest.TestCase):
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
             ('all(.[]; .result == "success" or .result == "skipped")', 'all(.[]; .result != "cancelled")'),
             ("if: always()\n", "if: success()\n"),
+            ('if [ "$SCOPE" = focused ]', 'if [ "$GITHUB_EVENT_NAME" = pull_request ]'),
         ]:
             with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.validate_workflow(workflow.replace(old, new, 1))
@@ -822,12 +823,6 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(key, "windows_matrix")
         return json.loads(value)
 
-    def test_pull_request_runs_core_and_one_smoke_job(self):
-        self.assertEqual(self.matrix("--pull-request"), [
-            *self.core,
-            {"name": "tlc", "part": "tlc", "save": False},
-        ])
-
     def test_linux_cli_splits_tlc_widen_and_eight_check_shards(self):
         with redirect_stdout(io.StringIO()) as output:
             ci.main(["matrix"])
@@ -978,18 +973,17 @@ class WindowsShards(unittest.TestCase):
         self.assertIn("  SKIP_SLOW: --skip real_rustc\n", workflow)
         branches = re.split(r'(?:if|elif) \[ "\$PART" = "(core-\w+)" \]; then', windows)
         self.assertCountEqual(branches[1::2], [job["part"] for job in self.core])
-        commands = []
-        for body in branches[2::2]:
-            calls = re.findall(r"^ +(cargo test .+)$", body, re.M)
-            self.assertTrue(calls)
-            commands.extend(calls)
-        self.assertCountEqual(commands, [
-            "cargo test --locked --profile ci-test -p warpspec-gen --lib --no-fail-fast",
-            "cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast",
-            "cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast",
-            "cargo test --locked --profile ci-test -p warpspec --no-fail-fast --bins "
-            "$CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW",
-        ])
+        commands = {part: re.findall(r"^ +(cargo test .+)$", body, re.M)
+                    for part, body in zip(branches[1::2], branches[2::2])}
+        # a focused plan runs core-fast alone
+        self.assertEqual(commands, {
+            "core-slow": [
+                "cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast"],
+            "core-fast": [
+                "cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast",
+                "cargo test --locked --profile ci-test -p warpspec --no-fail-fast --bins "
+                "$CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW"],
+        })
 
     def test_macos_core_covers_windows_suites_and_routes_metal_tests(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
@@ -1062,33 +1056,7 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
 
 
-class WindowsSmoke(unittest.TestCase):
-    def test_runs_only_the_named_tests_against_the_full_count(self):
-        selected = sorted(ci.WINDOWS_TLC_SMOKE)
-        self.assertGreaterEqual(len(selected), 12)
-        self.assertFalse(any("real_rustc" in name for name in selected))
-        tests = binary("tlc", selected + ["other"])
-        with patch.object(ci, "listed", return_value=tests) as listed, \
-                patch.object(ci, "run_exact") as run:
-            ci.main(["run", "windows-tlc-smoke"])
-            listed.assert_called_once_with("tlc")
-            run.assert_called_once_with(tests, selected, [])
-
-    def test_missing_test_stops_before_execution(self):
-        missing, *others = sorted(ci.WINDOWS_TLC_SMOKE)
-        with patch.object(ci, "listed", return_value=binary("tlc", others)), \
-                patch.object(ci, "run_exact") as run, \
-                redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
-            ci.main(["run", "windows-tlc-smoke"])
-        self.assertIn(missing, errors.getvalue())
-        run.assert_not_called()
-
-    def test_smoke_is_not_a_shard_or_a_filtered_run(self):
-        for args in [["1/2"], ["--", "--skip", "real_rustc"]]:
-            with self.subTest(args=args), redirect_stderr(io.StringIO()), \
-                    self.assertRaises(SystemExit):
-                ci.main(["run", "windows-tlc-smoke", *args])
-
+class ShardPlans(unittest.TestCase):
     def test_plan_and_shard_agree(self):
         tests = binary("check", list("abcdefghij"))
         with patch.object(ci, "listed", return_value=tests), \
