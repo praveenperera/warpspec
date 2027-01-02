@@ -8,7 +8,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
 use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
 
-use crate::diagnostic::{ValueSource, is_scalar};
+use crate::diagnostic::{ValueSource, is_scalar, members_hold_no_source};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
@@ -20,7 +20,7 @@ use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::fingerprint::State;
-use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
+use crate::value::{self, Conversion, FunctionView, Items, Lazy, LazySet, Value};
 
 /// Forwarding a lazy argument shares the original partial state, even
 /// through another parameter or an alias selected by an expression.
@@ -359,13 +359,12 @@ impl<'p> Machine<'p> {
         match &e.kind {
             _ if builds_with_source(e) => self.built_at(e),
             ExprKind::Builtin(BuiltinId::Java(JavaNative::FromCbor), _) => ValueSource::Decoded,
-            // a cfg constant, a definition SpecProcessor computed at startup, or the result
-            // of a module's Java method
+            // a function keeps no source, but what it holds may
+            ExprKind::FuncCons(..) | ExprKind::Builtin(BuiltinId::ColonGt, _) => ValueSource::Parts,
+            // a cfg constant, or the result of a module's Java method that holds no built value
             ExprKind::Const(_)
-            | ExprKind::FuncCons(..)
             | ExprKind::Builtin(
-                BuiltinId::ColonGt
-                | BuiltinId::Range
+                BuiltinId::Range
                 | BuiltinId::Nat
                 | BuiltinId::IntSet
                 | BuiltinId::Strings
@@ -445,16 +444,14 @@ impl<'p> Machine<'p> {
         let Ok(at) = self.origin(set, env, cx) else {
             return unknown;
         };
+        if self.makes_members(at.e) {
+            return MemberSources::All(ValueSource::Parts);
+        }
         match &at.e.kind {
             ExprKind::SetFilter(bind, _) => self.member_sources(&bind.set, &at.env, &at.cx),
             ExprKind::SetMap(body, _) if builds_with_source(body) => {
                 MemberSources::All(self.built_at(body))
             }
-            // these make each member as they list it, outside the evaluator
-            ExprKind::FuncSet(..)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Product(_)
-            | ExprKind::Builtin(BuiltinId::Subset, _) => MemberSources::All(ValueSource::Unsourced),
             ExprKind::SetEnum(items) => {
                 let source = |e| self.built_by(e, &at.env, &at.cx);
                 if let [e, rest @ ..] = &items[..] {
@@ -475,6 +472,22 @@ impl<'p> Machine<'p> {
                     .map_or(unknown, MemberSources::Listed)
             }
             _ => unknown,
+        }
+    }
+
+    /// Whether `set` makes each member as it lists it, outside the evaluator, so that only the
+    /// parts of a member can hold a source. Naming the set in a definition changes no such member
+    fn makes_members(&self, set: &Expr) -> bool {
+        match &set.kind {
+            ExprKind::FuncSet(..)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Product(_)
+            | ExprKind::Builtin(BuiltinId::Subset, _) => true,
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.hir.ops[*id];
+                op.params.is_empty() && !op.rec_fn && self.makes_members(&op.body)
+            }
+            _ => false,
         }
     }
 
@@ -537,13 +550,24 @@ impl<'p> Machine<'p> {
             .all(|set| {
                 warpspec_tlc_value::set_enum_items(set).is_some_and(|xs| xs.iter().all(unsourced))
             });
+        let made_unsourced = || {
+            warpspec_tlc_value::set_enum_items(v)
+                .is_some_and(|sets| sets.iter().all(members_hold_no_source))
+        };
         let built_unsourced = !sets.is_empty()
-            && sets.iter().all(|set| {
-                matches!(
-                    self.member_sources(set, &at.env, &at.cx),
-                    MemberSources::All(ValueSource::Unsourced)
-                )
-            });
+            && sets
+                .iter()
+                .all(|set| match self.member_sources(set, &at.env, &at.cx) {
+                    MemberSources::All(ValueSource::Unsourced) => true,
+                    MemberSources::All(ValueSource::Parts) => made_unsourced(),
+                    MemberSources::All(
+                        ValueSource::Built(_)
+                        | ValueSource::Decoded
+                        | ValueSource::Closure(_)
+                        | ValueSource::Unknown,
+                    )
+                    | MemberSources::Listed(_) => false,
+                });
         match scalars || built_unsourced {
             true => ValueSource::Unsourced,
             false => ValueSource::Unknown,
@@ -587,8 +611,14 @@ impl<'p> Machine<'p> {
             for asked in &kept {
                 match value::eq(&asked.0, &new.0, self.budget()) {
                     Ok(equal) => held = equal,
-                    Err(_) if is_scalar(&asked.0) => return Some([ValueSource::Unsourced; 2]),
-                    Err(_) => return Some([asked.1, new.1]),
+                    Err(_)
+                        if is_scalar(&asked.0)
+                            || asked.1 == ValueSource::Parts
+                                && self.equality_meets_no_source(&asked.0, &new.0) =>
+                    {
+                        return Some([ValueSource::Unsourced; 2]);
+                    }
+                    Err(_) => return Some([asked.1, new.1.asked(&new.0)]),
                 }
                 if held {
                     break;
@@ -601,72 +631,41 @@ impl<'p> Machine<'p> {
         None
     }
 
-    /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
-    /// leaves through. A function TLC builds holds no source. One on an interval refuses a key of
-    /// another kind itself, and any other looks its key `k` up by asking each key of its domain in
-    /// turn whether it equals `k`, `key.equals(k)`
-    pub(super) fn update_source(
+    /// The source of `key`, a key of the function `f` builds in `env` and `cx`, as far as the set
+    /// it came from tells
+    pub(super) fn key_source(
         &self,
-        (f, v): (&'p Expr, &Value),
-        keys: &[Value],
+        f: &'p Expr,
+        key: &Value,
         env: &Env<'p>,
         cx: &Ctx,
     ) -> ValueSource {
-        let source = self.source_of(v);
-        if !self.in_diagnostic() || self.lazy.built_early.get() {
-            return source;
-        }
-        if self.interval_refuses(v, keys) {
-            return ValueSource::Unsourced;
-        }
-        let (Value::Fun(kv, _), [k]) = (v, keys) else {
-            return source;
-        };
-        let fails = |key: &&Value| value::eq(key, k, self.budget()).is_err();
-        let mut failing = kv.iter().map(|(key, _)| key).filter(fails);
-        let (Some(key), None) = (failing.next(), failing.next()) else {
-            return source;
-        };
         let Ok(at) = self.origin(f, env, cx) else {
-            return source;
+            return ValueSource::Unknown;
         };
         match &at.e.kind {
             ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
                 let keys = self.member_sources(&binds[0].set, &at.env, &at.cx);
-                self.member_source(&keys, key)
+                self.member_source(&keys, key).of(key)
             }
-            _ => source,
+            _ => ValueSource::Unknown,
         }
-    }
-
-    /// Whether the path `keys` from `v` leads through functions on intervals alone to one its next
-    /// key is no integer for
-    fn interval_refuses(&self, v: &Value, keys: &[Value]) -> bool {
-        let mut at = v.clone();
-        for k in keys {
-            if !matches!(
-                at,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
-            ) {
-                return false;
-            }
-            if !matches!(k, Value::Int(_)) {
-                return true;
-            }
-            match at.apply(k, self.budget()) {
-                Ok(Some(next)) => at = next,
-                Ok(None) | Err(_) => return false,
-            }
-        }
-        false
     }
 
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
     /// tells of it, else what the expression does ([`Self::built_by`])
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
-        match self.source_of(v) {
-            ValueSource::Unknown => self.built_by(e, env, cx),
-            known => known,
+        self.own_source(e, v, env, cx).of(v)
+    }
+
+    /// [`Self::receiver`], telling a value that holds no source itself from one none of whose
+    /// parts does either
+    fn own_source(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
+        match (self.source_of(v), self.built_by(e, env, cx)) {
+            (ValueSource::Unknown, built) => built,
+            // the whole of it was built outside the pass
+            (ValueSource::Parts, built @ (ValueSource::Unsourced | ValueSource::Decoded)) => built,
+            (known, _) => known,
         }
     }
 
@@ -688,6 +687,7 @@ impl<'p> Machine<'p> {
         match source {
             ValueSource::Built(_) => SetSource::Expression,
             ValueSource::Unsourced
+            | ValueSource::Parts
             | ValueSource::Decoded
             | ValueSource::Closure(_)
             | ValueSource::Unknown => SetSource::None,
@@ -729,7 +729,15 @@ impl<'p> Machine<'p> {
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
                 self.receiver(a, x, env, cx)
             }
-            _ => self.between(self.receiver(a, x, env, cx), self.receiver(b, y, env, cx)),
+            _ if self.own_source(a, x, env, cx) == ValueSource::Parts
+                && self.equality_meets_no_source(x, y) =>
+            {
+                ValueSource::Unsourced
+            }
+            _ => {
+                let asked = self.receiver(b, y, env, cx).asked(y);
+                self.between(self.receiver(a, x, env, cx), asked)
+            }
         }
     }
 

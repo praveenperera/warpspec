@@ -257,8 +257,8 @@ impl<'p> Machine<'p> {
                 .collect::<R<Vec<_>>>()?;
             // TLC applies the update through the function it changes, `takeExcept`
             v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
-                let source = self.update_source((f, &v), &keys, env, cx);
-                self.raised_on(source, &[], fault)
+                let key_source = |key: &Value| self.key_source(f, key, env, cx);
+                self.raised_by_update((&v, &keys), key_source, fault)
             })?;
         }
         Ok(v)

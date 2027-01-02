@@ -302,6 +302,12 @@ impl<'p> Machine<'p> {
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => source,
                 _ => source.with_operand(self.source_of(x)),
             },
+            // a function refuses to be asked itself
+            Value::Seq(..) | Value::Rec(..) | Value::Fun(..) if source == ValueSource::Parts => {
+                return self
+                    .member_in_value(x, set)
+                    .inspect_err(|f| self.raised_on(ValueSource::Unsourced, &[x, set], f));
+            }
             _ => source.with_operand(self.source_of(x)),
         };
         self.member_in_value(x, set)

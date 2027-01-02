@@ -283,7 +283,9 @@ impl<'p> Machine<'p> {
                                 Some(at.expr()),
                                 formatted,
                             ),
+                            // the tuple or record raises it itself, whatever its parts hold
                             ValueSource::Unsourced
+                            | ValueSource::Parts
                             | ValueSource::Decoded
                             | ValueSource::Closure(_) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
@@ -302,6 +304,9 @@ impl<'p> Machine<'p> {
                             && !k.needs_fingerprint_norm()
                         {
                             self.raised_on(source, &[], fault);
+                        } else if matches!(self.source_of(&fv), ValueSource::Parts) {
+                            let unknown = |_: &Value| ValueSource::Unknown;
+                            self.raised_by_lookup((&fv, &k), unknown, fault);
                         }
                     })
                     .map(|v| {

@@ -1405,7 +1405,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     None => {
                         let members = self.m.assignment_walk(e, &subsets, source)?;
                         // `SubsetValue` makes each subset as it lists it
-                        let sources = MemberSources::All(ValueSource::Unsourced);
+                        let sources = MemberSources::All(ValueSource::Parts);
                         self.assign_each(i, members, &sources, k, act)
                     }
                     Some(x) => {
