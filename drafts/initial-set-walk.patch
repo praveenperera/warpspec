@@ -1,0 +1,4140 @@
+diff --git a/crates/gen/src/fixtures.rs b/crates/gen/src/fixtures.rs
+index 747d8dfbc..7418714b6 100644
+--- a/crates/gen/src/fixtures.rs
++++ b/crates/gen/src/fixtures.rs
+@@ -1,4 +1,5 @@
+ //! Synthetic LIR models for backend tests
++use warpspec_lir::CheckCoverage;
+ use warpspec_lir::{VerifiedModule, verify};
+ 
+ /// Construct a model with a runtime word index for each enabled slot
+@@ -7,7 +8,7 @@ pub fn width(w: u64) -> VerifiedModule {
+         build::{ModuleBuilder, StagedVal as V, TypedVal},
+         ir::{Int, Pass, Ty},
+     };
+-    let mut m = ModuleBuilder::new();
++    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
+     let u = Ty::Int(Int::U64);
+     let state = Ty::Array(Box::new(u.clone()), w);
+     let k = Ty::Int(Int::U32);
+diff --git a/crates/gen/src/pipeline/analysis.rs b/crates/gen/src/pipeline/analysis.rs
+index 1e8a7ea99..894387370 100644
+--- a/crates/gen/src/pipeline/analysis.rs
++++ b/crates/gen/src/pipeline/analysis.rs
+@@ -24,6 +24,7 @@ mod misguess;
+ mod recursion;
+ mod search;
+ mod shape;
++mod shared;
+ 
+ use std::collections::BTreeSet;
+ use std::fmt;
+@@ -54,6 +55,7 @@ pub(crate) use self::shape::{
+     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
+     Row, Shape, Span, joined,
+ };
++use self::shared::SharedSets;
+ use crate::pipeline::control::{ControlledError, Polling};
+ use crate::pipeline::survey::GpuRefusal;
+ use crate::pipeline::symmetry::Group;
+@@ -442,6 +444,7 @@ pub struct ProgramFacts<'i, 's> {
+     pub(super) compilation: CompilePlan,
+     pub(super) search: SearchPlan<'i>,
+     pub(super) effects: EffectFacts,
++    pub(super) shared: SharedSets,
+     pub(super) recursion: RecursionPlans,
+     pub(super) forms: VarForms,
+     pub(super) frozen: FrozenVars<'i>,
+@@ -512,6 +515,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
+         let constrained_sequences = constrained_sequences(input);
+         Ok(ProgramFacts {
+             effects,
++            shared: SharedSets::of(input),
+             recursion,
+             forms,
+             frozen,
+diff --git a/crates/gen/src/pipeline/analysis/shared.rs b/crates/gen/src/pipeline/analysis/shared.rs
+new file mode 100644
+index 000000000..04ab7165d
+--- /dev/null
++++ b/crates/gen/src/pipeline/analysis/shared.rs
+@@ -0,0 +1,77 @@
++//! Which constant definitions TLC may build in place before a walk enumerates them
++//!
++//! TLC computes a parameterless constant definition once and shares the value between its
++//! uses. A union or filter it leaves unbuilt (`SetCupValue`, `UnionValue`, `SetPredValue`)
++//! enumerates its operands with their repeats until a use compares, counts or fingerprints
++//! it (`convertAndCache`), and sorted without repeats after. `member` and `elements` build
++//! nothing, so a definition used only for membership and as the set of a quantifier, CHOOSE,
++//! map or filter is always enumerated as written
++
++use warpspec_sema::hir::{Expr, ExprKind, OpId};
++use warpspec_sema::startup::CompilerInput;
++
++/// The definitions some use in the spec may build in place, by [`OpId`]
++#[derive(Debug)]
++pub(crate) struct SharedSets {
++    built: Vec<bool>,
++}
++
++impl SharedSets {
++    /// Reads every definition, whether the search reaches it or not: TLC computes an unused
++    /// constant definition at startup too
++    pub fn of(input: &CompilerInput<'_>) -> Self {
++        let ops = &input.program.ops;
++        let mut shared = Self {
++            built: vec![false; ops.as_slice().len()],
++        };
++        let plan = input.plan;
++        ops.iter()
++            .map(|(_, op)| &op.body)
++            .chain(plan.checked_exprs())
++            .chain(plan.assumes.iter().map(|(_, e)| e))
++            .for_each(|e| shared.read(e));
++        for op in plan.alias.iter().chain(&plan.postconditions) {
++            if let Some(op) = op.op() {
++                shared.built[op.index()] = true;
++            }
++        }
++        shared
++    }
++
++    /// Whether no use of `op` may build its value in place
++    pub fn only_enumerated(&self, op: OpId) -> bool {
++        !self.built[op.index()]
++    }
++
++    fn read(&mut self, e: &Expr) {
++        match &e.kind {
++            ExprKind::Call(op, _) | ExprKind::OpRef(op) => self.built[op.index()] = true,
++            ExprKind::In(x, set) | ExprKind::NotIn(x, set) => {
++                self.read(x);
++                self.read_enumerated(set);
++                return;
++            }
++            ExprKind::Quant(_, binds, body) | ExprKind::SetMap(body, binds) => {
++                for bind in binds {
++                    self.read_enumerated(&bind.set);
++                }
++                self.read(body);
++                return;
++            }
++            ExprKind::Choose(bind, body) | ExprKind::SetFilter(bind, body) => {
++                self.read_enumerated(&bind.set);
++                self.read(body);
++                return;
++            }
++            _ => {}
++        }
++        e.each_child(&mut |child| self.read(child));
++    }
++
++    /// Reads a set TLC only enumerates or tests membership in
++    fn read_enumerated(&mut self, set: &Expr) {
++        if !matches!(&set.kind, ExprKind::Call(_, args) if args.is_empty()) {
++            self.read(set);
++        }
++    }
++}
+diff --git a/crates/gen/src/pipeline/core_ir.rs b/crates/gen/src/pipeline/core_ir.rs
+index ecb5bd223..fe0eee6b6 100644
+--- a/crates/gen/src/pipeline/core_ir.rs
++++ b/crates/gen/src/pipeline/core_ir.rs
+@@ -40,6 +40,7 @@
+ #![deny(clippy::wildcard_enum_match_arm)]
+ 
+ pub(crate) mod emission;
++mod initial;
+ mod term;
+ mod unread;
+ mod verify;
+@@ -60,6 +61,8 @@ use warpspec_value::canon::{CanonValue, Node};
+ use super::admission::DeclineReason;
+ use super::control::{ControlledError, Polling};
+ pub use super::schema::Sort;
++pub(super) use initial::registers_set;
++pub use initial::{Initial, InitialSource, Opening};
+ pub use term::{
+     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
+     SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
+@@ -105,10 +108,12 @@ pub enum Def {
+     /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
+     /// `Head`, `Tail`) follows the check that guards it or is total on its operands
+     Expr(CoreExpr),
+-    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other
++    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other.
++    /// `unset` is raised where the register holds none, absent where the program proves it set
+     ReadRegister {
+         key: StartupRegister,
+         site: EffectSite,
++        unset: Option<FaultSiteId>,
+     },
+ }
+ 
+@@ -805,6 +810,8 @@ pub struct CoreProgram {
+     pub vars: usize,
+     /// Init, every value known, its constraints judged on each state
+     pub init: Action,
++    /// Init as a run walks it, or why no run can
++    pub initial: Result<Initial, DeclineReason>,
+     /// Next's startup actions in TLC's order
+     pub next: Vec<Slot>,
+     pub invariants: Vec<Invariant>,
+@@ -1226,12 +1233,17 @@ impl CoreBuilder {
+     }
+ 
+     /// Binds a read of integer register `key`, never shared with another read
+-    pub fn read_register(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
++    pub fn read_register(
++        &mut self,
++        key: StartupRegister,
++        site: EffectSite,
++        unset: Option<FaultSiteId>,
++    ) -> CoreVal {
+         let dst = self.fresh_temp(Sort::Int);
+         self.push(Stmt::Let {
+             dst,
+             sort: Sort::Int,
+-            def: Def::ReadRegister { key, site },
++            def: Def::ReadRegister { key, site, unset },
+         });
+         CoreVal::Dynamic(dst, Sort::Int)
+     }
+@@ -1292,6 +1304,7 @@ impl CoreBuilder {
+         CoreProgram {
+             vars: parts.vars,
+             init: parts.init,
++            initial: parts.initial,
+             next: parts.next,
+             invariants: parts.invariants,
+             view: parts.view,
+@@ -1306,6 +1319,7 @@ impl CoreBuilder {
+ pub struct CoreParts {
+     pub vars: usize,
+     pub init: Action,
++    pub initial: Result<Initial, DeclineReason>,
+     pub next: Vec<Slot>,
+     pub invariants: Vec<Invariant>,
+     pub view: Option<Block>,
+@@ -1387,17 +1401,26 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
+ 
+ /// Whether walking an action stops at a check before it generates a candidate
+ pub(super) fn action_raises(a: &Action) -> bool {
++    raises(|v| v.action(a))
++}
++
++/// Whether some statement of `stmts` can raise
++fn stmts_raise(stmts: &[Stmt]) -> bool {
++    raises(|v| v.stmts(stmts))
++}
++
++fn raises<'a>(visit: impl FnOnce(&mut dyn Visit<'a>)) -> bool {
+     struct Raises(bool);
+-    impl Visit<'_> for Raises {
++    impl<'a> Visit<'a> for Raises {
+         fn fault(&mut self) {
+             self.0 = true;
+         }
+ 
+         // Successor constraints run after generation.
+-        fn judge(&mut self, _: &Judge) {}
++        fn judge(&mut self, _: &'a Judge) {}
+     }
+     let mut raises = Raises(false);
+-    raises.action(a);
++    visit(&mut raises);
+     raises.0
+ }
+ 
+@@ -1446,6 +1469,13 @@ pub(super) fn action_needs_runtime(a: &Action) -> bool {
+     found
+ }
+ 
++/// Whether judging a state observes or modifies the runtime
++pub(super) fn judge_needs_runtime(j: &Judge) -> bool {
++    let mut found = false;
++    each_judge_stmt(j, &mut |s| found |= calls_runtime(s));
++    found
++}
++
+ /// Whether evaluating a block would observe or modify the runtime
+ pub(super) fn block_needs_runtime(block: &Block) -> bool {
+     let mut found = false;
+diff --git a/crates/gen/src/pipeline/core_ir/initial.rs b/crates/gen/src/pipeline/core_ir/initial.rs
+new file mode 100644
+index 000000000..26535c689
+--- /dev/null
++++ b/crates/gen/src/pipeline/core_ir/initial.rs
+@@ -0,0 +1,202 @@
++//! Init as a run walks it, and what its text says of every state it can generate
++
++use std::collections::BTreeSet;
++
++use warpspec_sema::hir::VarId;
++use warpspec_sema::startup::StartupRegister;
++use warpspec_value::canon::{CanonValue, Node};
++
++use super::{
++    Action, CoreVal, Def, Domain, Effect, Generated, Judge, Stmt, action_needs_runtime,
++    each_action_stmt, judge_needs_runtime, stmts_raise,
++};
++
++/// Init as a run walks it, apart from the checks on the states it generates
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Initial {
++    /// Every path of Init, each complete state kept: nothing is judged on the way
++    pub walk: Action,
++    /// The CONSTRAINTs on one of its states, read back from the words it is stored in
++    pub judge: Judge,
++}
++
++/// What the states a walk generates depend on
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InitialSource {
++    /// The model alone: another walk generates the same states in the same order
++    Model,
++    /// Registers as the walk reaches them, which the search changes, so another walk may
++    /// generate other states
++    Registers,
++}
++
++/// What a walk meets first
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Opening {
++    /// The walk ends with no state and no error
++    Nothing,
++    State,
++    Error,
++    /// Only the run knows
++    Unknown,
++}
++
++impl Initial {
++    /// The value every state gives each of `vars`, none where the walk may generate two or
++    /// computes it
++    pub fn agreed(&self, vars: &[VarId]) -> Vec<Option<CanonValue>> {
++        let mut seen: Option<Vec<Option<CanonValue>>> = None;
++        each_state(&self.walk, &mut |state| {
++            let here = vars.iter().map(|v| match &state[v.index()] {
++                CoreVal::Static(x) => Some(x),
++                CoreVal::Dynamic(..) => None,
++            });
++            seen = Some(match seen.take() {
++                None => here.map(Option::<&CanonValue>::cloned).collect(),
++                Some(old) => (old.into_iter().zip(here))
++                    .map(|(a, b)| a.filter(|a| Some(a) == b))
++                    .collect(),
++            });
++        });
++        seen.unwrap_or_else(|| vec![None; vars.len()])
++    }
++
++    /// What the walk's states depend on. A CONSTRAINT that reads a register changes which states
++    /// are kept and not which are generated
++    pub fn source(&self) -> InitialSource {
++        let mut reads = false;
++        each_action_stmt(&self.walk, &mut |s| {
++            reads |= match s {
++                Stmt::Let { def, .. } => match def {
++                    Def::ReadRegister { .. } => true,
++                    Def::Expr(_) => false,
++                },
++                Stmt::Check { .. }
++                | Stmt::Effect { .. }
++                | Stmt::If { .. }
++                | Stmt::Fold { .. }
++                | Stmt::Witness { .. } => false,
++            };
++        });
++        if reads {
++            InitialSource::Registers
++        } else {
++            InitialSource::Model
++        }
++    }
++
++    /// Whether the walk or a CONSTRAINT reads, prints or sets anything, so each state must be
++    /// judged before the walk goes on
++    pub fn calls_runtime(&self) -> bool {
++        action_needs_runtime(&self.walk) || judge_needs_runtime(&self.judge)
++    }
++
++    /// What a run of the walk meets first
++    pub fn opening(&self) -> Opening {
++        opening(&self.walk)
++    }
++}
++
++fn each_state<'w>(a: &'w Action, f: &mut impl FnMut(&'w [CoreVal])) {
++    match a {
++        Action::Generate(Generated::Complete { state, .. }) => f(state),
++        Action::Disabled
++        | Action::Raise(_)
++        | Action::Found
++        | Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => {}
++        Action::Do(_, rest) => each_state(rest, f),
++        Action::Choose(xs) => xs.iter().for_each(|x| each_state(x, f)),
++        Action::If { then, els, .. } => {
++            each_state(then, f);
++            each_state(els, f);
++        }
++        Action::ForEach { body, .. } => each_state(body, f),
++    }
++}
++
++/// The registers every path of `walk` sets before it generates a state
++pub(in crate::pipeline) fn registers_set(walk: &Action) -> BTreeSet<StartupRegister> {
++    set_before_state(walk).unwrap_or_default()
++}
++
++/// The registers each path that generates a state sets first, none where no path does
++fn set_before_state(a: &Action) -> Option<BTreeSet<StartupRegister>> {
++    let both = |a: Option<BTreeSet<_>>, b: Option<BTreeSet<_>>| match (a, b) {
++        (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
++        (Some(a), None) | (None, Some(a)) => Some(a),
++        (None, None) => None,
++    };
++    match a {
++        Action::Generate(Generated::Complete { .. }) => Some(BTreeSet::new()),
++        Action::Disabled
++        | Action::Raise(_)
++        | Action::Found
++        | Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => None,
++        Action::Do(stmts, rest) => {
++            let mut set = set_before_state(rest)?;
++            set.extend(stmts.iter().filter_map(|s| match s {
++                Stmt::Effect {
++                    effect: Effect::WriteRegister { key, .. },
++                    ..
++                } => Some(key.clone()),
++                Stmt::Effect {
++                    effect: Effect::Print { .. } | Effect::PrintT { .. },
++                    ..
++                }
++                | Stmt::Let { .. }
++                | Stmt::Check { .. }
++                | Stmt::If { .. }
++                | Stmt::Fold { .. }
++                | Stmt::Witness { .. } => None,
++            }));
++            Some(set)
++        }
++        Action::Choose(xs) => xs.iter().map(set_before_state).fold(None, both),
++        Action::If { then, els, .. } => both(set_before_state(then), set_before_state(els)),
++        Action::ForEach { body, .. } => set_before_state(body),
++    }
++}
++
++fn opening(a: &Action) -> Opening {
++    match a {
++        Action::Disabled => Opening::Nothing,
++        Action::Raise(_) | Action::Generate(Generated::Incomplete { .. }) => Opening::Error,
++        Action::Generate(Generated::Complete { .. }) => Opening::State,
++        Action::Found | Action::Generate(Generated::Intermediate) => Opening::Unknown,
++        // the statements raise their own errors where the rest would have begun with another
++        // thing, so only an error after them is certain
++        Action::Do(stmts, rest) => match opening(rest) {
++            open if !stmts_raise(stmts) => open,
++            Opening::Error => Opening::Error,
++            Opening::Nothing | Opening::State | Opening::Unknown => Opening::Unknown,
++        },
++        Action::Choose(xs) => (xs.iter().map(opening))
++            .find(|open| *open != Opening::Nothing)
++            .unwrap_or(Opening::Nothing),
++        Action::If { then, els, .. } => match (opening(then), opening(els)) {
++            (a, b) if a == b => a,
++            _ => Opening::Unknown,
++        },
++        Action::ForEach { plan, body } => match opening(body) {
++            Opening::Nothing => Opening::Nothing,
++            Opening::State | Opening::Error | Opening::Unknown
++                if !plan.bounds.iter().all(|b| visits(&b.domain)) =>
++            {
++                Opening::Unknown
++            }
++            open => open,
++        },
++    }
++}
++
++/// Whether the loop over `domain` is known to run
++fn visits(domain: &Domain) -> bool {
++    match domain {
++        Domain::Set(CoreVal::Static(set)) => matches!(set.node(), Node::Set(xs) if !xs.is_empty()),
++        Domain::Interval {
++            lo: CoreVal::Static(lo),
++            hi: CoreVal::Static(hi),
++        } => matches!((lo.node(), hi.node()), (Node::Int(lo), Node::Int(hi)) if lo <= hi),
++        Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => false,
++    }
++}
+diff --git a/crates/gen/src/pipeline/core_ir/verify.rs b/crates/gen/src/pipeline/core_ir/verify.rs
+index cb02082d8..1585fd247 100644
+--- a/crates/gen/src/pipeline/core_ir/verify.rs
++++ b/crates/gen/src/pipeline/core_ir/verify.rs
+@@ -158,6 +158,8 @@ impl VerifiedProgram {
+ enum Region {
+     InitBody,
+     InitJudge(Option<usize>),
++    /// The CONSTRAINTs on an initial state read back from its words
++    StoredInitJudge(Option<usize>),
+     NextBody,
+     NextJudge,
+     Invariant,
+@@ -173,7 +175,7 @@ impl Region {
+     fn phase(self) -> EffectPhase {
+         match self {
+             Region::InitBody => EffectPhase::Init,
+-            Region::InitJudge(_) => EffectPhase::InitCheck,
++            Region::InitJudge(_) | Region::StoredInitJudge(_) => EffectPhase::InitCheck,
+             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
+             Region::Invariant | Region::State | Region::Edge | Region::Witness => {
+                 EffectPhase::State
+@@ -189,7 +191,9 @@ impl Region {
+             | Region::State
+             | Region::Edge
+             | Region::Witness => stage == FaultStage::Next,
+-            Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
++            Region::InitJudge(index) | Region::StoredInitJudge(index) => {
++                index.is_some() && stage == FaultStage::Constraint
++            }
+             Region::NextJudge => {
+                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
+             }
+@@ -199,7 +203,8 @@ impl Region {
+     fn reads_state(self) -> bool {
+         match self {
+             Region::InitBody | Region::InitJudge(_) => false,
+-            Region::NextBody
++            Region::StoredInitJudge(_)
++            | Region::NextBody
+             | Region::NextJudge
+             | Region::Invariant
+             | Region::State
+@@ -211,6 +216,7 @@ impl Region {
+     fn judge(self) -> Region {
+         match self {
+             Region::InitBody | Region::InitJudge(_) => Region::InitJudge(None),
++            Region::StoredInitJudge(_) => Region::StoredInitJudge(None),
+             Region::NextBody
+             | Region::NextJudge
+             | Region::Invariant
+@@ -269,6 +275,10 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
+         ));
+     }
+     v.scoped(|v| v.action(&p.init, Region::InitBody))?;
++    if let Ok(initial) = &p.initial {
++        v.scoped(|v| v.action(&initial.walk, Region::InitBody))?;
++        v.scoped(|v| v.judge(&initial.judge, Region::StoredInitJudge(None)))?;
++    }
+     let mut effect_cuts = Vec::with_capacity(p.next.len());
+     for slot in &p.next {
+         v.scoped(|v| v.action(&slot.body, Region::NextBody))?;
+@@ -690,8 +700,11 @@ impl Verifier<'_> {
+                             }
+                             self.defs.insert(*dst, e.clone());
+                         }
+-                        Def::ReadRegister { site, .. } => {
++                        Def::ReadRegister { site, unset, .. } => {
+                             self.effect_site(*site, r)?;
++                            if let Some(unset) = unset {
++                                self.site(*unset, r)?;
++                            }
+                             if *sort != Sort::Int {
+                                 return Err(CoreVerifyError::SortMismatch {
+                                     temp: *dst,
+@@ -1219,11 +1232,24 @@ impl Verifier<'_> {
+     fn judge(&mut self, j: &Judge, r: Region) -> V {
+         match j {
+             Judge::Constraint { index, check } => {
+-                if !matches!(r, Region::InitJudge(previous) if previous.is_none_or(|p| p < *index))
+-                {
+-                    return Err(CoreVerifyError::CheckPlan(*index));
+-                }
+-                self.judge(check, Region::InitJudge(Some(*index)))
++                let inner = match r {
++                    Region::InitJudge(before) if before.is_none_or(|p| p < *index) => {
++                        Region::InitJudge(Some(*index))
++                    }
++                    Region::StoredInitJudge(before) if before.is_none_or(|p| p < *index) => {
++                        Region::StoredInitJudge(Some(*index))
++                    }
++                    Region::InitBody
++                    | Region::InitJudge(_)
++                    | Region::StoredInitJudge(_)
++                    | Region::NextBody
++                    | Region::NextJudge
++                    | Region::Invariant
++                    | Region::State
++                    | Region::Edge
++                    | Region::Witness => return Err(CoreVerifyError::CheckPlan(*index)),
++                };
++                self.judge(check, inner)
+             }
+             Judge::Keep | Judge::Prune => Ok(()),
+             Judge::Raise(site) => self.site(*site, r),
+diff --git a/crates/gen/src/pipeline/core_ir/visit.rs b/crates/gen/src/pipeline/core_ir/visit.rs
+index c53ee5fa2..41ca260a3 100644
+--- a/crates/gen/src/pipeline/core_ir/visit.rs
++++ b/crates/gen/src/pipeline/core_ir/visit.rs
+@@ -138,9 +138,13 @@ pub(crate) trait Visit<'a> {
+                 self.expr(expr);
+             }
+             Stmt::Let {
+-                def: Def::ReadRegister { .. },
++                def: Def::ReadRegister { unset, .. },
+                 ..
+-            } => {}
++            } => {
++                if unset.is_some() {
++                    self.fault();
++                }
++            }
+             Stmt::Check { cond, .. } => {
+                 self.read(cond);
+                 self.fault();
+@@ -254,8 +258,12 @@ pub(crate) trait Visit<'a> {
+         self.block(body);
+     }
+ 
+-    /// Init is evaluated separately, before search workers run.
++    /// Everything a run evaluates
+     fn search(&mut self, p: &'a CoreProgram) {
++        if let Ok(initial) = &p.initial {
++            self.action(&initial.walk);
++            self.judge(&initial.judge);
++        }
+         for slot in &p.next {
+             self.action(&slot.body);
+         }
+diff --git a/crates/gen/src/pipeline/lower.rs b/crates/gen/src/pipeline/lower.rs
+index 75387de3a..b6c24e8e7 100644
+--- a/crates/gen/src/pipeline/lower.rs
++++ b/crates/gen/src/pipeline/lower.rs
+@@ -45,7 +45,9 @@ mod view;
+ mod walk;
+ mod weight;
+ 
+-use entry::{batch_fits, fingerprints, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
++use entry::{
++    batch_fits, fingerprints, initial_fns, invariants_fn, mix, slot_fn, slot_parts, successors_fn,
++};
+ use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
+ use init_views::{
+     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
+@@ -55,6 +57,7 @@ use warpspec_lir::budget::NodeBudget;
+ use warpspec_lir::build::abi::build_outcome;
+ use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
+ use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
++use warpspec_lir::{CheckCoverage, MissingChecks, PrunedCodes};
+ use warpspec_sema::startup::CompilerInput;
+ use warpspec_value::canon::Tree;
+ 
+@@ -370,7 +373,16 @@ fn build_raw(
+     } else {
+         PrunedChecks::Dropped
+     };
+-    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
++    // a probe may leave out an active check, which its module records so that no verdict
++    // reader takes it; the analysis declined a verdict's compile of such a check already
++    let configured = match uncompiled_checks(input) {
++        Ok(()) => ConfiguredChecks::Compiled,
++        Err(d) => match request.purpose() {
++            ModelPurpose::Probe => ConfiguredChecks::LeftOut,
++            ModelPurpose::VerdictReady => return Err(d.into()),
++        },
++    };
++    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned, configured)?;
+     m.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
+         &decoder,
+         m.intern.as_ref(),
+@@ -391,15 +403,6 @@ fn build_raw(
+     {
+         m.meta.dense_key_bits = plan.schema.total_bits.bits();
+     }
+-    // a probe may leave out an active check, which its module records so that no verdict
+-    // reader takes it; the analysis declined a verdict's compile of such a check already
+-    m.meta.dropped_checks = match uncompiled_checks(input) {
+-        Ok(()) => false,
+-        Err(d) => match request.purpose() {
+-            ModelPurpose::Probe => true,
+-            ModelPurpose::VerdictReady => return Err(d.into()),
+-        },
+-    };
+     Ok((verified(m, request.purpose())?, decoder))
+ }
+ 
+@@ -478,6 +481,34 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
+     }
+ }
+ 
++/// Whether every INVARIANT and PROPERTY of the cfg has code
++#[derive(Clone, Copy)]
++enum ConfiguredChecks {
++    Compiled,
++    LeftOut,
++}
++
++/// Which of the checks TLC makes the module lowered from these holds
++fn coverage(pruned: &PrunedChecks, configured: ConfiguredChecks) -> CheckCoverage {
++    let lowered = match pruned {
++        PrunedChecks::None => Some(warpspec_lir::PrunedChecks::NotNeeded),
++        PrunedChecks::Kept { init } => Some(warpspec_lir::PrunedChecks::Lowered(
++            PrunedCodes::canonical(init.iter().map(|p| p.code).collect()),
++        )),
++        PrunedChecks::Dropped => None,
++    };
++    match (configured, lowered) {
++        (ConfiguredChecks::Compiled, Some(pruned)) => CheckCoverage::Complete(pruned),
++        (ConfiguredChecks::Compiled, None) => CheckCoverage::Incomplete(MissingChecks::Pruned),
++        (ConfiguredChecks::LeftOut, Some(pruned)) => {
++            CheckCoverage::Incomplete(MissingChecks::Configured(pruned))
++        }
++        (ConfiguredChecks::LeftOut, None) => {
++            CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned)
++        }
++    }
++}
++
+ fn module(
+     budget: &mut NodeBudget,
+     l: &Lowering<'_>,
+@@ -485,6 +516,7 @@ fn module(
+     init: &init::InitStates,
+     rt: Option<&RuntimePlan>,
+     pruned: &PrunedChecks,
++    configured: ConfiguredChecks,
+ ) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
+     let input = core.layout().input();
+     let layout = core.layout().plan();
+@@ -510,7 +542,8 @@ fn module(
+         input.request.target().is_gpu(),
+     );
+     let decoder = decode::layout(l, &layout.schema, &actions)?;
+-    let pruned_checks = *pruned != PrunedChecks::None;
++    let coverage = coverage(pruned, configured);
++    let pruned_checks = coverage.needs_pruned_checks();
+     let checking = matches!(pruned, PrunedChecks::Kept { .. });
+     let words = layout.schema.state_words;
+     let Ok(slots) = u32::try_from(actions.len()) else {
+@@ -520,7 +553,7 @@ fn module(
+         return l.no("a program with no action");
+     }
+     let masks = u64::from(slots.div_ceil(64));
+-    let mut out = ModuleBuilder::with_budget(*budget);
++    let mut out = ModuleBuilder::with_budget(*budget, coverage);
+     out.set_init(words, init.words.clone(), init.generated)
+         .set_check_deadlock(input.config.check_deadlock)
+         .set_invariants(
+@@ -540,14 +573,12 @@ fn module(
+                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
+             })
+             .collect();
+-        meta.pruned_checks = pruned_checks;
+         if !init.pruned.is_empty() {
+             // the places of the kept states, then of the pruned ones that fail a check
+             let failing: &[FailingInit] = match pruned {
+                 PrunedChecks::Kept { init } => init,
+                 PrunedChecks::None | PrunedChecks::Dropped => &[],
+             };
+-            meta.init_pruned = failing.iter().map(|p| p.code).collect();
+             meta.init_at = init
+                 .at
+                 .iter()
+@@ -575,11 +606,6 @@ fn module(
+             meta.prints = rt.prints;
+             meta.recovery = Some(rt.recovery.clone());
+         }
+-        if checking {
+-            meta.pruned_lowered = true;
+-            meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
+-            meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
+-        }
+     }
+     out.add_abi_model_consts()?;
+     l.declare(&mut out)?;
+@@ -676,6 +702,11 @@ fn module(
+     let sink = checking.then_some(edge_checks);
+     successors_fn(&mut out, l, &actions, words, sink, rt.is_some(), batch)?;
+     fingerprints(&mut out, l, words, layout)?;
++    if let Ok(initial) = &program.initial
++        && !input.request.target().is_gpu()
++    {
++        initial_fns(&mut out, l, initial, words)?;
++    }
+     if let Some(program) = &program.live {
+         let schedule = temporal_plan(input).map(|p| p.schedule);
+         live::build(&mut out, l, program, schedule, words)?;
+diff --git a/crates/gen/src/pipeline/lower/decode.rs b/crates/gen/src/pipeline/lower/decode.rs
+index 6a4016d3e..27315e1c8 100644
+--- a/crates/gen/src/pipeline/lower/decode.rs
++++ b/crates/gen/src/pipeline/lower/decode.rs
+@@ -354,7 +354,7 @@ fn atom_text(v: &CanonValue) -> String {
+ }
+ 
+ /// The decoders of the model's pruned states: `init` gives the values of each pruned initial
+-/// state in `meta.init_pruned`'s order. A model calling the checker's runtime has none, as
++/// state in `PrunedCodes::init`'s order. A model calling the checker's runtime has none, as
+ /// rebuilding its pruned successor would do its effects again
+ pub fn pruned_trace(
+     out: &mut ModuleBuilder,
+diff --git a/crates/gen/src/pipeline/lower/edge.rs b/crates/gen/src/pipeline/lower/edge.rs
+index f73cea248..5807a44a2 100644
+--- a/crates/gen/src/pipeline/lower/edge.rs
++++ b/crates/gen/src/pipeline/lower/edge.rs
+@@ -78,6 +78,14 @@ impl EdgeStates {
+         }
+     }
+ 
++    /// The one state a walk of Init writes, which follows none
++    pub fn initial(next: StagedLocal) -> Self {
++        Self {
++            current: None,
++            next: Some(next),
++        }
++    }
++
+     pub fn set_current(&mut self, current: StagedLocal) {
+         self.current = Some(current);
+     }
+diff --git a/crates/gen/src/pipeline/lower/entry.rs b/crates/gen/src/pipeline/lower/entry.rs
+index 6e7230137..baf7d8e00 100644
+--- a/crates/gen/src/pipeline/lower/entry.rs
++++ b/crates/gen/src/pipeline/lower/entry.rs
+@@ -3,13 +3,15 @@
+ use std::ops::Range;
+ use std::rc::Rc;
+ 
++use warpspec_abi::initial::InitialEnd;
+ use warpspec_lir::build::{
+     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedVal,
+ };
+ use warpspec_lir::ir::{HostFn, Int, Pass, Ty};
++use warpspec_lir::verify::{INITIAL_CONSTRAINT, INITIAL_STATES};
+ 
+-use super::super::core_ir::CoreProgram;
+ use super::super::core_ir::emission::{Batch, ExecutableSlot, Prefix, Storage};
++use super::super::core_ir::{CoreProgram, Initial};
+ use super::super::types::LayoutPlan;
+ use super::stop::{LR, carry};
+ use super::walk::{
+@@ -454,6 +456,32 @@ pub(in crate::pipeline) fn successors_fn(
+     })
+ }
+ 
++/// Init's walk, which hands each state to its sink, and what the CONSTRAINTs say of one
++pub(in crate::pipeline) fn initial_fns(
++    out: &mut ModuleBuilder,
++    l: &Lowering<'_>,
++    initial: &Initial,
++    words: u64,
++) -> LR<()> {
++    let word = Ty::Int(Int::U64);
++    carry(|held| {
++        out.func(INITIAL_STATES, word.clone(), true, |f| {
++            let mut b = f.body();
++            let t = b.let_val("t", StagedVal::fill(StagedVal::u64(0), words))?;
++            held.hold(Ctx::initial(l, t).action(&mut b, &initial.walk))?;
++            b.ret(StagedVal::u64(InitialEnd::Complete.to_code()))
++        })
++    })?;
++    carry(|held| {
++        out.func(INITIAL_CONSTRAINT, word, false, |f| {
++            let s = f.param("s", words_ty(words), Pass::Ref)?;
++            let mut b = f.body();
++            let mut cx = Ctx::new(l, Role::InitialConstraint(None), s, None);
++            held.hold(cx.judge(&mut b, &initial.judge))
++        })
++    })
++}
++
+ /// The two fingerprint mixers the CPU model uses, over the packed state or its VIEW key,
+ /// each of the state's least image where the cfg has a SYMMETRY
+ pub(in crate::pipeline) fn fingerprints(
+diff --git a/crates/gen/src/pipeline/lower/finish.rs b/crates/gen/src/pipeline/lower/finish.rs
+index 165d15218..46a4a9657 100644
+--- a/crates/gen/src/pipeline/lower/finish.rs
++++ b/crates/gen/src/pipeline/lower/finish.rs
+@@ -113,7 +113,8 @@ fn gpu_checks<P: warpspec_lir::Purpose>(
+     let meta = warpspec_lir::ModelMeta::new("model", m, live);
+     if P::VERDICT {
+         warpspec_lir::meta::check_model_checks(&meta).map_err(|refusal| match refusal {
+-            ChecksRefusal::MissingLiveness(_)
++            ChecksRefusal::NoLiveness
++            | ChecksRefusal::UnsupportedLiveness(_)
+             | ChecksRefusal::PrunedLiveness
+             | ChecksRefusal::SymmetryLiveness
+             | ChecksRefusal::ViewLiveness
+diff --git a/crates/gen/src/pipeline/lower/init_views.rs b/crates/gen/src/pipeline/lower/init_views.rs
+index 5031efc10..c70dab812 100644
+--- a/crates/gen/src/pipeline/lower/init_views.rs
++++ b/crates/gen/src/pipeline/lower/init_views.rs
+@@ -4,6 +4,7 @@ use warpspec_lir::budget::NodeBudget;
+ use warpspec_lir::build::{ModuleBuilder, StagedVal};
+ use warpspec_lir::interp::{Interp, Value};
+ use warpspec_lir::ir::{Int, Pass};
++use warpspec_lir::{CheckCoverage, MissingChecks};
+ use warpspec_sema::startup::CompilerInput;
+ 
+ use super::super::control::{ControlledError, Polling};
+@@ -18,6 +19,10 @@ use super::{
+     U32, arena, check_arena_sink, init, intern_spec, live, symmetry, unsupported, words_ty,
+ };
+ 
++/// These modules answer one question at compile time and are never a runner's, so no verdict may
++/// come from them
++const SCRATCH: CheckCoverage = CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned);
++
+ /// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
+ /// schema gives it, or none without a VIEW
+ pub(in crate::pipeline) fn view_key<'m>(
+@@ -73,7 +78,7 @@ pub(in crate::pipeline) fn initial_views(
+     init: &mut init::InitStates,
+     words: u64,
+ ) -> Result<(), ControlledError> {
+-    let mut out = ModuleBuilder::with_budget(*budget);
++    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
+     l.declare(&mut out)?;
+     if let Some(group) = l.symmetry {
+         symmetry::canon(&mut out, l, group, words)?;
+@@ -189,7 +194,7 @@ pub(in crate::pipeline) fn initial_pruned(
+     if program.invariants.iter().any(invariant_needs_runtime) {
+         return Ok(Vec::new());
+     }
+-    let mut out = ModuleBuilder::with_budget(*budget);
++    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
+     l.declare(&mut out)?;
+     invariants_fn(&mut out, l, program, words)?;
+     let properties = program.live.iter().flat_map(|l| l.init_properties());
+diff --git a/crates/gen/src/pipeline/lower/regions.rs b/crates/gen/src/pipeline/lower/regions.rs
+index 491df897d..2a421309b 100644
+--- a/crates/gen/src/pipeline/lower/regions.rs
++++ b/crates/gen/src/pipeline/lower/regions.rs
+@@ -19,7 +19,7 @@ use super::edge::{Side, Sides};
+ use super::parts::{Part, Parts};
+ use super::rep::{Kind, Rep, Universes};
+ use super::stop::{LR, Stop, bug, carry};
+-use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
++use super::walk::{Ctx, Delivery, Ending, Held, HeldValue, Lowering, Role};
+ use crate::pipeline::core_ir::visit::Visit;
+ use crate::pipeline::core_ir::{
+     Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
+@@ -190,7 +190,14 @@ impl<'m> Ctx<'m> {
+ 
+     /// Binds what `s` does by calling its function, or answers that it has none here
+     pub(super) fn shared(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<bool> {
+-        if matches!(self.role, Role::Fingerprint | Role::InitialView) {
++        // a shared statement answers only the kind of its fault, and Init's name its site
++        if matches!(
++            self.role,
++            Role::Fingerprint
++                | Role::InitialView
++                | Role::InitialConstraint(_)
++                | Role::Slot(Delivery::Initial)
++        ) {
+             return Ok(false);
+         }
+         let regions = self.l.regions;
+diff --git a/crates/gen/src/pipeline/lower/runtime.rs b/crates/gen/src/pipeline/lower/runtime.rs
+index 9d0fcf93a..5a257cf48 100644
+--- a/crates/gen/src/pipeline/lower/runtime.rs
++++ b/crates/gen/src/pipeline/lower/runtime.rs
+@@ -53,8 +53,8 @@ pub(in crate::pipeline) fn runtime_plan(
+         StartupRegister::Index(i) => Some(*i),
+         StartupRegister::Named(_) => None,
+     };
+-    // the search starts from the registers startup left; one holding no integer is never
+-    // read as the search runs (the specializer declines that read), so it is left out
++    // the search starts from the registers startup left; one holding no integer is left out,
++    // and a read of it stops the run until the run sets it
+     let mut start: Vec<(InitEffect, StartEffect)> = input
+         .startup
+         .registers
+diff --git a/crates/gen/src/pipeline/lower/walk.rs b/crates/gen/src/pipeline/lower/walk.rs
+index 013522a84..1a90e585d 100644
+--- a/crates/gen/src/pipeline/lower/walk.rs
++++ b/crates/gen/src/pipeline/lower/walk.rs
+@@ -314,6 +314,11 @@ impl<'m> Ctx<'m> {
+         Self::new(l, Role::Slot(delivery), s, Some(t))
+     }
+ 
++    /// The walk of Init, which writes each state it generates in `t`
++    pub(super) fn initial(l: &'m Lowering<'m>, t: StagedLocal) -> Self {
++        Self::over(l, Role::Slot(Delivery::Initial), EdgeStates::initial(t))
++    }
++
+     fn delivery(&self) -> LR<(&Delivery, &StagedLocal)> {
+         let (Role::Slot(delivery), Some(t)) = (&self.role, self.states.at(Side::Next)) else {
+             return bug("a successor outside a slot walk");
+@@ -433,7 +438,9 @@ impl<'m> Ctx<'m> {
+         let rep = Rep::of(sort, self.u())?;
+         let v = match def {
+             Def::Expr(e) => self.expr(b, dst, e, &rep)?,
+-            Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
++            Def::ReadRegister { key, site, unset } => {
++                self.read_register(b, key, site, *unset, &rep)?
++            }
+         };
+         let local = b.let_val(&format!("v{}", dst.0), v)?;
+         if let Def::Expr(CoreExpr::Set(set)) = def
+diff --git a/crates/gen/src/pipeline/lower/walk/action.rs b/crates/gen/src/pipeline/lower/walk/action.rs
+index 9d390448f..a1f8a5fd4 100644
+--- a/crates/gen/src/pipeline/lower/walk/action.rs
++++ b/crates/gen/src/pipeline/lower/walk/action.rs
+@@ -3,6 +3,7 @@
+ use std::cell::Cell;
+ use std::rc::Rc;
+ 
++use warpspec_abi::initial::{InitialEnd, InitialJudgment};
+ use warpspec_abi::{BuildOutcome, FaultCause, FaultKind, FaultStage};
+ use warpspec_lir::build::abi::saturating_add_u32;
+ use warpspec_lir::build::{
+@@ -31,6 +32,8 @@ pub(in crate::pipeline::lower) enum Delivery {
+     Search(Rc<SinkWalk>),
+     Measure(Rc<Meter>),
+     Build(Rc<Cursor>),
++    /// Init's walk, which hands each state to its sink before any check on it
++    Initial,
+ }
+ 
+ impl Delivery {
+@@ -39,6 +42,7 @@ impl Delivery {
+             Self::Measure(meter) => Some(meter),
+             Self::Search(sink) => sink.meter.as_ref(),
+             Self::Build(cursor) => cursor.meter.as_ref(),
++            Self::Initial => None,
+         }
+     }
+ }
+@@ -54,6 +58,8 @@ pub enum Role {
+     LiveAtom(Rc<Cell<bool>>),
+     /// The projection check on a kept initial state, before the runner owns an arena
+     InitialView,
++    /// The CONSTRAINTs on an initial state, in the one of this index
++    InitialConstraint(Option<u32>),
+     /// The check `code` stands for, an invariant or a PROPERTY of a pruned state: an error
+     /// answers the code flagged with what kind it is
+     Check(u32),
+@@ -239,8 +245,12 @@ impl<'m> Ctx<'m> {
+                 Delivery::Search(_) => self.count_generated(b),
+                 Delivery::Build(_) => self.emit_charged(b, BuildOutcome::Intermediate),
+                 Delivery::Measure(_) => Ok(()),
++                Delivery::Initial => bug("an intermediate state in Init"),
+             },
+-            Action::Generate(Generated::Incomplete { .. }) => {
++            Action::Generate(Generated::Incomplete { site, .. }) => {
++                if let Delivery::Initial = self.delivery()?.0 {
++                    return self.fail(b, Some(*site));
++                }
+                 // An incomplete successor counts as generated. Its site tells the host
+                 // that this encoding fault is TLC's unassigned-variable error.
+                 self.count_generated(b)?;
+@@ -404,11 +414,27 @@ impl<'m> Ctx<'m> {
+     }
+ 
+     /// The constraints on a generated successor
+-    pub(super) fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
++    pub(in crate::pipeline::lower) fn judge(
++        &mut self,
++        b: &mut BlockBuilder<'_, '_>,
++        j: &Judge,
++    ) -> LR<()> {
+         match j {
+-            Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
+-            Judge::Keep => self.emission(b, BuildOutcome::Built),
+-            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
++            Judge::Constraint { index, check } => {
++                let Role::InitialConstraint(_) = &self.role else {
++                    return bug("initial constraint in a successor walk");
++                };
++                let Some(index) = (u32::try_from(*index).ok())
++                    .filter(|i| *i < warpspec_abi::initial::MAX_INITIAL_CONSTRAINTS)
++                else {
++                    return self.l.no("more constraints than a judgment names");
++                };
++                let mut cx = self.clone();
++                cx.role = Role::InitialConstraint(Some(index));
++                cx.judge(b, check)
++            }
++            Judge::Keep => self.judged(b, BuildOutcome::Built),
++            Judge::Prune => self.judged(b, BuildOutcome::Constrained),
+             Judge::Raise(site) => self.fail(b, Some(*site)),
+             Judge::Do(stmts, rest) => {
+                 self.stmts(b, stmts)?;
+@@ -422,6 +448,19 @@ impl<'m> Ctx<'m> {
+         }
+     }
+ 
++    /// What the constraints, all of them read, say of the state: an initial one's are all its
++    /// function answers, and a successor is emitted
++    fn judged(&self, b: &mut BlockBuilder<'_, '_>, outcome: BuildOutcome) -> LR<()> {
++        if let Role::InitialConstraint(_) = &self.role {
++            let judgment = match outcome {
++                BuildOutcome::Built => InitialJudgment::Keep,
++                _ => InitialJudgment::Prune,
++            };
++            return Ok(b.ret(u64v(judgment.to_code()))?);
++        }
++        self.emission(b, outcome)
++    }
++
+     pub(in crate::pipeline::lower) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+         if let Delivery::Measure(meter) = self.delivery()?.0 {
+             return Ok(b.ret(meter.measured(Measurement::Full))?);
+@@ -478,6 +517,12 @@ impl<'m> Ctx<'m> {
+         let (delivery, t) = self.delivery()?;
+         match delivery {
+             Delivery::Measure(_) => Ok(()),
++            Delivery::Initial if keyed => {
++                let stop = b.sink_initial(t.get())?;
++                let stopped = u64v(InitialEnd::Stopped.to_code());
++                Ok(b.if_then(stop, |b| b.ret(stopped))?)
++            }
++            Delivery::Initial => bug("Init's walk judges no state"),
+             Delivery::Search(sink) => {
+                 if keyed {
+                     self.view_checks(b)?;
+diff --git a/crates/gen/src/pipeline/lower/walk/effect.rs b/crates/gen/src/pipeline/lower/walk/effect.rs
+index d553f3dfd..3c7da9e7d 100644
+--- a/crates/gen/src/pipeline/lower/walk/effect.rs
++++ b/crates/gen/src/pipeline/lower/walk/effect.rs
+@@ -20,7 +20,7 @@ use warpspec_value::canon::{Reader, to_tlc_string};
+ use warpspec_value::{is_name, str_lit};
+ 
+ use super::{Ctx, Delivery, Lowering, Role, u64v};
+-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite};
++use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, FaultSiteId};
+ use crate::pipeline::lower::mask::{self, Bits};
+ use crate::pipeline::lower::rep::Rep;
+ use crate::pipeline::lower::stop::{LR, bug, carry};
+@@ -79,8 +79,8 @@ impl Lowering<'_> {
+ 
+ impl Ctx<'_> {
+     /// The number the runtime knows the print, register write or register read at `site` by: its
+-    /// own where a slot walk does it, and 0 in an invariant, which the runtime does each time the
+-    /// search checks it
++    /// own where a slot walk does it, and 0 in an invariant, in Init and in a CONSTRAINT on an
++    /// initial state, which the runtime does each time it is evaluated
+     fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
+         let in_slot = matches!(
+             self.role,
+@@ -89,6 +89,12 @@ impl Ctx<'_> {
+         match (site.phase, site.number) {
+             (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
+             (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => Ok(u64v(0)),
++            (EffectPhase::Init, None) if matches!(self.role, Role::Slot(Delivery::Initial)) => {
++                Ok(u64v(0))
++            }
++            (EffectPhase::InitCheck, None) if matches!(self.role, Role::InitialConstraint(_)) => {
++                Ok(u64v(0))
++            }
+             (EffectPhase::Successor, None) => self.l.no_effect(
+                 "a print or register access inside a loop over a set known only at run time",
+             ),
+@@ -126,13 +132,13 @@ impl Ctx<'_> {
+         }
+     }
+ 
+-    /// An invariant can run before Init's first write. Test presence at the read itself
+-    /// so a short-circuited branch never faults
++    /// Tests presence at the read itself, so a short-circuited branch never faults
+     pub(super) fn read_register(
+         &self,
+         b: &mut BlockBuilder<'_, '_>,
+         key: &StartupRegister,
+         site: &EffectSite,
++        unset: Option<FaultSiteId>,
+         rep: &Rep,
+     ) -> LR<StagedVal> {
+         if *rep != Rep::Int {
+@@ -142,13 +148,9 @@ impl Ctx<'_> {
+         }
+         let fx = self.effect_number(site)?;
+         let i = self.l.register(key)?;
+-        if let Role::Check(code) = self.role {
++        if unset.is_some() {
+             let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;
+-            b.guard(set, |b| {
+-                b.ret(StagedVal::u32(
+-                    warpspec_abi::FaultCause::EvalError.check_code(code),
+-                ))
+-            })?;
++            self.guard_fail(b, set, unset)?;
+         }
+         Ok(StagedVal::host(
+             HostFn::RegGet,
+diff --git a/crates/gen/src/pipeline/lower/walk/fail.rs b/crates/gen/src/pipeline/lower/walk/fail.rs
+index 5b517b6b3..4470e7535 100644
+--- a/crates/gen/src/pipeline/lower/walk/fail.rs
++++ b/crates/gen/src/pipeline/lower/walk/fail.rs
+@@ -1,5 +1,6 @@
+ //! Where a run stops: each check, the site it reports and the code it returns
+ 
++use warpspec_abi::initial::{InitialEnd, InitialFault, InitialJudgment};
+ use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+ use warpspec_lir::build::{
+     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
+@@ -131,7 +132,28 @@ impl<'m> Ctx<'m> {
+             },
+             None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+         };
+-        self.fail_kind(b, kind)
++        match self.initial_fault(kind, site)? {
++            Some(code) => Ok(b.ret(u64v(code))?),
++            None => self.fail_kind(b, kind),
++        }
++    }
++
++    /// The word Init's walk or a CONSTRAINT on an initial state answers for a fault, none in
++    /// any other function
++    fn initial_fault(&self, kind: FaultKind, site: Option<FaultSiteId>) -> LR<Option<u64>> {
++        let fault = InitialFault {
++            kind,
++            site: site.map(|s| s.0),
++        };
++        Ok(match &self.role {
++            Role::Slot(Delivery::Initial) => Some(InitialEnd::Fault(fault).to_code()),
++            Role::InitialConstraint(Some(index)) => {
++                let index = *index;
++                Some(InitialJudgment::Fault { index, fault }.to_code())
++            }
++            Role::InitialConstraint(None) => return bug("a fault outside every constraint"),
++            _ => None,
++        })
+     }
+ 
+     /// Stops the walk with `kind`
+@@ -150,10 +172,15 @@ impl<'m> Ctx<'m> {
+     }
+ 
+     pub(super) fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
++        if let Some(code) = self.initial_fault(kind, None)? {
++            return Ok(b.ret(u64v(code))?);
++        }
+         match &self.role {
++            Role::InitialConstraint(_) => bug("a fault no constraint answers"),
+             Role::Slot(_) => {
+                 let (delivery, t) = self.delivery()?;
+                 match delivery {
++                    Delivery::Initial => bug("a fault Init's walk does not answer"),
+                     // Leave faults to the real walk, in order with earlier candidates.
+                     Delivery::Measure(meter) => Ok(b.ret(meter.measured(Measurement::End))?),
+                     Delivery::Search(sink) => {
+diff --git a/crates/gen/src/pipeline/lower/walk/varying.rs b/crates/gen/src/pipeline/lower/walk/varying.rs
+index 07eaa341a..b74621a5c 100644
+--- a/crates/gen/src/pipeline/lower/walk/varying.rs
++++ b/crates/gen/src/pipeline/lower/walk/varying.rs
+@@ -43,6 +43,7 @@ impl Ctx<'_> {
+             Role::Slot(_)
+             | Role::Fault
+             | Role::LiveAtom(_)
++            | Role::InitialConstraint(_)
+             | Role::Check(_)
+             | Role::Atom(_)
+             | Role::Fingerprint
+diff --git a/crates/gen/src/pipeline/lower/weight.rs b/crates/gen/src/pipeline/lower/weight.rs
+index 5a513d9dd..b0f9ffc2e 100644
+--- a/crates/gen/src/pipeline/lower/weight.rs
++++ b/crates/gen/src/pipeline/lower/weight.rs
+@@ -254,7 +254,7 @@ mod tests {
+         use warpspec_lir::ir::{Int, LocalDecl, Pass, Ty};
+ 
+         let scalar = Ty::Int(Int::U64);
+-        let mut builder = ModuleBuilder::new();
++        let mut builder = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
+         builder
+             .func("select", scalar.clone(), false, |f| {
+                 let index = f.param("index", scalar.clone(), Pass::Value)?;
+diff --git a/crates/gen/src/pipeline/specialize.rs b/crates/gen/src/pipeline/specialize.rs
+index 4f83d56a3..5daa259c1 100644
+--- a/crates/gen/src/pipeline/specialize.rs
++++ b/crates/gen/src/pipeline/specialize.rs
+@@ -363,8 +363,8 @@ pub(crate) struct Spec<'a> {
+     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
+     /// Init and its constraints, where registers are read at run time
+     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
+-    /// The registers that hold an integer once Init is done, which Next may read at run time:
+-    /// Next writes only integers, so a read of one of these is an integer
++    /// The registers that hold an integer wherever the walk reads them: a run sets only
++    /// integers. A read of another one tests first whether the run has set it
+     int_registers: BTreeSet<StartupRegister>,
+     /// Whether Init read a register, which a run replaying Init would have to read from the
+     /// registers startup left
+diff --git a/crates/gen/src/pipeline/specialize/action.rs b/crates/gen/src/pipeline/specialize/action.rs
+index 1a3d1a7b2..fe220f206 100644
+--- a/crates/gen/src/pipeline/specialize/action.rs
++++ b/crates/gen/src/pipeline/specialize/action.rs
+@@ -36,14 +36,14 @@ use warpspec_sema::startup::CompilerInput;
+ use warpspec_value::canon::CanonValue;
+ 
+ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
+-use super::sets::Stream;
++use super::sets::{Stream, Tests};
+ use super::value::{Demand, static_domains};
+ use super::{
+     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
+     WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
+ };
+ use crate::pipeline::core_ir::{
+-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
++    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, EffectPhase, FoldSource,
+     Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
+ };
+ use crate::pipeline::types::TrapReason;
+@@ -55,7 +55,7 @@ const LOOPED: usize = 256;
+ type A = R<Action>;
+ 
+ /// One alternative, none, or a choice between several in order
+-fn choose(mut alts: Vec<Action>) -> Action {
++pub(super) fn choose(mut alts: Vec<Action>) -> Action {
+     match alts.len() {
+         0 => Action::Disabled,
+         1 => alts.pop().expect("one alternative"),
+@@ -63,6 +63,17 @@ fn choose(mut alts: Vec<Action>) -> Action {
+     }
+ }
+ 
++/// Whether every run of `a` ends in an error, so nothing after it runs
++fn raises(a: &Action) -> bool {
++    match a {
++        Action::Raise(_) => true,
++        Action::Do(_, next) => raises(next),
++        Action::If { then, els, .. } => raises(then) && raises(els),
++        Action::Choose(alts) => alts.last().is_some_and(raises),
++        Action::Disabled | Action::Found | Action::Generate(_) | Action::ForEach { .. } => false,
++    }
++}
++
+ /// A replay must have a finite, statically bounded number of intermediate
+ /// paths. Count alternatives even when they yield the same assignment.
+ fn intermediate_bound(action: &Action) -> Option<usize> {
+@@ -935,7 +946,7 @@ impl<'a> Spec<'a> {
+     fn assign_in(
+         &mut self,
+         v: VarId,
+-        s: Stream,
++        s: Stream<'a>,
+         binding: &Binding<'a>,
+         k: Rc<Cont<'a>>,
+         st: St<'a>,
+@@ -947,6 +958,9 @@ impl<'a> Spec<'a> {
+                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
+                 Ok(choose(vec![a, b]))
+             }
++            Stream::Static(ms) if self.runs_init(&st) => {
++                self.each_listed(&ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()))
++            }
+             Stream::Static(ms) => {
+                 if st.mode == Mode::Init
+                     && matches!(binding, Binding::Stored)
+@@ -990,6 +1004,120 @@ impl<'a> Spec<'a> {
+                     body: Box::new(body),
+                 })
+             }
++            Stream::Tested(base, test) => {
++                let tests = Tests {
++                    test: &test,
++                    then: None,
++                };
++                self.assign_kept(v, *base, &tests, binding, k, st)
++            }
++            Stream::Walked(set) => self.each(&set, None, &|s, x| {
++                s.assign(v, x, binding, k.clone(), st.clone())
++            }),
++        }
++    }
++
++    /// `x' \in S` for the members of a lazy S that pass `tests`. Each member's path runs them
++    /// in turn, so the paths before it have run by then, and none follows one that fails
++    fn assign_kept(
++        &mut self,
++        v: VarId,
++        s: Stream<'a>,
++        tests: &Tests<'_, 'a>,
++        binding: &Binding<'a>,
++        k: Rc<Cont<'a>>,
++        st: St<'a>,
++    ) -> A {
++        match s {
++            Stream::Tested(base, test) => {
++                let tests = Tests {
++                    test: &test,
++                    then: Some(tests),
++                };
++                self.assign_kept(v, *base, &tests, binding, k, st)
++            }
++            Stream::Concat(parts) => {
++                let mut alts = Vec::new();
++                for part in *parts {
++                    let a = self.region(|s| {
++                        s.assign_kept(v, part, tests, binding, k.clone(), st.clone())
++                    })?;
++                    let last = raises(&a);
++                    alts.push(a);
++                    if last {
++                        break;
++                    }
++                }
++                Ok(choose(alts))
++            }
++            Stream::Static(ms) if self.runs_init(&st) && ms.len() > self.unroll => self
++                .each_listed(&ms, &|s, x| {
++                    s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
++                }),
++            Stream::Walked(set) => self.each(&set, None, &|s, x| {
++                s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
++            }),
++            Stream::Static(ms) => {
++                let mut alts = Vec::new();
++                for m in ms {
++                    let a = self.region(|s| {
++                        let x = CoreVal::Static(m);
++                        s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
++                    })?;
++                    if matches!(a, Action::Disabled) {
++                        continue;
++                    }
++                    let last = raises(&a);
++                    alts.push(a);
++                    if last {
++                        break;
++                    }
++                    if alts.len() > MAX_UNROLL {
++                        return too_large("an assignment's members", Some(alts.len()), None);
++                    }
++                }
++                Ok(choose(alts))
++            }
++            Stream::Dynamic(set) => {
++                let (bound, x) = self.bound(Domain::Set(set));
++                let body = self.looped(|s| {
++                    s.region(|s| s.assign_passing(v, x, Some(tests), binding, k, st))
++                })?;
++                Ok(Action::ForEach {
++                    plan: LoopPlan::Enumerate(IterPlan {
++                        bounds: vec![bound],
++                    }),
++                    body: Box::new(body),
++                })
++            }
++        }
++    }
++
++    /// Gives `v` the value `x` where `x` passes `tests`
++    fn assign_passing(
++        &mut self,
++        v: VarId,
++        x: CoreVal,
++        tests: Option<&Tests<'_, 'a>>,
++        binding: &Binding<'a>,
++        k: Rc<Cont<'a>>,
++        st: St<'a>,
++    ) -> A {
++        let Some(Tests { test, then }) = tests else {
++            return self.assign(v, x, binding, k, st);
++        };
++        let kept = self.keeps(x.clone(), test, &st)?;
++        match static_bool(&kept) {
++            Some(true) => self.assign_passing(v, x, *then, binding, k, st),
++            Some(false) => Ok(Action::Disabled),
++            None => {
++                let passes = self.branch(|s| s.assign_passing(v, x, *then, binding, k, st))?;
++                Ok(Action::If {
++                    cond: kept,
++                    then: Box::new(passes),
++                    els: Box::new(Action::Disabled),
++                })
++            }
+         }
+     }
+ 
+@@ -1046,12 +1174,28 @@ impl<'a> Spec<'a> {
+         let id = Some(e.id());
+         let domains = if st.mode.action() {
+             self.bind_domains(binds, env, &st, id)?
++        } else if self.runs_init(&st) {
++            match self.attempt(|s| s.bind_domains(binds, env, &st, id)) {
++                Err(Halt::Decline(whole)) => {
++                    let walked = self.attempt(|s| {
++                        s.each_context(binds, env, &st, id, &|s, members| {
++                            let benv = s.bind_members(binds, members, env, id)?;
++                            s.act(body, &benv, k.clone(), st.clone())
++                        })
++                    });
++                    return match walked {
++                        Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
++                        walked => walked,
++                    };
++                }
++                domains => domains?,
++            }
+         } else {
+             // Init runs over listed members alone
+-            let sets = self.bind_sets(binds, env, &st, id)?;
++            let sets = self.listed_sets(binds, env, &st, id)?;
+             sets.into_iter().map(Domain::Set).collect()
+         };
+-        let statics = if st.mode.action() {
++        let statics = if self.loops_over_sets(&st) {
+             self.unrolled(&domains)
+         } else {
+             static_domains(&domains)
+@@ -1111,11 +1255,11 @@ impl<'a> Spec<'a> {
+         e: &'a Expr,
+     ) -> A {
+         let id = Some(e.id());
+-        let domains = if st.mode.action() {
++        let domains = if self.loops_over_sets(&st) {
+             self.bind_domains(binds, env, &st, id)?
+         } else {
+             // Init runs over listed members alone
+-            (self.bind_sets(binds, env, &st, id)?.into_iter())
++            (self.listed_sets(binds, env, &st, id)?.into_iter())
+                 .map(Domain::Set)
+                 .collect()
+         };
+@@ -1199,7 +1343,7 @@ impl<'a> Spec<'a> {
+         st: St<'a>,
+         id: Option<ExprId>,
+     ) -> A {
+-        if !st.mode.action() {
++        if !self.loops_over_sets(&st) {
+             return unsupported("a universal action over a set known only at run time in Init");
+         }
+         let (domains, reversed) = match domains {
+@@ -1426,6 +1570,7 @@ impl<'a> Spec<'a> {
+                 site,
+             }));
+         }
++        let judged = !self.runs_init(&st);
+         let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
+         self.open();
+         // a register holds the value as the variable's stored form does
+@@ -1440,11 +1585,12 @@ impl<'a> Spec<'a> {
+             .collect();
+         let stmts = self.close();
+         let checks = &self.input.checks;
+-        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = checks
+-            .constraints
+-            .iter()
+-            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
+-            .collect();
++        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = if judged {
++            self.constraints()
++        } else {
++            // the walk hands over each state as Init reaches it, and the run judges it then
++            Vec::new()
++        };
+         let phase = match st.mode {
+             Mode::Init => EffectPhase::InitCheck,
+             Mode::Next
+@@ -1479,7 +1625,11 @@ impl<'a> Spec<'a> {
+ 
+     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
+     /// later one evaluated
+-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
++    pub(super) fn judge(
++        &mut self,
++        cs: &[(&'a Expr, FaultStage, Mode)],
++        state: &[CoreVal],
++    ) -> R<Judge> {
+         let Some(((c, stage, mode), rest)) = cs.split_first() else {
+             return Ok(Judge::Keep);
+         };
+@@ -1543,7 +1693,14 @@ fn stmts_may_raise(stmts: &[Stmt]) -> bool {
+         Stmt::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
+         Stmt::Fold { body, .. } => block_may_raise(body),
+         Stmt::Witness { .. } => true,
+-        Stmt::Let { .. } | Stmt::Effect { .. } => false,
++        Stmt::Let {
++            def: Def::ReadRegister { unset, .. },
++            ..
++        } => unset.is_some(),
++        Stmt::Let {
++            def: Def::Expr(_), ..
++        }
++        | Stmt::Effect { .. } => false,
+     })
+ }
+ 
+diff --git a/crates/gen/src/pipeline/specialize/builtin/effects.rs b/crates/gen/src/pipeline/specialize/builtin/effects.rs
+index f678d6dad..4fcf937a0 100644
+--- a/crates/gen/src/pipeline/specialize/builtin/effects.rs
++++ b/crates/gen/src/pipeline/specialize/builtin/effects.rs
+@@ -113,7 +113,8 @@ impl<'a> Spec<'a> {
+ 
+     /// Declines an effect where the runtime cannot run it as TLC does: in an atom the search
+     /// evaluates as often as it likes, inside a run-time loop of Init or Next, whose effects the
+-    /// runtime does not number, or in an entry of a function TLC may leave unbuilt
++    /// runtime does not number, or in an entry of a function TLC may leave unbuilt. A run's own
++    /// walk of Init does each effect as it reaches it, in a loop or not
+     fn effect_gate(&self, mode: Mode) -> R<()> {
+         let why = match self.phase {
+             _ if self.raising == Raising::Entry => {
+@@ -134,9 +135,10 @@ impl<'a> Spec<'a> {
+             {
+                 "an effect in the VIEW, a PROPERTY or an ENABLED"
+             }
+-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
+-                if self.loops > 0 =>
+-            {
++            EffectPhase::Successor if self.loops > 0 => {
++                "an effect inside a loop over a set known only at run time"
++            }
++            EffectPhase::Init | EffectPhase::InitCheck if self.loops > 0 && self.regs.is_some() => {
+                 "an effect inside a loop over a set known only at run time"
+             }
+             EffectPhase::Init
+@@ -217,68 +219,31 @@ impl<'a> Spec<'a> {
+                 ),
+             };
+         }
+-        // a register Init leaves unset or holding no integer is declined rather than read: TLC
+-        // would raise on the first or give a value whose sort the walk cannot know. When no
+-        // reachable expression writes any register and startup left it unset, TLC always raises
+-        // EvalError if the read is reached
+-        if !self.int_registers.contains(&reg) {
+-            if !self.facts.effects.reached().writes_registers
+-                && !self
+-                    .input
+-                    .startup
+-                    .registers
+-                    .iter()
+-                    .any(|(key, _)| key == &reg)
+-            {
+-                return self.fail(
+-                    FaultCause::EvalError,
+-                    format!("TLCGet({reg:?}) is not set"),
+-                    id,
+-                );
+-            }
+-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
+-                op: None,
+-                why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
+-            }));
++        let startup = (self.input.startup.registers.iter()).find(|(key, _)| key == &reg);
++        if startup.is_none() && !self.facts.effects.reached().writes_registers {
++            return self.fail(
++                FaultCause::EvalError,
++                format!("TLCGet({reg:?}) is not set"),
++                id,
++            );
+         }
+-        if self.effects == EffectGrant::Denied {
+-            let why = match self.input.request.target().is_gpu() {
+-                true => "a GPU target performs no print, register or random effect",
+-                false => "the compilation is granted no effects",
+-            };
+-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
+-                op: None,
+-                why: why.into(),
+-            }));
++        self.require_effects()?;
++        // a check of a state reads the registers afresh each time, as TLC does
++        if self.phase != EffectPhase::State {
++            self.effect_gate(mode)?;
+         }
+-        self.read_gate(&reg, mode)?;
++        // every value the run sets is an integer, as tlc_set declines any other
++        let unset = if self.int_registers.contains(&reg) {
++            None
++        } else if startup.is_some() {
++            let label = format!("TLCGet({reg:?}) of the value startup left, no integer");
++            Some(self.trap(TrapReason::Unsupported, label, id))
++        } else {
++            let label = format!("TLCGet({reg:?}) is not set");
++            Some(self.site(FaultCause::EvalError, label, id))
++        };
+         let site = self.b.effect_site(self.phase, self.loops > 0);
+-        Ok(self.b.read_register(reg, site))
+-    }
+-
+-    /// Declines a register read where the runtime cannot read as TLC does: inside a loop of
+-    /// Init or Next over a set known only at run time, whose reads the runtime does not
+-    /// number. A check of a state reads the registers afresh each time, as TLC does, so its
+-    /// read needs no number; the lowering declines one in the VIEW
+-    fn read_gate(&self, reg: &StartupRegister, mode: Mode) -> R<()> {
+-        match self.phase {
+-            EffectPhase::State => {
+-                // startup can leave a value which the integer runtime cannot represent, even
+-                // when Init overwrites it before Next. A missing register is guarded in LIR
+-                if self.input.startup.registers.iter().any(|(key, value)| {
+-                    key == reg && !matches!(value, Ok(v) if matches!(v.node(), warpspec_value::canon::Node::Int(_)))
+-                }) {
+-                    return Err(Halt::from(DeclineReason::UnsupportedEffect {
+-                        op: None,
+-                        why: format!("an invariant reads register {reg:?}, which holds a non-integer at startup"),
+-                    }));
+-                }
+-                Ok(())
+-            }
+-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
+-                self.effect_gate(mode)
+-            }
+-        }
++        Ok(self.b.read_register(reg, site, unset))
+     }
+ 
+     pub(super) fn tlc_set(
+@@ -312,7 +277,7 @@ impl<'a> Spec<'a> {
+             (None, _) if sorts::of(&value) != Sort::Int => {
+                 return Err(Halt::from(DeclineReason::UnsupportedEffect {
+                     op: None,
+-                    why: "TLCSet in Next of a value that is no integer".into(),
++                    why: "TLCSet of a value that is no integer as the run reaches it".into(),
+                 }));
+             }
+             (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, st.mode)?,
+diff --git a/crates/gen/src/pipeline/specialize/expansion.rs b/crates/gen/src/pipeline/specialize/expansion.rs
+index ccc1f3c5a..338a66aec 100644
+--- a/crates/gen/src/pipeline/specialize/expansion.rs
++++ b/crates/gen/src/pipeline/specialize/expansion.rs
+@@ -200,6 +200,19 @@ fn specialize_search<'i, 's>(
+     };
+     s.fold_spent = 0;
+     let live = s.live(search)?;
++    s.fold_spent = 0;
++    let initial = s.initial(search.init)?;
++    if std::env::var_os("INIT_READERS").is_some()
++        && let Ok(walk) = &initial
++    {
++        let vars: Vec<_> = (0..vars)
++            .map(warpspec_sema::hir::VarId::from_index)
++            .collect();
++        let listed = super::super::core_ir::agreed(&init, &vars, s.control)?;
++        let fails = super::super::core_ir::init_only_fails(&init, s.control)?;
++        let same = listed == walk.agreed(&vars);
++        println!("READERS\tagreed {same}\tfails {fails} {:?}", walk.opening());
++    }
+     let init_reads = s.init_reads;
+     let budget = s.budget;
+     let unrolled = s.unrolled;
+@@ -207,6 +220,7 @@ fn specialize_search<'i, 's>(
+     let program = builder.finish(CoreParts {
+         vars,
+         init,
++        initial,
+         next,
+         invariants,
+         view,
+diff --git a/crates/gen/src/pipeline/specialize/outcome.rs b/crates/gen/src/pipeline/specialize/outcome.rs
+index a37fae96d..d102ee268 100644
+--- a/crates/gen/src/pipeline/specialize/outcome.rs
++++ b/crates/gen/src/pipeline/specialize/outcome.rs
+@@ -8,6 +8,7 @@ use super::super::admission::Decline;
+ use super::super::control;
+ use super::super::control::ControlledError;
+ use super::super::core_ir::{Action, Block, End, Judge, Stmt};
++use super::super::types::LowerError;
+ use super::super::types::{CoreVal, DeclineReason, FaultSiteId};
+ use super::R;
+ 
+@@ -137,6 +138,14 @@ pub(super) fn refused(h: Halt) -> ControlledError {
+     }
+ }
+ 
++/// Why a walk the program can do without was declined, or the defect or halt that stopped it
++pub(super) fn declined(h: Halt) -> Result<DeclineReason, ControlledError> {
++    match refused(h) {
++        ControlledError::Lower(LowerError::Declined(why)) => Ok(why),
++        e => Err(e),
++    }
++}
++
+ /// A canonical-value decline as the compiler's: TLC's answer depends on how its heap holds the
+ /// value, so the check runs in the interpreter
+ pub(super) fn decline(d: ValueDecline, expr: Option<ExprId>) -> DeclineReason {
+diff --git a/crates/gen/src/pipeline/specialize/roots.rs b/crates/gen/src/pipeline/specialize/roots.rs
+index 354b2b7d0..ae2c6127d 100644
+--- a/crates/gen/src/pipeline/specialize/roots.rs
++++ b/crates/gen/src/pipeline/specialize/roots.rs
+@@ -1,23 +1,24 @@
+ //! The expressions a check walks: Init, Next, the invariants, the properties and the VIEW
+ 
+-use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
+ 
+ use env::Env;
+-use warpspec_sema::hir::Expr;
+-use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
++use warpspec_abi::FaultStage;
++use warpspec_sema::hir::{Expr, VarId};
++use warpspec_sema::startup::{ActiveCheck, StartupRegister, TemporalAtom, TemporalTest};
+ use warpspec_value::canon::Node;
+ 
+ use super::super::analysis;
+ use super::super::analysis::{Scoped, SearchPlan};
+ use super::super::control::ControlledError;
+ use super::super::core_ir::{
+-    Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
+-    StateValue, StepAtom, action_raises,
++    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Initial, Invariant,
++    LiveProgram, Slot, StateAtom, StateValue, StepAtom, action_raises, registers_set,
+ };
+ use super::super::types::{CoreVal, DeclineReason};
+-use super::outcome::{Fails, refused, unsupported};
++use super::outcome::{Fails, declined, judge_prefix, refused, unsupported};
+ use super::sites::Raising;
+-use super::{Mode, R, Spec, St, env, static_bool};
++use super::{MAX_UNROLL, Mode, NodeBudget, R, RegisterValue, Spec, St, env, static_bool};
+ 
+ /// One conjunct of a fully bound initial predicate. A short circuit can read
+ /// different subsets of the slots. Index each result by exactly the inputs
+@@ -75,6 +76,21 @@ impl<'a> InitTest<'a> {
+     }
+ }
+ 
++/// How many members of a known set the walk of Init writes out one by one. It runs once, so a
++/// small program comes first, then a loop over every set, then a region for each member where
++/// only that lets the walk be written
++const INIT_UNROLLS: [usize; 3] = [16, 1, MAX_UNROLL];
++
++/// The registers that hold an integer
++fn integers<'r>(
++    registers: impl IntoIterator<Item = (&'r StartupRegister, &'r RegisterValue)>,
++) -> BTreeSet<StartupRegister> {
++    (registers.into_iter())
++        .filter(|(_, v)| matches!(v, Ok(c) if matches!(c.node(), Node::Int(_))))
++        .map(|(key, _)| key.clone())
++        .collect()
++}
++
+ impl<'a> Spec<'a> {
+     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
+         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
+@@ -85,14 +101,101 @@ impl<'a> Spec<'a> {
+         };
+         let r = self.action_root(init, &None, st).map_err(refused);
+         let left = self.regs.take().unwrap_or_default();
+-        self.int_registers = left
+-            .into_iter()
+-            .filter(|(_, v)| matches!(v, Ok(c) if matches!(c.node(), Node::Int(_))))
+-            .map(|(k, _)| k)
+-            .collect();
++        self.int_registers = integers(&left);
+         r
+     }
+ 
++    /// Init as a run walks it: bare states in TLC's order, each judged as the run reaches it. The
++    /// walk starts from the registers startup left
++    pub(super) fn initial(
++        &mut self,
++        init: &'a Expr,
++    ) -> Result<Result<Initial, DeclineReason>, ControlledError> {
++        let left = std::mem::replace(
++            &mut self.int_registers,
++            integers(self.input.startup.registers.iter().map(|(k, v)| (k, v))),
++        );
++        let initial = self.walked_init(init);
++        self.int_registers = left;
++        initial
++    }
++
++    fn walked_init(
++        &mut self,
++        init: &'a Expr,
++    ) -> Result<Result<Initial, DeclineReason>, ControlledError> {
++        let walk = match self.init_walk(init)? {
++            Ok(walk) => walk,
++            Err(why) => return Ok(Err(why)),
++        };
++        self.int_registers.extend(registers_set(&walk));
++        self.phase = EffectPhase::InitCheck;
++        self.open();
++        let state: Vec<CoreVal> = (0..self.vars())
++            .map(VarId::from_index)
++            .map(|v| match self.fixed.get(&v) {
++                Some(value) => CoreVal::Static(value.clone()),
++                None => {
++                    let sort = self.var_sort(v);
++                    self.bind(CoreExpr::ReadVar(v), sort)
++                }
++            })
++            .collect();
++        let judge = self.judge(&self.constraints(), &state);
++        let reads = self.close();
++        let judge = match judge {
++            Ok(judge) => judge_prefix(reads, judge),
++            Err(halt) => return declined(halt).map(Err),
++        };
++        Ok(Ok(Initial { walk, judge }))
++    }
++
++    /// The walk of Init under the first limit on unrolling it fits. Init and the search share
++    /// neither their limit nor their allowance, so neither takes the other's
++    fn init_walk(
++        &mut self,
++        init: &'a Expr,
++    ) -> Result<Result<Action, DeclineReason>, ControlledError> {
++        self.phase = EffectPhase::Init;
++        let search = (self.budget, self.unroll, self.unrolled);
++        // Init gives these variables their values, so its walk cannot read them as known
++        let fixed = std::mem::take(&mut self.fixed);
++        let mut first = None;
++        let mut walk = None;
++        for unroll in INIT_UNROLLS {
++            self.budget = NodeBudget::default();
++            self.unroll = unroll;
++            let st = St {
++                mode: Mode::Init,
++                primed: vec![None; self.vars()],
++            };
++            match self.region(|s| s.attempt(|s| s.action_root(init, &None, st))) {
++                Ok(action) => {
++                    walk = Some(action);
++                    break;
++                }
++                Err(halt) => {
++                    let why = declined(halt)?;
++                    first.get_or_insert(why);
++                }
++            }
++        }
++        (self.budget, self.unroll, self.unrolled) = search;
++        self.fixed = fixed;
++        Ok(match (walk, first) {
++            (Some(walk), _) => Ok(walk),
++            (None, Some(why)) => Err(why),
++            (None, None) => unreachable!("Init is walked under some limit"),
++        })
++    }
++
++    /// The constraints TLC puts to each candidate state, in order
++    pub(super) fn constraints(&self) -> Vec<(&'a Expr, FaultStage, Mode)> {
++        (self.input.checks.constraints.iter())
++            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
++            .collect()
++    }
++
+     pub(super) fn next(
+         &mut self,
+         search: &SearchPlan<'a>,
+diff --git a/crates/gen/src/pipeline/specialize/sets.rs b/crates/gen/src/pipeline/specialize/sets.rs
+index 089ee6bda..6d9b9fa5b 100644
+--- a/crates/gen/src/pipeline/specialize/sets.rs
++++ b/crates/gen/src/pipeline/specialize/sets.rs
+@@ -11,6 +11,9 @@
+ //!   union puts its reducible side first (repeats included) or keeps written order; a lazy
+ //!   `\cap`, `\` or filter enumerates the set it narrows, repeats included, keeping the members
+ //!   its test admits; a quantifier ranges over the normalized set
++//! - TLC tests a member of a lazy set as it reaches it, once the members before it are states.
++//!   Where some test fails or needs the run, the stream carries the test
++//!   ([`Stream::Tested`]) and each member's own path runs it
+ //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
+ //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
+ //!   so a range or a field set with effects runs once. A record set walks the candidate's
+@@ -26,6 +29,7 @@ mod masks;
+ mod members;
+ mod stream;
+ mod structure;
++mod walk;
+ 
+ use filter::union;
+ use stream::UNSIZED_ROOM;
+@@ -51,7 +55,7 @@ use crate::pipeline::core_ir::{
+ use crate::pipeline::types::DeclineReason;
+ 
+ pub(super) use binds::TupleWidth;
+-pub(super) use stream::Stream;
++pub(super) use stream::{Stream, Tests};
+ pub(super) use structure::ranked_fields;
+ 
+ /// The frames a membership shape's sets are specialized in: a LET definition of no arguments
+diff --git a/crates/gen/src/pipeline/specialize/sets/binds.rs b/crates/gen/src/pipeline/specialize/sets/binds.rs
+index 7943aba70..a2f172eda 100644
+--- a/crates/gen/src/pipeline/specialize/sets/binds.rs
++++ b/crates/gen/src/pipeline/specialize/sets/binds.rs
+@@ -1,7 +1,7 @@
+ //! The domains a binder ranges over and the locals each of its members opens
+ 
+ use warpspec_abi::FaultCause;
+-use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
++use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
+ use warpspec_value::canon::{CanonValue, ops};
+ 
+ use super::super::env::{Env, Scoped, Source};
+@@ -51,6 +51,42 @@ impl<'a> Spec<'a> {
+         env: &Env<'a>,
+         st: &St,
+         id: Option<ExprId>,
++    ) -> R<Vec<CoreVal>> {
++        self.bound_sets(binds, env, st, id, |s, set| s.value(set, env, st))
++    }
++
++    /// [`Self::bind_sets`] for a quantifier of Init. TLC lists every domain before it binds a
++    /// member, so a lazy set's test that fails ends the walk before any state
++    pub(in crate::pipeline::specialize) fn listed_sets(
++        &mut self,
++        binds: &'a [Bind],
++        env: &Env<'a>,
++        st: &St<'a>,
++        id: Option<ExprId>,
++    ) -> R<Vec<CoreVal>> {
++        self.bound_sets(binds, env, st, id, |s, set| {
++            let whole = match s.attempt(|s| s.value(set, env, st)) {
++                Err(Halt::Decline(whole)) => whole,
++                r => return r,
++            };
++            let listed = s.attempt(|s| {
++                let stream = s.stream(set, env, st)?;
++                s.exhaust(&stream, None, st, set.id())
++            });
++            match listed {
++                Ok(()) | Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
++                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
++            }
++        })
++    }
++
++    fn bound_sets(
++        &mut self,
++        binds: &'a [Bind],
++        env: &Env<'a>,
++        st: &St,
++        id: Option<ExprId>,
++        mut value: impl FnMut(&mut Self, &'a Expr) -> R<CoreVal>,
+     ) -> R<Vec<CoreVal>> {
+         self.binds_tuples(st, binds, env)?;
+         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
+@@ -60,7 +96,7 @@ impl<'a> Spec<'a> {
+                 Some(_) | None => {
+                     let v = match self.kept_domains.get(&b.set.id()) {
+                         Some(kept) => CoreVal::Static(kept.clone()),
+-                        None => self.value(&b.set, env, st)?,
++                        None => value(self, &b.set)?,
+                     };
+                     self.enumerable(v, id)?
+                 }
+@@ -118,7 +154,12 @@ impl<'a> Spec<'a> {
+     }
+ 
+     /// `lo..hi`, a set where both bounds are known and few enough members lie between them
+-    fn walked_interval(&mut self, lo: CoreVal, hi: CoreVal, id: Option<ExprId>) -> R<Domain> {
++    pub(super) fn walked_interval(
++        &mut self,
++        lo: CoreVal,
++        hi: CoreVal,
++        id: Option<ExprId>,
++    ) -> R<Domain> {
+         let lo = self.integer(lo, FaultCause::EvalError, id)?;
+         let hi = self.integer(hi, FaultCause::EvalError, id)?;
+         let (Some(l), Some(h)) = (static_int(&lo), static_int(&hi)) else {
+diff --git a/crates/gen/src/pipeline/specialize/sets/filter.rs b/crates/gen/src/pipeline/specialize/sets/filter.rs
+index dee88fd63..d21b935e9 100644
+--- a/crates/gen/src/pipeline/specialize/sets/filter.rs
++++ b/crates/gen/src/pipeline/specialize/sets/filter.rs
+@@ -62,8 +62,12 @@ enum FilterDecline {
+     TooMuchWork { limit: u64 },
+     /// The test of some member reads what only the run knows
+     NeedsRuntime,
+-    /// The test of some member fails, and no fault site outlives its walk to report it at
+-    Fails,
++}
++
++/// The members of a set that a filter keeps, in order, up to one whose test fails
++struct Kept {
++    members: Vec<CanonValue>,
++    failing: Option<CanonValue>,
+ }
+ 
+ impl fmt::Display for FilterDecline {
+@@ -77,7 +81,6 @@ impl fmt::Display for FilterDecline {
+                 )
+             }
+             Self::NeedsRuntime => f.write_str("a large initial filter with runtime work"),
+-            Self::Fails => f.write_str("a failing large initial filter"),
+         }
+     }
+ }
+@@ -354,7 +357,7 @@ impl<'a> Spec<'a> {
+ 
+     /// Evaluate a predicate beyond [`Self::filter_initial`]'s operations at each known member.
+     /// No code of a member's walk is kept, so the walks share [`MEMBER_WORK`] instead of the
+-    /// model's own allowance
++    /// model's own allowance. It ends at the first member whose test fails
+     fn filter_each(
+         &mut self,
+         members: &[CanonValue],
+@@ -362,23 +365,15 @@ impl<'a> Spec<'a> {
+         pred: &'a Expr,
+         env: &Env<'a>,
+         st: &St,
+-    ) -> R<Vec<CanonValue>> {
+-        let id = Some(pred.id());
++    ) -> R<Kept> {
+         let saved = (self.budget, self.unrolled);
+         let mut left = MEMBER_WORK;
+         let mut kept = Vec::new();
+         for member in members {
+             let keep = self.probe(|s| {
+-                let test = s.block(|s| {
+-                    let member = vec![CoreVal::Static(member.clone())];
+-                    let inner = s.bind_loop(std::slice::from_ref(bind), member, width, env, id)?;
+-                    s.truth(pred, &inner, st, "a set filter's predicate")
+-                })?;
+-                match &test.end {
+-                    End::Yield(v) if test.stmts.is_empty() => Ok(static_bool(v)),
+-                    End::Yield(_) | End::Raise(_) | End::If { .. } => Ok(None),
+-                }
+-                .map(Trial::Folded)
++                let v = s.member_keeps(member, (bind, width), pred, env, st)?;
++                let known = s.b.top_stmts().is_empty();
++                Ok(Trial::Folded(static_bool(&v).filter(|_| known)))
+             });
+             let spent = self.budget.since(saved.0);
+             (self.budget, self.unrolled) = saved;
+@@ -386,13 +381,36 @@ impl<'a> Spec<'a> {
+                 return Err(FilterDecline::TooMuchWork { limit: MEMBER_WORK }.into());
+             };
+             left = rest;
+-            match keep? {
+-                Some(true) => kept.push(member.clone()),
+-                Some(false) => {}
+-                None => return Err(FilterDecline::NeedsRuntime.into()),
++            match keep {
++                Ok(Some(true)) => kept.push(member.clone()),
++                Ok(Some(false)) => {}
++                Ok(None) => return Err(FilterDecline::NeedsRuntime.into()),
++                Err(Halt::Fails(_)) => {
++                    return Ok(Kept {
++                        members: kept,
++                        failing: Some(member.clone()),
++                    });
++                }
++                Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
+             }
+         }
+-        Ok(kept)
++        Ok(Kept {
++            members: kept,
++            failing: None,
++        })
++    }
++
++    fn member_keeps(
++        &mut self,
++        member: &CanonValue,
++        (bind, width): (&'a Bind, TupleWidth),
++        pred: &'a Expr,
++        env: &Env<'a>,
++        st: &St,
++    ) -> R<CoreVal> {
++        let (id, ctx) = (Some(pred.id()), std::slice::from_ref(member));
++        let inner = self.bind_walked(std::slice::from_ref(bind), ctx, width, env, id)?;
++        self.truth(pred, &inner, st, "a set filter's predicate")
+     }
+ 
+     /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
+@@ -436,23 +454,31 @@ impl<'a> Spec<'a> {
+         };
+         let members = self.set_members(&set, id)?;
+         if let MemberTests::Decided = MemberTests::of(members.len(), st.mode) {
+-            // the probe discards its fault sites, so no failure can refer back to one
+             let scalar = self.probe(|s| {
+                 let sort = sorts::join_all(members.iter().map(sorts::of_value));
+                 let members = members.iter().cloned().map(Ok);
+                 s.filter_initial(sort, members, (b, width), p, env, st)
+-                    .map(Trial::Folded)
++                    .map(|members| {
++                        Trial::Folded(Kept {
++                            members,
++                            failing: None,
++                        })
++                    })
+             });
+             let kept = match scalar {
+-                Err(Halt::Decline(_)) => self.filter_each(members, (b, width), p, env, st),
+-                result => result,
+-            };
+-            let kept = match kept {
+-                Err(Halt::Fails(_)) => return Err(FilterDecline::Fails.into()),
++                Err(Halt::Decline(_) | Halt::Fails(_)) => {
++                    self.filter_each(members, (b, width), p, env, st)?
++                }
+                 result => result?,
+             };
+-            self.check_appended(plan, |s| s.int(kept.len()), id)?;
+-            return self.op(self.tree.set(kept), id).map(CoreVal::Static);
++            self.check_appended(plan, |s| s.int(kept.members.len()), id)?;
++            if let Some(member) = &kept.failing {
++                self.member_keeps(member, (b, width), p, env, st)?;
++                return Err(FilterDecline::NeedsRuntime.into());
++            }
++            return self
++                .op(self.tree.set(kept.members), id)
++                .map(CoreVal::Static);
+         }
+         let ctxs = self.contexts(std::slice::from_ref(&set))?;
+         let mut kept: Vec<CanonValue> = Vec::new();
+diff --git a/crates/gen/src/pipeline/specialize/sets/members.rs b/crates/gen/src/pipeline/specialize/sets/members.rs
+index 59f808d70..cab519d60 100644
+--- a/crates/gen/src/pipeline/specialize/sets/members.rs
++++ b/crates/gen/src/pipeline/specialize/sets/members.rs
+@@ -145,10 +145,14 @@ impl<'a> Spec<'a> {
+         env: &Env<'a>,
+         st: &St,
+         id: Option<ExprId>,
+-    ) -> R<Stream> {
++    ) -> R<Stream<'a>> {
+         match self.value(s, env, st)? {
+             CoreVal::Static(c) => {
+                 if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {
++                    if self.runs_init(st) {
++                        let base = Box::new(SetVal::Value(CoreVal::Static(c)));
++                        return Ok(Stream::Walked(SetVal::Subset(base)));
++                    }
+                     return too_large("SUBSET of a set", Some(n), id);
+                 }
+                 let all = ops::subset::<_, OpError>(self.tree, &c);
+diff --git a/crates/gen/src/pipeline/specialize/sets/stream.rs b/crates/gen/src/pipeline/specialize/sets/stream.rs
+index b49cbb43f..cd1cdf7fa 100644
+--- a/crates/gen/src/pipeline/specialize/sets/stream.rs
++++ b/crates/gen/src/pipeline/specialize/sets/stream.rs
+@@ -1,5 +1,7 @@
+ //! The members of a set expression in the order TLC lists them, repeats kept where it keeps them
+ 
++use std::fmt;
++
+ use warpspec_sema::evaluation::{Entry, Startup};
+ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
+ use warpspec_value::canon::CanonValue;
+@@ -19,25 +21,95 @@ use crate::pipeline::types::DeclineReason;
+ pub(super) const UNSIZED_ROOM: u32 = 64;
+ 
+ /// The members `x' \in S` assigns, in TLC's order
+-pub(in crate::pipeline::specialize) enum Stream {
++pub(in crate::pipeline::specialize) enum Stream<'a> {
+     /// Known at compile time, repeats included
+     Static(Vec<CanonValue>),
+     /// A set known only at run time, whose members a loop visits in TLC's order
+     Dynamic(CoreVal),
+     /// A lazy union enumerates its two streams without deduplicating their overlap
+-    Concat(Box<[Stream; 2]>),
++    Concat(Box<[Stream<'a>; 2]>),
++    /// The members of a lazy set that pass its test. TLC tests each member as it reaches it,
++    /// once the members before it are states, so the test runs in the member's own path
++    Tested(Box<Stream<'a>>, MemberTest<'a>),
++    /// A set too large to list, whose members nested loops visit in TLC's order
++    Walked(SetVal<'a>),
++}
++
++/// The test a lazy `\cap`, `\` or filter at `at` puts to each member it enumerates
++pub(in crate::pipeline::specialize) struct MemberTest<'a> {
++    keep: Keep<'a>,
++    at: ExprId,
++    /// Whether the test may print, write a register or do IO
++    effects: bool,
++}
++
++/// Why the members `x' \in S` assigns are not known for a lazy S
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LazyDecline {
++    /// A test with effects, which TLC runs again for each enumeration
++    Effects,
++    /// Only the run knows what some test gives, where TLC lists the whole set first
++    RuntimeTest,
++    /// The syntax does not tell whether TLC holds the set unbuilt, which repeats members
++    MayRepeat,
++    /// The same for a `\cap`, `\` or filter of a set that repeats members
++    MayRepeatNarrowed,
++}
++
++impl fmt::Display for LazyDecline {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(match self {
++            Self::Effects => "a filter with effects TLC runs as it enumerates a lazy set",
++            Self::RuntimeTest => "listing a lazy set whose member test only the run decides",
++            Self::MayRepeat => {
++                "an assignment from a set TLC may hold unbuilt, which it enumerates with repeats"
++            }
++            Self::MayRepeatNarrowed => {
++                "an assignment from a set TLC may or may not keep lazily over a set that repeats \
++                 members, which decides whether it enumerates the repeats"
++            }
++        })
++    }
++}
++
++impl LazyDecline {
++    fn at(self, id: ExprId) -> Halt {
++        let why = self.to_string();
++        Halt::from(match self {
++            Self::Effects | Self::RuntimeTest => DeclineReason::UnsupportedFeature { why },
++            Self::MayRepeat | Self::MayRepeatNarrowed => DeclineReason::IdentitySensitive {
++                op: None,
++                expr: Some(id),
++                why: why.into(),
++            },
++        })
++    }
+ }
+ 
+ /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
+-pub(super) enum Keep<'a> {
++enum Keep<'a> {
+     /// The members of this set
+-    In(SetVal<'a>),
++    In(Operand<'a>),
+     /// The members outside this set
+-    Out(SetVal<'a>),
++    Out(Operand<'a>),
+     /// The members this bound's predicate holds for
+     Pred(&'a Bind, &'a Expr, Env<'a>),
+ }
+ 
++/// The set a `\cap` or `\` tests each member against
++struct Operand<'a> {
++    set: SetVal<'a>,
++    /// Whether the syntax tells the order TLC compares a member's own parts in, which decides
++    /// the error of a test that fails
++    ordered: bool,
++}
++
++/// The tests a member has to pass, those of the innermost set first
++pub(in crate::pipeline::specialize) struct Tests<'t, 'a> {
++    pub test: &'t MemberTest<'a>,
++    pub then: Option<&'t Tests<'t, 'a>>,
++}
++
+ impl<'a> Spec<'a> {
+     /// The members `x' \in e` assigns, in TLC's order
+     pub(in crate::pipeline::specialize) fn stream(
+@@ -45,7 +117,7 @@ impl<'a> Spec<'a> {
+         e: &'a Expr,
+         env: &Env<'a>,
+         st: &St<'a>,
+-    ) -> R<Stream> {
++    ) -> R<Stream<'a>> {
+         self.charge(1)?;
+         if st.mode == super::super::Mode::Witness
+             && let Some(v) = self.target(e, env, st)?
+@@ -120,38 +192,109 @@ impl<'a> Spec<'a> {
+         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
+             && let [a, b] = args.as_slice()
+         {
+-            if !self.narrows_lazily(st, e, a, class, env)? {
+-                return self.whole_stream(e, env, st);
+-            }
+-            let base = self.stream(a, env, st)?;
+-            let s = self.set_val(b, env, st)?;
+             let keep = if *op == BuiltinId::SetMinus {
+-                Keep::Out(s)
++                Keep::Out
+             } else {
+-                Keep::In(s)
++                Keep::In
+             };
+-            return self.kept_stream(base, &keep, st, id);
++            let lazily = self.narrows_lazily(st, e, a, class, env)?;
++            return self.narrowed_stream(e, (class, lazily), env, st, |s| {
++                let base = s.stream(a, env, st)?;
++                let form = s.inspected(b, env, st);
++                let ordered = !form.tests_subsets() || s.computed(st, a, env);
++                let set = s.form_val(form, st)?;
++                let test = MemberTest {
++                    keep: keep(Operand { set, ordered }),
++                    at: e.id(),
++                    effects: s.facts.effects.at(b.id()).any(),
++                };
++                Ok((base, test))
++            });
+         }
+         if let ExprKind::SetFilter(b, p) = &e.kind {
+             if st.mode == super::super::Mode::Init
++                && !self.runs_init(st)
+                 && !self.facts.effects.at(e.id()).any()
+                 && let Some(rows) = self.product_filter(b, p, env, st)?
+             {
+                 return Ok(Stream::Static(rows));
+             }
+-            if !self.narrows_lazily(st, e, &b.set, class, env)? {
+-                return self.whole_stream(e, env, st);
++            let lazily = self.narrows_lazily(st, e, &b.set, class, env)?;
++            return self.narrowed_stream(e, (class, lazily), env, st, |s| {
++                let base = s.stream(&b.set, env, st)?;
++                s.binds_tuples(st, std::slice::from_ref(b), env)?;
++                let test = MemberTest {
++                    keep: Keep::Pred(b, p, env.clone()),
++                    at: e.id(),
++                    effects: s.facts.effects.at(p.id()).any(),
++                };
++                Ok((base, test))
++            });
++        }
++        if let ExprKind::If(c, yes, no) = &e.kind
++            && !self.enumerates_distinct(st, e, env)
++        {
++            let c = self.truth(c, env, st, "an IF condition")?;
++            return match static_bool(&c) {
++                Some(taken) => self.stream(if taken { yes } else { no }, env, st),
++                None => Err(LazyDecline::MayRepeat.at(e.id())),
++            };
++        }
++        self.whole_stream(e, env, st)
++    }
++
++    /// The stream of `e`, a `\cap`, `\` or filter of the class `class` that `parts` splits
++    /// into the set it enumerates and its test. Where it narrows `lazily`, or TLC keeps it
++    /// unbuilt and some member's test does not give a value, each member is tested in turn
++    fn narrowed_stream(
++        &mut self,
++        e: &'a Expr,
++        (class, lazily): (SetClass, bool),
++        env: &Env<'a>,
++        st: &St<'a>,
++        parts: impl FnOnce(&mut Self) -> R<(Stream<'a>, MemberTest<'a>)>,
++    ) -> R<Stream<'a>> {
++        if lazily {
++            let (base, test) = parts(self)?;
++            return self.kept_stream(base, test, st);
++        }
++        if class.reduces() != Some(false) {
++            return self.whole_stream(e, env, st);
++        }
++        match self.attempt(|s| s.whole_stream(e, env, st)) {
++            Err(Halt::Decline(whole)) => match self.attempt(|s| parts(s).and_then(tested)) {
++                Ok(stream) => Ok(stream),
++                Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
++                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
++            },
++            stream => stream,
++        }
++    }
++
++    /// Runs `f` and keeps nothing of it where it declines, so another way can be tried
++    pub(in crate::pipeline::specialize) fn attempt<T>(
++        &mut self,
++        f: impl FnOnce(&mut Self) -> R<T>,
++    ) -> R<T> {
++        let mark = self.mark();
++        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
++        let work = (self.budget, self.unrolled);
++        self.open();
++        let r = f(self);
++        match &r {
++            Ok(_) | Err(Halt::Fails(_)) => {
++                self.keep(mark);
++                self.merge_scope();
+             }
+-            let base = self.stream(&b.set, env, st)?;
+-            if !matches!(&base, Stream::Static(xs) if xs.is_empty())
+-                && self.facts.effects.at(p.id()).any()
+-            {
+-                return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
++            Err(Halt::Decline(_) | Halt::Halted(_)) => {
++                self.forget(mark);
++                self.names.truncate(names);
++                self.levels.truncate(levels);
++                self.entries = entries;
++                (self.budget, self.unrolled) = work;
+             }
+-            self.binds_tuples(st, std::slice::from_ref(b), env)?;
+-            return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
+         }
+-        self.whole_stream(e, env, st)
++        r
+     }
+ 
+     /// A conditional can select different kinds of set on each iteration. Distinct
+@@ -192,7 +335,7 @@ impl<'a> Spec<'a> {
+         env: &Env<'a>,
+         st: &St<'a>,
+         id: Option<ExprId>,
+-    ) -> R<Option<Stream>> {
++    ) -> R<Option<Stream<'a>>> {
+         if !self.form(st, inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any()
+         {
+             return Ok(None);
+@@ -252,7 +395,7 @@ impl<'a> Spec<'a> {
+         class: SetClass,
+         env: &Env<'a>,
+         st: &St<'a>,
+-    ) -> R<Stream> {
++    ) -> R<Stream<'a>> {
+         let id = Some(e.id());
+         let identity = |why: &str| {
+             Err(Halt::from(DeclineReason::IdentitySensitive {
+@@ -324,113 +467,130 @@ impl<'a> Spec<'a> {
+         }
+         match class.reduces() {
+             Some(false) => Ok(true),
+-            Some(true) | None => Err(Halt::from(DeclineReason::IdentitySensitive {
+-                op: None,
+-                expr: Some(e.id()),
+-                why: "an assignment from a set TLC may or may not keep lazily over a set that \
+-                      repeats members, which decides whether it enumerates the repeats"
+-                    .into(),
+-            })),
++            Some(true) | None => Err(LazyDecline::MayRepeatNarrowed.at(e.id())),
+         }
+     }
+ 
+-    /// The members of `base` that `keep` admits, in `base`'s order, repeats included. Each
+-    /// test runs as TLC runs it while it enumerates the lazy set, so only a test this pass
+-    /// decides with no statement left to run is admitted
++    /// The members of `base` that pass `test`, in `base`'s order, repeats included. They are
++    /// listed here only where every test has its answer now, with nothing left to run
+     fn kept_stream(
+         &mut self,
+-        base: Stream,
+-        keep: &Keep<'a>,
++        base: Stream<'a>,
++        test: MemberTest<'a>,
+         st: &St<'a>,
+-        id: Option<ExprId>,
+-    ) -> R<Stream> {
+-        let Stream::Static(ms) = base else {
+-            return unsupported("a lazy set narrowed as it enumerates members known at run time");
+-        };
+-        let mut out = Vec::with_capacity(ms.len());
+-        for m in ms {
+-            self.open();
+-            let r = self.keeps(&m, keep, st, id);
+-            let stmts = self.close();
+-            match r {
+-                Ok(v) => match static_bool(&v) {
+-                    Some(kept) if stmts.is_empty() => {
+-                        if kept {
+-                            out.push(m);
+-                        }
+-                    }
+-                    Some(_) | None => {
+-                        return unsupported(
+-                            "a lazy set whose member test runs as it enumerates, known only at \
+-                             run time",
+-                        );
++    ) -> R<Stream<'a>> {
++        if let Stream::Static(ms) = &base {
++            let kept = self.try_fold(|s| {
++                let mut kept = Vec::with_capacity(ms.len());
++                for m in ms {
++                    match static_bool(&s.keeps(CoreVal::Static(m.clone()), &test, st)?) {
++                        Some(true) => kept.push(m.clone()),
++                        Some(false) => {}
++                        None => return Ok(None),
+                     }
+-                },
+-                Err(Halt::Fails(_)) => {
+-                    return unsupported("a lazy set whose member test fails as it enumerates");
+                 }
+-                Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
++                Ok(s.b.top_stmts().is_empty().then_some(kept))
++            });
++            match kept {
++                Ok(Some(kept)) => return Ok(Stream::Static(kept)),
++                Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => {}
++                Err(h @ Halt::Halted(_)) => return Err(h),
+             }
+         }
+-        Ok(Stream::Static(out))
++        tested((base, test))
+     }
+ 
+-    fn keeps(
++    /// Whether `test` keeps the member `x`, its error raised as TLC raises it while it
++    /// enumerates the set rather than as it reports a membership test
++    pub(in crate::pipeline::specialize) fn keeps(
+         &mut self,
+-        m: &CanonValue,
+-        keep: &Keep<'a>,
++        x: CoreVal,
++        test: &MemberTest<'a>,
+         st: &St,
+-        id: Option<ExprId>,
+     ) -> R<CoreVal> {
+-        let x = CoreVal::Static(m.clone());
+-        match keep {
+-            Keep::In(s) => self.member(x, s, FuncKind::Unknown, st, id),
+-            Keep::Out(s) => {
+-                let v = self.member(x, s, FuncKind::Unknown, st, id)?;
++        let id = Some(test.at);
++        let mut inside = |operand: &Operand<'a>| {
++            self.order_free(operand.ordered, id, |s| {
++                s.member(x.clone(), &operand.set, FuncKind::Unknown, st, id)
++            })
++        };
++        match &test.keep {
++            Keep::In(operand) => inside(operand),
++            Keep::Out(operand) => {
++                let v = inside(operand)?;
+                 Ok(self.not(v))
+             }
+             Keep::Pred(b, p, env) => {
+-                let benv =
+-                    self.bind_context(std::slice::from_ref(*b), std::slice::from_ref(m), env, id)?;
+-                self.raising(self.raising.caught(), |s| {
+-                    s.truth(p, &benv, st, "a set filter's predicate")
+-                })
++                let benv = self.bind_members(std::slice::from_ref(*b), vec![x], env, id)?;
++                self.truth(p, &benv, st, "a set filter's predicate")
++            }
++        }
++    }
++
++    /// Runs the tests TLC runs to list `stream` whole, up to the first that fails. Declines
++    /// where the run alone knows what a test gives
++    pub(super) fn exhaust(
++        &mut self,
++        stream: &Stream<'a>,
++        tests: Option<&Tests<'_, 'a>>,
++        st: &St<'a>,
++        at: ExprId,
++    ) -> R<()> {
++        match stream {
++            Stream::Tested(base, test) => {
++                self.exhaust(base, Some(&Tests { test, then: tests }), st, at)
+             }
++            Stream::Concat(parts) => parts
++                .iter()
++                .try_for_each(|s| self.exhaust(s, tests, st, at)),
++            Stream::Static(ms) => {
++                for m in ms {
++                    let mut left = tests;
++                    while let Some(Tests { test, then }) = left {
++                        let kept = self.keeps(CoreVal::Static(m.clone()), test, st)?;
++                        left = match static_bool(&kept) {
++                            Some(true) => *then,
++                            Some(false) => None,
++                            None => return Err(LazyDecline::RuntimeTest.at(at)),
++                        };
++                    }
++                }
++                Ok(())
++            }
++            Stream::Walked(_) if tests.is_none() => Ok(()),
++            Stream::Dynamic(_) | Stream::Walked(_) => Err(LazyDecline::RuntimeTest.at(at)),
+         }
+     }
+ 
+     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
+-    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
++    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Stream<'a>> {
+         let id = Some(e.id());
+         // a set taken out of another value, such as a field or a chosen member, is walked as
+         // its operation left it, a lazy union's repeats included
+         if self.form(st, e, env) != SetClass::Lazy(LazyForm::Infinite)
+             && !self.enumerates_distinct(st, e, env)
+         {
+-            return Err(Halt::from(DeclineReason::IdentitySensitive {
+-                op: None,
+-                expr: id,
+-                why: "an assignment from a set TLC may hold unbuilt, which it enumerates with \
+-                      repeats"
+-                    .into(),
+-            }));
++            return Err(LazyDecline::MayRepeat.at(e.id()));
+         }
+-        let v = self.value_by(e, env, st, Demand::Assignment)?;
+-        match self.enumerable(v, id)? {
+-            CoreVal::Static(c) => {
+-                let ms = self.set_members(&c, id)?;
+-                Ok(Stream::Static(ms.to_vec()))
++        let list = |s: &mut Self| {
++            let v = s.value_by(e, env, st, Demand::Assignment)?;
++            match s.enumerable(v, id)? {
++                CoreVal::Static(c) => {
++                    let ms = s.set_members(&c, id)?;
++                    Ok(Stream::Static(ms.to_vec()))
++                }
++                v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
+             }
+-            v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
+-        }
++        };
++        self.listed_or_walked(st, e, env, list, Stream::Walked)
+     }
+ 
+     /// The constant definition a walk of `e` reaches through the wrappers
+-    /// [`unwrap_set`](crate::pipeline::analysis::unwrap_set) follows, where its value may enumerate repeats. TLC computes such a definition once and
+-    /// shares its value, and any use that converts it in place (`Cardinality`, an equality, a
+-    /// fingerprint, a listing elsewhere in the spec) makes every later walk meet each member
+-    /// once, which the compiled walk cannot follow; a LET definition is computed again at each
+-    /// use, so no use builds another's value
++    /// [`unwrap_set`](crate::pipeline::analysis::unwrap_set) follows, where its value may
++    /// enumerate repeats and some use may build it. TLC computes such a definition once and
++    /// shares its value, so a use that builds it in place makes every later walk meet each
++    /// member once, which the compiled walk cannot follow. A LET definition is computed again
++    /// at each use, so no use builds another's value
+     fn shared_repeats(
+         &mut self,
+         st: &St,
+@@ -464,7 +624,10 @@ impl<'a> Spec<'a> {
+             && args.is_empty()
+         {
+             let def = &self.input.program.ops[*op];
+-            if def.startup == Startup::Value && !self.enumerates_distinct(st, e, env) {
++            if def.startup == Startup::Value
++                && !self.facts.shared.only_enumerated(*op)
++                && !self.enumerates_distinct(st, e, env)
++            {
+                 return Ok(Some(*op));
+             }
+             if def.params.is_empty() && !def.rec_fn {
+@@ -474,3 +637,11 @@ impl<'a> Spec<'a> {
+         Ok(None)
+     }
+ }
++
++/// The members of `base` that pass `test`, tested as each is reached
++fn tested<'a>((base, test): (Stream<'a>, MemberTest<'a>)) -> R<Stream<'a>> {
++    if test.effects {
++        return Err(LazyDecline::Effects.at(test.at));
++    }
++    Ok(Stream::Tested(Box::new(base), test))
++}
+diff --git a/crates/gen/src/pipeline/specialize/sets/walk.rs b/crates/gen/src/pipeline/specialize/sets/walk.rs
+new file mode 100644
+index 000000000..6b737e8f3
+--- /dev/null
++++ b/crates/gen/src/pipeline/specialize/sets/walk.rs
+@@ -0,0 +1,383 @@
++//! The members of a set too large to list, visited by nested loops in TLC's order
++//!
++//! TLC enumerates a set of functions, records or tuples with the last key varying fastest, which
++//! is the order of the normalized set too, so an assignment and a quantifier meet the same one
++
++use warpspec_sema::hir::{Bind, Expr, ExprId};
++use warpspec_value::canon::{CanonValue, OpError, ops};
++
++use super::super::action::choose;
++use super::super::env::Env;
++use super::super::value::static_domain;
++use super::super::{
++    Halt, MAX_UNROLL, Mode, R, Spec, St, members, static_int, too_large, unsupported,
++};
++use super::SetVal;
++use crate::pipeline::analysis::{LazyForm, SetClass};
++use crate::pipeline::core_ir::{Action, CoreBinOp, CoreVal, Domain, IterPlan, LoopPlan};
++
++/// What the walk does with a member
++type Visit<'v, 'a> = &'v dyn Fn(&mut Spec<'a>, CoreVal) -> R<Action>;
++
++/// What the walk does with the chosen member of each factor of a product, in the factors' order
++type VisitRow<'v, 'a> = &'v dyn Fn(&mut Spec<'a>, Vec<CoreVal>) -> R<Action>;
++
++impl SetVal<'_> {
++    /// Whether [`Spec::each`] can visit its members one by one without listing them
++    fn walks_apart(&self) -> bool {
++        match self {
++            SetVal::Sourced(inner) => inner.walks_apart(),
++            SetVal::Interval(..)
++            | SetVal::FuncSet(..)
++            | SetVal::RecordSet(_)
++            | SetVal::Subset(_) => true,
++            SetVal::Product(factors) => !factors.is_empty(),
++            SetVal::Value(_)
++            | SetVal::Opaque
++            | SetVal::Doubtful(_)
++            | SetVal::Listed(_)
++            | SetVal::Nat
++            | SetVal::Int
++            | SetVal::Strings
++            | SetVal::Sequences(_)
++            | SetVal::Union(_)
++            | SetVal::Intersect(..)
++            | SetVal::Difference(..)
++            | SetVal::Filter { .. } => false,
++        }
++    }
++}
++
++/// The most members of a set whose subsets are listed
++const LISTED_BASE: usize = MAX_UNROLL.ilog2() as usize;
++
++impl SetVal<'_> {
++    fn is_large_powerset(&self) -> bool {
++        let base = match self {
++            SetVal::Sourced(set) => return set.is_large_powerset(),
++            SetVal::Subset(base) => base,
++            _ => return false,
++        };
++        let size = match &**base {
++            SetVal::Value(CoreVal::Static(set)) => members(set).map(|xs| xs.len()),
++            SetVal::Interval(lo, hi) => (static_int(lo).zip(static_int(hi)))
++                .and_then(|(lo, hi)| usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()),
++            _ => None,
++        };
++        size.is_some_and(|size| size > LISTED_BASE)
++    }
++}
++
++impl<'a> Spec<'a> {
++    /// Whether the walk from `st` runs Init as a run does rather than listing its states
++    pub(in crate::pipeline::specialize) fn runs_init(&self, st: &St) -> bool {
++        st.mode == Mode::Init && self.regs.is_none()
++    }
++
++    /// Whether a run loops over sets in the walk from `st`
++    pub(in crate::pipeline::specialize) fn loops_over_sets(&self, st: &St) -> bool {
++        st.mode.action() || self.runs_init(st)
++    }
++
++    /// Visits the members of `set` in TLC's order
++    pub(in crate::pipeline::specialize) fn each(
++        &mut self,
++        set: &SetVal<'a>,
++        id: Option<ExprId>,
++        visit: Visit<'_, 'a>,
++    ) -> R<Action> {
++        self.charge(1)?;
++        match set {
++            SetVal::Sourced(set) => self.each(set, id, visit),
++            SetVal::Value(set) => {
++                let set = self.enumerable(set.clone(), id)?;
++                self.each_in(Domain::Set(set), visit)
++            }
++            SetVal::Listed(xs) => {
++                let set = self.make_set(xs.clone(), id)?;
++                self.each_in(Domain::Set(set), visit)
++            }
++            SetVal::Interval(lo, hi) => {
++                let domain = self.walked_interval(lo.clone(), hi.clone(), id)?;
++                self.each_in(domain, visit)
++            }
++            SetVal::FuncSet(keys, range) => {
++                let keys = self.static_members(keys, id)?;
++                let factors = vec![&**range; keys.len()];
++                self.each_row(&factors, Vec::new(), id, &|s, row| {
++                    let f = s.make_function(keys.iter().cloned().zip(row).collect(), id)?;
++                    visit(s, f)
++                })
++            }
++            SetVal::RecordSet(fields) => {
++                let mut keys = Vec::with_capacity(fields.len());
++                for (name, _) in fields.iter() {
++                    keys.push(self.op(self.tree.str(name.clone()), id)?);
++                }
++                let factors: Vec<_> = fields.iter().map(|(_, set)| set).collect();
++                self.each_row(&factors, Vec::new(), id, &|s, row| {
++                    let f = s.make_function(keys.iter().cloned().zip(row).collect(), id)?;
++                    visit(s, f)
++                })
++            }
++            SetVal::Product(factors) => {
++                let factors: Vec<_> = factors.iter().collect();
++                self.each_row(&factors, Vec::new(), id, &|s, row| {
++                    let tuple = s.make_seq(row, id)?;
++                    visit(s, tuple)
++                })
++            }
++            SetVal::Subset(base) => {
++                let base = self.static_members(base, id)?;
++                self.each_subset(base, id, visit)
++            }
++            SetVal::Opaque
++            | SetVal::Doubtful(_)
++            | SetVal::Union(_)
++            | SetVal::Intersect(..)
++            | SetVal::Difference(..)
++            | SetVal::Filter { .. } => unsupported("walking a set TLC keeps lazily inside another"),
++            SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Sequences(_) => {
++                unsupported("walking an infinite set")
++            }
++        }
++    }
++
++    /// The members of the domain of a set of functions or of the base of a powerset, in the
++    /// order TLC ranks them
++    fn static_members(&mut self, set: &SetVal<'a>, id: Option<ExprId>) -> R<Vec<CanonValue>> {
++        let set = match set {
++            SetVal::Sourced(set) => return self.static_members(set, id),
++            SetVal::Value(set) => Domain::Set(set.clone()),
++            SetVal::Interval(lo, hi) => self.walked_interval(lo.clone(), hi.clone(), id)?,
++            SetVal::Opaque
++            | SetVal::Doubtful(_)
++            | SetVal::Listed(_)
++            | SetVal::Nat
++            | SetVal::Int
++            | SetVal::Strings
++            | SetVal::Sequences(_)
++            | SetVal::Subset(_)
++            | SetVal::FuncSet(..)
++            | SetVal::RecordSet(_)
++            | SetVal::Union(_)
++            | SetVal::Intersect(..)
++            | SetVal::Difference(..)
++            | SetVal::Product(_)
++            | SetVal::Filter { .. } => {
++                return unsupported("walking a product of a set TLC keeps lazily");
++            }
++        };
++        match static_domain(&set).as_ref().and_then(members) {
++            Some(xs) => Ok(xs),
++            None => unsupported("walking a product of a set known only at run time"),
++        }
++    }
++
++    /// Visits the rows of the product of `factors` that start with `row`, the last varying
++    /// fastest
++    fn each_row(
++        &mut self,
++        factors: &[&SetVal<'a>],
++        row: Vec<CoreVal>,
++        id: Option<ExprId>,
++        visit: VisitRow<'_, 'a>,
++    ) -> R<Action> {
++        let Some((first, rest)) = factors.split_first() else {
++            return visit(self, row);
++        };
++        self.each(first, id, &|s, x| {
++            let mut row = row.clone();
++            row.push(x);
++            s.each_row(rest, row, id, visit)
++        })
++    }
++
++    /// Visits the members of `domain`, a few known ones each in a region of its own
++    fn each_in(&mut self, domain: Domain, visit: Visit<'_, 'a>) -> R<Action> {
++        if let Some([set]) = self.unrolled(std::slice::from_ref(&domain)).as_deref() {
++            let alts = (members(set).unwrap_or_default().into_iter())
++                .map(|x| self.region(|s| visit(s, CoreVal::Static(x))))
++                .collect::<R<Vec<_>>>()?;
++            return Ok(choose(alts));
++        }
++        self.each_looped(domain, visit)
++    }
++
++    /// Visits the members of `domain` by one loop
++    fn each_looped(&mut self, domain: Domain, visit: Visit<'_, 'a>) -> R<Action> {
++        let (bound, x) = self.bound(domain);
++        let body = self.looped(|s| s.region(|s| visit(s, x)))?;
++        Ok(Action::ForEach {
++            plan: LoopPlan::Enumerate(IterPlan {
++                bounds: vec![bound],
++            }),
++            body: Box::new(body),
++        })
++    }
++
++    /// Visits the subsets of the sorted `base`, by size and then by the positions of their members,
++    /// as `ops::subset` lists them
++    fn each_subset(
++        &mut self,
++        base: Vec<CanonValue>,
++        id: Option<ExprId>,
++        visit: Visit<'_, 'a>,
++    ) -> R<Action> {
++        let n = base.len();
++        if n <= LISTED_BASE {
++            let base = self.op(self.tree.set(base), id)?;
++            let all = self.op(ops::subset::<_, OpError>(self.tree, &base), id)?;
++            return self.each_in(Domain::Set(CoreVal::Static(all)), visit);
++        }
++        let members = CoreVal::Static(self.op(self.tree.seq(base), id)?);
++        let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
++        let empty = self.region(|s| visit(s, empty))?;
++        let sizes = Domain::Interval {
++            lo: self.int(1)?,
++            hi: self.int(n)?,
++        };
++        let sized = self.each_looped(sizes, &|s, size| {
++            s.each_pick(&members, n, &size, Vec::new(), id, visit)
++        })?;
++        Ok(choose(vec![empty, sized]))
++    }
++
++    /// Visits the subsets of `size` of the `n` `members` that start with those at the positions
++    /// `picked`. A position past `size` takes the first again, which the set holds once
++    fn each_pick(
++        &mut self,
++        members: &CoreVal,
++        n: usize,
++        size: &CoreVal,
++        picked: Vec<CoreVal>,
++        id: Option<ExprId>,
++        visit: Visit<'_, 'a>,
++    ) -> R<Action> {
++        let at = picked.len() + 1;
++        if at > n {
++            let xs = (picked.into_iter())
++                .map(|i| self.apply(members.clone(), i, id))
++                .collect::<R<_>>()?;
++            let set = self.make_set(xs, id)?;
++            return visit(self, set);
++        }
++        // the last position that leaves room for the rest, by size
++        let last = (1..=n)
++            .map(|size| self.int(if at <= size { n - (size - at) } else { n }))
++            .collect::<R<_>>()?;
++        let last = self.make_seq(last, id)?;
++        let last = self.apply(last, size.clone(), id)?;
++        let (lo, hi) = match (picked.first(), picked.last()) {
++            (Some(first), Some(before)) => {
++                let within = self.compare(CoreBinOp::Le, self.int(at)?, size.clone(), id)?;
++                let next = self.arith(CoreBinOp::Add, before.clone(), self.int(1)?, id)?;
++                (
++                    self.select(within.clone(), next, first.clone())?,
++                    self.select(within, last, first.clone())?,
++                )
++            }
++            _ => (self.int(1)?, last),
++        };
++        self.each_looped(Domain::Interval { lo, hi }, &|s, i| {
++            let mut picked = picked.clone();
++            picked.push(i);
++            s.each_pick(members, n, size, picked, id, visit)
++        })
++    }
++
++    /// Visits `listed`, members TLC enumerates in this order, repeats included, by a loop over
++    /// each stretch a set holds in the same order
++    pub(in crate::pipeline::specialize) fn each_listed(
++        &mut self,
++        listed: &[CanonValue],
++        visit: Visit<'_, 'a>,
++    ) -> R<Action> {
++        if listed.len() <= self.unroll {
++            let alts = (listed.iter())
++                .map(|x| self.region(|s| visit(s, CoreVal::Static(x.clone()))))
++                .collect::<R<Vec<_>>>()?;
++            return Ok(choose(alts));
++        }
++        let mut alts = Vec::new();
++        for run in listed.chunk_by(|a, b| self.tree.cmp(a, b) == Ok(std::cmp::Ordering::Less)) {
++            if alts.len() == self.unroll {
++                return too_large("an assignment's members", Some(listed.len()), None);
++            }
++            let set = self.op(self.tree.set(run.to_vec()), None)?;
++            alts.push(self.region(|s| s.each_in(Domain::Set(CoreVal::Static(set)), visit))?);
++        }
++        Ok(choose(alts))
++    }
++
++    /// `\E` of Init over sets too large to list, each context of the bounds in TLC's order, the
++    /// first varying fastest
++    pub(in crate::pipeline::specialize) fn each_context(
++        &mut self,
++        binds: &'a [Bind],
++        env: &Env<'a>,
++        st: &St<'a>,
++        id: Option<ExprId>,
++        visit: VisitRow<'_, 'a>,
++    ) -> R<Action> {
++        self.binds_tuples(st, binds, env)?;
++        let mut sets: Vec<SetVal<'a>> = Vec::new();
++        let mut of = Vec::with_capacity(binds.len());
++        for b in binds {
++            if !(b.shares_set && !sets.is_empty()) {
++                sets.push(self.domain_val(&b.set, env, st)?);
++            }
++            of.push(sets.len() - 1);
++        }
++        let factors: Vec<_> = of.iter().rev().map(|&i| &sets[i]).collect();
++        self.each_row(&factors, Vec::new(), id, &|s, mut row| {
++            row.reverse();
++            visit(s, row)
++        })
++    }
++
++    /// The set a bound of Init ranges over, whole where it can be listed
++    fn domain_val(&mut self, set: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
++        self.listed_or_walked(
++            st,
++            set,
++            env,
++            |s| {
++                let set = s.value(set, env, st)?;
++                s.enumerable(set, None).map(SetVal::Value)
++            },
++            |set| set,
++        )
++    }
++
++    /// What `list` gives, or `walk` of the set `e` where listing it declines and a walk of Init
++    /// can visit its members one by one instead
++    pub(super) fn listed_or_walked<T>(
++        &mut self,
++        st: &St<'a>,
++        e: &'a Expr,
++        env: &Env<'a>,
++        list: impl FnOnce(&mut Self) -> R<T>,
++        walk: impl FnOnce(SetVal<'a>) -> T,
++    ) -> R<T> {
++        if !self.runs_init(st) {
++            return list(self);
++        }
++        // a value may hold a powerset of more members than a walk lists
++        if matches!(self.form(st, e, env), SetClass::Lazy(LazyForm::Subset))
++            && let Ok(set) = self.attempt(|s| s.set_val(e, env, st))
++            && set.is_large_powerset()
++        {
++            return Ok(walk(set));
++        }
++        match self.attempt(list) {
++            Err(Halt::Decline(whole)) => match self.attempt(|s| s.set_val(e, env, st)) {
++                Ok(set) if set.walks_apart() => Ok(walk(set)),
++                Ok(_) => Err(Halt::Decline(whole)),
++                Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
++                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
++            },
++            listed => listed,
++        }
++    }
++}
+diff --git a/crates/gen/src/pipeline/specialize/value.rs b/crates/gen/src/pipeline/specialize/value.rs
+index 4b290470d..667104877 100644
+--- a/crates/gen/src/pipeline/specialize/value.rs
++++ b/crates/gen/src/pipeline/specialize/value.rs
+@@ -35,7 +35,7 @@ use crate::pipeline::core_ir::{CoreVal, Sort};
+ use crate::pipeline::types::DeclineReason;
+ 
+ pub(super) use access::SEQ_ROOM;
+-pub(super) use build::{all_static, static_domains};
++pub(super) use build::{all_static, static_domain, static_domains};
+ pub(super) use compare::{comparable, contains_model, mixed};
+ pub(super) use quantify::INIT_LISTED;
+ 
+diff --git a/crates/gen/src/pipeline/specialize/value/build.rs b/crates/gen/src/pipeline/specialize/value/build.rs
+index bbdface1a..d67319902 100644
+--- a/crates/gen/src/pipeline/specialize/value/build.rs
++++ b/crates/gen/src/pipeline/specialize/value/build.rs
+@@ -18,7 +18,7 @@ use super::compare::{comparable, mixed};
+ use super::quantify::{CHOOSE_NONE, INIT_LISTED};
+ use crate::pipeline::analysis::{LazyForm, SetClass};
+ use crate::pipeline::core_ir::{
+-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
++    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
+ };
+ use crate::pipeline::types::TrapReason;
+ 
+@@ -711,9 +711,9 @@ impl<'a> Spec<'a> {
+             .collect::<R<Vec<_>>>()?;
+         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
+         self.charge_product(choices.iter().zip(sizes), id)?;
+-        let most = match self.phase {
+-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
+-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
++        let most = match self.regs {
++            Some(_) => INIT_LISTED,
++            None => super::super::MAX_UNROLL,
+         };
+         let rows = ops::product_rows(factors, most, what);
+         let rows = self.op(rows, id)?;
+@@ -841,7 +841,7 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
+ }
+ 
+ /// The set `domain` is when its members are known at compile time
+-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
++pub(in crate::pipeline::specialize) fn static_domain(domain: &Domain) -> Option<CanonValue> {
+     match domain {
+         Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
+         Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,
+diff --git a/crates/gen/tests/init_survey.rs b/crates/gen/tests/init_survey.rs
+new file mode 100644
+index 000000000..7be57776c
+--- /dev/null
++++ b/crates/gen/tests/init_survey.rs
+@@ -0,0 +1,169 @@
++//! One corpus model's walk of Init against its listing; run by hand over the corpus
++
++use std::collections::HashMap;
++use std::ops::ControlFlow;
++use std::path::Path;
++use std::time::Instant;
++
++use warpspec_abi::initial::{InitialEnd, InitialFault, InitialJudgment};
++use warpspec_cranelift::Hosts;
++use warpspec_cranelift::initial::InitialModel;
++use warpspec_gen::pipeline::core_ir::verify_core;
++use warpspec_gen::pipeline::lower::init::{InitEnd, InitStage};
++use warpspec_gen::pipeline::lower::{init_states, lower_raw};
++use warpspec_gen::pipeline::passes::{analyze, specialize};
++use warpspec_gen::pipeline::schema::infer_schema;
++use warpspec_gen::pipeline::types::CompiledArtifact;
++use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
++use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
++
++fn survey(spec: &Path, cfg: &Path) -> String {
++    let started = startup(
++        spec,
++        cfg,
++        RunConfig::recorded(Options::default(), Limits::default()),
++        |outcome| match outcome {
++            StartupOutcome::Ready(ready) => Some(ready.snapshot().map(|s| s.clone())),
++            StartupOutcome::Settled(_) => None,
++        },
++    );
++    let snapshot = match started {
++        Ok(Some(Ok(s))) => s,
++        Ok(Some(Err(e))) => return format!("SNAPSHOT\t{e:?}"),
++        Ok(None) => return "SETTLED".into(),
++        Err(e) => return format!("STARTUP\t{e:?}"),
++    };
++    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
++    let input = match snapshot.compiler_input(request) {
++        Ok(i) => i,
++        Err(e) => return format!("INPUT\t{e:?}"),
++    };
++    let t = Instant::now();
++    let core = analyze(&input, CompileOptions::default())
++        .and_then(infer_schema)
++        .and_then(specialize)
++        .and_then(verify_core);
++    let core = match core {
++        Ok(c) => c,
++        Err(e) => return format!("DECLINED\t{e:?}"),
++    };
++    let front = t.elapsed();
++    if let Err(why) = &core.program().initial {
++        return format!("NOWALK\t{front:?}\t{why:?}");
++    }
++    let listed = match init_states(&core) {
++        Ok(l) => l,
++        Err(e) => return format!("UNLISTED\t{front:?}\t{e:?}"),
++    };
++    let t = Instant::now();
++    let (m, _) = match lower_raw(&core) {
++        Ok(m) => m,
++        Err(e) => return format!("LOWER\t{front:?}\t{e:?}"),
++    };
++    let CompiledArtifact::Verdict(m) = m else {
++        return "PROBE".into();
++    };
++    let lower = t.elapsed();
++    let native = match InitialModel::compile(&m, &Hosts::default()) {
++        Ok(Some(n)) => n,
++        Ok(None) => return "NOFN".into(),
++        Err(e) => return format!("NATIVE\t{front:?}\t{e:?}"),
++    };
++    let mut expected: HashMap<u32, (Vec<u64>, &str)> = (listed.at.iter())
++        .zip(listed.kept())
++        .map(|(at, w)| (*at, (w.to_vec(), "keep")))
++        .collect();
++    for p in &listed.pruned {
++        expected.insert(p.at, (p.words.clone().unwrap_or_default(), "prune"));
++    }
++    let sites = &core.program().sites;
++    let text = |f: &InitialFault| {
++        let s = f.site.map(|s| &sites[s as usize]);
++        format!("{:?} {:?}", f.kind, s.map(|s| (&s.label, s.expr)))
++    };
++    let want = match &listed.end {
++        InitEnd::Complete => "complete".to_string(),
++        InitEnd::Fault(f) => {
++            let t = text(&InitialFault {
++                kind: f.fault,
++                site: Some(f.site.0),
++            });
++            match &f.stage {
++                InitStage::Init => t,
++                InitStage::Constraint { index, state } => {
++                    expected.insert(f.after, (state.clone(), "fault"));
++                    format!("constraint {index}: {t}")
++                }
++            }
++        }
++        InitEnd::View { .. } => "view".into(),
++    };
++    let (mut n, mut bad, mut stop) = (0u32, None, None);
++    let words = m.meta.words as usize;
++    let t = Instant::now();
++    let end = native
++        .walk(256, &mut |states| {
++            for s in states.chunks_exact(words.max(1)) {
++                let (said, fault) = match native.judge(s).unwrap() {
++                    InitialJudgment::Keep => ("keep", None),
++                    InitialJudgment::Prune => ("prune", None),
++                    InitialJudgment::Fault { index, fault } => (
++                        "fault",
++                        Some(format!("constraint {index}: {}", text(&fault))),
++                    ),
++                };
++                match expected.get(&n) {
++                    Some((w, j)) if *j == said && (w == s || (w.is_empty() && said == "prune")) => {
++                    }
++                    other => {
++                        bad = Some(format!("state {n}: {said} {s:?}, listed {other:?}"));
++                        return ControlFlow::Break(());
++                    }
++                }
++                n += 1;
++                if fault.is_some() {
++                    stop = fault;
++                    return ControlFlow::Break(());
++                }
++            }
++            ControlFlow::Continue(())
++        })
++        .unwrap();
++    let walk = t.elapsed();
++    if let Some(bad) = bad {
++        return format!("DIFFERS\t{bad}");
++    }
++    let got = match (stop, end) {
++        (Some(f), _) => f,
++        (None, InitialEnd::Complete) => "complete".into(),
++        (None, InitialEnd::Fault(f)) => text(&f),
++        (None, InitialEnd::Stopped) => "stopped".into(),
++    };
++    if want == "view" {
++        return format!("VIEW\t{n} walked, {} listed", expected.len());
++    }
++    match got == want && n as usize == expected.len() {
++        true => format!("OK\t{n}\t{front:?}\t{lower:?}\t{walk:?}\t{got}"),
++        false => format!("ENDS\t{n} {got}\tlisted {} {want}", expected.len()),
++    }
++}
++
++#[test]
++#[ignore = "takes one model from INIT_MODEL"]
++fn a_models_init_walks_as_listed() {
++    let model = std::env::var("INIT_MODEL").unwrap();
++    let (spec, cfg) = model.split_once('\t').unwrap();
++    let (spec, cfg) = (spec.to_owned(), cfg.to_owned());
++    let said = std::thread::Builder::new()
++        .stack_size(1 << 28)
++        .spawn(move || {
++            format!(
++                "{spec}\t{cfg}\t{}",
++                survey(Path::new(&spec), Path::new(&cfg))
++            )
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++    println!("SURVEY\t{}", said.replace('\n', " "));
++}
+diff --git a/crates/gen/tests/pipeline_init.rs b/crates/gen/tests/pipeline_init.rs
+index f13ab623d..aafd7ef0c 100644
+--- a/crates/gen/tests/pipeline_init.rs
++++ b/crates/gen/tests/pipeline_init.rs
+@@ -637,7 +637,7 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
+         let m = meta(&pkg);
+         let lowered = &pkg.lir().unwrap().meta;
+         assert_eq!(lowered.init_at, [1, 3, 2]);
+-        assert_eq!(lowered.init_pruned, [1]);
++        assert_eq!(lowered.checks.pruned_codes().unwrap().init, [1]);
+         if !target.is_gpu() {
+             use warpspec_abi::wire::claim::UnkeyedInit;
+             assert_eq!(
+diff --git a/crates/gen/tests/pipeline_layout.rs b/crates/gen/tests/pipeline_layout.rs
+index 8bd0a16ac..9a9ebe0c7 100644
+--- a/crates/gen/tests/pipeline_layout.rs
++++ b/crates/gen/tests/pipeline_layout.rs
+@@ -129,7 +129,7 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
+     assert_eq!(m.meta.tlc_action_ids, [0, 0, 1, 1]);
+     assert_eq!(p.layout().slot_names(), ["Next", "Next", "Next", "Next"]);
+     assert!(m.meta.optimized);
+-    assert!(!m.meta.dropped_checks);
++    assert!(m.meta.checks.verdict().is_ok());
+     assert!(m.meta.sites.iter().any(|s| s.fault
+         == warpspec_abi::FaultKind::ConstraintError(warpspec_abi::FaultCause::AssertFalse)));
+     let mut broken = m.clone().into_module();
+@@ -178,7 +178,7 @@ Sym == Permutations({a, b})
+     let CompiledArtifact::Probe(m) = p.artifact() else {
+         panic!("expected probe")
+     };
+-    assert!(m.meta.optimized && m.meta.dropped_checks);
++    assert!(m.meta.optimized && m.meta.checks.verdict().is_err());
+     assert_eq!(m.meta.layout, Some(LayoutId::of(p.layout())));
+     assert_eq!(
+         verify(m.clone().into_module()).err(),
+diff --git a/crates/gen/tests/pipeline_parity.rs b/crates/gen/tests/pipeline_parity.rs
+index 9e4e4e3c4..46519f785 100644
+--- a/crates/gen/tests/pipeline_parity.rs
++++ b/crates/gen/tests/pipeline_parity.rs
+@@ -1687,7 +1687,7 @@ Inv == x = 1",
+         .compiled
+         .expect("startup gives snapshot")
+         .expect("compiles with arena sink");
+-    assert_eq!(model.lir().meta.init_pruned, vec![1]);
++    assert_eq!(model.lir().meta.checks.pruned_codes().unwrap().init, [1]);
+     assert_eq!(model.lir().meta.init_at, vec![1, 0]);
+     assert_eq!(
+         model.found().stop,
+diff --git a/crates/gen/tests/pipeline_sparse_core.rs b/crates/gen/tests/pipeline_sparse_core.rs
+index 78532a204..1cf447493 100644
+--- a/crates/gen/tests/pipeline_sparse_core.rs
++++ b/crates/gen/tests/pipeline_sparse_core.rs
+@@ -211,6 +211,9 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
+     CoreProgram {
+         vars: 1,
+         init: Action::Disabled,
++        initial: Err(DeclineReason::UnsupportedFeature {
++            why: "no Init".into(),
++        }),
+         next: vec![],
+         invariants: vec![],
+         live: None,
+diff --git a/crates/gen/tests/pipeline_specialize.rs b/crates/gen/tests/pipeline_specialize.rs
+index c77ad8c18..3f0369493 100644
+--- a/crates/gen/tests/pipeline_specialize.rs
++++ b/crates/gen/tests/pipeline_specialize.rs
+@@ -588,8 +588,8 @@ fn interp_search(m: &Module) -> Found {
+         .enumerate()
+         .map(|(i, s)| (place(i), Ok(*s)))
+         .chain(
+-            m.meta
+-                .init_pruned
++            (m.meta.checks.pruned_codes())
++                .map_or(&[][..], |codes| &codes.init)
+                 .iter()
+                 .enumerate()
+                 .map(|(j, &code)| (place(kept.len() + j), Err(code))),
+@@ -1457,7 +1457,7 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
+     let Some(Ok(CompiledArtifact::Verdict(m))) = &verdict.compiled else {
+         panic!("a verdict module");
+     };
+-    assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
++    assert!(m.meta.checks.pruned_codes().is_some());
+     assert!(m.func("pruned").is_some());
+     assert_eq!(both(&verdict).stop.as_deref(), Some("pruned 1"));
+ 
+@@ -1465,7 +1465,10 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
+     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+         panic!("a probe module");
+     };
+-    assert!(p.meta.pruned_checks && !p.meta.pruned_lowered);
++    assert_eq!(
++        p.meta.checks,
++        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Pruned)
++    );
+     assert!(p.func("pruned").is_none());
+     let cp = CompiledProbe::compile(p).expect("Cranelift compiles the probe");
+     let c = bfs::count(&cp);
+@@ -2046,7 +2049,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
+     // two of Init's six states are pruned: generated, never kept, and placed in Init's order
+     assert_eq!(m.meta.init_generated, 6);
+     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3]);
+-    assert!(m.meta.init_pruned.is_empty());
++    assert!(m.meta.checks.pruned_codes().unwrap().init.is_empty());
+     assert_eq!(
+         both(&ran),
+         Found {
+@@ -2069,7 +2072,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
+         Verdict::Violated { invariant } if invariant == "Inv"
+     ));
+     let m = verdict(&ran);
+-    assert_eq!(m.meta.init_pruned, vec![1]);
++    assert_eq!(m.meta.checks.pruned_codes().unwrap().init, [1]);
+     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
+     assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
+     // the counterexample ends at the pruned x = 5, which the decoder gives
+@@ -3273,6 +3276,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
+             def: Def::ReadRegister {
+                 key: register(),
+                 site: state,
++                unset: None,
+             },
+         }]),
+         None
+@@ -3839,7 +3843,7 @@ fn a_promoted_property_stays_in_the_compiled_invariants() {
+     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+         panic!("a probe module");
+     };
+-    assert!(!p.meta.dropped_checks);
++    assert!(p.meta.checks.verdict().is_ok());
+     let ran = run(
+         "watched_verdict",
+         WATCHED,
+@@ -3869,9 +3873,12 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
+     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
+         panic!("a probe module");
+     };
+-    assert!(p.meta.dropped_checks);
++    assert!(matches!(
++        p.meta.checks,
++        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Configured(_))
++    ));
+     // the metadata a GPU search reads keeps the mark, which its search refuses
+-    assert!(ModelMeta::new("Watched", p, None).dropped_checks);
++    assert_eq!(ModelMeta::new("Watched", p, None).checks, p.meta.checks);
+     assert_eq!(
+         warpspec_lir::verify(p.clone().into_module()).err(),
+         Some(warpspec_lir::VerifyError::DroppedChecks)
+diff --git a/crates/gen/tests/runtime_init.rs b/crates/gen/tests/runtime_init.rs
+new file mode 100644
+index 000000000..03579e2cc
+--- /dev/null
++++ b/crates/gen/tests/runtime_init.rs
+@@ -0,0 +1,431 @@
++//! Init as a run walks it, held to the states the compiler lists: every state in order with
++//! its repeats, what the CONSTRAINTs say of each, and the place and site of the error that
++//! ends the walk. The native walk and the LIR interpreter's must agree, whatever the size of
++//! the blocks the states arrive in
++
++use std::ops::ControlFlow;
++
++use warpspec_abi::initial::{InitialEnd, InitialFault, InitialJudgment};
++use warpspec_cranelift::Hosts;
++use warpspec_cranelift::initial::InitialModel;
++use warpspec_gen::pipeline::core_ir::{FaultSite, verify_core};
++use warpspec_gen::pipeline::lower::init::{InitEnd, InitStage, InitStates};
++use warpspec_gen::pipeline::lower::{init_states, lower_raw};
++use warpspec_gen::pipeline::passes::{analyze, specialize};
++use warpspec_gen::pipeline::schema::infer_schema;
++use warpspec_gen::pipeline::types::{CompiledArtifact, LowerError};
++use warpspec_gen::pipeline::{
++    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
++};
++use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
++use warpspec_lir::interp::{Error, Interp, Sink, Value};
++use warpspec_lir::ir::Int;
++use warpspec_lir::verify::{INITIAL_CONSTRAINT, INITIAL_STATES};
++
++/// What a run sees of Init, in order
++#[derive(Debug, PartialEq, Eq)]
++struct Walked {
++    states: Vec<(Vec<u64>, InitialJudgment)>,
++    end: InitialEnd,
++}
++
++/// What a check does with the initial states, as the search does: it stops at the first
++/// CONSTRAINT that raises
++fn listed(init: &InitStates) -> Walked {
++    let mut rows: Vec<(u32, Vec<u64>, InitialJudgment)> = (init.at.iter())
++        .zip(init.kept())
++        .map(|(at, words)| (*at, words.to_vec(), InitialJudgment::Keep))
++        .collect();
++    rows.extend(init.pruned.iter().map(|p| {
++        let words = p.words.clone().expect("a pruned state the layout holds");
++        (p.at, words, InitialJudgment::Prune)
++    }));
++    let end = match &init.end {
++        InitEnd::Complete => InitialEnd::Complete,
++        InitEnd::Fault(f) => {
++            let fault = InitialFault {
++                kind: f.fault,
++                site: Some(f.site.0),
++            };
++            match &f.stage {
++                InitStage::Init => InitialEnd::Fault(fault),
++                InitStage::Constraint { index, state } => {
++                    let index = u32::try_from(*index).unwrap();
++                    rows.push((
++                        f.after,
++                        state.clone(),
++                        InitialJudgment::Fault { index, fault },
++                    ));
++                    InitialEnd::Stopped
++                }
++            }
++        }
++        InitEnd::View { .. } => panic!("no case has a VIEW"),
++    };
++    rows.sort_by_key(|(at, ..)| *at);
++    assert!((0u32..).zip(&rows).all(|(i, (at, ..))| i == *at));
++    Walked {
++        states: rows.into_iter().map(|(_, words, j)| (words, j)).collect(),
++        end,
++    }
++}
++
++fn same_error(a: &FaultSite, b: &FaultSite) -> bool {
++    (a.cause, &a.label, a.expr) == (b.cause, &b.label, b.expr)
++}
++
++impl Walked {
++    /// Each fault at the first site that reports the same error, as the listing and the walk
++    /// each have sites of their own
++    fn settled(mut self, sites: &[FaultSite]) -> Self {
++        let first = |f: InitialFault| InitialFault {
++            kind: f.kind,
++            site: f.site.map(|at| {
++                let same = sites
++                    .iter()
++                    .position(|s| same_error(s, &sites[at as usize]));
++                u32::try_from(same.unwrap()).unwrap()
++            }),
++        };
++        for (_, judgment) in &mut self.states {
++            if let InitialJudgment::Fault { fault, .. } = judgment {
++                *fault = first(*fault);
++            }
++        }
++        if let InitialEnd::Fault(fault) = &mut self.end {
++            *fault = first(*fault);
++        }
++        self
++    }
++}
++
++fn words(v: &Value) -> Vec<u64> {
++    let Value::Array(xs) = v else {
++        panic!("a state that is no array: {v:?}")
++    };
++    (xs.iter())
++        .map(|x| u64::try_from(x.bits().unwrap()).unwrap())
++        .collect()
++}
++
++fn word(v: &Value) -> u64 {
++    u64::try_from(v.bits().unwrap()).unwrap()
++}
++
++struct Collect<'a> {
++    judge: &'a dyn Fn(&[u64]) -> InitialJudgment,
++    states: Vec<(Vec<u64>, InitialJudgment)>,
++}
++
++impl Collect<'_> {
++    fn take(&mut self, state: &[u64]) -> ControlFlow<()> {
++        let judgment = (self.judge)(state);
++        self.states.push((state.to_vec(), judgment));
++        match judgment {
++            InitialJudgment::Keep | InitialJudgment::Prune => ControlFlow::Continue(()),
++            InitialJudgment::Fault { .. } => ControlFlow::Break(()),
++        }
++    }
++}
++
++impl Sink for Collect<'_> {
++    fn generated(&mut self) {
++        panic!("a successor in Init")
++    }
++    fn overflow(&mut self) {
++        panic!("a successor's overflow in Init")
++    }
++    fn emit(&mut self, _: Value) {
++        panic!("a successor in Init")
++    }
++    fn pruned(&mut self, _: u32) {
++        panic!("a pruned successor in Init")
++    }
++    fn initial(&mut self, state: Value) -> Result<bool, Error> {
++        Ok(self.take(&words(&state)).is_break())
++    }
++}
++
++/// What startup leaves of a check
++fn started(name: &str, body: &str, cfg: &str) -> std::sync::Arc<StartupSnapshot> {
++    let dir = tempfile::tempdir().unwrap();
++    let spec = dir.path().join(format!("{name}.tla"));
++    let source =
++        format!("---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets\n{body}\n====\n");
++    std::fs::write(&spec, source).unwrap();
++    std::fs::write(spec.with_extension("cfg"), format!("{cfg}\n")).unwrap();
++    startup(
++        &spec,
++        &spec.with_extension("cfg"),
++        RunConfig::recorded(Options::default(), Limits::default()),
++        |outcome| match outcome {
++            StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
++            StartupOutcome::Settled(_) => panic!("{name}: settled at startup"),
++        },
++    )
++    .unwrap()
++}
++
++/// Why no run walks the Init of a check
++fn declined(name: &str, body: &str) -> DeclineReason {
++    let snapshot = started(name, body, INIT_NEXT);
++    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
++    let input = snapshot.compiler_input(request).unwrap();
++    let layout = infer_schema(analyze(&input, CompileOptions::default()).unwrap()).unwrap();
++    match specialize(layout) {
++        Err(LowerError::Declined(why)) => why,
++        Err(other) => panic!("{name}: {other:?}"),
++        Ok(core) => (verify_core(core).unwrap().program().initial.clone()).unwrap_err(),
++    }
++}
++
++/// The listed states of a check, and the native and interpreted walks of each block size
++fn walks(name: &str, body: &str, cfg: &str) -> Walked {
++    let snapshot = started(name, body, cfg);
++    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
++    let input = snapshot.compiler_input(request).unwrap();
++    let facts = analyze(&input, CompileOptions::default()).unwrap();
++    let core = verify_core(specialize(infer_schema(facts).unwrap()).unwrap()).unwrap();
++    if let Err(why) = &core.program().initial {
++        panic!("{name}: no walk of Init: {why:?}");
++    }
++    let sites = &core.program().sites;
++    let expected = listed(&init_states(&core).unwrap()).settled(sites);
++    let (CompiledArtifact::Verdict(m), _) = lower_raw(&core).unwrap() else {
++        panic!("{name}: a probe")
++    };
++
++    let interp = Interp::new(m.module()).unwrap();
++    let judge = |s: &[u64]| {
++        let state = s.iter().map(|w| Value::int(Int::U64, i128::from(*w)));
++        let mut args = [Value::Array(state.collect())];
++        let code = interp.call(INITIAL_CONSTRAINT, &mut args, None).unwrap();
++        InitialJudgment::from_code(word(&code)).unwrap()
++    };
++    let mut sink = Collect {
++        judge: &judge,
++        states: Vec::new(),
++    };
++    let code = interp
++        .call(INITIAL_STATES, &mut [], Some(&mut sink))
++        .unwrap();
++    let interpreted = Walked {
++        states: sink.states,
++        end: InitialEnd::from_code(word(&code)).unwrap(),
++    }
++    .settled(sites);
++    assert_eq!(interpreted, expected, "{name}: interpreted");
++
++    let native = InitialModel::compile(&m, &Hosts::default())
++        .unwrap()
++        .unwrap();
++    for block in [1, 2, 3, 64] {
++        let judge = |s: &[u64]| native.judge(s).unwrap();
++        let mut sink = Collect {
++            judge: &judge,
++            states: Vec::new(),
++        };
++        let end = native
++            .walk(block, &mut |states| {
++                assert!(!states.is_empty() && states.len() <= block * m.meta.words as usize);
++                (states.chunks_exact(m.meta.words as usize)).try_for_each(|s| sink.take(s))
++            })
++            .unwrap();
++        let native = Walked {
++            states: sink.states,
++            end,
++        }
++        .settled(sites);
++        assert_eq!(native, expected, "{name}: native, in blocks of {block}");
++    }
++    expected
++}
++
++const INIT_NEXT: &str = "INIT Init\nNEXT Next";
++
++#[test]
++fn every_initial_state_arrives_in_order_with_its_repeats() {
++    let w = walks(
++        "Repeats",
++        "VARIABLES x, y\n\
++         Init == (x = 1 /\\ y \\in {3, 2}) \\/ (x \\in {1, 0} /\\ y = 2)\n\
++         Next == UNCHANGED <<x, y>>",
++        INIT_NEXT,
++    );
++    assert_eq!(w.end, InitialEnd::Complete);
++    assert_eq!(w.states.len(), 4);
++    // x = 1, y = 2 comes from both disjuncts
++    assert_eq!(w.states[0], w.states[3]);
++    assert_ne!(w.states[0], w.states[1]);
++    assert_ne!(w.states[0], w.states[2]);
++}
++
++#[test]
++fn an_error_in_init_keeps_the_states_before_it() {
++    let w = walks(
++        "LateFault",
++        "VARIABLE x\nInit == x = 1 \\/ x = 2 \\/ x = 1 \\div 0\nNext == UNCHANGED x",
++        INIT_NEXT,
++    );
++    assert_eq!(w.states.len(), 2);
++    assert!(matches!(w.end, InitialEnd::Fault(f) if f.kind.raised().is_some()));
++}
++
++#[test]
++fn constraints_answer_for_each_state_as_listed() {
++    let body = "VARIABLE x\nInit == x \\in 0..4\nNext == UNCHANGED x\n\
++                Odd == x % 2 = 1\nSmall == 10 \\div (3 - x) > 0";
++    let w = walks("Pruned", body, "INIT Init\nNEXT Next\nCONSTRAINT Odd");
++    let judged: Vec<_> = w.states.iter().map(|(_, j)| *j).collect();
++    use InitialJudgment::{Fault, Keep, Prune};
++    assert_eq!(judged, [Prune, Keep, Prune, Keep, Prune]);
++
++    // the second constraint raises on x = 3, which the first keeps
++    let w = walks(
++        "Raises",
++        body,
++        "INIT Init\nNEXT Next\nCONSTRAINTS Odd Small",
++    );
++    assert_eq!(w.end, InitialEnd::Stopped);
++    assert_eq!(w.states.len(), 4);
++    assert!(matches!(w.states[3].1, Fault { index: 1, .. }));
++}
++
++#[test]
++fn structured_values_are_stored_as_listed() {
++    let w = walks(
++        "Structured",
++        "VARIABLES f, s, r\n\
++         Init == /\\ f \\in [1..2 -> {\"a\", \"b\"}]\n\
++         \x20       /\\ s \\in {<<>>, <<1>>, <<2, 1>>}\n\
++         \x20       /\\ r \\in [up: BOOLEAN, left: SUBSET {1, 2}]\n\
++         Next == UNCHANGED <<f, s, r>>",
++        INIT_NEXT,
++    );
++    assert_eq!(w.end, InitialEnd::Complete);
++    assert_eq!(w.states.len(), 4 * 3 * 8);
++}
++
++#[test]
++fn sets_too_large_to_write_out_keep_their_order() {
++    let last = |w: &Walked| w.states.last().unwrap().0.clone();
++    let functions = walks(
++        "Functions",
++        "VARIABLE f\nInit == f \\in [1..6 -> 1..4]\nNext == UNCHANGED f",
++        INIT_NEXT,
++    );
++    assert_eq!(functions.states.len(), 4096);
++    assert_ne!(functions.states[0].0, last(&functions));
++    let nested = walks(
++        "Nested",
++        "VARIABLES t, n\n\
++         Init == /\\ t \\in (1..20) \\X [a: BOOLEAN, b: SUBSET {1, 2, 3}] \\X {\"p\", \"q\"}\n\
++         \x20       /\\ n \\in 1..9\n\
++         Next == UNCHANGED <<t, n>>",
++        INIT_NEXT,
++    );
++    assert_eq!(nested.states.len(), 20 * 16 * 2 * 9);
++}
++
++#[test]
++fn a_large_powerset_is_walked_by_size_and_then_by_member() {
++    let whole = walks(
++        "Powerset",
++        "VARIABLE s\nInit == s \\in SUBSET (1..13)\nNext == UNCHANGED s",
++        INIT_NEXT,
++    );
++    assert_eq!(whole.states.len(), 8192);
++    let factor = walks(
++        "Factor",
++        "VARIABLE s\n\
++         Init == s \\in {3, 1} \\X SUBSET (4..16)\n\
++         Next == UNCHANGED s",
++        INIT_NEXT,
++    );
++    assert_eq!(factor.states.len(), 2 * 8192);
++}
++
++#[test]
++fn a_filter_of_a_large_set_keeps_its_members_as_listed() {
++    let w = walks(
++        "Filtered",
++        "VARIABLE f\n\
++         Init == f \\in {g \\in [1..7 -> 1..4] : \\A i \\in 1..6 : g[i] <= g[i + 1]}\n\
++         Next == UNCHANGED f",
++        INIT_NEXT,
++    );
++    // multisets of size 7 over 4 values
++    assert_eq!(w.states.len(), 120);
++}
++
++#[test]
++fn quantifiers_of_init_visit_contexts_as_listed() {
++    let w = walks(
++        "Contexts",
++        "VARIABLES x, y, f\n\
++         Init == \\E a \\in 1..30, b \\in {3, 1, 2}, g \\in [1..2 -> 0..1] :\n\
++         \x20         /\\ x = a + b\n\
++         \x20         /\\ y = b\n\
++         \x20         /\\ f = g\n\
++         Next == UNCHANGED <<x, y, f>>",
++        INIT_NEXT,
++    );
++    assert_eq!(w.states.len(), 30 * 3 * 4);
++}
++
++#[test]
++fn a_known_filter_inside_a_product_keeps_its_rows_as_listed() {
++    for (name, init, states) in [
++        ("Tuples", "x \\in {y \\in 1..4 : y # 2} \\X (1..2)", 6),
++        ("Records", "x \\in [a : {y \\in 1..4 : y # 2}, b : 1..2]", 6),
++        ("Maps", "x \\in [1..2 -> {y \\in 1..4 : y # 2}]", 9),
++        ("Meet", "x \\in [a : (1..4) \\cap (2..6), b : 1..2]", 6),
++        ("Minus", "x \\in ((1..6) \\ {2, 3}) \\X (1..2)", 8),
++        (
++            "Powerset",
++            "x \\in {s \\in SUBSET (1..10) : Cardinality(s) = 3} \\X (1..2)",
++            240,
++        ),
++        (
++            "Functions",
++            "x \\in [a : {f \\in [1..4 -> 1..4] : f[1] = f[2]}, b : 1..2]",
++            128,
++        ),
++        (
++            "Outer",
++            "\\E n \\in 1..3 : x \\in {y \\in 1..4 : y # n} \\X (1..2)",
++            18,
++        ),
++    ] {
++        let body = format!("VARIABLE x\nInit == {init}\nNext == UNCHANGED x");
++        let w = walks(name, &body, INIT_NEXT);
++        assert_eq!(w.end, InitialEnd::Complete, "{name}");
++        assert_eq!(w.states.len(), states, "{name}");
++    }
++}
++
++/// TLC asks the filter inside a product for a member before it gives out the row built from the
++/// member before, so an error in the filter comes one row sooner than nested loops would give
++#[test]
++fn a_filter_inside_a_product_is_left_to_the_interpreter() {
++    for (name, set) in [
++        ("Tuples", "{D \\in SUBSET (1..3) : P(D)} \\X {1, 2}"),
++        ("Records", "[a : {1, 2}, b : {D \\in SUBSET (1..3) : P(D)}]"),
++        ("Maps", "[{1, 2} -> {D \\in SUBSET (1..3) : P(D)}]"),
++    ] {
++        let body = format!(
++            "VARIABLES s, n\n\
++             P(E) == IF E = {{3}} THEN 1 \\div 0 = 1 ELSE E # {{1}}\n\
++             Init == n = 0 /\\ s \\in {set}\n\
++             Next == UNCHANGED <<s, n>>"
++        );
++        let why = declined(name, &body);
++        assert!(
++            matches!(
++                why,
++                DeclineReason::UnsupportedFeature { .. } | DeclineReason::IdentitySensitive { .. }
++            ),
++            "{name}: {why:?}"
++        );
++    }
++}
+diff --git a/crates/gen/tests/runtime_init_effects.rs b/crates/gen/tests/runtime_init_effects.rs
+new file mode 100644
+index 000000000..543120450
+--- /dev/null
++++ b/crates/gen/tests/runtime_init_effects.rs
+@@ -0,0 +1,240 @@
++//! What Init prints, sets and reads as a run walks it: in TLC's order, in a loop or not, and
++//! each state judged before the walk goes on
++
++use std::cell::RefCell;
++use std::collections::BTreeMap;
++use std::ops::ControlFlow;
++
++use warpspec_abi::initial::{InitialEnd, InitialJudgment};
++use warpspec_cranelift::Hosts;
++use warpspec_cranelift::initial::InitialModel;
++use warpspec_gen::pipeline::core_ir::{InitialSource, verify_core};
++use warpspec_gen::pipeline::lower::lower_raw;
++use warpspec_gen::pipeline::passes::{analyze, specialize};
++use warpspec_gen::pipeline::schema::infer_schema;
++use warpspec_gen::pipeline::types::CompiledArtifact;
++use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
++use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
++use warpspec_lir::cpu::RuntimeHooks;
++
++#[derive(Default)]
++struct World {
++    registers: BTreeMap<i64, i64>,
++    line: String,
++    log: Vec<String>,
++}
++
++thread_local! {
++    static WORLD: RefCell<World> = RefCell::default();
++}
++
++fn world<T>(f: impl FnOnce(&mut World) -> T) -> T {
++    WORLD.with_borrow_mut(f)
++}
++
++extern "C" fn level() -> i64 {
++    unreachable!("no case reads the level")
++}
++extern "C" fn reg_has(fx: u64, i: i64) -> bool {
++    assert_eq!(fx, 0);
++    world(|w| w.registers.contains_key(&i))
++}
++extern "C" fn reg_get(fx: u64, i: i64) -> i64 {
++    assert_eq!(fx, 0);
++    world(|w| w.registers[&i])
++}
++extern "C" fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
++    assert_eq!((on, fx), (true, 0));
++    world(|w| {
++        w.registers.insert(i, v);
++        w.log.push(format!("set {i} {v}"));
++    });
++    0
++}
++extern "C" fn pr_begin(on: bool, fx: u64) -> u64 {
++    assert_eq!((on, fx), (true, 0));
++    0
++}
++extern "C" fn pr_text(tok: u64, _on: bool, word: u64, n: u32) -> u64 {
++    let bytes = &word.to_le_bytes()[..n as usize];
++    world(|w| w.line.push_str(std::str::from_utf8(bytes).unwrap()));
++    tok
++}
++extern "C" fn pr_int(tok: u64, _on: bool, v: i64) -> u64 {
++    world(|w| w.line.push_str(&v.to_string()));
++    tok
++}
++extern "C" fn pr_next(tok: u64, _on: bool) -> u64 {
++    world(|w| w.line.push(' '));
++    tok
++}
++extern "C" fn pr_end(_tok: u64, _on: bool) -> u64 {
++    world(|w| {
++        let line = std::mem::take(&mut w.line);
++        w.log.push(format!("print {line}"));
++    });
++    0
++}
++extern "C" fn expand_begin() -> u64 {
++    unreachable!("Init expands no state")
++}
++extern "C" fn draw(_fx: u64, _bound: u32) -> u32 {
++    unreachable!("no case draws")
++}
++
++const HOOKS: RuntimeHooks = RuntimeHooks {
++    level,
++    reg_has,
++    reg_get,
++    reg_set,
++    pr_begin,
++    pr_text,
++    pr_int,
++    pr_next,
++    pr_end,
++    expand_begin,
++    draw,
++};
++
++struct Ran {
++    source: InitialSource,
++    states: Vec<Vec<u64>>,
++    /// Each effect, and each state as it is generated with what the CONSTRAINT said of it
++    log: Vec<String>,
++    end: InitialEnd,
++    labels: Vec<String>,
++}
++
++/// Walks Init from the registers `from`
++fn run(name: &str, body: &str, cfg: &str, from: &[(i64, i64)]) -> Ran {
++    let dir = tempfile::tempdir().unwrap();
++    let spec = dir.path().join(format!("{name}.tla"));
++    let source = format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\n{body}\n====\n");
++    std::fs::write(&spec, source).unwrap();
++    std::fs::write(
++        spec.with_extension("cfg"),
++        format!("INIT Init\nNEXT Next\n{cfg}\n"),
++    )
++    .unwrap();
++    let snapshot = startup(
++        &spec,
++        &spec.with_extension("cfg"),
++        RunConfig::recorded(Options::default(), Limits::default()),
++        |outcome| match outcome {
++            StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
++            StartupOutcome::Settled(_) => panic!("{name}: settled at startup"),
++        },
++    )
++    .unwrap();
++    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
++    let input = snapshot.compiler_input(request).unwrap();
++    let facts = analyze(&input, CompileOptions::default()).unwrap();
++    let core = verify_core(specialize(infer_schema(facts).unwrap()).unwrap()).unwrap();
++    let initial = match &core.program().initial {
++        Ok(initial) => initial,
++        Err(why) => panic!("{name}: no walk of Init: {why:?}"),
++    };
++    assert!(initial.calls_runtime(), "{name}");
++    let source = initial.source();
++    let labels = (core.program().sites.iter())
++        .map(|s| s.label.clone())
++        .collect();
++    let (CompiledArtifact::Verdict(m), _) = lower_raw(&core).unwrap() else {
++        panic!("{name}: a probe")
++    };
++    let hosts = Hosts::new(m.module(), Some(HOOKS.into()));
++    let native = InitialModel::compile(&m, &hosts).unwrap().unwrap();
++    world(|w| {
++        *w = World {
++            registers: from.iter().copied().collect(),
++            ..World::default()
++        }
++    });
++    let mut states = Vec::new();
++    let end = native
++        .walk(1, &mut |state| {
++            world(|w| w.log.push("state".into()));
++            states.push(state.to_vec());
++            let judgment = native.judge(state).unwrap();
++            world(|w| w.log.push(format!("{judgment:?}")));
++            match judgment {
++                InitialJudgment::Keep | InitialJudgment::Prune => ControlFlow::Continue(()),
++                InitialJudgment::Fault { .. } => ControlFlow::Break(()),
++            }
++        })
++        .unwrap();
++    Ran {
++        source,
++        states,
++        log: world(|w| std::mem::take(&mut w.log)),
++        end,
++        labels,
++    }
++}
++
++#[test]
++fn init_counts_in_a_register_as_it_goes() {
++    let r = run(
++        "Counted",
++        "VARIABLE s\nASSUME TLCSet(1, 0)\n\
++         Init == \\E n \\in 1..40 : TLCSet(1, TLCGet(1) + 1) /\\ s = n * 10 + TLCGet(1)\n\
++         Next == UNCHANGED s",
++        "",
++        &[(1, 0)],
++    );
++    assert_eq!(r.source, InitialSource::Registers);
++    assert_eq!(r.end, InitialEnd::Complete);
++    assert_eq!(r.states.len(), 40);
++    let want: Vec<_> = (1..=40)
++        .flat_map(|n| [format!("set 1 {n}"), "state".into(), "Keep".into()])
++        .collect();
++    assert_eq!(r.log, want);
++}
++
++#[test]
++fn a_constraint_acts_on_a_state_before_init_goes_on() {
++    let r = run(
++        "Interleaved",
++        "VARIABLE x\n\
++         Init == x \\in 1..3 /\\ PrintT(<<\"made\", x>>)\n\
++         Next == UNCHANGED x\n\
++         Odd == TLCSet(7, x) /\\ x % 2 = 1",
++        "CONSTRAINT Odd",
++        &[],
++    );
++    assert_eq!(r.source, InitialSource::Model);
++    let want: Vec<String> = [(1, "Keep"), (2, "Prune"), (3, "Keep")]
++        .into_iter()
++        .flat_map(|(x, judged)| {
++            [
++                format!("print <<\"made\", {x}>>"),
++                "state".into(),
++                format!("set 7 {x}"),
++                judged.into(),
++            ]
++        })
++        .collect();
++    assert_eq!(r.log, want);
++}
++
++#[test]
++fn a_register_no_path_has_set_fails_where_it_is_read() {
++    let r = run(
++        "Unset",
++        "VARIABLE x\n\
++         Init == \\/ x = 1\n\
++         \x20       \\/ TLCSet(3, 5) /\\ x = TLCGet(3)\n\
++         \x20       \\/ x = TLCGet(4)\n\
++         \x20       \\/ TLCSet(4, 1) /\\ x = 9\n\
++         Next == UNCHANGED x",
++        "",
++        &[],
++    );
++    assert_eq!(r.log, ["state", "Keep", "set 3 5", "state", "Keep"]);
++    let InitialEnd::Fault(fault) = r.end else {
++        panic!("{:?}", r.end)
++    };
++    assert!(fault.kind.raised().is_some());
++    let label = &r.labels[fault.site.unwrap() as usize];
++    assert!(label.contains("is not set"), "{label}");
++}
+diff --git a/crates/gen/tests/support/parity.rs b/crates/gen/tests/support/parity.rs
+index 3fc4251dd..663748c02 100644
+--- a/crates/gen/tests/support/parity.rs
++++ b/crates/gen/tests/support/parity.rs
+@@ -1100,7 +1100,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
+ fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
+     let kept = || m.meta.init.chunks_exact(m.meta.words as usize);
+     if !m.meta.view_init_error()
+-        || !m.meta.init_pruned.is_empty()
++        || (m.meta.checks.pruned_codes()).is_some_and(|codes| !codes.init.is_empty())
+         || kept().any(|s| jit.invariants_hold(s) != 0)
+     {
+         return None;
