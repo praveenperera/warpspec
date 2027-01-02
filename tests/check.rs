@@ -124,24 +124,26 @@ fn fan_fill_spill_to_files_keeps_tlc_counts() {
 /// about 200 MiB past the plain search's peak
 #[test]
 fn a_wide_frontier_spills_within_a_byte_budget() {
-    // twelve functions whose entries need 31 bits, beside WideFan's one of 1,024 keys, whose
-    // small entries take 2 KiB
-    let vars: Vec<String> = (1..=12).map(|v| format!("v{v}")).collect();
+    // thirteen functions whose entries all vary and need 31 bits, beside WideFan's one of 1,024
+    // keys, whose small entries take 2 KiB
+    let vars: Vec<String> = (1..=13).map(|v| format!("v{v}")).collect();
     let init: String = vars
         .iter()
-        .map(|v| format!("        /\\ {v} = Wide\n"))
+        .map(|v| format!("        /\\ {v} = Wide(0)\n"))
+        .collect();
+    let next: String = vars
+        .iter()
+        .map(|v| format!(" /\\ {v}' = Wide(n)"))
         .collect();
     let tla = format!(
         "---- MODULE WideSpan ----\n\
          EXTENDS Naturals\n\
          VARIABLES x, {}\n\
-         Wide == [i \\in 1..64 |-> 30000001 * i]\n\
+         Wide(n) == [i \\in 1..64 |-> 100000 * n + i]\n\
          Init == /\\ x = 0\n{init}\
          Next == /\\ x = 0\n        \
-         /\\ \\E n \\in 1..20000 : x' = n /\\ v1' = [v1 EXCEPT ![1] = n]\n        \
-         /\\ UNCHANGED <<{}>>\n====\n",
+         /\\ \\E n \\in 1..20000 : x' = n{next}\n====\n",
         vars.join(", "),
-        vars[1..].join(", "),
     );
     let files = tempfile::tempdir().expect("a temporary directory");
     let spec = files.path().join("WideSpan.tla");
@@ -467,15 +469,16 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
 }
 
 /// 80,000 initial states share one VIEW, and the check counts each one generated, as TLC does
-/// (80,001 generated, 1 distinct). A compiled backend declines an Init that lists so many
+/// (80,001 generated, 1 distinct)
 #[test]
 fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
-    declined_then_answered(
-        "tests/specs/ViewPressure.tla",
-        ("capacity", "an interval of 80000 is too large"),
-        0,
-        (1, 80_001, 1),
-    );
+    for backend in ["jit", "rustc", "auto", "interp"] {
+        let spec = "tests/specs/ViewPressure.tla";
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 80_001, 1), "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -14200,7 +14203,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
     std::fs::write(
         dir.join("Wide18.tla"),
         "---- MODULE Wide18 ----\nEXTENDS Naturals\nVARIABLE x\n\
-         Init == x = [i \\in 1..34 |-> 0]\n\
+         Init == x = [i \\in 1..36 |-> 0]\n\
          Next == \\E i \\in 1..3 : x[i] < 2000000000 /\\\n           \
          x' = [x EXCEPT ![i] = @ + 1000000001]\n====\n",
     )
