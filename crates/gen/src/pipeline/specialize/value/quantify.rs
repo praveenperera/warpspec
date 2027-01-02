@@ -5,7 +5,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::{Bound, Env, LazyArgument};
-use super::super::sets::{Arm, Asked, Choice, TupleWidth};
+use super::super::sets::{Asked, Choice, TupleWidth};
 use super::super::{Halt, R, Spec, St, Trial, members, sorts, static_bool, unsupported};
 use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
@@ -108,7 +108,7 @@ impl<'a> Spec<'a> {
             return Ok(None);
         };
         if bind.tuple
-            || self.constructor(x, env).is_none()
+            || (self.constructor(x, env).is_none() && !self.unlistable(x, env, st)?)
             || self.facts.effects.at(x.id()).any()
             || self.or_declined(|s| s.value(x, env, st))?.is_some()
         {
@@ -319,27 +319,15 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        let filter = |s: &mut Self, set: &'a Expr| {
-            if s.never_at_once(set, &choice.env, st)? {
-                s.value_by(set, &choice.env, st, Demand::Evaluated)?;
+        self.chosen(choice, st, &|s, (set, at)| {
+            if s.never_at_once(set, at, st)? {
+                s.value_by(set, at, st, Demand::Evaluated)?;
                 return s.discarded_set(id);
             }
-            let listed = s.value_class(st, set, &choice.env).class.reduces() == Some(true);
-            let set = s.domain_set(set, &choice.env, st, Demand::Evaluated, id)?;
+            let listed = s.value_class(st, set, at).class.reduces() == Some(true);
+            let set = s.domain_set(set, at, st, Demand::Evaluated, id)?;
             s.order_free(listed, id, |s| s.filter_with(b, set, p, env, st, e))
-        };
-        match choice.first() {
-            Arm::Tested { test, set, rest } => {
-                let test = self.truth(test, &choice.env, st, choice.what())?;
-                self.cond(
-                    test,
-                    |s| filter(s, set),
-                    |s| s.filter_of_choice((b, p), env, &rest, st, e),
-                )
-            }
-            Arm::Other(set) => filter(self, set),
-            Arm::None(case) => self.no_case(case),
-        }
+        })
     }
 
     /// `{b : p}` where no one value holds the members of its base together and the model tells

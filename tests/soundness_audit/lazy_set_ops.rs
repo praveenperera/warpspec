@@ -1221,6 +1221,52 @@ fn a_function_over_no_set_fails_where_tlc_converts_it() {
     );
 }
 
+/// A function over no set that a tuple or a record written out holds is the one TLC selects, and
+/// it lists the domain only once it compares it with anything but a model value
+#[test]
+fn a_selected_function_over_no_set_fails_where_tlc_converts_it() {
+    check_formulas(
+        &[
+            (
+                "DroppedUnbuilt",
+                r"Len(<<[i \in (IF x = 9 THEN {} ELSE V), j \in {1} |-> 1 \div 0]>>) = 1",
+            ),
+            (
+                "DroppedRange",
+                r"Len(<<[i \in (IF x < 9 THEN 1..x ELSE V) |-> i]>>) = 1",
+            ),
+            ("EarlierItems", r"<<a, [k \in V |-> 0]>> # <<b, 1>>"),
+            (
+                "AgainstModelValue",
+                r"V # [i \in (IF x < 9 THEN {1} ELSE V), j \in {1} |-> i]",
+            ),
+        ],
+        &[
+            ("SelectedItem", r"<<[k \in V |-> 0]>>[1] = 1"),
+            ("MemberOfItem", r"a \in {<<[k \in V |-> 0]>>[1]}"),
+            ("LastItem", r"<<1, [k \in V |-> 0]>>[2] \in {1}"),
+            (
+                "SelectedField",
+                r"[a |-> [k \in V |-> 0], b |-> 1].a = [b |-> 1]",
+            ),
+            ("Updated", r"[[k \in V |-> 0] EXCEPT ![1] = 2] = <<1>>"),
+            ("Named", r"\E f \in {<<[k \in V |-> 0]>>[1]} : f = a"),
+            ("SortedTogether", r"{<<[k \in V |-> 0]>>[1], 1} # {}"),
+            ("FirstItems", r"<<[k \in V |-> 0], a>> = <<a, 1>>"),
+            ("TupleAgainstNumber", r"<<[k \in V |-> 0]>> = 1"),
+            ("SetAgainstTuple", r"{1} = <<[k \in V |-> 0]>>"),
+            (
+                "SetAgainstEntries",
+                r"{} = [k \in 1..2 |-> [j \in V |-> 0]]",
+            ),
+            (
+                "DroppedEntry",
+                r"Len(<<[i \in (IF x < 9 THEN {1} ELSE V) |-> 1 \div 0]>>) = 1",
+            ),
+        ],
+    );
+}
+
 /// The message of a comparison with a function TLC cannot list shows the function as it was
 /// written. It is no reason to stop
 #[test]

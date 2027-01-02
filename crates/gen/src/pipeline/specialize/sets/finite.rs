@@ -154,7 +154,10 @@ impl<'a> Spec<'a> {
         if let Some((chosen, at)) = self.unwrap_set_tracked(st, set, env)
             && let Some(choice) = Choice::of(chosen, at)
         {
-            return self.finite_choice(&choice, st, e).map(Some);
+            let finite = self.chosen(&choice, st, &|s, (set, at)| {
+                s.builtin(BuiltinId::IsFiniteSet, std::slice::from_ref(set), at, st, e)
+            });
+            return finite.map(Some);
         }
         let form = self.inspected(set, env, st);
         let told = self.probe(|s| {
@@ -199,22 +202,6 @@ impl<'a> Spec<'a> {
                 |s| s.told_finite(&arms[0], id),
                 |s| s.told_finite(&arms[1], id),
             ),
-        }
-    }
-
-    /// `IsFiniteSet` of the set each branch of `choice` gives
-    fn finite_choice(&mut self, choice: &Choice<'a>, st: &St, e: &'a Expr) -> R<CoreVal> {
-        let finite = |s: &mut Self, set: &'a Expr| {
-            let set = std::slice::from_ref(set);
-            s.builtin(BuiltinId::IsFiniteSet, set, &choice.env, st, e)
-        };
-        match choice.first() {
-            Arm::Tested { test, set, rest } => {
-                let test = self.truth(test, &choice.env, st, choice.what())?;
-                self.cond(test, |s| finite(s, set), |s| s.finite_choice(&rest, st, e))
-            }
-            Arm::Other(set) => finite(self, set),
-            Arm::None(case) => self.no_case(case),
         }
     }
 

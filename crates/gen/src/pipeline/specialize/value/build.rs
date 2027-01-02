@@ -1,6 +1,7 @@
 //! Building sets, sequences, records and functions, and the sets of them
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name};
 use warpspec_value::canon::ops::FunctionParts;
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree, ops};
@@ -26,7 +27,8 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::types::TrapReason;
 
 /// What is made of the set a [`Choice`] picks, in the frames it is evaluated in
-type OfChosen<'s, 'a> = dyn Fn(&mut Spec<'a>, (&'a Expr, &Env<'a>)) -> R<CoreVal> + 's;
+pub(in crate::pipeline::specialize) type OfChosen<'s, 'a> =
+    dyn Fn(&mut Spec<'a>, (&'a Expr, &Env<'a>)) -> R<CoreVal> + 's;
 
 impl<'a> Spec<'a> {
     pub(super) fn set_literal(
@@ -37,7 +39,10 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let held = d.lists_whole() && xs.iter().any(|x| self.constructor(x, env).is_some());
+        let mut held = false;
+        for x in xs.iter().filter(|_| d.lists_whole()) {
+            held = held || self.constructor(x, env).is_some() || self.unlistable(x, env, st)?;
+        }
         let vs = match held {
             true => self.or_declined(|s| s.each_value(xs, env, st))?,
             false => Some(self.each_value(xs, env, st)?),
@@ -264,8 +269,19 @@ impl<'a> Spec<'a> {
             st,
         );
         let builds = constructor.builds(self.target);
-        if d.is_evaluated() && self.held_unbuilt(binds, env, st)? {
-            return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+        if d.is_evaluated() {
+            if self.held_unbuilt(binds, env, st)? {
+                return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+            }
+            let domains: Vec<_> = binds.iter().map(|b| (&b.set, env.clone())).collect();
+            for (set, at) in &domains {
+                if self.target == FunctionTarget::Reduce
+                    && constructor != Constructor::Recursive
+                    && self.evaluated_choice(set, at, st)?.is_some()
+                {
+                    return self.evaluated_cons(binds, domains, body, env, st, id);
+                }
+            }
         }
         let width = TupleWidth::of_constructor(builds);
         let raising = if builds {
@@ -275,6 +291,7 @@ impl<'a> Spec<'a> {
         };
         if let [bind] = binds
             && !bind.tuple
+            && !d.is_evaluated()
             && !self.kept_domains.contains_key(&bind.set.id())
             && let ExprKind::Builtin(BuiltinId::Range, endpoints) = &bind.set.kind
             && let [lo, hi] = endpoints.as_slice()
@@ -344,6 +361,71 @@ impl<'a> Spec<'a> {
             return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
         }
         self.function_entries(binds, body, env, st, &statics, (width, raising))
+    }
+
+    /// Evaluates a function over `binds` whose `domains` an `IF` or a `CASE` may choose, and
+    /// whose value is dropped: its entries where TLC computes each domain chosen at once, and
+    /// the domains alone where it does not
+    fn evaluated_cons(
+        &mut self,
+        binds: &'a [Bind],
+        domains: Vec<(&'a Expr, Env<'a>)>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        for (i, (set, at)) in domains.iter().enumerate() {
+            if binds[i].shares_set {
+                continue;
+            }
+            if let Some(choice) = self.evaluated_choice(set, at, st)? {
+                // TLC evaluates each domain whole before the next one's tests
+                if !domains[..i].iter().all(|(set, _)| self.quiet(set, st)) {
+                    return unsupported("a function whose chosen domain follows one that may fail");
+                }
+                return self.chosen(&choice, st, &|s, (set, at)| {
+                    let mut domains = domains.clone();
+                    domains[i] = (set, at.clone());
+                    s.evaluated_cons(binds, domains, body, env, st, id)
+                });
+            }
+        }
+        let mut lazy = false;
+        for (set, at) in &domains {
+            lazy = lazy || self.never_at_once(set, at, st)?;
+        }
+        if lazy {
+            for (set, at) in &domains {
+                self.value_by(set, at, st, Demand::Evaluated)?;
+            }
+            return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+        }
+        let mut sets: Vec<CoreVal> = Vec::with_capacity(domains.len());
+        for (b, (set, at)) in binds.iter().zip(&domains) {
+            let set = match sets.last() {
+                Some(shared) if b.shares_set => shared.clone(),
+                Some(_) | None => self.domain_set(set, at, st, Demand::Evaluated, id)?,
+            };
+            sets.push(set);
+        }
+        let width = TupleWidth::of_constructor(true);
+        let Some(sets) = all_static(&sets) else {
+            let at = (width, body.id());
+            match sets.as_slice() {
+                [only] => self.varying_cons(binds, only.clone(), body, env, st, at)?,
+                _ => self.merged_cons(binds, sets, body, env, st, at)?,
+            };
+            return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+        };
+        let raising = self.raising.source_demoted();
+        for ctx in self.contexts(&sets)? {
+            self.raising(raising, |s| {
+                let inner = s.bind_walked(binds, &ctx, width, env, id)?;
+                s.value_by(body, &inner, st, Demand::Evaluated)
+            })?;
+        }
+        self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static)
     }
 
     /// Whether TLC keeps a function over `binds` unbuilt as a domain is none it computes at once,
@@ -640,7 +722,7 @@ impl<'a> Spec<'a> {
     /// The error of a function TLC cannot convert among the members `xs` of a set it sorts, which
     /// compares it with another member. Only a model value that is the receiver does not ask it
     fn member_converted(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<()> {
-        if !xs.iter().all(|x| self.quiet(x, st)) {
+        if !self.all_raise_eval_alone(xs, env, st)? {
             return Ok(());
         }
         let mut compared = Vec::with_capacity(xs.len());
@@ -711,7 +793,12 @@ impl<'a> Spec<'a> {
     }
 
     /// What `each` makes of the set `choice` picks
-    fn chosen(&mut self, choice: &Choice<'a>, st: &St, each: &OfChosen<'_, 'a>) -> R<CoreVal> {
+    pub(in crate::pipeline::specialize) fn chosen(
+        &mut self,
+        choice: &Choice<'a>,
+        st: &St,
+        each: &OfChosen<'_, 'a>,
+    ) -> R<CoreVal> {
         match choice.first() {
             Arm::Tested { test, set, rest } => {
                 let test = self.truth(test, &choice.env, st, choice.what())?;

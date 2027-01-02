@@ -6,7 +6,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
-use super::super::value::{Demand, may_be_model, mixed};
+use super::super::value::{Demand, mixed};
 use super::super::varying::varies;
 use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
@@ -397,20 +397,18 @@ impl<'a> Spec<'a> {
     /// Whether TLC converts a function to test it for membership in `set`, whatever the function
     /// is, and nothing `set` raises comes first
     fn converts_candidate(&mut self, set: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
-        if !self.quiet(set, st) {
-            return Ok(false);
-        }
-        let told = |v: &CoreVal| !may_be_model(v);
         if let ExprKind::SetEnum(items) = &set.kind {
+            if !self.all_raise_eval_alone(items, env, st)? {
+                return Ok(false);
+            }
             for item in items {
-                if self
-                    .or_declined(|s| s.value(item, env, st))?
-                    .as_ref()
-                    .is_some_and(told)
-                {
+                if self.never_model(item, env, st)? {
                     return Ok(true);
                 }
             }
+            return Ok(false);
+        }
+        if !self.quiet(set, st) {
             return Ok(false);
         }
         if matches!(
@@ -533,6 +531,17 @@ impl<'a> Spec<'a> {
                 self.value_by(item, env, st, Demand::Evaluated)?;
             }
             self.value_by(first, env, st, Demand::Normalized)?;
+        }
+        if let ExprKind::SetEnum(items) = &s.kind
+            && let [first, ..] = items.as_slice()
+            && self.unlistable(first, env, st)?
+            && self.all_raise_eval_alone(items, env, st)?
+        {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to compare a function over a value that is no set".into(),
+                id,
+            );
         }
         let form = self.inspected(s, env, st);
         let x_kind = self.func_kind(st, x, x_env);

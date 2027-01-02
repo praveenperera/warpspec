@@ -12,7 +12,7 @@ use super::super::varying::varies;
 use super::super::{
     Halt, R, Spec, St, decline, members, model_member, sorts, static_int, static_str, unsupported,
 };
-use super::branch::selection;
+use super::branch::{field_selection, selected_item, selection};
 use super::compare::{comparable, mixed};
 use super::{Demand, Made, is_always_set};
 use crate::pipeline::analysis::{Application, GraphKeys, OperatorCall, application};
@@ -56,6 +56,23 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Evaluates the `items` of a literal a function is selected from where nothing uses it.
+    /// Returns false where the item at `at` is no function constructor
+    fn dropped_function(
+        &mut self,
+        (items, at): (&[&'a Expr], usize),
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<bool> {
+        if self.constructor(items[at], env).is_none() {
+            return Ok(false);
+        }
+        self.with_target(Entry::Value.function_target(), |s| {
+            items.iter().try_for_each(|item| s.discarded(item, env, st))
+        })?;
+        Ok(true)
+    }
+
     /// `f[args]`: the one entry of a constructor TLC holds unbuilt, or the function applied
     fn function_entry(
         &mut self,
@@ -66,6 +83,14 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        if d.is_evaluated()
+            && let Some((items, at)) = selection(f, args)
+            && self.dropped_function((&items, at), env, st)?
+        {
+            return self
+                .op(self.tree.seq(Vec::new()), id)
+                .map(|v| CoreVal::Static(v).into());
+        }
         match self.selected_constructor(f, env, st)? {
             Some(c) => {
                 let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
@@ -86,6 +111,12 @@ impl<'a> Spec<'a> {
         st: &St,
         (d, id): (Demand, Option<ExprId>),
     ) -> R<CoreVal> {
+        if d.is_evaluated()
+            && let Some((items, at)) = field_selection(record, name)
+            && self.dropped_function((&items, at), env, st)?
+        {
+            return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+        }
         if let ExprKind::Record(fields) = &record.kind
             && let Some((_, x)) = fields.iter().find(|(field, _)| *field == name)
             && self.constructor(x, env).is_some()
@@ -281,7 +312,11 @@ impl<'a> Spec<'a> {
     /// An unselected constructor still evaluates its bounds in order
     pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
         if let Some(c) = self.constructor(e, env) {
-            if !self.held_unbuilt(c.binds, &c.env, st)? {
+            if self.target == FunctionTarget::KeepLazy {
+                for b in c.binds.iter().filter(|b| !b.shares_set) {
+                    self.value_by(&b.set, &c.env, st, Demand::Evaluated)?;
+                }
+            } else if !self.held_unbuilt(c.binds, &c.env, st)? {
                 self.bind_sets(c.binds, &c.env, st, Demand::Value, Some(e.id()))?;
             }
         } else {
@@ -316,14 +351,15 @@ impl<'a> Spec<'a> {
             }
             return Ok(selected);
         }
-        if let ExprKind::App(container, args) = &f.kind
-            && let Some((items, at)) = selection(container, args)
-            && at + 1 == items.len()
+        // the function's domain is evaluated after the items behind it where no error tells
+        if let Some((mut items, at)) = selected_item(f)
+            && (at + 1 == items.len() || items.iter().all(|x| self.quiet(x, st)))
             && let Some(c) = self.constructor(items[at], env)
             && c.binds.len() == 1
         {
+            items.remove(at);
             self.with_target(Entry::Value.function_target(), |s| {
-                items[..at].iter().try_for_each(|e| s.discarded(e, env, st))
+                items.iter().try_for_each(|e| s.discarded(e, env, st))
             })?;
             return Ok(Some(c));
         }

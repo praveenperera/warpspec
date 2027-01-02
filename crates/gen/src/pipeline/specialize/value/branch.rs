@@ -2,7 +2,7 @@
 //! TLC evaluates it
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, Literal};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, Literal, Name};
 
 use super::super::entries::Evaluated;
 use super::super::env::Env;
@@ -412,6 +412,26 @@ impl<'a> Spec<'a> {
             |s| s.case(rest, other, env, st, e, d),
         )
     }
+}
+
+/// The items of the tuple or record written out that `e` selects one of, and its index
+pub(super) fn selected_item(e: &Expr) -> Option<(Vec<&Expr>, usize)> {
+    if let ExprKind::App(container, args) = &e.kind {
+        return selection(container, args);
+    }
+    if let ExprKind::Field(record, name) = &e.kind {
+        return field_selection(record, *name);
+    }
+    None
+}
+
+/// The elements of the literal record `record`, and the index of the field `name` in them
+pub(super) fn field_selection(record: &Expr, name: Name) -> Option<(Vec<&Expr>, usize)> {
+    let ExprKind::Record(fields) = &record.kind else {
+        return None;
+    };
+    let at = fields.iter().position(|(field, _)| *field == name)?;
+    Some((fields.iter().map(|(_, value)| value).collect(), at))
 }
 
 /// The elements and selected index of a literal tuple or record projection

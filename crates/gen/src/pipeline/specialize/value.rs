@@ -37,7 +37,7 @@ use crate::pipeline::types::DeclineReason;
 
 pub(super) use access::SEQ_ROOM;
 pub(super) use build::{all_static, static_domains};
-pub(super) use compare::{comparable, contains_model, may_be_model, mixed};
+pub(super) use compare::{comparable, contains_model, mixed};
 pub(super) use quantify::INIT_LISTED;
 
 /// What a function has at a key
@@ -396,6 +396,19 @@ impl<'a> Spec<'a> {
             && !self.enumerates_distinct(st, e, env)
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
+        }
+        if d == Demand::Normalized
+            && matches!(
+                e.kind,
+                ExprKind::App(..) | ExprKind::Field(..) | ExprKind::Except(..) | ExprKind::Local(_)
+            )
+            && self.unlistable(e, env, st)?
+        {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to list the domain of a function over a value that is no set".into(),
+                Some(e.id()),
+            );
         }
         match Entered::of(e, st) {
             Some(entered) => self.entered_value(entered, e, env, st, d),

@@ -2,7 +2,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
@@ -13,6 +13,7 @@ use super::super::varying::ModelTypes;
 use super::super::{
     Halt, Mode, R, Spec, St, members, model_member, sorts, static_int, unsupported,
 };
+use super::branch::selected_item;
 use super::build::{all_static, module_set};
 use super::{Demand, is_always_set};
 use crate::pipeline::analysis::{FuncKind, GraphKeys, LazyForm, SetClass};
@@ -195,6 +196,13 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if self.clash(a, b, env, st)? {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to compare a function over a value that is no set".into(),
+                id,
+            );
+        }
         if module_set(b) && !module_set(a) {
             let x = self.value(a, env, st)?;
             let item = self.comparison_value(b, env, st, Demand::Value)?;
@@ -243,6 +251,13 @@ impl<'a> Spec<'a> {
                 {
                     return Ok(self.bool(false));
                 }
+                if self.target == FunctionTarget::Reduce
+                    && self.constructor(b, env).is_some()
+                    && self.quiet(b, st)
+                {
+                    self.value_by(b, env, st, Demand::Evaluated)?;
+                    return Ok(self.bool(false));
+                }
                 if is_always_set(b) {
                     self.value_by(b, env, st, Demand::Evaluated)?;
                     return Ok(self.bool(false));
@@ -287,6 +302,151 @@ impl<'a> Spec<'a> {
             });
         }
         self.equal_values([a, b], [x, y], env, st, id)
+    }
+
+    /// Whether `a = b` is surely TLC's evaluation error as it converts a function it cannot list
+    /// the domain of. The left operand converts itself whatever the right one is, and the right
+    /// one is converted for any left one but a model value
+    fn clash(&mut self, a: &'a Expr, b: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if !self.raises_eval_alone(a, env, st)? || !self.raises_eval_alone(b, env, st)? {
+            return Ok(false);
+        }
+        if self.unlistable(a, env, st)? {
+            return Ok(true);
+        }
+        if let (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) = (&a.kind, &b.kind) {
+            // tuples of one length are compared from their first items on
+            return match (xs.as_slice(), ys.as_slice()) {
+                ([x, ..], [y, ..]) if xs.len() == ys.len() => self.clash(x, y, env, st),
+                _ => Ok(false),
+            };
+        }
+        if self.unlistable(b, env, st)? {
+            return self.never_model(a, env, st);
+        }
+        // a literal compared with a value of another kind fails before any item is looked at
+        for (held, other) in [(a, b), (b, a)] {
+            let Some(items) = literal_items(held) else {
+                continue;
+            };
+            for item in items {
+                if self.unlistable(item, env, st)? {
+                    return self.never_function(other, env, st);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `e` is surely a set, a number, a string or a Boolean
+    fn never_function(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if is_always_set(e) {
+            return Ok(true);
+        }
+        let v = self.or_declined(|s| s.value(e, env, st))?;
+        let class = |v: &CoreVal| disjoint_value_class(&sorts::of(v));
+        Ok(v.is_some_and(|v| matches!(class(&v), Some(0..=3))))
+    }
+
+    /// Whether `e` is surely no model value
+    pub(in crate::pipeline::specialize) fn never_model(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<bool> {
+        if matches!(e.kind, ExprKind::Tuple(_) | ExprKind::Record(_))
+            || is_always_set(e)
+            || self.constructor(e, env).is_some()
+            || self.unlistable(e, env, st)?
+        {
+            return Ok(true);
+        }
+        let v = self.or_declined(|s| s.value(e, env, st))?;
+        Ok(v.is_some_and(|v| !may_be_model(&v)))
+    }
+
+    /// Whether evaluating `e` raises at most an evaluation error, counting no entry of a function
+    /// that is never built
+    fn raises_eval_alone(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if self.quiet(e, st)
+            || matches!(
+                e.kind,
+                ExprKind::Builtin(BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings, _)
+            )
+        {
+            return Ok(true);
+        }
+        if let Some(items) = literal_items(e).or_else(|| Some(selected_item(e)?.0)) {
+            return self.all_raise_eval_alone(items, env, st);
+        }
+        if let ExprKind::Except(f, updates) = &e.kind {
+            return Ok(self.quiet_updates(updates, st) && self.raises_eval_alone(f, env, st)?);
+        }
+        self.unlistable(e, env, st)
+    }
+
+    /// [`Self::raises_eval_alone`] of each of `es`
+    pub(in crate::pipeline::specialize) fn all_raise_eval_alone(
+        &mut self,
+        es: impl IntoIterator<Item = &'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<bool> {
+        for e in es {
+            if !self.raises_eval_alone(e, env, st)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn quiet_updates(&self, updates: &'a [(Vec<PathEl>, Expr)], st: &St) -> bool {
+        let quiet = |el: &'a PathEl| match el {
+            PathEl::Idx(keys) => keys.iter().all(|key| self.quiet(key, st)),
+            PathEl::Field(_) => true,
+        };
+        (updates.iter()).all(|(path, value)| path.iter().all(quiet) && self.quiet(value, st))
+    }
+
+    /// Whether `e` is a function TLC surely fails to convert, as it cannot list its domain, or
+    /// one selected from a literal or updated. Evaluating `e` raises at most an evaluation error
+    pub(in crate::pipeline::specialize) fn unlistable(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<bool> {
+        if let ExprKind::Except(f, updates) = &e.kind {
+            // TLC keeps the updates of a function it has not built beside it
+            return Ok(self.quiet_updates(updates, st) && self.unlistable(f, env, st)?);
+        }
+        if let ExprKind::Local(slot) = &e.kind
+            && let Some((Bound::Lazy(named), _)) = lookup(env, *slot)
+        {
+            return self.unlistable(named.expr, &named.env, st);
+        }
+        if let Some((items, at)) = selected_item(e) {
+            return Ok(self.unlistable(items[at], env, st)?
+                && self.all_raise_eval_alone(items, env, st)?);
+        }
+        let Some(c) = self.constructor(e, env) else {
+            return Ok(false);
+        };
+        if !c.binds.iter().all(|b| self.quiet(&b.set, st))
+            || !self.held_unbuilt(c.binds, &c.env, st)?
+        {
+            return Ok(false);
+        }
+        for b in c.binds {
+            let listed = self.trial(|s| s.domain_set(&b.set, &c.env, st, Demand::Listed, None));
+            match listed {
+                Err(Halt::Fails(_)) => return Ok(true),
+                Err(h @ Halt::Halted(_)) => return Err(h),
+                Ok(_) | Err(Halt::Decline(_)) => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the tuples of `xs` and of `ys` are equal, where one has an item with no value of
@@ -1100,6 +1260,17 @@ pub(in crate::pipeline::specialize) fn mixed<T>(expr: Option<ExprId>, why: Strin
             why,
         },
     )))
+}
+
+/// The items of a tuple or record written out
+fn literal_items(e: &Expr) -> Option<Vec<&Expr>> {
+    if let ExprKind::Record(fields) = &e.kind {
+        return Some(fields.iter().map(|(_, x)| x).collect());
+    }
+    let ExprKind::Tuple(xs) = &e.kind else {
+        return None;
+    };
+    Some(xs.iter().collect())
 }
 
 /// Disjoint TLC value classes whose equality always raises `EvalError` regardless of receiver
