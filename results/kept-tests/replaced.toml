@@ -119,12 +119,6 @@ code_gone = ["bundled_file"]
 reason = "The bundled TLA+ modules were written to a cache directory for the external generator. They are now read from memory inside warpspec (crates/interp/src/bundled.rs), so there is no extracted tree to compare"
 
 [[replaced]]
-test = "warpspec/warpspec::runtime::tests::a_tree_published_after_the_pruned_one_moves_aside_is_kept"
-change = "deleted"
-code_gone = ["MovedAside", "TreeKind", "is_complete", "runtime_dir"]
-reason = "This was a race inside the move-aside repair of an incomplete runtime tree. That repair is deleted: src/runner/runtime.rs only renames a fresh tree into place or checks the one there. The lost repair itself is listed under a_pruned_tree_is_replaced"
-
-[[replaced]]
 test = "warpspec/warpspec::runtime::tests::a_tree_published_while_staging_is_never_moved_aside"
 change = "deleted"
 code_gone = ["TreeKind", "runtime_dir"]
@@ -413,12 +407,6 @@ code_gone = ["f", "somewhere"]
 reason = "The merge of failures found by parallel workers was deleted; failures settle in one-worker order, so each has a place"
 
 [[replaced]]
-test = "warpspec-host/lib::explore::tests::small_batches_write_the_same_dump_and_coverage"
-change = "deleted"
-code_gone = ["DiagArgs", "Dump", "FirstStop", "Format"]
-reason = "The labeled search's batches and their merge were deleted; one ordered writer makes the dump and coverage"
-
-[[replaced]]
 test = "warpspec-host/lib::fair::tests::gpu_coloring_refuses_pruned_checks_the_kernels_skip"
 change = "deleted"
 code_gone = ["GpuLiveness", "no_trace", "symmetry_liveness"]
@@ -683,12 +671,6 @@ code_gone = ["t"]
 reason = "The cache no longer has a spill/ area and no check sweeps old spill directories there; spill files go to the system temporary directory or the one the user names (crates/host/src/storage.rs)"
 
 [[replaced]]
-test = "warpspec/cache_eviction::edited_bundled_module_is_refused_and_preserved_untouched"
-change = "deleted"
-code_gone = ["clean", "second", "t"]
-reason = "The extracted v1/bundled tree was deleted; standard modules are compiled in (crates/interp/src/bundled.rs)"
-
-[[replaced]]
 test = "warpspec/cache_eviction::warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle"
 change = "deleted"
 code_gone = ["second", "t"]
@@ -848,12 +830,6 @@ protected_by = [
     "warpspec-gen/step_parity_planted_faults::every_engine_steps_as_the_interpreter_does",
 ]
 reason = "It panicked when the interpreter stopped. It now returns the reason, and the reference both tests are built on panics with it"
-
-[[replaced]]
-test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
-change = { weakened = "97dbdb7f5feac7bfc6f94a9a01463dd854341efb136e1901d96dbc549cbec381" }
-protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
-reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
 
 [[replaced]]
 test = "warpspec-cuda/lib::driver::tests::driver_resolves_every_entry_point"
@@ -1458,7 +1434,7 @@ reason = "The same test moved to another crate; only the name of the memory budg
 
 [[replaced]]
 test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
-change = { weakened = "e633e1ea4d9ee948b9c3e62630d4175e8bd89655cef598298ed2a384fb80c46f" }
+change = { weakened = "53934e66a8a5b08c9f28d409aad309ec87e7204f573b812fe79eb796ba5d505c" }
 protected_by = [
     "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge",
 ]
@@ -2639,12 +2615,6 @@ protected_by = [
     "warpspec/warpspec::tlc::tests::resolves_worker_seed_and_depth_before_dispatch",
 ]
 reason = "These tests check that a walk takes its seed, number of walks and depth, and finds the same violation again on every CPU engine"
-
-[[replaced]]
-test = "warpspec/warpspec::runtime::tests::a_finished_tree_holding_anything_else_or_edited_is_refused"
-change = "deleted"
-code_gone = ["Bundled", "TreeKind", "bundled_dir", "for_test", "is_complete", "modules_dir"]
-reason = "The program no longer writes the standard modules to a cache directory; it reads its own built-in text, so no edited copy can be used"
 
 [[replaced]]
 test = "warpspec/warpspec::sim_file::tests::trace_file_path_appends_worker_and_index"
@@ -4511,3 +4481,631 @@ test = "xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"
 change = { weakened = "6beab7492242bcd89a6281aaa540f0baf51f9a72f25036c6fdd0f73157ed43ae" }
 protected_by = ["xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"]
 reason = "A changed and an extra file are each named, and the command exits 1"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::small_batches_write_the_same_dump_and_coverage"
+change = "deleted"
+code_gone = ["DiagArgs", "Dump", "FirstStop"]
+reason = "The labeled search's batches and their merge were deleted; one ordered writer makes the dump and coverage"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_finished_tree_holding_anything_else_or_edited_is_refused"
+change = "deleted"
+code_gone = ["TreeKind", "bundled_dir", "for_test", "modules_dir"]
+reason = "The program no longer writes the standard modules to a cache directory; it reads its own built-in text, so no edited copy can be used"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_tree_published_after_the_pruned_one_moves_aside_is_kept"
+change = "deleted"
+code_gone = ["MovedAside", "TreeKind", "runtime_dir"]
+reason = "This was a race inside the move-aside repair of an incomplete runtime tree. That repair is deleted: src/runner/runtime.rs only renames a fresh tree into place or checks the one there. The lost repair itself is listed under a_pruned_tree_is_replaced"
+
+[[replaced]]
+test = "warpspec/soundness_audit::full_table::single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::full_table::a_level_past_the_slots_keeps_every_state_and_tlc_totals",
+]
+reason = "Checks the same two specs with the same table size, verdicts, traces and totals, on every engine and with more workers"
+
+[[replaced]]
+test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp"
+change = "deleted"
+protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_interp"]
+reason = "Checks the same fixtures, each of which must now end with TLC's exit code; none may be refused"
+
+[[replaced]]
+test = "warpspec-interp/review::except_at_a_key_of_the_wrong_type_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/review::except_at_a_key_of_the_wrong_type_counts_every_initial_state",
+]
+reason = "Checks the same spec, which now gets TLC's error and its count of initial states where it was refused"
+
+[[replaced]]
+test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
+change = { weakened = "6ecad0c839f411d5bc27eb3f69cbf7cbc549f9fadc87985d819d10fcb8d87f61" }
+protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
+reason = "It still asks for the exact counts and the spill files of a compact Metal search with the same options, now on a smaller spec. Its new refusal is only the full state set without --spill. No CI job runs a Metal test, so the test named here covers the CPU's spill"
+
+[[replaced]]
+test = "warpspec/tlc::a_generation_stop_carries_its_hint"
+change = "deleted"
+protected_by = ["warpspec/tlc::a_simulation_reads_its_mode_from_startup"]
+reason = "The old test's spec now gets TLC's answer. The test named here asks for the reason and the fixed hint on the next line wherever a compiled engine refuses a walk"
+
+[[replaced]]
+test = "warpspec/cache_doctor::a_cache_dir_that_is_a_file_is_refused"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::status::a_cache_directory_that_is_no_directory_is_refused"]
+reason = "Checks that status, clean and prune each refuse a cache path that is a file with exit 1 and an error in their report, and that the file is unchanged"
+
+[[replaced]]
+test = "warpspec/cache_doctor::a_cache_dir_that_is_not_utf8_is_reported"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::status::a_cache_directory_that_is_not_utf8_is_reported"]
+reason = "Checks that status and doctor show such a path with its bytes replaced, that status counts what the directory holds and that clean removes it"
+
+[[replaced]]
+test = "warpspec/cache_doctor::a_running_check_keeps_its_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::a_clean_beside_a_running_check_changes_no_answer",
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+]
+reason = "A check now holds the cache only while it reads or writes an entry. The new tests clean it in the middle of a running check, whose answer does not change, and refuse a clean for as long as a process holds the lock"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_and_prune_delete_only_what_warpspec_wrote"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::another_projects_build_directory_is_never_taken",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "The same rule over every command that removes entries and a check's own trim: foreign files and directories stay byte for byte, and the program's own old build directory goes whole"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_and_prune_wait_for_processes_using_the_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+    "warpspec/cache_eviction::older::an_nvrtc_install_in_progress_keeps_only_nvrtc",
+]
+reason = "Checks the same two locks: with the cache in use clean and prune exit 1, say so and remove nothing while a dry run still answers, and an NVRTC install in progress keeps only the NVRTC files"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_keeps_nvrtc_locks_and_foreign_files_by_default"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::only_nvrtc_installs_their_manifest_describes_are_cleaned",
+    "warpspec/cache_eviction::older::an_nvrtc_install_in_progress_keeps_only_nvrtc",
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+]
+reason = "Checks that a default clean keeps an NVRTC install, its lock and foreign files, and that --nvrtc removes the install and leaves the lock"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_picks_areas_and_tolerates_a_missing_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::age_size_and_scope_preserve_unmanaged_files",
+    "warpspec/cache_eviction::areas_require_ownership_and_clean_respects_the_layout_lock",
+    "warpspec/cache_doctor::status::a_missing_or_empty_cache_is_reported_and_not_created",
+]
+reason = "Checks a clean of chosen areas, and that a clean of a missing cache exits 0, says it does not exist, removes nothing and creates nothing"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_without_a_layout_touches_neither_v1_nor_nvrtc_unlocked"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::a_missing_or_empty_cache_is_reported_and_not_created",
+    "warpspec/cache_eviction::older::an_nvrtc_install_in_progress_keeps_only_nvrtc",
+]
+reason = "Checks that a clean that finds no layout makes none, and that the NVRTC files are removed only once the install lock is free"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_layout_part_of_the_wrong_kind_fails_the_doctor"]
+reason = "Checks a file, a directory or a link in place of each directory and each lock a check uses, and that the error names it"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_a_layout_lock_is_read_only"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::a_read_only_layout_part_fails_the_doctor_until_it_is_writable",
+]
+reason = "Checks each lock a check takes, and that the doctor passes again once it is writable"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_an_existing_layout_area_is_read_only"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::a_read_only_layout_part_fails_the_doctor_until_it_is_writable",
+]
+reason = "Checks the layout and each directory a check writes, and that the doctor passes again once it is writable"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_layout_part_of_the_wrong_kind_fails_the_doctor"]
+reason = "Checks the same three cases: the layout as a file, the layout as a link, and a lock that is a directory"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_with_a_cache_that_cannot_be_written"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_cache_that_cannot_exist_fails_the_doctor"]
+reason = "Checks the same three paths: a file, a path below a file and a link to nothing"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_with_invalid_cache_cap_env"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::an_invalid_limit_fails_the_doctor_and_names_the_variable",
+]
+reason = "Checks the same two variables, with the error and the hint that name them in JSON and in text"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_reports_a_ready_machine"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::a_ready_machine_is_described_in_full",
+    "warpspec/cache_doctor::doctor::a_machine_without_a_gpu_is_ready",
+]
+reason = "Checks the same fields of the report with their values, its text, and the GPU part on a machine without one"
+
+[[replaced]]
+test = "warpspec/cache_doctor::foreign_files_inside_hex_named_cache_trees_are_other_and_never_deleted"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/warpspec::cache::inventory::tests::a_model_directory_holds_only_what_a_check_writes",
+]
+reason = "Checks that one unknown file keeps each kind of directory from every command that removes entries, and that status lists the directory as foreign"
+
+[[replaced]]
+test = "warpspec/cache_doctor::legacy_locks_keep_only_legacy_entries_from_clean"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::older::older_locks_keep_only_what_older_releases_wrote"]
+reason = "Checks the same locks and one more: while one is held a clean takes the layout and keeps what older releases wrote, which goes once it is free"
+
+[[replaced]]
+test = "warpspec/cache_doctor::prune_by_age_evicts_managed_entries_unused_that_long"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::prune_takes_the_oldest_across_areas",
+    "warpspec/cache_eviction::limit::prune_refuses_ages_and_sizes_it_cannot_read",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "Checks which entries an age limit removes across areas, that NVRTC stays, that the two limits exclude each other and that another version's build directory goes whatever its age"
+
+[[replaced]]
+test = "warpspec/cache_doctor::prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::prune_takes_the_oldest_across_areas",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "Checks that a size limit removes the oldest entries first across areas, the same counts and bytes in a dry run and a real one, that nothing goes below the limit, and that what no check reads goes at any limit"
+
+[[replaced]]
+test = "warpspec/cache_doctor::prune_refuses_an_age_that_overflows"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::prune_refuses_ages_and_sizes_it_cannot_read"]
+reason = "Checks ages that overflow, are negative or are no number: each exits 1, names --max-age and removes nothing"
+
+[[replaced]]
+test = "warpspec/cache_doctor::status_reports_a_populated_cache_by_area"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::status_sums_each_area_and_names_every_entry",
+    "warpspec/cache_doctor::status::status_shows_the_limits_in_force",
+]
+reason = "Checks the bytes, entries and directories of each area, the totals, the limit, the oldest and newest times and the text"
+
+[[replaced]]
+test = "warpspec/cache_doctor::status_reports_an_empty_or_missing_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::a_missing_or_empty_cache_is_reported_and_not_created",
+]
+reason = "Checks the same fields for a missing and an empty cache, the text, and that the directory is not made"
+
+[[replaced]]
+test = "warpspec/cache_doctor::unreadable_layout_and_area_fail_prune_and_clean"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::status::an_unreadable_layout_or_area_is_an_error"]
+reason = "Checks the same four commands on an unreadable layout and an unreadable area: each exits 1 with an error and the entry stays"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_cache_lock_holder_defers_the_trim"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache"]
+reason = "Checks that a check under a tight limit trims nothing while another process holds the cache, that the next one does, and that the lock file stays"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_check_sweeps_legacy_entries_unchanged_for_the_grace_period"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::older::a_check_sweeps_old_entries_after_a_week"]
+reason = "Checks the same sweep: entries a week old go, fresher ones, foreign files and NVRTC stay, a lock of an older release defers it, and status says when they go"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_checked_model_dir_is_stamped_and_a_copy_under_another_key_is_foreign"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks that a marker copied to a directory of another name proves nothing, and that commands keep a directory that is not owned"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_foreign_file_at_the_next_write_key_is_never_replaced"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_check_never_replaces_a_foreign_file_it_needs_the_name_of",
+]
+reason = "Checks the code image, its record and the warm start entry: the check answers without the cache and each file keeps its contents"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_symlinked_code_area_is_skipped_by_status_prune_clean_and_trim"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::symlinks_are_never_followed_or_removed",
+    "warpspec/cache_eviction::symlinked_areas_never_contribute_entries_or_lose_files",
+]
+reason = "Checks links in place of areas, entries and files of entries against status, every prune and clean, and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_whole_legacy_target_is_build_data"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit"]
+reason = "Checks that an old build directory which is wholly the program's own is removed"
+
+[[replaced]]
+test = "warpspec/cache_eviction::cache_prune_uses_configured_cap_and_covers_all_managed_areas"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::prune_takes_its_limit_from_the_environment",
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+]
+reason = "Checks that prune takes the limit from the environment and refuses an unlimited or invalid one, and that a tight limit reaches every area but NVRTC"
+
+[[replaced]]
+test = "warpspec/cache_eviction::clean_all_keeps_foreign_files_in_scratch_spill_and_nvrtc_entries"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::only_nvrtc_installs_their_manifest_describes_are_cleaned",
+]
+reason = "No release writes scratch or spill files to the cache now. The new tests check the rule on each directory that is still there: a user's file keeps it, and without one a full clean removes it"
+
+[[replaced]]
+test = "warpspec/cache_eviction::default_128_mib_cap_evicts_excess_managed_entries_and_protects_nvrtc"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::the_default_limit_holds_for_what_a_check_leaves_and_spares_nvrtc",
+]
+reason = "Checks a cache larger than the default limit: after a check what status reports as managed is within it, the large entry is gone and NVRTC stays"
+
+[[replaced]]
+test = "warpspec/cache_eviction::edited_bundled_module_is_refused_and_preserved_untouched"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+]
+reason = "No check reads a module from the cache now. The new tests check that a tree with an edited or unknown file is not the program's own and that no command removes it"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_build_without_marker_or_with_foreign_out_file_survives_trim_prune_and_clean"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::another_projects_build_directory_is_never_taken",
+    "warpspec/warpspec::cache::inventory::tests::a_build_directory_holds_only_what_cargo_and_rustc_write",
+]
+reason = "Checks a build directory without a marker and one with a user's file against every prune and clean and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_cargo_target_is_never_deleted_and_legacy_target_is_atomic"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::another_projects_build_directory_is_never_taken",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "Checks a build directory without the program's runner, one beside a Cargo.toml and one with a user's file, which stay, and the program's own old one, which goes whole"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_json_and_unheaded_files_across_areas_survive_check_prune_clean_and_eviction"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+]
+reason = "Checks files with the names of entries but without their headers in every area, in the layout and outside it, against every prune and clean and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_ptx_out_and_scratch_files_survive_prune_and_clean"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_model_directory_holds_only_what_a_check_writes",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks that a foreign kernel file in a model directory makes it foreign, and that a directory with an unknown file survives every prune and clean"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_tree_in_targets_and_other_cache_areas_survives_trim_prune_and_clean"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::a_module_in_an_old_build_directory_is_the_one_a_check_loads",
+]
+reason = "Checks that a user's file keeps each kind of marked directory from every prune and clean and a check's trim, and that a module a check loads from one stays there"
+
+[[replaced]]
+test = "warpspec/cache_eviction::just_written_entry_survives_when_larger_than_cap_and_zero_cap"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+    "warpspec/cache_eviction::limit::a_warm_check_and_one_without_a_cache_evict_nothing",
+]
+reason = "A limit now holds for the entry a check has just written too, and a limit of 0 turns the cache off. The new tests check that a limit no entry fits leaves none and that a limit of 0 removes nothing"
+
+[[replaced]]
+test = "warpspec/cache_eviction::legacy_entries_outside_the_layout_are_never_trimmed_or_pruned"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::prune_and_a_checks_trim_leave_fresh_old_entries",
+    "warpspec/cache_doctor::status::status_sums_each_area_and_names_every_entry",
+]
+reason = "Checks that a check's trim and a prune leave what older releases wrote unless asked for it, and that status reports it apart"
+
+[[replaced]]
+test = "warpspec/cache_eviction::nothing_is_evicted_until_the_session_that_wrote_ends"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::a_clean_beside_a_running_check_changes_no_answer",
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+]
+reason = "A check no longer holds the cache while it searches, as it has read all it needs by then. The new tests clean the cache in the middle of a check, whose answer does not change, and check that nothing goes while the lock is held"
+
+[[replaced]]
+test = "warpspec/cache_eviction::only_nvrtc_installs_with_their_manifest_are_cleaned"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::only_nvrtc_installs_their_manifest_describes_are_cleaned",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_link_is_owned_only_with_its_target",
+    "warpspec/warpspec::cache::inventory::tests::a_manifest_names_only_plain_paths_in_its_tree",
+]
+reason = "Checks a whole install, one left by an interrupted replacement, one edited, one with a copied manifest and one without: only the first two are removed"
+
+[[replaced]]
+test = "warpspec/cache_eviction::prune_below_its_limit_still_sweeps_partial_files_dead_writers_left"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::prune_below_its_limit_still_removes_staged_files"]
+reason = "Checks staged code, record and kernel files under a size and an age limit that remove nothing else"
+
+[[replaced]]
+test = "warpspec/cache_eviction::symlinks_are_never_followed_or_deleted_by_eviction_or_prune"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::ownership::symlinks_are_never_followed_or_removed"]
+reason = "Checks links in place of areas, entries and files of entries against every prune and clean and a check's trim, and that status counts none as managed"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unexpected_user_files_in_runtime_bundled_models_and_targets_survive_clean_prune_and_eviction"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks the same kinds of directories and more, each with one unknown file, against every prune and clean and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unlimited_disables_eviction_and_invalid_cap_fails_explicitly"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::an_unlimited_cache_loses_nothing",
+    "warpspec/cache_doctor::status::status_shows_the_limits_in_force",
+    "warpspec/warpspec::request::tests::sizes_and_limits_parse",
+]
+reason = "Checks that an unlimited cache loses nothing, that status shows an unlimited and an invalid limit, and that an invalid one is refused"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unstamped_model_dir_is_refused_and_user_source_preserved"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
+    "warpspec/warpspec::cache::runner::tests::a_failed_publication_leaves_no_entry_and_never_takes_a_foreign_directory",
+]
+reason = "Checks that a model directory without the program's marker is foreign and that no runner is written into it"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unstamped_model_dirs_and_foreign_format_files_are_never_counted_or_deleted"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
+]
+reason = "Checks that files of another format and directories without a marker are counted as foreign, and that no prune, clean or trim removes the files"
+
+[[replaced]]
+test = "warpspec/cache_eviction::warm_hit_never_evicts_even_when_cache_exceeds_cap"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::a_warm_check_and_one_without_a_cache_evict_nothing",
+]
+reason = "Checks the same two limits on a warm check, which removes nothing, and the next check that writes, which removes the large entry and another version's build directory"
+
+[[replaced]]
+test = "warpspec/cache_eviction::write_time_eviction_covers_all_managed_areas_and_stale_versions_first"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+]
+reason = "Checks that a check that writes removes what other versions and killed writers left in every area at any limit, and under a tight limit every entry but NVRTC and foreign files"
+
+[[replaced]]
+test = "warpspec/code_cache::a_write_removes_other_builds_and_evicts_the_least_recently_used_past_the_budget"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::images_go_least_recently_used_first",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+    "warpspec/cache_eviction::limit::concurrent_checks_under_a_tight_limit_answer_and_keep_to_it",
+]
+reason = "Checks that the least recently used image goes first, that staged files go, and that checks under a limit smaller than an image answer and leave none"
+
+[[replaced]]
+test = "warpspec/code_cache::a_zero_budget_turns_the_code_cache_off_and_clean_empties_it"
+change = "deleted"
+protected_by = [
+    "warpspec/code_cache::warm_use_preserves_the_image_and_zero_budget_bypasses_it",
+    "warpspec/cache_eviction::age_size_and_scope_preserve_unmanaged_files",
+    "warpspec/cache_doctor::status::status_sums_each_area_and_names_every_entry",
+]
+reason = "Checks that a limit of 0 stores and reads no image, that a clean of the code area leaves the other areas, and that status counts its entries"
+
+[[replaced]]
+test = "warpspec/code_cache::code_budget_keeps_foreign_wscode_named_file_missing_magic"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+]
+reason = "Checks files named like code images without the header against every prune and clean and a check's trim to one byte"
+
+[[replaced]]
+test = "warpspec/code_cache::recent_other_build_code_survives_tight_code_cache_budget"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+    "warpspec/cache_eviction::older::a_clean_beside_a_running_check_changes_no_answer",
+    "warpspec/cache_eviction::limit::images_go_least_recently_used_first",
+]
+reason = "A trim now runs only while no process uses the cache, so an image another check reads needs no grace period. The new tests check that lock, a clean beside a running check, and that images go by last use"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::a_protected_build_directory_over_the_cap_crowds_out_no_runner"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::a_build_directory_crowds_out_no_runner"]
+reason = "Checks a build directory larger than the limit, under the default limit, which leaves it, and under one the user sets: the runner that fits stays"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::a_zero_cap_removes_every_unprotected_entry"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+    "warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released",
+]
+reason = "Checks that a limit no entry fits removes them all, and that a runner in use stays until it is released"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::an_unprotected_build_directory_over_the_cap_goes_before_runners_that_fit"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::an_entry_over_the_limit_crowds_out_none_that_fit",
+    "warpspec/cache_eviction::limit::a_build_directory_crowds_out_no_runner",
+]
+reason = "Checks that an entry over the limit by itself goes before older runners that fit, and then the least recently used"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::stale_build_directories_go_whatever_the_cap"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit"]
+reason = "Checks that another version's build directory goes under a limit that everything fits"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::cargo_1_100_nested_build_units_are_the_runner_s"
+change = "deleted"
+protected_by = ["warpspec/warpspec::cache::inventory::tests::nested_build_units_are_the_runners"]
+reason = "Checks the same nested build units and that a foreign file among them makes the directory foreign"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::default_cap_is_128_mib_and_limits_parse"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::status_shows_the_limits_in_force",
+    "warpspec/warpspec::request::tests::sizes_and_limits_parse",
+]
+reason = "Checks the default limit of 128 MiB in status, and the same accepted and refused limits"
+
+[[replaced]]
+test = "warpspec/warpspec::cache_cmd::tests::byte_counts_and_days_parse"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::request::tests::sizes_and_limits_parse",
+    "warpspec/warpspec::commands::cache::report::tests::byte_counts_print_in_the_unit_that_fits",
+    "warpspec/cache_eviction::limit::prune_refuses_ages_and_sizes_it_cannot_read",
+]
+reason = "Checks the same accepted and refused sizes, how sizes print, and the ages prune refuses"
+
+[[replaced]]
+test = "warpspec/warpspec::cache_cmd::tests::the_legacy_sweep_rereads_ages_under_the_locks"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::tests::an_old_entry_written_after_the_scan_is_kept",
+    "warpspec/cache_eviction::older::a_check_sweeps_old_entries_after_a_week",
+]
+reason = "Checks that an entry an older release writes between the scan and the trim is kept, and which entries the sweep removes and keeps"
+
+[[replaced]]
+test = "warpspec/warpspec::doctor::tests::generator_reports_builtin"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_ready_machine_is_described_in_full"]
+reason = "Checks the same fields of the generator in the report of the command"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::unexpected_files_and_same_length_edits_make_trees_unowned"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks that an unknown file or an edit of the same length makes a tree foreign, and that no command removes one with an unknown file"
+
+[[replaced]]
+test = "warpspec-gen/hostile_text::a_meta_record_never_overwrites_a_module_after_a_missing_import"
+change = "deleted"
+protected_by = ["warpspec/output_safety::a_module_after_a_missing_import_is_not_replaced"]
+reason = "Checks the same two specs, whose missing module comes before an existing one, for the manifest and more outputs"
+
+[[replaced]]
+test = "warpspec-gen/hostile_text::a_meta_record_never_overwrites_an_input_or_the_model"
+change = "deleted"
+protected_by = [
+    "warpspec/output_safety::no_output_replaces_the_spec_the_cfg_or_an_imported_module",
+    "warpspec/output_safety::an_input_is_found_behind_every_other_name_for_it",
+    "warpspec/output_safety::two_outputs_never_share_a_file",
+    "warpspec/output_safety::an_earlier_output_is_written_again",
+]
+reason = "Checks the spec and the cfg by name, by another spelling and by a hard link, two outputs that share a file, and that another link to an output's old file keeps its contents"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::emit_lir_requires_the_lir_extension"
+change = { weakened = "2bc7499e1f9c40eb8594a61f00e47840a15b2f5418ea15cdae7974648df2aa46" }
+protected_by = ["warpspec/output_safety::emit_lir_requires_the_lir_extension"]
+reason = "Checks the same three refused names and the accepted one through the command line"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::refuses_meta_out_over_imported_module"
+change = "deleted"
+protected_by = ["warpspec/output_safety::no_output_replaces_the_spec_the_cfg_or_an_imported_module"]
+reason = "Checks that the manifest and every other output refuse an imported module's path, and that the module is unchanged"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::refuses_outputs_that_name_one_file"
+change = "deleted"
+protected_by = [
+    "warpspec/output_safety::an_input_is_found_behind_every_other_name_for_it",
+    "warpspec/output_safety::two_outputs_never_share_a_file",
+]
+reason = "Checks an input behind a path through another directory, and two outputs that reach one file by two paths"
+
+[[replaced]]
+test = "warpspec/soundness_audit::shadowing::meta_out_refuses_new_file_shadowing_imported_module"
+change = "deleted"
+protected_by = [
+    "warpspec/output_safety::a_new_file_hides_no_module",
+    "warpspec/output_safety::an_input_is_found_behind_every_other_name_for_it",
+    "warpspec/output_safety::an_earlier_output_is_written_again",
+]
+reason = "Checks the same two module names for the manifest and more outputs, a hard link to the spec, and an ordinary path, which is written"
