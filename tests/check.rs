@@ -9516,17 +9516,22 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
         "InternEnabledMerge",
         "InternEnabledMergeSF",
     ];
-    // the JIT's own refusals, by the kind of error and what it says
-    let unsupported = ("runner", "unsupported construct in compiled model");
+    // the JIT's own refusals, by the kind of error, what it says and its reason. The order of two
+    // strings the search made is asked for only once the run has made them
+    let new_names = ("runner", "compared strings first made during search");
     let left_to_the_interpreter = [
-        ("InternNewNames", unsupported),
-        ("InternSkippedNames", unsupported),
-        ("InternLoopEffects", ("generation", "unsupported effect: ")),
+        ("InternNewNames", new_names, "unsettled"),
+        ("InternSkippedNames", new_names, "unsettled"),
+        (
+            "InternLoopEffects",
+            ("generation", "unsupported effect: "),
+            "unsupported",
+        ),
     ];
     for name in models {
         let declined = (left_to_the_interpreter.iter())
-            .find(|(n, _)| *n == name)
-            .map(|(_, why)| *why);
+            .find(|(n, ..)| *n == name)
+            .map(|(_, why, reason)| (*why, *reason));
         let (spec, cfg, result, want) = regress_verdict(name);
         for (backend, threads) in [("cranelift", "1"), ("auto", "4")] {
             let out = run_without_toolchain(&[
@@ -9542,11 +9547,11 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
             ]);
             let v = json(&out);
             let tag = format!("{name} {backend} {threads}");
-            if let Some(why) = declined
+            if let Some((why, reason)) = declined
                 && backend == "cranelift"
             {
                 assert_stopped(&tag, &out, &v, why);
-                assert_eq!(v["error"]["reason"], "unsupported", "{tag}: {v}");
+                assert_eq!(v["error"]["reason"], reason, "{tag}: {v}");
                 continue;
             }
             let ran = if declined.is_some() { "interp" } else { "jit" };
