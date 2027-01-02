@@ -1,4 +1,4 @@
-READY: 1b86d63042fbaf3b0e4e1a77a20ecec85bd0869b
+READY: a7da6260117d8f32f08bab1ea0324583d304bcd3
 Mode: 1 "permissionMode":"auto"
 
 # This session (the third part of this work)
@@ -6,6 +6,32 @@ Mode: 1 "permissionMode":"auto"
 Started 15:35 UTC from `2277aac4d`. Works here: the clone, the push, rustc 1.100.1, TLC built from `faafd1753` with Ant 1.10.15 and Java 21, CommunityModules 202612012002, the v0.4.0 binary, the examples at `286420be1`, the MongoDB specification repository. Free disk: 59 GB. `cargo check --locked -p warpspec --tests` took 50 s on a cold target directory.
 
 Next: the checks the earlier session did not finish, then the losses still open (DeepRecursion, MCBinarySearch), then MCOrderedTicketSemaphore (a task received on resuming, text below). None of the losses is accepted.
+
+## READY 4: `a7da62601`
+
+Four commits on top of READY 3: `4f3c8f376` Read what a name's value tells of its entries, `e5426c065` Name two private methods apart, `91340be35` Update an array a recursion or fold carries, `a7da62601` Loop where unfolding calls costs too much.
+
+- How they were found: random small recursions (numbers, strings, sets, tuples, sequences, records, functions) run through TLC, v0.4.0 and forced JIT here. About 700 specs so far: no answer differs from TLC's. Every stop was also run on v0.4.0, which shows what is lost.
+- Closes on forced JIT, all answered by v0.4.0: an array built as `[i \in 1..n |-> e]` or `[i \in {..} |-> e]` and updated with `EXCEPT` in a recursion or a fold (`FoldLeft` too), even with few calls; a recursion that narrows a set with `\cap` (the earlier commits of this branch used more than 5 GB on it); a tail recursion whose plain unfolding spends the whole node budget.
+- **MCBinarySearch answers once three branches are merged**: this one, `cloud/known-sets` and `cloud/jit-set-forms`. Exit 0, 34,383 generated, 27,953 distinct, depth 6 in TLC (BinarySearch without its proofs, which TLC cannot load here) and v0.4.0; the merged build gives the same exit code and counts on forced JIT. None of the three does it alone: this branch lacks the member test of a stored filter, and the other two need `f9eadb321` Walk a constant union whose parts are apart, from here.
+- Checks that ran: on `1b86d6304`, all 51 integration test binaries of `warpspec-gen`: 50 pass, `perf_builtins` had 1 of 3 tests stopped by a memory limit while an experiment of mine used 11 GB (rerun alone is running). On `91340be35`: `recursion_ends` 21 passed, `--lib` 86 passed. On `a7da62601`: the five loop tests of `recursion_ends`, all models of the task (same answers). The tests added for the set and the array fail without their fixes.
+- Running now: all of `warpspec-gen`'s tests on this commit, then the filtered `soundness_audit` modules.
+
+### Trial merge of this branch, `cloud/known-sets` and `cloud/jit-set-forms`
+
+Done locally and not pushed (`5b72c2cb`, `a5a8073d` and `91340be35`). The models of the task, DeepRecursion, MCOrderedTicketSemaphore and MCBinarySearch answer on it. What to do with each conflict, `G` being `crates/gen/src/pipeline`:
+
+- `G/specialize/value/branch.rs`: this branch has `if_by` and `case_by`, known-sets gives `case` a closure for the arm. Keep `case` with the closure, make it visible in `specialize`, drop `case_by`, and call `case` in `tail.rs`. In `if_by` keep known-sets' `same_call` test first: `if same_call(a, b, env) { return f(self, a); }`.
+- `G/specialize/expansion.rs`: `s.parts_shown()?;` and then `Ok(CoreParts {` from here.
+- `G/mod.rs`: the result type from here, and known-sets' `tree` argument of `init_only_fails`.
+- `G/specialize/value/build.rs`: both import lists; in the known-keys case the `walked` loop from here first, then known-sets' `known_function` for more than `MAX_UNROLL` keys.
+- `G/specialize/value/access.rs`: known-sets' `target` with `entry_value(entry, st, d)` from here.
+- `G/specialize/sets/stream.rs`: known-sets' `LazyDecline::MayRepeatNarrowed`, and before it the arm `Some(true) | None if self.meets_once(st, base, env, 32)? => Ok(true)` from here.
+- `G/analysis/forms/settle.rs`: both imports, known-sets' arm for `B::Subset | B::Seq | B::SelectSeq`.
+- `G/specialize/value/update.rs`: both imports (`disjoint_value_class` and `Demand`).
+- No conflict shown, but it does not compile without: `SetVal::Opaque` is `SetVal::Either { .. }` in `sets/each.rs`; `calls: self.calls.clone()` in `in_successor` in `settle.rs`; `Origin::ValueOf(x, at) => return self.subset_member(x, &at, next)` in `kinds.rs`; `FoldPlan::Entries { .. }` and `FoldSource::While { .. }` give `Err(Stop::Unknown)` in `core_ir/eval.rs`; `self.narrowed_members(&set)` in `action.rs`.
+
+- Still missing: the wide checks above, the suites of the other changed crates, clippy, `check-arch`, `check-internal-ids`, the time and memory table on a release build.
 
 ## READY 3: `1b86d6304`
 
@@ -41,7 +67,7 @@ For the merge, files that conflict with this tip (`git merge-tree`, 17:05 UTC; `
 
 `fold.rs`: the facts a fold keeps of its accumulator moved into `HeldAs` in `entries.rs`. Keep that struct and add a new fact there.
 
-- Still missing: MCBinarySearch (not accepted as a loss), the filtered `soundness_audit` modules, the suites of the other changed crates, clippy, `check-arch`, `check-internal-ids`, the time and memory table on a release build.
+- Still missing then: MCBinarySearch (see READY 4), the filtered `soundness_audit` modules, the suites of the other changed crates, clippy, `check-arch`, `check-internal-ids`, the time and memory table on a release build.
 
 ## READY 2: `fb63a9683`
 
