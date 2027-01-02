@@ -401,9 +401,9 @@ fn startup_constants_follow_tlcs_level_bound() {
 
 /// A local copy of a module whose operators TLC replaces with Java, `Bags` from tla2tools or
 /// `Functions` from CommunityModules: TLC binds the Java by module and operator name, so it
-/// ignores the copy's definitions. A copy that changes one is refused, and so is one that
-/// keeps every built-in definition and adds its own, on which TLC exits 12; an unmodified copy
-/// checks as TLC does
+/// ignores the copy's definitions. A copy that changes one is refused. An unmodified copy checks
+/// as TLC does, and so does one that keeps every built-in definition and adds its own, whether
+/// the spec leaves them alone or calls them (exit 12 on the initial state)
 #[test]
 fn local_copies_of_java_modules_keep_tlcs_operators() {
     let functions = std::fs::read_to_string(
@@ -448,12 +448,21 @@ fn local_copies_of_java_modules_keep_tlcs_operators() {
             assert_java_copy_refused(module, beside(module, text, tla, backend), backend);
         }
         let end = bags.find("\n====").expect("the module's end");
-        let extended = format!("{}\nOwnHelper == 1{}", &bags[..end], &bags[end..]);
-        assert_java_copy_refused(
-            "Bags",
-            beside("Bags", &extended, bag_spec, backend),
-            backend,
+        let extended = format!(
+            "{}\nOwnHelper == 1\nOwnSize(B) == BagCardinality(B) + OwnHelper{}",
+            &bags[..end],
+            &bags[end..]
         );
+        let calling = bag_spec.replace("x[1] = 2", "OwnSize(x) # 3");
+        for tla in [bag_spec, &calling] {
+            let (code, v) = beside("Bags", &extended, tla, backend);
+            assert_eq!(code, Some(12), "extended Bags on {backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 1, "{backend}: {v}");
+            assert_eq!(trace[0]["tla"]["x"], "<<1, 1>>", "{backend}: {v}");
+        }
         let (code, v) = beside("Functions", &functions, func_spec, backend);
         assert_eq!(code, Some(0), "unmodified Functions on {backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");

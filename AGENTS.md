@@ -95,7 +95,11 @@ Classify every TLC difference before changing code or test expectations:
   module. A local copy of a standard or proof module is either the built-in text or
   refused (`crates/sema/src/shadow.rs`). It is never silently replaced by the built-in. "The
   built-in text" means `warpspec_syntax::same_module_text`: only comments and layout that
-  moves no token may differ, and every engine compares through it.
+  moves no token may differ, and every engine compares through it. A copy of a module whose
+  operators TLC computes in Java may also hold that whole text and define operators beside it
+  (`warpspec_syntax::definitions_added`). It is refused where an added name is spelled in the
+  built-in text, may be a Java method or is one an engine knows, and where anything else
+  differs: EXTENDS, INSTANCE, a declaration, an assumption, LOCAL or the order.
 - Each effect, eligibility or stopping predicate has one owner that every caller reads (such
   as `may_write_registers` for what a definition writes); never restate it beside the owner. Match
   `Verdict` and `ContinueFailure` with no wildcard arm wherever the variant decides a trace,

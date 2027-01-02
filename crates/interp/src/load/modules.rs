@@ -430,6 +430,13 @@ pub(crate) fn load_under(
             .filter(|module| module.is_library())
             .map(|module| module.name().to_string())
             .collect(),
+        own: resolutions
+            .iter()
+            .flat_map(|module| {
+                let of = |name: &Rc<str>| (module.name().to_string(), name.to_string());
+                module.own_definitions().iter().map(of)
+            })
+            .collect(),
     };
     let mut loader = Loader::new(
         &out,
