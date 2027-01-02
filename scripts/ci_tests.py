@@ -74,7 +74,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -82,8 +82,8 @@ from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
-from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
-from ci_slice import Edit, Slice, Suite, Tests, read_edit, slice_of
+from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Unclaimed, Untested, Workspace
+from ci_slice import Slice, Suite, Tests, join, read_edit, slice_of
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -695,7 +695,7 @@ def combined_claim(workspace: Workspace, changed: set[str]) -> Claim | None:
     """What all of `changed` reaches together, or None when every job must run"""
     claims = [workspace.claim(path) for path in sorted(changed)]
     for found in claims:
-        if isinstance(found, Everything):
+        if isinstance(found, Everything | Unclaimed):
             print(f"full plan: {found.reason}", file=sys.stderr)
             return None
     found = [c for c in claims if isinstance(c, Claim)]
@@ -1610,25 +1610,29 @@ def edited_target(path: str) -> Target | None:
 TEST_CHECKS = {"slice", "test", "audit", "fast-audit"}
 
 
-def slice_checks(paths: set[str], edits: Mapping[str, Edit] | None) -> Iterator[Check]:
+def smallest_suite(path: str) -> Target | None:
+    """The suite that compiles the shared source `path` and takes the least time to run here"""
+    seconds = part_timings("cli")
+    return min((t for t in workspace_at(ROOT).including(path) if not needs_gpu(t)),
+               key=lambda t: (seconds.get(t.suite or "", float("inf")), target_owner(t)), default=None)
+
+
+def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
     """The tests `paths` reach by name, then the whole targets that were edited"""
     if any(p.startswith("scripts/") for p in paths):
         yield Check("scripts", "scripts/", ("python3", "scripts/ci_tests.py", "script-tests"))
     prof = tuple(profile_args())
     edited = {target for path in paths if (target := edited_target(path))}
-    found = slice_of(workspace_at(ROOT), edits) if edits else None
-    parts: tuple[Tests | Suite, ...]
-    match found:
-        case Slice():
-            parts = found.parts
-        case Everything(reason=reason):
-            print(f"slice: everything, because {reason}. Here only the edited targets run",
-                  file=sys.stderr)
-            parts = ()
-        case None:
-            parts = ()
+    for whole in (*found.handed, *found.unclaimed):
+        print(f"slice: all suites, run by ci.yml, because {whole.reason}", file=sys.stderr)
+    parts = found.parts
+    for whole in found.handed:
+        if whole.path.endswith(".rs") and (suite := smallest_suite(whole.path)):
+            edited.add(suite)
+            parts += (Suite(suite, f"{whole.path}, as its smallest suite"),)
     held = {part.target for part in parts}
     parts += tuple(Suite(target, "edited") for target in sorted(edited - held, key=target_owner))
+    parts = join(parts)
     left = []
     for part in sorted(parts, key=lambda p: (isinstance(p, Suite), target_owner(p.target)
                                              if p.target.package != ACTION else "")):
@@ -1709,28 +1713,43 @@ def changes_rust(paths: Iterable[str]) -> bool:
     return any(path.endswith((".rs", "Cargo.toml", "Cargo.lock")) for path in paths)
 
 
-def require_tests(paths: set[str], checks: list[Check]) -> None:
-    """A change to Rust that runs no test has shown nothing, so it is no pass"""
+def require_answer(paths: set[str], found: Slice, checks: list[Check]) -> None:
+    """Refuse a pass that no test and no full plan stands behind"""
+    if unexplained := [u.reason for u in found.unclaimed if changes_rust({u.path})]:
+        fail(f"{unexplained[0]}, so nothing says which tests answer for it")
     if changes_rust(paths) and not any(c.name in TEST_CHECKS for c in checks):
         fail("no test ran for this change to Rust. The jobs of ci.yml decide it")
+    if found.handed and pr_plan(paths) != pr_plan(set(), full_batch=True):
+        fail(f"{found.handed[0].reason}, but the plan of ci.yml leaves out some of them")
 
 
 def reaches_product(workspace: Workspace, paths: set[str]) -> bool:
     """Whether a change can alter what the sentinel models answer, or how they are checked"""
-    claim = combined_claim(workspace, paths)
-    return claim is None or bool(claim.linked) or any(p.startswith(SENTINEL_INPUTS) for p in paths)
+    def reaches(path: str) -> bool:
+        match workspace.claim(path):
+            case Claim(linked=linked):
+                return bool(linked)
+            case Everything() | Unclaimed():
+                return not path.startswith(("scripts/", ".github/", "docs/"))
+            case Untested():
+                return False
+
+    return any(path.startswith(SENTINEL_INPUTS) or reaches(path) for path in paths)
 
 
 def changed_since(base: str) -> set[str]:
     return git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
 
 
+def sliced(base: str, paths: set[str]) -> Slice:
+    return slice_of(workspace_at(ROOT), {path: read_edit(ROOT, base, path) for path in sorted(paths)})
+
+
 def slice_plan(base: str | None) -> None:
     """What the slice job has to install and build, all of it without a base"""
     paths = changed_since(base) if base else set()
-    edits = {path: read_edit(ROOT, base, path) for path in sorted(paths)} if base else {}
     runs = base is None or changes_rust(paths) or any(
-        check.name in TEST_CHECKS for check in slice_checks(paths, edits))
+        check.name in TEST_CHECKS for check in slice_checks(paths, sliced(base, paths)))
     product = base is None or reaches_product(workspace_at(ROOT), paths)
     print(f"rust={json.dumps(runs or product)}\nproduct={json.dumps(product)}")
 
@@ -1739,21 +1758,22 @@ def run_slice(base: str) -> None:
     """Run the tests a pull request's changed lines reach"""
     started = time.monotonic()
     paths = changed_since(base)
-    checks = list(slice_checks(paths, {p: read_edit(ROOT, base, p) for p in sorted(paths)}))
+    found = sliced(base, paths)
+    checks = list(slice_checks(paths, found))
     passed = run_checks(checks)
-    require_tests(paths, checks)
+    require_answer(paths, found, checks)
     if not passed:
         sys.exit(1)
     print(f"slice: passed {len(checks)} checks in {time.monotonic() - started:.2f}s")
 
 
 def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
-           edits: Mapping[str, Edit] | None = None) -> Iterator[Check]:
+           found: Slice = Slice()) -> Iterator[Check]:
     workflows = sorted(p for p in paths if p.startswith(".github/workflows/")
                        and p.endswith((".yml", ".yaml")) and (ROOT / p).is_file())
     if workflows:
         yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
-    yield from slice_checks(paths, edits)
+    yield from slice_checks(paths, found)
     prof = tuple(profile_args())
     claim = combined_claim(workspace_at(ROOT), paths)
     if claim or changes_rust(paths):
@@ -1844,9 +1864,9 @@ def fast_local(argv: list[str]) -> None:
     changed, tree = snapshot(options.base)
     paths = set(options.paths) if options.paths else changed
     preflight = Check("preflight", "scripts/ci_tests.py", ("python3", "scripts/ci_tests.py", "validate"))
-    edits = {path: read_edit(ROOT, options.base, path) for path in sorted(paths)}
+    found = sliced(options.base, paths)
     checks = list(impact(paths, base=options.base if not options.paths else None,
-                         quick=options.quick, edits=edits))
+                         quick=options.quick, found=found))
     if options.dry_run:
         for check in [preflight, *checks]:
             print(f"{check.owner}  {shlex.join(check.command)}")
@@ -1864,7 +1884,7 @@ def fast_local(argv: list[str]) -> None:
                                                           "gpu-ratchet", "metamorphic-ratchet"}]
         passed = run_checks(checks) and valid
         if valid:
-            require_tests(paths, checks)
+            require_answer(paths, found, checks)
         if not passed:
             sys.exit(1)
         if snapshot(options.base)[1] != tree:

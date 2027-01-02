@@ -36,6 +36,11 @@ a source that does not parse. An edited library selects all its unit tests, and 
 the suites left to CI. A run that executes fewer tests than it selected fails. GPU suites get
 compile checks locally.
 
+A file that reaches every job, such as one in `tests/support`, runs the quickest suite that
+compiles it. The output says that `ci.yml` runs all suites, and the run fails if the plan of
+`ci.yml` for the same change is not the full one. A changed Rust file that no rule explains
+fails, and so does any change to Rust that runs no test.
+
 A cold build or an expensive module can exceed the target. Checks run in a
 private build directory. A successful run records the Git snapshot, working
 changes, selection, commands, build settings and tool versions. An identical

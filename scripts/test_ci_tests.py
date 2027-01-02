@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import ci_impact
+import ci_slice
 import ci_tests as ci
 
 
@@ -30,8 +31,8 @@ class FastLocal(unittest.TestCase):
     def test_a_slice_that_runs_too_few_tests_is_a_failure(self):
         text = (ci.ROOT / "tests/check.rs").read_text()
         line = text[:text.index("fn spill_to_files_keeps_tlc_counts")].count("\n") + 5
-        edit = ci.Edit(text, frozenset({line}), frozenset({line}))
-        [check] = [c for c in ci.impact({"tests/check.rs"}, edits={"tests/check.rs": edit})
+        edit = ci_slice.Edit(text, frozenset({line}), frozenset({line}))
+        [check] = [c for c in ci.impact({"tests/check.rs"}, found=ci.slice_of(ci.workspace_at(ci.ROOT), {"tests/check.rs": edit}))
                    if c.name == "slice"]
         self.assertEqual(check.command[-2:], ("--exact", "spill_to_files_keeps_tlc_counts"))
         two = ci.Check("slice", "tests/check", (*check.command, "another"))
@@ -47,11 +48,13 @@ class FastLocal(unittest.TestCase):
             self.assertIn(message, log.getvalue())
 
     def test_a_rust_change_that_runs_no_test_is_a_failure(self):
-        for path, message in [("tests/support/harness.rs", "no test ran for this change to Rust"),
+        for path, message in [("tests/support/harness.rs", None),
                               ("tests/metal_matrix.rs", "no test ran for this change to Rust"),
+                              ("new-tool/build.rs", "so nothing says which tests answer for it"),
+                              ("new-tool/main.go", None),
                               ("docs/cli.md", None)]:
             with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
-                    patch.object(ci, "read_edit", return_value=ci.Edit("", frozenset(), frozenset())), \
+                    patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
                     patch.object(ci, "run_checks", return_value=True), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
                 if message:
@@ -60,6 +63,38 @@ class FastLocal(unittest.TestCase):
                     self.assertIn(message, log.getvalue())
                 else:
                     ci.main(["slice", "--base", "master"])
+
+    def test_a_change_that_reaches_every_job_runs_one_suite_and_needs_the_full_plan(self):
+        workspace = ci.workspace_at(ci.ROOT)
+        for path in ("tests/support/harness.rs", "tests/support/settled.rs"):
+            using = workspace.including(path)
+            # all suites share the folder, and some compile none of its files
+            self.assertLess(len(using), len(workspace.packages[ci.CLI].suites))
+            with redirect_stderr(io.StringIO()) as log:
+                [check] = [c for c in ci.impact({path}, found=ci.Slice(handed=(ci.Everything(path),)))
+                           if c.name in ci.TEST_CHECKS]
+            self.assertIn(f"all suites, run by ci.yml, because {path} can change any job", log.getvalue())
+            suite = check.command[check.command.index("--test") + 1]
+            self.assertEqual(len(check.command) - 1, check.command.index(suite))
+            self.assertIn(ci.Target(ci.CLI, suite), using)
+            self.assertLess(ci.part_timings("cli")[suite], 5)
+            found = ci.Slice(handed=(ci.Everything(path),))
+            with redirect_stderr(io.StringIO()):
+                ci.require_answer({path}, found, [check])
+                for broken in ("run_host", "run_soundness", "scope"):
+                    plan = {**ci.pr_plan(set(), full_batch=True), broken: "no"}
+                    with patch.object(ci, "pr_plan", lambda paths, full_batch=False, real=ci.pr_plan, plan=plan:
+                                      real(paths, full_batch=True) if full_batch else plan), \
+                            self.assertRaises(SystemExit):
+                        ci.require_answer({path}, found, [check])
+                with self.assertRaises(SystemExit):
+                    ci.require_answer({path}, found, [])
+                unexplained = ci.Slice(found.parts, found.handed, (ci.Unclaimed("new-tool/build.rs"),))
+                with self.assertRaises(SystemExit):
+                    ci.require_answer({path, "new-tool/build.rs"}, unexplained, [check])
+        # crates/cranelift/tests/support/source.rs stands between this file and its suites
+        self.assertIn("warpspec-cranelift",
+                      {t.package for t in workspace.including("tests/support/pipeline.rs")})
 
     def test_script_tests_run_every_class_and_report_a_failure(self):
         classes = ci.script_test_classes()
@@ -87,9 +122,11 @@ class FastLocal(unittest.TestCase):
             (".github/workflows/pr-fast-feedback.yml", True, True),
             ("tests/alias.rs", True, False), ("tests/specs/AliasTrace.tla", True, False),
             ("README.md", False, False), ("scripts/ci_timings.py", False, False),
+            ("scripts/ci_tests.py", False, False), (".github/workflows/ci.yml", False, False),
+            (".cargo/config.toml", True, True),
         ]:
             with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
-                    patch.object(ci, "read_edit", return_value=ci.Edit("", frozenset(), frozenset())), \
+                    patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
                     redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
                 ci.main(["slice-plan", *(["--base", "master"] if path else [])])
             self.assertEqual(out.getvalue(),

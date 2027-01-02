@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import ci_slice
-from ci_impact import Everything, Target, Workspace
+from ci_impact import Everything, Target, Unclaimed, Workspace
 from ci_slice import Slice, Suite, Tests, join, read_edit, slice_of
 from rust_items import Kind, SourceError, holds, items
 
@@ -268,7 +268,7 @@ class Selection(Repository):
                          {"one": ("one", "util::own"), "two": ("two", "util::own")})
 
     def test_documentation_selects_nothing(self):
-        self.assertEqual(self.sliced(("README.md", "words", "more words")), Slice((), frozenset()))
+        self.assertEqual(self.sliced(("README.md", "words", "more words")), Slice())
 
 
 class Fallback(Repository):
@@ -299,9 +299,19 @@ class Fallback(Repository):
     def test_only_an_ignored_test_reaching_a_change_is_not_a_slice(self):
         self.assertIn("no test that runs", self.whole(("tests/suite.rs", 'name: "x"', 'name: "y"')))
 
-    def test_shared_support_and_unknown_paths_run_everything(self):
-        for path in ("tests/support/harness.rs", "new-tool/main.go"):
-            self.assertIsInstance(self.sliced((path, "", "// x\n")), Everything, path)
+    def test_shared_support_is_handed_over_and_an_unknown_path_stays_unexplained(self):
+        found = self.sliced(("tests/support/harness.rs", "", "// x\n"), ("new-tool/main.go", "", "// x\n"),
+                            ("README.md", "words", "more words"))
+        self.assertEqual(found, Slice(handed=(Everything("tests/support/harness.rs"),),
+                                      unclaimed=(Unclaimed("new-tool/main.go"),)))
+
+    def test_a_path_that_reaches_every_job_keeps_the_tests_of_the_others(self):
+        alone = self.sliced(("tests/suite.rs", "read_both(), 18", "read_both(), 19"))
+        self.git("checkout", "-q", ".")
+        both = self.sliced(("tests/suite.rs", "read_both(), 18", "read_both(), 19"),
+                           ("tests/support/harness.rs", "", "// x\n"))
+        self.assertTrue(alone.parts)
+        self.assertEqual(both, Slice(alone.parts, (Everything("tests/support/harness.rs"),)))
 
     def test_shared_source_and_a_spec_no_test_names_run_their_suites(self):
         found = self.sliced(("tests/common/util.rs", "{}", "{ }"))
@@ -317,8 +327,7 @@ class Fallback(Repository):
 
     def test_a_product_source_runs_its_target_whole(self):
         found = self.sliced(("src/main.rs", "{}", "{ }"))
-        self.assertEqual(found, Slice((Suite(Target("warpspec", None), "src/main.rs"),),
-                                      frozenset({"warpspec"})))
+        self.assertEqual(found, Slice((Suite(Target("warpspec", None), "src/main.rs"),)))
 
     def test_a_suite_is_never_narrowed_and_an_empty_slice_cannot_be_made(self):
         target = Target("warpspec", "suite")

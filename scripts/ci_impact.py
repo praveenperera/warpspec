@@ -5,7 +5,8 @@ package built against it. A file outside every package, such as a spec or a reco
 reaches the tests whose sources name it. `Workspace.claim` answers with one of
 
   Claim       the test targets to run whole, and the packages that only link the change
-  Everything  nothing claims the path, or it decides what runs, so the full plan runs
+  Everything  it decides what runs or every suite is built with it, so the full plan runs
+  Unclaimed   no rule explains the path, so the full plan runs
   Untested    no test on a pull request can fail because of it, with the reason
 """
 
@@ -83,7 +84,20 @@ class Claim:
 
 @dataclass(frozen=True)
 class Everything:
-    reason: str
+    path: str
+
+    @property
+    def reason(self) -> str:
+        return f"{self.path} can change any job"
+
+
+@dataclass(frozen=True)
+class Unclaimed:
+    path: str
+
+    @property
+    def reason(self) -> str:
+        return f"nothing claims {self.path}"
 
 
 @dataclass(frozen=True)
@@ -316,6 +330,19 @@ class Workspace:
             stack += more
         return frozenset(found - {path})
 
+    def including(self, path: str) -> frozenset[Target]:
+        """The suites that compile the source `path`, directly or through other shared sources"""
+        found: set[Target] = set()
+        seen, stack = {path}, [path]
+        while stack:
+            for reader in {m.reader for m in self.readers(stack.pop()) if m.included} - seen:
+                seen.add(reader)
+                owner = self.owner(reader)
+                if owner and reader.startswith(owner.root + "tests/"):
+                    found |= self.suites(owner, reader)
+                stack.append(reader)
+        return frozenset(found)
+
     def own_targets(self, package: Package) -> frozenset[Target]:
         return frozenset({Target(package.name, None),
                           *(Target(package.name, suite) for suite in package.suites)})
@@ -371,9 +398,9 @@ class Workspace:
             (AUDIT_SOURCES, *self.audit_rules))
 
     @cache
-    def claim(self, path: str) -> Claim | Everything | Untested:
+    def claim(self, path: str) -> Claim | Everything | Unclaimed | Untested:
         if path.startswith(PLAN_INPUTS):
-            return Everything(f"{path} can change any job")
+            return Everything(path)
         # the workspace manifest and lockfile choose the versions and profiles of every package
         if path in {"Cargo.toml", "Cargo.lock"}:
             return Claim(frozenset({Target(CLI, None), Target(ACTION, None)}),
@@ -408,7 +435,7 @@ class Workspace:
         for workflow, patterns in self.triggers.items():
             if any(matches(pattern, path) for pattern in patterns):
                 return Untested(f"{workflow} runs on it")
-        return Everything(f"nothing claims {path}")
+        return Unclaimed(path)
 
     @cached_property
     def triggers(self) -> dict[str, list[str]]:

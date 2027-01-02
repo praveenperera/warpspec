@@ -2,11 +2,13 @@
 
 Each changed line is placed in the Rust item that holds it. An edited test selects itself, and
 an edited helper, constant or fixture every test that reaches its name. A change this cannot
-place selects the whole suite, or everything, and says why:
+place selects the whole suite and says why:
 
-  Tests       exact tests of one suite
-  Suite       every test of one target
-  Everything  nothing bounds what the change reaches
+  Tests  exact tests of one suite
+  Suite  every test of one target
+
+A path that reaches every job is handed to the full plan. A path that no rule explains is kept
+apart from it, since nothing then says which tests answer for it.
 """
 
 import re
@@ -17,7 +19,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-from ci_impact import LITERAL, Claim, Everything, Target, Untested, Workspace
+from ci_impact import LITERAL, Claim, Everything, Target, Unclaimed, Untested, Workspace
 from rust_items import Item, Kind, SourceError, crate_items, items, uncommented
 
 WORD = re.compile(r"\w+")
@@ -50,10 +52,11 @@ Part = Tests | Suite
 
 @dataclass(frozen=True)
 class Slice:
-    """What a change reaches by name, and the packages that only build against it"""
+    """What a change reaches by name, and the paths that no list of tests bounds"""
 
-    parts: tuple[Part, ...]
-    linked: frozenset[str]
+    parts: tuple[Part, ...] = ()
+    handed: tuple[Everything, ...] = ()
+    unclaimed: tuple[Unclaimed, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -307,13 +310,16 @@ class Slicer:
         except Unplaced as error:
             return Suite(target, str(error))
 
-    def slice(self) -> Slice | Everything:
+    def slice(self) -> Slice:
         parts: list[Part] = []
-        linked: set[str] = set()
+        handed: list[Everything] = []
+        unclaimed: list[Unclaimed] = []
         for path in sorted(self.edits):
             match self.workspace.claim(path):
-                case Everything() as everything:
-                    return everything
+                case Everything() as found:
+                    handed.append(found)
+                case Unclaimed() as found:
+                    unclaimed.append(found)
                 case Untested():
                     pass
                 case Claim() as claim:
@@ -321,8 +327,7 @@ class Slicer:
                     if claim.whole and not placed:
                         placed = [Suite(target, f"no test names {path}") for target in claim.whole]
                     parts += placed
-                    linked |= claim.linked
-        return Slice(join(parts), frozenset(linked))
+        return Slice(join(parts), tuple(handed), tuple(unclaimed))
 
 
 def this_system() -> str:
@@ -331,6 +336,6 @@ def this_system() -> str:
 
 
 def slice_of(workspace: Workspace, edits: Mapping[str, Edit],
-             system: str | None = None) -> Slice | Everything:
+             system: str | None = None) -> Slice:
     """What `edits` reach among the tests that run on `system`, which is this one by default"""
     return Slicer(workspace, edits, system or this_system()).slice()
