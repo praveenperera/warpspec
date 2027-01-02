@@ -9362,8 +9362,7 @@ fn interned_action_exists_follows_tlc() {
 /// `InternActionBadDomTup`), an earlier member's invariant violation is reported before a
 /// later member's guard error (`InternActionEarlyInv`), a packed record EXCEPT with an
 /// arena-held key succeeds for strings (`InternActionRecKeyGood`) and stops with TLC's exit
-/// 75 for an untyped model value (`InternActionRecKey`), a compiled search asked for by name
-/// stopping where its layout has no room for the bad value, and neither an invariant union nor a
+/// 75 for an untyped model value (`InternActionRecKey`), and neither an invariant union nor a
 /// set difference dropping out-of-universe members falsely overflows against a wide bitset
 /// variable's universe (`SparseBitsetTransientUnion` and `SparseTupleTransientUnion`)
 #[test]
@@ -9386,12 +9385,6 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
                 "--json",
             ]);
             let v = json(&out);
-            // the compiled layout of BadDom's `msgs` has no room for the integer
-            if backend != "auto" && cfg.ends_with("BadDom.cfg") {
-                let why = ("encoding_overflow", "a value left the");
-                assert_stopped(&format!("{cfg} {backend}"), &out, &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
             assert_eq!(
                 v["error"]["kind"], "next_evaluation",
