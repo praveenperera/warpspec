@@ -220,8 +220,10 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
-# crates whose harnesses leave out the default features, which link the whole front end
-KANI_FLAGS = {"tableau": "--no-default-features"}
+# crates whose harnesses leave out the default features, which link the whole front end. Its 23
+# harnesses prove two at a time, which Kani allows with terse output only. gpu stays serial: two of
+# its proofs at a time leave 3 GB of a hosted runner, and four run out of memory
+KANI_FLAGS = {"tableau": "--no-default-features --jobs 2 --output-format terse"}
 
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
 # a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time

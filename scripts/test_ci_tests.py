@@ -1781,7 +1781,7 @@ class KaniPlan(unittest.TestCase):
                 ci.kani_matrix(root)
             self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
                 {"package": "warpspec-sema", "flags": ""},
-                {"package": "warpspec-tableau", "flags": "--no-default-features"}]})
+                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"}]})
             (root / "crates/tableau/proofs/p.rs").unlink()
             (root / "crates/sema/proofs/p.rs").unlink()
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
