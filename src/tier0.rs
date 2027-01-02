@@ -387,7 +387,11 @@ impl Found {
             // past a limit of its own, or short of what the interpreter evaluates, the probe
             // knows nothing of TLC's answer, which the compiled pipeline or the check's own
             // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
+            Stop::Limit(_)
+            | Stop::Memory(_)
+            | Stop::Unsupported(_)
+            | Stop::UncountedPossible(_)
+            | Stop::TableFull(_) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
             Stop::Fault(_) => None,
@@ -412,6 +416,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::UncountedPossible(_)
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
@@ -982,6 +987,7 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         Stop::Limit(_)
         | Stop::Memory(_)
         | Stop::Unsupported(_)
+        | Stop::UncountedPossible(_)
         | Stop::TableFull(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
@@ -1001,7 +1007,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-        Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
+        Stop::Unsupported(_) | Stop::UncountedPossible(_) => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology

@@ -58,8 +58,8 @@ pub struct Options {
     pub continue_search: bool,
     /// How to group continued failures and choose the exit code
     pub continue_policy: warpspec_abi::check_order::ContinueExitPolicy,
-    /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
-    pub simulate_mode: bool,
+    /// How the check walks random behaviors, none where it searches
+    pub walk: Option<crate::WalkKind>,
     /// Maximum behavior length in states for iterative deepening
     pub dfid: Option<std::num::NonZeroU32>,
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
@@ -126,7 +126,7 @@ impl Default for Options {
             view_trace: None,
             continue_search: false,
             continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
-            simulate_mode: false,
+            walk: None,
             dfid: None,
             jvm: warpspec_sema::JvmProperties::default(),
             generate_spec_te: true,

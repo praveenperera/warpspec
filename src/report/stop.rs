@@ -268,6 +268,10 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             hint = why;
             (tag, StopCause::Other)
         }
+        Stop::UncountedPossible(by) => {
+            hint = Some(Hint::UncountedPossible(*by).to_string());
+            (unsupported(output).0, StopCause::Other)
+        }
         Stop::MaybeEval(_) => (
             StopTag::Reason(StopDisposition::Unsettled),
             StopCause::Other,

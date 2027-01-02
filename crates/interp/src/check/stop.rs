@@ -1,6 +1,6 @@
 //! Why a check gave no answer
 
-use warpspec_sema::plan::ConfigError;
+use warpspec_sema::plan::{ConfigError, Uncounted};
 
 use crate::check::PrintLog;
 use crate::error::Fault;
@@ -62,6 +62,8 @@ pub enum Stop {
     MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
+    /// The cfg's `_POSSIBLE` predicates, in a check that does not count them
+    UncountedPossible(Uncounted),
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
     /// An invariant is above state level (TLC exit 76)
@@ -116,6 +118,12 @@ impl Stop {
             Stop::Tautology => {
                 "Temporal formula is a tautology (its negation is unsatisfiable).".into()
             }
+            Stop::UncountedPossible(by) => format!(
+                "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on \
+                 its own, which does not combine with {}",
+                by.option().unwrap_or("conform")
+            )
+            .into(),
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -136,6 +144,7 @@ impl Stop {
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
+            | Stop::UncountedPossible(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
             | Stop::Tautology

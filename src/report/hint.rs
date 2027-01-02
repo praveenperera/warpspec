@@ -6,6 +6,7 @@ use warpspec_gen::pipeline::{
     DeclineReason,
     types::{Budget, EncodingLimit},
 };
+use warpspec_interp::Uncounted;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hint {
@@ -28,6 +29,8 @@ pub(crate) enum Hint {
     /// Move a temporal INVARIANT to PROPERTY
     TemporalProperty,
     InstallCargo,
+    /// Leave out the cfg's `_POSSIBLE` predicates or what does not count them
+    UncountedPossible(Uncounted),
 }
 
 impl Hint {
@@ -106,6 +109,10 @@ impl fmt::Display for Hint {
             Self::SafetyOnly => f.write_str("Use --skip-liveness to check only safety properties"),
             Self::TemporalProperty => f.write_str("Check temporal formulas with PROPERTY."),
             Self::InstallCargo => f.write_str(NoCargo::HINT),
+            Self::UncountedPossible(by) => match by.option() {
+                Some(option) => write!(f, "drop {option}, or the cfg's _POSSIBLE section"),
+                None => f.write_str("drop the cfg's _POSSIBLE section"),
+            },
         }
     }
 }

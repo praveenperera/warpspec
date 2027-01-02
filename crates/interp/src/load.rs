@@ -1202,7 +1202,7 @@ mod tests {
         assert!(
             matches!(
                 conform_err,
-                crate::ConformStop::Stop(Stop::Unsupported(ref m)) if m.contains("_POSSIBLE")
+                crate::ConformStop::Stop(Stop::UncountedPossible(crate::Uncounted::Conform))
             ),
             "{conform_err:?}"
         );
@@ -1225,7 +1225,7 @@ mod tests {
         )
         .expect_err("simulate must refuse _POSSIBLE");
         assert!(
-            matches!(sim_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(sim_err, Stop::UncountedPossible(crate::Uncounted::Simulate)),
             "{sim_err:?}"
         );
 
@@ -1236,7 +1236,10 @@ mod tests {
         let cont_err = crate::check(&spec, &cfg, &cont_opts, crate::Limits::default())
             .expect_err("--continue must refuse _POSSIBLE");
         assert!(
-            matches!(cont_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(
+                cont_err,
+                Stop::UncountedPossible(crate::Uncounted::Continue)
+            ),
             "{cont_err:?}"
         );
 

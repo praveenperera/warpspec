@@ -339,8 +339,8 @@ pub struct FrozenProgram {
     pub(crate) sites: Option<sites::Sites>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub(crate) continue_search: Option<warpspec_abi::check_order::ContinueExitPolicy>,
-    /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
-    pub(crate) simulate_mode: bool,
+    /// How the check walks random behaviors, none where it searches
+    pub(crate) walk: Option<crate::WalkKind>,
     /// The bound is set before ASSUMEs because DFID exposes different TLCGet counters
     pub(crate) dfid: Option<std::num::NonZeroU32>,
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling

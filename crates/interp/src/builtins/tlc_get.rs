@@ -143,7 +143,7 @@ impl<'p> Machine<'p> {
             // once the search is done, a finalizer (ALIAS or POSTCONDITION) reads its
             // totals through the schedule's Totals owner, refusing parallel stop races
             Value::Str(s)
-                if !self.prog.simulate_mode
+                if self.prog.walk.is_none()
                     && let Some((n, role)) = self.context().finalizer_total(s.as_str()) =>
             {
                 let read = format!("TLCGet({s})");
@@ -154,7 +154,7 @@ impl<'p> Machine<'p> {
             // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
             // generated, and queue
             Value::Str(s)
-                if self.prog.simulate_mode
+                if self.prog.walk.is_some()
                     && matches!(s.as_str(), "distinct" | "generated" | "queue") =>
             {
                 Err(undefined_get(s.as_str()))
@@ -226,7 +226,7 @@ impl<'p> Machine<'p> {
                 "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
             ))
         };
-        if self.prog.simulate_mode {
+        if self.prog.walk.is_some() {
             match name {
                 "mode"
                     if self

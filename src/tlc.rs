@@ -20,7 +20,7 @@ use std::{
 };
 use warpspec_interp::{
     AfterAssigned, CommandCheck, DumpFormat, JvmProperties, Options, TraceDump, TraceFormat,
-    ViewTraceOption,
+    ViewTraceOption, WalkKind,
 };
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
@@ -577,8 +577,12 @@ fn parse(
     };
     opts.continue_search = matches!(mode, Mode::Continue);
     opts.continue_policy = warpspec_abi::check_order::ContinueExitPolicy::TlcLastRaise;
-    opts.simulate_mode = matches!(mode, Mode::Walk(_));
-    if !opts.simulate_mode {
+    opts.walk = match &mode {
+        Mode::Walk(walk) if walk.generate => Some(WalkKind::Generate),
+        Mode::Walk(_) => Some(WalkKind::Simulate),
+        Mode::Bfs | Mode::Continue | Mode::Dfid(_) => None,
+    };
+    if opts.walk.is_none() {
         for (given, flag) in [(depth.is_some(), "-depth"), (aril.is_some(), "-aril")] {
             if given {
                 warnings.push((flag.into(), "it applies only to -simulate and -generate"));

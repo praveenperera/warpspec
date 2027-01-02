@@ -15,6 +15,8 @@ mod walk;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use warpspec_sema::plan::Uncounted;
+
 use crate::action::Label;
 use crate::check::{Limits, PrintLog, Stop, Trace, Verdict};
 use crate::eval::{Draws, Machine};
@@ -81,6 +83,16 @@ pub enum WalkKind {
     Simulate,
     /// Check only the chosen candidate, retrying pruned successors
     Generate,
+}
+
+impl WalkKind {
+    /// The walk as what leaves the cfg's `_POSSIBLE` predicates uncounted
+    pub(crate) fn uncounted(self) -> Uncounted {
+        match self {
+            Self::Simulate => Uncounted::Simulate,
+            Self::Generate => Uncounted::Generate,
+        }
+    }
 }
 
 /// Options for a single startup, search and finalization

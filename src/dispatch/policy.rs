@@ -106,6 +106,7 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         Stop::Startup { .. }
         | Stop::Limit(_)
         | Stop::MaybeEval(_)
+        | Stop::UncountedPossible(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
         | Stop::Tautology

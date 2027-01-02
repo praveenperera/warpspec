@@ -4206,7 +4206,9 @@ fn ordered_startup_keeps_output_on_mode_refusals() {
     assert_eq!(
         result,
         Err(Stop::Startup {
-            stop: Box::new(Stop::Unsupported("the cfg's _POSSIBLE".into())),
+            stop: Box::new(Stop::UncountedPossible(
+                warpspec_interp::Uncounted::Continue
+            )),
             prints: vec![vec!["\"boot\"".into()]],
             warned: vec![],
         })

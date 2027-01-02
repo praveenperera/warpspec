@@ -117,7 +117,7 @@ pub use snapshot::{
     EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use warpspec_sema::hir::IdSpace;
-pub use warpspec_sema::plan::{ConfigError, ConfigFault};
+pub use warpspec_sema::plan::{ConfigError, ConfigFault, Uncounted};
 pub use warpspec_sema::startup::PackedModel;
 pub use warpspec_sema::{IntegerPolicy, JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;

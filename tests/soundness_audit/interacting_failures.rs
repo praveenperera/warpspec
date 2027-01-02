@@ -478,7 +478,13 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
 
     for (run, code, v) in check_every_run(ERROR_FIRST, &possible, &[], &["--continue"]) {
         let at = format!("_POSSIBLE with --continue on {run:?}: {v}");
-        assert_stop(&at, code, &v, "generation", "the cfg's _POSSIBLE", false);
+        let why = "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on \
+                   its own, which does not combine with --continue";
+        assert_stop(&at, code, &v, "generation", why, false);
+        assert_eq!(
+            v["error"]["hint"], "drop --continue, or the cfg's _POSSIBLE section",
+            "{at}"
+        );
         assert_eq!(v["error"]["reason"], "unsupported", "{at}");
     }
 }
