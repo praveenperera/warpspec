@@ -1793,9 +1793,7 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                 ready.accept_walk(
                     &bound,
                     &package,
-                    warpspec_abi::search_counts::WalkRoots::all(
-                        package.lir().unwrap().meta.init_generated,
-                    ),
+                    package.lir().unwrap().meta.walk_roots(),
                     claim,
                 )
             },
