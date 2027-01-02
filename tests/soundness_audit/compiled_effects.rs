@@ -246,6 +246,35 @@ fn assert_chain(at: &str, last: u64, lines: &[String], code: Option<i32>, v: &Va
     assert_eq!(counts, [Some(last + 1); 3], "{at}: {v}");
 }
 
+/// The cold default check first tries the interpreter on a probe that may not print. The probe
+/// ends at the first line, before any state or after 300 of them, and the compiled search shows
+/// each line once. TLC 2026.12.27 prints these lines
+#[test]
+fn a_probe_that_meets_a_print_leaves_every_line_to_the_search() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for first in [0, 300] {
+        let module = format!(
+            "---- MODULE Late ----\nEXTENDS Naturals, TLC\nVARIABLE n\nInit == n = 0\n\
+             Next == n < 320 /\\ n' = n + 1 /\\ (n >= {first} => PrintT(<<\"step\", n>>))\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let (tla, cfg) = write_spec(dir.path(), "Late", &module, cfg);
+        let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
+        let lines: Vec<String> = (first..320).map(|n| format!("<<\"step\", {n}>>")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (code, v) = report(&mut tier0(&arguments(
+            &files,
+            &["--cpu-backend", AUTO_COLD],
+        )));
+        let at = format!("first line at step {first}");
+        Answer::new(0, (321, 321, 321))
+            .prints(&lines)
+            .assert(&at, code, &v);
+        assert_eq!(v["tier0"]["outcome"], "declined", "{at}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+    }
+}
+
 /// A search paused at a checkpoint shows its lines, and every one that recovers it shows only the
 /// rest, as TLC does
 #[test]
