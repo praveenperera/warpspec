@@ -1,8 +1,15 @@
-HANDOVER: bce5b9e2309c4cb0a77722aed07c53e790565977
+WORKING
+Mode: 1 "permissionMode":"auto"
 
 # Walk large known sets: handover
 
 Written for a reader with the task brief and `AGENTS.md`, and nothing else of this session.
+
+## New session, 2027-01-02
+A new session has taken over. Setup on its machine: clone, fetch and push work; rustc 1.100.1; v0.4.0 binary runs
+(tarball checksum matches the release); CommunityModules jar checksum matches; TLC is being built from `faafd1753ce5`
+with Java 21; free disk 60 GB. `cargo check` and a release build run first, then the checkpoint's own tests.
+Everything below is the earlier session's handover until it is replaced.
 
 ## State in short
 - **No source file was changed and nothing was committed to `cloud/known-sets`.** The SHA above is the commit the
