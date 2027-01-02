@@ -245,6 +245,26 @@ fn positions_match_tlc_across_backends_storage_and_modes() {
         );
         assert_sim_passed(&format!("PosNext sim {backend}"), code, &v, 2, 7);
 
+        // Next reading both TLCGet("config").mode and TLCGet("-D...") under --simulate must not
+        // trip NameTable::made_strings, because TLC's Simulator.createConfig() interns "simulate"
+        // before ASSUME just as AbstractChecker.createConfig() interns "bfs".
+        let (code, v) = run_check(
+            &op_tla,
+            &op_cfg,
+            backend,
+            &[
+                "--simulate",
+                "--num-traces",
+                "2",
+                "--depth",
+                "3",
+                "--seed",
+                "7",
+            ],
+            None,
+        );
+        assert_sim_passed(&format!("PosOpArg sim {backend}"), code, &v, 2, 7);
+
         let (code, v) = run_check(
             &inv_sim_tla,
             &inv_sim_cfg,

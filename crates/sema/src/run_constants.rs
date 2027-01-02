@@ -153,6 +153,24 @@ impl<'a> RunConstants<'a> {
         self.config.admission == StateAdmission::RandomWalk
     }
 
+    /// The string TLC's checker or simulator stores in `TLCGet("config").mode` when constructed
+    /// (`AbstractChecker.createConfig` / `Simulator.createConfig`).
+    pub fn mode_name(&self) -> &'static str {
+        if self.is_simulate() {
+            if self
+                .config
+                .walk
+                .is_some_and(|w| w.kind == WalkKind::Generate)
+            {
+                "generate"
+            } else {
+                "simulate"
+            }
+        } else {
+            "bfs"
+        }
+    }
+
     /// Resolves `TLCGet("-D<name>")` through [`JvmProperties::get_tlc`].
     pub fn resolve_jvm_property(&self, key: &str) -> Result<RunConstantValue, RunConstantError> {
         match self.jvm.get_tlc(key) {
@@ -202,14 +220,10 @@ impl<'a> RunConstants<'a> {
         if self.is_simulate() {
             let walk = self.config.walk;
             match name {
-                "mode" => {
-                    let mode = if walk.is_some_and(|w| w.kind == WalkKind::Generate) {
-                        "generate"
-                    } else {
-                        "simulate"
-                    };
-                    Ok((ConfigField::Mode, RunConstantValue::Str(mode.into())))
-                }
+                "mode" => Ok((
+                    ConfigField::Mode,
+                    RunConstantValue::Str(self.mode_name().into()),
+                )),
                 "depth" => match walk {
                     Some(w) => {
                         let depth = if w.depth >= i32::MAX as u64 {
@@ -251,7 +265,10 @@ impl<'a> RunConstants<'a> {
             // AbstractChecker.createConfig() (shared by BFS and DFID) builds a 6-field record:
             // mode, deadlock, worker, seed, fingerprint, install.
             match name {
-                "mode" => Ok((ConfigField::Mode, RunConstantValue::Str("bfs".into()))),
+                "mode" => Ok((
+                    ConfigField::Mode,
+                    RunConstantValue::Str(self.mode_name().into()),
+                )),
                 "deadlock" => Ok((
                     ConfigField::Deadlock,
                     RunConstantValue::Bool(self.config.check_deadlock),

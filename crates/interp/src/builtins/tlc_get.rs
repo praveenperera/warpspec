@@ -81,7 +81,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn checker_options(&self) -> CheckerOptions {
+    pub(crate) fn checker_options(&self) -> CheckerOptions {
         CheckerOptions {
             admission: if self.prog.simulate_mode {
                 StateAdmission::RandomWalk

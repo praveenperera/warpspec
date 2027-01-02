@@ -380,7 +380,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         action,
     )));
     split_actions(m)?;
-    configure(prog);
+    configure(m);
     Ok(Prepared {
         init: prog.plan.init.as_ref(),
         props,
@@ -388,13 +388,13 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     })
 }
 
-/// Makes the string TLC's checker holds its mode in as it is constructed, before the first
-/// `ASSUME`, where the spec can read it (`AbstractChecker.createConfig`): the order TLC made its
-/// strings in is the order it sorts them in
-fn configure(prog: &crate::load::Program) {
-    if !prog.simulate_mode {
-        prog.interner.atom("bfs");
-    }
+/// Makes the string TLC's checker or simulator holds its mode in as it is constructed, before the
+/// first `ASSUME`, where the spec can read it (`AbstractChecker.createConfig` /
+/// `Simulator.createConfig`): the order TLC made its strings in is the order it sorts them in
+fn configure(m: &Machine<'_>) {
+    let cfg = m.checker_options();
+    let mode = warpspec_sema::run_constants::RunConstants::new(&m.prog.jvm, &cfg).mode_name();
+    m.prog.interner.atom(mode);
 }
 
 /// Splits Next into TLC's actions, and checks that TLC finds the ones the loader split a call of
