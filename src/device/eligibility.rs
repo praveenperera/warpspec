@@ -6,15 +6,15 @@ use super::{
     tier0,
 };
 use crate::{
-    cache::{CodeUse, Installs, KernelSession, Store, key::Key},
+    cache::{self, CodeUse, KernelSession, Store, key::Key},
     device::{
-        Arch, Backend, BuildFor, Built, ConstraintNames, CudaCompiler, DeviceStop, Mismatch,
-        SearchOptions, Sighting, Unsettled, WalkDecline, build_package, cpu_blocker, metal::Kept,
-        run_package, toolchain::Toolchain,
+        Arch, Backend, BuildFor, Built, ConstraintNames, CudaCompiler, DeviceStop, Holds, Mismatch,
+        SKIP_LIVENESS, SearchOptions, Sighting, Unsettled, WalkDecline, build_package, cpu_blocker,
+        metal::Kept, run_package, toolchain::Toolchain,
     },
     nvrtc,
     report::{self, Hint},
-    request::{Backend as Selection, Cpu, Cuda, CudaBackend},
+    request::{self, Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
 use std::{ops::ControlFlow, path::Path as FsPath, sync::Arc, time::Instant};
@@ -454,7 +454,7 @@ pub(super) fn dispatch_walks<'a>(
         Err(refusal) => return unanswered(refusal, ready, output),
     };
     let walked = compiled(&ready, &input, model, backend, output).and_then(|package| {
-        let walked = walks(&ready, cuda, &input, &package, cache, output)?;
+        let walked = walks(&ready, cuda, &input, &package, model, cache, output)?;
         Ok((package, walked))
     });
     let (package, walked) = match walked {
@@ -548,6 +548,7 @@ fn walks<'run, 's>(
     cuda: Cuda,
     input: &'s CompilerInput<'s>,
     package: &CompiledPackage,
+    model: &Modeled<'_>,
     cache: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<Walked<'run, 's>, Refusal> {
@@ -560,7 +561,7 @@ fn walks<'run, 's>(
             constraints: ConstraintNames::default(),
             options: &SearchOptions::default(),
         },
-        cache,
+        (model, cache),
         |_| {},
         output,
     )?;
@@ -626,7 +627,7 @@ fn on_device(
         constraints,
         options,
     }: Asked<'_>,
-    cache: Option<&Store>,
+    caches: (&Modeled<'_>, Option<&Store>),
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Refusal> {
@@ -634,9 +635,10 @@ fn on_device(
     starts(output);
     let started = Instant::now();
     let live = request.liveness;
+    let holds = Holds::of(&request, lir(package)?.meta.view);
     let device = cuda.device.unwrap_or(0).into();
     let place = BuildFor::Device(device);
-    let (kernels, ran) = with_kernels(cuda, place, live, cache, |target, toolchain| {
+    let (kernels, ran) = with_kernels(cuda, place, live, caches, |target, toolchain| {
         run_package(
             (target, device),
             package,
@@ -646,9 +648,9 @@ fn on_device(
             toolchain,
         )
     })?;
-    let mut exit = ran.map_err(|stop| refused_run(stop, options))?;
+    let mut exit = ran.map_err(|stop| refused_run(stop, options, holds))?;
     if let SearchExit::Stopped(stop) = exit.claim().outcome() {
-        return Err(classify_claim_stop(&stop.reason, options));
+        return Err(classify_claim_stop(&stop.reason, options, holds));
     }
     let Some(name) = exit.device.take() else {
         return Err(Refusal::Damaged(
@@ -683,12 +685,12 @@ fn with_kernels<T>(
     cuda: Cuda,
     place: BuildFor,
     live: bool,
-    cache: Option<&Store>,
+    (model, cache): (&Modeled<'_>, Option<&Store>),
     work: impl Fn(Backend, Toolchain<'_, KernelSession<'_>>) -> Result<T, DeviceStop>,
 ) -> Result<(Kernels, Result<T, DeviceStop>), Refusal> {
     let run = |target| {
         let toolchain = Toolchain {
-            nvrtc: &|arch| nvrtc::find(&nvrtc_installs(cache)?, arch, cuda.install),
+            nvrtc: &|arch| nvrtc::find(&model.nvrtc_installs()?, arch, cuda.install),
             cache: cache.and_then(|store| store.kernel_session(target)),
         };
         work(target, toolchain)
@@ -740,23 +742,12 @@ fn with_kernels<T>(
                 Kind::Liveness,
                 "the cfg's PROPERTIES need the liveness pass, which CUDA runs only with direct \
                  PTX's kernels, not NVRTC's",
-                "rerun with --skip-liveness to check safety on the GPU, leaving the liveness \
-                 PROPERTIES unchecked",
+                SKIP_LIVENESS,
             );
             let ptx = Blocker::new(ptx.kind, ptx.reason, or_arch(hint));
             Err(Refusal::Unbuilt(Box::new([ptx, skip])))
         }
         NvrtcRemedy::None => Err(Refusal::Declined(ptx)),
-    }
-}
-
-/// The cache's NVRTC installs, which `--no-cache` does not turn off
-fn nvrtc_installs(cache: Option<&Store>) -> Result<Installs, Box<Blocker>> {
-    match cache {
-        Some(store) => Ok(store.nvrtc_installs()),
-        None => crate::cache::root(None)
-            .map(Installs::under)
-            .map_err(|e| Box::new(cpu_blocker(Kind::Device, e))),
     }
 }
 
@@ -805,6 +796,7 @@ fn refused_by_both(
         stop @ (DeviceStop::Options(_)
         | DeviceStop::Device(_)
         | DeviceStop::Memory(_)
+        | DeviceStop::GraphMemory(_)
         | DeviceStop::Driver(_)
         | DeviceStop::Metadata(_)
         | DeviceStop::Request(_)
@@ -860,14 +852,21 @@ pub(crate) fn compile_deadline(backend: Platform) -> Decline {
     }
 }
 
-/// How a check's model compiles for a GPU, with the sources that hold what a refusal names
+/// How a check's model compiles for a GPU, with the sources that hold what a refusal names and the
+/// cache its compiler may be installed in
 pub(super) struct Modeled<'a> {
     pub(super) compile: CompileOptions,
     pub(super) spec: &'a FsPath,
     pub(super) libraries: interp::Options,
+    /// The cache the check configures, whose directory also holds the NVRTC installs
+    pub(super) cache: &'a request::Cache,
 }
 
 impl Modeled<'_> {
+    fn nvrtc_installs(&self) -> Result<cache::Installs, Box<Blocker>> {
+        cache::nvrtc_installs(self.cache).map_err(|e| Box::new(cpu_blocker(Kind::Device, e)))
+    }
+
     /// Each TLC runtime operator the search of `input` applies, which no kernel runs
     fn runtime_operators(
         &self,
@@ -1294,7 +1293,7 @@ fn claim<'a>(
             constraints,
             options: &plan.options.gpu,
         },
-        engines.cache,
+        (model, engines.cache),
         starts,
         output,
     )?;
@@ -1424,7 +1423,8 @@ fn build_on_device(
         }
     };
     let live = request.liveness;
-    let (kernels, built) = with_kernels(cuda, place, live, cache, |target, toolchain| {
+    let holds = Holds::of(&request, lir(&package)?.meta.view);
+    let (kernels, built) = with_kernels(cuda, place, live, (model, cache), |target, toolchain| {
         build_package(
             (target, place),
             &package,
@@ -1434,7 +1434,7 @@ fn build_on_device(
             toolchain,
         )
     })?;
-    let built = built.map_err(|stop| refused_run(stop, &plan.gpu))?;
+    let built = built.map_err(|stop| refused_run(stop, &plan.gpu, holds))?;
     let (name, spent, code) = match &built {
         Built::Metal(built) => (built.device.clone(), built.spent, None),
         Built::Cuda(built) => {
@@ -1535,9 +1535,9 @@ pub(super) fn arch_env() -> Option<String> {
         .map(|arch| arch.to_string_lossy().into_owned())
 }
 
-fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions) -> Refusal {
+fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions, holds: Holds) -> Refusal {
     match reason {
-        ClaimStop::Capacity { limit } => Refusal::Declined(options.full(*limit)),
+        ClaimStop::Capacity { limit } => Refusal::Declined(options.full(*limit, holds)),
         ClaimStop::Fork { .. } => Refusal::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
             "GPU successor multiplicity overflow",
@@ -1558,10 +1558,10 @@ fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions) -> Refusal {
     }
 }
 
-/// What `stop` makes of a run sized by `options`
-fn refused_run(stop: DeviceStop, options: &SearchOptions) -> Refusal {
+/// What `stop` makes of a run sized by `options` that keeps `holds` on the device
+fn refused_run(stop: DeviceStop, options: &SearchOptions, holds: Holds) -> Refusal {
     match stop {
-        DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
+        DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why, holds)),
         DeviceStop::Unsettled(unsettled) => Refusal::Unsettled(unsettled),
         stop => classify_device_stop(stop),
     }
@@ -1871,6 +1871,7 @@ mod tests {
                 message: "kernel fault".to_owned().try_into().unwrap(),
             },
             &SearchOptions::default(),
+            Holds::Keys,
         ) else {
             panic!("expected Damaged stop");
         };
@@ -1951,6 +1952,11 @@ mod tests {
                 StopKind::Capacity,
             ),
             (
+                DeviceStop::GraphMemory("the graph does not fit".into()),
+                Kind::Capacity,
+                StopKind::Capacity,
+            ),
+            (
                 DeviceStop::Evidence(Evidence::TraceLimit(1 << 26)),
                 Kind::Capacity,
                 StopKind::Capacity,
@@ -1979,6 +1985,7 @@ mod tests {
                 limit: CapacityKind::TableFull,
             },
             &SearchOptions::default(),
+            Holds::Keys,
         ) else {
             panic!("expected Declined for Capacity");
         };
@@ -1994,6 +2001,7 @@ mod tests {
                 reason: None,
             },
             &SearchOptions::default(),
+            Holds::Keys,
         ) else {
             panic!("expected Declined for Encoding");
         };
@@ -2006,6 +2014,7 @@ mod tests {
                 reason: Some(warpspec_abi::TrapReason::Capacity),
             },
             &SearchOptions::default(),
+            Holds::Keys,
         ) else {
             panic!("expected Declined for typed Encoding trap");
         };
@@ -2078,7 +2087,7 @@ mod tests {
                     tier0: &mut race,
                     cpu_key: crate::dispatch::CacheKey::Uncomputed,
                 };
-                match refused_run(stop, &SearchOptions::default()).settle(
+                match refused_run(stop, &SearchOptions::default(), Holds::Keys).settle(
                     choice,
                     backend,
                     &mut output,
