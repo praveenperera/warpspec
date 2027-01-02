@@ -359,13 +359,24 @@ pub struct CheckedGraph<'s, S: Store + ?Sized> {
 
 impl<'s, S: Store + ?Sized> CheckedGraph<'s, S> {
     /// The function of `graph` as a store lists it, keys strictly in TLC's order: declined
-    /// otherwise, or when it is a sequence or record in the form of a graph
+    /// otherwise, or when it is a sequence or record in the form of a graph. The store held it
+    /// knowing which classes its program builds ([`super::Held`]), so it may have sorted keys
+    /// that not every order sorts
     pub fn sorted(store: &'s S, graph: Vec<(S::Child, S::Child)>) -> Result<Self, Decline> {
         for (k, _) in &graph {
             owned(store, store.child(k))?;
         }
         strictly_ordered(store, graph.iter().map(|(k, _)| store.child(k)), "key")?;
-        let key = key_sort(store, &graph)?;
+        let key = match one_sort(store, graph.iter().map(|(k, _)| store.child(k)))? {
+            Some(sort) => sort,
+            None => {
+                let keys: Vec<_> = graph.iter().map(|(k, _)| k.clone()).collect();
+                if matches!(every_two(store, &keys), Sorting::Fails) {
+                    return Err(mixed(store, &keys, "the domain"));
+                }
+                SortId::MIXED
+            }
+        };
         match Shape::of(store, &graph) {
             Shape::Fun => CheckedGraph::with_key(store, graph, key),
             Shape::Seq | Shape::Rec => Err(Decline::Layout(

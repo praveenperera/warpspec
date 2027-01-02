@@ -35,7 +35,10 @@ pub enum SeedOp {
     Model(String),
     /// A string as a record field name, which returns its string id
     Field(String),
+    /// The members as the program lists them
     Set(Vec<u32>),
+    /// The members of a set TLC fails to sort
+    Unsorted(Vec<u32>),
     Seq(Vec<u32>),
     /// Fields by string id, with their values
     Rec(Vec<(u32, u32)>),
@@ -52,7 +55,8 @@ pub fn seed_op(a: &InternArena, op: &SeedOp) -> Rt<u32> {
         SeedOp::Str(s) => a.intern_str(s)?.raw(),
         SeedOp::Model(m) => a.intern_model_named(m)?.raw(),
         SeedOp::Field(s) => a.str_id(s)?.raw(),
-        SeedOp::Set(xs) => a.intern_set(hs(xs))?.raw(),
+        SeedOp::Set(xs) => a.intern_listed(hs(xs))?.raw(),
+        SeedOp::Unsorted(xs) => a.intern_unsorted(hs(xs))?.raw(),
         SeedOp::Seq(xs) => a.intern_seq(&hs(xs))?.raw(),
         SeedOp::Rec(fs) => a
             .intern_record(
@@ -61,7 +65,7 @@ pub fn seed_op(a: &InternArena, op: &SeedOp) -> Rt<u32> {
                     .collect(),
             )?
             .raw(),
-        SeedOp::Func(kv) => a.intern_func(pairs(kv))?.raw(),
+        SeedOp::Func(kv) => a.intern_graph(pairs(kv))?.raw(),
     })
 }
 
@@ -84,8 +88,14 @@ pub fn encode_seed(ops: &[(SeedOp, u32)]) -> (Vec<u32>, Vec<String>) {
             SeedOp::Str(s) => out.extend([2, *raw, str_ix(s)]),
             SeedOp::Model(m) => out.extend([3, *raw, str_ix(m)]),
             SeedOp::Field(s) => out.extend([4, *raw, str_ix(s)]),
-            SeedOp::Set(xs) | SeedOp::Seq(xs) => {
-                let tag = if matches!(op, SeedOp::Set(_)) { 5 } else { 6 };
+            SeedOp::Set(xs) | SeedOp::Seq(xs) | SeedOp::Unsorted(xs) => {
+                let tag = if matches!(op, SeedOp::Set(_)) {
+                    5
+                } else if matches!(op, SeedOp::Seq(_)) {
+                    6
+                } else {
+                    9
+                };
                 out.extend([tag, *raw, len(xs.len())]);
                 out.extend_from_slice(xs);
             }
@@ -120,15 +130,15 @@ pub fn seed_stream(a: &InternArena, mut stream: &[u32], strs: &[&str]) -> Rt<()>
             2 => SeedOp::Str(text()?),
             3 => SeedOp::Model(text()?),
             4 => SeedOp::Field(text()?),
-            5 | 6 => {
+            5 | 6 | 9 => {
                 let (xs, rest) = stream
                     .split_at_checked(*arg as usize)
                     .ok_or_else(malformed)?;
                 stream = rest;
-                if *tag == 5 {
-                    SeedOp::Set(xs.to_vec())
-                } else {
-                    SeedOp::Seq(xs.to_vec())
+                match *tag {
+                    5 => SeedOp::Set(xs.to_vec()),
+                    6 => SeedOp::Seq(xs.to_vec()),
+                    _ => SeedOp::Unsorted(xs.to_vec()),
                 }
             }
             7 | 8 => {
@@ -208,7 +218,7 @@ fn hon<const N: usize>(
 }
 
 #[inline]
-fn h(raw: u32) -> Handle {
+pub(crate) fn h(raw: u32) -> Handle {
     Handle::from_raw(raw)
 }
 

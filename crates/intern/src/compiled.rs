@@ -648,6 +648,53 @@ mod tests {
         assert_eq!(arena.get().len(), source.len());
     }
 
+    /// The compiler knows which classes the program builds, and so the order of keys whose
+    /// comparison depends on them. The arena takes the constant as the compiler lists it
+    #[test]
+    fn a_seed_keeps_constants_as_the_program_lists_them() {
+        use gm::SeedOp;
+
+        let source = InternArena::new();
+        let mut ops = vec![];
+        let mut step = |op| {
+            let id = gm::seed_op(&source, &op).unwrap();
+            ops.push((op, id));
+            id
+        };
+        let one = step(SeedOp::Int(1));
+        let text = step(SeedOp::Str("a".into()));
+        let empty = step(SeedOp::Seq(vec![]));
+        let field = step(SeedOp::Field("a".into()));
+        let record = step(SeedOp::Rec(vec![(field, one)]));
+        assert!(
+            source
+                .intern_func(vec![
+                    (gm::h(empty), gm::h(one)),
+                    (gm::h(record), gm::h(one))
+                ])
+                .is_err()
+        );
+        let graph = step(SeedOp::Func(vec![(empty, one), (record, one)]));
+        let listed = step(SeedOp::Set(vec![empty, record]));
+        let unsorted = step(SeedOp::Unsorted(vec![one, text]));
+        let (steps, strs) = gm::encode_seed(&ops);
+        let arena = CompiledArena::new(Seed {
+            steps,
+            strs,
+            ..Seed::default()
+        });
+        assert_eq!(arena.unanswered(), None);
+        for id in [graph, listed, unsorted] {
+            assert_eq!(arena.get().decode(gm::h(id)), source.decode(gm::h(id)));
+        }
+        // keys out of order, or that TLC never sorts, are still refused
+        for keys in [[record, empty], [one, text]] {
+            let graph = SeedOp::Func(keys.map(|k| (k, one)).to_vec());
+            assert!(gm::seed_op(&source, &graph).is_err());
+        }
+        assert!(gm::seed_op(&source, &SeedOp::Unsorted(vec![one])).is_err());
+    }
+
     #[test]
     fn exhaustion_never_aliases_a_value_or_loses_the_first_stop() {
         use crate::{ResourceStop, RtError};

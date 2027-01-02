@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use warpspec_value::canon::{
-    Build, Decline, Held, MadeStrings, ResourceStop, SortId, Sorts, model_type, ops,
+    Build, CheckedGraph, CheckedSet, Decline, Held, MadeStrings, ResourceStop, SortId, Sorts,
+    Store, model_type, ops,
 };
 
 use crate::error::{Rt, RtError, Unanswered};
@@ -755,6 +756,46 @@ impl InternArena {
     /// Declined when two keys are not proven comparable
     pub fn intern_func(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
         self.holding(Held::ANY).func(kv)
+    }
+
+    /// The set a program lists as `xs`. It sorted them knowing which classes it builds and the
+    /// order they were written in, which their sorts tell here only where they join
+    pub(crate) fn intern_listed(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        match self.join(&mut xs.iter().copied())? {
+            true => self.intern_set(xs),
+            false => Ok(CheckedSet::sorted(self, xs)?.build()?),
+        }
+    }
+
+    /// The set a program holds as `xs`, which it knows TLC fails to sort
+    pub(crate) fn intern_unsorted(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        for &x in &xs {
+            self.checked(x)?;
+        }
+        Ok(CheckedSet::unsorted(self, xs)?.build()?)
+    }
+
+    /// The function a program lists as `kv`, as [`Self::intern_listed`] takes a set
+    pub(crate) fn intern_graph(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
+        match self.join(&mut kv.iter().map(|(k, _)| *k))? {
+            true => self.intern_func(kv),
+            false => {
+                for &(_, x) in &kv {
+                    self.checked(x)?;
+                }
+                Ok(CheckedGraph::sorted(self, kv)?.build()?)
+            }
+        }
+    }
+
+    /// Whether the sorts of `xs` join
+    fn join(&self, xs: &mut dyn Iterator<Item = Handle>) -> Rt<bool> {
+        let mut sorts = Vec::new();
+        for x in xs {
+            self.checked(x)?;
+            sorts.push(self.sort(x));
+        }
+        Ok(self.sorts.join_all(sorts).is_some())
     }
 
     /// Interns an owned value and everything inside it
