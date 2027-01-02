@@ -279,10 +279,7 @@ impl<'a> Spec<'a> {
             Bound::Let(def) if def.params.is_empty() => {
                 s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
-            Bound::Held(_) => unsupported(
-                DeclineRule::LazyValue,
-                "a function held unbuilt where TLC needs its value",
-            ),
+            Bound::Held(_) => unsupported(DeclineRule::LazyValue, super::held::UNBUILT),
             Bound::Let(_) | Bound::Op(_) => unsupported(
                 DeclineRule::UnprovenOperation,
                 "an operator used as a value",

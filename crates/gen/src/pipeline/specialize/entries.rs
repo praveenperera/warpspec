@@ -869,6 +869,18 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        // an arm tells the order the tests of the other operand run in, where the IF does not
+        if op != BuiltinId::Union
+            && !self.effects_of(right, env).only_reads()
+            && let Some([c, yes, no]) = self.unsettled_choice(left, env, st)
+        {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            return self.conditional_value(
+                c,
+                |s| s.combine_sets(op, [yes, right], env, st, id),
+                |s| s.combine_sets(op, [no, right], env, st, id),
+            );
+        }
         let op = match op {
             BuiltinId::Union => SetOp::Union,
             BuiltinId::Intersect => SetOp::Intersect,

@@ -15,8 +15,11 @@ use super::super::env::{Bound, Callable, Env, Source, lookup};
 use super::super::sets::SetVal;
 use super::super::{Halt, R, Spec, St, static_bool, static_int, static_str, unsupported};
 use crate::pipeline::DeclineRule;
-use crate::pipeline::analysis::ExceptUpdate;
+use crate::pipeline::analysis::{ExceptUpdate, FuncKind};
 use crate::pipeline::core_ir::CoreVal;
+
+/// Why a held function gives no value
+pub(super) const UNBUILT: &str = "a function held unbuilt where TLC needs its value";
 
 /// What TLC holds of an evaluated target
 #[derive(Clone)]
@@ -174,10 +177,20 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        self.held_target(f, env, st, &mut |s, target| {
+        // an arm that declines stops the run there, where building the target may answer
+        let mut unbuilt = false;
+        let entry = self.held_target(f, env, st, &mut |s, target| {
             let key = s.key(args, env, st, id)?.value;
-            s.select_held(target, key, st, id, &mut |_, entry| whole_value(entry))
-        })
+            s.select_held(target, key, st, id, &mut |_, entry| {
+                let entry = whole_value(entry);
+                unbuilt |= entry.is_err();
+                entry
+            })
+        })?;
+        match unbuilt {
+            true => unsupported(DeclineRule::LazyValue, UNBUILT),
+            false => Ok(entry),
+        }
     }
 
     /// `DOMAIN f`, its target held
@@ -439,12 +452,11 @@ impl<'a> Spec<'a> {
                 "EXCEPT on a held function without one domain",
             );
         };
-        let domain = self.listed_domain(&domain, id)?;
         let key = match at {
             PathEl::Field(name) => CoreVal::Static(self.string(*name)?),
             PathEl::Idx(index) => self.key(index, env, st, id)?.value,
         };
-        let inside = self.contains(key.clone(), domain, id)?;
+        let inside = self.key_inside(key.clone(), &domain, st, id)?;
         // TLC leaves the function as it is where the key is outside its domain
         let updated = |s: &mut Self, then: Use<'_, 'a>| {
             s.select_held(base.clone(), key.clone(), st, id, &mut |s, selected| {
@@ -472,20 +484,50 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Whether `domain` holds `key`, where testing it can have no effect
+    fn key_inside(
+        &mut self,
+        key: CoreVal,
+        domain: &SetVal<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match domain {
+            SetVal::Value(set) => self.contains(key, set.clone(), id),
+            SetVal::Interval(..) | SetVal::Subset(_) | SetVal::Product(_) => {
+                self.member(key, domain, FuncKind::Unknown, st, id)
+            }
+            SetVal::Doubtful(_)
+            | SetVal::Opaque(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Sequences(_)
+            | SetVal::FuncSet(..)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Filter { .. }
+            | SetVal::Sourced(_) => unlisted(),
+        }
+    }
+
     /// The members of a domain whose tests, if it has any, can have no effect
     fn listed_domain(&mut self, domain: &SetVal<'a>, id: Option<ExprId>) -> R<CoreVal> {
-        if let SetVal::Value(set) = domain {
+        if let Some(set) = computed(domain) {
             return Ok(set.clone());
         }
+        if let SetVal::Interval(lo, hi) = domain {
+            return self.interval(lo, hi, id);
+        }
         if let SetVal::Subset(base) = domain
-            && let SetVal::Value(CoreVal::Static(base)) = &**base
+            && let Some(CoreVal::Static(base)) = computed(base)
         {
             return self.static_power(base, id).map(CoreVal::Static);
         }
-        unsupported(
-            DeclineRule::LazyValue,
-            "the domain of a function held unlisted",
-        )
+        unlisted()
     }
 
     fn held_domain(&mut self, target: Held<'a>, id: Option<ExprId>) -> R<CoreVal> {
@@ -527,10 +569,38 @@ fn whole_value(held: Held<'_>) -> R<CoreVal> {
     match held {
         Held::Value(v) => Ok(v),
         Held::Function(..) | Held::Tuple(_) | Held::Record(_) | Held::Updated { .. } => {
-            unsupported(
-                DeclineRule::LazyValue,
-                "a function held unbuilt where TLC needs its value",
-            )
+            unsupported(DeclineRule::LazyValue, UNBUILT)
         }
     }
+}
+
+/// The members of a set that are known together, whatever order TLC tests them in
+fn computed<'s>(set: &'s SetVal<'_>) -> Option<&'s CoreVal> {
+    match set {
+        SetVal::Value(set) => Some(set),
+        SetVal::Doubtful(set) => computed(set),
+        SetVal::Interval(..)
+        | SetVal::Subset(_)
+        | SetVal::Product(_)
+        | SetVal::Opaque(_)
+        | SetVal::Listed(_)
+        | SetVal::Nat
+        | SetVal::Int
+        | SetVal::Strings
+        | SetVal::Sequences(_)
+        | SetVal::FuncSet(..)
+        | SetVal::Union(_)
+        | SetVal::Intersect(..)
+        | SetVal::Difference(..)
+        | SetVal::RecordSet(_)
+        | SetVal::Filter { .. }
+        | SetVal::Sourced(_) => None,
+    }
+}
+
+fn unlisted<T>() -> R<T> {
+    unsupported(
+        DeclineRule::LazyValue,
+        "the domain of a function held unlisted",
+    )
 }
