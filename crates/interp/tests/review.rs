@@ -2815,8 +2815,8 @@ fn an_infinite_function_or_filter_is_never_shown_as_a_placeholder() {
         let text = report.trace.expect("a trace").text;
         assert!(text.contains(shown), "{text}");
 
-        // the interpreter keeps no source range for an assumption, so it must refuse there
-        // rather than print a placeholder
+        // the interpreter keeps no source range for an assumption, so it refuses the function there
+        // rather than print a placeholder. TLC lists the filter as `PrintT` prints it, and fails
         let print_tla = format!(
             "---- MODULE LazyPrint{tag} ----\nEXTENDS Naturals, TLC\nASSUME PrintT({val})\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
         );
@@ -2826,10 +2826,19 @@ fn an_infinite_function_or_filter_is_never_shown_as_a_placeholder() {
             "INIT Init\nNEXT Next\n",
             &Options::default(),
         );
-        assert!(
-            matches!(print_res, Err(Stop::Unsupported(_))),
-            "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
-        );
+        match (tag, print_res) {
+            ("Fun", Err(Stop::Unsupported(_))) => {}
+            ("Filter", Ok(report)) => {
+                let Verdict::Assumption { message, .. } = &report.verdict else {
+                    panic!("LazyPrintFilter: {:?}", report.verdict);
+                };
+                let listed =
+                    "Attempted to enumerate { x \\in S : p(x) } when S:\nNat\nis not enumerable";
+                assert!(message.contains(listed), "{message}");
+                assert!(report.prints.is_empty());
+            }
+            (_, other) => panic!("LazyPrint{tag}: {other:?}"),
+        }
     }
 }
 

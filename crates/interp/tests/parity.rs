@@ -5181,13 +5181,17 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
     .expect("checked");
     assert_eq!(r.verdict, Verdict::Passed);
 
-    for inv in [
-        "InvEnabledProd",
-        "InvEnabledRec",
-        "InvEnabledFun",
-        "InvCapRed",
-        "InvWalkDiff",
-    ] {
+    // TLC lists the first member alone, which the filter keeps
+    for inv in ["InvCapRed", "InvWalkDiff"] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n");
+        let (options, limits) = (Options::default(), Limits::default());
+        let r = check_temp("FailedFilterPrefix", prefix_tla, &cfg, &options, limits);
+        let r = r.expect("checked");
+        assert_eq!(r.verdict, Verdict::Passed, "{inv}");
+        assert_eq!((r.stats.distinct, r.stats.generated), (1, 2), "{inv}");
+    }
+
+    for inv in ["InvEnabledProd", "InvEnabledRec", "InvEnabledFun"] {
         let err = check_temp(
             "FailedFilterPrefix",
             prefix_tla,
