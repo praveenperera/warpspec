@@ -53,6 +53,7 @@ use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
 };
 use runtime::{RuntimePlan, rt_start, runtime_plan};
+use warpspec_abi::FaultKind;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
@@ -62,7 +63,7 @@ use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
 use self::compare::Compared;
-use self::parts::{Parts, Vars};
+use self::parts::{Parts, Vars, stored_whole};
 use self::regions::Regions;
 use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
@@ -335,12 +336,16 @@ fn build_raw(
         Repeats::InPlace => Regions::default(),
         Repeats::Called => Regions::of(program, &u, &parts, &tested),
     };
+    let stored = stored_whole(program);
     let l = Lowering {
         u: &u,
         fields: &fields,
         var_reps: &var_reps,
         sites: &program.sites,
         unsited: RefCell::default(),
+        misfits: RefCell::default(),
+        names: &input.program.vars,
+        stored: &stored,
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
@@ -551,6 +556,7 @@ fn module(
                 fault: s.fault(),
                 label: s.label.clone(),
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
+                misfit: None,
             })
             .collect();
         meta.pruned_checks = pruned_checks;
@@ -596,7 +602,6 @@ fn module(
     }
     out.add_abi_model_consts()?;
     l.declare(&mut out)?;
-    out.add_runner_metadata()?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;
@@ -696,6 +701,21 @@ fn module(
     if let Some(spec) = intern_spec(l, input)? {
         out.set_intern(spec);
     }
+    // the functions above number the values that may not fit after Core's own sites
+    let sites = &mut out.meta_mut().sites;
+    for misfit in l.misfits.take() {
+        let Ok(id) = u32::try_from(sites.len()) else {
+            return l.no("more checks than a site number counts");
+        };
+        sites.push(warpspec_lir::ir::FaultSite {
+            id,
+            fault: FaultKind::EncodingLimit,
+            label: misfit.to_string(),
+            expr: None,
+            misfit: Some(misfit),
+        });
+    }
+    out.add_runner_metadata()?;
     *budget = out.budget();
     Ok((out.finish()?, decoder))
 }
@@ -1056,5 +1076,56 @@ Next == LET sm == Small(x) IN
                     .collect::<Vec<_>>()
             );
         });
+    }
+
+    #[test]
+    fn a_shared_statement_leaves_no_number_for_a_value_that_does_not_fit() {
+        let tla = r"---- MODULE SharedAppend ----
+EXTENDS Naturals, Sequences
+VARIABLES n, q
+Init == n = 0 /\ q = <<>>
+Next == \/ n = 0 /\ n' = 1 /\ q' = Append(q, Len(q))
+        \/ n = 1 /\ n' = 0 /\ q' = Append(q, Len(q))
+====";
+        let word = |n: u64| Value::int(Int::U64, n.into());
+        for (repeats, numbered) in [(Repeats::InPlace, true), (Repeats::Called, false)] {
+            with_core("SharedAppend", tla, |core, control| {
+                let (m, _, _) = optimized(core, repeats, control).unwrap();
+                let shared = m.funcs.iter().any(|f| f.name.contains("part_"));
+                assert_eq!(shared, !numbered);
+                let mut arena = m.intern.as_ref().map(arena::ArenaSink::new);
+                let interp = Interp::new(&m).unwrap();
+                let mut state = Value::Array(m.meta.init.iter().copied().map(word).collect());
+                let site = (0..4096u32)
+                    .find_map(|step| {
+                        let mut args = [
+                            state.clone(),
+                            state.clone(),
+                            Value::int(Int::U32, (step % 2).into()),
+                            Value::Array(vec![word(0)]),
+                        ];
+                        let sink = arena
+                            .as_mut()
+                            .map(|a| a as &mut dyn warpspec_lir::interp::Sink);
+                        let ended = interp.call("build", &mut args, sink).unwrap().bits();
+                        if ended == Some(walk::one(warpspec_abi::BUILT).into()) {
+                            state = args[1].clone();
+                            return None;
+                        }
+                        assert_eq!(ended, Some(walk::one(warpspec_abi::OVERFLOW).into()));
+                        let Value::Array(t) = &args[1] else {
+                            panic!("a state is an array");
+                        };
+                        Some(u64::try_from(t[0].bits().unwrap()).unwrap())
+                    })
+                    .expect("the sequence outgrows its room");
+                let site = warpspec_abi::classify_site(site);
+                let named = m.meta.misfit(site).map(|v| v.kind);
+                let want = numbered.then_some(warpspec_lir::ir::MisfitKind::SeqLen);
+                assert_eq!(named, want, "{site:?}");
+                // the report lists this one as possible
+                assert!(m.meta.sites.iter().any(|s| s.misfit.is_some()));
+            });
+        }
     }
 }

@@ -14,7 +14,7 @@ use super::super::rep::{Kind, Rep, SetRep, ints};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::action::{Delivery, Measurement};
-use super::{Ctx, Undecided, Walked, u64v};
+use super::{At, Ctx, Room, Undecided, Walked, u64v};
 use crate::pipeline::core_ir::emission::{Emission, Factor};
 use crate::pipeline::core_ir::{
     Action, Bound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, Generated, IterPlan, Seek, Stmt,
@@ -96,7 +96,8 @@ impl<'m> Ctx<'m> {
                     let rep = self.rep_of(set)?;
                     if rep == Rep::Handle {
                         let set = self.operand(set, &Rep::Handle)?;
-                        let xs = self.arena(b, ArenaFn::Members, vec![set], None)?;
+                        let xs =
+                            self.arena(b, ArenaFn::Members, vec![set], At::Room(Room::Forms))?;
                         Walked::Whole(b.let_val("dom", xs)?)
                     } else {
                         let domain = self.operand(set, &rep)?;
@@ -400,7 +401,7 @@ impl<'m> Ctx<'m> {
                 k.hold(self.complete(b, repeat.state))?;
                 k.hold(self.emit_charged(b, BuildOutcome::Built))
             })?;
-            b.if_then(wide.into_val(), |b| k.hold(self.fail(b, None)))
+            b.if_then(wide.into_val(), |b| k.hold(self.fail(b, At::Copies)))
         })
     }
 

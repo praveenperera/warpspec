@@ -1,16 +1,94 @@
 //! Where a run stops: each check, the site it reports and the code it returns
 
-use warpspec_abi::{FaultCause, FaultKind, FaultStage, TrapReason};
+use warpspec_abi::{FaultCause, FaultKind, FaultStage, SiteRef, TrapReason};
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
-use warpspec_lir::ir::{Int, Pass, Ty};
+use warpspec_lir::ir::{Int, Misfit, MisfitKind, Pass, SiteNumber, Ty};
 
 use super::super::stop::{LR, bug, carry};
 use super::super::words_ty;
 use super::action::{Delivery, Measurement, Role};
-use super::{Ctx, Ending, Lowering, one, u64v};
-use crate::pipeline::core_ir::{Block, CoreVal, FaultSiteId};
+use super::{Ctx, Ending, Lowering, Making, one, u64v};
+use crate::pipeline::core_ir::{
+    Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, SetOp, SetSource,
+};
+use crate::pipeline::lower::state::Field;
+
+/// Where a walk stops
+#[derive(Clone, Copy, Debug)]
+pub(super) enum At {
+    /// At this check of the program
+    Check(FaultSiteId),
+    /// At a value that does not fit here
+    Room(Room),
+    /// At a successor made more times than a claim can count
+    Copies,
+}
+
+/// The values there is a place for
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Room {
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    /// Sequences up to this long
+    Elements(u32),
+    /// Sets up to this large
+    Members(u32),
+    /// Those the form has a code for
+    Forms,
+}
+
+impl Room {
+    /// What `field` holds
+    pub(super) fn of(field: &Field) -> Self {
+        if let Field::Int { min, max, .. } = field {
+            Self::Integer {
+                min: *min,
+                max: *max,
+            }
+        } else {
+            Self::Forms
+        }
+    }
+}
+
+/// The operator of `e` as TLA+ writes it, in words where it has no name
+pub(super) fn operator(e: &CoreExpr) -> &'static str {
+    match e {
+        CoreExpr::Binary(CoreBinOp::Append, ..) => "Append",
+        CoreExpr::Binary(CoreBinOp::Concat, ..) => r"\o",
+        CoreExpr::Unary(CoreUnOp::Tail, _) => "Tail",
+        CoreExpr::Except { .. } => "EXCEPT",
+        CoreExpr::MakeSeq(_) => "a tuple",
+        CoreExpr::MakeRecord(_) => "a record",
+        CoreExpr::Insert { .. } => "a function",
+        CoreExpr::Set(set) => match &set.source {
+            SetSource::Listed(_) => "a listed set",
+            SetSource::Combine(SetOp::Union, ..) => r"\cup",
+            SetSource::Combine(SetOp::Intersect, ..) => r"\cap",
+            SetSource::Combine(SetOp::Difference, ..) => r"\",
+            SetSource::Flatten(_) => "UNION",
+            SetSource::Power(_) => "SUBSET",
+            SetSource::Image { .. } => "a set map",
+            SetSource::Comprehension { kind, .. } => match kind {
+                Collect::Filter => "a set filter",
+                Collect::Map => "a set map",
+            },
+        },
+        CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Binary(..)
+        | CoreExpr::Select { .. }
+        | CoreExpr::First(_)
+        | CoreExpr::Convert { .. }
+        | CoreExpr::Arena { .. } => "an expression",
+    }
+}
 
 /// Where a slot walk's result holds the code of the fault that ended it, above its outcome
 pub const FAULT_SHIFT: u64 = 32;
@@ -108,28 +186,70 @@ impl<'m> Ctx<'m> {
     }
 
     /// Fails the walk at `site` where `ok` does not hold
-    pub(super) fn guard_fail(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        ok: StagedVal,
-        site: Option<FaultSiteId>,
-    ) -> LR<()> {
-        carry(|k| b.guard(ok, |b| k.hold(self.fail(b, site))))
+    pub(super) fn guard_fail(&self, b: &mut BlockBuilder<'_, '_>, ok: StagedVal, at: At) -> LR<()> {
+        carry(|k| b.guard(ok, |b| k.hold(self.fail(b, at))))
     }
 
-    /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
-    pub(super) fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
-        let kind = match site {
-            Some(s) => match self.l.sites.get(s.0 as usize) {
+    /// Runs `f` as the walk makes `what`
+    pub(super) fn making<T>(&self, what: Making, f: impl FnOnce() -> T) -> T {
+        let outer = self.making.replace(what);
+        let made = f();
+        self.making.set(outer);
+        made
+    }
+
+    /// The number a build leaves for the value being made, which has no `room`. Only a build
+    /// and the functions it shares say which value it was
+    fn misfit(&self, room: Room) -> LR<SiteRef> {
+        if !matches!(self.role, Role::Slot(Delivery::Build(_)) | Role::Region(_)) {
+            return Ok(SiteRef::None);
+        }
+        let at = match self.making.get() {
+            Making::Variable(var) => match self.l.names.get(var.index()) {
+                Some(name) => name.to_string(),
+                None => return bug("a value of an unknown variable"),
+            },
+            Making::Expression(operator) => operator.into(),
+            Making::View => "VIEW".into(),
+        };
+        let (kind, detail) = match room {
+            Room::Integer { min, max } => (MisfitKind::Int, format!("{min} to {max}")),
+            Room::Elements(n) => (MisfitKind::SeqLen, format!("at most {n} elements")),
+            Room::Members(n) => (MisfitKind::SetCap, format!("at most {n} members")),
+            Room::Forms => (MisfitKind::Value, "the values its type holds".into()),
+        };
+        let misfit = Misfit { kind, at, detail };
+        let mut misfits = self.l.misfits.borrow_mut();
+        let place = match misfits.iter().position(|m| *m == misfit) {
+            Some(place) => place,
+            None => {
+                misfits.push(misfit);
+                misfits.len() - 1
+            }
+        };
+        match SiteNumber::at(self.l.sites.len() + place) {
+            Some(number) => Ok(number.site()),
+            None => self.l.no("more checks than a site number counts"),
+        }
+    }
+
+    /// Stops the walk at `at`
+    pub(super) fn fail(&self, b: &mut BlockBuilder<'_, '_>, at: At) -> LR<()> {
+        let kind = match at {
+            At::Check(s) => match self.l.sites.get(s.0 as usize) {
                 Some(fs)
                     if matches!(fs.cause, crate::pipeline::types::SiteCause::ComposedModule) =>
                 {
-                    return self.fail_at(b, fs.fault(), warpspec_abi::COMPOSED_SITE);
+                    return self.fail_at(b, fs.fault(), SiteRef::Composed);
                 }
                 Some(fs) => fs.fault(),
                 None => return bug("a check at an unknown site"),
             },
-            None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+            At::Room(room) => {
+                let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
+                return self.fail_at(b, kind, self.misfit(room)?);
+            }
+            At::Copies => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
         };
         self.fail_kind(b, kind)
     }
@@ -137,7 +257,7 @@ impl<'m> Ctx<'m> {
     /// Stops the walk on a successor that leaves a variable unassigned
     pub(super) fn fail_incomplete(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
-        self.fail_at(b, kind, warpspec_abi::INCOMPLETE_SITE)
+        self.fail_at(b, kind, SiteRef::Incomplete)
     }
 
     /// Stops the walk where a batch of successors has no room left, a trap no site records
@@ -156,16 +276,16 @@ impl<'m> Ctx<'m> {
         // has none of: a non-TLC stop names no site, and a TLC error is told apart only
         // by whether it was raised before the successor was generated (0) or on it
         let at = if kind.is_non_tlc_stop() {
-            warpspec_abi::NO_SITE
+            SiteRef::None
         } else if self.generated || kind.stage() != FaultStage::Next {
-            warpspec_abi::GENERATED_SITE
+            SiteRef::Generated
         } else {
-            0
+            SiteRef::EvalError
         };
         self.fail_at(b, kind, at)
     }
 
-    fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
+    fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: SiteRef) -> LR<()> {
         match &self.role {
             Role::Slot(_) => {
                 let (delivery, t) = self.delivery()?;
@@ -178,7 +298,7 @@ impl<'m> Ctx<'m> {
                     }
                     Delivery::Build(c) => {
                         b.if_then(c.mark_site.get(), |b| {
-                            b.assign(t.place().index(u64v(0))?, u64v(at))
+                            b.assign(t.place().index(u64v(0))?, u64v(at.word()))
                         })?;
                         b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                         Ok(b.ret(self.l.build_result(stopped(kind.to_code()), t, &c.it))?)

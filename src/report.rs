@@ -68,10 +68,19 @@ pub(crate) enum Completion {
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding {
         message: String,
-        reason: Option<warpspec_abi::TrapReason>,
+        cause: EncodingCause,
     },
     /// The compiler declined the spec and nothing else could answer
     Declined(Declined),
+}
+
+/// What a compiled runner says of the value that left its encoding
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EncodingCause {
+    /// Nothing that names one value
+    Unnamed,
+    Trap(warpspec_abi::TrapReason),
+    Misfit(warpspec_lir::ir::Misfit),
 }
 
 /// Why no engine answered a spec the compiler declined
@@ -577,8 +586,8 @@ impl Output {
             Ok(Completion::Encoding { name, limit }) => {
                 stop::encoding(&self, &startup, &name, limit)
             }
-            Ok(Completion::RunnerEncoding { message, reason }) => {
-                stop::runner_encoding(&self, &startup, &message, reason)
+            Ok(Completion::RunnerEncoding { message, cause }) => {
+                stop::runner_encoding(&self, &startup, &message, &cause)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
             Err(stop) => stop::show(&self, &stop, &startup),
@@ -825,10 +834,10 @@ mod tests {
                 let why = "the probe passed its limit".into();
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
-            let path = Path::Fallback(Fallback {
-                kind: FallbackKind::Declined(Decline::Runner),
-                why: "no compiler".into(),
-            });
+            let path = Path::Fallback(Fallback::new(
+                FallbackKind::Declined(Decline::Runner),
+                "no compiler".into(),
+            ));
             if name == "adopted" {
                 // stands until the check adopts the probe's answer, and must not outlive that
                 let why = "the check could not adopt the probe's answer".into();

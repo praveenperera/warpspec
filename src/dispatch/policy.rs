@@ -4,8 +4,12 @@
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
 use super::{COMPILE_DEADLINE_REASON, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu, trap::LocatedTrap};
-use report::{Completion, Decline, Fallback, FallbackKind};
+use crate::{
+    progress, report,
+    request::Cpu,
+    trap::{Places, UnknownSite},
+};
+use report::{Completion, Decline, EncodingCause, Fallback, FallbackKind};
 use std::time::Instant;
 use warpspec_abi::{TrapClass, TrapReason};
 use warpspec_gen::pipeline::{
@@ -57,19 +61,19 @@ impl Fallback {
     }
 
     pub(super) fn into_forced(self) -> Outcome {
-        let Self { kind, why } = self;
+        let Self { kind, why, misfit } = self;
         match kind {
             FallbackKind::Routed(_) | FallbackKind::Declined(_) => Ok(Completion::declined(why)),
             FallbackKind::Unsupported => Err(Stop::Unsupported(why)),
             FallbackKind::Unsettled => Err(Stop::MaybeEval(why)),
             FallbackKind::Encoding(_) => Ok(Completion::RunnerEncoding {
                 message: why,
-                reason: None,
+                cause: misfit.map_or(EncodingCause::Unnamed, EncodingCause::Misfit),
             }),
             FallbackKind::Trapped(reason, _) => match reason.class() {
                 TrapClass::Encoding => Ok(Completion::RunnerEncoding {
                     message: why,
-                    reason: Some(reason),
+                    cause: EncodingCause::Trap(reason),
                 }),
                 TrapClass::Unsupported => Err(Stop::Unsupported(why)),
                 TrapClass::Unsettled => Err(Stop::MaybeEval(why)),
@@ -340,11 +344,11 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 pub(super) fn claim_decline(
     engine: Engine,
     reason: &ClaimStop,
-    located: impl Fn(TrapReason, Option<TrapStage>) -> LocatedTrap,
+    places: Places<'_>,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
     let place = |trap: Option<TrapReason>, stage: Option<TrapStage>| {
-        trap.map_or_else(String::new, |r| located(r, stage).place().to_string())
+        trap.map_or_else(String::new, |r| places.trap(r, stage).place().to_string())
     };
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
@@ -378,16 +382,34 @@ pub(super) fn claim_decline(
             FallbackKind::Encoding(Some(TrapStage::Next)),
             "Successor multiplicity exceeds the compiled encoding".into(),
         ),
-        ClaimStop::Encoding { reason, stage, .. } => (
-            FallbackKind::encoding(*reason, *stage),
-            match reason {
-                Some(trap) => format!(
-                    "a value left the {} runner's encoding ({})",
-                    engine.name(),
-                    located(*trap, *stage)
-                ),
-                None => format!("a value left the {} runner's encoding", engine.name()),
-            },
+        ClaimStop::Encoding {
+            site,
+            reason: None,
+            stage,
+        } => {
+            let misfit = places.misfit(*site).map_err(|UnknownSite(number)| {
+                Stop::Fault(format!(
+                    "compiler defect: the {} runner stopped on value {number}, which its model does not have",
+                    engine.name()
+                ))
+            })?;
+            let why = format!(
+                "a value left the {} runner's encoding{misfit}",
+                engine.name()
+            );
+            return Ok(Fallback::misfit(*stage, why, misfit.known().cloned()));
+        }
+        ClaimStop::Encoding {
+            reason: Some(trap),
+            stage,
+            ..
+        } => (
+            FallbackKind::encoding(Some(*trap), *stage),
+            format!(
+                "a value left the {} runner's encoding ({})",
+                engine.name(),
+                places.trap(*trap, *stage)
+            ),
         ),
     };
     Ok(Fallback::new(kind, why))

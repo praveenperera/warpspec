@@ -4,7 +4,7 @@
 //! a verdict, totals or an answer's trace
 use super::render::Unread;
 use super::transcript::StopTranscript;
-use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use super::{Declined, EncodingCause, Output, Stage, TraceDisplay, Unanswered};
 use crate::{runner::rustc::NoCargo, trap::LocatedTrap};
 use std::process::ExitCode;
 use warpspec_abi::{
@@ -49,7 +49,7 @@ pub(crate) enum StopCause<'a> {
         limit: EncodingLimit,
     },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
-    RunnerEncoding(Option<warpspec_abi::TrapReason>),
+    RunnerEncoding(&'a EncodingCause),
     /// One of the `_POSSIBLE` predicates and POSTCONDITIONs stopped the check
     Checks(FinalChecks<'a>),
     /// How far a compiled search came and the path it reached
@@ -185,7 +185,7 @@ pub(super) fn runner_encoding(
     output: &Output,
     startup: &[Vec<String>],
     message: &str,
-    reason: Option<warpspec_abi::TrapReason>,
+    cause: &EncodingCause,
 ) -> ExitCode {
     let tag = StopTag::Kind(StopKind::EncodingOverflow);
     publish(
@@ -194,7 +194,7 @@ pub(super) fn runner_encoding(
         message,
         None,
         startup,
-        StopCause::RunnerEncoding(reason),
+        StopCause::RunnerEncoding(cause),
     )
 }
 
@@ -461,11 +461,19 @@ mod tests {
                 }),
                 Ok(Completion::RunnerEncoding {
                     message: "a value left the JIT runner's encoding (capacity)".into(),
-                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                    cause: EncodingCause::Trap(warpspec_abi::TrapReason::Capacity),
                 }),
                 Ok(Completion::RunnerEncoding {
                     message: "a value left the JIT runner's encoding".into(),
-                    reason: None,
+                    cause: EncodingCause::Unnamed,
+                }),
+                Ok(Completion::RunnerEncoding {
+                    message: "a value left the JIT runner's encoding: a sequence in q".into(),
+                    cause: EncodingCause::Misfit(warpspec_lir::ir::Misfit {
+                        kind: warpspec_lir::ir::MisfitKind::SeqLen,
+                        at: "q".into(),
+                        detail: "at most 92 elements".into(),
+                    }),
                 }),
                 Ok(Completion::Overflow(Overflow {
                     cause: OverflowCause::Invariant {
@@ -515,7 +523,7 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
-        assert_eq!(errors.len(), 6, "{json}");
+        assert_eq!(errors.len(), 7, "{json}");
         assert_eq!(errors[3]["cause"]["kind"], "limit");
         assert_eq!(errors[3]["cause"]["at"], "capacity");
         assert_eq!(
@@ -523,16 +531,20 @@ mod tests {
             warpspec_abi::TrapReason::Capacity.description()
         );
         assert!(errors[4]["cause"].is_null());
-        assert_eq!(errors[5]["invariant"], "Inv");
-        assert_eq!(errors[5]["cause"]["kind"], "limit");
-        assert_eq!(errors[5]["cause"]["at"], "capacity");
         assert_eq!(
-            errors[5]["cause"]["detail"],
+            errors[5]["cause"],
+            json!({"kind":"seq_len","at":"q","detail":"at most 92 elements"})
+        );
+        assert_eq!(errors[6]["invariant"], "Inv");
+        assert_eq!(errors[6]["cause"]["kind"], "limit");
+        assert_eq!(errors[6]["cause"]["at"], "capacity");
+        assert_eq!(
+            errors[6]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
         );
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 6, "{stderr}");
+        assert_eq!(lines.len(), 7, "{stderr}");
         for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
             let tag = if i < 2 {
                 assert_eq!(error["kind"], "runner");

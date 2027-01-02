@@ -311,6 +311,7 @@ fn files(name: &str) -> (&'static str, Option<&'static str>) {
         "init_order_pruned" => "crates/ptx/fixtures/InitOrderPruned",
         "pruning_fault" => "crates/ptx/fixtures/PruningFault",
         "pruned_wrap" => "crates/ptx/fixtures/PrunedWrap",
+        "numbered_misfit" => "crates/ptx/fixtures/NumberedMisfit",
         "fork_violation" => "crates/ptx/fixtures/ForkViolation",
         "ordered_trace" => "crates/ptx/fixtures/OrderedTrace",
         _ => panic!("unknown model {name}"),

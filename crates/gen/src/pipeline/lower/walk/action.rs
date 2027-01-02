@@ -19,7 +19,7 @@ use super::super::state::Field;
 use super::super::stop::{LR, bug, carry};
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
-use super::{Ctx, Ending, Lowering, u64v};
+use super::{At, Ctx, Ending, Lowering, Making, Room, u64v};
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
 use crate::pipeline::types::Sort;
@@ -175,7 +175,7 @@ impl<'m> Ctx<'m> {
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
             Action::Disabled => Ok(()),
-            Action::Raise(site) => self.fail(b, Some(*site)),
+            Action::Raise(site) => self.fail(b, At::Check(*site)),
             Action::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.action(b, rest)
@@ -308,10 +308,14 @@ impl<'m> Ctx<'m> {
         part: (&Field, &Rep),
         v: &CoreVal,
     ) -> LR<()> {
-        let val = self.operand_in(b, v, part.1)?;
-        let x = b.let_val(&format!("x{}", at.0.index()), val)?;
-        let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_fail(b, fits, None);
-        (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
+        self.making(Making::Variable(at.0), || {
+            let val = self.operand_in(b, v, part.1)?;
+            let x = b.let_val(&format!("x{}", at.0.index()), val)?;
+            let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| {
+                self.guard_fail(b, fits, At::Room(Room::of(part.0)))
+            };
+            (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
+        })
     }
 
     /// Visit just the selected packed slot. An absent key selects none; the Core check
@@ -373,7 +377,9 @@ impl<'m> Ctx<'m> {
                             };
                             let x = self.operand_in(b, value, cell.rep)?;
                             let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.guard_fail(b, fits, None)?;
+                            self.making(Making::Variable(*var), || {
+                                self.guard_fail(b, fits, At::Room(Room::of(cell.field)))
+                            })?;
                             return cell.field.store(b, &t.place(), x, cell.rep, self.u());
                         }
                         self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
@@ -409,7 +415,7 @@ impl<'m> Ctx<'m> {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
             Judge::Keep => self.emission(b, BuildOutcome::Built),
             Judge::Prune => self.emission(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, Some(*site)),
+            Judge::Raise(site) => self.fail(b, At::Check(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.judge(b, rest)
@@ -528,7 +534,7 @@ impl<'m> Ctx<'m> {
         };
         self.block_then(b, view.body, &|cx, b, v| {
             let Some(view) = &view.shape else {
-                return cx.fail(b, None);
+                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
             };
             let x = cx.operand_in(b, v, &view.rep)?;
             let h = match view.alternatives {
@@ -551,7 +557,7 @@ impl<'m> Ctx<'m> {
         };
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let Some(view) = &view.shape else {
-                return cx.fail(b, None);
+                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
@@ -568,7 +574,7 @@ impl<'m> Ctx<'m> {
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let Some(view) = &view.shape else {
-                return cx.fail(b, None);
+                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
@@ -576,7 +582,9 @@ impl<'m> Ctx<'m> {
             if let Some(values) = view.alternatives {
                 ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
             }
-            cx.guard_fail(b, ok, None)
+            cx.making(Making::View, || {
+                cx.guard_fail(b, ok, At::Room(Room::of(&view.field)))
+            })
         };
         self.block_then(b, view.body, &fits)
     }

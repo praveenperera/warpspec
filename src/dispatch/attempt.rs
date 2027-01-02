@@ -388,12 +388,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
             self.output.hint = Some("Increase --slots or use a growing table");
         }
-        let reason = claim_decline(
-            self.engine(),
-            reason,
-            |trap, stage| search.model.trap(trap, stage),
-            self.output,
-        )?;
+        let reason = claim_decline(self.engine(), reason, search.model.places(), self.output)?;
         self.decline(reason)
     }
 
@@ -411,7 +406,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         } = overflow;
         let stage = Some(TrapStage::Invariant);
         let kind = FallbackKind::encoding(reason, stage);
-        let trap = reason.map(|trap| search.model.trap(trap, stage));
+        let trap = reason.map(|trap| search.model.places().trap(trap, stage));
         self.output.record_fallback(kind);
         let message = || report::invariant_overflow(which.name.as_str(), trap.as_ref());
         if self.policy.may_interpret().is_some() {
@@ -421,7 +416,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if matches!(claim.outcome(), SearchExit::Dfid(_)) {
             return Ok(report::Completion::RunnerEncoding {
                 message: message(),
-                reason,
+                cause: reason.map_or(report::EncodingCause::Unnamed, report::EncodingCause::Trap),
             });
         }
         let package = match search.model {

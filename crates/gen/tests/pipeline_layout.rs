@@ -138,6 +138,12 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
         verify(broken),
         Err(VerifyError::Metadata(MetaFault::FaultSiteOutOfPlace))
     ));
+    let mut unnamed = m.clone().into_module();
+    unnamed.meta.sites[0].fault = warpspec_abi::FaultKind::EncodingLimit;
+    assert!(matches!(
+        verify(unnamed),
+        Err(VerifyError::Metadata(MetaFault::FaultSiteMisfit))
+    ));
     let optimized = optimize(&m.clone().into_module());
     assert_eq!(optimized.meta.sites, m.meta.sites);
     assert_eq!(optimized.meta.layout, m.meta.layout);

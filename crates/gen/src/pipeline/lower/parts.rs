@@ -50,6 +50,23 @@ impl Part {
     }
 }
 
+/// The variable each temporary is the whole next value of, none for one that several take
+pub fn stored_whole(p: &CoreProgram) -> HashMap<TempId, VarId> {
+    let mut stored = HashMap::<TempId, Option<VarId>>::new();
+    visit_program(p, &mut |seen| {
+        if let Seen::State(i, CoreVal::Dynamic(id, _)) = seen {
+            let var = VarId::from_index(i);
+            stored
+                .entry(*id)
+                .and_modify(|held| *held = held.filter(|v| *v == var))
+                .or_insert(Some(var));
+        }
+    });
+    (stored.into_iter())
+        .filter_map(|(id, var)| Some((id, var?)))
+        .collect()
+}
+
 /// The temporaries that are a variable or an update of one
 #[derive(Default)]
 pub struct Parts {

@@ -174,6 +174,41 @@ fn a_value_past_its_encoding_stops_before_pruning() {
     );
 }
 
+/// A build that stops on a value too large for its variable names that variable
+#[test]
+fn a_value_past_its_encoding_leaves_its_number() {
+    let m = source::module("numbered_misfit");
+    let traced = TracedModel::compile(&m).expect("compile");
+    for (slot, variable) in [(0, "x"), (1, "y")] {
+        let mut state = m.meta.init.clone();
+        let found = loop {
+            if let Some(found) = traced.first_failure(&state, None) {
+                break found;
+            }
+            let mut next = None;
+            traced.traced_successors(&state, &mut |k, t| {
+                if k == slot {
+                    next = Some(t.to_vec());
+                }
+            });
+            state = next.expect("the slot has a successor");
+        };
+        let FirstFailure::Overflow {
+            slot: stopped,
+            fault,
+            site,
+            ..
+        } = found
+        else {
+            panic!("{found:?}");
+        };
+        assert_eq!(stopped, slot);
+        assert_eq!(fault, warpspec_abi::FaultKind::EncodingLimit);
+        let misfit = m.meta.misfit(warpspec_abi::classify_site(site));
+        assert_eq!(misfit.map(|v| v.at.as_str()), Some(variable), "{site}");
+    }
+}
+
 /// The pure fault function returns zero for a successful build even if its count saturated
 #[test]
 fn a_wide_fork_has_a_nonzero_next_fault() {

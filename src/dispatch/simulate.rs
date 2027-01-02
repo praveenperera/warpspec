@@ -308,12 +308,7 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(
-            engine,
-            &stop.reason,
-            |trap, stage| exec_model.trap(trap, stage),
-            output,
-        )?;
+        let reason = super::claim_decline(engine, &stop.reason, exec_model.places(), output)?;
         return retry(ready, reason, output);
     }
     if !matches!(
@@ -336,7 +331,7 @@ fn execute(
         }) = &exit.end
     {
         let stage = Some(TrapStage::Invariant);
-        let trap = reason.map(|trap| exec_model.trap(trap, stage));
+        let trap = reason.map(|trap| exec_model.places().trap(trap, stage));
         let why = report::invariant_overflow(which.name.as_str(), trap.as_ref());
         return retry(
             ready,

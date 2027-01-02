@@ -309,6 +309,43 @@ fn fault_before_wide_guard() {
     );
 }
 
+/// Every emitter's walk leaves the number of the variable whose value did not fit
+#[test]
+fn numbered_misfits() {
+    let m = fixture("NumberedMisfit");
+    let it = Interp::new(&m).unwrap();
+    let mut stops = Vec::new();
+    for (slot, variable) in [("0", "x"), ("1", "y")] {
+        let mut s = m.meta.init.clone();
+        let (lines, n) = loop {
+            let (lines, n) = walk(&it, &s, TraceWalk::Full, 10);
+            if lines.contains("O ") {
+                break (lines, n);
+            }
+            let kept = lines.lines().find(|l| l.starts_with(&format!("K {slot} ")));
+            let state = kept
+                .expect("the slot has a successor")
+                .split_once('[')
+                .unwrap()
+                .1;
+            s = state
+                .trim_end_matches(']')
+                .split(", ")
+                .map(|w| w.parse().unwrap())
+                .collect();
+        };
+        let stop = lines.lines().find(|l| l.starts_with("O ")).unwrap();
+        let mut fields = stop.split(' ').skip(1);
+        assert_eq!(fields.next(), Some(slot), "{stop}");
+        let site = warpspec_abi::classify_site(fields.next().unwrap().parse().unwrap());
+        let misfit = m.meta.misfit(site);
+        assert_eq!(misfit.map(|v| v.at.as_str()), Some(variable), "{stop}");
+        stops.push((s, n));
+    }
+    let inputs: Vec<_> = stops.iter().map(|(s, n)| (s.as_slice(), 10, *n)).collect();
+    compare(&m, &inputs);
+}
+
 #[test]
 fn mask_widths() {
     let m = fixture("MaskWidths");

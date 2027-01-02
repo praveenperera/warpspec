@@ -8,6 +8,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use warpspec_abi::FaultCause;
 
 use super::{Purpose, Verified, VerifyError};
 use crate::ir::{self, Live, Meta, Module};
@@ -51,6 +52,8 @@ pub enum MetaFault {
     PrunedLoweredWithoutChecks,
     /// A fault site whose ID is not its position in the table
     FaultSiteOutOfPlace,
+    /// An encoding limit that does not say what may not fit, or another check that does
+    FaultSiteMisfit,
     /// More words per state than this machine can index
     StateTooWide,
     /// Initial rows that end inside a state, or that belong to states of no words
@@ -82,6 +85,7 @@ impl fmt::Display for MetaFault {
             Self::FaultSiteOutOfPlace => {
                 f.write_str("fault site index disagrees with its table position")
             }
+            Self::FaultSiteMisfit => f.write_str("a fault site's value disagrees with its fault"),
             Self::StateTooWide => f.write_str("meta.words exceeds usize"),
             Self::PartialInitialState { held, words } => write!(
                 f,
@@ -136,6 +140,13 @@ impl Facts {
             .any(|(i, site)| site.id as usize != i)
         {
             return Err(MetaFault::FaultSiteOutOfPlace.into());
+        }
+        if meta
+            .sites
+            .iter()
+            .any(|site| (site.fault.cause() == FaultCause::EncodingLimit) != site.misfit.is_some())
+        {
+            return Err(MetaFault::FaultSiteMisfit.into());
         }
         if meta.words > 0 && !(meta.init.len() as u64).is_multiple_of(meta.words) {
             return Err(partial(meta));
