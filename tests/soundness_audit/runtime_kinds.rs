@@ -889,7 +889,9 @@ VARIABLES hf, last
 ---- MODULE Inner ----
 CONSTANT Calc(_,_)
 VARIABLE last
-Go == last = 0 /\ Calc([t |-> "g"], last')I == INSTANCE Inner
+Go == last = 0 /\ Calc([t |-> "g"], last')
+====
+I == INSTANCE Inner
 CalcI(b, n) == LET h == CHOOSE h \in H : hf[h] = NB IN n = h /\ hf' = [hf EXCEPT ![h] = b]
 Init == hf = [h \in H |-> NB] /\ last = 0
 Next == I!Go"#,
