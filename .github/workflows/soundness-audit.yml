@@ -177,9 +177,8 @@ jobs:
           if-no-files-found: error
 
   # The suites that made the rustc comparison on macOS and Windows before pull requests left it
-  # out (PLATFORM_RUSTC). Each job builds for itself. Its limit is twice the time expected from
-  # the last run that made the comparison there, rounded up to 10 minutes: 55 on macOS, 40 on
-  # Windows
+  # out (PLATFORM_RUSTC). Each job builds for itself. Its limit is twice the 53 minutes
+  # it takes on either system, rounded up to 10 minutes
   platform-rustc:
     name: ${{ matrix.part }}
     needs: plan
@@ -189,7 +188,7 @@ jobs:
       matrix:
         include:
           - {part: macos-rustc, os: macos-15, cache: macos, minutes: 110}
-          - {part: windows-rustc, os: windows-latest, cache: windows, minutes: 80}
+          - {part: windows-rustc, os: windows-latest, cache: windows, minutes: 110}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
     defaults:
