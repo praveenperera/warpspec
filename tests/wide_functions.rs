@@ -9,6 +9,9 @@ use std::path::Path;
 use harness::{AUTO_COLD, counts, json, run};
 use serde_json::Value;
 
+/// An exit code with the distinct states, states generated and depth
+type Answer = (i64, (u64, u64, u64));
+
 /// The spec `name` with `body`, whose `LAST` is the last of `keys` keys from 0
 fn write(dir: &Path, name: &str, keys: usize, constants: &str, body: &str, cfg: &str) -> String {
     let body = body.replace("LAST", &(keys - 1).to_string());
@@ -32,7 +35,7 @@ fn check(spec: &str, backend: &str, flags: &[&str]) -> Value {
 }
 
 /// Requires TLC's exit code and its distinct states, states generated and depth of `spec`
-fn answers(spec: &str, backend: &str, flags: &[&str], (code, totals): (i64, (u64, u64, u64))) {
+fn answers(spec: &str, backend: &str, flags: &[&str], (code, totals): Answer) {
     let v = check(spec, backend, flags);
     assert_eq!(v["exit_code"], code, "{spec} {backend} {flags:?}: {v}");
     assert_eq!(counts(&v), totals, "{spec} {backend} {flags:?}");
@@ -49,7 +52,7 @@ const SYMMETRIC: &str = "CONSTANTS a, b, c\n";
 #[test]
 fn a_function_answers_at_any_number_of_keys() {
     let step = |by: &str, body: &str| format!("Next == n < {by} /\\ n' = n + 1 /\\ {body}\n");
-    let cases: &[(&str, &str, String, &str, (i64, (u64, u64, u64)))] = &[
+    let cases: &[(&str, &str, String, &str, Answer)] = &[
         (
             "Alone",
             "",
@@ -244,7 +247,7 @@ fn a_fixed_domain_is_known_in_every_form() {
 /// changed, compared, converted to one over every key, or kept in a set
 #[test]
 fn a_function_over_few_of_many_keys_answers() {
-    let cases: &[(&str, &str, (i64, (u64, u64, u64)), usize)] = &[
+    let cases: &[(&str, &str, Answer, usize)] = &[
         (
             "Read",
             "DOMAIN F(x, q) = {x, q} /\\ F(x, q)[x] = x + 1 /\\ F(x, q) = F(q, x) \

@@ -113,6 +113,9 @@ impl<C: Claim> Row<C> {
     }
 }
 
+/// The shape of a function's value at each of its keys by position, none where all share one
+pub(crate) type OwnShapes<C> = Option<Rc<[ShapeId<C>]>>;
+
 /// What the values of one expression may look like
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Shape<C = Guessed> {
@@ -142,7 +145,7 @@ pub(crate) enum Shape<C = Guessed> {
     Fun {
         keys: Rc<[CanonValue]>,
         range: ShapeId<C>,
-        own: Option<Rc<[ShapeId<C>]>>,
+        own: OwnShapes<C>,
     },
     /// Functions, sequences and records on any of these keys
     Map {
@@ -459,12 +462,12 @@ impl<'t, C: Claim> Shapes<'t, C> {
     /// neither tells its keys apart
     pub(super) fn paired(
         &mut self,
-        (x, xs): (ShapeId<C>, Option<Rc<[ShapeId<C>]>>),
-        (y, ys): (ShapeId<C>, Option<Rc<[ShapeId<C>]>>),
+        (x, xs): (ShapeId<C>, OwnShapes<C>),
+        (y, ys): (ShapeId<C>, OwnShapes<C>),
         mut with: impl FnMut(&mut Self, ShapeId<C>, ShapeId<C>) -> ShapeId<C>,
     ) -> Option<Vec<ShapeId<C>>> {
         let count = xs.as_ref().or(ys.as_ref())?.len();
-        let at = |own: &Option<Rc<[ShapeId<C>]>>, all, i: usize| match own {
+        let at = |own: &OwnShapes<C>, all, i: usize| match own {
             Some(own) => own[i],
             None => all,
         };
