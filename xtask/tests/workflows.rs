@@ -6,6 +6,7 @@ use std::fs;
 use std::process::Command;
 
 use serde_json::{Value, json};
+use yaml_rust2::{Yaml, YamlLoader};
 
 #[test]
 fn audit_retry_counts_only_requested_shards_on_one_commit() {
@@ -157,28 +158,47 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     assert_eq!(verify().status.code(), Some(1));
 }
 
+fn workflow(text: &str) -> Yaml {
+    YamlLoader::load_from_str(text).unwrap().remove(0)
+}
+
+fn steps(job: &Yaml) -> &[Yaml] {
+    job["steps"].as_vec().unwrap()
+}
+
 #[test]
-fn nightly_runs_every_adversarial_template_with_community_modules() {
+fn nightly_fuzzing_shares_one_build_across_every_campaign() {
     use xtask::fuzz::templates::Template;
-    let workflow = yaml_rust2::YamlLoader::load_from_str(include_str!(
-        "../../.github/workflows/fuzztla-nightly.yml"
-    ))
-    .unwrap();
-    let job = &workflow[0]["jobs"]["adversarial"];
-    let matrix = job["strategy"]["matrix"]["template"].as_vec().unwrap();
+    let nightly = workflow(include_str!("../../.github/workflows/fuzztla-nightly.yml"));
+    let jobs = nightly["jobs"].as_hash().unwrap();
+    let matrix = jobs[&Yaml::from_str("adversarial")]["strategy"]["matrix"]["template"]
+        .as_vec()
+        .unwrap();
     let labels: Vec<_> = matrix.iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(labels, Template::ADVERSARIAL.map(Template::label));
-    let install = job["steps"]
-        .as_vec()
-        .unwrap()
-        .iter()
-        .find(|step| {
-            step["run"]
-                .as_str()
-                .is_some_and(|run| run.contains("CommunityModules-deps.jar"))
-        })
-        .unwrap();
-    assert!(install["if"].is_badvalue());
+
+    let runs = |job: &Yaml, text: &str| {
+        steps(job)
+            .iter()
+            .filter(|step| step["run"].as_str().is_some_and(|run| run.contains(text)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut campaigns = Vec::new();
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap();
+        let prepares = name == "prepare";
+        assert_eq!(!runs(job, "cargo ").is_empty(), prepares, "{name}");
+        for input in ["customBuild.xml", "CommunityModules-deps.jar"] {
+            let found = runs(job, input);
+            assert_eq!(found.len(), usize::from(prepares), "{name}: {input}");
+            assert!(found.iter().all(|step| step["if"].is_badvalue()));
+        }
+        if !runs(job, "fuzz diff ").is_empty() {
+            campaigns.push(name);
+        }
+    }
+    assert_eq!(campaigns, ["random", "adversarial"]);
 }
 
 #[test]
