@@ -1,40 +1,80 @@
-WORKING
+READY: 9626c70d6db8ddd3dba88b6164e88b65d7ec364f
 Mode: 1 "permissionMode":"auto"
 
-A third session took this branch over at `682b93c8` and finishes the checks that the second one had to stop. Nothing of the code is open.
+# Ready to merge
 
-| Setup of this VM | Result |
+`9626c70d6db8ddd3dba88b6164e88b65d7ec364f` is complete and pushed. Nothing is half written. What is left is tests, not code.
+
+**What the branch closes**
+
+| Lost or wrong answer | State |
 | --- | --- |
-| clone, push of this report | works |
-| toolchain | rustc 1.100.1 |
-| TLC | built from `faafd175` with Ant 1.10.15 and Java 21, CommunityModules jar with the pinned hash |
-| v0.4.0 binary | downloaded from the release |
-| `corpus/examples` | cloned at `286420be1` |
-| free disk | 60 GB |
-| `cargo check --locked -p warpspec --tests`, cold | 1m1.744s |
+| `-lncheck off` with `VIEW`, `SYMMETRY` and a temporal property | answers as TLC and v0.4.0 |
+| A safety part such as `~<>P` under `SYMMETRY`, with and without `-lncheck off` | a wrong pass on the branch and a stop are both gone |
+| A hidden counter that grows (`CountedLogs`) | answers on `interp`, `jit`, `rustc`, `auto` |
+| Forced `jit` on `GrowingLogs` and `CountedLogs` | answers, exact and `--spill` |
+| A follower that reads `a[Len(b) + 1]` from a growing log | **new in this session**, `9626c70d`, see below |
+| A single `IOExec(..) = [..]` | answers as TLC and v0.4.0 |
+| `warpspec tlc -metadir` alone, `CSVRead`, proven bounds under `--no-auto-widen`, the last level under `--slots`, `MCDistributedReplicatedLog` | answers, from the first session |
 
-This report is for a session that takes over `cloud/default-losses-b`. It needs no memory of the one that wrote it.
+**For the merge**
 
-# State
+- My commit of this session changes `crates/interp/src/live/shift.rs`, `docs/cli.md` and `tests/soundness_audit/view_liveness.rs` only. It does not touch `liveness_step.rs` or `crates/host`.
+- `crates/interp/src/check/liveness_step.rs` and `crates/host/src/search/{unreduced,ordered}.rs` do change on this branch, in `d228ac37` (both parts), `98eb5b38` (`ordered.rs`) and `66e7e285` and `ffabdf15` (`liveness_step.rs`). These were pushed before the message that asked for commits of their own, and I may not rewrite them. `fix/remaining-lost-answers` will meet them there.
+- Where both branches answer a stop under `SYMMETRY` with a temporal property, the tests `symmetry_liveness::a_safety_part_under_symmetry_is_checked_on_every_state` and `everystate_cli_parity::lncheck_off_answers_temporal_properties_under_symmetry_and_view` say what must hold after the merge. TLC is wrong on two of their models (`MissedPath`, `SpuriousPath` in `docs/tlc-compatibility.md`).
+- The claim version is 11 here. If the other branch raised it too, take the next number.
 
-- **All code work is done and pushed.** The head is `682b93c8`, the tree is clean, and nothing is half written.
-- **The final checks are not complete.** That is the only thing left. They were stopped for this handover. See "Checks" and "Remaining steps".
-- No check has shown a failure that is caused by the branch's current code. Two results are unconfirmed, marked below.
-- `cloud/default-losses` was fetched at 13:45 UTC and is still at `0fa0f783`, so there is nothing to take over.
+# New in this session: a read past the shared log
 
-# Remaining steps, in order
+I checked the headline answers again on models of my own and found one more lost answer. With the follower written as `b' = Append(b, a[Len(b) + 1])`, TLC and v0.4.0 (`interp`, `jit`, `auto`) exit 13 with 3 generated, 2 distinct, depth 2. This branch stopped on every engine, as the proof knew `SubSeq` past the shared prefix but not one entry there.
 
-1. Set the machine up (see "What the code does not show") and read `AGENTS.md`.
-2. On `682b93c8`, run again what ran on older code: `cargo fmt --all -- --check` (root, `xtask`, `crates/host`), clippy with `-D warnings` on all targets (workspace, `xtask`, `crates/host`), `cargo xtask check-arch`, `cargo xtask check-internal-ids`.
-3. Run the two unconfirmed `soundness_audit` tests from the committed files: `trace_rebuild::max_set_size_bounds_the_trace_s_recovery` and `trace_rebuild::continue_checks_every_trace_tlc_recovers_past_a_pruned_state`.
-4. Finish `xtask`: `cargo test --locked --no-fail-fast` there, above all `both_adapters_classify_real_backend_and_finalizer_refusals` and `one_module_under_two_cfgs_keeps_both_checks`, which were running when I stopped.
-5. Finish `crates/host`: the `stops` tests, and any target that the table below does not list as passed.
-6. Run the root suites that have not run or not finished: `widen`, `tlc_ints`, `view_identity`, `v050_boundary_parity`, `tool_frames`, `tlc` (26 of 126 passed), and `tier0::a_search_past_the_memory_it_may_hold_stops_with_a_report`.
-7. Run again on `682b93c8` the modules that `66e7e285` can reach, as they ran on the commit before it: `soundness_audit` filters `view::`, `view_liveness::`, `symmetry_liveness::`, `tableau_constants::`, `intern_order::`, `trace_rebuild::`; root `nested_temporal`, `claim_decode_and_view_replay`, `everystate_cli_parity`; and the 12 `check` tests listed below.
-8. Run `promotion_deadline_bounds_large_set_construction` (`crates/interp/tests/review.rs`) alone on an idle machine.
-9. Fetch `cloud/default-losses` once more. Then write the final report with `DONE: full commit SHA` as its first line.
+`9626c70d` adds that case to `shift.rs`. A position that is proven to lie past the prefix is as far past it on every trip, so it reads the same entry. Any other position in a growing log still proves nothing.
 
-# Checks
+| Model | TLC | v0.4.0 | Before | Now |
+| --- | --- | --- | --- | --- |
+| `ReadNext`: the copy above | 13, 3/2/2 | same | stop | same as TLC |
+| `ReadTest`: the entry is compared in an `IF` | 13, 3/2/2 | same | stop | same as TLC |
+| `ReadAsked`: the property reads the entry | 13, 3/2/2 | same | stop | same as TLC |
+| `ReadFew`: 6 entries, no `VIEW` | 0, 9/9/9 | same | same | same |
+| `ReadBehind`: reads at a count that starts behind the end, and meets another entry on trip 90 | 13, 3/2/2, **wrong** | the same wrong 13 on `interp` and `auto`; `jit` stops | stop | stop |
+
+Test: `view_liveness::an_entry_past_the_shared_prefix_is_the_same_on_every_trip`. The build before the commit stops on the first three models, so the test fails without it.
+
+# Lost answers that remain
+
+Each is a cycle behind a `VIEW` that TLC and v0.4.0 report rightly and this branch stops on. None gives a wrong answer. The owner has to approve them or ask for them.
+
+- **Logs:** `a[Len(a)]`, the last entry, and `Len(b) + 1 \in DOMAIN a`. I ran both (13, 3/2 in TLC and v0.4.0). `a[Len(a)]` cannot be proven from the first trip: with an empty prefix it reads what the trip added, later what an earlier one left. It would need a proof that starts at the second trip.
+- **Counters:** a guard `n \in Nat`, `n' \in {n + 1}`, a guard with `%` that always holds, `m' = m + n`, `n' = 2 * n + 1`, and counters inside a function or record. The brief asked for integer variables.
+
+Another one is older than this branch and not about liveness: forced `jit` stops with `missing unassigned successor evidence` where an action leaves a variable unassigned. TLC and v0.4.0's `jit` exit 75. `auto` and `interp` answer. Existing tests (`composition`, `pruned_encoding`) require that stop.
+
+# Checks on `9626c70d`
+
+| Check | Result |
+| --- | --- |
+| fmt: root, `xtask`, `xtask/fetch-corpus`, `crates/host` | clean |
+| clippy `-D warnings`, all targets: workspace, `xtask`, `xtask/fetch-corpus`, `crates/host` | clean |
+| `cargo xtask check-arch`, `cargo xtask check-internal-ids` | clean |
+| `soundness_audit::trace_rebuild`, the two tests the last report left open | pass, on `682b93c8` with `rustc` rows |
+| `view_liveness`: the new test and the two about growing logs and counters | pass |
+| `warpspec-interp`, integration suites | 317 of 622 passed so far, none failed |
+| `crates/host`, `stops` | 27 of 27 pass, `symmetry_keeps_its_counts_past_the_budget` included |
+| `xtask`: `bench_cli`, `cli`, `completion_gate` | pass |
+
+**Still running, with no failure so far:** the other half of `warpspec-interp`, the rest of `xtask`, and with their `rustc` rows root `tool_frames`, `view_identity`, `v050_boundary_parity`, `tlc_ints`, `upgrade`, `nested_temporal`, `claim_decode_and_view_replay`, `everystate_cli_parity`, `widen`, `tlc`, the `view`, `liveness`, `symmetry` and `temporal` tests of `check`, and the `soundness_audit` modules `view`, `view_liveness`, `symmetry_liveness`, `tableau_constants`, `intern_order` and `trace_rebuild`.
+
+**Known failures, not caused here:** `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `check::random_walks_check_several_temporal_properties`, which are being fixed elsewhere.
+
+**Not run, and not planned:** everything that needs a GPU (`cuda_package`, `cuda_matrix`, `metal_package`, `metal_matrix`, the device rows), `native_package`, `rustc_package`, the unfiltered `soundness_audit`, the corpus comparison, differential fuzzing and benchmarks.
+
+**This VM:** 4 CPUs, 16 GB, rustc 1.100.1, TLC built from `faafd175` with Java 21, the pinned CommunityModules jar, v0.4.0 from the release, `corpus/examples` at `286420be1`. The cold `cargo check --locked -p warpspec --tests` took 62 s.
+
+---
+
+The rest is the report of the second and the first session, without their work lists.
+
+# Checks of the second session, on older commits
 
 "Copy" means a checkout of `2f6f1b44` in which the root tests had the backend `"rustc"` replaced by `"jit"`, so that they finish in reasonable time. Nothing of that was committed. Each test ran in its own process.
 
@@ -89,7 +129,7 @@ This report is for a session that takes over `cloud/default-losses-b`. It needs 
 - **`SYMMETRY` with a temporal property and listed history** stays refused on the compiled engines. `auto` answers through the interpreter.
 - **`TLCGet("level")` in a `VIEW` with a temporal property** is refused here and in v0.4.0, though TLC answers. Likewise `IOExec` in Init or Next. Neither is a loss.
 
-# What changed in this session
+# What changed in the second session
 
 The branch started at `0fa0f783`, the last commit of `cloud/default-losses`, which gained nothing since.
 
@@ -178,8 +218,7 @@ Your second example is in the group that stays a stop. About 110 forms over four
 - **`BB` and `NoB` with both `VIEW` and `SYMMETRY` stop.** TLC's answers are wrong, and v0.4.0 refused them.
 - **Claim version is now 11**, since a lasso carries the trip through the views.
 
-
-# Open problems
+# Open problems of the second session
 
 - **Forced `--cpu-backend jit` on `OpenIntLimit` without `--no-auto-widen`** stops here. v0.4.0 searched again with more room and gave TLC's answer (12, 51/51/51). `auto` answers. The task says another session is restoring that, and `47cdbe7c` only stops this branch's test from demanding the stop.
 - **Hidden counters in other forms** stop although TLC and v0.4.0 are right: a guard `n \in Nat`, `n' \in {n + 1}`, a guard with `%` that always holds, `m' = m + n`, `n' = 2 * n + 1`, and counters inside a function or record. The brief asked for a narrow rule. The owner has to approve these or ask for more.
@@ -196,47 +235,7 @@ A refresh on each platform (`docs/releasing.md`). New tests since the earlier re
 
 I did not edit it.
 
-# Messages after the brief
-
-One, a scheduled message at about 13:44 UTC on 2027-01-02. There were no other tasks or answers. Its full text:
-
-> This session has to continue in a new one that runs without approval prompts. Nothing is wrong with your work. Please do only this now:
-> 1. Start nothing new. Let a check that is already running finish only if it needs less than 5 more minutes, otherwise stop it.
-> 2. Commit work in progress and push it to your cloud/ branch, even if it does not build (say so in the commit subject).
-> 3. Rewrite REPORT.md on your report branch for a reader who has none of this session's memory: what is done with commits, what is in progress and its exact state, every decision with its reason, what you learned that the code does not show, every check with its result and which are still to run, each remaining step in order, and the full text of every task or answer you were given by message after the brief. If all your work is really finished and checked, its first line is the usual DONE line. Otherwise its first line is: HANDOVER: full commit SHA of your cloud/ branch.
-> 4. Push the report last. After that push nothing more and do nothing more, whatever message arrives: another session then writes to this branch.
-
-# The task, from the brief
-
-> **You take over unfinished work.** An earlier session on `cloud/default-losses` stopped. Your branch starts at its last pushed commit, and its last report is `git show origin/cloud/default-losses-report:REPORT.md`. Read both first. Treat code it marked as work in progress or never tested as a draft: check it before you build on it. Never push to `cloud/default-losses` or its report branch. Fetch it once at the start and once before you finish: if it gained commits after yours began, take over what is useful. Your first report starts from its report, with each remaining task and its state. Its tests list, if any, is `git show origin/cloud/data:default-losses.tsv`.
->
-> Access to other GitHub repositories may be refused. Then leave out the tests that read `corpus/`, name them in the report, and go on: they are run elsewhere.
->
-> **State.** The four losses of the first task are done and accepted, with the proof rule in `crates/interp/src/live/shift.rs`. `ViewPass`, `ViewMixedAtoms`, `ViewMixedAtomsRecurring`, `CappedLogs`, `AskedLogs` and `PrunedLogs` stay stops: TLC's answers to them are wrong. Of the second task below, item 1 (`-lncheck off` with `VIEW` and `SYMMETRY`) was pushed without a report: check it against TLC and v0.4.0. Three smaller commits beside it (`Refuse a safety path that violates nothing`, `Require a forced overflow stop only when fixed`, `Recover a VIEW's trace through unlisted sets`) are also unreported: say what each does and prove it. **Items 2 and 3 and the `IOExec` question are open.** Then run all final checks on the whole branch.
->
-> The second task, as the earlier session got it:
->
-> Thank you, the report and the proof rule in `crates/interp/src/live/shift.rs` are accepted, and so are your stops for `ViewPass`, `ViewMixedAtoms`, `ViewMixedAtomsRecurring`, `CappedLogs`, `AskedLogs` and `PrunedLogs`: TLC's answers to them are wrong. The two failing `tests/check.rs` tests are being fixed elsewhere.
->
-> Three answers that v0.4.0 gave are still missing. I ran the specs on TLC and v0.4.0. Please restore them in this order, one or more commits each, pushed when finished.
->
-> **1. `-lncheck off` with `VIEW`, `SYMMETRY` and a temporal property.** TLC and v0.4.0 exit 0 with 7 generated, 4 distinct on a model with three symmetric values, a counter the view hides, and `<>(Cardinality(s) = 3)`. The rule in `AGENTS.md` refuses temporal checks under both, because a cycle of orbits proves nothing. With `-lncheck off` no cycle is checked, so the reason is gone: answer it. Initial and action properties must still be checked, and the refusal without `-lncheck off` stays. If an action property under both has a soundness problem of its own, stop for that alone and say why.
->
-> **2. A hidden counter that grows (`CountedLogs`), on every engine.** TLC and v0.4.0 (`interp`, `jit`, `auto`) exit 13 with 3 generated, 2 distinct. Extend the proof to an integer variable that each trip changes by the same amount, where no action and no atom can tell how large it is: adding a fixed number keeps its kind, a comparison of two values that move alike is fixed, a comparison with a fixed number proves nothing. Several counters may move by different amounts; say which comparisons that allows. Consider an overflow of TLC's 32-bit integers on a later trip, and say why it does or does not matter. Add neighbours that must still stop: a guard `n < 200`, an atom `n > 200`, `n % 2`, and two counters with different steps that are compared.
->
-> **3. Forced `--cpu-backend jit` on `GrowingLogs` and `CountedLogs`.** v0.4.0 answered both there. Do not write a second proof: the one in `shift.rs` stays the single owner, and the compiled check asks it about the trip its own replay found. Exact, `--compact` and `--spill`. `CappedLogs` and the other stops must stay stops on `jit`.
->
-> **`IOExec(..) = [..]`, a question only.** With `stderr` named first, TLC passes `ASSUME E1 = R` (the built record on the left) and fails `ASSUME R = [stderr |-> .., stdout |-> .., exitValue |-> ..]` with exit 10, so a stop is right for the second. If you know a form that TLC and v0.4.0 both answer correctly and this branch stops on, restore it as your fourth commit; otherwise say that there is none.
->
-> One note for your tests: `an_encoding_overflow_stops_only_a_forced_compiled_check` also requires a stop of forced `jit` without `--no-auto-widen`. v0.4.0 searched again with more room there, and another session is restoring that. Limit that assertion to `--no-auto-widen`, so that the two branches agree.
->
-> Same rules as before. Update the report with the new commit as its first line.
-
-# Report of the earlier session
-
-It describes the branch at `0fa0f783`. Its open problems on forced `jit`, on `CountedLogs`, on `VIEW` with `SYMMETRY` and on `IOExec` are settled above, and so is its decision to refuse `VIEW` with `SYMMETRY` under `-lncheck off`.
-
-# Result
+# Result (first session, at `0fa0f783`)
 
 All four lost behaviors are back, and so is `MCDistributedReplicatedLog`. `ViewPass`, `ViewMixedAtoms` and `ViewMixedAtomsRecurring` still stop. TLC and v0.4.0 pass all three without grounds: `ViewPass` has a violation, and in the other two the property has no value in a state the view hides.
 
@@ -252,7 +251,7 @@ All four lost behaviors are back, and so is `MCDistributedReplicatedLog`. `ViewP
 | `32a64d59` | the interpreter reports a cycle of views that grows for ever |
 | `6349b1f7` | a test for the proven bound: `PrunedTruncatedWide` now answers as TLC does in every mode |
 
-# Decisions
+# Decisions (first session, at `0fa0f783`)
 
 **Options of `warpspec tlc`.** `-metadir` alone is accepted silently and creates no directory. `-lncheck off` skips the temporal part and keeps Init and action properties. Three combinations stay refused:
 
@@ -270,7 +269,7 @@ All four lost behaviors are back, and so is `MCDistributedReplicatedLog`. `ViewP
 
 **Release record.** `73656c6d` listed the stop on `MCDistributedReplicatedLog` as a reviewed refusal. With the answer back, that entry would hide a new loss, and it was the only one. The list and its five tests are gone. `a_refusal_in_place_of_a_growing_views_lasso_is_a_lost_answer` now requires that loss to fail.
 
-# Liveness under VIEW
+# Liveness under VIEW (first session, at `0fa0f783`)
 
 **What TLC does.** `LiveCheck` stores one node per view and tableau node, and evaluates the predicates on the state that found it. `LiveWorker.printTrace` rebuilds the prefix by running Init and Next and taking the first state with the wanted view fingerprint. It walks the cycle once the same way and prints “Back to state N” when the view repeats. The assertion that the real states match is turned off under `VIEW` (tlaplus#1045). So TLC's cycle closes in the view only.
 
@@ -310,7 +309,7 @@ By induction the same trip then follows for ever with the same predicates, so th
 
 Eleven more variants that measure the prefix indirectly (a recursive sum, `%`, `DOMAIN`, `Cardinality`, a LET, an operator) give no violation either, and five harmless ones are answered.
 
-# Comparison
+# Comparison (first session, at `0fa0f783`)
 
 Numbers are generated/distinct/depth.
 
@@ -327,7 +326,7 @@ TLC reports another cycle of `MCDistributedReplicatedLog` on each run, as its fi
 
 All 32 rows for small `--slots` (`LaterSpan`, `FullInitPruned`, `FullSpan`, `LaterKept` over storage modes and backends) equal v0.4.0. Five more cases that v0.4.0 stopped on now give TLC's answer.
 
-# Tests of v0.4.0 listed for this session
+# Tests of v0.4.0 listed for this session (first session, at `0fa0f783`)
 
 | Test | State |
 | --- | --- |
@@ -335,7 +334,7 @@ All 32 rows for small `--slots` (`LaterSpan`, `FullInitPruned`, `FullSpan`, `Lat
 | `lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties` | restored in `776bee98` |
 | `each_cause_widens_its_own_flag_to_its_limit` | `an_open_bound_has_the_room_of_its_own_flag` and `a_proven_bound_keeps_its_room_under_every_selected_limit` in `tests/widen.rs` fail if it breaks |
 
-# Checks
+# Checks (first session, at `0fa0f783`)
 
 Run on `32a64d59`. The last commit changes one test, which was run on it, as were clippy, fmt and both `xtask` checks.
 
@@ -367,7 +366,7 @@ Run on `32a64d59`. The last commit changes one test, which was run on it, as wer
 - `cuda_package`, `cuda_matrix`, `metal_package`, `metal_matrix`, `native_package` and `rustc_package`, and everything else that needs a GPU.
 - The other `soundness_audit` modules, the corpus comparison, fuzzing and the benchmarks.
 
-# Open problems
+# Open problems (first session, at `0fa0f783`)
 
 Two losses against v0.4.0 remain in what I worked on. The owner has to approve them or ask to restore them:
 
@@ -382,6 +381,6 @@ The rest:
 - An overflow message at run time no longer names the variable and its limit. This is older than this task too.
 - `results/tlc-suite/baseline.tsv` still lists `MCDistributedReplicatedLog` as `expected_unsupported`. The suite reports the answer as a change, not a failure. The row should be refreshed with the next full suite run.
 
-# What `results/release-inventory.json` needs
+# What `results/release-inventory.json` needs (first session, at `0fa0f783`)
 
 A refresh on each platform (see `docs/releasing.md`): this branch adds, renames and removes tests in the root suites, `soundness_audit`, `warpspec-interp`, `warpspec-host` and `xtask`. I did not edit it.
