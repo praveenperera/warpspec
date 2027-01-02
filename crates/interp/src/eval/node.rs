@@ -156,7 +156,7 @@ impl<'p> Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let built = (from.first()).map(|set| Rc::new(set.member(&x, budget)));
+            let built = (from.first()).map(|set| Rc::new(set.walked(&x, budget)));
             let binding = Binding::Val(x, built);
             if let Some(frame) = member_env.as_mut().and_then(Rc::get_mut) {
                 frame.slots[0] = binding;

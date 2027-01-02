@@ -56,7 +56,8 @@ pub(crate) struct Locations {
 pub(crate) struct ConstructorSource {
     /// The names each bound binds
     pub(crate) names: Vec<String>,
-    pub(crate) body: SpecLoc,
+    /// How TLC names the body, a numeral by itself and any other expression by its range
+    pub(crate) body: String,
 }
 
 impl Locations {
@@ -104,8 +105,8 @@ fn spec_loc(module: &Module, name: &str, path: &[AstStep]) -> Option<SpecLoc> {
     lower::expr_range(module, name, path).map(|r| SpecLoc::of(module, r))
 }
 
-/// The range of e in the module's definition `name[x \in S] == e`
-fn function_body(module: &Module, name: &str) -> Option<SpecLoc> {
+/// How TLC names e in the module's definition `name[x \in S] == e`
+fn function_body(module: &Module, name: &str) -> Option<String> {
     let body = module.units.iter().rev().find_map(|unit| match unit {
         Unit::Def(d) if *d.name.name == *name => match &d.kind {
             DefKind::Fcn { body, .. } => Some(body),
@@ -113,7 +114,7 @@ fn function_body(module: &Module, name: &str) -> Option<SpecLoc> {
         },
         _ => None,
     })?;
-    Some(SpecLoc::of(module, body.range))
+    Some(lower::node_text(module, body))
 }
 
 pub(super) fn record(
@@ -151,6 +152,7 @@ pub(super) fn record(
         _ => {}
     }
     let nodes = lower::children(ast);
+    let last = AstStep::Child(nodes.len().saturating_sub(1));
     let mut children = Vec::new();
     expr.kind.each_child(&mut |e| children.push(e));
     // resolution can replace an entire subtree with a native operation
@@ -181,17 +183,14 @@ pub(super) fn record(
         }
         _ => return,
     };
-    let at = out.at.get(&body.id()).cloned();
+    path.push(last);
+    let at = lower::expr_text(module, name, path);
+    path.pop();
     // lowering `f[x \in S] == e` moves e to an operator the constructor applies
     let function = || path.is_empty().then(|| function_body(module, name))?;
-    if let Some(body_at) = at.or_else(function) {
-        out.constructors.insert(
-            body.id(),
-            ConstructorSource {
-                names,
-                body: body_at,
-            },
-        );
+    if let Some(text) = at.or_else(function) {
+        let source = ConstructorSource { names, body: text };
+        out.constructors.insert(body.id(), source);
     }
 }
 

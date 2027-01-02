@@ -74,7 +74,8 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 
 - **Must hold:** an error on an initial state counts the later ones exactly where TLC's second pass over `Init` built the value the error was raised on.
 - **Owners:** `Provenance` and `Machine::provenance` in `crates/interp/src/eval/provenance.rs` say where a value and each of its parts were built. `Machine::unfingerprinted` beside them finds the part of a state TLC could not sort, permute or fingerprint. `crates/interp/src/check/recovery/init.rs` turns that into counts.
-- **On failure:** `ValueSource::Unknown` stops the check with exit 1 and no counts, only where more initial states follow.
+- **Inside a `VIEW`:** nothing the `VIEW` builds holds a source, so `ValueSource::Viewed` says whether a part may and whether TLC sorted the set. `SetUse` in `crates/interp/src/eval/memo.rs` follows what each use of a name did to its set.
+- **On failure:** `ValueSource::Unknown` reports the error with TLC's exit code, no counts and why (`InitTotals::UNKNOWN`), only where more initial states follow. `ValueSource::Undecided`, where TLC asks one of two values whose errors differ, stops the check with exit 1. `SecondPass::settle_unfollowed` alone decides both.
 - **Affects:** the interpreter, which also answers for a compiled search that fails on an initial state.
 - **Tests:** `crates/interp/tests/value_sources.rs`, `tests/soundness_audit/value_sources.rs` and `tests/tool_frames.rs`.
 

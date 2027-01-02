@@ -35,6 +35,8 @@ pub(in crate::check) enum InitReplay {
         converted: u64,
     },
     Check {
+        /// Whether the first pass built a function checking this state or printing it, which
+        /// the second then finds built and may fail on differently
         converted: bool,
         site: InitialSite,
         /// Whether Pass 1 stored this state in the seen set (not pruned by CONSTRAINT)
@@ -45,6 +47,21 @@ pub(in crate::check) enum InitReplay {
     Live(InitAtomError),
 }
 
+/// The refusal of a second pass that finds a function built that the first held unbuilt, and then
+/// fails another check or none
+fn changed_by_printing() -> Fault {
+    Fault::unsupported("printing a stored function changes the initial check on replay")
+}
+
+/// What the interpreter cannot tell of an error the second pass met
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unfollowed {
+    /// Whether the value the error was raised on holds a source, which decides the totals alone
+    Source,
+    /// Whether TLC raises this error or another in its place
+    Error,
+}
+
 /// How TLC's second pass over Init raises an error, as far as the interpreter can tell
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Replayed {
@@ -52,7 +69,7 @@ enum Replayed {
     Known(CheckRaised),
     /// An operation on a value whose source the interpreter does not track, which TLC raises
     /// as a `FingerprintException` (going past it) only when the pass built that value
-    UnknownSource,
+    Unfollowed(Unfollowed),
 }
 
 /// How a diagnostic pass with TLC's call-stack tool raises an error of kind `raised`, from
@@ -68,7 +85,10 @@ fn replayed(raised: CheckRaised, thrown: Option<Thrown>) -> Replayed {
         (CheckRaised::Sourced, _) | (_, Some(Thrown::Fingerprint)) => {
             Replayed::Known(CheckRaised::Sourced)
         }
-        (_, Some(Thrown::UnknownSource)) | (CheckRaised::Tlc, None) => Replayed::UnknownSource,
+        (_, Some(Thrown::UnknownError)) => Replayed::Unfollowed(Unfollowed::Error),
+        (_, Some(Thrown::UnknownSource)) | (CheckRaised::Tlc, None) => {
+            Replayed::Unfollowed(Unfollowed::Source)
+        }
         (CheckRaised::Tlc | CheckRaised::Undefined, Some(Thrown::Nested)) => {
             Replayed::Known(CheckRaised::Runtime)
         }
@@ -117,8 +137,8 @@ struct SecondPass {
     placed: Option<EvaluationDiagnostic>,
     /// The state the pass found failing a check
     reported: Option<(InitReported, List<Value>)>,
-    /// Whether the source of an error the pass went past is unknown
-    unknown_source: bool,
+    /// What is unknown of an error the pass went past
+    unfollowed: Option<Unfollowed>,
     /// The class the evaluation raised the error with, which a value's source may have replaced
     repeated: Option<CheckRaised>,
 }
@@ -133,7 +153,7 @@ impl SecondPass {
             stop: None,
             placed: None,
             reported: None,
-            unknown_source: false,
+            unfollowed: None,
             repeated: None,
         }
     }
@@ -145,8 +165,8 @@ impl SecondPass {
         self.repeated = Some(raised);
         match replayed(raised, m.thrown()) {
             Replayed::Known(r) => r,
-            Replayed::UnknownSource => {
-                self.unknown_source = true;
+            Replayed::Unfollowed(what) => {
+                self.unfollowed = Some(what);
                 CheckRaised::Sourced
             }
         }
@@ -183,9 +203,15 @@ impl SecondPass {
     }
 
     /// Places the error the pass stopped at, if it did, which must be the `fault` the first
-    /// pass met at `site`
-    fn place(&mut self, m: &Machine<'_>, site: InitialSite, fault: &CheckError) -> R<()> {
-        let Some(stop) = &self.stop else {
+    /// pass met at `site`. TLC reports that one, and the other only where it places it, where
+    /// the first pass `converted` a function between the two
+    fn place(
+        &mut self,
+        m: &Machine<'_>,
+        (site, fault): (InitialSite, &CheckError),
+        converted: bool,
+    ) -> R<()> {
+        let Some(stop) = &mut self.stop else {
             return Ok(());
         };
         let (replayed_site, replayed_fault) = match stop {
@@ -199,18 +225,25 @@ impl SecondPass {
             }
         };
         let repeated = fault.replayed_as(replayed_fault) || m.error_escaped();
-        if replayed_site != site || !repeated {
-            return Err(Fault::Internal(
-                "a different failure replaying initial checks".into(),
-            ));
+        match (replayed_site == site, repeated, converted) {
+            (true, true, _) | (true, false, true) => {}
+            (false, _, true) => return Err(changed_by_printing()),
+            (false, _, false) | (true, false, false) => {
+                return Err(Fault::Internal(
+                    "a different failure replaying initial checks".into(),
+                ));
+            }
         }
         // a pass that goes past the error keeps pushing onto TLC's frozen stack
         // an error of unknown source counts as TLC's only if no state follows it,
         // where TLC stops there with nothing pushed
         self.placed = Some(match self.past {
-            Some(_) if !self.unknown_source => m.diagnostic_going_on(replayed_fault),
+            Some(_) if self.unfollowed.is_none() => m.diagnostic_going_on(replayed_fault),
             Some(_) | None => m.diagnostic_at(replayed_fault),
         });
+        if !repeated {
+            *replayed_fault = fault.clone();
+        }
         Ok(())
     }
 
@@ -218,7 +251,7 @@ impl SecondPass {
     /// on a later one, which may be another. An error of unknown source is raised there too, as
     /// `--dfid` stops its second pass at any error
     fn place_later(&mut self, m: &Machine<'_>, first: &CheckError) -> R<()> {
-        self.unknown_source = false;
+        self.unfollowed = None;
         let fault = match &self.stop {
             None => return Ok(()),
             Some(
@@ -235,7 +268,9 @@ impl SecondPass {
         // `DFIDModelChecker` catches a `FingerprintException` as any other error
         let stack = match m.diagnostic_at(fault).stack {
             DiagnosticStack::Fingerprint { frames, .. } => DiagnosticStack::Nested(frames),
-            stack @ (DiagnosticStack::Nested(_) | DiagnosticStack::State { .. }) => stack,
+            stack @ (DiagnosticStack::Nested(_)
+            | DiagnosticStack::State { .. }
+            | DiagnosticStack::Unplaced) => stack,
         };
         self.placed.get_or_insert(EvaluationDiagnostic {
             fault: first.clone(),
@@ -245,27 +280,48 @@ impl SecondPass {
     }
 
     /// TLC goes past an error of unknown source, counting every initial state after it, only
-    /// when the pass built the value it applied to, so its totals are known only where Init
-    /// gives no state after it
-    fn settle_unknown_source(&mut self, failed: bool) -> R<()> {
-        if !self.unknown_source {
+    /// when the pass built the value it applied to. So where Init gives a state after it, the
+    /// error stands but neither its totals nor the stack TLC places it with are known. This is
+    /// the only place that leaves the totals of an answer out for want of a source
+    fn settle_unfollowed(&mut self, failed: bool) -> R<()> {
+        let Some(unfollowed) = self.unfollowed else {
             return Ok(());
-        }
-        if failed || self.past != Some(self.generated) {
+        };
+        if failed {
             return Err(Fault::unsupported(
                 "an error checking an initial state, on a value whose source the \
-                 interpreter does not track, where Init gives more initial states after it \
-                 and TLC counts them only when its second pass built that value",
+                 interpreter does not track, where Init fails on a later one and TLC \
+                 meets that only when its second pass built that value",
             ));
         }
-        self.past = None;
+        let last = self.past.take() == Some(self.generated);
+        match (last, unfollowed) {
+            (true, Unfollowed::Source | Unfollowed::Error) => {}
+            (false, Unfollowed::Source) => {
+                if let Some(placed) = &mut self.placed {
+                    placed.stack = DiagnosticStack::Unplaced;
+                }
+            }
+            (false, Unfollowed::Error) => {
+                return Err(Fault::unsupported(
+                    "an error checking an initial state, where TLC raises one of two and \
+                     counts the initial states after it for only one of them, and the \
+                     interpreter cannot tell which",
+                ));
+            }
+        }
         match self.stop.as_mut() {
             Some(
                 Pass2::InitError(_, raised)
                 | Pass2::AtomError { raised, .. }
                 | Pass2::InvError { raised, .. }
                 | Pass2::InitPropError { raised, .. },
-            ) => *raised = CheckRaised::Runtime,
+            ) => {
+                *raised = match last {
+                    true => CheckRaised::Runtime,
+                    false => CheckRaised::Tlc,
+                }
+            }
             Some(Pass2::Unprintable(_)) | None => {}
         }
         Ok(())
@@ -318,7 +374,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Err(f) if self.stopped_short() => return Err(f.fault),
             res => res,
         };
-        pass.settle_unknown_source(res.is_err())?;
+        pass.settle_unfollowed(res.is_err())?;
         let live = match cause {
             InitReplay::Check {
                 site,
@@ -339,9 +395,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     return Err(f.fault);
                 }
                 if converted && pass.placed.is_none() {
-                    return Err(Fault::unsupported(
-                        "printing a stored function changes the initial check on replay",
-                    ));
+                    return Err(changed_by_printing());
                 }
                 if let Some(raised) = pass.repeated {
                     E::initial_class(self, raised)?;
@@ -458,13 +512,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             site,
             stored,
             fault,
+            converted,
             ..
         } = cause
         {
             if pass.batch && *stored {
                 pass.place_later(self.m, fault)?;
             } else {
-                pass.place(self.m, *site, fault)?;
+                pass.place(self.m, (*site, fault), *converted)?;
             }
         }
         if self.prog.uses_trace {
@@ -527,7 +582,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         // an error of unknown source keeps its kind, whose totals are then unknown
                         let raised = match replayed(raised, self.m.thrown()) {
                             Replayed::Known(placed) => placed,
-                            Replayed::UnknownSource => raised,
+                            Replayed::Unfollowed(_) => raised,
                         };
                         let stop = Pass2::AtomError {
                             atom,

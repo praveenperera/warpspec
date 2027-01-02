@@ -3,6 +3,7 @@
 use std::cell::Cell;
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot};
+use warpspec_tlc_value::val::ValueSources;
 use warpspec_value::error::TlcException;
 
 use crate::diagnostic::{Maker, ValueSource};
@@ -166,6 +167,12 @@ impl<'p> FilterSite<'_, 'p> {
             },
             _ => None,
         };
+        let refused = |f: &Fault| {
+            if m.value_sources() == ValueSources::Inherited {
+                let from = || m.operand(&self.bind.set, &set, self.env, self.cx);
+                m.listing_refused(&set, from, None, f);
+            }
+        };
         let members = match union {
             Some(s) if m.fresh_unions(&self.bind.set, 32) => {
                 match Members::of_union_in(&set, s, budget, true, Some(m)) {
@@ -196,7 +203,7 @@ impl<'p> FilterSite<'_, 'p> {
                     Err(Fault::Unsupported(_)) if !reducible && !gave_up() && set.is_set() => {
                         return self.keep_lazy(m, set);
                     }
-                    r => r?,
+                    r => r.inspect_err(refused)?,
                 },
             },
         };

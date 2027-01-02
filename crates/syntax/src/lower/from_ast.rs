@@ -142,8 +142,16 @@ pub fn ast_path(root: &Ast, target: *const Ast) -> Option<Vec<AstStep>> {
 /// The source range of the subexpression at `path` inside definition `def_name` of parsed
 /// `module`, matching SANY's `OpApplNode.getLocation()` (outer parentheses and labels stripped)
 pub fn expr_range(module: &ast::Module, def_name: &str, path: &[AstStep]) -> Option<Range> {
-    let body = find_def_body(module, def_name)?;
-    walk_expr(body, path)
+    expr_at(module, def_name, path).map(|e| e.range)
+}
+
+/// How TLC names the subexpression at `path` inside definition `def_name` of the parsed `module`
+pub fn expr_text(module: &ast::Module, def_name: &str, path: &[AstStep]) -> Option<String> {
+    expr_at(module, def_name, path).map(|e| node_text(module, e))
+}
+
+fn expr_at<'a>(module: &'a ast::Module, def_name: &str, path: &[AstStep]) -> Option<&'a ast::Expr> {
+    walk_expr(find_def_body(module, def_name)?, path)
 }
 
 /// SANY's `toString` of the lowered node `target` (matched by pointer identity) inside `body`,
@@ -156,19 +164,22 @@ pub fn locate(module: &ast::Module, def_name: &str, body: &Ast, target: &Ast) ->
 }
 
 /// How TLC names the right-hand side of definition `def_name` of the parsed `module`
-/// (`SemanticNode.toString()`): numeral and decimal literals print their source image, and
-/// every other expression prints `line a, col b to line c, col d of module M` after
-/// unwrapping outer parentheses
 pub fn body_location(module: &ast::Module, def_name: &str) -> Option<String> {
-    let mut body = find_def_body(module, def_name)?;
-    while let ExprKind::Paren(inner) = &body.kind {
-        body = inner;
+    Some(node_text(module, find_def_body(module, def_name)?))
+}
+
+/// How TLC names the expression `e` of the parsed `module` (`SemanticNode.toString()`): numeral
+/// and decimal literals print their source image, and every other expression prints
+/// `line a, col b to line c, col d of module M` after unwrapping outer parentheses
+pub fn node_text(module: &ast::Module, mut e: &ast::Expr) -> String {
+    while let ExprKind::Paren(inner) = &e.kind {
+        e = inner;
     }
-    Some(match &body.kind {
+    match &e.kind {
         ExprKind::Number(n) => n.to_string(),
         ExprKind::Decimal(i, f) => format!("{i}.{f}"),
-        _ => format!("{} of module {}", body.range, module.name.name),
-    })
+        _ => format!("{} of module {}", e.range, module.name.name),
+    }
 }
 
 fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast::Expr> {
@@ -194,7 +205,7 @@ fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast:
     found
 }
 
-fn walk_op_or_expr(arg: &OpOrExpr, path: &[AstStep]) -> Option<Range> {
+fn walk_op_or_expr<'a>(arg: &'a OpOrExpr, path: &[AstStep]) -> Option<&'a ast::Expr> {
     match arg {
         OpOrExpr::Expr(e) => walk_expr(e, path),
         OpOrExpr::Lambda(l) => match path {
@@ -206,12 +217,12 @@ fn walk_op_or_expr(arg: &OpOrExpr, path: &[AstStep]) -> Option<Range> {
     }
 }
 
-fn walk_expr(mut e: &ast::Expr, path: &[AstStep]) -> Option<Range> {
+fn walk_expr<'a>(mut e: &'a ast::Expr, path: &[AstStep]) -> Option<&'a ast::Expr> {
     while let ExprKind::Paren(inner) = &e.kind {
         e = inner;
     }
     let Some((first, rest)) = path.split_first() else {
-        return Some(e.range);
+        return Some(e);
     };
     match (&e.kind, first) {
         (ExprKind::Let(_, body), AstStep::LetBody) => walk_expr(body, rest),

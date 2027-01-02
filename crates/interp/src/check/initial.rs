@@ -32,7 +32,8 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
+    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt,
+    StateAttachment, Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -290,6 +291,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 if !batch {
                     this.stats.credit(1)?;
                 }
+                let conversions = this.m.functions_converted();
                 let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
                     Err(f) => match CheckRaised::of(&f) {
@@ -301,16 +303,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // totals it closes with, counting from 0 again. A compiled claim ends where
                 // this pass does, and the same second pass places its error
                 if let Some((site, fault, raised, stored)) = checked.failure() {
-                    let mut converted = false;
                     let context = InitialContext::of(this.init_batch(), raised, || {
                         let (text, vars, tla) =
                             show_state(prog, this.m.budget(), t.iter().map(Some))?;
                         for v in t.iter() {
-                            converted |= v.convert_shown(this.m.budget())?;
+                            v.convert_shown(this.m.budget())?;
                         }
                         Ok(ShownState { text, vars, tla })
                     })?;
                     let fault = fault.clone();
+                    let converted = this.m.functions_converted() != conversions;
                     let claimed = match checked {
                         Initial::Checked(f) => f,
                         Initial::Raised(..) | Initial::Unprintable(_) | Initial::LiveError(_) => {
@@ -497,9 +499,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     }
 
     /// The error TLC raises printing initial state `t` after `fault` stopped its checks, which
-    /// ends the run
+    /// ends the run. None where its report of `fault` names no state
     pub(super) fn unprintable(&self, t: &List<Value>, fault: &Fault) -> R<Option<Fault>> {
-        if CheckRaised::of(fault).is_none() {
+        let named =
+            |raised| StateAttachment::of(self.init_batch(), raised) == StateAttachment::Named;
+        if !CheckRaised::of(fault).is_some_and(named) {
             return Ok(None);
         }
         for v in t.iter() {

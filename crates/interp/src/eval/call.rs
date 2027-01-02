@@ -287,7 +287,7 @@ impl<'p> Machine<'p> {
                             ),
                             // only tuple and record misses reach this callback; the expression
                             // frame keeps their source unknown unless we can place it above
-                            ValueSource::Unknown => {}
+                            ValueSource::Unknown | ValueSource::Undecided => {}
                         }
                         Fault::eval(reason)
                     })

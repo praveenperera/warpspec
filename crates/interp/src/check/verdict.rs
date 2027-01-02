@@ -425,6 +425,13 @@ pub enum InitTotals {
     Unknown,
 }
 
+impl InitTotals {
+    /// Why a report gives none of the counts of an error with [`InitTotals::Unknown`]
+    pub const UNKNOWN: &str = "State counts are unknown. After this error TLC counts the later \
+        initial states only if evaluating Init again built the value that failed, and warpspec \
+        cannot tell whether it did.";
+}
+
 /// What kind of error TLC raises checking an initial state, which decides its totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckRaised {

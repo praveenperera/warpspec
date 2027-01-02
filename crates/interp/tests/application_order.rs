@@ -745,8 +745,30 @@ fn domain_returns_the_non_set_bound_without_listing_it() {
         );
         assert!(r.trace.is_none());
     }
-    // TLC falls back to the syntax tree when it cannot print the graph
-    refuses(&domain_step(r"ToString([i \in 0 |-> 1])"), "");
+    // TLC falls back to the syntax tree when it cannot print the graph, which names a numeral
+    // by itself. The next state then fails comparing the text with 0
+    let r = run(
+        &domain_step(r"ToString([i \in 0 |-> 1])"),
+        AfterAssigned::Test,
+    );
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Eval,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (3, 2, 2)
+    );
+    let trace = &r.trace.expect("a trace").json["trace"];
+    assert_eq!(trace.as_array().map(Vec::len), Some(2));
+    assert_eq!(trace[1]["vars"]["x"], r"[i \in 0 |-> <expression 1>]");
 }
 
 #[test]

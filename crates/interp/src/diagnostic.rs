@@ -45,6 +45,9 @@ pub enum DiagnosticStack {
         /// The expression that constructed the receiver
         source: SpecLoc,
     },
+    /// The interpreter cannot tell whether the operation's receiver held a source, which
+    /// decides which of the stacks above TLC prints
+    Unplaced,
 }
 
 impl ValueSource {
@@ -52,9 +55,12 @@ impl ValueSource {
     pub(crate) fn own(self) -> Self {
         match self {
             Self::Viewed(_) => Self::Unsourced,
-            Self::Built(_) | Self::Unsourced | Self::Decoded | Self::Closure(_) | Self::Unknown => {
-                self
-            }
+            Self::Built(_)
+            | Self::Unsourced
+            | Self::Decoded
+            | Self::Closure(_)
+            | Self::Unknown
+            | Self::Undecided => self,
         }
     }
 
@@ -88,13 +94,17 @@ impl ValueSource {
         match (self, operand) {
             (Self::Viewed(v), _) if !v.holds => Self::Unsourced.with_operand(operand),
             (_, Self::Viewed(v)) if !v.holds => self.with_operand(Self::Unsourced),
+            (Self::Undecided, _) | (Self::Viewed(_) | Self::Unknown, Self::Undecided) => {
+                Self::Undecided
+            }
             (Self::Built(_), _)
             | (
                 Self::Unsourced | Self::Decoded | Self::Closure(_),
                 Self::Unsourced | Self::Decoded,
             )
             | (Self::Closure(_), Self::Closure(_)) => self,
-            (Self::Unsourced | Self::Decoded, Self::Closure(_)) => operand,
+            (Self::Unsourced | Self::Decoded, Self::Closure(_))
+            | (Self::Unsourced | Self::Decoded | Self::Closure(_), Self::Undecided) => operand,
             (
                 Self::Unsourced | Self::Decoded | Self::Closure(_),
                 Self::Built(_) | Self::Viewed(_) | Self::Unknown,
@@ -111,7 +121,7 @@ impl DiagnosticStack {
             DiagnosticStack::Nested(frames) => frames.extend(later),
             DiagnosticStack::Fingerprint { pushed, .. } => pushed.extend(later),
             // the exception holds no call stack to freeze
-            DiagnosticStack::State { .. } => {}
+            DiagnosticStack::State { .. } | DiagnosticStack::Unplaced => {}
         }
     }
 }
@@ -125,9 +135,11 @@ pub(crate) enum Thrown {
     /// or an operation on a value TLC holds with no source
     Nested,
     /// An operation on a value whose source the interpreter cannot tell, which TLC raises as a
-    /// `FingerprintException` only when its replay built that value, or one whose message
-    /// prints a value TLC fails to print, which raises that error in its place
+    /// `FingerprintException` only when its replay built that value. The error is TLC's
     UnknownSource,
+    /// TLC may raise another error in place of this one: it asks one of two values that fail
+    /// differently, or the message prints a value TLC may fail to print
+    UnknownError,
 }
 
 /// Why the interpreter cannot tell how TLC raises a held failure
@@ -140,6 +152,8 @@ enum Doubt {
     Closure(Handle),
     /// Its message prints a value TLC may fail to print
     Message,
+    /// TLC asks one of two values, whose errors differ
+    Asked,
 }
 
 /// What the handler of a value operation (`if (hasSource())`) sees of its receiver
@@ -150,9 +164,12 @@ enum Receiver<'a> {
     /// A closure kept lazy, which holds no source and adds nothing to what its own code raises
     Closure(Handle),
     Unknown,
+    /// One of two whose errors differ
+    Undecided,
 }
 
 /// The exception TLC has in flight, as far as the evaluation unwinding from it can tell
+#[derive(Clone)]
 struct Frozen {
     diagnostic: EvaluationDiagnostic,
     doubt: Option<Doubt>,
@@ -176,14 +193,22 @@ impl Frozen {
             }
             Receiver::Unknown => {
                 if matches!(self.diagnostic.stack, DiagnosticStack::Nested(_))
-                    && self.doubt != Some(Doubt::Message)
+                    && !matches!(self.doubt, Some(Doubt::Message | Doubt::Asked))
                 {
                     self.doubt = Some(Doubt::Receiver);
                 }
             }
+            Receiver::Undecided => {
+                if matches!(self.diagnostic.stack, DiagnosticStack::Nested(_)) {
+                    self.doubt = Some(Doubt::Asked);
+                }
+            }
             Receiver::Sourced(at) => {
                 // whatever caught it before, this receiver's handler makes the outer exception
-                if matches!(self.doubt, Some(Doubt::Receiver | Doubt::Closure(_))) {
+                if matches!(
+                    self.doubt,
+                    Some(Doubt::Receiver | Doubt::Closure(_) | Doubt::Asked)
+                ) {
                     self.doubt = None;
                 }
                 let at = at.filter(|_| !self.unwound);
@@ -243,6 +268,9 @@ pub(crate) enum ValueSource {
     Closure(Handle),
     /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
     Unknown,
+    /// The interpreter cannot tell which of two values TLC asks, whose errors differ
+    /// ([`Thrown::UnknownError`])
+    Undecided,
 }
 
 /// What decides how an error leaves a value a VIEW built, which wraps none itself
@@ -635,6 +663,11 @@ impl Machine<'_> {
         HeldFailure(self.calls.failure.take())
     }
 
+    /// The failure held, kept to hold again after an evaluation that may replace it
+    pub(crate) fn held_failure(&self) -> HeldFailure {
+        HeldFailure(self.calls.failure.borrow().clone())
+    }
+
     /// Holds `failure` again
     pub(crate) fn hold_again(&self, failure: HeldFailure) {
         self.calls.failure.replace(failure.0);
@@ -683,7 +716,7 @@ impl Machine<'_> {
                 (Fault::Sourced(why), _) => Fault::Eval(why),
                 // it left through a value of the state, whose source makes it TLC's own error
                 (fault, Some(Thrown::Fingerprint)) => fault.wrapped(),
-                (fault, Some(Thrown::UnknownSource)) => {
+                (fault, Some(Thrown::UnknownSource | Thrown::UnknownError)) => {
                     Fault::unsupported(format!(
                         "an error in a VIEW, inside an operation on a value whose source the interpreter does not track, where TLC's exit depends on it: {fault}"
                     ))
@@ -726,7 +759,12 @@ impl Machine<'_> {
             Some(ValueSource::Unsourced | ValueSource::Decoded) => {
                 DiagnosticStack::Nested(Vec::new())
             }
-            Some(ValueSource::Viewed(_) | ValueSource::Closure(_) | ValueSource::Unknown)
+            Some(
+                ValueSource::Viewed(_)
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown
+                | ValueSource::Undecided,
+            )
             | None => return false,
         };
         let Ok(fault) = CheckError::raised(fault.clone()) else {
@@ -867,13 +905,13 @@ impl Machine<'_> {
             .borrow()
             .as_ref()
             .map(|f| match (&f.diagnostic.stack, f.doubt) {
-                (_, Some(Doubt::Receiver | Doubt::Closure(_) | Doubt::Message)) => {
-                    Thrown::UnknownSource
-                }
+                (_, Some(Doubt::Receiver | Doubt::Closure(_))) => Thrown::UnknownSource,
+                (_, Some(Doubt::Message | Doubt::Asked)) => Thrown::UnknownError,
                 (DiagnosticStack::Fingerprint { .. } | DiagnosticStack::State { .. }, None) => {
                     Thrown::Fingerprint
                 }
                 (DiagnosticStack::Nested(_), None) => Thrown::Nested,
+                (DiagnosticStack::Unplaced, None) => Thrown::UnknownSource,
             })
     }
 
@@ -1127,7 +1165,8 @@ impl Machine<'_> {
                 ValueSource::Unsourced
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
-                | ValueSource::Unknown,
+                | ValueSource::Unknown
+                | ValueSource::Undecided,
                 Fault::Sourced(_),
             ) if self.value_sources() == ValueSources::Tracked => {
                 // the value itself knew it holds a source
@@ -1137,6 +1176,7 @@ impl Machine<'_> {
             (ValueSource::Unsourced | ValueSource::Decoded, _) => Receiver::Unsourced,
             (ValueSource::Closure(id), _) => Receiver::Closure(id),
             (ValueSource::Unknown, _) => Receiver::Unknown,
+            (ValueSource::Undecided, _) => Receiver::Undecided,
         };
         if !held {
             let built = match source {
@@ -1145,7 +1185,8 @@ impl Machine<'_> {
                 | ValueSource::Unsourced
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
-                | ValueSource::Unknown => None,
+                | ValueSource::Unknown
+                | ValueSource::Undecided => None,
             };
             // printing may evaluate, so it runs before the failure is held
             let (built, doubt) =

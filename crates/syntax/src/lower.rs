@@ -57,8 +57,8 @@ use crate::ast;
 use crate::diag::Diagnostic;
 
 pub use from_ast::{
-    AstStep, Selections, Step, ast_path, body_location, canonical_name, expr_range, locate,
-    selection_name, spelling,
+    AstStep, Selections, Step, ast_path, body_location, canonical_name, expr_range, expr_text,
+    locate, node_text, selection_name, spelling,
 };
 pub use instance::{
     Expanded, alpha_rename_let_instance_shadows, alpha_rename_let_instance_shadows_ast,

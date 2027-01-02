@@ -10,9 +10,9 @@ use warpspec_abi::trace_recovery::{
     InvariantSite, RecoveryFailureKind, RecoveryPhase, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_interp::{
-    CheckMessages, FinalReport, HeldWrite, InitDiagnostic, InitialContext, Lasso, PendingWrites,
-    PostconditionHeld, PostconditionOutcome, Postconditions, PrintAt, PrintLog, PropertyKind,
-    ShownState, StartupReport, Stats, Stop, Trace, TraceDump, Verdict,
+    CheckMessages, FinalReport, HeldWrite, InitDiagnostic, InitTotals, InitialContext, Lasso,
+    PendingWrites, PostconditionHeld, PostconditionOutcome, Postconditions, PrintAt, PrintLog,
+    PropertyKind, ShownState, StartupReport, Stats, Stop, Trace, TraceDump, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -172,6 +172,8 @@ pub(crate) struct Resolved<'a> {
     pub(crate) code: u8,
     pub(crate) message: String,
     pub(crate) stats: Option<Stats>,
+    /// Why TLC's totals are missing where it prints some
+    pub(super) unknown_totals: Option<&'static str>,
     pub(super) dfid: Option<super::Dfid>,
     /// The levels a depth-first search started
     pub(super) deepened: &'a [Deepening],
@@ -292,7 +294,17 @@ fn closing_stats(
     failure: Option<TraceFailure>,
     mut stats: Stats,
 ) -> Option<Stats> {
-    use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt};
+    match closing_totals(verdict, failure)? {
+        InitTotals::Unknown => return None,
+        InitTotals::Replayed(n) => stats.generated = n,
+        InitTotals::SoFar => {}
+    }
+    Some(stats)
+}
+
+/// The totals TLC closes with, none where it prints none
+fn closing_totals(verdict: &Verdict, failure: Option<TraceFailure>) -> Option<InitTotals> {
+    use warpspec_interp::{InitStep, InvariantErrorAt};
     let totals = match verdict {
         // TLC prints no closing totals for a violation on an initial state
         Verdict::Violated { .. }
@@ -355,12 +367,7 @@ fn closing_stats(
         | Verdict::TemporalError { .. }
         | Verdict::SpecError { .. } => InitTotals::SoFar,
     };
-    match totals {
-        InitTotals::Unknown => return None,
-        InitTotals::Replayed(n) => stats.generated = n,
-        InitTotals::SoFar => {}
-    }
-    Some(stats)
+    Some(totals)
 }
 
 /// Check the whole display schedule before publishing rows or committing any writes
@@ -764,6 +771,14 @@ impl Answer {
                 &r.report.messages,
             ),
         };
+        let unknown_totals = match self {
+            Answer::Finished(r) if r.simulation.is_none() => {
+                let failure = r.report.trace.as_ref().and_then(Trace::failure);
+                (closing_totals(self.verdict(), failure) == Some(InitTotals::Unknown))
+                    .then_some(InitTotals::UNKNOWN)
+            }
+            Answer::Finished(_) | Answer::Settled(_) => None,
+        };
         Ok(Resolved {
             answer: self,
             code,
@@ -771,6 +786,7 @@ impl Answer {
             message,
             disposition,
             stats,
+            unknown_totals,
             dfid: output.dfid,
             deepened: &output.deepened,
             warnings: warnings(messages),

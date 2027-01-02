@@ -333,7 +333,8 @@ impl<'p> Machine<'p> {
             | ValueSource::Unsourced
             | ValueSource::Decoded
             | ValueSource::Closure(_)
-            | ValueSource::Unknown => SetSource::None,
+            | ValueSource::Unknown
+            | ValueSource::Undecided => SetSource::None,
         }
     }
 
@@ -385,7 +386,7 @@ impl<'p> Machine<'p> {
                 || sorted_members(x).is_some()
                     && (sorted_members(y).is_some() || !matches!(y, Value::Lazy(_)))
                 || made_alike(x, y).is_some()
-                || self.value_sources() == ValueSources::Inherited && x.is_set() && y.is_set() =>
+                || self.value_sources() == ValueSources::Inherited && x.is_set() =>
             {
                 let (of_x, of_y) = (self.provenance(a, env, cx), self.provenance(b, env, cx));
                 self.equality_source((x, &of_x), (y, &of_y))
@@ -488,7 +489,7 @@ impl<'p> value::LazyEval for Machine<'p> {
             "{{{} \\in {} : <expression {}> }}",
             source.names.join(", "),
             entry.set.argument_text(self.budget())?,
-            source.body.location()
+            source.body
         )))
     }
 
@@ -725,10 +726,12 @@ impl<'p> Machine<'p> {
         if self.lazy.unobserved.replace(true) {
             return run();
         }
+        let held = self.held_failure();
         let result = {
             let _deferred = self.defer(Deferral::Verification);
             run()
         };
+        self.hold_again(held);
         self.lazy.unobserved.set(false);
         let built = self.lazy.built_unobserved.take();
         self.lazy

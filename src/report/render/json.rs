@@ -79,6 +79,7 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
             .iter()
             .chain(&resolved.warnings)
             .cloned()
+            .chain(resolved.unknown_totals.map(str::to_owned))
             .map(Value::String),
     );
     if let Some(post) = checks(a.post(), transcript.prints_in(PrintPhase::Checks)) {

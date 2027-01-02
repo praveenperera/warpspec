@@ -327,7 +327,7 @@ s = <<1>> | LET S == {s, <<5>>} T == S IN 1 \in T | 2/0
 s = <<1>> | LET S == {s, <<5>>} T == S IN T = T /\ 1 \in S | 1/0
 s = <<1>> | LET S == {s, <<5>>} T == S IN S = S /\ 1 \in T | 1/0
 s = <<1>> | LET S == {s, <<5>>} T == <<S>> IN T = T /\ 1 \in S | 1/0?
-s = <<1>> | LET S == {s, <<5>>} T == <<S>> IN 1 \in T[1] | 2/0?
+s = <<1>> | LET S == {s, <<5>>} T == <<S>> IN 1 \in T[1] | 2/0
 s = <<1>> | LET S == {s, <<5>>} IN <<S, 1 \in S>> | 2/0?
 s = <<1>> | LET Op(S) == 1 \in S IN Op({s, <<5>>}) | 2/0
 s = <<1>> | LET Op(S) == S # {} /\ 1 \in S IN Op({s, <<5>>}) | 1/0

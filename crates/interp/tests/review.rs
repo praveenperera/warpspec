@@ -2813,8 +2813,8 @@ fn an_infinite_function_or_filter_is_never_shown_as_a_placeholder() {
         let text = report.trace.expect("a trace").text;
         assert!(text.contains(shown), "{text}");
 
-        // PrintT of an infinite lazy function writes its constructor as TLC does. TLC fails to
-        // print such a filter, which must refuse rather than print `<filter>`
+        // the interpreter keeps no source range for an assumption, so it must refuse there
+        // rather than print a placeholder
         let print_tla = format!(
             "---- MODULE LazyPrint{tag} ----\nEXTENDS Naturals, TLC\nASSUME PrintT({val})\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
         );
@@ -2824,21 +2824,10 @@ fn an_infinite_function_or_filter_is_never_shown_as_a_placeholder() {
             "INIT Init\nNEXT Next\n",
             &Options::default(),
         );
-        if tag == "Fun" {
-            let report = print_res.expect("TLC prints the function");
-            assert_eq!(report.verdict, Verdict::Passed);
-            assert_eq!(
-                report.prints.values(),
-                [vec![
-                    "[n \\in Nat |-> <expression line 3, col 30 to line 3, col 30 of module LazyPrintFun>]"
-                ]]
-            );
-        } else {
-            assert!(
-                matches!(print_res, Err(Stop::Unsupported(_))),
-                "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
-            );
-        }
+        assert!(
+            matches!(print_res, Err(Stop::Unsupported(_))),
+            "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
+        );
     }
 }
 

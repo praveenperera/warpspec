@@ -220,15 +220,11 @@ impl Stream {
                 format!("Evaluating invariant {name} failed on an initial state:\n")
             }
         };
-        if let Some(InitDiagnostic::Evaluation {
-            context,
-            diagnostic,
-            ..
-        }) = diagnostic
+        if let Some(InitDiagnostic::Evaluation { context, .. }) = diagnostic
             && let InitialContext::AtState(state) = context.as_ref()
         {
             let suffix = format!("\nWhile working on the initial state:\n{}\n", state.text);
-            self.nested(2102, &prefix, raised(&diagnostic.fault), &suffix);
+            self.nested(2102, &prefix, raised(error), &suffix);
         } else if let Some(InitDiagnostic::Predicate { message, form, .. }) = diagnostic {
             let code = match form {
                 NonBooleanInit::Uncoded => 1000,
@@ -420,6 +416,7 @@ impl Stream {
                     pushed,
                 } => self.frames(frames.iter().chain(source).chain(pushed)),
                 DiagnosticStack::State { source } => self.frames(std::iter::once(source)),
+                DiagnosticStack::Unplaced => self.unplaced(),
             },
             Stack::Frames(frames) => self.frames(frames.iter()),
         }
@@ -443,6 +440,7 @@ impl Stream {
             // `FingerprintException.getTrace` with no call stack numbers its one entry itself
             DiagnosticStack::State { source } => format!("0) {}", source.location()),
             DiagnosticStack::Nested(frames) => return self.frames(frames.iter()),
+            DiagnosticStack::Unplaced => return self.unplaced(),
         };
         self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{at}\n\nReason:\n{fault}"));
     }
@@ -689,6 +687,9 @@ impl Render for Tlc<'_> {
         }
         for item in live.rest(finished.transcript) {
             self.item(item, resolved.rows);
+        }
+        if let Some(why) = resolved.unknown_totals {
+            self.stream().emit(1000, 3, why);
         }
         self.finish(resolved.code)
     }

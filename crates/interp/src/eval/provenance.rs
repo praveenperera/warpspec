@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, PathEl};
-use warpspec_tlc_value::{order, val::ValueSources};
+use warpspec_tlc_value::{order, tlc_enumerable, val::ValueSources};
 
 use crate::diagnostic::{BuildSite, Order, ValueSource, Viewed, is_scalar};
 use crate::error::{Fault, R};
@@ -88,7 +88,10 @@ fn holds_nothing(source: ValueSource) -> bool {
     match source {
         ValueSource::Unsourced | ValueSource::Decoded => true,
         ValueSource::Viewed(v) => !v.holds,
-        ValueSource::Built(_) | ValueSource::Closure(_) | ValueSource::Unknown => false,
+        ValueSource::Built(_)
+        | ValueSource::Closure(_)
+        | ValueSource::Unknown
+        | ValueSource::Undecided => false,
     }
 }
 
@@ -163,7 +166,8 @@ impl Provenance {
             | ValueSource::Unsourced
             | ValueSource::Decoded
             | ValueSource::Closure(_)
-            | ValueSource::Unknown => Order::Sorted,
+            | ValueSource::Unknown
+            | ValueSource::Undecided => Order::Sorted,
         }
     }
 
@@ -288,7 +292,12 @@ impl Provenance {
                 Self::unsourced(Parts::Listed(held.into_iter().map(part).collect()))
             }),
         };
-        taken.map_or(Self::UNKNOWN, Self::kept)
+        let taken = taken.unwrap_or(Self::UNKNOWN);
+        match self.order() {
+            // nothing has used the value since the expression built it, nor any part of it
+            Order::Written => taken,
+            Order::Sorted | Order::Either => taken.kept(),
+        }
     }
 
     /// The operand at `at` of the operation that makes this set of functions, records, tuples
@@ -311,6 +320,23 @@ impl Provenance {
         match is_scalar(x) {
             true => Self::UNSOURCED,
             false => self.part(x, budget),
+        }
+    }
+
+    /// The member `x` a name is bound to as this set is walked. TLC sorts the set first, which
+    /// sorts each of the sets in it where there are two to compare
+    pub(super) fn walked(&self, x: &Value, budget: value::Budget<'_>) -> Self {
+        let member = self.member(x, budget);
+        match &self.parts {
+            Parts::Listed(parts) if parts.len() > 1 => member.after(SetUse::Sorted),
+            Parts::Listed(_)
+            | Parts::Every(_)
+            | Parts::Alike(_)
+            | Parts::Function { .. }
+            | Parts::Entries(_)
+            | Parts::Functions { .. }
+            | Parts::Products(_)
+            | Parts::Subsets(_) => member.kept(),
         }
     }
 
@@ -742,7 +768,14 @@ impl<'p> Machine<'p> {
                 // the first of two entries with one key is the one a reader finds
                 Provenance::unsourced(Parts::Entries(first.into_iter().chain(rest).collect()))
             }
-            (BuiltinId::Domain, [f]) => set(of(f).keys(), Order::Either),
+            // a function TLC built gives a sorted set, one it has not the set it was written on
+            (BuiltinId::Domain, [f]) => {
+                let order = match self.repeats(f, env, cx) {
+                    Some(Value::LazyFun(_)) | None => Order::Either,
+                    Some(_) => Order::Sorted,
+                };
+                set(of(f).keys(), order)
+            }
             (BuiltinId::Union, [s, t]) => {
                 if [s, t].into_iter().all(|x| of(x).members_hold_none()) {
                     let parts = Parts::Every(ValueSource::Unsourced);
@@ -899,7 +932,11 @@ impl<'p> Machine<'p> {
             _ if builds_with_source(e) => Parts::Every(ValueSource::Unknown),
             _ => return None,
         };
-        Some(self.built_with(e, parts, Order::Either))
+        let order = match &e.kind {
+            ExprKind::Tuple(_) | ExprKind::Record(_) => Order::Written,
+            _ => Order::Either,
+        };
+        Some(self.built_with(e, parts, order))
     }
 
     /// What `e` gives for every binding of the names around it, `name` telling what those hold.
@@ -1167,7 +1204,8 @@ impl<'p> Machine<'p> {
             ValueSource::Built(_)
             | ValueSource::Decoded
             | ValueSource::Closure(_)
-            | ValueSource::Unknown => None,
+            | ValueSource::Unknown
+            | ValueSource::Undecided => None,
         };
         let Some(mut v) = self.repeats(f, env, cx) else {
             return unfollowed;
@@ -1409,7 +1447,7 @@ impl<'p> Machine<'p> {
         (b, x): (&Bind, &Value),
         set: Option<&Provenance>,
     ) -> Vec<Binding<'p>> {
-        let member = set.map(|set| self.unobserved(|| set.member(x, self.budget())));
+        let member = set.map(|set| self.unobserved(|| set.walked(x, self.budget())));
         self.placed_at(slots, b, member.as_ref())
     }
 
@@ -1452,7 +1490,7 @@ impl<'p> Machine<'p> {
 
     /// The key TLC builds of the members `keys`, one of each set `from` tells of
     pub(super) fn listed_key(&self, keys: &[Value], from: &[Provenance]) -> Key {
-        let member = |(k, set): (&Value, &Provenance)| set.member(k, self.budget());
+        let member = |(k, set): (&Value, &Provenance)| set.walked(k, self.budget());
         let built = (!from.is_empty()).then(|| {
             self.unobserved(|| match (keys, from) {
                 ([k], [set]) => member((k, set)),
@@ -1550,6 +1588,9 @@ impl<'p> Machine<'p> {
             if !self.in_diagnostic() {
                 return ValueSource::Unknown;
             }
+            if self.value_sources() == ValueSources::Inherited && !tlc_enumerable(v) {
+                return ValueSource::Unsourced;
+            }
             let Ok(at) = self.origin(set, env, cx) else {
                 return ValueSource::Unknown;
             };
@@ -1617,6 +1658,11 @@ impl<'p> Machine<'p> {
     ) {
         if !self.in_diagnostic() {
             return;
+        }
+        if self.value_sources() == ValueSources::Inherited
+            && !operands.into_iter().all(tlc_enumerable)
+        {
+            return self.raised_on(ValueSource::Unsourced, &[], fault);
         }
         let ([a, b], [of_a, of_b]) = (operands, from());
         let (kept, added) = match value::is_reducible(a) {
@@ -1761,9 +1807,10 @@ impl<'p> Machine<'p> {
             let inner = match order {
                 Order::Sorted => halved(),
                 Order::Written => in_turn(),
+                // the two raise different errors, as in `1 \in S` for `S == {<<1>>, <<5>>}`
                 Order::Either => match halved() {
-                    source if source == in_turn() => source,
-                    _ => ValueSource::Unknown,
+                    source if source == in_turn() && source != ValueSource::Unknown => source,
+                    _ => ValueSource::Undecided,
                 },
             };
             leaves_part(Some(inner), own)
@@ -2018,8 +2065,8 @@ impl<'p> Machine<'p> {
                     (Some(xs), Some(ys)) => {
                         (xs.iter().zip(ys.iter()).find(refuses)).map(of_members)
                     }
-                    // `x` refuses a value that is no set itself
-                    _ if !y.is_set() => None,
+                    // `x` refuses a value that is no set itself, printing itself first
+                    _ if !y.is_set() => self.part_unlisted(x, built),
                     _ => match made_alike(x, y) {
                         Some((made, pairs)) => {
                             let refused: Vec<_> = (pairs.iter())
@@ -2119,7 +2166,7 @@ impl<'p> Machine<'p> {
         }
         match from.source {
             ValueSource::Built(site) => return Printing::Raises(Some(site)),
-            ValueSource::Unknown => return Printing::Unknown,
+            ValueSource::Unknown | ValueSource::Undecided => return Printing::Unknown,
             ValueSource::Viewed(_)
             | ValueSource::Unsourced
             | ValueSource::Decoded
@@ -2128,7 +2175,12 @@ impl<'p> Machine<'p> {
         match self.sort_source(v, from) {
             Some(ValueSource::Built(site)) => return Printing::Raises(Some(site)),
             Some(ValueSource::Unsourced | ValueSource::Decoded) => return Printing::Raises(None),
-            Some(ValueSource::Viewed(_) | ValueSource::Closure(_) | ValueSource::Unknown)
+            Some(
+                ValueSource::Viewed(_)
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown
+                | ValueSource::Undecided,
+            )
             | None => {}
         }
         match v {
@@ -2250,6 +2302,7 @@ impl<'p> Machine<'p> {
                     });
                     match refused {
                         Some(part) => Some(part),
+                        None if unites_no_set(l) => return Some(of(own.own())),
                         None => return Some(of(own)),
                     }
                 }
@@ -2359,6 +2412,10 @@ impl<'p> Machine<'p> {
                 ValueSource::Unknown => built.source,
                 known => known,
             };
+            let source = match held.is_fcn() {
+                true => source,
+                false => source.own(),
+            };
             self.raised_on(source, formatted, fault);
         }
     }
@@ -2407,6 +2464,16 @@ fn operands(set: &Lazy) -> Vec<(Operand, &Value)> {
     }
 }
 
+/// Whether `set` is the union TLC makes without listing its operands, one of which it cannot
+/// list. Listing the union then fails in the union itself
+fn unites_no_set(set: &Lazy) -> bool {
+    match set {
+        Lazy::Cup(a, b, _) => !tlc_enumerable(a) || !tlc_enumerable(b),
+        Lazy::Union(sets) => !tlc_enumerable(sets),
+        _ => false,
+    }
+}
+
 /// The operands of `x` and `y`, each with its like, where TLC compares those in place of what
 /// the two sets list
 pub(super) fn made_alike<'a>(
@@ -2436,7 +2503,9 @@ pub(super) fn made_alike<'a>(
 fn first_refused(set: &Lazy, refused: &[ValueSource]) -> Option<ValueSource> {
     let (first, rest) = refused.split_first()?;
     match set {
-        Lazy::RecSet(_) if rest.iter().any(|source| source != first) => Some(ValueSource::Unknown),
+        Lazy::RecSet(_) if rest.iter().any(|source| source != first) => {
+            Some(ValueSource::Undecided)
+        }
         _ => Some(*first),
     }
 }
@@ -2502,6 +2571,7 @@ fn leaves_part(inner: Option<ValueSource>, own: ValueSource) -> ValueSource {
         (Some(inner), ValueSource::Viewed(_)) => inner,
         (None, ValueSource::Viewed(_)) => ValueSource::Unsourced,
         (Some(ValueSource::Built(at)), _) | (_, ValueSource::Built(at)) => ValueSource::Built(at),
+        (Some(ValueSource::Undecided), _) | (_, ValueSource::Undecided) => ValueSource::Undecided,
         (Some(inner), own) if inner == own => own,
         (Some(ValueSource::Unsourced | ValueSource::Decoded) | None, own) => own,
         (Some(inner), ValueSource::Unsourced | ValueSource::Decoded) => inner,

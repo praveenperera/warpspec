@@ -61,8 +61,6 @@ enum Expected {
     /// `2/1`: the invariant fails to evaluate, after TLC counts these generated and distinct
     /// states
     Fails(u64, u64),
-    /// As `Fails`, marked `?`: the interpreter cannot tell which value TLC asks
-    Refused,
 }
 
 impl Expected {
@@ -70,7 +68,6 @@ impl Expected {
         match cell {
             "ok" => Self::Passes,
             "no" => Self::Violated,
-            _ if cell.ends_with('?') => Self::Refused,
             _ => {
                 let (generated, distinct) = cell.split_once('/').expect("two counts");
                 let count = |n: &str| n.parse().expect("a count");
@@ -80,15 +77,7 @@ impl Expected {
     }
 
     fn of(answer: &Result<Report, Stop>) -> Result<Self, String> {
-        let report = match answer {
-            Ok(report) => report,
-            Err(Stop::Unsupported(why))
-                if why.contains("source the interpreter does not track") =>
-            {
-                return Ok(Self::Refused);
-            }
-            Err(other) => return Err(format!("{other:?}")),
-        };
+        let report = answer.as_ref().map_err(|stop| format!("{stop:?}"))?;
         let totals = match &report.verdict {
             Verdict::Passed => return Ok(Self::Passes),
             Verdict::Violated { invariant } if invariant == "Inv" => return Ok(Self::Violated),
@@ -233,6 +222,9 @@ enum Settled {
     Passes(u64, u64),
     /// `2/0`: an initial state raises an error, after these generated and distinct states
     Stops(u64, u64),
+    /// As `Stops`, marked `?`: the interpreter cannot tell which of two values TLC asks, whose
+    /// errors differ, and refuses
+    Undecided,
     /// `255`: TLC cannot print the state that raised one, and gives no counts
     Unprintable,
 }
@@ -247,6 +239,9 @@ impl Settled {
         if cell == "255" {
             return Self::Unprintable;
         }
+        if cell.ends_with('?') {
+            return Self::Undecided;
+        }
         match cell.strip_prefix("ok ") {
             Some(cell) => {
                 let (generated, distinct) = counts(cell);
@@ -260,7 +255,13 @@ impl Settled {
     }
 
     fn of(answer: &Result<Report, Stop>) -> Result<Self, String> {
-        let report = answer.as_ref().map_err(|stop| format!("{stop:?}"))?;
+        let report = match answer {
+            Ok(report) => report,
+            Err(Stop::Unsupported(why)) if why.contains("TLC raises one of two") => {
+                return Ok(Self::Undecided);
+            }
+            Err(stop) => return Err(format!("{stop:?}")),
+        };
         let (generated, distinct) = (report.stats.generated, report.stats.distinct);
         match &report.verdict {
             Verdict::Passed => Ok(Self::Passes(generated, distinct)),

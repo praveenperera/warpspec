@@ -48,6 +48,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `--continue` past a violation builds the same stored functions TLC builds as it prints the trace, so later actions take the same steps.
 - An invariant that fails to evaluate on an initial state reports TLC's exit code and counts, whether the value it failed on was built by `Init`, taken from a constant or nested in another value. Some comparisons of functions holding tuples missed the later initial states TLC counts.
 - An initial state TLC cannot fingerprint, such as one holding a recursive function with a failing entry or a function over `Nat`, reports TLC's exit code and counts. A `VIEW` no longer hides an error TLC raises sorting a variable it leaves out, such as `[R EXCEPT ![1] = {1, "a"}]`.
+- An error a `VIEW` raises on an initial state reports TLC's exit code and counts. Where TLC's count depends on something the interpreter cannot follow, the report gives the error without counts.
+- A trace or `PrintT` of a function TLC cannot list, such as `[n \in Nat |-> n]`, writes the function's source location as TLC does, and a numeral body as the numeral.
 
 ### Checks and TLC parity
 

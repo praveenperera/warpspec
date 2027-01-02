@@ -795,7 +795,7 @@ impl<'p> Machine<'p> {
         Ok(Some(format!(
             "[{} |-> <expression {}>]",
             bounds.join(", "),
-            source.body.location()
+            source.body
         )))
     }
 

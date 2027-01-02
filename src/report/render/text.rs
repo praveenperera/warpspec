@@ -34,6 +34,9 @@ impl Render for Text<'_> {
                 self.brief(finished, item);
             }
         }
+        if let Some(why) = resolved.unknown_totals {
+            println!("{why}");
+        }
         finished.diagnostics.text();
         ExitCode::from(resolved.code)
     }
