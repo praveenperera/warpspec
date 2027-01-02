@@ -396,6 +396,7 @@ impl<'a> Spec<'a> {
             | Mode::WitnessPrime
             | Mode::Atom
             | Mode::Edge
+            | Mode::InitPrime
             | Mode::Post => {
                 return unsupported("action outside a state walk");
             }
@@ -732,6 +733,7 @@ impl<'a> Spec<'a> {
             | Mode::WitnessPrime
             | Mode::Atom
             | Mode::Edge
+            | Mode::InitPrime
             | Mode::Post => return Ok(None),
         };
         match scan_target(self.input, lhs, assignment, env) {
@@ -980,6 +982,7 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
+            Stream::Fails(failing) => Ok(failing.action()),
             Stream::Dynamic(set) => {
                 let (bound, x) = self.bound(Domain::Set(set));
                 let body = self.looped(|s| s.region(|s| s.assign(v, x, binding, k, st)))?;
@@ -1412,6 +1415,7 @@ impl<'a> Spec<'a> {
                 | Mode::WitnessPrime
                 | Mode::Atom
                 | Mode::Edge
+                | Mode::InitPrime
                 | Mode::Post => self.site(
                     FaultCause::EvalError,
                     format!(
@@ -1457,6 +1461,7 @@ impl<'a> Spec<'a> {
             | Mode::WitnessPrime
             | Mode::Atom
             | Mode::Edge
+            | Mode::InitPrime
             | Mode::Post => {
                 cs.extend(
                     checks

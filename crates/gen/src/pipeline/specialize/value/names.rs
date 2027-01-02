@@ -107,6 +107,7 @@ impl EnabledState {
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
             Mode::Next | Mode::Witness => Self::ActionSource,
             Mode::Init
+            | Mode::InitPrime
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
@@ -326,6 +327,7 @@ impl<'a> Spec<'a> {
                 .observe()
                 .clone()),
             Mode::Post => Ok(self.read_post(v)),
+            Mode::InitPrime => self.names_nothing(v, e),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
             }
@@ -349,23 +351,27 @@ impl<'a> Spec<'a> {
     pub(super) fn read_primed(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
-            // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
-            Mode::Candidate => self.fail(
-                FaultCause::UndefinedIdent,
-                format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    self.input.program.var_name(v)
-                ),
-                Some(e.id()),
-            ),
+            Mode::Init | Mode::Candidate => self.names_nothing(v, e),
             Mode::Edge => Ok(self.read_post(v)),
-            Mode::Primed | Mode::WitnessPrime | Mode::Post => {
+            Mode::Primed | Mode::WitnessPrime | Mode::InitPrime | Mode::Post => {
                 unsupported("a doubly primed variable")
             }
-            Mode::Init | Mode::State | Mode::View | Mode::Atom => {
+            Mode::State | Mode::View | Mode::Atom => {
                 unsupported("a primed variable outside an action")
             }
         }
+    }
+
+    /// TLC's error for a variable no state gives a value, as `x'` is where TLC evaluates Init or
+    /// a CONSTRAINT with no next state
+    fn names_nothing(&mut self, v: VarId, e: &Expr) -> R<CoreVal> {
+        let name = match v.index().checked_sub(self.vars()) {
+            None => self.input.program.var_name(v),
+            Some(apart) => &self.input.program.fresh[apart],
+        };
+        let why =
+            format!("In evaluation, the identifier {name} is either undefined or not an operator");
+        self.fail(FaultCause::UndefinedIdent, why, Some(e.id()))
     }
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
@@ -388,14 +394,7 @@ impl<'a> Spec<'a> {
                 warpspec_sema::messages::subscript_unassigned(name),
                 Some(e.id()),
             ),
-            Some(None) | None => self.fail(
-                FaultCause::UndefinedIdent,
-                format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    name
-                ),
-                Some(e.id()),
-            ),
+            Some(None) | None => self.names_nothing(v, e),
         }
     }
 

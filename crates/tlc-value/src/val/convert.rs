@@ -346,16 +346,16 @@ pub(super) fn materialize_inner(set: &LazySet, budget: Budget<'_>, check_bound: 
                 "listing the non-enumerable or very large set {s}"
             )));
         }
-        if contains_failed_filter(a) || contains_failed_filter(b) {
-            return Err(Fault::maybe_eval(format!(
-                "listing {a} \\cap {b}, which contains a lazy filtered set whose predicate fails"
-            )));
-        }
         let (small, other) = if tlc_enumerable(a) || !tlc_enumerable(b) {
             (a, b)
         } else {
             (b, a)
         };
+        if contains_failed_filter(small) {
+            return Err(Fault::maybe_eval(format!(
+                "listing {a} \\cap {b}, which walks a lazy filtered set whose predicate fails"
+            )));
+        }
         // SetCapValue.toSetEnum walks one side's elements(), repeats included
         let ms = walk(small, budget)?;
         let mut out = Vec::new();

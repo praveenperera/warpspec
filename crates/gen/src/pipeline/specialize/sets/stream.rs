@@ -5,6 +5,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_value::canon::CanonValue;
 
 use super::super::env::{Bound, Callable, Env, lookup};
+use super::super::outcome::Failing;
 use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
 use super::{SetVal, member_frames};
@@ -26,6 +27,23 @@ pub(in crate::pipeline::specialize) enum Stream {
     Dynamic(CoreVal),
     /// A lazy union enumerates its two streams without deduplicating their overlap
     Concat(Box<[Stream; 2]>),
+    /// The error TLC raises in place of the next member, after it assigned those before
+    Fails(Failing),
+}
+
+impl Stream {
+    /// The members known at compile time, and the error that ends their walk
+    fn known(self) -> Option<(Vec<CanonValue>, Option<Failing>)> {
+        match self {
+            Self::Static(ms) => Some((ms, None)),
+            Self::Fails(f) => Some((Vec::new(), Some(f))),
+            Self::Concat(parts) => match *parts {
+                [Self::Static(ms), Self::Fails(f)] => Some((ms, Some(f))),
+                _ => None,
+            },
+            Self::Dynamic(_) => None,
+        }
+    }
 }
 
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
@@ -120,17 +138,20 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
             && let [a, b] = args.as_slice()
         {
-            if !self.narrows_lazily(st, e, a, class, env)? {
-                return self.whole_stream(e, env, st);
-            }
-            let base = self.stream(a, env, st)?;
-            let s = self.set_val(b, env, st)?;
-            let keep = if *op == BuiltinId::SetMinus {
-                Keep::Out(s)
-            } else {
-                Keep::In(s)
+            let walk = |s: &mut Self| {
+                let base = s.stream(a, env, st)?;
+                let other = s.set_val(b, env, st)?;
+                let keep = if *op == BuiltinId::SetMinus {
+                    Keep::Out(other)
+                } else {
+                    Keep::In(other)
+                };
+                s.kept_stream(base, &keep, st, id)
             };
-            return self.kept_stream(base, &keep, st, id);
+            if self.narrows_lazily(st, e, a, class, env)? {
+                return walk(self);
+            }
+            return self.whole_or_walked(e, class, env, st, walk);
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
             if st.mode == super::super::Mode::Init
@@ -139,17 +160,22 @@ impl<'a> Spec<'a> {
             {
                 return Ok(Stream::Static(rows));
             }
-            if !self.narrows_lazily(st, e, &b.set, class, env)? {
-                return self.whole_stream(e, env, st);
+            let walk = |s: &mut Self| {
+                let base = s.stream(&b.set, env, st)?;
+                if !matches!(&base, Stream::Static(xs) if xs.is_empty())
+                    && s.facts.effects.at(p.id()).any()
+                {
+                    return unsupported(
+                        "a filter with effects TLC runs as it enumerates a lazy set",
+                    );
+                }
+                s.binds_tuples(st, std::slice::from_ref(b), env)?;
+                s.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id)
+            };
+            if self.narrows_lazily(st, e, &b.set, class, env)? {
+                return walk(self);
             }
-            let base = self.stream(&b.set, env, st)?;
-            if !matches!(&base, Stream::Static(xs) if xs.is_empty())
-                && self.facts.effects.at(p.id()).any()
-            {
-                return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
-            }
-            self.binds_tuples(st, std::slice::from_ref(b), env)?;
-            return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
+            return self.whole_or_walked(e, class, env, st, walk);
         }
         self.whole_stream(e, env, st)
     }
@@ -334,9 +360,32 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The members of `base` that `keep` admits, in `base`'s order, repeats included. Each
-    /// test runs as TLC runs it while it enumerates the lazy set, so only a test this pass
-    /// decides with no statement left to run is admitted
+    /// The members of the `\cap`, `\` or filter `e` computed whole. A test may fail where
+    /// TLC holds `e` unbuilt: `walk` then tells the members TLC assigns before it meets that test
+    fn whole_or_walked(
+        &mut self,
+        e: &'a Expr,
+        class: SetClass,
+        env: &Env<'a>,
+        st: &St<'a>,
+        walk: impl FnOnce(&mut Self) -> R<Stream>,
+    ) -> R<Stream> {
+        if class.reduces() != Some(false) || self.facts.effects.at(e.id()).any() {
+            return self.whole_stream(e, env, st);
+        }
+        match self.attempt(|s| s.whole_stream(e, env, st)) {
+            Err(Halt::Fails(_) | Halt::Decline(_)) => {}
+            r @ (Ok(_) | Err(Halt::Halted(_))) => return r,
+        }
+        match self.attempt(walk) {
+            Err(Halt::Fails(_) | Halt::Decline(_)) => self.whole_stream(e, env, st),
+            r @ (Ok(_) | Err(Halt::Halted(_))) => r,
+        }
+    }
+
+    /// The members of `base` that `keep` admits, in `base`'s order, repeats included, up to the
+    /// first whose test fails. Each test runs as TLC runs it while it enumerates the lazy set, so
+    /// only a test this pass decides with no statement left to run is admitted
     fn kept_stream(
         &mut self,
         base: Stream,
@@ -344,7 +393,7 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Stream> {
-        let Stream::Static(ms) = base else {
+        let Some((ms, mut fails)) = base.known() else {
             return unsupported("a lazy set narrowed as it enumerates members known at run time");
         };
         let mut out = Vec::with_capacity(ms.len());
@@ -366,13 +415,18 @@ impl<'a> Spec<'a> {
                         );
                     }
                 },
-                Err(Halt::Fails(_)) => {
-                    return unsupported("a lazy set whose member test fails as it enumerates");
+                Err(Halt::Fails(f)) => {
+                    fails = Some(Failing { stmts, fails: f });
+                    break;
                 }
                 Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
             }
         }
-        Ok(Stream::Static(out))
+        let kept = Stream::Static(out);
+        Ok(match fails {
+            Some(f) => Stream::Concat(Box::new([kept, Stream::Fails(f)])),
+            None => kept,
+        })
     }
 
     fn keeps(
@@ -392,9 +446,7 @@ impl<'a> Spec<'a> {
             Keep::Pred(b, p, env) => {
                 let benv =
                     self.bind_context(std::slice::from_ref(*b), std::slice::from_ref(m), env, id)?;
-                self.raising(self.raising.caught(), |s| {
-                    s.truth(p, &benv, st, "a set filter's predicate")
-                })
+                self.truth(p, &benv, st, "a set filter's predicate")
             }
         }
     }

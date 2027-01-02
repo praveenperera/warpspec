@@ -36,6 +36,7 @@ impl MemberTests {
         match mode {
             Mode::Init if members > MAX_UNROLL => Self::Decided,
             Mode::Init
+            | Mode::InitPrime
             | Mode::Next
             | Mode::Witness
             | Mode::WitnessPrime

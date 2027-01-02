@@ -159,6 +159,8 @@ enum OperandOrder {
 pub(crate) enum Mode {
     /// Init: an unprimed variable is the one being assigned
     Init,
+    /// `e'` inside Init, which TLC evaluates with no next state: a variable names nothing
+    InitPrime,
     /// Next: an unprimed variable is the current state's, a primed one the successor's
     Next,
     /// A search for an ENABLED or fairness witness, with its own primed slots
@@ -227,11 +229,12 @@ impl<'a> St<'a> {
             Mode::Next | Mode::Step => Mode::Primed,
             Mode::Witness => Mode::WitnessPrime,
             Mode::Edge => Mode::Post,
-            Mode::Primed | Mode::WitnessPrime | Mode::Post => {
+            Mode::Init => Mode::InitPrime,
+            Mode::Primed | Mode::WitnessPrime | Mode::InitPrime | Mode::Post => {
                 return unsupported("a doubly primed expression");
             }
             Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
-            Mode::Init | Mode::State | Mode::View | Mode::Atom => {
+            Mode::State | Mode::View | Mode::Atom => {
                 return unsupported("a primed expression outside an action");
             }
         };
@@ -485,6 +488,7 @@ impl<'a> Spec<'a> {
                     || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
             }
             Mode::Init
+            | Mode::InitPrime
             | Mode::WitnessPrime
             | Mode::View
             | Mode::Candidate

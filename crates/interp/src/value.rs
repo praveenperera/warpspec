@@ -7,11 +7,12 @@ pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
     LazySet, Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
-    any_lazy_filter, check_diagnostic, cmp, definitely_non_enumerable, eq, failed_filter_error,
-    filter_failure, fingerprinted, fun_sorted, holds_unsorted, is_empty_reducible, is_reducible,
-    is_unlisted, is_user_value, lazy_len, member, model_type, same, shares, still_holds,
-    strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints, tlc_size, to_set_enum,
-    union_walk_refused, unprintable, unsorted_enum, unsorted_error, walkable,
+    any_lazy_filter, check_diagnostic, cmp, contains_failed_filter, definitely_non_enumerable, eq,
+    failed_filter_error, filter_failure, fingerprinted, fun_sorted, holds_unsorted,
+    is_empty_reducible, is_reducible, is_unlisted, is_user_value, lazy_len, member, model_type,
+    same, shares, still_holds, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints,
+    tlc_size, to_set_enum, union_walk_refused, unprintable, unsorted_enum, unsorted_error,
+    walkable,
 };
 pub use warpspec_value::LIST_LIMIT;
 
@@ -387,9 +388,9 @@ impl FilterPrefix {
             .clone()
             .force(&self.site)
             .expect_err("a filter prefix ends at its deferred fault");
-        Err(match self.failure.filter() {
-            Some(_) => self.failure.raise(budget),
-            None => deferred,
+        Err(match self.failure.met_again_by_use() {
+            true => self.failure.raise(budget),
+            false => deferred,
         })
     }
 }

@@ -249,9 +249,10 @@ impl<'p> FilterSite<'_, 'p> {
                 Some(err) => {
                     // TLC's call stack holds the predicate's frames under those of the
                     // operation that lists the filter, which only running it there gives
+                    let filter = self.keep(m, set.clone())?;
                     let failure = match m.in_diagnostic() {
-                        true => FilterFailure::met_again(err, self.keep(m, set.clone())?),
-                        false => FilterFailure::new(err),
+                        true => FilterFailure::met_again(err, filter),
+                        false => FilterFailure::of(err, filter),
                     };
                     return Ok(Value::Lazy(LazySet::new(Lazy::FailedFilter(
                         set,

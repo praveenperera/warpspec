@@ -18,7 +18,7 @@ use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::eval::provenance::{ChainTooLong, Provenance, Shown};
 use crate::eval::state_memo::StateMemo;
-use crate::value::{self, Lazy, LazySet, Value};
+use crate::value::{self, Lazy, LazyFilterId, LazySet, Value};
 
 /// A set enumeration a membership test reads as TLC holds it
 enum Written<'p, 'e> {
@@ -62,6 +62,16 @@ enum Keep<'e, 'p> {
     Global(&'e RefCell<Fold<Value>>),
     /// A LET definition's kept value, which TLC keeps unsorted
     Let(&'e Memo<'p>),
+}
+
+/// The filter that tests a member of `set` itself, whether or not a walk of it failed before
+fn told_by_filter(set: &Value) -> Option<LazyFilterId> {
+    let Value::Lazy(l) = set else { return None };
+    match &**l {
+        Lazy::Filter(id) => Some(*id),
+        Lazy::FailedFilter(_, _, failure) => failure.filter(),
+        _ => None,
+    }
 }
 
 impl<'p> Machine<'p> {
@@ -402,9 +412,7 @@ impl<'p> Machine<'p> {
         set: &Value,
         sides: &dyn Fn() -> [Provenance; 2],
     ) -> R<bool> {
-        if let Value::Lazy(l) = set
-            && let Lazy::Filter(id) = **l
-        {
+        if let Some(id) = told_by_filter(set) {
             let built = (self.in_diagnostic()).then(|| sides()[0].clone());
             return self.filter_test(id, x, built.as_ref());
         }
@@ -440,9 +448,7 @@ impl<'p> Machine<'p> {
         source: ValueSource,
         sides: &dyn Fn() -> [Provenance; 2],
     ) -> R<bool> {
-        if let Value::Lazy(l) = set
-            && let Lazy::Filter(id) = **l
-        {
+        if let Some(id) = told_by_filter(set) {
             let built = (self.in_diagnostic()).then(|| {
                 let [of_x, _] = sides();
                 of_x

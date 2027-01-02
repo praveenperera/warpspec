@@ -8,7 +8,7 @@ use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::effects::Deferral;
-use crate::eval::elements::Elements;
+use crate::eval::elements::{Elements, tests_as_it_walks};
 use crate::eval::env::{Env, bind_slots, enumeration_slots, push};
 use crate::eval::provenance::{Provenance, Shown};
 use crate::eval::state_memo::{MemoKey, StateMemo};
@@ -628,7 +628,7 @@ impl<'p> Machine<'p> {
     ) -> R<AssignmentWalk<'p>> {
         self.walk_shared(set)?;
         let fresh_unions = self.fresh_unions(expr, 32);
-        let walk = if value::any_lazy_filter(set, &mut |_| true) {
+        let walk = if tests_as_it_walks(set) {
             Elements::open(self, set, fresh_unions).map(AssignmentWalk::OnDemand)
         } else {
             Members::walk_in(set, self.budget(), fresh_unions, Some(self))

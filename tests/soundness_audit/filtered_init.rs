@@ -182,7 +182,6 @@ fn a_filtered_record_set_init_fails_on_the_first_state_tlc_lists() {
 #[test]
 fn a_filter_predicate_error_on_a_later_member_stops_where_tlc_stops() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let why = Decline::MemberOrder;
     for (cfg, check_inv) in [
         (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
@@ -202,9 +201,7 @@ fn a_filter_predicate_error_on_a_later_member_stops_where_tlc_stops() {
                 &[],
             );
             let at = format!("{backend} {cfg:?}");
-            if forces_compiled(backend) {
-                assert_declined(&at, code, &v, why);
-            } else if check_inv {
+            if check_inv {
                 // TLC checks Inv before the filter visits the member that raises the error.
                 assert_eq!(code, Some(12), "{at}: {v}");
                 assert_eq!(v["violation"], json!({"property": "Inv"}), "{at}: {v}");

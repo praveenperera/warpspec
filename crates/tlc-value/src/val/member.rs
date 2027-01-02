@@ -196,7 +196,10 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> Raised<boo
         Lazy::Union(sets) => Ok(union_member(x, sets, budget)?),
         // TLC tests a member against the set it holds, never against the listing
         Lazy::Held(_, held) => Ok(member(x, held, budget)?),
-        Lazy::FailedFilter(base, _, _) => {
+        Lazy::FailedFilter(base, _, failure) => {
+            if let Some(filter) = failure.filter() {
+                return Ok(budget.lazy_eval()?.filter_member(filter, x)?);
+            }
             // SetPredValue catches EvalException even when FastTool gives it no source
             if !member(x, base, budget).map_err(Fault::demote_eval)? {
                 return Ok(false);

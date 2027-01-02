@@ -380,78 +380,67 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
     }
 }
 
-/// Walking a lazy filter whose predicate raises an error (`A \cap F`, `F`, or `F \cup S`)
-/// interleaves state emission with lazy predicate evaluation in TLC. Compiled backends (`jit`,
-/// `rustc`) stop cleanly with `unsettled` (exit 1) rather than forcing the filter eagerly or
-/// producing wrong counts, while `auto` (exact mode) falls back to the interpreter, which
-/// answers TLC's exact exit 255 and `(distinct, generated)` counts for `WalkedAlone` and
-/// `WalkedInUnion` and stops cleanly on `A \cap F`
+/// `t' \in S` assigns each member of a set TLC holds unbuilt as the walk reaches it, so the
+/// successors before the member whose predicate fails are generated. TLC 2026.11.28 exits 75
+/// where `\cap` or `\` tests the filter and 255 where the walk itself runs the predicate
 #[test]
 fn a_walk_tests_a_lazy_filter_as_tlc_does() {
     hidden_members_never_pass();
     let filter = |pred: &str| format!("{{p \\in ({{0, 1}} \\X (0..1)) : {pred}}}");
     let div = filter("6 \\div (p[1] - 1) > 0");
     let assert = filter("Assert(p[1] # 1, \"boom\")");
+    let all = "((0..4) \\X (0..1))";
     let cases = [
+        // (name, set, exit, distinct, generated)
+        ("TestedDiv", format!("{all} \\cap {div}"), 75, 1, 1),
+        ("TestedAssert", format!("{all} \\cap {assert}"), 75, 2, 3),
+        ("RemovedDiv", format!("{all} \\ {div}"), 75, 2, 3),
+        ("RemovedAssert", format!("{all} \\ {assert}"), 75, 1, 1),
+        ("WalkedAlone", div.clone(), 255, 1, 1),
+        ("WalkedAssert", assert.clone(), 14, 2, 3),
         (
-            "TestedDiv",
-            format!("((0..4) \\X (0..1)) \\cap {div}"),
-            None,
+            "WalkedThenTested",
+            format!("{assert} \\cap {all}"),
+            14,
+            2,
+            3,
         ),
-        (
-            "TestedAssert",
-            format!("((0..4) \\X (0..1)) \\cap {assert}"),
-            None,
-        ),
-        ("WalkedAlone", div.clone(), Some((255, (1, 1)))),
         (
             "WalkedInUnion",
             format!("{div} \\cup {{<<9, 9>>}}"),
-            Some((255, (2, 2))),
+            255,
+            2,
+            2,
         ),
     ];
-    for (name, rhs, interp_answer) in &cases {
+    for (name, rhs, exit, distinct, generated) in &cases {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES t\n\
              Init == t = <<0, 0>>\nNext == t = <<0, 0>> /\\ t' \\in {rhs}\n====\n"
         );
         let cfg = cfg(false);
-        for b in BACKENDS {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             let dir = tempfile::tempdir().expect("a temp dir");
             let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
-            for mode in modes(dir.path(), name) {
-                let (code, v) = check(&spec, &conf, b, &mode);
+            // compact and spill require a compiled search
+            let used = if b == "interp" { 1 } else { 3 };
+            for mode in modes(dir.path(), name).iter().take(used) {
+                let (code, v) = check(&spec, &conf, b, mode);
                 let at = format!("{name} on {b} {mode:?}: {v}");
-                if b == "auto-cold"
-                    && mode.is_empty()
-                    && let Some((exit, (distinct, generated))) = interp_answer
-                {
-                    assert_eq!(code, Some(*exit), "{at}");
-                    assert_eq!(v["violation"], Value::Null, "{at}");
-                    assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
-                    let trace: Vec<&str> = v["trace"]
-                        .as_array()
-                        .unwrap_or_else(|| panic!("{at}: no trace"))
-                        .iter()
-                        .map(|s| s["tla"]["t"].as_str().unwrap_or_default())
-                        .collect();
-                    assert_eq!(trace, ["<<0, 0>>"], "{at}");
-                    let (d, g, _) = stopped_counts(&v);
-                    assert_eq!((d, g), (*distinct, *generated), "{at}");
-                } else {
-                    assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["result"], "stopped", "{at}");
-                    assert_eq!(v["error"]["reason"], "unsettled", "{at}");
-                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
-                }
+                assert_eq!(code, Some(*exit), "{at}");
+                assert_eq!(v["violation"], Value::Null, "{at}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                let trace: Vec<&str> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{at}: no trace"))
+                    .iter()
+                    .map(|s| s["tla"]["t"].as_str().unwrap_or_default())
+                    .collect();
+                assert_eq!(trace, ["<<0, 0>>"], "{at}");
+                let (d, g, _) = stopped_counts(&v);
+                assert_eq!((d, g), (*distinct, *generated), "{at}");
             }
         }
-        let want_interp = interp_answer.map_or(1, |(exit, _)| exit);
-        assert_eq!(
-            interp_exit(&tla, &cfg),
-            Some(want_interp),
-            "{name} on interp"
-        );
     }
 }
 

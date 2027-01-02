@@ -22,16 +22,34 @@ pub struct LazyFilterId(pub u32);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FilterFailure {
     error: TlcError,
-    /// The filter itself, which only a diagnostic pass keeps
-    filter: Option<LazyFilterId>,
+    filter: FailedFilterUse,
+}
+
+/// The filter a [`FilterFailure`] came from, and what raising the failure does with it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum FailedFilterUse {
+    /// Nothing keeps the filter, as in a state another worker sent
+    Lost,
+    /// The filter tests a member the failure alone says nothing of
+    Tests(LazyFilterId),
+    /// The filter also meets the failure again where each use raises it
+    Raises(LazyFilterId),
 }
 
 impl FilterFailure {
-    /// A failure every use of the filter raises as it was met
+    /// A failure of a filter nothing keeps, which every use raises as it was met
     pub fn new(error: TlcError) -> Self {
         Self {
             error,
-            filter: None,
+            filter: FailedFilterUse::Lost,
+        }
+    }
+
+    /// A failure of `filter` every use raises as it was met
+    pub fn of(error: TlcError, filter: LazyFilterId) -> Self {
+        Self {
+            error,
+            filter: FailedFilterUse::Tests(filter),
         }
     }
 
@@ -40,7 +58,7 @@ impl FilterFailure {
     pub fn met_again(error: TlcError, filter: LazyFilterId) -> Self {
         Self {
             error,
-            filter: Some(filter),
+            filter: FailedFilterUse::Raises(filter),
         }
     }
 
@@ -49,15 +67,24 @@ impl FilterFailure {
         &self.error
     }
 
-    /// The filter that meets the failure again, where one was kept
+    /// The filter that failed, where something keeps it
     pub fn filter(&self) -> Option<LazyFilterId> {
-        self.filter
+        match self.filter {
+            FailedFilterUse::Lost => None,
+            FailedFilterUse::Tests(id) | FailedFilterUse::Raises(id) => Some(id),
+        }
+    }
+
+    /// Whether a use that reaches the failure runs the predicate again to raise it
+    pub fn met_again_by_use(&self) -> bool {
+        matches!(self.filter, FailedFilterUse::Raises(_))
     }
 
     /// Raises the failure for a use that reached it
     pub fn raise(&self, budget: Budget<'_>) -> Fault {
-        let Some(filter) = self.filter else {
-            return self.error.to_fault();
+        let filter = match self.filter {
+            FailedFilterUse::Lost | FailedFilterUse::Tests(_) => return self.error.to_fault(),
+            FailedFilterUse::Raises(filter) => filter,
         };
         match budget
             .lazy_eval()

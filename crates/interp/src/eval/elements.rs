@@ -129,7 +129,7 @@ impl<'p> Elements<'p> {
                 .map(|members| Self::Members { members, at: 0 })
         };
         let Value::Lazy(l) = set else { return whole() };
-        if l.converted() || !value::any_lazy_filter(set, &mut |_| true) {
+        if l.converted() || !tests_as_it_walks(set) {
             return whole();
         }
         match &**l {
@@ -321,6 +321,20 @@ impl<'p> Elements<'p> {
             )
         })
     }
+}
+
+/// Whether a walk of `set` runs a predicate on a member only as it reaches it, so the members
+/// before one that fails are met first
+pub(crate) fn tests_as_it_walks(set: &Value) -> bool {
+    let Value::Lazy(l) = set else { return false };
+    value::any_lazy_filter(set, &mut |_| true)
+        || match &**l {
+            Lazy::Cap(..) | Lazy::Diff(..) => value::contains_failed_filter(set),
+            Lazy::Cup(a, b, listed) if !listed.known() => {
+                tests_as_it_walks(a) || tests_as_it_walks(b)
+            }
+            _ => false,
+        }
 }
 
 /// `l` catching what opening its walk raised

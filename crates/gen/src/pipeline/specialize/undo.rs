@@ -80,6 +80,24 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Keeps the walk `f` makes where it gives a value, and undoes one that stops
+    pub(super) fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let mark = self.mark();
+        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
+        self.open();
+        let r = f(self);
+        if r.is_ok() {
+            self.keep(mark);
+            self.merge_scope();
+        } else {
+            self.names.truncate(names);
+            self.levels.truncate(levels);
+            self.entries = entries;
+            self.forget(mark);
+        }
+        r
+    }
+
     /// Keep a shared Init body only if it can run for every member. Charge the
     /// selected code to the model and never refund the separate trial allowance
     pub(super) fn init_trial<T>(

@@ -35,7 +35,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Interpreter
 
 - Models with temporal properties share their search among the interpreter's workers, including the second search under `SYMMETRY`. Counts, errors, effects and traces are those of one worker.
-- Members of a lazy filter are tested one at a time as TLC's walk reaches them, so `Print`, `TLCSet` and errors in a predicate come in TLC's order. The check stops if a filter whose predicate has an effect is read again after it was listed.
+- Members of a lazy filter are tested one at a time as TLC's walk reaches them, so `Print`, `TLCSet` and errors in a predicate come in TLC's order. This includes a filter that `\cap` or `\` tests, or that is walked up to a member its predicate fails on. The check stops if a filter whose predicate has an effect is read again after it was listed.
 - `x \in {p \in S : P}` where `S` is itself a filter, `\`, `\cap` or `UNION` of listed sets runs `P` on every member, as TLC does. An error on another member no longer goes unreported.
 - The interpreter checks a parameterized `INSTANCE` of a module that declares variables, such as `I(y) == INSTANCE M WITH x <- y`, and computes `Any`.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
