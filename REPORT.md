@@ -1,15 +1,16 @@
-READY: 7d11a1f869b39ef6b8de626019fe5cd40cefa514
+READY: aec5d3065a54afa29f439cee5aa6a73fc2aab198
 Mode:       1 "permissionMode":"auto"
 
 This tip can be merged now. It closes four of the six rules, this branch's share of a fifth (R10), and one wrong answer that default checks gave.
 
-**A wrong answer on `cloud/union-lazy-operands`, for whoever owns it.** `Inv == IsFiniteSet([{a \in SUBSET {x} : 1 \div 0 = 0} -> {x}])` with `x = 1`: TLC exits 75, 1/1. Forced `jit` at `2f5163a9` says "No error", 2/1. `isfiniteset_order::isfiniteset_forces_setpred_emptiness_in_funcset_domain` fails for it. In `sets/finite.rs`, `finite_product` takes an emptiness it could not tell as harmless, but TLC runs the filter's test to tell it. A fix is in the patch below the checks, being tested now.
+**A wrong answer on `cloud/union-lazy-operands`, for whoever owns it.** `Inv == IsFiniteSet([{a \in SUBSET {x} : 1 \div 0 = 0} -> {x}])` with `x = 1`: TLC exits 75, 1/1. Forced `jit` at `2f5163a9` says "No error", 2/1. `isfiniteset_order::isfiniteset_forces_setpred_emptiness_in_funcset_domain` fails for it. In `sets/finite.rs`, `finite_product` takes an emptiness it could not tell as harmless, but TLC runs the filter's test to tell it. A fix is in the patch at the end of this report.
 
 ## What it closes
 
 | Commit | Closes |
 | --- | --- |
-| Read Java operators' operands from one table; Word failed Java operand checks as TLC does | R09: one table (`crates/sema/src/overrides/call.rs`) gives operand order, checks and errors to the interpreter and the compiler. 7 of 10 rows |
+| Read Java operators' operands from one table; Word failed Java operand checks as TLC does | R09: one table (`crates/sema/src/overrides/call.rs`) gives operand order, checks and errors to the interpreter and the compiler. 8 of 10 rows, with the commit below |
+| Expand a name once in a function kept lazy | `SortSeqRuntime` (R09) on `jit`, `auto`, `--compact` and `--spill`. No limit was raised |
 | Compile powers known only at run time | `DyadicMsgs` (R09) |
 | Answer specs whose Next has no action | R20: all 4 rows, every storage option, `--simulate`, `--skip-liveness` |
 | Walk \A in an action in TLC's order | R67: `SearchOrder`, and the wrong answer below |
@@ -27,7 +28,7 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 
 | Rule | Agree on every mode | Still stop on `jit`, `--compact`, `--spill` |
 | --- | --- | --- |
-| R09 | DyadicMsgs, LcpSeq, SetToSeqStrings, CcOk, CcBad, Components, Dyadic | SortSeqRuntime, Effects, ViewSnapshot |
+| R09 | DyadicMsgs, LcpSeq, SetToSeqStrings, CcOk, CcBad, Components, Dyadic, SortSeqRuntime | Effects, ViewSnapshot |
 | R10 | EmptyFactors, SymShapes, SymShapeSet (`jit` only so far) | EmptyDomainOrderCycle, SubsetBaseCheck, ViewEvalErrorNat: answered by `cloud/union-lazy-operands`, left to it |
 | R20 | all 4 | none |
 | R22 | all 3 (AnyToString: `jit`, `interp`, `auto` so far) | none |
@@ -39,9 +40,9 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 - **R38 is left to `cloud/enabled-in-instances`.** Its READY commit compiles captured arguments and names both rows (`FairScopeArgs`, `PropIgnoreArg`).
 - **R20 runs in the interpreter on every CPU engine.** No successor is ever generated, so there is nothing to compile and no storage to choose. `--gpu` still refuses such a spec, as it does specs without variables; there is no GPU here to test it. `--recover` also keeps its old path.
 - **Under `--skip-liveness` a skipped property still needs a Next** (exit 151), as in TLC.
-- **SortSeqRuntime:** `SortSeq` itself is right now. The spec's own recursive `Ref` passes the limit of 250,000 expanded nodes. The limit is not raised; it needs its own fix.
+- **SortSeqRuntime:** the spec's own recursive function passed the limit of 250,000 nodes, because inside a function TLC keeps unbuilt each use of a name was expanded again. The name cache was switched off there. It is on now, with that mode in its key. 81 specs that read failing and working names inside and outside such functions, in invariants, constraints and actions, gave the same results before and after, where both were run (54).
 - **Effects:** an invariant that writes a file. Left to the branch for compiled prints and registers, as the brief says.
-- **ViewSnapshot:** reads a file that an ASSUME wrote, inside a VIEW. Not done. `--compact` refuses every VIEW already.
+- **ViewSnapshot:** reads a file that an ASSUME wrote, inside a VIEW. In work: startup gives the compiler what the file held once the ASSUMEs ended. `--compact` refuses every VIEW already.
 
 ## Checks
 
@@ -60,7 +61,9 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | `soundness_audit membership_eval` (16) | 6 pass so far. `membership_errors_as_tlc_does` failed because `jit` now gives TLC's error; expectation fixed, the rest runs again |
 | `soundness_audit` filter `assigned` (17) | 16 pass; the 17th expected a stop that is an answer now |
 | The symmetry tests of `tests/check` | 5 pass |
-| `warpspec-gen` suite `pipeline_parity` (13) | pass |
+| `warpspec-gen` suites `finite_domains` (13), `perf_builtins` (3) | pass at an earlier commit. An earlier report called the first `pipeline_parity` by mistake |
+| `warpspec-gen` suite `pipeline_parity` | `sequences_pack_and_widen` expected a stop that is an answer now; expectation fixed with the `SortSeqRuntime` commit. The rest of the suite still runs |
+| `soundness_audit` `isfiniteset_order` and `java_callbacks_in_a_witness` | pass |
 | `cargo fmt --check` | pass |
 | Running now | `tests/tlc`, `tests/schema` and `warpspec-gen --lib` at this tip, `soundness_audit` `isfiniteset_order` and `membership_eval`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
 | Not run yet | clippy, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, compile time and memory against the base |
@@ -76,10 +79,202 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 
 ## Still missing
 
+- **An older exit code difference on every engine, outside these rules.** In two kinds of action that evaluate an error while TLC builds a function it had kept unbuilt, TLC exits 255 and WarpSpec exits 75, with the same error and counts. `interp`, `jit` and v0.4.0 agree with each other. Not changed.
+
 - **Lost answers, next in work.** 26 formulas of `soundness_audit/evaluation_order.rs` that v0.4.0's forced `jit` answered and the base stops on, with accepted stops in the tests: `Cardinality(UNION {Nat})` and its neighbours (75), `BagUnion`, `RandomSubset`, `RandomSetOfSubsets`, `TLCModelValue`, `ToTrace` with wrong arguments (255 or 75), `TLCSet(TRUE, 0)`, and `\sqsubseteq` whose counts wrap in 32 bits. No other branch I could run answers them. Of 226 checked, none is a wrong answer.
-- The 32-bit `IsFiniteSet` cases: the first two are answered by `cloud/union-lazy-operands`. A patch on top of that branch answers the other two with and without `--tlc-ints`; it is being tested and will be in this report.
+- The 32-bit `IsFiniteSet` cases: the first two are answered by `cloud/union-lazy-operands`. The patch at the end of this report, on top of that branch, answers the other two with and without `--tlc-ints`. `soundness_audit isfiniteset` passes with it.
 - `ToString` of a value whose text startup does not know (`ToString(x + 1000)`) still stops `jit`; v0.4.0 answered for scalars.
 - Found beside these rules, v0.4.0 answered, `jit` stops: `m' \in {q \in U : P(q)}` with `U` a union of record sets (`cloud/known-sets` answers it when `U` is written in place), and `m' \in U` where `U` is a constant definition of such a union ("a constant definition whose set may repeat members", the shared-constants work). Both are common patterns.
 - Open items of R09: the three rows above; `HalfBad` (TLC's ClassCastException for a non-integer field of a dyadic record); `LcpKinds` (`jit` stops on set order).
 - A variable no path assigns (`Next == (IF y > 1 THEN TRUE ELSE x' = 1) /\ y' = y`) still stops forced `jit`; TLC and v0.4.0 exit 75. Also named in the reports of `default-losses-b` and `graph-recording-c`. Not in this brief's rules.
 - A later member of `\A` that assigns what the first did not is refused by `jit`.
+
+## Patch for `cloud/union-lazy-operands`
+
+Against `2f5163a928e2203ecba12df4ef2f9ce6b4d55d1b`. Apply with `git apply`. It fixes the wrong answer named at the top and the 32-bit sizes in `IsFiniteSet`.
+
+```diff
+diff --git a/crates/gen/src/pipeline/specialize/sets/finite.rs b/crates/gen/src/pipeline/specialize/sets/finite.rs
+index 80004c8f6..39fdee95c 100644
+--- a/crates/gen/src/pipeline/specialize/sets/finite.rs
++++ b/crates/gen/src/pipeline/specialize/sets/finite.rs
+@@ -1,6 +1,7 @@
+ //! `IsFiniteSet` of a set TLC keeps lazily, which asks the operands and lists none of them
+ 
+ use warpspec_abi::FaultCause;
++use warpspec_sema::IntegerPolicy;
+ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+ 
+ use super::super::env::Env;
+@@ -133,6 +134,32 @@ impl Factors {
+     }
+ }
+ 
++/// Whether TLC tests members of `form` to tell whether it is empty, which may fail
++fn tests_members<F>(form: &SetForm<'_, F>) -> bool {
++    match form {
++        SetForm::Filter { .. }
++        | SetForm::Intersect(..)
++        | SetForm::Difference(..)
++        | SetForm::IfSets(_) => true,
++        SetForm::Sourced(set) => tests_members(set),
++        SetForm::FuncSet(domain, range) => tests_members(domain) || tests_members(range),
++        SetForm::RecordSet(fields) => fields.iter().any(|(_, set)| tests_members(set)),
++        SetForm::Product(parts)
++        | SetForm::Union { parts, .. }
++        | SetForm::BigUnion { parts, .. } => parts.iter().any(tests_members),
++        // a power set and `Seq(S)` have a member whatever their base is
++        SetForm::Subset(_)
++        | SetForm::Sequences(_)
++        | SetForm::SharedDomain
++        | SetForm::Nat
++        | SetForm::Int
++        | SetForm::Strings
++        | SetForm::Interval(..)
++        | SetForm::BigUnionProduct { .. }
++        | SetForm::Value { .. } => false,
++    }
++}
++
+ fn named<'a>(sets: &'a [Expr], env: &Env<'a>) -> Sets<'a> {
+     sets.iter().map(|set| (set, env.clone())).collect()
+ }
+@@ -497,8 +524,19 @@ impl<'a> Spec<'a> {
+     ) -> R<Told<'a, (Finite, Option<bool>)>> {
+         self.told_each(form, st, &|s, form| {
+             let empty = s.told_empty(form, st)?;
+-            let finite = s.finite_form(form, st)?;
+-            finite.then(&mut |finite| Ok(Told::Is((finite, empty))))
++            let finite = match s.sized(form, st)? {
++                Some(true) => s.finite_form(form, st)?,
++                Some(false) => Told::Is(Finite::Fails),
++                None => Told::Is(Finite::Unknown),
++            };
++            let untold = empty.is_none() && tests_members(form);
++            finite.then(&mut |finite| {
++                let finite = match finite {
++                    Finite::Yes if untold => Finite::Unknown,
++                    finite => finite,
++                };
++                Ok(Told::Is((finite, empty)))
++            })
+         })
+     }
+ 
+@@ -523,6 +561,30 @@ impl<'a> Spec<'a> {
+         all.then(&mut |all| Ok(Told::Is(all.finite())))
+     }
+ 
++    /// Whether TLC can take the size of `form`, which it does to tell whether an interval is
++    /// empty: one of more members than its integers count has none
++    fn sized(&mut self, form: &SetForm<'a, Env<'a>>, st: &St) -> R<Option<bool>> {
++        let SetForm::Interval(lo, hi, env) = form else {
++            return Ok(Some(true));
++        };
++        if self.input.config.integers == IntegerPolicy::Math {
++            return Ok(Some(true));
++        }
++        let ends = self.or_declined(|s| Ok([s.value(lo, env, st)?, s.value(hi, env, st)?]))?;
++        let Some([lo, hi]) = ends else {
++            return Ok(None);
++        };
++        let (lo, hi) = (self.range_of(&lo), self.range_of(&hi));
++        let fits = |lo: Option<i64>, hi: Option<i64>| {
++            hi.zip(lo).map(|(hi, lo)| hi - lo < i64::from(i32::MAX))
++        };
++        Ok(match (fits(lo.lo, hi.hi), fits(lo.hi, hi.lo)) {
++            (Some(true), _) => Some(true),
++            (_, Some(false)) => Some(false),
++            (_, _) => None,
++        })
++    }
++
+     /// Whether TLC finds a factor empty, where it asks that without sorting it
+     fn told_empty(&mut self, factor: &SetForm<'a, Env<'a>>, st: &St) -> R<Option<bool>> {
+         if let SetForm::Nat | SetForm::Int | SetForm::Strings | SetForm::Sequences(_) = factor {
+diff --git a/crates/gen/src/pipeline/specialize/value.rs b/crates/gen/src/pipeline/specialize/value.rs
+index 484568645..dd6cd0e92 100644
+--- a/crates/gen/src/pipeline/specialize/value.rs
++++ b/crates/gen/src/pipeline/specialize/value.rs
+@@ -541,6 +541,13 @@ impl<'a> Spec<'a> {
+                 self.value_by(base, env, st, Demand::Evaluated)?;
+                 self.discarded_set(id).map(Evaluated::from)
+             }
++            (BuiltinId::Range, [lo, hi]) if d.is_evaluated() => {
++                for end in [lo, hi] {
++                    let v = self.value(end, env, st)?;
++                    self.integer(v, FaultCause::EvalError, id)?;
++                }
++                self.discarded_set(id).map(Evaluated::from)
++            }
+             (BuiltinId::BigUnion, [sets]) => {
+                 let d = d.of_tested();
+                 match self.or_declined(|s| s.union_of(sets, env, st, d, id))? {
+diff --git a/tests/soundness_audit/isfiniteset_order.rs b/tests/soundness_audit/isfiniteset_order.rs
+index 8715b9954..653280cdf 100644
+--- a/tests/soundness_audit/isfiniteset_order.rs
++++ b/tests/soundness_audit/isfiniteset_order.rs
+@@ -3,7 +3,7 @@
+ //! and `SetPredValue`, matching TLC's Java rules across `interp`, `auto-cold`, `jit`, and `rustc`
+ 
+ use crate::harness::AUTO_COLD;
+-use crate::support::{Tlc, assert_report, check, write_spec};
++use crate::support::{check, write_spec};
+ 
+ const ALL_BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+ 
+@@ -97,6 +97,20 @@ fn isfiniteset_enforces_32bit_size_and_empty_product_semantics() {
+             "IsFiniteSet(Seq(0..2147483647))",
+             151,
+         ),
++        (
++            "FinProductIntvOverflow",
++            "EXTENDS Naturals, FiniteSets",
++            "x = 1",
++            r"IsFiniteSet((0..2147483647) \X {})",
++            0,
++        ),
++        (
++            "FinRecordIntvOverflow",
++            "EXTENDS Naturals, FiniteSets",
++            "x = 1",
++            "IsFiniteSet([a : {1}, b : 0..2147483647])",
++            0,
++        ),
+     ];
+     for (name, ext, init, inv, math) in eval_err_cases {
+         let tla = format!(
+@@ -109,20 +123,9 @@ fn isfiniteset_enforces_32bit_size_and_empty_product_semantics() {
+             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+         );
+         for backend in ALL_BACKENDS {
+-            let compiled = matches!(backend, "jit" | "rustc");
+             for (flags, want) in [(&["--tlc-ints".to_string()][..], 75), (&[][..], math)] {
+                 let (code, v) = check(&tla, &cfg, backend, flags);
+                 let at = format!("{name} {backend} {flags:?}: {v}");
+-                // a compiled backend may decline a set of functions it does not hold exactly
+-                if compiled && code == Some(1) {
+-                    let refusal = if v["error"]["kind"] == "capacity" {
+-                        Tlc::TooLarge
+-                    } else {
+-                        Tlc::Unsupported
+-                    };
+-                    assert_report(&at, code, v, &refusal);
+-                    continue;
+-                }
+                 assert_eq!(code, Some(want), "{at}");
+                 match want {
+                     0 => assert_eq!(v["result"], "ok", "{at}"),
+@@ -240,11 +243,6 @@ fn lazy_set_constructors_do_not_trigger_isfiniteset_errors() {
+     for backend in ALL_BACKENDS {
+         let (code, v) = check(&fn_tla, &fn_cfg, backend, &[]);
+         let at = format!("LazyFuncEmptyDomSeqIntv {backend}: {v}");
+-        // a compiled backend holds no infinite set as a value
+-        if matches!(backend, "jit" | "rustc") {
+-            assert_report(&at, code, v, &Tlc::Unsupported);
+-            continue;
+-        }
+         assert_eq!(code, Some(0), "{at}");
+         assert_eq!(v["result"], "ok", "{at}");
+         assert_eq!(v["stats"]["distinct"], 1, "{at}");
+```
