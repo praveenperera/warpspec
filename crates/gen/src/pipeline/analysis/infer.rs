@@ -9,6 +9,7 @@
 mod eval;
 mod frames;
 mod hold;
+mod reads;
 mod rounds;
 mod step;
 
@@ -17,8 +18,9 @@ use std::rc::Rc;
 
 use frames::{BinderSite, Frame, SlotKey};
 use hold::UnivBind;
+use reads::{Touches, touched};
 use rounds::{Searched, steps};
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
+use warpspec_sema::hir::{CallFacts, Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::CompilerInput;
 
 use super::LayoutHints;
@@ -64,6 +66,8 @@ struct Cx {
 
 pub(super) struct Infer<'a, 'c> {
     input: &'a CompilerInput<'a>,
+    /// What each definition reads or assigns of a step
+    touched: CallFacts<'a, Touches>,
     s: Shapes<'a>,
     control: Polling<'c>,
     /// The stop the control asked for, after which every result is thrown away
@@ -94,6 +98,7 @@ pub(super) fn infer<'a>(
 ) -> Result<LayoutHints<'a>, Halt> {
     let mut run = Infer {
         input,
+        touched: touched(input),
         s: Shapes::new(&input.startup.tree),
         control,
         halted: None,
@@ -183,23 +188,6 @@ impl<'a> Infer<'a, '_> {
     /// The state an assignment writes
     fn read(&self, v: VarId, cx: Cx) -> ShapeId {
         self.var(if cx.init { cx.next } else { cx.now }, v)
-    }
-}
-
-/// Whether an argument must be read where it is used: it may read or assign a next state
-fn reads_next(e: &Expr, init: bool) -> bool {
-    match &e.kind {
-        ExprKind::Primed(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..) => true,
-        ExprKind::Var(_) => init,
-        _ => {
-            let mut found = false;
-            e.each_child(&mut |c| found = found || reads_next(c, init));
-            found
-        }
     }
 }
 

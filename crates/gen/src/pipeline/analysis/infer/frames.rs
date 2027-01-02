@@ -10,7 +10,7 @@ use warpspec_sema::hir::{
 use super::super::callgraph::kept;
 use super::super::search::Capture;
 use super::super::shape::{ShapeId, Shapes};
-use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
+use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT};
 
 /// The lexical site that opened a frame of local names, so distinct binders can never alias
 /// in [`Infer::env_ids`] even when their parent environment and slot keys match
@@ -211,7 +211,7 @@ impl<'a> Infer<'a, '_> {
         for (arity, a) in arities.into_iter().zip(args) {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
-            } else if named(self, a) || reads_next(a, cx.init) {
+            } else if named(self, a) || self.reads_next(a, cx) {
                 Slot::Lazy(Scoped {
                     expr: a,
                     env: cx.env,
@@ -357,7 +357,7 @@ mod tests {
     use warpspec_sema::startup::CompilerInput;
 
     use super::*;
-    use crate::pipeline::analysis::infer::rounds::steps;
+    use crate::pipeline::analysis::infer::{reads::touched, rounds::steps};
     use crate::pipeline::analysis::shape::Span;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
     use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
@@ -388,6 +388,7 @@ mod tests {
     fn new_infer<'a, 'c>(input: &'a CompilerInput<'a>, control: Polling<'c>) -> Infer<'a, 'c> {
         Infer {
             input,
+            touched: touched(input),
             s: Shapes::new(&input.startup.tree),
             control,
             halted: None,

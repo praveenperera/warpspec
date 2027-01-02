@@ -105,6 +105,25 @@ impl<'p, H: CallHost> CallFacts<'p, H> {
         self.each(e, &mut |_, _| {})
     }
 
+    /// What evaluating `e` reaches, the body of an operator with `params` or an expression with
+    /// none, where `around` answers for each name from the scopes around it
+    pub fn expr_in(
+        &self,
+        e: &Expr,
+        params: &[u32],
+        around: &dyn Fn(LocalSlot) -> H::Fact,
+    ) -> H::Fact {
+        let mut seen = |_: &Expr, _: &H::Fact| {};
+        let mut walk = Walk {
+            around: Some(around),
+            ..Walk::new(self, &mut seen)
+        };
+        match params {
+            [] => walk.visit(e),
+            _ => walk.under(Frame::Parameters(params.to_vec()), |w| w.visit(e)),
+        }
+    }
+
     /// [`Self::expr`], calling `visit` with every expression written in `e` and what it reaches,
     /// operands before the expression that holds them. A recursive LET's definitions are visited
     /// again as their answers grow
@@ -132,6 +151,8 @@ enum Frame<F> {
 struct Walk<'w, 'p, H: CallHost> {
     calls: &'w CallFacts<'p, H>,
     frames: Vec<Frame<H::Fact>>,
+    /// Answers for a name from outside the code, in place of [`CallHost::unknown`]
+    around: Option<&'w dyn Fn(LocalSlot) -> H::Fact>,
     seen: &'w mut dyn FnMut(&Expr, &H::Fact),
 }
 
@@ -140,6 +161,7 @@ impl<'w, 'p, H: CallHost> Walk<'w, 'p, H> {
         Self {
             calls,
             frames: Vec::new(),
+            around: None,
             seen,
         }
     }
@@ -152,8 +174,8 @@ impl<'w, 'p, H: CallHost> Walk<'w, 'p, H> {
     }
 
     fn local(&self, slot: LocalSlot) -> H::Fact {
-        let frame =
-            (self.frames.len().checked_sub(slot.depth as usize + 1)).map(|i| &self.frames[i]);
+        let inside = self.frames.len();
+        let frame = (inside.checked_sub(slot.depth as usize + 1)).map(|i| &self.frames[i]);
         let idx = slot.idx as usize;
         let known = match frame {
             Some(Frame::Values) => Some(H::Fact::default()),
@@ -161,7 +183,12 @@ impl<'w, 'p, H: CallHost> Walk<'w, 'p, H> {
                 (arities.get(idx) == Some(&0)).then(H::Fact::default)
             }
             Some(Frame::Definitions(facts)) => facts.get(idx).cloned(),
-            None => None,
+            None => self.around.map(|around| {
+                around(LocalSlot {
+                    depth: slot.depth - inside as u32,
+                    ..slot
+                })
+            }),
         };
         known.unwrap_or_else(|| self.calls.host.unknown())
     }
