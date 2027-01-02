@@ -1344,7 +1344,7 @@ Pull requests run a focused part of that matrix, and pushes to `master` and manu
 - A package that picks code by operating system also selects the macOS and Windows `core-fast` jobs.
 - Shared test code in `tests/support/`, the report schemas, the toolchain and cargo settings, the planner and any path that nothing claims run the whole matrix. Paths that no pull request job can fail on, such as documentation, are listed with a reason in `UNTESTED`.
 
-`scripts/test_ci_tests.py` compares this model with the commands each job runs, then checks it for every tracked file.
+`scripts/test_ci_tests.py` compares this model with the commands each job runs, then checks it for every tracked file. It also plants failures and checks that a planned job fails, and compares the crate graph with the lockfiles. [What CI skips](fast-feedback.md#what-ci-skips) lists every check a pull request can go without and where it runs instead.
 
 The syntax tests use pinned versions of tlaplus/Examples, CommunityModules and the TLAPS library. The `xtask` job skips the two suites that need TLC, `trace_validate` and `fuzz_diff`. The host runs its unit tests and chaos-sizing suite in a release build. Pull requests plan affected audit workers in `audit-plan` and run fast soundness tests plus the affected audit modules across those workers. The nightly run checks all 18 soundness shards and runs differential fuzzing.
 
