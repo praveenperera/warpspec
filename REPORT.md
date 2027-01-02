@@ -1,4 +1,9 @@
-HANDOVER: d9eaee6dbd0962b26ac02f21e6383fa25866ac71
+WORKING
+Mode: 1 auto
+
+**State of this session.** It continues at `d9eaee6dbd0962b26ac02f21e6383fa25866ac71`. Order of work: the three failing `warpspec-gen` tests and the six random models that stop first, then a push with a `GREEN:` line here, then the rest. The clone, the toolchain (rustc 1.100.1), TLC (built from tlaplus `faafd17`), the CommunityModules jar and the v0.4.0 binary all work. Free disk 60 GB. `cargo check --locked -p warpspec --tests` took 60 s. Whether the push works: this commit. No `GREEN` commit yet. Two other sessions build on this branch; `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places.
+
+Everything below is the earlier session's report, not yet checked again.
 
 # Set operations on an operand that is no set
 
