@@ -84,6 +84,7 @@ Decisions:
 - Temporary directory put back: both `tests/live_spill.rs` tests fail.
 - Directory made at once again: the storage matrix fails on its first case.
 - New field in `Features`: two compile errors, in `warm.rs` and `plan.rs`.
+- `SYMMETRY` counted as active when it only names the identity: `a_verdict_is_refused_where_an_active_check_is_not_compiled` (`crates/gen/tests/pipeline_analysis.rs`) fails.
 
 ## Checks so far
 
@@ -94,6 +95,7 @@ Decisions:
 | host `stops`, `fp128`, `checkpoint`, `model_abi`, `chaos`, `perf_worker_liveness` | 27, 5, 11, 11, 8, 1, all pass |
 | `store`, `abi` | 44 and 102, all pass |
 | `tests/live_spill.rs`, `code_cache.rs`, `fp128.rs`, `action_plan_parity.rs` | 7, 19, 17, 3, all pass |
+| `tests/dfid.rs`, `alias.rs`, `applied_actions.rs` | 41, 15, 4, all pass |
 | `tests/check.rs`, the five spill and signal tests | 5 of 5 |
 
 Running: `gen`, `interp`, host `spill` and `auto`, the other root suites and the 59 audit modules `cargo xtask select-audit --base 7e32ce302` names.
