@@ -106,6 +106,12 @@ impl From<Level> for LiveLevel {
     }
 }
 
+/// The operands of an `<<act>>_sub`
+pub struct AngleOperands<'p, N> {
+    pub sub: &'p N,
+    pub act: &'p N,
+}
+
 /// What a node of a formula is to the translation, in the host's representation
 pub enum Shape<'p, N, B: ?Sized> {
     /// A labeled formula `L :: body`
@@ -120,11 +126,12 @@ pub enum Shape<'p, N, B: ?Sized> {
     Always(&'p N),
     Eventually(&'p N),
     LeadsTo(&'p N, &'p N),
-    /// `WF_sub(act)` or `SF_sub(act)`
+    /// `WF_v(A)` or `SF_v(A)`, whose operands its `ENABLED <<A>>_v` and its step `<<A>>_v` may
+    /// read apart
     Fair {
         strong: bool,
-        sub: &'p N,
-        act: &'p N,
+        enabled: AngleOperands<'p, N>,
+        step: AngleOperands<'p, N>,
     },
     /// `ENABLED x`
     Enabled(&'p N),
@@ -551,21 +558,24 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
     /// The atoms `ENABLED <<act>>_sub` and `<<act>>_sub`
     fn fair_atoms(
         &mut self,
-        sub: &'p H::Node,
-        act: &'p H::Node,
+        enabled: &AngleOperands<'p, H::Node>,
+        step: &AngleOperands<'p, H::Node>,
         env: &H::Env,
         label: &str,
         strong: bool,
     ) -> (usize, usize) {
         let en = self.atoms.state_atom(
-            AtomKind::Enabled { act, sub },
+            AtomKind::Enabled {
+                act: enabled.act,
+                sub: enabled.sub,
+            },
             env,
             format!("{label}: ENABLED <<A>>_v"),
         );
         let st = self.atoms.step_atom(
             AtomKind::Angle {
-                act,
-                sub,
+                act: step.act,
+                sub: step.sub,
                 enabled: (!strong).then_some(en),
             },
             env,
@@ -777,9 +787,14 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 let q = self.tr(name, q, env, d)?;
                 always(Tf::Or(vec![p.ordered_neg(), eventually(q)]))
             }
-            Shape::Fair { strong, sub, act } => {
+            Shape::Fair {
+                strong,
+                enabled,
+                step,
+            } => {
                 let word = if strong { "SF" } else { "WF" };
-                let (en, st) = self.fair_atoms(sub, act, env, &format!("{name}: {word}"), strong);
+                let (en, st) =
+                    self.fair_atoms(&enabled, &step, env, &format!("{name}: {word}"), strong);
                 Tf::fairness(strong, en, st)
             }
             Shape::Quant(univ, binds, body) => {
@@ -909,10 +924,14 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                     None => self.assumption(e, env, assume),
                 }
             }
-            Shape::Fair { strong, sub, act } => {
+            Shape::Fair {
+                strong,
+                enabled,
+                step,
+            } => {
                 let word = if strong { "SF" } else { "WF" };
                 let label = format!("fairness {} ({word})", fair.len());
-                let (enabled, step) = self.fair_atoms(sub, act, env, &label, strong);
+                let (enabled, step) = self.fair_atoms(&enabled, &step, env, &label, strong);
                 fair.push(Fair {
                     strong,
                     enabled,

@@ -6,7 +6,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::callgraph::kept;
 use super::super::shape::{Shape, ShapeId, Shapes, Span};
 use super::frames::{BinderSite, Callee, Scoped, Slot};
-use super::{Cx, EnvId, Infer, strip_label};
+use super::{Cx, EnvId, Infer, Next, strip_label};
 
 /// Domain a universally quantified bound ranges over while `assume` walks its body
 #[derive(Clone)]
@@ -103,7 +103,7 @@ impl<'a> Infer<'a, '_> {
             }
             (ExprKind::Local(slot) | ExprKind::CallLocal(slot, _), _) => {
                 match self.lookup(cx.env, *slot) {
-                    Some((Slot::Let(d), at)) if d.params.is_empty() && !d.recursive => {
+                    Some((Slot::Let(d), at)) if d.names_one_expression() => {
                         within(self, &d.body, Cx { env: at, ..cx })
                     }
                     Some((Slot::Lazy(scoped), _)) => within(
@@ -259,7 +259,10 @@ impl<'a> Infer<'a, '_> {
                     return Some(cx);
                 }
                 Cx {
-                    next: self.set_var(cx.next, *v, new),
+                    next: Next {
+                        state: self.set_var(cx.next.state, *v, new),
+                        ..cx.next
+                    },
                     ..cx
                 }
             }
@@ -583,7 +586,7 @@ impl<'a> Infer<'a, '_> {
             };
             match self.lookup(s.env, slot) {
                 Some((Slot::Lazy(inner), _)) => s = inner,
-                Some((Slot::Let(d), at)) if d.params.is_empty() && !d.recursive => {
+                Some((Slot::Let(d), at)) if d.names_one_expression() => {
                     s = Scoped {
                         expr: &d.body,
                         env: at,
@@ -776,7 +779,7 @@ impl<'a> Infer<'a, '_> {
             out
         };
         match self.s.get(held).clone() {
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range, own } => {
                 if keys.is_empty()
                     || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f_scoped, cx)))
                 {
@@ -789,10 +792,15 @@ impl<'a> Infer<'a, '_> {
                 if next_range == range {
                     return Some(cx);
                 }
-                let next_f = self.s.add(Shape::Fun {
-                    keys,
-                    range: next_range,
-                });
+                let own = self.s.paired((range, own), (new, None), Shapes::meet);
+                if own
+                    .as_ref()
+                    .is_some_and(|own| own.contains(&Shapes::BOTTOM))
+                {
+                    return None;
+                }
+                let held = self.s.ranged(keys, next_range, own);
+                let next_f = self.s.add(held);
                 propagate(self, next_f)
             }
             Shape::Map { keys, range } => {

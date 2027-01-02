@@ -634,6 +634,30 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         why: "storage.rs alone resolves a search's keys, capacities and memory budget",
     },
     SingleOwner {
+        job: "metal-kernel-load",
+        scope: Scope::Crate("crates/metal"),
+        owners: &["crates/metal/src/lib.rs", "crates/metal/src/runtime.rs"],
+        patterns: &[
+            Pattern::Ident("compile_cached"),
+            Pattern::Method {
+                receiver: "gpu",
+                methods: &["compile"],
+            },
+        ],
+        why: "one function compiles a model's kernels, and it takes the launch's Admitted",
+    },
+    SingleOwner {
+        job: "cuda-kernel-load",
+        scope: Scope::Crate("crates/cuda"),
+        owners: &[
+            "crates/cuda/src/compile.rs",
+            "crates/cuda/src/driver/module.rs",
+            "crates/cuda/src/live.rs",
+        ],
+        patterns: &[Pattern::Ident("load_module")],
+        why: "the compiled kernels load themselves, and each loader takes the launch's Admitted",
+    },
+    SingleOwner {
         job: "artifact-lease",
         scope: Scope::Crate("."),
         owners: &["src/cache/lease.rs"],
@@ -976,6 +1000,7 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
     (
         "warpspec-cuda",
         &[
+            "warpspec-abi",
             "warpspec-cachefile",
             "warpspec-gpu",
             "warpspec-lir",
@@ -1051,7 +1076,7 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
             "warpspec-value",
         ],
     ),
-    ("warpspec-store", &[]),
+    ("warpspec-store", &["warpspec-abi"]),
     ("warpspec-syntax", &[]),
     ("warpspec-tableau", &["warpspec-sema"]),
     (

@@ -1,0 +1,118 @@
+{
+  "list": {
+    "id": "check-deadlock-plain",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "StepsDeadlock",
+    "ask": {
+      "check": {
+        "args": [],
+        "tlc": []
+      }
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsDeadlock.cfg": "2a544ec3bab0ec64ce6e110c0b926e91519c1e73c1d7dcac1fcc4a70cebf9c65"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 11,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": "deadlock",
+      "trace": [
+        {
+          "s": "<<>>",
+          "x": "0"
+        },
+        {
+          "s": "<<0>>",
+          "x": "1"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "2"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "3"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "4"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "5"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "6"
+        }
+      ],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 11,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": "deadlock",
+          "trace": [
+            {
+              "s": "<<>>",
+              "x": "0"
+            },
+            {
+              "s": "<<0>>",
+              "x": "1"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "2"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "3"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "4"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "5"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

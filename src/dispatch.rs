@@ -27,17 +27,18 @@ use crate::{
     },
     tlc::tool::UserOutput,
 };
-use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
+use std::{borrow::Cow, num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{
-    ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
+    BfsExit, DfidExit, ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    types::Guesses,
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
-    self as interp, CompilerInput, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome,
-    Stop,
+    self as interp, CompiledRegisters, CompilerInput, LiveEffects, PackedModel, ReadyRun,
+    RunConfig, StartupOutcome, Stop,
 };
 use warpspec_lir::ir::InitReplay;
 use warpspec_value::canon::MadeStrings;
@@ -47,6 +48,7 @@ mod effects;
 mod gpu_report;
 mod simulate;
 mod warm;
+mod widen;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;
@@ -368,6 +370,38 @@ fn before_decode(
     })
 }
 
+/// The TLC registers the finalizers read after a search that performed no register effect, which
+/// are startup's
+pub(crate) fn startup_registers<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &CompilerInput<'_>,
+) -> Result<CompiledRegisters<'run>, &'static str> {
+    if let Some(proof) = ready.prove_unused() {
+        return Ok(CompiledRegisters::Unused(proof));
+    }
+    let registers = input.startup.registers.iter();
+    registers
+        .map(|(key, value)| Ok((key.clone(), value.clone().map_err(drop)?)))
+        .collect::<Result<_, ()>>()
+        .map(CompiledRegisters::Supplied)
+        .map_err(|()| "noncanonical startup register")
+}
+
+pub(crate) const REPLAYS_REGISTERS: &str =
+    "verifying this witness requires a TLC register read in Init";
+
+/// Whether accepting a claim of `outcome` runs an Init that reads registers again. A pass
+/// supplies its totals alone. Verifying a witness runs Init with its effects deferred, which
+/// cannot read even a register startup set
+pub(crate) fn replays_registers(init: InitReplay, outcome: &SearchExit) -> bool {
+    init == InitReplay::LiveRegisters
+        && !matches!(
+            outcome,
+            SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
+                | SearchExit::Dfid(DfidExit::Finished { .. })
+        )
+}
+
 #[derive(Clone)]
 pub(crate) enum Path {
     Device(crate::device::Backend, String),
@@ -382,12 +416,12 @@ pub(crate) enum Path {
 impl Path {
     /// Announces the search about to run on this path, whose counts progress reports show. A
     /// device reports its counts only once its search is done, and initial states alone are no
-    /// search
-    pub(crate) fn search_starts(&self) {
+    /// search. `again` says why a compiled search takes the place of an earlier one
+    pub(crate) fn search_starts(&self, again: Option<String>) {
         let (engine, reason) = match self {
             Self::Device(..) | Self::InitialStates(_) => return,
-            Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
-            Self::Compiled(Engine::Rustc) => ("rustc runner", None),
+            Self::Compiled(Engine::Jit) => ("Cranelift JIT", again),
+            Self::Compiled(Engine::Rustc) => ("rustc runner", again),
             Self::Interpreter => ("interpreter", None),
             Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
         };
@@ -484,7 +518,15 @@ impl ExecModel {
     fn has_intern_arena(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_none_or(|m| m.intern.is_some()),
-            Self::Cached(c) => c.intern.is_some(),
+            Self::Cached(c) => c.uses_intern(),
+        }
+    }
+
+    /// The sizes its layout guessed
+    fn guesses(&self) -> Cow<'_, Guesses> {
+        match self {
+            Self::Compiled(p) => Cow::Owned(p.plan().guesses()),
+            Self::Cached(c) => Cow::Borrowed(&c.guesses),
         }
     }
 
@@ -554,12 +596,8 @@ fn prepare_cached_jit(
     let jit_inputs = crate::runner::jit::CachedInputs {
         name: cached.name(),
         startup_id: cached.startup().id,
-        artifact_id: cached.artifact_id(),
         meta: &cached.meta,
         layout: &cached.layout,
-        intern: cached.intern.as_ref(),
-        init_stop: cached.init_stop.as_ref(),
-        unkeyed_init: &cached.unkeyed_init,
         checks_liveness: cached.checks_liveness,
     };
     let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;

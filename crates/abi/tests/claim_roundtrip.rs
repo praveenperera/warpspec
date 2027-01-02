@@ -453,6 +453,7 @@ fn raised_step(edge: Edge) -> RaisedStep {
 fn cycle() -> Lasso {
     Lasso {
         initial: 0,
+        states: LassoStates::Found,
         property: check(),
         nodes: (0..4)
             .map(|i| Node {
@@ -511,6 +512,14 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
     l.lasso.nodes.extend(cycle().nodes);
     assert_eq!(round(Search::Bfs, exit(l.clone())), bfs(1, 5, 4, 0, 4));
     l.lasso.nodes[5].state = vec![3];
+    reject(Search::Bfs, exit(l.clone()));
+    l.lasso = cycle();
+    l.lasso.nodes[2].state = vec![9];
+    reject(Search::Bfs, exit(l.clone()));
+    // a VIEW's replay may pass states the search merged into others, from a state it found
+    l.lasso.states = LassoStates::Replayed;
+    assert_eq!(round(Search::Bfs, exit(l.clone())), bfs(1, 5, 4, 0, 4));
+    l.lasso.nodes[0].state = vec![9];
     reject(Search::Bfs, exit(l.clone()));
     l.lasso = cycle();
     l.history.rows.truncate(1);

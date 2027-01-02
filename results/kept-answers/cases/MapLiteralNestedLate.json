@@ -1,0 +1,581 @@
+{
+  "case": {
+    "id": "MapLiteralNestedLate",
+    "spec": "specs/regress/MapLiteralNested.tla",
+    "cfg": "MapLiteralNestedLate"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "MapLiteralNested.tla": "f8488536355ed85805ba8f6810b2fdb6548709f752a5d9d9d143adb403b7ff15",
+    "MapLiteralNestedLate.cfg": "966e331dd44f7da137ccb3d37a968b667ec5b0c35c42c6af22ee512d4f4c82c1"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "f": "(0 :> 1)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "f": "(0 :> 1)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "f": "(0 :> 1)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "f": "(0 :> 1)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "f": "(0 :> 1)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Late"
+            }
+          },
+          "trace": [
+            {
+              "f": "(0 :> 1)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

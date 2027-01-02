@@ -54,7 +54,7 @@ pub(crate) use env::{
 pub(crate) use function::{apply, concrete_function};
 pub(crate) use lazy::MemberSources;
 pub(crate) use levels::Callback;
-pub(crate) use members::{AssignmentWalk, Members};
+pub(crate) use members::{AssignmentWalk, Members, Unions};
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
 pub(crate) use op_cache::{CachePlan, Fold, OpCache, PredicatePlan, RootEntry};

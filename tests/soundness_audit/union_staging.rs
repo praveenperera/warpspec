@@ -325,6 +325,9 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
     let lazy = Some(evaluation_order::Decline::Generation(
         "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell",
     ));
+    let listed = Some(evaluation_order::Decline::Runner(
+        "unsupported builtin in compiled model",
+    ));
     let subset = Some(evaluation_order::Decline::Runner(
         "unsupported construct in compiled model",
     ));
@@ -334,7 +337,7 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
             "false_guard_nested_lazy",
             one(r"Inv == (x = x) /\ (TRUE \in ((IF x = 0 THEN {TRUE} ELSE Nat) \cup SUBSET {1}))"),
             after_step,
-            mixed,
+            listed,
         ),
         (
             "left_arm_under_diff",
@@ -356,7 +359,7 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
                 r"Inv == 0 \in (((IF x = 0 THEN Nat ELSE {1}) \cup {2}) \cup (IF x = 1 THEN Nat ELSE {3}))",
             ),
             pass,
-            lazy,
+            listed,
         ),
         // TLC lists `{FALSE} \ {3}`, comparing FALSE with 3
         (
@@ -420,16 +423,13 @@ fn assignment_enumeration_flattens_only_enumerated_sets() {
     let union_order = Some(evaluation_order::Decline::Identity(
         "an assignment from a UNION whose order the syntax does not tell",
     ));
-    let lazy_union = Some(evaluation_order::Decline::Identity(
-        "an assignment from a union TLC may or may not keep lazily, which decides whether it enumerates repeats",
-    ));
     for (set, generated, decline) in [
         ("UNION {0..1, 1..2}", 13, union_order),
         ("UNION {{0,1}, 1..2}", 13, union_order),
         ("UNION {A, B}", 10, None),
         (r"(UNION {{0,1},{1,2}}) \cup {1}", 10, None),
         (r"(UNION {A, B}) \cup {1}", 10, None),
-        (r"(UNION {{0,1}, 1..2}) \cup {1}", 16, lazy_union),
+        (r"(UNION {{0,1}, 1..2}) \cup {1}", 16, union_order),
         ("U(1)", 13, union_order),
     ] {
         let tla = format!(

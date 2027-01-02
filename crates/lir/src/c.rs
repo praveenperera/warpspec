@@ -19,8 +19,8 @@
 //!
 //! What traps in the other backends (an index out of range, a zero divisor, `MIN / -1`, code
 //! that cannot be reached) is undefined in C++, so it goes through a checked helper
-//! (`c/guard.rs`) unless a literal operand rules it out. The helper traps the kernel in CUDA and
-//! the process in a host build. MSL has no trap, so there every function takes the flag
+//! (`c/guard.rs`) unless a literal operand rules it out. MSL has no trap, and CUDA's would
+//! end the launch with everything the search found before it, so every function takes the flag
 //! `ws_trap`, which a failed check sets. From then on no loop goes round again and nothing
 //! reaches the sink, and the exported functions return codes no host takes for an answer:
 //! `successors` reports an encoding overflow, the trace walks a saturated count,
@@ -35,12 +35,14 @@ mod exits;
 mod expr;
 mod function;
 mod guard;
+mod head;
 mod module;
 
 pub use dialect::Dialect;
+pub use head::{define_constants, kernel_constants, program_head};
 
 use crate::gpu::{self, Blocker, Capabilities, IntegerLimit, PrunedCoverage, Reducer};
-use crate::meta::{ModelMeta, Pruned};
+use crate::meta::{CheckCoverage, MissingChecks, ModelMeta, PrunedChecks};
 use crate::verify::{GpuModule, Purpose};
 use module::{FINGERPRINT, emit_text, entry_points};
 
@@ -67,16 +69,22 @@ pub(crate) fn emit_model<P: Purpose>(
     let entries = entry_points(m).map_err(|why| Blocker::construct(d.backend(), why))?;
     let (code, emits_pruned) =
         emit_text(m, d, &entries).map_err(|why| Blocker::construct(d.backend(), why))?;
-    let pruned = match (
-        &meta.pruned,
-        m.shape().is_some_and(|s| s.pruned),
-        emits_pruned,
-    ) {
-        (Pruned::None, false, false) => PrunedCoverage::NotRequired,
-        (Pruned::Skipped, false, false) => PrunedCoverage::Skipped,
+    let compiled = m.shape().is_some_and(|s| s.pruned);
+    let pruned = match &meta.checks {
         // initialization can prune states even when every successor is kept
-        (Pruned::Checked(_), true, _) => PrunedCoverage::Checked,
-        _ => return Err(Blocker::pruned_checks(d.backend())),
+        CheckCoverage::Complete(PrunedChecks::Lowered(_)) if compiled => PrunedCoverage::Checked,
+        CheckCoverage::Complete(PrunedChecks::NotNeeded) if !compiled && !emits_pruned => {
+            PrunedCoverage::NotRequired
+        }
+        CheckCoverage::Incomplete(MissingChecks::Pruned) if !compiled && !emits_pruned => {
+            PrunedCoverage::Skipped
+        }
+        CheckCoverage::Complete(PrunedChecks::NotNeeded | PrunedChecks::Lowered(_))
+        | CheckCoverage::Incomplete(
+            MissingChecks::Pruned
+            | MissingChecks::Configured(_)
+            | MissingChecks::ConfiguredAndPruned,
+        ) => return Err(Blocker::pruned_checks(d.backend())),
     };
     let capabilities = Capabilities {
         entries,

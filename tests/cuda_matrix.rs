@@ -3,6 +3,10 @@
 
 #[path = "cuda_matrix/initial.rs"]
 pub mod fixture;
+#[path = "../crates/lir/tests/support/trap_order.rs"]
+mod trap_order;
+#[path = "../crates/lir/tests/support/trapped_key.rs"]
+mod trapped_key;
 use fixture::{
     compile, device,
     device::{CudaCompiler, DeviceRequest, cuda},
@@ -18,13 +22,16 @@ use std::{
 };
 use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_cuda::{
-    CacheDir, Compiler, Kernels, Model, Program,
+    CacheDir, Compiler, Kernels, Model, Program, live,
     nvrtc::Nvrtc,
-    search::{self, SpillConfig},
+    search::{self, CompactOptions, SpillConfig},
+    trace::Tracer,
 };
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
 use warpspec_gpu::{CapacityKind, LevelStop};
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::Admitted;
+use warpspec_trace::{Candidate, OrderedEnd, Target, reconstruct, reconstruct_ordered};
 
 const RING: &str = "---- MODULE Ring ----
 EXTENDS Naturals
@@ -106,7 +113,7 @@ fn build_only(backend: CudaCompiler) {
     assert!(!rebuilt.cached() && rebuilt.cache_written());
     assert!(build().cached());
     opts.frontier = 64;
-    let result = search::run(&rebuilt, &opts).unwrap();
+    let result = search::run(Admitted::check(&rebuilt).unwrap(), &opts).unwrap();
     assert_eq!(result.stop, None);
     assert_eq!(
         (
@@ -129,7 +136,7 @@ fn storage(backend: CudaCompiler) {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(&model);
     opts.dense = true;
-    let dense = search::run(&kernels, &opts).unwrap();
+    let dense = search::run(Admitted::check(&kernels).unwrap(), &opts).unwrap();
     assert!(dense.extra["dense"].is_object(), "{dense:?}");
     assert_eq!(dense.stop, None);
     assert_eq!(
@@ -140,18 +147,21 @@ fn storage(backend: CudaCompiler) {
         ),
         (4, 3, 3)
     );
-    opts.compact = Some(1024);
     for spill in [
         None,
         Some(SpillConfig {
             dir: dir.path().into(),
             ram: 1,
+            threads: 1,
         }),
     ] {
-        opts.spill = spill;
-        let out = search::run(&kernels, &opts).unwrap();
+        let tier = CompactOptions {
+            buckets: 1024,
+            spill,
+        };
+        let out = search::compact(Admitted::check(&kernels).unwrap(), &opts, &tier).unwrap();
         assert_eq!(out.extra["compact"]["buckets"], 1024);
-        assert_eq!(out.extra["spill"].is_object(), opts.spill.is_some());
+        assert_eq!(out.extra["spill"].is_object(), tier.spill.is_some());
         assert_eq!(out.stop, None);
         assert_eq!(
             (out.totals.gen_all, out.totals.distinct, out.totals.depth),
@@ -167,7 +177,7 @@ fn full_table(backend: CudaCompiler) {
     opts.slots = 1;
     opts.max_slots = 1;
     let start = Instant::now();
-    let out = search::verdict(&kernels, &opts).unwrap();
+    let out = search::verdict(Admitted::check(&kernels).unwrap(), &opts).unwrap();
     assert!(start.elapsed() < Duration::from_secs(15));
     let stop = out.stop.expect("two distinct states cannot fit one slot");
     assert_eq!(stop.err, search::ERR_TABLE_FULL);
@@ -176,6 +186,98 @@ fn full_table(backend: CudaCompiler) {
         LevelStop::Capacity(CapacityKind::TableFull)
     );
     assert_eq!(out.totals.distinct, 1);
+}
+
+/// A successor whose fingerprint traps stops the search, the liveness pass and the trace
+/// kernels with the steps before it, as `metal_stops_at_a_successor_whose_fingerprint_traps`
+/// checks on Metal. None takes it for a repeat of Init's state
+fn state_without_a_key(backend: CudaCompiler) {
+    let model = |live| {
+        let verified = warpspec_lir::verify(trapped_key::module(live)).unwrap();
+        let module = warpspec_lir::GpuModule::try_from(verified).unwrap();
+        Model::from_module(module, "trapped_key").unwrap()
+    };
+    let m = model(false);
+    let dev = device();
+    let kernels = compile(&dev, backend, &m, Program::Search, None).unwrap();
+    let opts = options(&m);
+    let exact = search::run(Admitted::check(&kernels).unwrap(), &opts).unwrap();
+    assert_eq!(exact.stop.map(|s| s.err), Some(search::ERR_ENCODING));
+    assert_eq!(exact.totals.distinct, 1);
+    let dir = tempfile::tempdir().unwrap();
+    for spill in [
+        None,
+        Some(SpillConfig {
+            dir: dir.path().into(),
+            ram: 1,
+            threads: 1,
+        }),
+    ] {
+        let tier = CompactOptions {
+            buckets: 1024,
+            spill,
+        };
+        let out = search::compact(Admitted::check(&kernels).unwrap(), &opts, &tier).unwrap();
+        assert_eq!(out.stop.map(|s| s.err), Some(search::ERR_ENCODING));
+    }
+
+    let mut tracer = Tracer::open(Admitted::check(&kernels).unwrap(), 0).unwrap();
+    assert!(matches!(
+        reconstruct(&mut tracer, Target::Invariant(1), 100),
+        Err(warpspec_trace::search::Error::Evidence(_))
+    ));
+    let path = reconstruct_ordered(&mut tracer, 100).unwrap();
+    assert_eq!(path.end, OrderedEnd::Successor);
+    let results: Vec<_> = path.edges().map(|e| e.result.clone()).collect();
+    assert_eq!(results, [Candidate::Trapped(vec![1])]);
+
+    // only direct PTX has liveness kernels
+    if backend == CudaCompiler::DirectPtx {
+        let m = model(true);
+        let kernels = live::compile_direct_live(&m, &dev.arch(), None).unwrap();
+        let opts = live::Options {
+            states: 2,
+            edges: 1,
+            deadlock: m.meta().check_deadlock,
+            device: 0,
+        };
+        let out = live::run_cuda(Admitted::check(&kernels).unwrap(), &opts).unwrap();
+        let live::Verdict::Stopped(stop) = out.verdict else {
+            panic!("the liveness pass answered {:?}", out.verdict);
+        };
+        assert_eq!(stop.err, search::ERR_ENCODING);
+    }
+}
+
+/// A level that holds a trap and a violation ends at the first of them in the order TLC checks
+/// successors: a violation that comes first is reported, and a trap that comes first is never
+/// taken for one, nor for a pass
+fn trap_beside_a_violation(backend: CudaCompiler) {
+    let dev = device();
+    for pair in trap_order::LEVELS {
+        let verified = warpspec_lir::verify(trap_order::module(trap_order::parent(pair))).unwrap();
+        let module = warpspec_lir::GpuModule::try_from(verified).unwrap();
+        let m = Model::from_module(module, "trap_order").unwrap();
+        let kernels = compile(&dev, backend, &m, Program::Search, None).unwrap();
+        let out = search::verdict(Admitted::check(&kernels).unwrap(), &options(&m)).unwrap();
+        let (err, code) = trap_order::End::level(pair);
+        let stop = out.stop.expect("neither a trap nor a violation passes");
+        assert_eq!((stop.err, stop.inv), (err, code), "{pair:?}");
+
+        let mut tracer = Tracer::open(Admitted::check(&kernels).unwrap(), 0).unwrap();
+        let path = reconstruct_ordered(&mut tracer, 100).unwrap();
+        assert_eq!(path.end, OrderedEnd::Successor, "{pair:?}");
+        let last = path.edges().last().expect("a step").result.clone();
+        let end = trap_order::End::first(pair);
+        let violated =
+            matches!(&last, Candidate::Kept { state, code: 1, .. } if *state == [end.state()]);
+        let trapped = last == Candidate::Trapped(vec![end.state()]);
+        assert_eq!(
+            (violated, trapped),
+            (end.code() == 1, end.code() != 1),
+            "{pair:?}: {last:?}"
+        );
+    }
 }
 
 fn cli(spec: &Path, cache: &Path, backend: Option<&str>) -> Command {
@@ -650,7 +752,7 @@ View == Weight[x]
     let model = cuda::model(&pkg).unwrap();
     assert!(model.meta().view && !model.meta().view_init_error);
     let kernels = compile(&device(), compiler, &model, Program::Search, None).unwrap();
-    let searched = search::verdict(&kernels, &options(&model)).unwrap();
+    let searched = search::verdict(Admitted::check(&kernels).unwrap(), &options(&model)).unwrap();
     assert_eq!(searched.stop.map(|s| s.err), Some(search::ERR_ENCODING));
     assert_eq!(searched.totals.distinct, 4);
 
@@ -734,6 +836,16 @@ macro_rules! matrix {
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn fixed_table_fills() {
                 full_table($backend);
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn a_state_without_a_key_keeps_its_steps() {
+                state_without_a_key($backend);
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn a_trap_beside_a_violation_keeps_their_order() {
+                trap_beside_a_violation($backend);
             }
             #[test]
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]

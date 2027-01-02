@@ -7,7 +7,7 @@ use warpspec_lir::meta::{InitCutoff, InitError, InitItem, ModelMeta, Stop};
 use warpspec_store::cset;
 
 use super::super::compact::MockDeviceCompact;
-use super::super::{PLAIN, base_meta, plain_cfg};
+use super::super::{PLAIN, admit, base_meta, plain_cfg};
 use super::MockBfsModel;
 use crate::abi::{ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL};
 use crate::bfs::{PlainConfig, run_plain};
@@ -37,7 +37,7 @@ const CHAIN: MockBfsModel = MockBfsModel {
 fn a_successor_without_a_key_stops_the_search_and_is_not_kept() {
     let meta = base_meta(vec![0], vec![]);
     for meta in both_loops(&meta) {
-        let out = run_plain(&CHAIN, &meta, &plain_cfg(64, 64), Instant::now()).unwrap();
+        let out = run_plain(&CHAIN, admit(&meta), &plain_cfg(64, 64), Instant::now()).unwrap();
         assert_eq!(out.stop, Some(Stop::new(ERR_ENCODING, 0)));
         assert_eq!((out.totals.distinct, out.totals.gen_all), (2, 3));
     }
@@ -55,7 +55,7 @@ fn a_successor_without_a_key_stops_the_search_and_is_not_kept() {
             levels: false,
             progress: None,
         };
-        let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+        let out = run_device_compact(&mut dev, admit(&meta), &cfg, Instant::now()).unwrap();
         assert_eq!(out.stop, Some(Stop::new(ERR_ENCODING, 0)));
         assert_eq!((out.totals.distinct, out.totals.gen_all), (2, 3));
     }
@@ -69,7 +69,7 @@ fn an_initial_state_without_a_key_has_no_verdict() {
         ..CHAIN
     };
     for meta in both_loops(&base_meta(vec![0, 2, 1], vec!["Inv"])) {
-        let out = run_plain(&dev, &meta, &plain_cfg(64, 64), Instant::now());
+        let out = run_plain(&dev, admit(&meta), &plain_cfg(64, 64), Instant::now());
         assert!(
             matches!(
                 out,
@@ -121,7 +121,7 @@ fn a_refill_keeps_the_failure_the_full_attempt_found() {
         (&keyless, Stop::new(ERR_ENCODING, 0)),
     ] {
         for meta in both_loops(&base_meta(vec![0], vec!["A", "B"])) {
-            let out = run_plain(dev, &meta, &SMALL_TABLE, Instant::now()).unwrap();
+            let out = run_plain(dev, admit(&meta), &SMALL_TABLE, Instant::now()).unwrap();
             assert_eq!(out.stop, Some(stop));
             assert_eq!(out.totals.distinct, 21);
             assert_eq!(out.slots, 64);
@@ -130,7 +130,7 @@ fn a_refill_keeps_the_failure_the_full_attempt_found() {
                 max_slots: 16,
                 ..SMALL_TABLE
             };
-            let out = run_plain(dev, &meta, &fixed, Instant::now()).unwrap();
+            let out = run_plain(dev, admit(&meta), &fixed, Instant::now()).unwrap();
             assert_eq!(
                 LevelStop::try_from(out.stop.expect("a full table stops the search")),
                 Ok(LevelStop::Capacity(CapacityKind::TableFull))
@@ -145,7 +145,7 @@ fn zero_and_half_equal_keys_name_different_states() {
     let counts = |fp: fn(u64) -> u64| {
         let dev = MockBfsModel { fp, ..FORK };
         both_loops(&base_meta(vec![0], vec![])).map(|meta| {
-            let out = run_plain(&dev, &meta, &SMALL_TABLE, Instant::now()).unwrap();
+            let out = run_plain(&dev, admit(&meta), &SMALL_TABLE, Instant::now()).unwrap();
             assert_eq!(out.stop, None);
             let Totals {
                 init,
@@ -173,7 +173,7 @@ fn a_zero_key_is_a_class_of_its_own_in_init() {
     };
     let mut meta = base_meta(vec![0, 1, 3], vec!["Inv"]);
     meta.view = true;
-    let out = run_plain(&dev, &meta, &plain_cfg(64, 64), Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &plain_cfg(64, 64), Instant::now()).unwrap();
     assert_eq!(
         out.stop,
         Some(Stop::in_init(

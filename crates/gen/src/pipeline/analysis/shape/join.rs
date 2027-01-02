@@ -25,6 +25,26 @@ pub(crate) fn joined(mut keys: Vec<CanonValue>, more: &[CanonValue]) -> Vec<Cano
     keys
 }
 
+/// The span of `xs` where every one is an integer and there is one
+fn integers(xs: &[CanonValue]) -> Option<Span> {
+    let mut ints = xs.iter().map(|x| match x.node() {
+        Node::Int(i) => Some(i64::from(i)),
+        Node::Bool(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Unsorted(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => None,
+    });
+    let first = ints.next()??;
+    let (lo, hi) = ints.try_fold((first, first), |(lo, hi), i| {
+        i.map(|i| (lo.min(i), hi.max(i)))
+    })?;
+    Some(Span::new(lo, hi))
+}
+
 impl<'t, C: Claim> Shapes<'t, C> {
     /// `id` as a structure, a known value no longer one
     pub fn open(&mut self, id: ShapeId<C>) -> ShapeId<C> {
@@ -38,7 +58,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
         let shape = match v.node() {
             Node::Bool(_) | Node::Str(_) | Node::Model(_) => Shape::Atoms([v.clone()].into()),
             Node::Int(i) => Shape::Int(Span::new(i.into(), i.into())),
-            Node::Set(xs) => {
+            Node::Set(xs) | Node::Unsorted(xs) => {
                 let elem = self.join_values(xs);
                 Shape::Set {
                     elem,
@@ -59,11 +79,11 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 Shape::Records([Row(row.into())].into())
             }
             Node::Fun(kv) => {
-                let vals: Vec<CanonValue> = kv.iter().map(|(_, x)| x.clone()).collect();
-                Shape::Fun {
-                    keys: kv.iter().map(|(k, _)| k.clone()).collect(),
-                    range: self.join_values(&vals),
-                }
+                let keys = kv.iter().map(|(k, _)| k.clone()).collect();
+                let vals = kv.iter().map(|(_, x)| self.value(x.clone())).collect();
+                let out = self.valued(keys, vals);
+                self.opened.insert(id, out);
+                return out;
             }
         };
         let out = self.add(shape);
@@ -71,7 +91,10 @@ impl<'t, C: Claim> Shapes<'t, C> {
         out
     }
 
-    pub(super) fn join_values(&mut self, xs: &[CanonValue]) -> ShapeId<C> {
+    pub(in crate::pipeline::analysis) fn join_values(&mut self, xs: &[CanonValue]) -> ShapeId<C> {
+        if let Some(span) = integers(xs) {
+            return self.int(span);
+        }
         let ids: Vec<ShapeId<C>> = xs.iter().map(|x| self.value(x.clone())).collect();
         self.join_all(ids)
     }
@@ -195,11 +218,21 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 self.canonicalize_rows(&mut rows, mode);
                 Shape::Records(rows.into())
             }
-            (Shape::Fun { keys, range: x }, Shape::Fun { keys: k, range: y }) if keys == k => {
+            (
                 Shape::Fun {
                     keys,
-                    range: self.join_with(x, y, mode),
-                }
+                    range: x,
+                    own: xs,
+                },
+                Shape::Fun {
+                    keys: k,
+                    range: y,
+                    own: ys,
+                },
+            ) if keys == k => {
+                let range = self.join_with(x, y, mode);
+                let own = self.paired((x, xs), (y, ys), |s, x, y| s.join_with(x, y, mode));
+                self.ranged(keys, range, own)
             }
             _ => match (self.graph(a), self.graph(b)) {
                 (Some(f), Some(g)) => {

@@ -2458,6 +2458,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_where_the_previous_release_reached_a_limit_fails_the_record() {
+        for (limit, name) in [("timeout", "time"), ("memory", "memory")] {
+            let mut v = good();
+            *corpus_run(&mut v, "jit", PAXOS, "baseline") = json!(limit);
+            assert_eq!(violations(&v), []);
+            *corpus_run(&mut v, "jit", PAXOS, "candidate") =
+                json!({"stopped":{"stop":"generation","exit_code":1,"backend":"jit"}});
+            let found = violations(&v);
+            let [Violation::InvalidSummary { detail }] = found.as_slice() else {
+                panic!("one violation, not {found:?}")
+            };
+            assert_eq!(
+                *detail,
+                format!(
+                    "jit corpus run of {PAXOS}: the candidate stopped (generation) where the \
+                     baseline reached the {name} limit, and no accepted stop covers it"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn repeatable_answers_with_variable_tlc_counts_are_unjudged() {
         use summaries::{CorpusConfig, OracleResult, Pair, judge_pair};
         let rows = summaries::oracles().unwrap();
@@ -2481,7 +2503,7 @@ mod tests {
                     .unwrap();
             assert_eq!(
                 judge_pair(cfg, CorpusConfig::Jit, &pair, rows[cfg].success()),
-                Ok(false)
+                Ok(summaries::PairResult::NoEvidence)
             );
         }
         assert_eq!(violations(&v), []);
@@ -2564,7 +2586,7 @@ mod tests {
         let pair = serde_json::from_value(json!({"baseline":refuted,"candidate":stop})).unwrap();
         assert_eq!(
             summaries::judge_pair(cfg, summaries::CorpusConfig::CpuJit, &pair, None),
-            Ok(false)
+            Ok(summaries::PairResult::NoEvidence)
         );
         assert!(one_invalid(&run(confirmed.clone(), stop)));
         assert!(one_invalid(&run(refuted.clone(), json!("timeout"))));
@@ -2585,7 +2607,7 @@ mod tests {
 
     #[test]
     fn only_old_baselines_can_record_legacy_gpu_and_stop_reports() {
-        use summaries::{CorpusConfig, Pair, judge_pair};
+        use summaries::{CorpusConfig, Pair, PairResult, judge_pair};
         let judge = |baseline: &Value, candidate: &Value| {
             let pair: Pair =
                 serde_json::from_value(json!({"baseline":baseline,"candidate":candidate})).unwrap();
@@ -2626,7 +2648,7 @@ mod tests {
             ),
         ] {
             baseline[key]["legacy"] = json!({"version":"0.4.0","cpu_backend":engine});
-            assert_eq!(judge(&baseline, candidate), Ok(false));
+            assert_eq!(judge(&baseline, candidate), Ok(PairResult::NoEvidence));
             assert!(judge(candidate, &baseline).is_err());
             baseline[key]["legacy"]["version"] = json!("0.5.0");
             assert!(judge(&baseline, candidate).is_err());
@@ -2655,7 +2677,7 @@ mod tests {
 
     #[test]
     fn a_narrow_stop_may_replace_a_wrong_answer_but_never_counts() {
-        use summaries::{CorpusConfig, Pair, Totals, judge_pair};
+        use summaries::{CorpusConfig, Limit, Pair, PairResult, Totals, judge_pair};
         let mut v = good();
         let right = corpus_run(&mut v, "jit", PAXOS, "baseline").clone();
         let tlc: Totals = serde_json::from_value(right["answer"]["totals"].clone()).unwrap();
@@ -2691,10 +2713,19 @@ mod tests {
                 "runner:unsettled",
             ] {
                 let candidate = json!({"stopped":{"backend":null,"stop":kind,"exit_code":1}});
-                assert_eq!(judge(baseline, &candidate), Ok(false), "{kind}");
+                let expected = if baseline == &json!("timeout") {
+                    // nobody knows what the baseline would have answered
+                    PairResult::StoppedAtLimit {
+                        limit: Limit::Time,
+                        stop: serde_json::from_value(json!(kind)).unwrap(),
+                    }
+                } else {
+                    PairResult::NoEvidence
+                };
+                assert_eq!(judge(baseline, &candidate), Ok(expected), "{kind}");
             }
         }
-        assert_eq!(judge(&wrong, &right), Ok(true));
+        assert_eq!(judge(&wrong, &right), Ok(PairResult::Verified));
         assert!(judge(&wrong, &wrong).is_err());
         assert!(judge(&wrong, &json!("timeout")).is_err());
         // TLC's answer, once given, may not give way to a stop

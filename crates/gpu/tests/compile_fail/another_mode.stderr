@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/another_mode.rs:6:39
+  |
+6 |     let _ = run_host_compact(adapter, admitted, 1, false);
+  |             ----------------          ^^^^^^^^ expected `Admitted<'_, Compact>`, found `Admitted<'_, Search>`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `Admitted<'_, warpspec_lir::admission::Compact>`
+             found struct `Admitted<'_, warpspec_lir::admission::Search>`
+note: function defined here
+ --> src/compact/host.rs
+  |
+  | pub fn run_host_compact<D: SpillDevice>(
+  |        ^^^^^^^^^^^^^^^^

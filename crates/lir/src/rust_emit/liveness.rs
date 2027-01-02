@@ -24,13 +24,8 @@ pub(super) fn emit_live_module(
     features: &mut EmittedFeatures,
     out: &mut String,
 ) -> R<()> {
-    if live.funcs.iter().any(|f| f.name == "live_tableau")
-        && (!has_view || !live.tables.contains_key("tableau_atoms"))
-    {
-        return Err(
-            "live_tableau requires meta.view = true and TABLEAU_ATOMS so re-lowering retains it"
-                .into(),
-        );
+    if !has_view && live.funcs.iter().any(|f| f.name == "live_tableau") {
+        return Err("live_tableau is evaluated only under a VIEW, which the model lacks".into());
     }
     let lm = live.meta()?;
     let live_names: HashSet<&str> = live.funcs.iter().map(|f| f.name.as_str()).collect();
@@ -185,22 +180,18 @@ pub(super) fn emit_live_module(
     }
     writeln!(out, "    ];").unwrap();
 
-    if !lm.tableau_atoms.is_empty() || live.tables.contains_key("tableau_atoms") {
-        writeln!(
-            out,
-            "    pub const TABLEAU_ATOMS: &[u32] = {};",
-            fmt_u32_slice(&lm.tableau_atoms)
-        )
-        .unwrap();
-    }
-    if !lm.safety_sinks.is_empty() || live.tables.contains_key("safety_sinks") {
-        writeln!(
-            out,
-            "    pub const SAFETY_SINKS: &[u32] = {};",
-            fmt_u32_slice(&lm.safety_sinks)
-        )
-        .unwrap();
-    }
+    writeln!(
+        out,
+        "    pub const TABLEAU_ATOMS: &[u32] = {};",
+        fmt_u32_slice(&lm.tableau_atoms)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    pub const SAFETY_SINKS: &[u32] = {};",
+        fmt_u32_slice(&lm.safety_sinks)
+    )
+    .unwrap();
     out.push('\n');
 
     for f in &live.funcs {

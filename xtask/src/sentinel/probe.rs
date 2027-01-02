@@ -248,6 +248,7 @@ impl Model {
             cfg: &cfg,
             limit: LIMIT,
             flags: self.expected.flags(),
+            folder: None,
         };
         let expected = self.expected.expected();
         match check {
@@ -303,6 +304,7 @@ impl Scaling {
             cfg: &cfg,
             limit: LIMIT,
             flags: &[],
+            folder: None,
         };
         let expected = Expected::Success(size.totals);
         let run = || -> Result<_> {

@@ -1,13 +1,14 @@
 //! The lasso a counterexample shows, sought inside the component that was found
 
+use warpspec_abi::kernel::{
+    HERE, NEED_ACCEPT, NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, P_CUR, P_HIT, P_HIT_U,
+    P_HIT_V, P_ROOT, P_START,
+};
+
 use crate::isa::{Atom, Body, Class, It, Op2, Reg, Src};
 use crate::kernels::mov;
 use crate::live::product::{Edge, Pp, Prod, Row};
 use crate::live::words::{and, atom, bit, cas32, eq32, ld32, or, st32, when, words_at};
-use crate::live::{
-    HERE, NEED_ACCEPT, NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, P_CUR, P_HIT, P_HIT_U,
-    P_HIT_V, P_ROOT, P_START,
-};
 
 impl Prod<'_> {
     /// The lasso's component root + 1
@@ -33,11 +34,11 @@ impl Prod<'_> {
     fn meets(&self, b: &mut Body, p: &Pp, v: Reg, sb: &[Reg], q: u32) -> Reg {
         let need = b.cvt(It::U32, It::U64, p.need);
         let x = b.cvt(It::U32, It::U64, p.need_x);
-        let as_cell = eq32(b, need, NEED_CELL);
+        let as_cell = eq32(b, need, u64::from(NEED_CELL));
         let is_v = eq32(b, x, v);
         let mut met = and(b, as_cell, is_v);
         if !self.acc[q as usize].is_empty() {
-            let as_accept = eq32(b, need, NEED_ACCEPT);
+            let as_accept = eq32(b, need, u64::from(NEED_ACCEPT));
             for &i in &self.acc[q as usize] {
                 let is_i = eq32(b, x, u64::from(i));
                 let y = and(b, as_accept, is_i);
@@ -45,7 +46,7 @@ impl Prod<'_> {
             }
         }
         if !self.live.fair.is_empty() {
-            let as_disabled = eq32(b, need, NEED_DISABLED);
+            let as_disabled = eq32(b, need, u64::from(NEED_DISABLED));
             for (j, fair) in self.live.fair.iter().enumerate() {
                 let is_j = eq32(b, x, j as u64);
                 let en = bit(b, sb, fair.enabled);
@@ -101,9 +102,9 @@ impl Prod<'_> {
         let deeper = b.op2(Op2::Add, It::U32, depth, 1);
         let need = b.cvt(It::U32, It::U64, p.need);
         let x = b.cvt(It::U32, It::U64, p.need_x);
-        let mut edge_ok = eq32(b, need, NEED_ANY_EDGE);
+        let mut edge_ok = eq32(b, need, u64::from(NEED_ANY_EDGE));
         if !self.live.fair.is_empty() {
-            let as_taken = eq32(b, need, NEED_TAKEN);
+            let as_taken = eq32(b, need, u64::from(NEED_TAKEN));
             for (j, fair) in self.live.fair.iter().enumerate() {
                 let is_j = eq32(b, x, j as u64);
                 let taken = bit(b, &e.eb, fair.step);

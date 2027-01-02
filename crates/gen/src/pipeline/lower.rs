@@ -55,13 +55,14 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedCodes};
 use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
 use self::compare::Compared;
 use self::parts::{Parts, Vars};
 use self::regions::Regions;
-use self::rep::{CompoundKeys, Rep, Universes};
+use self::rep::{Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
@@ -236,10 +237,6 @@ fn prepare_layout(
         layout,
         &input.startup.tree,
         input.names,
-        match input.request.target().is_gpu() {
-            true => CompoundKeys::Refused,
-            false => CompoundKeys::Indexed,
-        },
         symmetry,
         core.registers(),
     )?;
@@ -280,8 +277,16 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
     prepare(core, control)
         .and_then(|p| {
             let words = p.words as usize;
+            let tree = &core.layout().input().startup.tree;
             let judge = judge(core, p.symmetry_mode.as_ref());
-            init::states(core.verified(), &p.fields, &p.u, judge, words, control)
+            init::states(
+                core.verified(),
+                &p.fields,
+                &p.u,
+                (judge, tree),
+                words,
+                control,
+            )
         })
         .map_err(ControlledError::unbounded)
 }
@@ -319,8 +324,16 @@ fn build_raw(
         symmetry_mode,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
+    let tree = &input.startup.tree;
     let judge = judge(core, symmetry_mode.as_ref());
-    let mut init = init::states(core.verified(), &fields, &u, judge, words as usize, control)?;
+    let mut init = init::states(
+        core.verified(),
+        &fields,
+        &u,
+        (judge, tree),
+        words as usize,
+        control,
+    )?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {
@@ -334,11 +347,12 @@ fn build_raw(
         )?
     };
     let tested = rep::tested_sets(program);
+    let used = state::used_bits(&fields, words)?;
     let vars = Vars {
         fields: &fields,
         reps: &var_reps,
         u: &u,
-        words: words as usize,
+        used: &used,
     };
     let parts = Parts::of(program, vars);
     let codecs = Codecs::of(program, vars, &parts, repeats);
@@ -360,6 +374,7 @@ fn build_raw(
         codecs: &codecs,
         regions: &regions,
         words,
+        used: &used,
         control,
     };
     if l.view.is_some() {
@@ -393,7 +408,16 @@ fn build_raw(
     } else {
         PrunedChecks::Dropped
     };
-    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
+    // a probe may leave out an active check, which its module records so that no verdict
+    // reader takes it; the analysis declined a verdict's compile of such a check already
+    let configured = match uncompiled_checks(input) {
+        Ok(()) => ConfiguredChecks::Compiled,
+        Err(d) => match request.purpose() {
+            ModelPurpose::Probe => ConfiguredChecks::LeftOut,
+            ModelPurpose::VerdictReady => return Err(d.into()),
+        },
+    };
+    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned, configured)?;
     m.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
         &decoder,
         m.intern.as_ref(),
@@ -414,15 +438,6 @@ fn build_raw(
     {
         m.meta.dense_key_bits = plan.schema.total_bits.bits();
     }
-    // a probe may leave out an active check, which its module records so that no verdict
-    // reader takes it; the analysis declined a verdict's compile of such a check already
-    m.meta.dropped_checks = match uncompiled_checks(input) {
-        Ok(()) => false,
-        Err(d) => match request.purpose() {
-            ModelPurpose::Probe => true,
-            ModelPurpose::VerdictReady => return Err(d.into()),
-        },
-    };
     Ok((verified(m, request.purpose())?, decoder))
 }
 
@@ -443,8 +458,8 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
             }
             ranked(x, tree)
         }),
-        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => ranked(range, tree),
-        VarRepr::Seq { elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
+        VarRepr::Function { range: elem, .. } | VarRepr::Seq { elem, .. } => ranked(elem, tree),
+        VarRepr::Map { range: elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
     }
 }
 
@@ -499,6 +514,34 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
     }
 }
 
+/// Whether every INVARIANT and PROPERTY of the cfg has code
+#[derive(Clone, Copy)]
+enum ConfiguredChecks {
+    Compiled,
+    LeftOut,
+}
+
+/// Which of the checks TLC makes the module lowered from these holds
+fn coverage(pruned: &PrunedChecks, configured: ConfiguredChecks) -> CheckCoverage {
+    let lowered = match pruned {
+        PrunedChecks::None => Some(warpspec_lir::PrunedChecks::NotNeeded),
+        PrunedChecks::Kept { init } => Some(warpspec_lir::PrunedChecks::Lowered(
+            PrunedCodes::canonical(init.iter().map(|p| p.code).collect()),
+        )),
+        PrunedChecks::Dropped => None,
+    };
+    match (configured, lowered) {
+        (ConfiguredChecks::Compiled, Some(pruned)) => CheckCoverage::Complete(pruned),
+        (ConfiguredChecks::Compiled, None) => CheckCoverage::Incomplete(MissingChecks::Pruned),
+        (ConfiguredChecks::LeftOut, Some(pruned)) => {
+            CheckCoverage::Incomplete(MissingChecks::Configured(pruned))
+        }
+        (ConfiguredChecks::LeftOut, None) => {
+            CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned)
+        }
+    }
+}
+
 fn module(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -506,6 +549,7 @@ fn module(
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
+    configured: ConfiguredChecks,
 ) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
     let input = core.layout().input();
     let layout = core.layout().plan();
@@ -531,7 +575,8 @@ fn module(
         input.request.target().is_gpu(),
     );
     let decoder = decode::layout(l, &layout.schema, &actions)?;
-    let pruned_checks = *pruned != PrunedChecks::None;
+    let coverage = coverage(pruned, configured);
+    let pruned_checks = coverage.needs_pruned_checks();
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
     let Ok(slots) = u32::try_from(actions.len()) else {
@@ -547,7 +592,7 @@ fn module(
         );
     }
     let masks = u64::from(slots.div_ceil(64));
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, coverage);
     out.set_init(words, init.words.clone(), init.generated)
         .set_check_deadlock(input.config.check_deadlock)
         .set_invariants(
@@ -567,14 +612,12 @@ fn module(
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
             })
             .collect();
-        meta.pruned_checks = pruned_checks;
         if !init.pruned.is_empty() {
             // the places of the kept states, then of the pruned ones that fail a check
             let failing: &[FailingInit] = match pruned {
                 PrunedChecks::Kept { init } => init,
                 PrunedChecks::None | PrunedChecks::Dropped => &[],
             };
-            meta.init_pruned = failing.iter().map(|p| p.code).collect();
             meta.init_at = init
                 .at
                 .iter()
@@ -601,11 +644,6 @@ fn module(
             meta.one_worker = rt.one_worker;
             meta.prints = rt.prints;
             meta.recovery = Some(rt.recovery.clone());
-        }
-        if checking {
-            meta.pruned_lowered = true;
-            meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
-            meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
         }
     }
     out.add_abi_model_consts()?;
@@ -800,7 +838,7 @@ B == [][x = 1 => Calm]_vars
             let Liveness::Lowered(atoms) = std::mem::take(&mut m.live) else {
                 panic!("missing action properties");
             };
-            assert_eq!(atoms.step_atoms, 2);
+            assert_eq!(atoms.tables.step_atoms, 2);
             m.funcs.extend(atoms.funcs);
             let lir = Interp::new(&m).unwrap();
             let words = |s: &[u64]| {

@@ -1,9 +1,8 @@
 ---- MODULE CodeLimit ----
 \* A message set over 400 values, each received by marking its slot of a function if it is
-\* past 200. As a bitset every action unrolls per value, over 1 MB of code: under the default
-\* --max-code-mb it generates so, and under --max-code-mb 1 the set is held as interned
-\* handles instead, where Recv's IF, which assigns in both arms, forks at a member, and a
-\* loop over interned values cannot fork
+\* past 200. As a bitset every action unrolls per value, which is under 1 MB of code over 400
+\* values and more than that over 600, where --max-code-mb 1 stops it. Recv's IF assigns in
+\* both arms
 EXTENDS Naturals
 
 VARIABLES msgs, got, sent

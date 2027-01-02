@@ -1,0 +1,59 @@
+{
+  "list": {
+    "id": "tlc-view-view",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "StepsView",
+    "ask": {
+      "tlc": [
+        "-view"
+      ]
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsView.cfg": "7e6aede0170dd8fb99ab049b1cb296f6128cca71549f56b55067811be61079f8"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 0,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": null,
+      "trace": [],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

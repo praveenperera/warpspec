@@ -116,7 +116,8 @@ impl From<ChecksRefusal> for Metadata {
             ChecksRefusal::Init(e) => Self::Init(e),
             ChecksRefusal::SkippedPruned
             | ChecksRefusal::DroppedChecks
-            | ChecksRefusal::MissingLiveness(_)
+            | ChecksRefusal::NoLiveness
+            | ChecksRefusal::UnsupportedLiveness(_)
             | ChecksRefusal::PrunedLiveness
             | ChecksRefusal::SymmetryLiveness
             | ChecksRefusal::ViewLiveness
@@ -148,8 +149,6 @@ pub enum Mismatch {
     /// The request asks for temporal checks the model does not make, the model makes ones it
     /// does not ask for, or the run has no liveness pass to check the PROPERTIES with
     Liveness,
-    /// The device settles only the exact in-memory search, not `--compact` or `--spill`
-    Storage,
     /// The request was admitted for another backend than the runner's
     Backend { request: Backend, runner: Runner },
     /// The package was not compiled for a GPU verdict, so it has no verified GPU artifact
@@ -175,9 +174,6 @@ impl fmt::Display for Mismatch {
             ),
             Self::Liveness => f.write_str(
                 "the GPU run does not check the PROPERTIES the request and the model name",
-            ),
-            Self::Storage => f.write_str(
-                "the GPU settles only the exact in-memory search, not --compact or --spill",
             ),
             Self::Backend { request, runner } => write!(
                 f,
@@ -644,9 +640,6 @@ pub fn run_package(
                     batch: 1,
                     deadlock: request.claim().deadlock,
                     fit_frontier: true,
-                    compact: None,
-                    spill: None,
-                    threads: 1,
                     levels: false,
                     progress: None,
                     dense: false,

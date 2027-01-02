@@ -29,11 +29,6 @@ impl NodeBudget {
         self.used += cost;
         Ok(())
     }
-
-    /// The work done since `earlier`, a snapshot of the same budget
-    pub fn since(&self, earlier: Self) -> u64 {
-        self.used.saturating_sub(earlier.used)
-    }
 }
 
 #[cfg(kani)]
@@ -74,7 +69,7 @@ mod tests {
     #[test]
     fn shared_selects_keep_local_reads() {
         for n in [2, 4, 6, 8, 10, 12, 16, 20] {
-            let mut m = ModuleBuilder::new();
+            let mut m = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
             m.func("chain", Ty::Int(Int::U64), false, |f| {
                 let mut b = f.body();
                 let mut x = StagedVal::u64(7);
@@ -106,7 +101,7 @@ mod tests {
     fn branches_and_functions_cannot_reset_the_budget() {
         let mut budget = NodeBudget::default();
         budget.charge(NODE_LIMIT.get() - 6).unwrap();
-        let mut m = ModuleBuilder::with_budget(budget);
+        let mut m = ModuleBuilder::with_budget(budget, crate::CheckCoverage::UNPRUNED);
         m.func("one", Ty::Unit, false, |f| {
             let mut b = f.body();
             b.if_then(StagedVal::bool(true), |b| {

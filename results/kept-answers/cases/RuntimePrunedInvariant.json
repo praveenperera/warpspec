@@ -1,0 +1,298 @@
+{
+  "case": {
+    "id": "RuntimePrunedInvariant",
+    "spec": "tests/specs/RuntimePrunedInvariant.tla",
+    "cfg": "RuntimePrunedInvariant"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimePrunedInvariant.cfg": "05c64e3c796fa76f3bdce5da129c58126e80172bd77d6fb9ec2a8aef79542cdd",
+    "RuntimePrunedInvariant.tla": "5a962bd13b82aa42c8555f3667b4299e38ef4edc4f9543d41b7e842b6b7920ef"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet)"
+          }
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv runs TLC's TLCGet, TLCSet, Print or PrintT and may fail on a successor the CONSTRAINT prunes, where TLC checks it and warpspec does not yet"
+      }
+    }
+  }
+}

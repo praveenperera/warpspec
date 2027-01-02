@@ -161,36 +161,40 @@ impl CompiledArena {
         gm::is_a_bag(self.get(), x)
     }
 
-    pub fn eq(&self, x: u32, y: u32) -> (bool, bool) {
-        gm::eq(self.get(), x, y)
+    pub fn eq(&self, x: u32, y: u32, held: u32) -> (bool, bool) {
+        gm::eq(self.get(), x, y, held)
     }
 
-    pub fn mem(&self, x: u32, s: u32) -> (bool, bool) {
-        gm::mem(self.get(), x, s)
+    pub fn mem(&self, x: u32, s: u32, held: u32) -> (bool, bool) {
+        gm::mem(self.get(), x, s, held)
     }
 
-    pub fn union(&self, x: u32, y: u32) -> (u32, bool) {
-        gm::union(self.get(), x, y)
+    pub fn union(&self, x: u32, y: u32, held: u32) -> (u32, bool) {
+        gm::union(self.get(), x, y, held)
     }
 
-    pub fn inter(&self, x: u32, y: u32) -> (u32, bool) {
-        gm::inter(self.get(), x, y)
+    pub fn inter(&self, x: u32, y: u32, held: u32) -> (u32, bool) {
+        gm::inter(self.get(), x, y, held)
     }
 
-    pub fn diff(&self, x: u32, y: u32) -> (u32, bool) {
-        gm::diff(self.get(), x, y)
+    pub fn diff(&self, x: u32, y: u32, held: u32) -> (u32, bool) {
+        gm::diff(self.get(), x, y, held)
     }
 
-    pub fn subseteq(&self, x: u32, y: u32) -> (bool, bool) {
-        gm::subseteq(self.get(), x, y)
+    pub fn subseteq(&self, x: u32, y: u32, held: u32) -> (bool, bool) {
+        gm::subseteq(self.get(), x, y, held)
+    }
+
+    pub fn is_injective(&self, f: u32, held: u32) -> (bool, bool) {
+        gm::is_injective(self.get(), f, held)
     }
 
     pub fn card(&self, s: u32) -> (i64, bool) {
         tlc_int(gm::card(self.get(), s))
     }
 
-    pub fn big_union(&self, s: u32) -> (u32, bool) {
-        gm::big_union(self.get(), s)
+    pub fn big_union(&self, s: u32, held: u32) -> (u32, bool) {
+        gm::big_union(self.get(), s, held)
     }
 
     pub fn powerset(&self, s: u32) -> (u32, bool) {
@@ -226,28 +230,28 @@ impl CompiledArena {
         usize::try_from(n).is_ok_and(|n| gm::is_tuple(self.get(), x, n))
     }
 
-    pub fn apply(&self, f: u32, x: u32) -> (u32, bool) {
-        gm::apply(self.get(), f, x)
+    pub fn apply(&self, f: u32, x: u32, held: u32) -> (u32, bool) {
+        gm::apply(self.get(), f, x, held)
     }
 
     pub fn field(&self, r: u32, name: u32) -> (u32, bool) {
         gm::field(self.get(), r, name)
     }
 
-    pub fn except(&self, f: u32, x: u32, v: u32) -> (u32, bool) {
-        gm::except(self.get(), f, x, v)
+    pub fn except(&self, f: u32, x: u32, v: u32, held: u32) -> (u32, bool) {
+        gm::except(self.get(), f, x, v, held)
     }
 
-    pub fn range(&self, f: u32) -> (u32, bool) {
-        gm::range(self.get(), f)
+    pub fn range(&self, f: u32, held: u32) -> (u32, bool) {
+        gm::range(self.get(), f, held)
     }
 
     pub fn domain(&self, f: u32) -> (u32, bool) {
         gm::domain(self.get(), f)
     }
 
-    pub fn func_merge(&self, f: u32, g: u32) -> (u32, bool) {
-        gm::func_merge(self.get(), f, g)
+    pub fn func_merge(&self, f: u32, g: u32, held: u32) -> (u32, bool) {
+        gm::func_merge(self.get(), f, g, held)
     }
 
     pub fn single(&self, x: u32, v: u32) -> (u32, bool) {
@@ -332,8 +336,8 @@ impl CompiledArena {
     }
 
     /// The set of buffer `v`'s handles, consuming it
-    pub fn set_of_vec(&self, v: u64) -> (u32, bool) {
-        Bufs::consume(v, |b| gm::set_of(self.get(), &b.one))
+    pub fn set_of_vec(&self, v: u64, held: u32) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::set_of(self.get(), &b.one, held))
     }
 
     /// The sequence of buffer `v`'s handles, consuming it
@@ -347,8 +351,8 @@ impl CompiledArena {
     }
 
     /// The function of buffer `v`'s (key, value) pairs, consuming it
-    pub fn fun_of_vec(&self, v: u64) -> (u32, bool) {
-        Bufs::consume(v, |b| gm::fun_of(self.get(), &b.two))
+    pub fn fun_of_vec(&self, v: u64, held: u32) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::fun_of(self.get(), &b.two, held))
     }
 
     /// Reject an invalid state handle before sending any part of it to the visitor
@@ -359,7 +363,7 @@ impl CompiledArena {
             ArenaVal::Int(i) => v.int(i64::from(*i)),
             ArenaVal::Str(s) => v.string(gm::str_of(a, *s)),
             ArenaVal::Model(m) => v.model_value(gm::model_name(a, *m)),
-            ArenaVal::Set(xs) => self.visit_all(Kind::Set, xs, v)?,
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => self.visit_all(Kind::Set, xs, v)?,
             ArenaVal::Seq(xs) => self.visit_all(Kind::Seq, xs, v)?,
             ArenaVal::Record(fs) => {
                 let record = a.prints_as_record(fs);
@@ -487,7 +491,7 @@ macro_rules! arena_reader {
                 ArenaVal::Int(i) => $val::Int(i64::from(*i)),
                 ArenaVal::Str(s) => $val::Str(($text)(gm::str_of(a, *s))),
                 ArenaVal::Model(m) => $val::Model(($text)(gm::model_name(a, *m))),
-                ArenaVal::Set(xs) => $val::Set(each(xs)?),
+                ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => $val::Set(each(xs)?),
                 ArenaVal::Seq(xs) => $val::Seq(each(xs)?),
                 ArenaVal::Record(fs) if !a.prints_as_record(fs) => $val::Fun(
                     fs.iter().map(|(n,x)| Ok(($val::Str(($text)(gm::str_of(a,*n))), $name(a,x.raw())?))).collect::<Rt<_>>()?
@@ -506,6 +510,9 @@ macro_rules! arena_reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every class TLC may hold an operand in
+    const ANY: u32 = warpspec_value::canon::Held::ANY.bits();
 
     #[derive(Default)]
     struct Text(String);
@@ -543,7 +550,7 @@ mod tests {
         a.vec_push(v, two);
         a.vec_push(v, one);
         a.vec_push(v, two);
-        let (s, ok) = a.set_of_vec(v);
+        let (s, ok) = a.set_of_vec(v, ANY);
         assert!(ok);
         assert_eq!(a.members(s), ((s, 2), true));
         assert_eq!([a.at(s, 0), a.at(s, 1), a.at(s, 2)], [one, two, FAILED]);
@@ -593,7 +600,7 @@ mod tests {
             let v = arena.vec_new();
             arena.vec_push(v, x);
             arena.vec_push(v, y);
-            assert!(arena.set_of_vec(v).1);
+            assert!(arena.set_of_vec(v, ANY).1);
         };
         make_set(a1, a1);
         make_set(a1, z);
@@ -634,7 +641,7 @@ mod tests {
         let v = arena.vec_new();
         arena.vec_push(v, z);
         arena.vec_push(v, a);
-        assert_eq!(arena.set_of_vec(v), (names, true));
+        assert_eq!(arena.set_of_vec(v, ANY), (names, true));
         assert_eq!([arena.at(names, 0), arena.at(names, 1)], [z, a]);
         assert_eq!(arena.single(z, names), (record, true));
         assert_eq!(arena.field(record, field), (names, true));
@@ -657,7 +664,7 @@ mod tests {
         };
         assert_eq!(a.get().intern_int(2), Err(RtError::Stop(full.clone())));
         assert_eq!(a.int(2), (FAILED, false));
-        assert_eq!(a.eq(FAILED, FAILED), (false, false));
+        assert_eq!(a.eq(FAILED, FAILED, ANY), (false, false));
         assert_eq!(a.append(a.get().empty_seq().raw(), FAILED), (FAILED, false));
         assert_eq!(a.int(1), (one, true));
         assert_eq!(a.get().len(), 5);
@@ -782,7 +789,7 @@ mod tests {
             assert_eq!(a.try_visit(raw, &mut t), Err(bad.clone()));
             assert_eq!(t.0, "");
             assert_eq!(a.unanswered(), Some(&Unanswered::InvalidHandle(h)));
-            assert_eq!(a.eq(raw, raw), (false, false));
+            assert_eq!(a.eq(raw, raw, ANY), (false, false));
             assert_eq!(a.mem_lazy(raw, 0), (false, false));
             assert_eq!(a.orbit_ok(raw), (false, false));
             assert_eq!(a.permute(raw, 0), FAILED);

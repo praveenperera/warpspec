@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "ActProp",
+    "spec": "specs/regress/ActProp.tla",
+    "cfg": "ActProp"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "ActProp.cfg": "36aabc5a24fc3d703265df08dc86c3f52b510f82946ba05d7c5af3654e2f88d9",
+    "ActProp.tla": "603e2926a613f10447404c7d550574b54dfdebca5b3fd89609164755f3dd0a2e"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES."
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. To check that action Grows holds in *every* step of the behavior, define a temporal property: Let A be the formula at line 8, col 10 to line 8, col 16 of module ActProp; rewrite A as [][A]_v, where v is a state function (typically the tuple of variables) (compare page 90 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
+      }
+    }
+  }
+}

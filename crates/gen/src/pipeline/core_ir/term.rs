@@ -1,9 +1,11 @@
 //! The operands and expressions of the region program, each a pure computation or one that
 //! names the site where it stops
 
+use std::rc::Rc;
+
 use warpspec_abi::{FaultCause, FaultKind, FaultStage, TrapReason};
 use warpspec_sema::hir::{ExprId, VarId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Held};
 
 use super::{Block, IterPlan};
 use crate::pipeline::schema::Sort;
@@ -48,6 +50,11 @@ pub enum SiteCause {
 }
 
 impl FaultSite {
+    /// Whether a run stops here for want of TLC's answer, not because TLC raises an error
+    pub(crate) fn traps(&self) -> bool {
+        matches!(self.cause, SiteCause::Trap { .. })
+    }
+
     /// The fault a run reports for a stop here: a trap carries its typed [`TrapReason`], which
     /// no report takes for an error of the model
     pub fn fault(&self) -> FaultKind {
@@ -173,6 +180,21 @@ pub struct SetExpr {
     pub capacity: u32,
     /// The computation, before normalization
     pub source: SetSource,
+    /// Which classes TLC may hold the members' functions in
+    pub held: Held,
+}
+
+/// Most keys every function of a sort has a slot for, whichever of them it has. Past it, one
+/// may be held as a list of those it has
+pub const SLOTS: usize = 64;
+
+/// The keys a loop may give a function
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PutKeys {
+    /// Every key it may give
+    pub(in crate::pipeline) listed: Rc<[CanonValue]>,
+    /// The most of them one function has
+    pub(in crate::pipeline) most: u32,
 }
 
 /// ANF expression node over [`CoreVal`] operands
@@ -207,6 +229,14 @@ pub enum CoreExpr {
         key: CanonValue,
         value: CoreVal,
     },
+    /// `base`, which a loop over a set builds from the empty function, with `value` at `key`, a
+    /// member of the set the loop has come to
+    Put {
+        base: CoreVal,
+        key: CoreVal,
+        value: CoreVal,
+        domain: PutKeys,
+    },
     /// `value` in the sort of the temporary it is bound to, where one of the two holds values
     /// of varying shape: a run stops at `site` on a value the sort has none for
     Convert {
@@ -216,6 +246,8 @@ pub enum CoreExpr {
     /// `op` on whole values of varying shape, which a run stops at `site` where it fails
     Arena {
         op: ArenaOp,
+        /// What is known of how TLC holds the operands
+        held: Held,
         args: Vec<CoreVal>,
         site: FaultSiteId,
     },
@@ -224,7 +256,11 @@ pub enum CoreExpr {
 /// An operation the run's arena computes as TLC does on whole canonical values of any kinds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArenaOp {
-    Eq,
+    /// Equality. Where an operand is `reflexive`, two equal handles are equal values. Without
+    /// that a value may fail to equal itself, as one holding a set TLC cannot sort does
+    Eq {
+        reflexive: bool,
+    },
     /// Test the graph directly when the receiver or its counts vary in kind
     IsABag,
     /// Membership of a whole history in Seq(Nat)
@@ -236,7 +272,11 @@ pub enum ArenaOp {
     /// Membership of the first operand in the second
     In,
     SubsetEq,
+    /// `Functions!IsInjective`
+    IsInjective,
     Combine(SetOp),
+    /// `lo..hi`, whose ends are integers in registers
+    Interval,
     Flatten,
     Power,
     /// Core set-size check used to bound sets for `SUBSET`, `UNION`, `\cup`/`\cap`/`\`, set maps,
@@ -245,6 +285,8 @@ pub enum ArenaOp {
     SetSize,
     /// Exact canonical handle check `v == {}` (true only for the empty set, never faults)
     IsEmptySet,
+    /// Whether the value is a set, which never faults
+    IsSet,
     Card,
     /// The first member of a set in TLC's order, which an empty one fails to give
     First,
@@ -275,10 +317,15 @@ impl ArenaOp {
     pub fn sorts(self) -> (&'static [Sort], Sort) {
         const ANY: Sort = Sort::Dynamic;
         match self {
-            Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
-            Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
-                (&[ANY], Sort::Bool)
+            Self::Eq { .. } | Self::In | Self::SubsetEq | Self::IsEmptySet => {
+                (&[ANY, ANY], Sort::Bool)
             }
+            Self::IsABag
+            | Self::IsInjective
+            | Self::InNatSeq
+            | Self::ProductArity(_)
+            | Self::RecordKey
+            | Self::IsSet => (&[ANY], Sort::Bool),
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
@@ -295,18 +342,21 @@ impl ArenaOp {
             | Self::Merge => (&[ANY, ANY], ANY),
             Self::Except => (&[ANY, ANY, ANY], ANY),
             Self::SubSeq => (&[ANY, Sort::Int, Sort::Int], ANY),
+            Self::Interval => (&[Sort::Int, Sort::Int], ANY),
         }
     }
 
     /// The TLC fault cause owned by this operator when it fails at run time
     pub const fn fault_cause(self) -> FaultCause {
         match self {
-            Self::Eq
+            Self::Eq { .. }
             | Self::IsABag
             | Self::In
             | Self::SubsetEq
             | Self::IsEmptySet
+            | Self::IsSet
             | Self::Combine(_)
+            | Self::Interval
             | Self::Flatten
             | Self::Power
             | Self::SetSize
@@ -317,7 +367,8 @@ impl ArenaOp {
             | Self::RecordKey
             | Self::Apply
             | Self::Except => FaultCause::EvalError,
-            Self::InNatSeq
+            Self::IsInjective
+            | Self::InNatSeq
             | Self::Card
             | Self::ModuleDomain
             | Self::Len

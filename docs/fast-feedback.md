@@ -142,6 +142,7 @@ These checks run in no workflow. They are known holes, not intentional skips:
 | Check | Reason | Command |
 | --- | --- | --- |
 | CUDA suite | No free runner has an NVIDIA GPU | `cargo test --locked --test cuda_matrix -- --ignored --test-threads=1` |
+| CUDA, NVRTC and `ptxas` tests of the other suites | No free runner has an NVIDIA GPU or its toolkit. [Releasing](releasing.md#run-the-cuda-tests-on-an-nvidia-machine) has all the commands | `cargo test --locked -p warpspec-cuda -- --ignored` |
 | Metal suite | It needs a GPU the Metal backend accepts | `cargo test --locked --test metal_matrix -- --ignored --test-threads=1` |
 | Metal tests of the other suites | The free runner's GPU is not accepted, so `macos (metal-build)` only builds them. [Releasing](releasing.md#run-the-metal-tests-on-a-mac) has all the commands | `cargo test --locked -p warpspec-metal` |
 | Trace validation against TLC | It needs Java and `tla2tools.jar`, and no workflow with both runs it | `cargo test --locked --manifest-path xtask/Cargo.toml --test trace_validate` |
@@ -224,6 +225,11 @@ gate still uses their runners. Waiting would end each of them about 5 minutes la
 
 A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
 a branch's caches for that branch alone, except for those of `master`, which every branch reads.
+Only pull requests and `master` save a cache. A run of another branch or of a tag reads what `master`
+saved, because the repository has 10 GB for all caches and GitHub removes old ones above that. When
+`quick-gate` starts without a cache, its summary says so, with the size of all caches. Such a run
+takes longer, because it compiles every dependency again, so leave it out of a comparison of times.
+`scripts/ci_tests.py validate` checks the condition of every step that saves a cache.
 
 Record durations again from a finished run, naming the timings to replace, the
 libtest threads the jobs used and a pattern for their names:

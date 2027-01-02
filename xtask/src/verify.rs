@@ -3,6 +3,7 @@
 
 pub mod conformance;
 pub mod expected;
+pub mod gpu;
 pub mod handoff;
 pub mod kept_answers;
 pub mod kept_tests;

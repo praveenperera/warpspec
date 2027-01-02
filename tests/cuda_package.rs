@@ -54,9 +54,6 @@ fn options(model: &Model) -> Options {
         batch: 1,
         deadlock: model.meta().check_deadlock,
         fit_frontier: false,
-        compact: None,
-        spill: None,
-        threads: 1,
         levels: false,
         progress: None,
         dense: false,
@@ -193,12 +190,6 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
                 request: model.meta().check_deadlock,
                 model: !model.meta().check_deadlock,
             }
-        );
-        let mut opts = options(&model);
-        opts.compact = Some(1024);
-        assert_eq!(
-            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
-            Mismatch::Storage
         );
     }
     // an MSL artifact admits a Metal request, which the CUDA runner refuses

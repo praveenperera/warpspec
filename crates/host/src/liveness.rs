@@ -1086,24 +1086,31 @@ fn view_error(why: &str) -> color_eyre::Report {
     crate::HostStop::unsupported(format!("liveness under VIEW: {why}")).into()
 }
 
-/// Validate the concrete path before committing its verdict or counting its steps
-fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Result<Lasso<P::St>> {
+/// The concrete path and cycle through the views of `stem` and `cycle`, each step the one `step`
+/// makes from a state into the view of the next, checked to keep the predicates the product read
+fn replay_view<P: Spec, L>(
+    g: &Graph,
+    mut stem: Vec<u32>,
+    mut cycle: Vec<u32>,
+    step: impl Fn(&P::St, &P::St) -> Result<Option<(L, P::St)>>,
+) -> Result<warpspec_tableau::product::ViewWitness<P::St, L>> {
     warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle);
     let graph = g.view(P::meta());
     let initial = g.state::<P>(stem.first().copied().unwrap_or(cycle[0]));
     let refuse = |why: &str| color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under VIEW: replay {why}")));
-    let witness = warpspec_tableau::product::replay_view(
+    warpspec_tableau::product::replay_view(
         &stem, &cycle, initial, |s, t| s.as_ref() == t.as_ref(),
-        |s, to| trace::lasso_step::<P>(s, &g.state::<P>(to)).ok_or_else(|| refuse("has no concrete successor in the next view")),
+        |s, to| step(s, &g.state::<P>(to))?.ok_or_else(|| refuse("has no concrete successor in the next view")),
         |from, to, s, t| {
             if !alias_agrees::<P>(&g.state::<P>(from), s) {
                 return Err(refuse("changes a temporal predicate"));
             }
-            let n = P::meta().live.step_atoms;
+            let live = &P::meta().live;
+            let n = live.step_atoms;
             let mut bits = vec![0; n.div_ceil(64).max(1)];
             let mut arrival = vec![0; P::meta().live.state_atoms.div_ceil(64).max(1)];
             let was = crate::rt::mute(crate::rt::Mute::All);
-            let err = P::live_step(s, t, from != to, &mut bits);
+            let err = P::live_step(s, t, false, &mut bits);
             let failed = graph.dbw > 0 && P::live_tableau(t, &mut arrival) != 0;
             crate::rt::mute(was);
             if err != 0 || failed {
@@ -1113,17 +1120,15 @@ fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> R
                 if graph.tableau.iter().any(|&k| graph.reached_bit(e, k) != (arrival[k as usize / 64] >> (k % 64) & 1 != 0)) {
                     return Err(refuse("changes a tableau predicate"));
                 }
-                if (0..n).any(|k| graph.step_bit(e, k as u32) != (bits[k / 64] >> (k % 64) & 1 != 0)) {
+                // the search settled each step's `[][A]_v` conjuncts, which no cycle turns on
+                if (0..n).any(|k| live.temporal_reads_step(k as u32) && graph.step_bit(e, k as u32) != (bits[k / 64] >> (k % 64) & 1 != 0)) {
                     return Err(refuse("changes a temporal action or fairness predicate"));
                 }
             }
             Ok(())
         },
         || refuse("did not close a concrete cycle in 64 trips"),
-    )?;
-    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
-    let cycle = states.split_off(witness.first);
-    Lasso::new(states, cycle)
+    )
 }
 
 impl Graph {
@@ -2150,7 +2155,10 @@ fn explore<P: Spec>(
                         c.0
                     )).into());
                 }
-                replay_view::<P>(&g, stem, cycle)?
+                let witness = replay_view::<P, _>(&g, stem, cycle, |s, t| Ok(trace::lasso_step::<P>(s, t)))?;
+                let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
+                let cycle = states.split_off(witness.first);
+                Lasso::new(states, cycle)?
             } else {
                 Lasso::new(at(stem), at(cycle))?
             };

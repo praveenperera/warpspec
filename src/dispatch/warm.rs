@@ -78,12 +78,12 @@ pub(super) fn try_run(
         return WarmRun::Fallthrough(Box::new(output));
     };
     let LoadedWarmStartup { warm, jit } = loaded;
-    if jit.model.meta.runtime.is_some() || jit.model.meta.dropped_checks {
+    if jit.model.meta.runtime.is_some() || jit.model.meta.checks.verdict().is_err() {
         return WarmRun::Fallthrough(Box::new(output));
     }
     // interned-arena BFS always runs row 0 via ordered_builds (needing a traced image or lazy
     // module), so skip warm BFS when the cached image has no precompiled trace walks
-    if walk_plan.is_none() && jit.model.intern.is_some() && !jit.artifact.model.has_traced() {
+    if walk_plan.is_none() && jit.model.uses_intern() && !jit.artifact.model.has_traced() {
         return WarmRun::Fallthrough(Box::new(output));
     }
     if plan.refuses_view(jit.model.meta.view) || plan.spills_graph(warm.liveness) {
@@ -95,12 +95,8 @@ pub(super) fn try_run(
     let jit_inputs = CachedInputs {
         name: jit.model.name(),
         startup_id: jit.model.startup().id,
-        artifact_id: jit.model.artifact_id(),
         meta: &jit.model.meta,
         layout: &jit.model.layout,
-        intern: jit.model.intern.as_ref(),
-        init_stop: jit.model.init_stop.as_ref(),
-        unkeyed_init: &jit.model.unkeyed_init,
         checks_liveness: jit.model.checks_liveness,
     };
     let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
@@ -123,7 +119,7 @@ pub(super) fn try_run(
     };
     output.report_human_progress();
     let path = Path::Compiled(Engine::Jit);
-    path.search_starts();
+    path.search_starts(None);
     let started = Instant::now();
     let drivers = progress::drivers();
     let exit = runner.search_with(&storage);

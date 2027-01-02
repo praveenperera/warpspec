@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use warpspec_cachefile::CacheDir;
 use warpspec_lir::gpu::Blocker;
+use warpspec_lir::{Dialect, kernel_constants};
 use warpspec_ptx::Target;
 use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
@@ -78,6 +79,7 @@ pub(super) fn direct(
         &meta.name,
         &ir_digest,
         GENERATOR_CONTRACT_HASH,
+        &kernel_constants(Dialect::Cuda),
     );
     let ((cubin, ptx), cache) = producer.cached(cache, &key, arch, || {
         let ptx = match program {
@@ -134,32 +136,12 @@ pub(super) fn agrees(
             "the IR's SYMMETRY and its metadata's disagree",
         ));
     }
-    match pruned {
-        None => {
-            if ir.pruned_checks {
-                return Err(Blocker::construct(
-                    warpspec_ptx::BACKEND,
-                    "the IR checks pruned states, but the metadata reports none",
-                ));
-            }
-        }
-        Some(codes) => {
-            if !ir.pruned_checks || !ir.pruned_lowered {
-                return Err(Blocker::construct(
-                    warpspec_ptx::BACKEND,
-                    "the metadata requires pruned-state checks, but the IR does not carry them",
-                ));
-            }
-            if ir.pruned_property != codes.property
-                || ir.pruned_truncated != codes.truncated
-                || ir.init_pruned != codes.init
-            {
-                return Err(Blocker::construct(
-                    warpspec_ptx::BACKEND,
-                    "the IR's pruned-state codes and its metadata's disagree",
-                ));
-            }
-        }
+    // what the metadata's own admission found, which says every check is there
+    if ir.checks.verdict().map(|checks| checks.codes()) != Ok(pruned) {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the IR's checks on pruned states and its metadata's disagree",
+        ));
     }
     if ir.dense_key_bits != meta.dense_key_bits {
         return Err(Blocker::construct(

@@ -139,7 +139,7 @@ Classify every TLC difference before changing code or test expectations:
 - Assert the required verdict, exit code, counts and witness validity, not just "no error".
   Require an exact witness where the supported execution order determines it; accept any
   valid witness for a documented arbitrary tie.
-- Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
+- Assert typed metadata (such as `CoreProgram.sites` and the LIR `Meta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
 - Before merging, run the full batch on the final commit: add the `full-ci` label, then push
   that commit, or close and reopen the pull request if it is already pushed. Merge when

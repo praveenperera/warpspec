@@ -15,6 +15,8 @@ pub fn of_value(v: &CanonValue) -> Sort {
         Node::Str(_) => Sort::Str,
         Node::Model(_) => Sort::Model,
         Node::Set(xs) => set(join_all(xs.iter().map(of_value))),
+        // no register lists a set that cannot be listed
+        Node::Unsorted(_) => Sort::Dynamic,
         Node::Seq(xs) => {
             let sorts: Vec<Sort> = xs.iter().map(of_value).collect();
             match sorts.split_first() {
@@ -223,6 +225,14 @@ pub fn joined(a: &Sort, b: &Sort, symbols: bool) -> Joined {
 }
 
 /// The record rows of a record or variant sort, none for another sort
+/// Whether `v` has the sort `s` as it is
+pub fn admits(s: &Sort, v: &CanonValue) -> bool {
+    match (s, v.node()) {
+        (Sort::Int, Node::Int(_)) | (Sort::Bool, Node::Bool(_)) | (Sort::Str, Node::Str(_)) => true,
+        _ => join(s, &of_value(v)) == *s,
+    }
+}
+
 pub fn rows(s: &Sort) -> &[BTreeMap<String, Sort>] {
     match s {
         Sort::Variants(rows) => rows,
@@ -302,6 +312,54 @@ pub fn elem(s: &Sort) -> Sort {
     }
 }
 
+/// The kinds TLC never compares a value of with one of another
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    Int,
+    Str,
+    Set,
+    Function,
+}
+
+/// The kind `v` is of as far as it tells, also where no sort covers the members of a set or
+/// function of values of several kinds
+pub fn kind_of(v: &CoreVal) -> Option<Kind> {
+    match v {
+        CoreVal::Static(v) => kind_of_value(v),
+        CoreVal::Dynamic(_, sort) => kind(sort),
+    }
+}
+
+/// The kind `v` is of, none for a model value
+pub fn kind_of_value(v: &CanonValue) -> Option<Kind> {
+    match v.node() {
+        Node::Bool(_) => Some(Kind::Bool),
+        Node::Int(_) => Some(Kind::Int),
+        Node::Str(_) => Some(Kind::Str),
+        Node::Set(_) | Node::Unsorted(_) => Some(Kind::Set),
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Some(Kind::Function),
+        Node::Model(_) => None,
+    }
+}
+
+/// The kind every value of sort `s` is of, none for a model value, which compares with others,
+/// or where the sort does not tell
+pub fn kind(s: &Sort) -> Option<Kind> {
+    match s {
+        Sort::Bool => Some(Kind::Bool),
+        Sort::Int => Some(Kind::Int),
+        Sort::Str => Some(Kind::Str),
+        Sort::Set(_) => Some(Kind::Set),
+        Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => Some(Kind::Function),
+        Sort::Bottom | Sort::Model | Sort::Symbol | Sort::Dynamic => None,
+    }
+}
+
 /// Whether a sort holds values whose operations require an arena
 pub fn has_dynamic(s: &Sort) -> bool {
     contains(s, &Sort::Dynamic)
@@ -323,6 +381,27 @@ pub fn plain_rows(s: &Sort) -> bool {
     match s {
         Sort::Variants(rows) => rows.iter().all(|fs| fs.values().all(packed)),
         s => packed(s),
+    }
+}
+
+/// Runs `f` on the sort of each part of a value of sort `s`, those of its parts left out
+pub fn each_part(s: &Sort, f: &mut dyn FnMut(&Sort)) {
+    match s {
+        Sort::Dynamic
+        | Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model => {}
+        Sort::Set(e) | Sort::Seq(e) => f(e),
+        Sort::Tuple(xs) => xs.iter().for_each(f),
+        Sort::Record(fs) => fs.values().for_each(f),
+        Sort::Variants(rows) => rows.iter().flat_map(|fs| fs.values()).for_each(f),
+        Sort::Function { dom, range } => {
+            f(dom);
+            f(range);
+        }
     }
 }
 

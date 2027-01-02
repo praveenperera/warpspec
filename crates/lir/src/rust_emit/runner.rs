@@ -73,7 +73,11 @@ fn runner(m: &Module, shape: &SlotShape, src: &RunnerSource<'_>) -> R<EmittedRus
         return Err("the layout and action map disagree on the slot count".into());
     }
     if let Some(Ok(trace)) = &m.pruned_trace {
-        let expected = (0..m.meta.init_pruned.len())
+        let expected = (0..m
+            .meta
+            .checks
+            .pruned_codes()
+            .map_or(0, |codes| codes.init.len()))
             .flat_map(|j| (0..src.layout.var_names().count()).map(move |i| (j, i)));
         if !trace.init.iter().map(|(key, _)| *key).eq(expected) {
             return Err("incomplete pruned initial state decoding table".into());
@@ -579,7 +583,12 @@ fn trace(
         .replace("@FAMW@", &shape.famw.to_string())
         .replace("@FAMILY@", &shape.family.to_string())
         .replace("@PRUNED_WALK@", &shape.pruned.to_string())
-        .replace("@PRUNED_TRUNCATED@", &m.meta.pruned_truncated.to_string())
+        .replace(
+            "@PRUNED_TRUNCATED@",
+            &(m.meta.checks.pruned_codes())
+                .map_or(0, |codes| codes.truncated)
+                .to_string(),
+        )
         .replace(
             "@FAULT_OVERFLOW@",
             &warpspec_abi::FAULT_OVERFLOW.to_string(),

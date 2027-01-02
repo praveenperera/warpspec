@@ -16,7 +16,7 @@ use warpspec_lir::traced::{Event, Outcome, TRACE_FAULT_FN, TraceWalk};
 use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
-use crate::image::{Code, Export, Image, Reader};
+use crate::image::{Code, Image, Reader};
 
 type WalkFn = unsafe extern "C" fn(*const u64, *mut TraceSink) -> u32;
 type FaultFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
@@ -244,8 +244,8 @@ impl TracedImage {
             pruned: shape.pruned,
         };
         let with = opt::optimize(m);
-        let [full, builds, ordered] = TraceWalk::ALL.map(|walk| Export::plain(walk.name()));
-        let exports = [full, builds, ordered, Export::plain(TRACE_FAULT_FN)];
+        let [full, builds, ordered] = TraceWalk::ALL.map(|walk| walk.name());
+        let exports = [full, builds, ordered, TRACE_FAULT_FN];
         let image = Image::compile(&with, &exports, runtime)?;
         Ok(TracedImage {
             image,
@@ -465,7 +465,7 @@ impl TracedModel {
         // only a pruned code asked for runs `pruned`
         let which = match pruned_code {
             Some(_) if self.shape.pruned => TraceWalk::Full,
-            _ => TraceWalk::Builds,
+            Some(_) | None => TraceWalk::Builds,
         };
         let mut found = None;
         self.walk(which, s, &mut |ev| {

@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use crate::arena::InternArena;
-use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
+use warpspec_value::canon::{Build, Fcn, Held, Node, OpErrorClass, OpFault, Read, ResourceStop};
 
 use crate::Decline;
 use crate::error::{Rt, RtError};
@@ -288,8 +288,10 @@ pub fn is_a_bag(a: &InternArena, x: u32) -> (bool, bool) {
 /// `x = y`, raising TLC's error on values it cannot compare. Two failed results are not equal
 /// values: the comparison fails with them
 #[inline]
-pub fn eq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    on(a, [x, y], false, |[x, y]| a.rt_eq(x, y))
+pub fn eq(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
+    on(a, [x, y], false, |[x, y]| {
+        a.holding(Held::from_bits(held)).eq(x, y)
+    })
 }
 
 /// A literal built of `parts`, failing without noting when one of them is [`FAILED`]
@@ -305,8 +307,10 @@ fn literal(
 }
 
 /// The set of `xs`, sorted and deduplicated
-pub fn set_of(a: &InternArena, xs: &[u32]) -> (u32, bool) {
-    literal(a, handles(xs.iter().copied()), |xs| a.intern_set(xs))
+pub fn set_of(a: &InternArena, xs: &[u32], held: u32) -> (u32, bool) {
+    literal(a, handles(xs.iter().copied()), |xs| {
+        a.holding(Held::from_bits(held)).set(xs)
+    })
 }
 
 /// The sequence (tuple) of `xs`
@@ -326,10 +330,10 @@ pub fn rec_of(a: &InternArena, fs: &[(u32, u32)]) -> (u32, bool) {
 }
 
 /// The function with this graph
-pub fn fun_of(a: &InternArena, kv: &[(u32, u32)]) -> (u32, bool) {
+pub fn fun_of(a: &InternArena, kv: &[(u32, u32)], held: u32) -> (u32, bool) {
     literal(a, handles(kv.iter().flat_map(|&(k, x)| [k, x])), |xs| {
         let kv = xs.as_chunks::<2>().0.iter().map(|&[k, x]| (k, x));
-        a.intern_func(kv.collect())
+        a.holding(Held::from_bits(held)).func(kv.collect())
     })
 }
 
@@ -357,24 +361,40 @@ pub fn elems(a: &InternArena, s: u32) -> (&[u32], bool) {
 
 /// `x \in s`
 #[inline]
-pub fn mem(a: &InternArena, x: u32, s: u32) -> (bool, bool) {
-    on(a, [x, s], false, |[x, s]| a.rt_mem(x, s))
+pub fn mem(a: &InternArena, x: u32, s: u32, held: u32) -> (bool, bool) {
+    on(a, [x, s], false, |[x, s]| {
+        a.holding(Held::from_bits(held)).mem(x, s)
+    })
 }
 
-pub fn union(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hon(a, [x, y], |[x, y]| a.rt_union(x, y))
+pub fn union(a: &InternArena, x: u32, y: u32, held: u32) -> (u32, bool) {
+    hon(a, [x, y], |[x, y]| {
+        a.holding(Held::from_bits(held)).union(x, y)
+    })
 }
 
-pub fn inter(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hon(a, [x, y], |[x, y]| a.rt_intersect(x, y))
+pub fn inter(a: &InternArena, x: u32, y: u32, held: u32) -> (u32, bool) {
+    hon(a, [x, y], |[x, y]| {
+        a.holding(Held::from_bits(held)).intersect(x, y)
+    })
 }
 
-pub fn diff(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hon(a, [x, y], |[x, y]| a.rt_diff(x, y))
+pub fn diff(a: &InternArena, x: u32, y: u32, held: u32) -> (u32, bool) {
+    hon(a, [x, y], |[x, y]| {
+        a.holding(Held::from_bits(held)).diff(x, y)
+    })
 }
 
-pub fn subseteq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    on(a, [x, y], false, |[x, y]| a.rt_is_subseteq(x, y))
+pub fn subseteq(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
+    on(a, [x, y], false, |[x, y]| {
+        a.holding(Held::from_bits(held)).is_subseteq(x, y)
+    })
+}
+
+pub fn is_injective(a: &InternArena, f: u32, held: u32) -> (bool, bool) {
+    on(a, [f], false, |[f]| {
+        a.holding(Held::from_bits(held)).is_injective(f)
+    })
 }
 
 pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
@@ -382,8 +402,8 @@ pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
 }
 
 /// `UNION s`
-pub fn big_union(a: &InternArena, s: u32) -> (u32, bool) {
-    hon(a, [s], |[s]| a.rt_big_union(s))
+pub fn big_union(a: &InternArena, s: u32, held: u32) -> (u32, bool) {
+    hon(a, [s], |[s]| a.holding(Held::from_bits(held)).big_union(s))
 }
 
 /// `SUBSET s`
@@ -423,8 +443,10 @@ pub fn is_tuple(a: &InternArena, x: u32, n: usize) -> bool {
 }
 
 /// `f[x]`, a sequence index included
-pub fn apply(a: &InternArena, f: u32, x: u32) -> (u32, bool) {
-    hon(a, [f, x], |[f, x]| a.rt_apply(f, x))
+pub fn apply(a: &InternArena, f: u32, x: u32, held: u32) -> (u32, bool) {
+    hon(a, [f, x], |[f, x]| {
+        a.holding(Held::from_bits(held)).apply(f, x)
+    })
 }
 
 /// `r.name`, the name a seeded string id
@@ -433,13 +455,15 @@ pub fn field(a: &InternArena, r: u32, name: u32) -> (u32, bool) {
 }
 
 /// `[f EXCEPT ![x] = v]`
-pub fn except(a: &InternArena, f: u32, x: u32, v: u32) -> (u32, bool) {
-    hon(a, [f, x, v], |[f, x, v]| a.rt_except(f, x, v))
+pub fn except(a: &InternArena, f: u32, x: u32, v: u32, held: u32) -> (u32, bool) {
+    hon(a, [f, x, v], |[f, x, v]| {
+        a.holding(Held::from_bits(held)).except(f, x, v)
+    })
 }
 
 /// `Range(f)`: the values of a function, sequence or record
-pub fn range(a: &InternArena, f: u32) -> (u32, bool) {
-    hon(a, [f], |[f]| a.rt_range(f))
+pub fn range(a: &InternArena, f: u32, held: u32) -> (u32, bool) {
+    hon(a, [f], |[f]| a.holding(Held::from_bits(held)).range(f))
 }
 
 pub fn domain(a: &InternArena, f: u32) -> (u32, bool) {
@@ -447,8 +471,10 @@ pub fn domain(a: &InternArena, f: u32) -> (u32, bool) {
 }
 
 /// `f @@ g`
-pub fn func_merge(a: &InternArena, f: u32, g: u32) -> (u32, bool) {
-    hon(a, [f, g], |[f, g]| a.rt_func_merge(f, g))
+pub fn func_merge(a: &InternArena, f: u32, g: u32, held: u32) -> (u32, bool) {
+    hon(a, [f, g], |[f, g]| {
+        a.holding(Held::from_bits(held)).func_merge(f, g)
+    })
 }
 
 /// `x :> v`
@@ -516,7 +542,7 @@ impl Lazy {
             },
             // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
             Lazy::Subset(s) => match value {
-                ArenaVal::Set(xs) => all(s, xs),
+                ArenaVal::Set(_) => all(s, a.set_members(x, "\\in")?),
                 _ => Err(OpFault::TypeMismatch {
                     class: OpErrorClass::Core,
                     op: "\\in",
@@ -849,7 +875,7 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> Rt<bool> {
         ArenaVal::Func(kv) => kv.iter().try_fold(true, |ok, &(k, v)| {
             Ok::<_, RtError>(ok && !a.node(k).has_model && aligned(a, v, perms)?)
         })?,
-        ArenaVal::Set(_) => false,
+        ArenaVal::Set(_) | ArenaVal::Unsorted(_) => false,
         ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) => true,
     })
 }
@@ -947,16 +973,19 @@ mod tests {
     use crate::value::DynVal;
     use crate::{ArenaConfig, RestoreError};
 
+    /// Every class TLC may hold an operand in
+    const ANY: u32 = warpspec_value::canon::Held::ANY.bits();
+
     #[test]
     fn seeded_ids_survive_a_checkpoint() {
         let seven = seed_op(&InternArena::new(), &SeedOp::Int(7)).unwrap();
         let model = || Model::new(vec![], vec![1, seven, 7], vec![], ArenaConfig::default());
         let m = model();
         let a = m.get();
-        let (s, okay) = set_of(a, &[seven, int(a, 3).0, seven]);
+        let (s, okay) = set_of(a, &[seven, int(a, 3).0, seven], ANY);
         assert!(okay);
         assert_eq!(card(a, s), (2, true));
-        assert_eq!(mem(a, seven, s), (true, true));
+        assert_eq!(mem(a, seven, s, ANY), (true, true));
         let bytes = m.checkpoint().unwrap().to_bytes();
         let restored = model();
         restored.install(&bytes).unwrap();
@@ -1070,13 +1099,13 @@ mod tests {
 
         // every operation on it fails in turn, and none of them reads it as FALSE
         assert_eq!(get_bool(&a, failed), (false, false));
-        assert_eq!(eq(&a, failed, fls), (false, false));
-        assert_eq!(eq(&a, fls, failed), (false, false));
-        assert_eq!(eq(&a, failed, failed), (false, false));
-        assert_eq!(mem(&a, fls, failed), (false, false));
-        assert_eq!(union(&a, failed, failed), (FAILED, false));
-        assert_eq!(apply(&a, failed, one), (FAILED, false));
-        assert_eq!(except(&a, empty, one, failed), (FAILED, false));
+        assert_eq!(eq(&a, failed, fls, ANY), (false, false));
+        assert_eq!(eq(&a, fls, failed, ANY), (false, false));
+        assert_eq!(eq(&a, failed, failed, ANY), (false, false));
+        assert_eq!(mem(&a, fls, failed, ANY), (false, false));
+        assert_eq!(union(&a, failed, failed, ANY), (FAILED, false));
+        assert_eq!(apply(&a, failed, one, ANY), (FAILED, false));
+        assert_eq!(except(&a, empty, one, failed, ANY), (FAILED, false));
         assert_eq!(members(&a, failed), (&[][..], false));
         assert_eq!(card(&a, failed), (0, false));
         assert!(!is_tuple(&a, failed, 0));
@@ -1084,14 +1113,14 @@ mod tests {
 
         // a literal holding it fails without the decline a FALSE beside integers would meet,
         // so the failure stays TLC's error rather than leaving the run unsettled
-        assert_eq!(set_of(&a, &[failed, one]), (FAILED, false));
+        assert_eq!(set_of(&a, &[failed, one], ANY), (FAILED, false));
         assert_eq!(seq_of(&a, &[one, failed]), (FAILED, false));
-        assert_eq!(fun_of(&a, &[(one, failed)]), (FAILED, false));
+        assert_eq!(fun_of(&a, &[(one, failed)], ANY), (FAILED, false));
         assert!(a.unanswered().is_none());
 
         // the same operations on live values still answer
-        assert_eq!(eq(&a, fls, fls), (true, true));
-        assert!(set_of(&a, &[one]).1);
+        assert_eq!(eq(&a, fls, fls, ANY), (true, true));
+        assert!(set_of(&a, &[one], ANY).1);
     }
 
     #[test]
@@ -1161,7 +1190,7 @@ mod tests {
         let a1 = b.intern(&DynVal::Model("a_1".into())).unwrap();
         let a2 = b.intern(&DynVal::Model("a_2".into())).unwrap();
         let b1 = b.intern(&DynVal::Model("b_1".into())).unwrap();
-        let pair = set_of(&b, &[a1.raw(), a2.raw()]).0;
+        let pair = set_of(&b, &[a1.raw(), a2.raw()], ANY).0;
         let id_a1 = match b.get(a1) {
             ArenaVal::Model(id) => *id,
             _ => unreachable!(),

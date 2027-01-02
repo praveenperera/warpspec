@@ -273,12 +273,12 @@ def INV_TRAP_SHIFT : UInt32 := 23
 def INV_TRAP_MASK : UInt32 := (0xf : UInt32) <<< INV_TRAP_SHIFT
 def INV_CODE_MASK : UInt32 := ~~~(INV_EVAL_ERROR ||| INV_OVERFLOW ||| INV_TRAP_MASK)
 def INDEX_MASK : UInt32 := ((1 : UInt32) <<< INV_TRAP_SHIFT) - 1
+def CODE_RESERVED : UInt32 := (1 : UInt32) <<< (31 : UInt32)
 
-/-- The flags, the trap field, the property index and bit 31, which the host's stored row tag uses,
-never share a bit. `INV_CODE_MASK` drops every error flag and keeps the other bits -/
+/-- The flags, the trap field, the property index and the reserved bit never share a bit. `INV_CODE_MASK` drops every error flag and keeps the other bits -/
 theorem code_fields_apart :
     [INV_EVAL_ERROR, INV_OVERFLOW, PRUNED_PROPERTY, PRUNED_TRUNCATED, INV_TRAP_MASK, INDEX_MASK,
-      0x80000000].Pairwise (fun a b => a &&& b = 0) ∧
+      CODE_RESERVED].Pairwise (fun a b => a &&& b = 0) ∧
     INV_CODE_MASK &&& (INV_EVAL_ERROR ||| INV_OVERFLOW ||| INV_TRAP_MASK) = 0 ∧
     INV_CODE_MASK ||| (INV_EVAL_ERROR ||| INV_OVERFLOW ||| INV_TRAP_MASK) = 0xffffffff := by
   decide
@@ -350,7 +350,7 @@ def flagBits (code : UInt32) : UInt32 := code &&& (INV_EVAL_ERROR ||| INV_OVERFL
 
 /-- `decode_inv` with the canonical masks -/
 def decodeInv (code : UInt32) : Option Code :=
-  if code = 0 ∨ code &&& (PRUNED_PROPERTY ||| PRUNED_TRUNCATED) ≠ 0 then none
+  if code = 0 ∨ code &&& (PRUNED_PROPERTY ||| PRUNED_TRUNCATED ||| CODE_RESERVED) ≠ 0 then none
   else
     let index := code &&& INV_CODE_MASK
     if index = 0 then none
@@ -368,7 +368,7 @@ def decodePruned (code : UInt32) : Option Code :=
   else if code &&& PRUNED_PROPERTY ≠ 0 then
     let index := code &&& ~~~(INV_EVAL_ERROR ||| INV_OVERFLOW ||| PRUNED_PROPERTY
       ||| PRUNED_TRUNCATED ||| INV_TRAP_MASK)
-    if code &&& PRUNED_TRUNCATED ≠ 0 ∨ index = 0 ∨ INDEX_MASK < index then none
+    if code &&& (PRUNED_TRUNCATED ||| CODE_RESERVED) ≠ 0 ∨ index = 0 ∨ INDEX_MASK < index then none
     else if flagBits code = 0 then some (.property (index - 1) none)
     else (Cause.all.find? fun c => flagBits code = c.propertyBits).map fun c =>
       .property (index - 1) (some c)
@@ -443,7 +443,7 @@ theorem invariant_roundtrip {index : UInt32} (h : Valid index) (cause : Option C
         some (.invariant (index - 1) (Cause.kind cause) (Cause.trapOf cause)) := by
   have nz := index_nonzero h (invariantBits cause)
   have facts : ∀ c ∈ causes,
-      invariantBits c &&& (PRUNED_PROPERTY ||| PRUNED_TRUNCATED) = 0 ∧
+      invariantBits c &&& (PRUNED_PROPERTY ||| PRUNED_TRUNCATED ||| CODE_RESERVED) = 0 ∧
       invariantBits c &&& PRUNED_PROPERTY = 0 ∧ invariantBits c &&& PRUNED_TRUNCATED = 0 ∧
       invariantBits c &&& INV_CODE_MASK = 0 ∧ flagBits (invariantBits c) = invariantBits c ∧
       (if invariantBits c = 0 then some (Kind.violated, (none : Option Trap))
@@ -455,7 +455,7 @@ theorem invariant_roundtrip {index : UInt32} (h : Valid index) (cause : Option C
   obtain ⟨both, prop, trunc, code, flags, kind⟩ := facts cause (mem_causes cause)
   generalize invariantBits cause = bits at *
   have pick := index_apart h.2 bits
-  have both' : (index ||| bits) &&& (PRUNED_PROPERTY ||| PRUNED_TRUNCATED) = 0 := by
+  have both' : (index ||| bits) &&& (PRUNED_PROPERTY ||| PRUNED_TRUNCATED ||| CODE_RESERVED) = 0 := by
     rw [pick _ (by simp [both]) (by decide), both]
   have prop' : (index ||| bits) &&& PRUNED_PROPERTY = 0 := by
     rw [pick _ (by simp [prop]) (by decide), prop]
@@ -492,12 +492,13 @@ theorem property_roundtrip {index : UInt32} (h : Valid index) (cause : Option Ca
   have nz := index_nonzero h (PRUNED_PROPERTY ||| propertyBits cause)
   have facts : ∀ c ∈ causes, let bits := PRUNED_PROPERTY ||| propertyBits c
       bits &&& PRUNED_PROPERTY ≠ 0 ∧ bits &&& PRUNED_TRUNCATED = 0 ∧
+      bits &&& (PRUNED_TRUNCATED ||| CODE_RESERVED) = 0 ∧
       bits &&& ~~~(INV_EVAL_ERROR ||| INV_OVERFLOW ||| PRUNED_PROPERTY ||| PRUNED_TRUNCATED
         ||| INV_TRAP_MASK) = 0 ∧ flagBits bits = propertyBits c ∧
       (if propertyBits c = 0 then some none
        else (Cause.all.find? fun d => propertyBits c = d.propertyBits).map some) = some c := by
     decide
-  obtain ⟨prop, trunc, code, flags, kind⟩ := facts cause (mem_causes cause)
+  obtain ⟨prop, trunc, none, code, flags, kind⟩ := facts cause (mem_causes cause)
   generalize propertyBits cause = detail at *
   generalize PRUNED_PROPERTY ||| detail = bits at *
   have clear : ∀ mask : UInt32, (∀ i : Fin 32, i.val < 23 → mask.toBitVec.getLsbD i = false) →
@@ -506,6 +507,7 @@ theorem property_roundtrip {index : UInt32} (h : Valid index) (cause : Option Ca
       rw [UInt32.toBitVec_and, BitVec.getLsbD_and, low i small, Bool.and_false]) low
   have prop' := clear PRUNED_PROPERTY (by decide)
   have trunc' := clear PRUNED_TRUNCATED (by decide)
+  have none' := clear (PRUNED_TRUNCATED ||| CODE_RESERVED) (by decide)
   have whole : index ||| bits ≠ PRUNED_TRUNCATED := by
     intro e
     rw [e, trunc] at trunc'
@@ -515,7 +517,7 @@ theorem property_roundtrip {index : UInt32} (h : Valid index) (cause : Option Ca
     rw [UInt32.lt_iff_toNat_lt, show INDEX_MASK.toNat = 2 ^ 23 - 1 from by decide]
     exact Nat.not_lt.2 (Nat.le_sub_one_of_lt h.2)
   have flags' : flagBits (index ||| bits) = detail := (clear _ (by decide)).trans flags
-  simp only [decodePruned, nz, whole, prop', prop, trunc', trunc, index', h.1, small, flags',
+  simp only [decodePruned, nz, whole, prop', prop, none', none, index', h.1, small, flags',
     ite_false, ne_eq, not_true_eq_false, not_false_eq_true, ite_true, or_false]
   have lifted := congrArg (Option.map fun c : Option Cause => Code.property (index - 1) c) kind
   simpa [apply_ite (Option.map _), Option.map_map, Function.comp_def] using lifted
@@ -605,9 +607,9 @@ def refused : List UInt32 := [0, INV_EVAL_ERROR, INV_OVERFLOW, PRUNED_PROPERTY,
   PRUNED_PROPERTY ||| PRUNED_TRUNCATED ||| 1, PRUNED_TRUNCATED ||| 1,
   1 ||| INV_OVERFLOW ||| ((10 : UInt32) <<< (23 : UInt32)), 1 ||| ((1 : UInt32) <<< (23 : UInt32)), 1 ||| INV_EVAL_ERROR ||| ((1 : UInt32) <<< (23 : UInt32)),
   1 ||| PRUNED_PROPERTY ||| INV_EVAL_ERROR ||| INV_OVERFLOW ||| ((13 : UInt32) <<< (23 : UInt32)),
-  1 ||| PRUNED_PROPERTY ||| ((1 : UInt32) <<< (31 : UInt32))]
+  1 ||| PRUNED_PROPERTY ||| CODE_RESERVED, 1 ||| CODE_RESERVED]
 
-theorem refused_codes : refused.map decodePruned = List.replicate 11 none := by decide
+theorem refused_codes : refused.map decodePruned = List.replicate 12 none := by decide
 
 /-- Every constant the definitions above take from the code -/
 def constants : List (String × UInt64) :=

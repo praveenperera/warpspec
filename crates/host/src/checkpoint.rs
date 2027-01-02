@@ -140,6 +140,7 @@ fn identity(meta: &'static SpecMeta, words: usize, deadlock: bool, bits: u64) ->
             ModelCode::Generated(src) => source_hash(src),
             // a library's bytes, whatever built them, are the model it runs
             ModelCode::Library(hash) => hash,
+            ModelCode::Installed => unreachable!("a claim names an installed model's checkpoint by its artifact"),
         }),
         "state_words": words,
         "invariants": meta.invariant_names,
@@ -458,6 +459,8 @@ pub(crate) struct Session {
     words: usize,
     /// The model's arena, saved with each checkpoint, when its states hold interned handles
     intern: Option<InternHooks>,
+    /// The model searched, which may take back every verdict of this process
+    code: ModelCode,
     resume: Option<Loaded>,
     /// `--recover`'s directory and depth, for the report
     resumed: Option<(NonEmpty, u64)>,
@@ -831,7 +834,7 @@ impl Session {
     }
 
     fn open_meta(meta: &'static SpecMeta, words: usize, args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
-        Self::identified(words, meta.intern, args, identity(meta, words, deadlock, if wide { 128 } else { 64 }))
+        Self::identified(words, meta, args, identity(meta, words, deadlock, if wide { 128 } else { 64 }))
     }
 
     /// The packed artifact identifies both the code and its seed across CPU engines
@@ -868,10 +871,11 @@ impl Session {
         if wide {
             id[FINGERPRINT_BITS] = json!(128);
         }
-        Self::identified(words, meta.intern, args, id)
+        Self::identified(words, meta, args, id)
     }
 
-    fn identified(words: usize, intern: Option<InternHooks>, args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
+    fn identified(words: usize, meta: &'static SpecMeta, args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
+        let intern = meta.intern;
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
@@ -930,6 +934,7 @@ impl Session {
             identity: id,
             words,
             intern,
+            code: meta.code,
             resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
@@ -972,6 +977,10 @@ impl Session {
     fn save(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
         if let Some(why) = self.intern.and_then(|h| (h.unanswered)()) {
             return Ok(Some(why));
+        }
+        // the run that resumes a checkpoint could not tell that this one skipped a check
+        if let Some(why) = self.code.withheld() {
+            return Err(why.into());
         }
         let t = Instant::now();
         let seq = match self.committed {

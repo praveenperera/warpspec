@@ -5,8 +5,9 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{Node, OpError, OpErrorClass, ops};
 
+use super::super::operand::{Reads, Sequence};
 use super::super::value::{SEQ_ROOM, all_static};
-use super::super::{R, Spec, members, sorts, static_int, unsupported};
+use super::super::{R, Spec, sorts, static_int, unsupported};
 use super::unsupported_builtin;
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort};
 
@@ -75,51 +76,8 @@ impl<'a> Spec<'a> {
         seq: &CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let sequence_len = |s: &mut Self, v: &CoreVal| {
-            let sort = sorts::of(v);
-            if is_sequence(&sort) {
-                s.length(v, id)
-            } else if let Sort::Function { dom, .. } = sort {
-                // A packed function need not have an arena handle. Its domain
-                // is 1..n exactly when all n distinct keys lie in that range.
-                let keys = s.domain(v.clone(), id)?;
-                let (n, valid) = if let CoreVal::Static(set) = &keys
-                    && let Some(xs) = members(set)
-                {
-                    let valid = xs.iter().enumerate().all(|(i, x)| {
-                        matches!(x.node(), Node::Int(k) if usize::try_from(k) == Ok(i + 1))
-                    });
-                    (s.int(xs.len())?, s.bool(valid))
-                } else {
-                    let n = s.cardinality(keys.clone(), id)?;
-                    let valid = if *dom == Sort::Int {
-                        s.test_members(true, Domain::Set(keys), |s, key| {
-                            let lo = s.compare(CoreBinOp::Le, s.int(1)?, key.clone(), id)?;
-                            let hi = s.compare(CoreBinOp::Le, key, n.clone(), id)?;
-                            Ok(s.connect(true, lo, hi))
-                        })?
-                    } else {
-                        s.eq(n.clone(), s.int(0)?, id)?
-                    };
-                    (n, valid)
-                };
-                s.check(
-                    valid,
-                    FaultCause::ModuleError,
-                    "IsPrefix expected a sequence".into(),
-                    id,
-                )?;
-                Ok(n)
-            } else {
-                s.fail(
-                    FaultCause::ModuleError,
-                    "IsPrefix expected two sequences or two strings".into(),
-                    id,
-                )
-            }
-        };
-        let n = sequence_len(self, prefix)?;
-        let len = sequence_len(self, seq)?;
+        let n = self.sequence_len(prefix, Reads::Tuple, "IsPrefix", id)?;
+        let len = self.sequence_len(seq, Reads::Tuple, "IsPrefix", id)?;
         let fits = self.compare(CoreBinOp::Le, n.clone(), len, id)?;
         self.short(true, fits, |s| {
             let same = |s: &mut Self, i: CoreVal| {
@@ -156,11 +114,22 @@ impl<'a> Spec<'a> {
             };
             return self.op(r, id).map(CoreVal::Static);
         }
-        let ss = sorts::of(&s);
-        if matches!(ss, Sort::Dynamic | Sort::Symbol) {
-            let op = if head { ArenaOp::Head } else { ArenaOp::Tail };
-            return self.on_arena(op, [s], id);
+        let what = if head { "Head" } else { "Tail" };
+        let reads = match head {
+            true => Reads::Tuple,
+            false => Reads::TupleOrString,
+        };
+        let s = match self.sequence(s, reads, what, id)? {
+            Sequence::Packed(s) => s,
+            Sequence::Whole(s) => {
+                let op = if head { ArenaOp::Head } else { ArenaOp::Tail };
+                return self.on_arena(op, [s], id);
+            }
+        };
+        if let CoreVal::Static(_) = &s {
+            return self.head_tail(head, s, id);
         }
+        let ss = sorts::of(&s);
         // the parts of a tuple have forms of their own
         if let Sort::Tuple(xs) = &ss
             && sorts::has_dynamic(&sorts::apply(&ss))
@@ -178,16 +147,9 @@ impl<'a> Spec<'a> {
                 .collect::<R<Vec<_>>>()?;
             return self.make_seq(parts, id);
         }
-        if !is_sequence(&ss) {
-            return unsupported(
-                DeclineRule::OperandSort,
-                "Head or Tail of a value whose sort is no sequence",
-            );
-        }
         let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int);
         let zero = CoreVal::Static(self.tree.int(0));
         let ok = self.bind(CoreExpr::Binary(CoreBinOp::Gt, len, zero), Sort::Bool);
-        let what = if head { "Head" } else { "Tail" };
         self.check(
             ok,
             FaultCause::ModuleError,
@@ -218,7 +180,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let vals = [s, m, n];
-        if all_static(&vals).is_some() {
+        if all_static(&vals).is_some() && vals.iter().all(|v| self.always_sorted(v)) {
             return self.folded(&vals, "SubSeq", id, |s, v| {
                 let m = ops::as_int_in(s.tree, &v[1], "SubSeq", OpErrorClass::Module)
                     .map_err(OpError::Tlc)?;
@@ -228,36 +190,28 @@ impl<'a> Spec<'a> {
             });
         }
         let [s, m, n] = vals;
-        if matches!(sorts::of(&s), Sort::Dynamic | Sort::Symbol) {
-            let m = self.integer(m, FaultCause::ModuleError, id)?;
-            let n = self.integer(n, FaultCause::ModuleError, id)?;
-            return self.on_arena(ArenaOp::SubSeq, [s, m, n], id);
-        }
-        if !is_sequence(&sorts::of(&s)) {
-            return unsupported(
-                DeclineRule::OperandSort,
-                "SubSeq of a value whose sort is no sequence",
-            );
-        }
-        let shape = self.shape(&s);
-        let cap = self.shapes.run(shape).1;
+        let s = match self.sequence(s, Reads::TupleOrString, "SubSeq", id)? {
+            Sequence::Packed(s) => s,
+            Sequence::Whole(s) => {
+                let m = self.integer_printed(m.clone(), &m, id)?;
+                let n = self.integer_printed(n.clone(), &n, id)?;
+                return self.on_arena(ArenaOp::SubSeq, [s, m, n], id);
+            }
+        };
+        let room = self.room(&s);
         let one = CoreVal::Static(self.tree.int(1));
         let len = self.length(&s, id)?;
         // TLC tests that both bounds are integers, in this order, before it returns the empty
         // sequence, and that before it tests either against the domain
-        let m = self.integer(m, FaultCause::ModuleError, id)?;
-        let n = self.integer(n, FaultCause::ModuleError, id)?;
+        let m = self.integer_printed(m.clone(), &m, id)?;
+        let n = self.integer_printed(n.clone(), &n, id)?;
         let empty = self.compare(CoreBinOp::Gt, m.clone(), n.clone(), id)?;
         let inside = self.short(false, empty.clone(), |b| {
             let from = b.compare(CoreBinOp::Ge, m.clone(), one.clone(), id)?;
             b.short(true, from, |b| b.compare(CoreBinOp::Le, n.clone(), len, id))
         })?;
-        self.check(
-            inside,
-            FaultCause::ModuleError,
-            "A bound of SubSeq is outside the domain of its sequence".into(),
-            id,
-        )?;
+        let label = "A bound of SubSeq is outside the domain of its sequence";
+        self.check_printed(inside, &s, label.into(), id)?;
         // the bounds of an empty result may lie too far apart to subtract
         let taken = self.cond(
             empty,
@@ -267,7 +221,7 @@ impl<'a> Spec<'a> {
                 b.arith(CoreBinOp::Add, span, one.clone(), id)
             },
         )?;
-        self.sequence_walk(taken, cap, id, |b, i, acc| {
+        self.sequence_walk(taken, room, id, |b, i, acc| {
             let past = b.arith(CoreBinOp::Add, m.clone(), i, id)?;
             let at = b.arith(CoreBinOp::Sub, past, one.clone(), id)?;
             let x = b.apply(s.clone(), at, id)?;
@@ -292,7 +246,7 @@ impl<'a> Spec<'a> {
             // doubling a constant a few times over fills memory. an operand that has no
             // length fails below
             if let (Ok(n), Ok(added)) = (ops::len(self.tree, p), added)
-                && n + added > super::super::MAX_UNROLL
+                && n + added > self.max_listed()
             {
                 return super::super::too_large("a sequence", Some(n + added), id);
             }
@@ -303,23 +257,23 @@ impl<'a> Spec<'a> {
             };
             return self.op(r, id).map(CoreVal::Static);
         }
+        let (x, y) = if append {
+            match self.sequence(x, Reads::Tuple, "Append", id)? {
+                Sequence::Packed(x) => (x, y),
+                Sequence::Whole(x) => return self.on_arena(ArenaOp::Append, [x, y], id),
+            }
+        } else {
+            let reads = Reads::TupleOrString;
+            let x = self.sequence(x, reads, "\\o", id)?;
+            match (x, self.sequence(y, reads, "\\o", id)?) {
+                (Sequence::Packed(x), Sequence::Packed(y)) => (x, y),
+                (
+                    Sequence::Packed(x) | Sequence::Whole(x),
+                    Sequence::Packed(y) | Sequence::Whole(y),
+                ) => return self.on_arena(ArenaOp::Concat, [x, y], id),
+            }
+        };
         let (sx, sy) = (sorts::of(&x), sorts::of(&y));
-        if matches!(sx, Sort::Dynamic | Sort::Symbol)
-            || (!append && matches!(sy, Sort::Dynamic | Sort::Symbol))
-        {
-            let op = if append {
-                ArenaOp::Append
-            } else {
-                ArenaOp::Concat
-            };
-            return self.on_arena(op, [x, y], id);
-        }
-        if !is_sequence(&sx) || (!append && !is_sequence(&sy)) {
-            return unsupported(
-                DeclineRule::OperandSort,
-                "Append or \\o of a value whose sort is no sequence",
-            );
-        }
         // the result's length is the operands' together, so it is a sequence of the elements
         // of both
         let elem = if append {
@@ -349,9 +303,4 @@ impl<'a> Spec<'a> {
         }
         Ok(r)
     }
-}
-
-/// Whether a value of sort `s` is a sequence whose length a run-time `Len` reads
-pub(super) fn is_sequence(s: &Sort) -> bool {
-    matches!(s, Sort::Seq(_) | Sort::Tuple(_))
 }
