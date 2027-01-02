@@ -21,7 +21,7 @@ use warpspec_sema::startup::{
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{self, AtomKind};
 use warpspec_tableau::tlc_schedule;
-use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline, LazyState};
 
 use super::checks::{ActiveList, Entry, ResolvedChecks};
 use super::{Started, TransportRefusal};
@@ -426,7 +426,7 @@ impl FrozenChecks {
         };
         let value = |r: &Encoded| match r {
             Some(r) => admit(&self.buf[r.clone()]),
-            None => Err(opaque()),
+            None => Err(AdmissionError::Decline(Decline::Lazy(LazyState::Unsettled))),
         };
         let binding = |b: &FrozenBinding<Encoded>| match b {
             FrozenBinding::Value(v) => CapturedBinding::Value(value(v)),
@@ -495,13 +495,6 @@ impl FrozenChecks {
             .transpose()?;
         Ok((active, actions, plan))
     }
-}
-
-/// Why a value that lives in one machine has no canonical form
-pub(crate) fn opaque() -> AdmissionError {
-    AdmissionError::Decline(Decline::Identity(
-        "a lazy function or filter startup bound, which lives in one machine".into(),
-    ))
 }
 
 /// Visits every expression of the operator bodies, the plan's checked roots and the property

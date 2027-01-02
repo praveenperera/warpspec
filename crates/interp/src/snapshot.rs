@@ -65,7 +65,7 @@ use warpspec_sema::startup::{
 };
 use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_sema::{Atom, Interner};
-use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline, LazyState, NameTable, Tree};
 
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
@@ -73,7 +73,7 @@ use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value};
 use crate::reach::{Reached, searched_exprs};
-use crate::startup::{FrozenChecks, Started, opaque, program_nodes};
+use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
 
@@ -165,8 +165,14 @@ enum FrozenRoot {
     Function,
 }
 
-/// A kept value's place in the buffer, none for one that lives in one machine
-type Encoded = Option<Range<usize>>;
+/// What a store holds of a kept value
+#[derive(Clone)]
+enum Encoded {
+    /// Its place in the buffer
+    Copy(Range<usize>),
+    /// What TLC had built of a value that lives in one machine
+    Lazy(LazyState),
+}
 
 /// Everything startup left in one machine that a machine of the same run starts from, encoded
 /// in one buffer against the strings startup interned, by rank
@@ -224,14 +230,12 @@ fn lists_every_set(value: &Value) -> bool {
     }
 }
 
-/// Which definitions must have every value kept for them in a store, which cannot be made where
-/// one holds a closure of its machine
+/// Which definitions must have every value kept for them in a store
 #[derive(Clone, Copy)]
 pub(crate) enum Holding<'a> {
-    /// Every one, for a machine that may read any
-    All,
-    /// Those the search can use, for its workers. The store marks a closure's value kept for
-    /// another as withheld, and a use of it is refused
+    /// Those the search can use, for its workers. The store cannot be made where startup kept a
+    /// closure of its machine for one of them, and marks a closure's value kept for
+    /// another as withheld, whose use is refused
     Reached(&'a Reached),
     /// Those the check and its finalizers can use, every one where that is unknown, for a
     /// compiler. It compiles a closure's definition, or declines it, where the check uses it
@@ -277,7 +281,7 @@ impl Holding<'_> {
                 Custody::Copied => Custody::Copied,
                 Custody::Withheld | Custody::Opaque | Custody::Declined => Custody::Opaque,
             },
-            Self::All | Self::Reached(_) => Custody::read(values),
+            Self::Reached(_) => Custody::read(values),
         }
     }
 
@@ -363,9 +367,10 @@ impl FrozenSemanticStore {
                         hits,
                     });
                 }
-                Some(encode(&mut buf, v))
+                Encoded::Copy(encode(&mut buf, v))
             };
-            memos.push(holding.store(idx, &memo, std::slice::from_ref, copy, |_| None)?);
+            let lazy = |v: &Value| Encoded::Lazy(m.lazy_state(v));
+            memos.push(holding.store(idx, &memo, std::slice::from_ref, copy, lazy)?);
             roots.push(match &*op.root.borrow() {
                 RootEntry::Withheld => FrozenRoot::Withheld,
                 RootEntry::Definition => FrozenRoot::Definition,
@@ -376,7 +381,7 @@ impl FrozenSemanticStore {
                     Custody::Copied => {
                         let range = encode(&mut buf, v);
                         match memos.last() {
-                            Some(Fold::Folded(Some(memo)))
+                            Some(Fold::Folded(Encoded::Copy(memo)))
                                 if buf[memo.clone()] == buf[range.clone()] =>
                             {
                                 buf.truncate(range.start);
@@ -407,12 +412,13 @@ impl FrozenSemanticStore {
                             hits,
                         });
                     }
-                    ranges.push(Some(encode(&mut buf, v)));
+                    ranges.push(Encoded::Copy(encode(&mut buf, v)));
                 }
                 ranges
             };
-            let unheld = |sets: &Vec<Value>| vec![None; sets.len()];
-            rec_doms.push(holding.store(idx, &rec_dom, Vec::as_slice, copy, unheld)?);
+            let lazy =
+                |sets: &Vec<Value>| (sets.iter().map(|v| Encoded::Lazy(m.lazy_state(v)))).collect();
+            rec_doms.push(holding.store(idx, &rec_dom, Vec::as_slice, copy, lazy)?);
         }
         let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -500,13 +506,11 @@ impl FrozenSemanticStore {
             value::clear_inline_sources(&v);
             Ok(v)
         };
-        let kept = |range: &Encoded| -> R<Value> {
-            let Some(range) = range else {
-                return Err(Fault::Internal(
-                    "a machine started from a store made for a compiler".into(),
-                ));
-            };
-            decode(range)
+        let kept = |kept: &Encoded| match kept {
+            Encoded::Copy(range) => decode(range),
+            Encoded::Lazy(_) => Err(Fault::Internal(
+                "a machine started from a store made for a compiler".into(),
+            )),
         };
         m.startup.rereads_written.set(self.rereads_written);
         for (op, declared) in prog.caches.iter().zip(&self.declared) {
@@ -609,7 +613,10 @@ impl FrozenSemanticStore {
         let canon = |v: &Value| v.to_canon(&interner, &tree, Budget::outside_eval(integers));
         let admit_bytes = |bytes: &[u8]| canon(&decode(bytes)?);
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
-        let admit_kept = |kept: &Encoded| kept.as_ref().map_or_else(|| Err(opaque()), admit);
+        let admit_kept = |kept: &Encoded| match kept {
+            Encoded::Copy(range) => admit(range),
+            Encoded::Lazy(state) => Err(AdmissionError::Decline(Decline::Lazy(*state))),
+        };
         let cfg = self
             .cfg
             .iter()
@@ -850,7 +857,7 @@ unsafe impl StartupSource for StartupSnapshot {
 mod tests {
     use std::sync::Arc;
 
-    use super::{CompileDecline, FrozenSemanticStore, Holding};
+    use super::{FrozenSemanticStore, Holding};
     use crate::error::{Fault, R};
     use crate::eval::{Ctx, Machine, RootEntry, St, stack_for};
     use crate::load::{LoadMode, Options, Program, load};
@@ -930,7 +937,7 @@ mod tests {
         let prog = program("root", &[("Z.tla", z), ("M.tla", m), ("M.cfg", cfg)], &opts);
         let m = machine(&prog);
         run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
-        let store = FrozenSemanticStore::freeze(&m, Holding::All).expect("a snapshot");
+        let store = FrozenSemanticStore::freeze(&m, Holding::Compiled(None)).expect("a snapshot");
         let thawed = Program::instance(Arc::clone(prog.frozen()), &store).expect("a program");
         let t = machine(&thawed);
         store.thaw(&t).expect("a thawed machine");
@@ -963,9 +970,11 @@ mod tests {
         );
         let m = machine(&prog);
         run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
+        let compiled = FrozenSemanticStore::freeze(&m, Holding::Compiled(None)).expect("a store");
+        let instance = Program::instance(Arc::clone(prog.frozen()), &compiled).expect("a program");
         assert!(matches!(
-            FrozenSemanticStore::freeze(&m, Holding::All),
-            Err(CompileDecline::OpaqueValue)
+            compiled.thaw(&machine(&instance)),
+            Err(Fault::Internal(_))
         ));
         let store = FrozenSemanticStore::freeze(&m, Holding::Reached(&Reached::by_search(&m)))
             .expect("a store");
