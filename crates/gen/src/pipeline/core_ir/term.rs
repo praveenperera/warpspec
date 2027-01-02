@@ -330,6 +330,7 @@ impl ArenaOp {
             | Self::ProductArity(_)
             | Self::RecordKey
             | Self::Apply
+            | Self::Single
             | Self::Except => FaultCause::EvalError,
             Self::IsInjective
             | Self::InNatSeq
@@ -341,7 +342,6 @@ impl ArenaOp {
             | Self::Append
             | Self::Concat
             | Self::SubSeq
-            | Self::Single
             | Self::Merge => FaultCause::ModuleError,
         }
     }

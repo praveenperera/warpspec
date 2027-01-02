@@ -653,14 +653,20 @@ impl Spec<'_> {
     pub(super) fn read_state(&mut self, v: VarId, mode: Mode) -> CoreVal {
         let sort = self.var_sort(v);
         let value = self.bind(CoreExpr::ReadVar(v), sort);
-        if let CoreVal::Dynamic(t, _) = value
-            && self.reads_fingerprinted(mode)
+        if self.reads_fingerprinted(mode) {
+            self.mark_sorted(&value);
+        }
+        value
+    }
+
+    /// Records that TLC has sorted every set in `v`
+    pub(super) fn mark_sorted(&mut self, v: &CoreVal) {
+        if let CoreVal::Dynamic(t, _) = *v
             && self.fingerprinted.insert(t)
             && let Some(log) = &mut self.changes
         {
             log.fingerprinted.push(t);
         }
-        value
     }
 
     /// Whether `v` is and holds no set TLC fails to sort

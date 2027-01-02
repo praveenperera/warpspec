@@ -114,7 +114,12 @@ impl Spec<'_> {
 
     /// `v` in the sort `to`, stopping the run at `site` on a value it has no form for
     fn converted(&mut self, value: CoreVal, to: Sort, site: FaultSiteId) -> CoreVal {
-        self.bind(CoreExpr::Convert { value, site }, to)
+        let sorted = self.always_sorted(&value);
+        let held = self.bind(CoreExpr::Convert { value, site }, to);
+        if sorted {
+            self.mark_sorted(&held);
+        }
+        held
     }
 
     /// `v` in a register of sort `to`, whose values may be held whole where those of `v` are
@@ -260,20 +265,31 @@ impl Spec<'_> {
         if !self.has_arena() {
             return unsupported(format!("{op:?} of values of varying shape on this target"));
         }
-        let (wants, result) = op.sorts();
         let label = format!("{op:?} of values TLC fails on");
         if let Some(set) = self.set_for_function(op, &args, id)? {
             return self.fail_on(&set, cause, label, id);
         }
         let raising = self.raising_on(&args, cause);
-        let args: Vec<CoreVal> = args
+        let site = self.raising(raising, |s| s.site(cause, label, id));
+        Ok(self.on_arena_at(op, args.into(), site, id))
+    }
+
+    /// `op` on the values `args`, which goes to `site` where it fails
+    fn on_arena_at(
+        &mut self,
+        op: ArenaOp,
+        args: Vec<CoreVal>,
+        site: FaultSiteId,
+        id: Option<ExprId>,
+    ) -> CoreVal {
+        let (wants, result) = op.sorts();
+        let args = args
             .into_iter()
             .zip(wants)
             .map(|(v, want)| self.convert(v, want, id))
             .collect();
-        let site = self.raising(raising, |s| s.site(cause, label, id));
         let held = self.functions;
-        Ok(self.bind(
+        self.bind(
             CoreExpr::Arena {
                 op,
                 held,
@@ -281,7 +297,7 @@ impl Spec<'_> {
                 site,
             },
             result,
-        ))
+        )
     }
 
     /// The operand of the module method `op` that is a set where `op` takes only a function, once
@@ -435,8 +451,10 @@ impl Spec<'_> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let one = self.on_arena(ArenaOp::Single, [key, value], id)?;
-        // TLC builds this function over its keys, and compares none of them here
-        self.on_arena_or_trap(ArenaOp::Merge, [f, one], id)
+        // TLC compares no keys here, so two that clash only leave the arena without the function
+        let label = "a function on keys with no order".into();
+        let site = self.trap(TrapReason::OutsideUniverse, label, id);
+        Ok(self.on_arena_at(ArenaOp::Merge, vec![f, one], site, id))
     }
 
     /// `f[k]` where the function `f`, or a key its sort does not decide a register for, is
