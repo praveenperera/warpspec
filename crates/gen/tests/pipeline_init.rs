@@ -684,6 +684,32 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
     }
 }
 
+/// A state of one word is its own key in a dense bitmap on every target, which the run's
+/// `--no-dense-bitmap` may turn off
+#[test]
+fn a_one_word_state_is_a_dense_key_on_every_target() {
+    let body = r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ x < 255 /\ x' = x + 1 /\ y' = y
+        \/ y < 255 /\ y' = y + 1 /\ x' = x
+V == x";
+    for (cfg, bits) in [
+        ("INIT Init\nNEXT Next", 16),
+        ("INIT Init\nNEXT Next\nVIEW V", 0),
+    ] {
+        let case = Case {
+            name: "Dense",
+            body,
+            cfg,
+        };
+        for target in TARGETS {
+            let pkg = package(&case, target).unwrap();
+            let meta = &pkg.lir().unwrap().meta;
+            assert_eq!(meta.dense_key_bits, bits, "{cfg} on {target:?}");
+        }
+    }
+}
+
 /// Golden structural key words from the compiled VIEW hasher, independent of packed layout
 #[test]
 fn view_fingerprints_match_structural_values() {

@@ -400,8 +400,7 @@ fn build_raw(
     ));
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
-    if !request.target().is_gpu()
-        && !m.meta.view
+    if !m.meta.view
         && !plan.has_symmetry
         && words == 1
         && plan.schema.total_bits.bits() < 64
