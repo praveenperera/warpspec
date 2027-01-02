@@ -297,12 +297,19 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The block of an invariant or atom `f` evaluates in `mode`
+    /// The block of an invariant or atom `f` evaluates in `mode`, TRUE where the search has no
+    /// state to evaluate it on
     pub(super) fn atom(
         &mut self,
         mode: Mode,
         f: impl FnOnce(&mut Self, &St<'a>) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
+        if !self.reaches_states {
+            return Ok(Block {
+                stmts: Vec::new(),
+                end: End::Yield(self.bool(true)),
+            });
+        }
         let st = St {
             mode,
             primed: vec![None; self.vars()],

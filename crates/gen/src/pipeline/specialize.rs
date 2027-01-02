@@ -357,6 +357,8 @@ pub(crate) struct Spec<'a> {
     changing: bool,
     /// Whether the walk is inside an operator a module's Java called ([`Self::callback`])
     in_method: bool,
+    /// Whether the search may generate a state. Without one, nothing evaluates Next or a check
+    reaches_states: bool,
     /// How many conditions known only at run time guard the current point
     guards: u32,
     order: OperandOrder,
@@ -444,6 +446,7 @@ impl<'a> Spec<'a> {
             branching: HashSet::new(),
             changing: false,
             in_method: false,
+            reaches_states: true,
             loops: 0,
             depth: 0,
             unlisted: false,

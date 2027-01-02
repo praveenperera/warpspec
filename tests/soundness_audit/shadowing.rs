@@ -6,7 +6,6 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gen_error_class::forced;
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 
@@ -376,11 +375,6 @@ fn startup_constants_follow_tlcs_level_bound() {
                 "--json",
             ]);
             let v = json(&out);
-            if *exit == 0 && forced(backend) {
-                // no initial state gives the compiled model a layout for x
-                assert_report(backend, out.status.code(), v, &Tlc::Unsupported);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(*exit), "{tla} on {backend}: {v}");
             match exit {
                 151 => assert_eq!(v["error"]["kind"], "config", "{tla} on {backend}: {v}"),
