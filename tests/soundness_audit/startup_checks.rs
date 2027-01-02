@@ -912,7 +912,7 @@ fn only_a_writer_that_runs_makes_a_replacement_that_reads_its_file_refuse() {
         for (run, code, v) in check_every_run(
             &tla,
             "INIT Init\nNEXT Next\nCONSTANT Foo <- P\n",
-            &[("Z", "---- MODULE Z ----\nFoo == 1\n====\n")],
+            &[("Z", "Foo == 1")],
             &[],
         ) {
             let at = format!("{next} {run:?}");
