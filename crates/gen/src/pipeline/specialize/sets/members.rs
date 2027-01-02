@@ -554,9 +554,11 @@ impl<'a> Spec<'a> {
                 (_, Sort::Set(_) | Sort::Dynamic) | (CoreVal::Static(_), _) => {
                     self.all_members(x, base, FuncKind::Unknown, st, id)
                 }
-                (CoreVal::Dynamic(..), _) => {
-                    unsupported("membership in a powerset of a value that may be no set")
-                }
+                (CoreVal::Dynamic(..), _) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a value that is no set is in a powerset".into(),
+                    id,
+                ),
             },
             SetVal::FuncSet(d, r) => {
                 let dom = match &**d {

@@ -976,6 +976,14 @@ impl<'a, 'v> Forms<'a, 'v> {
                 value(e, frames.clone())
             }
             ExprKind::Builtin(B::BigUnion, args) if args.len() == 1 => {
+                let class = self.class(e, frames, next);
+                if class.reduces() == Some(true) {
+                    return SetForm::Value {
+                        expr: e,
+                        frames: frames.clone(),
+                        class,
+                    };
+                }
                 if let Some((arg, arg_env)) =
                     unwrap_set(self.input, self.vars, effects, &args[0], frames)
                 {

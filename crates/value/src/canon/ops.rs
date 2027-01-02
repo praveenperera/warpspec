@@ -640,7 +640,8 @@ pub fn big_union<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, v: S::Ref<'s>) -> Re
     for x in held_members(s, v, "UNION")? {
         let xs = held_members(s, s.child(x), "UNION")?;
         // an interval makes the union a lazy one, which compares nothing until it is listed
-        interval |= matches!(xs.first().map(|x| s.node(s.child(x))), Some(Node::Int(_)));
+        interval |= s.held().intervals
+            && matches!(xs.first().map(|x| s.node(s.child(x))), Some(Node::Int(_)));
         all.extend_from_slice(xs);
     }
     match CheckedSet::in_any_order(s, all.clone()) {

@@ -2,7 +2,7 @@
 
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Held, Node, OpError, ops};
 
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
@@ -78,10 +78,15 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let member = sorts::elem(&sorts::elem(&sorts::of(&v)));
-        match comparable(&member, &member, self.types) {
-            true => self.flattened(v, sets, env, st, id),
-            false => self.holding([sets], env, st, |s| s.flattened(v, sets, env, st, id)),
+        if comparable(&member, &member, self.types) {
+            return self.flattened(v, sets, env, st, id);
         }
+        // TLC lists a union at once only where it lists each of the sets
+        let held = Held {
+            intervals: !self.union_walk(sets, env, st).reducible(),
+            ..self.held(st, sets, env)
+        };
+        self.holding_all([held], |s| s.flattened(v, sets, env, st, id))
     }
 
     fn flattened(
@@ -96,15 +101,14 @@ impl<'a> Spec<'a> {
         let (value, listed) = match v {
             CoreVal::Static(s) => {
                 let sizes = match s.node() {
-                    Node::Set(parts) => parts
+                    Node::Set(parts) | Node::Unsorted(parts) => parts
                         .iter()
                         .map(|part| match part.node() {
-                            Node::Set(xs) => Some(xs.len() as u64),
+                            Node::Set(xs) | Node::Unsorted(xs) => Some(xs.len() as u64),
                             Node::Bool(_)
                             | Node::Int(_)
                             | Node::Str(_)
                             | Node::Model(_)
-                            | Node::Unsorted(_)
                             | Node::Seq(_)
                             | Node::Rec(_)
                             | Node::Fun(_) => None,
@@ -114,7 +118,6 @@ impl<'a> Spec<'a> {
                     | Node::Int(_)
                     | Node::Str(_)
                     | Node::Model(_)
-                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => None,

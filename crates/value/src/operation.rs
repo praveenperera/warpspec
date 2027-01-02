@@ -312,9 +312,12 @@ pub struct Held {
     /// Whether a set may be one TLC has not listed, such as `S \X T`. It compares two of those
     /// by their parts, which can fail where their members differ and differ where those fail
     pub unlisted: bool,
-    /// Whether a function may hold its keys out of order, as `@@` leaves them, or `SUBSET S` as
-    /// the domain of `[x \in SUBSET S |-> e]`
+    /// Whether a function may hold its keys out of order, as `@@` leaves them, or as TLC
+    /// enumerates a union it has not listed for the domain of `[x \in S |-> e]`
     pub disordered: bool,
+    /// Whether a set of integers may be an interval, whose union with other sets TLC lists only
+    /// when it is asked for its members
+    pub intervals: bool,
 }
 
 impl Held {
@@ -328,6 +331,7 @@ impl Held {
         functions_on_lists: true,
         unlisted: true,
         disordered: true,
+        intervals: true,
     };
 
     /// What holds of values without functions or sets
@@ -343,6 +347,7 @@ impl Held {
             | (self.functions_on_lists as u32) << 5
             | (self.unlisted as u32) << 6
             | (self.disordered as u32) << 7
+            | (self.intervals as u32) << 8
     }
 
     /// The facts [`Held::bits`] gave as `bits`
@@ -356,6 +361,7 @@ impl Held {
             functions_on_lists: bits & 32 != 0,
             unlisted: bits & 64 != 0,
             disordered: bits & 128 != 0,
+            intervals: bits & 256 != 0,
         }
     }
 

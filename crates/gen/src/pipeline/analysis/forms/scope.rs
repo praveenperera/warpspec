@@ -150,6 +150,7 @@ impl<'v> FormScope<'v> {
             functions_on_lists: may(Asked::Without(HeldClass::OnList)),
             unlisted: may(Asked::Keyed),
             disordered: self.stored.disorders,
+            intervals: true,
         }
     }
 
