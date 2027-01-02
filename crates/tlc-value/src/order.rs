@@ -98,13 +98,59 @@ pub struct Written {
 }
 
 /// Who holds the Java array of field names a record's `normalize()` sorts in place
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 enum Names {
     /// The record alone
     Own,
     /// Other records too, so sorting one moves the names under the values of the others. The
     /// interpreter does not follow that: a [`Normalizer`] refuses such a record
     Shared,
+    /// Every record an operator builds in the run, which TLC sorts rightly while it is the only
+    /// one left
+    Static(Rc<StaticNames>),
+}
+
+/// A static Java array of field names that every record an operator builds holds, such as
+/// IOUtils' `exitValue`, `stdout` and `stderr`. The first record TLC normalizes sorts the
+/// array with its own values, which is right for that record alone. Another record's values
+/// then sit under the wrong names, whether TLC built it before or builds it later
+#[derive(Debug, Default)]
+pub struct StaticNames {
+    records: RefCell<Vec<Weak<NormFlag>>>,
+    // kept past its record, as the array stays sorted
+    sorted: RefCell<Option<Rc<NormFlag>>>,
+}
+
+impl StaticNames {
+    /// The order of a new record built on the array in the order `slots` gives. Refused once
+    /// the array is sorted
+    pub(crate) fn built(self: &Rc<Self>, slots: Slots) -> R<Order> {
+        if self.sorted.borrow().as_ref().is_some_and(|f| f.0.get()) {
+            return Err(Fault::unsupported(
+                "another result of an IOUtils operator after TLC's Java sorted the array of names it shares with other records, which gives this one its values under the wrong names",
+            ));
+        }
+        let flag = Rc::new(NormFlag(Cell::new(false)));
+        let mut records = self.records.borrow_mut();
+        records.retain(|r| r.strong_count() > 0);
+        records.push(Rc::downgrade(&flag));
+        Ok(Order::Written(Written {
+            slots,
+            flag,
+            names: Names::Static(Rc::clone(self)),
+        }))
+    }
+
+    /// Notes that TLC sorts the array for the record of `flag`. False where another record
+    /// still holds it
+    fn sort_for(&self, flag: &Rc<NormFlag>) -> bool {
+        let held = |r: &Weak<NormFlag>| r.strong_count() > 0 && r.as_ptr() != Rc::as_ptr(flag);
+        if self.records.borrow().iter().any(held) {
+            return false;
+        }
+        *self.sorted.borrow_mut() = Some(Rc::clone(flag));
+        true
+    }
 }
 
 impl Written {
@@ -401,17 +447,19 @@ impl<'a> Normalizer<'a> {
     pub(crate) fn normalize(self, order: &Order) -> R<()> {
         match order {
             Order::Written(w) if !w.normalized() => {
-                match w.names {
-                    Names::Own => {}
-                    Names::Shared => {
-                        return Err(Fault::unsupported(
-                            "sorting the fields of a record that CSVRead or an IOUtils operator built out of TLC's order of their names, which TLC's Java does by reordering the array of names it shares with other records",
-                        ));
-                    }
-                }
                 if self.refuse {
                     return Err(Fault::unsupported(
                         "function or record normalization depends on evaluation order",
+                    ));
+                }
+                let alone = match &w.names {
+                    Names::Own => true,
+                    Names::Shared => false,
+                    Names::Static(names) => names.sort_for(&w.flag),
+                };
+                if !alone {
+                    return Err(Fault::unsupported(
+                        "sorting the fields of a record that CSVRead or an IOUtils operator built out of TLC's order of their names, which TLC's Java does by reordering the array of names it shares with other records",
                     ));
                 }
                 w.flag.0.set(true);
@@ -697,7 +745,7 @@ impl StampWalk {
                 self.pending = self.pending.saturating_add(1);
                 let tag = match w.names {
                     Names::Own => 1u8,
-                    Names::Shared => 2,
+                    Names::Shared | Names::Static(_) => 2,
                 };
                 (tag, Some(&w.slots))
             }
@@ -1023,7 +1071,8 @@ pub fn encode_order(order: &Order, out: &mut Vec<u8>) {
         Order::Written(w) => {
             out.push(match w.names {
                 Names::Own => WIRE_WRITTEN,
-                Names::Shared => WIRE_SHARED_NAMES,
+                // the machine that decodes it cannot tell which other records are left
+                Names::Shared | Names::Static(_) => WIRE_SHARED_NAMES,
             });
             slots(out, &w.slots);
         }

@@ -1,5 +1,7 @@
 //! TLC runtime identity and observable order, independent of the canonical graph
-use crate::order::{Normalizer, Order, OrderLog, Slots};
+use std::rc::Rc;
+
+use crate::order::{Normalizer, Order, OrderLog, Slots, StaticNames};
 use crate::{
     Budget, Dom, Items, Lazy, LazySet, Origin, RecordForm, Value, fun_sorted, try_sort_by,
 };
@@ -192,23 +194,41 @@ impl Value {
     /// TLC's order of their names already
     pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
         Self::ordered_record(fields, b, |slots| {
-            if slots.is_identity() {
+            Ok(if slots.is_identity() {
                 Order::Sorted
             } else {
                 Order::written(slots)
-            }
+            })
         })
     }
 
     /// [`Self::insertion_record`] for a record whose Java array of field names other records
-    /// hold too, as the rows of one `CSVRead` and every result of an IOUtils process do. Out of
-    /// TLC's order of the names, it cannot be normalized in place ([`Order::shared_names`])
+    /// hold too, as the rows of one `CSVRead` do. Out of TLC's order of the names, it cannot be
+    /// normalized in place ([`Order::shared_names`])
     pub fn shared_names_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
         Self::ordered_record(fields, b, |slots| {
-            if slots.is_identity() {
+            Ok(if slots.is_identity() {
                 Order::Sorted
             } else {
                 Order::shared_names(slots)
+            })
+        })
+    }
+
+    /// [`Self::insertion_record`] for a record built on the static Java array `names`, as every
+    /// result of an IOUtils process is. Out of TLC's order of the names, it can be normalized in
+    /// place only while it is the last record on the array, and none can be built after
+    /// ([`StaticNames`])
+    pub fn static_names_record(
+        fields: Vec<(crate::Atom, Self)>,
+        names: &Rc<StaticNames>,
+        b: Budget<'_>,
+    ) -> R<Self> {
+        Self::ordered_record(fields, b, |slots| {
+            if slots.is_identity() {
+                Ok(Order::Sorted)
+            } else {
+                names.built(slots)
             }
         })
     }
@@ -216,7 +236,7 @@ impl Value {
     fn ordered_record(
         fields: Vec<(crate::Atom, Self)>,
         b: Budget<'_>,
-        order: impl FnOnce(Slots) -> Order,
+        order: impl FnOnce(Slots) -> R<Order>,
     ) -> R<Self> {
         if fields.len() <= 1 {
             return Ok(Self::Rec(
@@ -236,7 +256,7 @@ impl Value {
         let sorted = b.entries_from(
             fields.len(),
             indices.into_iter().map(|i| fields[i].clone()),
-            order(slots),
+            order(slots)?,
         )?;
         Ok(Self::Rec(sorted, RecordForm::Record))
     }

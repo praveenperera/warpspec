@@ -30,15 +30,16 @@ impl<'p> Machine<'p> {
     }
 
     /// The record IOUtils' process and serialization operators give, its fields in the Java's
-    /// order. Every such record holds one static array of those names
+    /// order. Every such record of the run holds one static array of those names
     pub(super) fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
-        Value::shared_names_record(
+        Value::static_names_record(
             vec![
                 (i.atom("exitValue"), Value::Int(exit)),
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
                 (i.atom("stderr"), Value::Str(i.atom(stderr))),
             ],
+            &self.exec_names,
             self.budget(),
         )
     }

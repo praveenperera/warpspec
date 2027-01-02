@@ -1122,15 +1122,18 @@ fn a_print_leaves_the_members_of_a_set_sorted() {
 /// shared array of field names. Its `normalize()` sorts that array in place under every other
 /// record, whose values then sit under the wrong names, while a print, `EXCEPT`, `DOMAIN` and a
 /// field read take a copy or leave it alone. A record whose names TLC would sort stops the check
-/// where it is compared, listed in a set or kept in a state, and answers everywhere else. The
-/// prints are TLC's (2026.12.07)
+/// where it is compared, listed in a set or kept in a state, and answers everywhere else. A
+/// process's result that no other is left beside sorts rightly, but TLC gives a later one its
+/// values under the wrong names. The prints are TLC's (2026.12.07)
 #[test]
 fn records_sharing_their_names_stop_only_where_tlc_sorts_them() {
     let read = "LET r == CSVRead(<<\"b\", \"a\">>, \"#\", \"o.csv\") IN";
     let exec = "LET r == IOExec(<<\"sh\", \"-c\", \"printf z; exit 4\">>) IN";
     let stop = "the array of names it shares with other records";
     // `Seed` ranks `a` before `b`, and `stderr` before `stdout` before `exitValue`
-    let cases: [(String, Result<&[&str], &str>); 17] = [
+    let record = "[stderr |-> \"\", stdout |-> \"z\", exitValue |-> 4]";
+    let run_again = "IOExec(<<\"sh\", \"-c\", \"printf z; exit 4\">>)";
+    let cases: [(String, Result<&[&str], &str>); 25] = [
         (
             format!("{read} PrintT(r) /\\ PrintT(r[2].a \\o r[3].b)"),
             Ok(&[
@@ -1192,8 +1195,36 @@ fn records_sharing_their_names_stop_only_where_tlc_sorts_them() {
                 r#""z""#,
             ]),
         ),
-        (format!("{exec} r = r"), Err(stop)),
-        (format!("{exec} PrintT({{r}})"), Err(stop)),
+        (format!("{exec} r = r"), Ok(&[])),
+        (format!("{run_again} = {record}"), Ok(&[])),
+        (format!("{record} = {run_again}"), Ok(&[])),
+        (
+            format!("{exec} r = {record} /\\ r.exitValue = 4 /\\ PrintT(ToString(r))"),
+            Ok(&[r#""[stderr |-> \"\", stdout |-> \"z\", exitValue |-> 4]""#]),
+        ),
+        (
+            format!("{exec} PrintT({{r}}) /\\ PrintT(ToString(r))"),
+            Ok(&[
+                r#"{[stderr |-> "", stdout |-> "z", exitValue |-> 4]}"#,
+                r#""[stderr |-> \"\", stdout |-> \"z\", exitValue |-> 4]""#,
+            ]),
+        ),
+        // nothing holds the first result any more
+        (
+            format!("{run_again}.exitValue = 4 /\\ {run_again} = {record}"),
+            Ok(&[]),
+        ),
+        // TLC gives FALSE, a failed comparison or the wrong field in each of these (exit 10)
+        (format!("{run_again} = {run_again}"), Err(stop)),
+        (
+            format!("{run_again} = {record} /\\ {run_again}.exitValue = 4"),
+            Err(stop),
+        ),
+        (
+            format!("{exec} r.exitValue = 4 /\\ {run_again} = {record} /\\ r.exitValue = 4"),
+            Err(stop),
+        ),
+        (format!("PrintT({{{run_again}, {run_again}}})"), Err(stop)),
     ];
     let modules = "EXTENDS Naturals, Sequences, TLC, CSV, IOUtils\nVARIABLE x\nSeed == <<[a |-> 0, b |-> 0], [stderr |-> 0, stdout |-> 0, exitValue |-> 0]>>\n";
     let run = |tla: &str, backend: &str| {
