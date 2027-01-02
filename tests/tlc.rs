@@ -7571,11 +7571,17 @@ fn startup_draw_under_a_given_seed_matches_java() {
             "{backend}: {text}"
         );
         let (code, text) = one_worker(backend, "SeedVerdict", &[]);
+        let drawn = text.lines().find(|line| line.parse::<u32>().is_ok());
+        let drawn = drawn.unwrap_or_else(|| panic!("{backend}: no draw printed: {text}"));
+        // the one draw in 1001 that Inv allows
+        if drawn == "106" {
+            assert_eq!(code, Some(0), "{backend}: {text}");
+            continue;
+        }
         assert_eq!(code, Some(12), "{backend}: {text}");
-        assert!(
-            text.contains("Error: Invariant Inv is violated by the initial state:\nx = "),
-            "{backend}: {text}"
-        );
+        let error =
+            format!("Error: Invariant Inv is violated by the initial state:\nx = {drawn}\n");
+        assert!(text.contains(&error), "{backend}: {text}");
     }
 }
 

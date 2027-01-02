@@ -1046,8 +1046,16 @@ fn check_simulate_preserves_explicit_seed_provenance() {
             spec,
         ]);
         let v = json(&out);
+        let drawn = v["prints"][0].as_str().unwrap_or_default();
+        assert!(drawn.parse().is_ok_and(|n: u32| n <= 1000), "{b}: {v}");
+        // the one draw in 1001 that Inv allows
+        if drawn == "106" {
+            assert_eq!(out.status.code(), Some(0), "{b}: {v}");
+            continue;
+        }
         assert_eq!(out.status.code(), Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(v["trace"][0]["tla"]["x"], drawn, "{b}: {v}");
     }
 }
 
