@@ -16,6 +16,15 @@ Written for a session that has the brief and none of my memory. The product work
 | `generate_mode` | c3d611e | 29 passed, 0 failed, 0 ignored | 659s |
 | `soundness_audit.after_run` | c3d611e | 18 passed, 0 failed, 0 ignored | 520s |
 | `soundness_audit.check_order` | 3257b10 | 20 passed, 0 failed, 0 ignored | 379s |
+| `soundness_audit.bag_dispatch` | 3257b10 | 15 passed, 0 failed, 0 ignored | 1048s |
+| `soundness_audit.chi_square_boundary` | 3257b10 | 1 passed, 0 failed, 0 ignored | 61s |
+| `view_identity` | 3257b10 | exit 124 | 1800s |
+| `soundness_audit.check_order_table` | 3257b10 | 26 passed, 0 failed, 0 ignored | 729s |
+| `soundness_audit.conformance` | 3257b10 | 7 passed, 5 failed, 0 ignored | 212s |
+| `soundness_audit.continue_invariants` | 3257b10 | 2 passed, 7 failed, 0 ignored | 7s |
+| `soundness_audit.config_props` | 3257b10 | 10 passed, 4 failed, 0 ignored | 251s |
+| `soundness_audit.effect_order` | 3257b10 | 0 passed, 8 failed, 0 ignored | 0s |
+| `soundness_audit.emitted_stop` | 3257b10 | 0 passed, 1 failed, 0 ignored | 1s |
 <!--/run-->
 
 ## State in short
