@@ -31,6 +31,30 @@ use crate::packed::{
     DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_pruned_code,
 };
 
+/// The reductions in effect on the states a check keeps
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reductions {
+    /// Whether the cfg has a VIEW
+    pub view: bool,
+    /// Whether the cfg's SYMMETRY moves anything. A set that holds only the identity reduces
+    /// no state, so it counts as no SYMMETRY
+    pub permutes: bool,
+}
+
+/// Why no graph answers a temporal PROPERTY: the VIEW and the SYMMETRY both merge states
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergedTwice;
+
+impl core::fmt::Display for MergedTwice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(
+            "temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --skip-liveness for safety only",
+        )
+    }
+}
+
+impl core::error::Error for MergedTwice {}
+
 /// Which graph can establish a temporal verdict
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemporalGraph {
@@ -41,16 +65,27 @@ pub enum TemporalGraph {
 }
 
 impl TemporalGraph {
-    /// Dropping symmetry while keeping a VIEW does not recover the concrete graph
-    pub fn select(symmetry: bool, view: bool) -> Result<Self, &'static str> {
-        match (symmetry, view) {
+    /// The graph for a check under `reductions`, which every engine asks here. Dropping the
+    /// SYMMETRY while keeping the VIEW does not recover the concrete graph
+    pub fn select(reductions: Reductions) -> Result<Self, MergedTwice> {
+        match (reductions.permutes, reductions.view) {
             (false, _) => Ok(Self::Direct),
             (true, false) => Ok(Self::FullStates),
-            (true, true) => Err(
-                "temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --skip-liveness for safety only",
-            ),
+            (true, true) => Err(MergedTwice),
         }
     }
+}
+
+/// Whether a finished breadth-first search looks for a cycle that violates a temporal property.
+/// TLC evaluates a property's predicates as it expands each state, and searches the finished
+/// graph for cycles afterwards (`LiveCheck.finalCheck`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CycleSearch {
+    /// Search the finished graph
+    #[default]
+    Run,
+    /// TLC's `-lncheck off`: every other check runs, those on each state and step included
+    Skip,
 }
 
 /// The provisional cause carried by a level reduction, not proof of encounter order.

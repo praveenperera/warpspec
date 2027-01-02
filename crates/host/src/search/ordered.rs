@@ -38,7 +38,7 @@ use crate::generated::{
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
 use crate::rt::Readings;
-use crate::Storage;
+use crate::ResolvedStorage;
 
 /// Rows expanded one at a time between two progress counts
 const PROGRESS_ROWS: usize = 256;
@@ -192,7 +192,7 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) seen: &'a mut Discoveries<P>,
     pub(super) table: &'a mut Visited,
     pub(super) request: &'a Request,
-    pub(super) storage: &'a Storage,
+    pub(super) storage: &'a ResolvedStorage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
     /// The states TLC expands again for its temporal checks, where that shows
@@ -240,22 +240,20 @@ impl<P: Spec> Search<'_, P> {
             && !keep_all
             && self.seen.checkpoint.is_none()
             && dfid.is_none()
-            && sizes.is_none()
-            && bitmap::in_memory(self.storage);
-        let mut fast_bitmap_tried = false;
+            && sizes.is_none();
+        let mut bitmap_buffers = self.storage.bitmap_buffers().filter(|_| can_fast_bitmap);
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
         let mut last_before: Option<Passed> = None;
         let mut last_row: u64 = 0;
         let mut boundary = true;
         loop {
-            if can_fast_bitmap
-                && !fast_bitmap_tried
+            if let Some(buffers) = bitmap_buffers
                 && (expanded > start_expanded || meta.intern.is_none())
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
             {
-                fast_bitmap_tried = true;
+                bitmap_buffers = None;
                 let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
                 let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
                 let fanout = 4;
@@ -273,6 +271,7 @@ impl<P: Spec> Search<'_, P> {
                     remaining,
                     seeded,
                     fanout,
+                    buffers,
                     checks,
                 )? {
                     self.seen.tally.kept = done.kept;
@@ -877,13 +876,14 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
+    use crate::Storage;
     use crate::search::test_support::{Models, family::Params};
     use crate::generated::Registry;
 
     #[test]
     fn rows_built_ahead_keep_the_family_cursor_of_each_build() {
         assert_eq!(Models::NAMES, &["family", "pruned"]);
-        let storage = Storage::default();
+        let storage = Storage::default().resolve().unwrap();
         let state = Params::init()[0];
         let mut seen = Discoveries::<Params>::new(&storage).unwrap();
         seen.states.push(&state).unwrap();
@@ -1116,7 +1116,7 @@ mod tests {
             table: crate::storage::Table::Compact(crate::storage::BucketCount::try_from(16).unwrap()),
             workers: NonZeroUsize::new(2),
             ..Default::default()
-        };
+        }.resolve().unwrap();
         let request = Request {
             startup: claim::StartupId::fresh(),
             execution: claim::ExecutionId::fresh(),
@@ -1330,7 +1330,7 @@ mod tests {
             table: crate::storage::Table::Exact,
             workers: NonZeroUsize::new(2),
             ..Default::default()
-        };
+        }.resolve().unwrap();
         let request = Request {
             startup: claim::StartupId::fresh(),
             execution: claim::ExecutionId::fresh(),

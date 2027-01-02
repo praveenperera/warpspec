@@ -6,13 +6,14 @@ use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-    Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
+    Answerer, EncodingCause, Halt, Output, SearchEvidence, Started, TraceDisplay,
+    answer::AnswerKind, totals,
 };
-use crate::dispatch::{Engine, Path};
+use crate::dispatch::Path;
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
-use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
+use warpspec_lir::ir::MisfitKind;
 
 /// What a report says of the check, with all of the run it may carry. Only an answer comes with
 /// what its search used
@@ -150,7 +151,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         | StopCause::Recovery(_)
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
-        | StopCause::Encoding { .. }
         | StopCause::RunnerEncoding(_)
         | StopCause::Checks(_)
         | StopCause::Overflow(_)
@@ -171,18 +171,13 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::Recovery(gap) => out["error"]["recovery"] = json!(gap.as_str()),
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
-        StopCause::Encoding { name, limit } => {
-            let kind = match limit {
-                EncodingLimit::Integer { .. } => "int",
-                EncodingLimit::Sequence { .. } => "seq_len",
-                EncodingLimit::Set { .. } => "set_cap",
+        StopCause::RunnerEncoding(cause) => {
+            out["error"]["invariant"] = Value::Null;
+            out["error"]["cause"] = match cause {
+                EncodingCause::Unnamed => Value::Null,
+                EncodingCause::Trap(reason) => trap_cause(Some(*reason)),
+                EncodingCause::Misfit(misfit) => misfit_cause(misfit.kind, &misfit.at, &misfit.detail),
             };
-            out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
-        }
-        StopCause::RunnerEncoding(reason) => {
-            out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = trap_cause(*reason);
         }
         StopCause::Checks(checks) => {
             let prints = checks.prints.entries().iter();
@@ -201,11 +196,11 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
                 }
                 OverflowCause::Invariant {
                     name,
-                    reason,
+                    trap,
                     stats,
                 } => {
                     out["error"]["invariant"] = json!(name);
-                    out["error"]["cause"] = trap_cause(*reason);
+                    out["error"]["cause"] = trap_cause(trap.as_ref().map(|trap| trap.reason));
                     out["compiled_bfs"] = totals::at_stop(stats);
                 }
             }
@@ -225,6 +220,11 @@ fn trap_cause(reason: Option<warpspec_abi::TrapReason>) -> Value {
         Value::Null,
         |trap| json!({"kind":"limit","at":trap.as_wire(),"detail":trap.description()}),
     )
+}
+
+/// The typed cause of a value of `at` that `detail` has no room for
+fn misfit_cause(kind: MisfitKind, at: &str, detail: &str) -> Value {
+    json!({"kind": kind, "at": at, "detail": detail})
 }
 
 /// Notes a trace the report leaves out for its length
@@ -292,7 +292,7 @@ fn envelope<'a>(
                 // a stopped report takes no answer, the probe's included
                 (Answerer::Tier0Probe, Some(_)) | (Answerer::Check, _) => {}
             }
-            if matches!(path, Path::Device(..) | Path::Compiled(_))
+            if matches!(path, Path::Device(..) | Path::Compiled)
                 && let Some(model) = &output.model
             {
                 out["model"] = json!(model.summary);
@@ -308,8 +308,7 @@ fn envelope<'a>(
                     out["device"] = json!(name);
                     return out;
                 }
-                Path::Compiled(Engine::Jit) => "jit",
-                Path::Compiled(Engine::Rustc) => "rustc",
+                Path::Compiled => crate::engine::NAME,
                 Path::Interpreter => "interp",
                 Path::Fallback(fallback) => {
                     note(&mut out, fallback.why.as_str());
@@ -365,7 +364,7 @@ mod tests {
             ..Default::default()
         };
         let key = "a".repeat(64);
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         output.cached(Some(CodeUse {
             key: Key::parse(&key).unwrap(),
             hit: true,
@@ -396,10 +395,10 @@ mod tests {
         assert_eq!(stopped["cpu_backend"], "jit");
         assert!(stopped["cache"].is_null(), "{stopped}");
 
-        output.start(Path::Fallback(Fallback {
-            kind: FallbackKind::Unsupported,
-            why: "the JIT runner stopped".into(),
-        }));
+        output.start(Path::Fallback(Fallback::new(
+            FallbackKind::Unsupported,
+            "the JIT runner stopped".into(),
+        )));
         let answered = answered(&output);
         assert_eq!(answered["cpu_backend"], "interp");
         assert!(answered["cache"].is_null(), "{answered}");
@@ -429,7 +428,7 @@ mod tests {
             checkpoint: Some(saved.clone()),
         };
         let mut output = Output::default();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
 
         let searched = super::answered(&output, &AnswerKind::Passed, &evidence, 0, []);
         assert_eq!(searched["runner"], json!({"index":{"kind":"bitmap"}}));
@@ -527,7 +526,7 @@ mod tests {
         );
         output.compile_deadline(CompileDeadline::Retry);
         output.decline = Some(eligibility::compile_deadline(eligibility::Platform::Metal));
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
 
         let report = super::answered(
             &output,
@@ -554,10 +553,10 @@ mod tests {
         );
 
         output.compile_deadline(CompileDeadline::Fallback);
-        output.start(Path::Fallback(Fallback {
-            kind: FallbackKind::Limit,
-            why: "compilation exceeded the automatic time ceiling".into(),
-        }));
+        output.start(Path::Fallback(Fallback::new(
+            FallbackKind::Limit,
+            "compilation exceeded the automatic time ceiling".into(),
+        )));
         let fallback = super::answered(
             &output,
             &AnswerKind::Passed,
@@ -652,10 +651,7 @@ mod tests {
                 json: true,
                 ..Default::default()
             };
-            output.start(Path::Fallback(Fallback {
-                kind,
-                why: "why".into(),
-            }));
+            output.start(Path::Fallback(Fallback::new(kind, "why".into())));
             let tier0 = &super::answered(
                 &output,
                 &AnswerKind::Passed,

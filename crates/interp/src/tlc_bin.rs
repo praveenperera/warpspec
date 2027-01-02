@@ -272,7 +272,7 @@ fn encode_val(
             _ => {
                 let xs = v.members(budget)?;
                 // Writing a SetPredValue in TLC caches its listing.
-                crate::value::fingerprinted(v);
+                crate::value::fingerprinted(v)?;
                 let len = budget.java_int(xs.len(), || {
                     Fault::eval("IOSerialize: set size exceeds 32 bits")
                 })?;

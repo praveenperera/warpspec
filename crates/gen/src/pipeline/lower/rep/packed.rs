@@ -5,12 +5,16 @@ use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal, Typ
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
 
+use super::super::state::Room;
 use super::super::stop::LR;
 use super::super::walk::u64v;
 use super::{Kind, Universes, index};
 
 /// The most 64-bit data words a bit-packed temporary sequence holds
 const MAX_PACK_WORDS: u32 = 4;
+
+/// Stops a walk where a value is not within a limit
+type Guard<'a> = &'a dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, Room) -> LR<()>;
 
 /// Bit coding of one element inside a packed sequence word
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -96,6 +100,21 @@ impl PackedElem {
                 }
                 Ok(all)
             }
+        }
+    }
+
+    /// The values this coding has room for
+    pub fn room(&self) -> Room {
+        match self {
+            Self::Int { min, max, .. } => Room::Integer {
+                min: *min,
+                max: *max,
+            },
+            Self::Bool
+            | Self::Atom { .. }
+            | Self::Enum { .. }
+            | Self::Tuple(_)
+            | Self::Record(_) => Room::Forms,
         }
     }
 
@@ -697,19 +716,24 @@ impl SeqPack {
         }
     }
 
+    /// The sequences this layout has room for
+    pub fn room(&self) -> Room {
+        Room::elements(self.cap, self.elem_bits)
+    }
+
     /// Appends one element `v`, guarding capacity and element range through `guard`
     pub fn append(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         s: &StagedVal,
         v: &StagedVal,
-        guard: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+        guard: Guard<'_>,
     ) -> LR<StagedVal> {
         let s = b.share("app_src", s.clone())?;
         let n = b.share("len", self.len(&s)?)?;
-        guard(b, n.clone().lt(u64v(u64::from(self.cap)))?)?;
+        guard(b, n.clone().lt(u64v(u64::from(self.cap)))?, self.room())?;
         if !self.elem.always_fits() {
-            guard(b, self.elem.fits(v)?)?;
+            guard(b, self.elem.fits(v)?, self.elem.room())?;
         }
         let code = self.elem.encode(v)?;
         Ok(self.push_raw(b, &s, &n, code)?)
@@ -721,14 +745,14 @@ impl SeqPack {
         b: &mut BlockBuilder<'_, '_>,
         left: &StagedVal,
         right: &StagedVal,
-        guard: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+        guard: Guard<'_>,
     ) -> LR<StagedVal> {
         let left = b.share("cat_l", left.clone())?;
         let right = b.share("cat_r", right.clone())?;
         let m = b.share("len_l", self.len(&left)?)?;
         let n = b.share("len_r", self.len(&right)?)?;
         let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
-        guard(b, total.clone().le(u64v(u64::from(self.cap)))?)?;
+        guard(b, total.clone().le(u64v(u64::from(self.cap)))?, self.room())?;
         match self.layout {
             PackLayout::Inline { len_shift, .. } => {
                 let dmask = u64v(bit_mask(len_shift));
@@ -771,13 +795,13 @@ impl SeqPack {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         elems: &[StagedVal],
-        guard: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+        guard: Guard<'_>,
     ) -> LR<StagedVal> {
         let mut words = vec![u64v(0); self.data_words()];
         for (i, v) in elems.iter().enumerate() {
             let v = b.share("elem", v.clone())?;
             if !self.elem.always_fits() {
-                guard(b, self.elem.fits(&v)?)?;
+                guard(b, self.elem.fits(&v)?, self.elem.room())?;
             }
             let code = self.elem.encode(&v)?;
             let w = i / self.per_word as usize;

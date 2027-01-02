@@ -26,5 +26,5 @@ pub(crate) fn request<P: Spec>(search: Search) -> Request {
 
 /// `P`'s answer to `request`
 pub(crate) fn claim<P: Spec>(request: &Request, storage: &Storage) -> color_eyre::Result<HostExit> {
-    ClaimSearch { model: P::meta().name, request, storage }.run::<P>()
+    ClaimSearch { model: P::meta().name, request, storage: &storage.clone().resolve()? }.run::<P>()
 }

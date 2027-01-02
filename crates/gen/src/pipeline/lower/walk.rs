@@ -32,22 +32,26 @@ mod construct;
 mod effect;
 mod fail;
 mod iterate;
+mod made;
 mod sets;
 mod unary;
 mod varying;
 
 use crate::pipeline::DeclineRule;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use access::leading_conjunct;
 use action::Then;
 use coerce::Conversion;
+use fail::At;
 use iterate::Witnesses;
+pub use made::Made;
+use made::Making;
 use warpspec_abi::FaultKind;
 use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
-use warpspec_lir::ir::Int;
+use warpspec_lir::ir::{Int, Misfit};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::codec::Codecs;
@@ -57,7 +61,7 @@ use super::mask::UniverseId;
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
 use super::rep::{Rep, Universes};
-use super::state::Field;
+use super::state::{Diagnoses, Field, Room};
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::control::Polling;
@@ -86,6 +90,16 @@ pub struct Lowering<'m> {
     pub fields: &'m [Field],
     pub var_reps: &'m [Rep],
     pub sites: &'m [FaultSite],
+    /// The traps emitted so far that belong to none of the sites
+    pub unsited: RefCell<Vec<FaultKind>>,
+    /// The values found so far that a walk stops on because they do not fit
+    pub misfits: RefCell<Vec<Misfit>>,
+    /// The functions that say which limit a value is past, which the search's module declares
+    pub diagnoses: &'m Diagnoses,
+    /// The names of the state variables
+    pub names: &'m [String],
+    /// What makes each temporary and where its value goes
+    pub made: &'m Made,
     /// The startup store the universes' values live in, whose name table the lowering only
     /// reads
     pub tree: &'m Tree,
@@ -272,6 +286,8 @@ pub struct Ctx<'m> {
     /// Whether the walk is past the point its successor was generated (its constraints and
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
+    /// What the walk is making, which a value that does not fit is named by
+    making: Cell<Making>,
     /// What the innermost region of witnesses being walked has found
     found: Option<Witnesses>,
     /// Where the walk is in each run-time loop around it, the outermost first
@@ -315,6 +331,7 @@ impl<'m> Ctx<'m> {
             role,
             states,
             generated: false,
+            making: Cell::new(Making::of("an expression")),
             found: None,
             turns: Vec::new(),
             loops: 0,
@@ -461,11 +478,21 @@ impl<'m> Ctx<'m> {
             return self.bind_member(b, dst, universe, at);
         }
         let rep = Rep::of(sort, self.u())?;
+        let what = match def {
+            Def::Expr(_) => self.l.made.value(dst).unwrap_or(self.making.get()),
+            Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_) => {
+                Making::of("TLCGet")
+            }
+        };
         let v = match def {
-            Def::Expr(e) => self.expr(b, dst, e, &rep)?,
-            Def::ReadRegister { key, site } => self.read_register(b, key, site)?,
-            Def::RegisterSet { key, site } => self.register_set(b, key, site)?,
-            Def::ReadLevel(of) => self.read_level(*of)?,
+            Def::Expr(e) => self.making(what, || self.expr(b, dst, e, &rep))?,
+            Def::ReadRegister { key, site } => {
+                self.making(what, || self.read_register(b, key, site))?
+            }
+            Def::RegisterSet { key, site } => {
+                self.making(what, || self.register_set(b, key, site))?
+            }
+            Def::ReadLevel(of) => self.making(what, || self.read_level(*of))?,
         };
         let local = b.let_val(&format!("v{}", dst.0), v)?;
         if let Def::Expr(CoreExpr::Set(set)) = def
@@ -483,7 +510,7 @@ impl<'m> Ctx<'m> {
         site: FaultSiteId,
     ) -> LR<()> {
         let c = self.boolean(cond)?;
-        self.guard_fail(b, c, Some(site))
+        self.guard_fail(b, c, At::Check(site))
     }
 
     /// An `If` that yields one entry of a sequence, replaced where `cond` holds
@@ -580,7 +607,7 @@ impl<'m> Ctx<'m> {
                 }),
                 FoldSource::Copies { count, invalid } => {
                     let n = self.int(count)?;
-                    self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
+                    self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, At::Check(*invalid))?;
                     carry(|k| {
                         let n = n.cast(Int::U64)?;
                         b.for_range_val("copy", u64v(0), n.clone(), |b, at| {
@@ -668,7 +695,7 @@ impl<'m> Ctx<'m> {
         self.stmts(b, &block.stmts)?;
         match &block.end {
             End::Yield(v) => then(self, b, v),
-            End::Raise(site) => self.fail(b, Some(*site)),
+            End::Raise(site) => self.fail(b, At::Check(*site)),
             End::If {
                 cond,
                 then: yes,

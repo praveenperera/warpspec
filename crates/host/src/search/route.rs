@@ -2,7 +2,7 @@
 
 use warpspec_abi::wire::claim::{Request, Search};
 
-use crate::Storage;
+use crate::ResolvedStorage;
 use crate::generated::{InitReplay, Spec};
 
 /// How a request that keeps every state it finds searches
@@ -29,7 +29,7 @@ impl RouteRefusal {
 
 impl Route {
     /// None for random walks, which keep no states
-    pub(crate) fn of<P: Spec>(request: &Request, storage: &Storage) -> Option<Self> {
+    pub(crate) fn of<P: Spec>(request: &Request, storage: &ResolvedStorage) -> Option<Self> {
         let runtime = P::meta().runtime;
         let ordered = match request.search {
             Search::Simulate(_) | Search::Generate(_) => return None,

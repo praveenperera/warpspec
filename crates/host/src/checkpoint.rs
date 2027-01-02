@@ -982,7 +982,7 @@ mod tests {
     }
 
     fn run<P: Spec>(request: &Request, storage: Storage) -> Result<HostExit> {
-        ClaimSearch { model: P::meta().name, request, storage: &storage }.run::<P>()
+        ClaimSearch { model: P::meta().name, request, storage: &storage.resolve()? }.run::<P>()
     }
 
     /// Every file under `dir` with its bytes
@@ -1003,24 +1003,26 @@ mod tests {
     /// checkpoint saved under one index resumes under another
     #[test]
     fn claim_reports_name_the_index_the_search_ended_with() {
+        use crate::Memory;
+
         let _runtime = crate::rt::test_support::runtime_alone();
         let request = Request { deadlock: false, ..request::<Diehard>() };
         let root = fresh("index");
-        let spill = |ram| Some((root.join("runs"), ram));
+        let spill = |ram| Memory::Spill { dir: root.join("runs"), ram: Some(ram) };
         let compact = StorageTable::Compact(crate::cset::MIN_NB.try_into().expect("bucket count"));
-        let run = |checkpoint: CheckpointArgs, table, spill| {
-            let exit = run::<Diehard>(&request, Storage { checkpoint, table, spill, ..Default::default() }).expect("search");
+        let run = |checkpoint: CheckpointArgs, table, memory| {
+            let exit = run::<Diehard>(&request, Storage { checkpoint, table, memory, ..Default::default() }).expect("search");
             exit.checkpoint().expect("checkpointing report").clone()
         };
-        for (name, table, spill, mode) in [
-            ("exact", StorageTable::Exact, None, "plain"),
-            ("wide", StorageTable::Wide, None, "plain"),
-            ("compact", compact, None, "compact"),
+        for (name, table, memory, mode) in [
+            ("exact", StorageTable::Exact, Memory::Automatic, "plain"),
+            ("wide", StorageTable::Wide, Memory::Automatic, "plain"),
+            ("compact", compact, Memory::Automatic, "compact"),
             ("in-memory", StorageTable::Exact, spill(1 << 30), "plain"),
             ("spilled", StorageTable::Exact, spill(32), "spill"),
         ] {
             let dir = root.join(name);
-            let saved = run(saving(&dir), table, spill);
+            let saved = run(saving(&dir), table, memory);
             assert_eq!(saved.mode.as_deref(), Some(mode), "{name}");
             assert!(saved.saves.is_some_and(|n| n > 1), "{name}: {saved:?}");
 
@@ -1031,7 +1033,7 @@ mod tests {
                 let err = super::tests::run::<Diehard>(&request, wrong).expect_err("64-bit resume of 128-bit checkpoint must fail");
                 assert!(err.to_string().contains("resume with --fp128"), "{err}");
             }
-            let resumed = run(recovering(&dir), resume_table, None);
+            let resumed = run(recovering(&dir), resume_table, Memory::Automatic);
             assert_eq!(resumed.mode.as_deref(), Some(want_mode), "{name}");
             assert_eq!(resumed.recovered_depth, saved.depth, "{name}");
         }

@@ -128,54 +128,96 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
     assert!(modified() >= before);
 }
 
+/// Runners rustc built, and the directories and sources they were built from, which releases
+/// before 0.5.0 left in a user's cache: `cache status` counts them, `cache clean` names them, and
+/// a check that writes to the cache trims them under the default limit, before any image
 #[test]
-fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
+fn what_removed_rustc_runners_left_is_counted_and_evicted() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::write(
-        root.join("M.tla"),
-        "---- MODULE M ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n",
-    )
-    .unwrap();
-    fs::write(root.join("M.cfg"), "INIT Init NEXT Next\n").unwrap();
-    // a missing toolchain stops only after the runner has prepared its work tree
+    let spec = |name: &str| {
+        let text = format!(
+            "---- MODULE {name} ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n"
+        );
+        fs::write(root.join(format!("{name}.tla")), text).unwrap();
+        fs::write(root.join(format!("{name}.cfg")), "INIT Init NEXT Next\n").unwrap();
+    };
+    spec("M");
+    spec("N");
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(root)
             .env_remove("WARPSPEC_CACHE_MAX")
             .env_remove("WARPSPEC_CODE_CACHE_MAX")
-            .env_remove("XDG_CACHE_HOME")
             .env("WARPSPEC_CACHE_DIR", "unused")
-            .env_remove("CARGO")
-            .env("PATH", "")
             .args(args)
             .args(["--cache-dir", "selected", "--json"])
             .output()
             .unwrap();
         let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert!(!root.join("unused").exists());
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(args[0] == "check")),
-            "{json}"
-        );
+        assert_eq!(out.status.code(), Some(0), "{json}");
         json
     };
-    let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
-    assert_eq!(bypass["cpu_backend"], "rustc");
-    assert_eq!(bypass["error"]["kind"], "build", "{bypass}");
-    assert!(!root.join("selected").exists());
-    let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
-    assert_eq!(failed["error"]["kind"], "build", "{failed}");
-    let status = run(&["cache", "status"]);
-    let entries = status["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(entries[0]["area"], "target", "{status}");
-    assert_eq!(entries[0]["old"], false, "{status}");
-    assert!(!root.join("selected/v1/models").exists());
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
-    assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
+    let check = |spec: &str| run(&["check", spec, "--cpu", "--cpu-backend", "jit"]);
+    let (runner, hash) = ("a".repeat(20), "b".repeat(16));
+    let cache = root.join("selected");
+    let old = [
+        (
+            format!("v1/models/{runner}"),
+            ".warpspec-model",
+            format!("warpspec-model\n{runner}\n"),
+        ),
+        (
+            format!("v1/targets/{hash}"),
+            ".warpspec-target",
+            format!("warpspec-host-target\n{hash}\n"),
+        ),
+        (
+            format!("v1/runtime/{hash}"),
+            ".complete",
+            format!("warpspec-tree-v1\nruntime {hash}\n"),
+        ),
+    ];
+    let leave = |target_bytes: u64| {
+        for ((entry, marker, text), bytes) in old.iter().zip([1000, target_bytes, 1000]) {
+            let entry = cache.join(entry);
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join(marker), text).unwrap();
+            fs::File::create(entry.join("held"))
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        }
+    };
+    let left = || old.each_ref().map(|(entry, ..)| cache.join(entry).exists());
+    let areas = || {
+        let status = run(&["cache", "status"]);
+        let entries = status["entries"].as_array().unwrap().clone();
+        let mut areas: Vec<_> = entries
+            .iter()
+            .filter(|e| e["area"] != "code")
+            .map(|e| e["area"].as_str().unwrap().to_owned())
+            .collect();
+        areas.sort();
+        areas
+    };
+
+    leave(1000);
+    assert_eq!(areas(), ["models", "target", "target"]);
+    // within the limit they stay until asked for
+    assert_eq!(check("M.tla")["cache"]["hit"], false);
+    assert_eq!(left(), [true; 3]);
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 1);
+    assert_eq!(left(), [false, true, true]);
+    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 2);
+    assert_eq!(left(), [false; 3]);
+
+    // past it they go, and the older image stays
+    leave(129 << 20);
+    assert_eq!(check("N.tla")["cache"]["hit"], false);
+    assert!(!left()[1]);
+    assert_eq!(check("M.tla")["cache"]["hit"], true);
+    assert_eq!(check("N.tla")["cache"]["hit"], true);
 }
 
 #[test]
@@ -1582,5 +1624,199 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
     assert!(
         upgraded_again.model.has_traced(),
         "warm fallthrough must re-persist lazy trace walks into .wscode"
+    );
+}
+
+/// Drops what differs between two runs of one command: times, rates and the cache's own state
+fn untimed(v: &mut Value) {
+    match v {
+        Value::Object(fields) => {
+            fields.retain(|k, _| {
+                !matches!(k.as_str(), "timings" | "cache" | "runner_log")
+                    && !k.starts_with("seconds")
+                    && !k.ends_with("_s")
+            });
+            fields.values_mut().for_each(untimed);
+        }
+        Value::Array(items) => items.iter_mut().for_each(untimed),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// The options `check --help` lists
+fn listed_options() -> Vec<String> {
+    let help = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(help.stdout).unwrap();
+    // `      --slots <N>  ...` or `  -q, --quiet  ...`
+    let option = |line: &str| {
+        let name = line.split_whitespace().find(|word| !word.ends_with(','))?;
+        name.starts_with("--").then(|| name.to_owned())
+    };
+    text.lines().filter_map(option).collect()
+}
+
+/// A plain pass fills the cache first, so an option the warm path ignored would answer with that
+/// pass. An option no command here tries fails the test
+#[test]
+fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Warm.tla"),
+        "---- MODULE Warm ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = (x + 1) % 6\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+         Small == x < 6\nBack == []<>(x = 0)\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Warm.cfg"),
+        "SPECIFICATION Spec\nINVARIANT Small\nPROPERTY Back\n",
+    )
+    .unwrap();
+    // every file an option writes goes here, and each run starts without it
+    let out = root.join("out");
+    let run = |args: &[&str]| {
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir(&out).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("WARPSPEC_LIVE_SPILL_RAM")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CACHE_DIR", root.join("cache"))
+            .args(["check", "Warm.tla", "Warm.cfg", "--cpu"])
+            .args(["--cpu-backend", "jit", "--json"])
+            .args(if args.contains(&"--threads") {
+                &[][..]
+            } else {
+                &["--threads", "1"]
+            })
+            .args(args)
+            .output()
+            .unwrap();
+        let mut report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {output:?}"));
+        let hit = report["cache"]["hit"] == true;
+        untimed(&mut report);
+        let mut written: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| (e.file_name(), fs::read(e.path()).unwrap()))
+            .collect();
+        written.sort();
+        ((output.status.code(), report, written), hit)
+    };
+    let ((exit, plain, _), _) = run(&[]);
+    assert_eq!(exit, Some(0), "{plain}");
+    assert_eq!(plain["stats"]["distinct"], 6, "{plain}");
+    assert_eq!(fs::read_dir(root.join("cache/v1/warm")).unwrap().count(), 1);
+
+    let walks = [
+        "--skip-liveness",
+        "--num-traces",
+        "4",
+        "--depth",
+        "8",
+        "--seed",
+        "7",
+        "--aril",
+        "3",
+    ];
+    let mut commands: Vec<Vec<&str>> = [
+        &[][..],
+        &["--no-deadlock"],
+        &["--skip-liveness"],
+        &["--tlc-ints"],
+        &["--max-set-size", "100"],
+        &["--no-trace"],
+        &["--trace-limit", "1024"],
+        &["--int-bits", "8"],
+        &["--slots", "4096"],
+        &["--slots", "3"],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--slots", "1"],
+        &["--spill", "out", "--spill-ram", "0"],
+        &["--compact", "1024", "--spill", "out", "--spill-ram", "0"],
+        &["--auto-ram", "64M"],
+        &["--fp128"],
+        &["--no-dense-bitmap"],
+        &["--frontier", "64"],
+        &["--checkpoint", "out/saved"],
+        &["--checkpoint", "out/saved", "--skip-liveness"],
+        &["--coverage"],
+        &["--dump-dot", "out/graph.dot"],
+        &["--dump-states", "out/states"],
+        &["--dump-trace-json", "out/trace.json"],
+        &["--dump-trace-tla", "out/trace.tla"],
+        &["--diff-trace"],
+        &["--continue", "--skip-liveness"],
+        &["--dfid", "10", "--skip-liveness"],
+        &["--threads", "4"],
+        &["--lib", "out"],
+        &["--seq-words", "2"],
+        &["--seq-cap-room"],
+        &["--set-cap", "4"],
+        &["--no-auto-widen"],
+        &["--max-code-mb", "1"],
+        &["--max-temps", "2"],
+        &["--max-temps", "100000"],
+        &["--checkpoint", "out/saved", "--checkpoint-interval", "0"],
+        &["--recover", "out/absent", "--skip-liveness"],
+        &["--quiet"],
+    ]
+    .map(<[_]>::to_vec)
+    .to_vec();
+    for mode in [
+        &["--simulate"][..],
+        &["--generate"],
+        &["--simulate", "--replay", "2"],
+    ] {
+        commands.push([mode, &walks].concat());
+    }
+    // these pick the engine or the cache itself, print help, or search nothing
+    let untried = [
+        "--cpu",
+        "--cpu-backend",
+        "--json",
+        "--gpu",
+        "--gpu-report",
+        "--cache-dir",
+        "--cache-max",
+        "--no-cache",
+        "--build-only",
+        "--help",
+    ];
+    let options = listed_options();
+    assert!(options.len() > 50, "{options:?}");
+    for option in &options {
+        let mut tried = commands.iter().flatten().chain(&untried);
+        assert!(
+            tried.any(|arg| arg == option),
+            "no command compares a cold and a warm run under {option}"
+        );
+    }
+    let (mut passed, mut other) = (0, 0);
+    for args in &commands {
+        let (cold, hit) = run(&[&args[..], &["--no-cache"]].concat());
+        assert!(!hit, "{args:?}");
+        for _ in 0..2 {
+            let (warm, _) = run(args);
+            assert_eq!(warm, cold, "{args:?}");
+        }
+        match cold.0 {
+            Some(0) => passed += 1,
+            _ => other += 1,
+        }
+    }
+    // the options that change the answer must be among the commands
+    assert!(
+        passed > 15 && other >= 2,
+        "{passed} passed, {other} did not"
     );
 }

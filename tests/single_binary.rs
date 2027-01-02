@@ -3,6 +3,9 @@
 //! `RUSTC` pointing at `/nonexistent`) and verifies JIT, `VIEW`, >64-word states, interned
 //! values, liveness, and Tier-0 end to end
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -114,7 +117,7 @@ fn counts(v: &Value) -> (u64, u64, u64) {
 fn single_binary_without_cargo_or_path_checks_all_modes() {
     let iso = Isolated::new();
 
-    // 0. doctor reports ready with built-in JIT/runtime and no Rust toolchain
+    // 0. doctor reports ready with the built-in JIT and no Rust toolchain
     let doc_out = iso
         .cmd(&["doctor", "--json"])
         .output()
@@ -123,10 +126,6 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
     assert_eq!(doc["jit"]["available"], true, "{doc}");
-    assert_eq!(doc["runtime"]["available"], true, "{doc}");
-    assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["available"], false, "{doc}");
 
     // 1. JIT basic safety violation + trace
     let basic = iso.write_spec(
@@ -291,7 +290,7 @@ fn sigterm_during_ioexec_kills_child_process() {
         .expect("write spec");
         std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program(backend));
         cmd.args([
             "check",
             spec.to_str().expect("utf-8"),

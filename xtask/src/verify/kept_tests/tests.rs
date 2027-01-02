@@ -7,7 +7,7 @@ use super::compare::{Change, Problem, problems};
 use super::inventory::{Inventory, TestId};
 use super::replaced::Replaced;
 use super::tables;
-use super::words::Sources;
+use super::words::{Phrase, Sources};
 
 const FILE: &str = "tests/check.rs";
 const DELETED: Change = Change::Deleted {
@@ -640,16 +640,30 @@ fn an_entry_for_a_removed_command_holds_only_while_no_source_names_it() {
     let named = gone.check(&in_code, &none).unwrap_err().to_string();
     assert!(named.ends_with("still names code"), "{named}");
 
+    let commented = read(
+        "/// verify other-suite\n#[test] fn it_runs() { /* verify other-suite */ go(\"new\"); }",
+    );
+    let gone_too = only(problems(&commented, &read("fn go() {}"), &BTreeMap::new()));
     let other = entry("deleted", "words_gone = [\"verify other-suite\"]").unwrap();
     other.check(&now, &none).unwrap();
     assert!(!other.excuses(&deleted, &was), "the test never said it");
+    assert!(
+        !other.excuses(&gone_too, &commented),
+        "only its comments said it"
+    );
     let one_of_two = "words_gone = [\"verify old-suite\", \"verify other-suite\"]";
     assert!(!(entry("deleted", one_of_two).unwrap()).excuses(&deleted, &was));
 
-    for short in ["", " ", "verify", "\\\"verify\\\"", "- verify"] {
-        let refused = entry("deleted", &format!("words_gone = [\"{short}\"]"));
+    for (text, because) in [
+        ("", "shorter than 4 characters"),
+        (" - ", "shorter than 4 characters"),
+        ("a b", "shorter than 4 characters"),
+        ("verify", "neither two words nor a path"),
+        ("- verify", "neither two words nor a path"),
+    ] {
+        let refused = entry("deleted", &format!("words_gone = [\"{text}\"]"));
         let why = refused.unwrap_err().to_string();
-        assert!(why.contains("neither two words nor a path"), "{why}");
+        assert!(why.contains(because), "{why}");
     }
     let empty = entry("deleted", "words_gone = []").unwrap();
     let why = empty.check(&now, &none).unwrap_err().to_string();
@@ -658,6 +672,54 @@ fn an_entry_for_a_removed_command_holds_only_while_no_source_names_it() {
     assert!(still_there.check(&now, &none).is_err());
     let two = "words_gone = [\"verify old-suite\"]\ncode_gone = [\"old_suite\"]";
     assert!(entry("deleted", two).is_err(), "an entry has one ground");
+}
+
+#[test]
+fn words_are_looked_for_in_sources_workflows_documents_and_command_lists() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+        assert!(
+            git.args(args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    };
+    git(&["init", "-q"]);
+    let words = Phrase::try_from("verify old-suite".to_owned()).unwrap();
+    let list = "results/kept-answers/options.toml";
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(list, "ask = []\n");
+    for history in [
+        "CHANGELOG.md",
+        "results/kept-tests/replaced.toml",
+        "results/fuzz/a.json",
+    ] {
+        write(history, "verify old-suite\n");
+    }
+    for live in [
+        ".github/workflows/ci.yml",
+        "docs/a.md",
+        "tests/a.rs",
+        "justfile",
+        list,
+    ] {
+        write(live, "run: xtask verify old-suite\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "with"]);
+        let sources = Sources::at(root, "HEAD").unwrap();
+        assert_eq!(sources.find(&words), Some(live));
+        write(live, "run: xtask verify new-suite\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "without"]);
+        assert_eq!(Sources::at(root, "HEAD").unwrap().find(&words), None);
+    }
 }
 
 #[test]

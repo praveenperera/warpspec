@@ -244,31 +244,24 @@ fn run_measured(args: &[&str]) -> (Output, u64) {
     }
 }
 
-/// The rustc runner is compiled only into the cache, so with the cache off `--build-only`
-/// says it built nothing, while the JIT compiles without one and a kept runner is usable
+/// With the cache off `--build-only` still compiles the model on the JIT, and the reference
+/// keeps a usable runner
 #[test]
-fn a_build_with_the_cache_off_never_claims_a_rustc_runner() {
+fn a_build_with_the_cache_off_compiles_the_model() {
     let spec = "tests/specs/WidenCount.tla";
-    let build = |backend: &str| {
-        let out = run(&[
-            "check",
-            spec,
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--build-only",
-            "--cache-max",
-            "0",
-            "--json",
-        ]);
-        (out.status.code(), json(&out))
-    };
-    let (code, v) = build("rustc");
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    let (code, v) = build("jit");
-    assert_eq!(code, Some(0), "{v}");
+    let out = run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--build-only",
+        "--cache-max",
+        "0",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["result"], "built", "{v}");
     let kept = json(&run(&[
         "check",
@@ -380,8 +373,15 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     );
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
-            // --auto-ram spills into the temporary directory
+            // --auto-ram spills into the cache, and nothing into the temporary directory. Only
+            // the JIT has a cache of its own, as a runner's dependencies take long to compile
             let dir = spill_dir(&format!("symwrap-spill-{backend}-{threads}"));
+            let own = spill_dir(&format!("symwrap-cache-{backend}-{threads}"));
+            let cache = if backend == "jit" {
+                own.clone()
+            } else {
+                cache_dir()
+            };
             let passes = |cfg: &str, tlc: (u64, u64, u64), extra: &[&str]| {
                 let base = [
                     "check",
@@ -396,6 +396,7 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                 ];
                 let out = warpspec(&[&base[..], extra].concat())
                     .env("TMPDIR", &dir)
+                    .env("WARPSPEC_CACHE_DIR", &cache)
                     .output()
                     .expect("run warpspec");
                 let v = json(&out);
@@ -408,6 +409,8 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                     0,
                     "{at}"
                 );
+                let spilled = std::fs::read_dir(own.join("v1/spill"));
+                assert_eq!(spilled.map_or(0, |left| left.count()), 0, "{at}");
                 v
             };
             for (cfg, tlc) in [(short, (41, 42, 41)), (long, (401, 402, 401))] {
@@ -420,6 +423,7 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                 assert_eq!(index["kind"], "spill", "{v}");
                 assert!(index["flushes"].as_u64().expect("flushes") > 0, "{v}");
             }
+            assert_eq!(own.join("v1/spill").is_dir(), backend == "jit");
         }
     }
 }
@@ -924,7 +928,8 @@ struct OrbitCase {
 
 /// The flags that keep one state's five successors from fitting the CPU's compact search
 const CPU_TIGHT: &[&str] = &["--slots", "4"];
-/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table
+/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table and,
+/// under SYMMETRY, its candidate buffer
 #[cfg(all(target_os = "macos", feature = "metal"))]
 const GPU_TIGHT: Option<u64> = Some(2);
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -1223,8 +1228,13 @@ fn device_orbit_checks(dir: &Path) {
                     dir: dir.into(),
                     ram: 0,
                 });
-                if let Some(slots) = c.gpu {
-                    (opts.slots, opts.max_slots) = (slots, slots);
+                if let Some(states) = c.gpu {
+                    (opts.slots, opts.max_slots) = (states, states);
+                    // a level under SYMMETRY skips the level table, and the candidate buffer,
+                    // as long as the frontier, is what bounds it
+                    if model.meta().symmetry {
+                        (opts.frontier, opts.max_frontier) = (states, states);
+                    }
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
                 let out = search::run(&kernels, &opts);
@@ -1731,85 +1741,6 @@ fn deadlock_exits_11() {
     assert!(stdout(&human).contains("Error: Deadlock reached."));
 }
 
-/// A runtime tree missing some of its files, as a CI cache's cleanup of `target/` can leave
-/// it, is refused rather than built from, and one removed whole is written again safely even
-/// when concurrent checks race on the same pruned cache
-#[test]
-fn a_pruned_runtime_tree_is_rewritten() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let check = |spec: &str, backend: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        cmd.env("WARPSPEC_TIER0", "off");
-        cmd.args(["check", spec, "--cpu", "--cpu-backend", backend, "--json"])
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .current_dir(repo());
-        json(&cmd.output().expect("run warpspec"))
-    };
-
-    // only a rustc build reads the tree, so a JIT check never writes it
-    let targets = cache.path().join("v1/targets");
-    let jit = check("tests/specs/Jugs.tla", "jit");
-    assert_eq!(jit["result"], "violation", "{jit}");
-    assert!(!targets.exists());
-
-    // another spec builds the tree, so the racing Jugs checks below each build a runner
-    let first = check("tests/specs/Countdown.tla", "rustc");
-    assert_eq!(first["result"], "deadlock", "{first}");
-    // the tree sits beside the target directory of the toolchain that builds it
-    let trees: Vec<PathBuf> = std::fs::read_dir(&targets)
-        .expect("a targets directory")
-        .map(|e| e.expect("an entry").path().join("runtime"))
-        .flat_map(|runtime| std::fs::read_dir(runtime).expect("a runtime directory"))
-        .map(|e| e.expect("an entry").path())
-        .collect();
-    assert_eq!(trees.len(), 1, "{trees:?}");
-    let tree = &trees[0];
-    std::fs::remove_dir_all(tree.join("host")).expect("the host sources");
-    let partial = check("tests/specs/Jugs.tla", "rustc");
-    assert_eq!(partial["result"], "stopped", "{partial}");
-    assert_eq!(partial["exit_code"], 1, "{partial}");
-    assert!(
-        partial["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("holds other files than this warpspec embeds")),
-        "{partial}"
-    );
-    std::fs::remove_dir_all(tree).expect("the whole tree");
-
-    // four concurrent rustc checks race to write the tree again: each invokes cargo against
-    // runtime/<hash>/host, so a second process moving the first's tree aside would fail cargo
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-    let handles: Vec<_> = (0..4)
-        .map(|_| {
-            let barrier = barrier.clone();
-            let cache_dir = cache.path().to_path_buf();
-            std::thread::spawn(move || {
-                let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-                cmd.env("WARPSPEC_TIER0", "off");
-                cmd.args([
-                    "check",
-                    "tests/specs/Jugs.tla",
-                    "--cpu",
-                    "--cpu-backend",
-                    "rustc",
-                    "--json",
-                ])
-                .arg("--cache-dir")
-                .arg(&cache_dir)
-                .current_dir(repo());
-                barrier.wait();
-                json(&cmd.output().expect("run warpspec"))
-            })
-        })
-        .collect();
-    for handle in handles {
-        let v = handle.join().expect("worker panicked");
-        assert_eq!(v["result"], "violation", "{v}");
-    }
-    assert!(tree.join("host/Cargo.toml").is_file());
-}
-
 /// Bag keys holding a token whose q each pass adds a count to, with no TypeOK, settle at the
 /// integer room rather than widen every generation round until the round limit, and the model
 /// matches TLC's counts; a room of 3 keeps the model small
@@ -1927,17 +1858,14 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             let at = format!("{backend} {extra:?}");
             assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
         }
-        // a limit under the bound's room stops before the search and names the field
-        let extra = ["--no-auto-widen", "--set-cap", "16"];
-        let (out, v) = check("SparseOverflowBounded", backend, &extra);
-        let why = ("encoding_overflow", "s needs 18 set members, has 16");
-        assert_stopped(backend, &out, &v, why);
-
-        let (out, v) = check("SparseOverflowBounded", backend, &[]);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(v["cpu_backend"], backend, "{v}");
-        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        // the proven Cardinality bound keeps its room past a smaller selected capacity
+        for extra in [&[][..], &["--no-auto-widen", "--set-cap", "16"]] {
+            let (out, v) = check("SparseOverflowBounded", backend, extra);
+            assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(v["result"], "ok", "{backend} {extra:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{extra:?}: {v}");
+            assert_eq!(counts(&v), tlc, "{backend} {extra:?}: {v}");
+        }
     }
     // the default check goes on to the interpreter, which has no such layout
     let (out, v) = check("SparseOverflow", "auto", &[]);
@@ -5698,9 +5626,8 @@ fn nvrtc_names_a_target_it_does_not_support() {
     );
 }
 
-/// A violation the exhaustive CUDA search finds gets its counterexample trace from the
-/// zero-rustc CPU runner, with no cargo on PATH: the search's rerun lowers the model for the
-/// Cranelift JIT as a CPU check does
+/// The GPU rebuilds the counterexample of a violation its exhaustive search finds, the one the
+/// JIT prints, with no CPU runner and no cargo on PATH
 #[test]
 #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(target_os = "linux")]
@@ -5726,14 +5653,18 @@ fn a_cuda_violation_is_traced_without_cargo() {
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert!(v["trace"].as_array().is_some_and(|t| t.len() > 1), "{v}");
-    assert!(
-        v["notes"]
-            .to_string()
-            .contains("the CPU runner reconstructed its trace"),
-        "{v}"
-    );
+    assert!(v["cpu_backend"].is_null(), "{v}");
+    let jit = [
+        "check",
+        "tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ];
+    let cpu = json(&run(&jit));
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{v}");
+    assert_eq!(v["trace"], cpu["trace"], "{v}");
 }
 
 /// `warpspec check` of TracePruned with `backend`, and the exit code it gives
@@ -7592,10 +7523,11 @@ fn usage_error_with_json_prints_one_object() {
     );
 }
 
-/// A cargo config's build.target moves the runner under target/<triple>/, which must not
-/// leave warpspec copying a missing or stale binary
+/// A cargo config's build.target moves the reference's runner under target/<triple>/, which must
+/// not leave it copying a missing or stale binary, nor running one built without the setting
+#[cfg(unix)]
 #[test]
-fn cargo_build_target_config_still_runs_this_spec() {
+fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
     let host = Command::new("rustc")
         .arg("-vV")
         .output()
@@ -7604,52 +7536,30 @@ fn cargo_build_target_config_still_runs_this_spec() {
         .lines()
         .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .expect("rustc reports its host");
-    let cache = harness::cache_dir().with_file_name("cli-test-cache-build-target");
-    // the cache outlives the test: another warpspec build left its own target directory, and a
-    // runner kept from an earlier run would build nothing
-    match std::fs::remove_dir_all(cache.join("v1")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("clear the cache: {e}"),
-        _ => {}
-    }
-    std::fs::create_dir_all(cache.join(".cargo")).expect("create the cache's .cargo");
-    std::fs::write(
-        cache.join(".cargo/config.toml"),
-        format!("[build]\ntarget = \"{host}\"\n"),
-    )
-    .expect("write the cargo config");
-
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .env("WARPSPEC_TIER0", "off")
-        .args([
-            "check",
-            "tests/specs/Jugs.tla",
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--json",
-        ])
-        .arg("--cache-dir")
-        .arg(&cache)
-        .env_remove("WARPSPEC_CACHE_DIR")
-        .current_dir(repo())
-        .output()
-        .expect("run warpspec");
-    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
-    assert_eq!(json(&out)["violation"]["property"], "NotSolved");
-    // one runtime, so one target directory, keyed by its hash
-    let targets: Vec<PathBuf> = std::fs::read_dir(cache.join("v1/targets"))
-        .expect("read targets/")
-        .map(|e| e.expect("directory entry").path())
-        .collect();
-    assert_eq!(targets.len(), 1, "{targets:?}");
-    assert!(
-        targets[0]
-            .join("target")
-            .join(&host)
-            .join("release")
-            .is_dir(),
-        "the config moved the build under targets/<hash>/target/{host}"
+    // a cargo home with the packages of this one and a config of its own
+    let own = std::env::var_os("CARGO_HOME").map_or_else(
+        || std::env::home_dir().expect("a home").join(".cargo"),
+        PathBuf::from,
     );
+    let home = tempfile::tempdir().expect("temp dir");
+    for dir in ["registry", "git"] {
+        std::os::unix::fs::symlink(own.join(dir), home.path().join(dir)).expect("link");
+    }
+    let check = |config: &str| {
+        std::fs::write(home.path().join("config.toml"), config).expect("write the cargo config");
+        let out = Command::new(harness::program("rustc"))
+            .env("CARGO_HOME", home.path())
+            .args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
+            .args(["--cpu-backend", "rustc"])
+            .current_dir(repo())
+            .output()
+            .expect("run the reference");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
+        v["cache"]["key"].clone()
+    };
+    assert_ne!(check(&format!("[build]\ntarget = \"{host}\"\n")), check(""));
 }
 
 #[test]
@@ -8647,11 +8557,12 @@ mod continue_search {
         // a cache of its own, so no runner an earlier check built with cargo stands in
         let cache = tempfile::tempdir().expect("temp dir");
         let check = |spec: &str, backend: &str| {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            let out = Command::new(harness::program(backend))
                 .env("WARPSPEC_TIER0", "off")
                 .args(["check", spec, "--cpu", "--continue", "--json"])
-                .args(["--cpu-backend", backend, "--cache-dir"])
+                .arg("--cache-dir")
                 .arg(cache.path())
+                .cpu_backend_arg(backend)
                 .env("PATH", &path)
                 .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_CPU_BACKEND")
@@ -10385,39 +10296,20 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor's sequence one element past Cap's cap is stored whole, so the check
-/// passes as TLC does, with 1 distinct state of 2 generated. Where its wide elements leave no
-/// room for the 13th, the compiled check without widening stops as an encoding overflow and
-/// names it, and the interpreter answers unless the check asked for a compact set
+/// passes as TLC does, with 1 distinct state of 2 generated. Wide elements leave the default
+/// room too small for the 13th. Its bound is proven, so the check gives it the room it needs,
+/// with and without widening
 #[test]
-fn a_pruned_successor_past_its_cap_passes_or_names_what_overflowed() {
+fn a_pruned_successor_past_its_cap_passes() {
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        for (spec, widen, compiles) in [
-            ("PrunedTruncated", false, true),
-            ("PrunedTruncated", true, true),
-            ("PrunedTruncatedWide", false, false),
-            ("PrunedTruncatedWide", true, true),
-        ] {
-            // the interpreter has no compact set to answer with
-            let fits = compiles || mode != ["--compact", "1024"];
-            let what = format!("{spec} {mode:?} widen {widen}");
-            let path = format!("tests/specs/{spec}.tla");
-            let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
-            args.extend(mode);
-            if !widen {
-                args.push("--no-auto-widen");
-            }
-            let out = run(&args);
-            let v = json(&out);
-            if fits {
-                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{what}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-                assert_eq!(v["result"], "stopped", "{what}: {v}");
-                assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["at"], "s", "{what}: {v}");
-                assert!(v["stats"].is_null(), "{what}: {v}");
+        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
+            for widen in [&["--no-auto-widen"][..], &[]] {
+                let path = format!("tests/specs/{spec}.tla");
+                let args = [&["check", path.as_str(), "--cpu", "--json"], mode, widen].concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{args:?}: {v}");
             }
         }
     }
@@ -12652,22 +12544,24 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
     use std::process::Stdio;
 
     let log = target().join("inproc_spill_signal.log");
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-        let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
+    let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    // in the user's directory, and in the cache where the user names none
+    for (sig, named) in signals.into_iter().zip([true, false].into_iter().cycle()) {
+        let home = fresh_dir(&format!("inproc-spill-sig{sig}"));
+        let spill = if named {
+            home.clone()
+        } else {
+            home.join("v1/spill")
+        };
         std::fs::create_dir_all(&spill).expect("spill dir");
-        let mut cmd = warpspec(&[
-            "check",
-            "tests/specs/Slow.tla",
-            "--cpu",
-            "--threads",
-            "2",
-            "--compact",
-            "1024",
-            "--spill",
-            spill.to_str().expect("utf-8"),
-            "--spill-ram",
-            "0",
-        ]);
+        let home = home.to_str().expect("utf-8");
+        let placed = if named {
+            vec!["--compact", "1024", "--spill", home, "--spill-ram", "0"]
+        } else {
+            vec!["--auto-ram", "64K", "--cache-dir", home]
+        };
+        let base = ["check", "tests/specs/Slow.tla", "--cpu", "--threads", "2"];
+        let mut cmd = warpspec(&[&base[..], &placed].concat());
         default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
@@ -12694,16 +12588,38 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 
+        // warpspec removes only what it made: a directory of another process, even one whose
+        // pid this one's begins, and one of its own that holds someone else's file stay
+        let other = spill.join(format!("warpspec-spill-{pid}0-17"));
+        std::fs::create_dir(&other).expect("another process's directory");
+        let mut kept = vec![other.clone()];
+        if sig == libc::SIGTERM {
+            for dir in std::fs::read_dir(&spill).expect("spill dir").flatten() {
+                if dir.file_name().to_string_lossy().starts_with(&ours) {
+                    std::fs::write(dir.path().join("notes.txt"), b"keep").expect("a file");
+                    kept.push(dir.path());
+                }
+            }
+            assert!(kept.len() > 1, "no directory of {pid} is left to write in");
+        }
+
         // SAFETY: kill has no memory-safety preconditions
         assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
         let status = child.wait().expect("wait for warpspec");
         assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
-        let left: Vec<_> = std::fs::read_dir(&spill)
+        let mut left: Vec<_> = std::fs::read_dir(&spill)
             .expect("spill dir")
             .flatten()
-            .map(|e| e.file_name())
+            .map(|e| e.path())
             .collect();
-        assert!(left.is_empty(), "signal {sig} left {left:?}");
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept, "signal {sig}");
+        for dir in kept {
+            let notes = std::fs::read_to_string(dir.join("notes.txt")).unwrap_or_default();
+            assert_eq!(notes == "keep", dir != other, "{}", dir.display());
+            std::fs::remove_dir_all(dir).expect("remove it");
+        }
     }
 }
 
@@ -13482,8 +13398,7 @@ fn path_without_cargo() -> std::ffi::OsString {
     std::env::join_paths(kept).expect("a PATH")
 }
 
-/// With no cargo on PATH a check runs on the JIT, and a model only rustc can run stops with
-/// what to install, rather than a cargo error
+/// With no cargo on PATH a check runs on the JIT
 #[test]
 fn checks_run_without_cargo_on_path() {
     let path = path_without_cargo();
@@ -13560,32 +13475,6 @@ fn checks_run_without_cargo_on_path() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
-
-    // asked for, the rustc runner needs cargo
-    let out = check(&[
-        "check",
-        "specs/regress/InternActionNest.tla",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["kind"], "build", "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(msg.contains("cargo is not on PATH"), "{v}");
-    assert!(
-        msg.contains("--cpu-backend rustc"),
-        "says why rustc was needed: {v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("rustup")),
-        "{v}"
-    );
 }
 
 /// `--simulate --replay N` walks one behavior of a simulation again, with no cargo on PATH: the
@@ -13678,8 +13567,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
-        err.contains("invalid value 'c'")
-            && err.contains("possible values: auto, jit, rustc, interp"),
+        err.contains("invalid value 'c'") && err.contains("possible values: auto, jit, interp"),
         "{err}"
     );
     let out = warpspec(&wide)
@@ -13691,7 +13579,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert!(
         v["error"]["message"]
             .as_str()
-            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"c\": expected auto, jit, rustc or interp"),
+            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"c\": expected auto, jit or interp"),
         "{v}"
     );
 
@@ -13702,9 +13590,9 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(
-        v["error"]["message"].as_str().is_some_and(
-            |m| m == "WARPSPEC_CPU_BACKEND=\"llvm\": expected auto, jit, rustc or interp"
-        ),
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"llvm\": expected auto, jit or interp"),
         "{v}"
     );
     // the variable picks the backend when the flag does not
@@ -13715,7 +13603,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
             "--cpu",
             "--json",
         ])
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .cpu_backend_env(backend)
         .output()
         .expect("run warpspec");
         let v = json(&out);
@@ -14480,7 +14368,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
 
 /// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, or
 /// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
-/// flag quietly builds the rustc runner with cargo
+/// flag needs cargo
 #[test]
 fn auto_runs_every_mode_without_cargo() {
     let dir = tempfile::tempdir_in(target()).expect("temp dir");
@@ -16089,30 +15977,6 @@ fn a_model_value_key_on_an_initial_tuple_is_tlcs_error() {
 /// process run at startup already sees
 #[test]
 fn community_io_and_visualization_match_tlc() {
-    // columns out of TLC's order of their names ("b" comes before "a" in CommunityIO, whose
-    // strings TLC interned in that order) make a record the interpreter does not lay out as
-    // TLC does, so it stops at that read, with what ran before it done. The same reads with the
-    // columns in TLC's order pass on both, below
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let fixture = |f: &str| std::fs::read_to_string(repo().join("tests/specs").join(f)).expect(f);
-    let write = |f: &str, text: &str| std::fs::write(dir.path().join(f), text).expect(f);
-    write("CommunityIO.tla", &fixture("CommunityIO.tla"));
-    write("CommunityIO.cfg", &fixture("CommunityIO.cfg"));
-    let out = warpspec(&["check", "CommunityIO.tla", "--cpu", "--json"])
-        .current_dir(dir.path())
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    let why = (
-        "generation",
-        "CSVRead of 3 lines whose columns are not in TLC's order of their names",
-    );
-    assert_stopped("CommunityIO", &out, &v, why);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    let csv = std::fs::read_to_string(dir.path().join("out.csv")).expect("out.csv");
-    assert_eq!(csv, "1#\"x\"\nb#a\n{1, 2}#7\n");
-    assert!(!dir.path().join("note.txt").exists());
-
     for spec in [
         "CommunityIO",
         "CommunityViz",
@@ -16132,31 +15996,6 @@ fn community_io_and_visualization_match_tlc() {
             )
             .expect("copy the fixture");
         }
-        if spec == "CommunityIO" {
-            let mut text = fixture("CommunityIO.tla");
-            for (from, to, times) in [
-                (r#"CSVRead(<<"a", "b">>"#, r#"CSVRead(<<"b", "a">>"#, 3),
-                (
-                    r#"r[1].a = "1" /\ r[1].b = "\"x\"""#,
-                    r#"r[1].b = "1" /\ r[1].a = "\"x\"""#,
-                    1,
-                ),
-                (
-                    r#"r[2].a = "b" /\ r[2].b = "a""#,
-                    r#"r[2].b = "b" /\ r[2].a = "a""#,
-                    1,
-                ),
-                (
-                    r#"r[3].a = "{1, 2}" /\ r[3].b = "7""#,
-                    r#"r[3].b = "{1, 2}" /\ r[3].a = "7""#,
-                    1,
-                ),
-            ] {
-                assert_eq!(text.matches(from).count(), times, "{from}");
-                text = text.replace(from, to);
-            }
-            std::fs::write(dir.path().join("CommunityIO.tla"), text).expect("write the fixture");
-        }
         let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
             .current_dir(dir.path())
             .output()
@@ -16173,7 +16012,7 @@ fn community_io_and_visualization_match_tlc() {
             assert_eq!(read("note.txt"), "hello\nmore");
             assert!(
                 text.contains(
-                    "<<[b |-> \"1\", a |-> \"\\\"x\\\"\"], [b |-> \"b\", a |-> \"a\"], [b |-> \"{1, 2}\", a |-> \"7\"]>>"
+                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
                 ),
                 "{text}"
             );
@@ -16254,8 +16093,7 @@ fn community_io_and_visualization_match_tlc() {
 }
 
 /// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
-/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `ExecShapeBuilt`, which TLC passes, is
-/// refused (1) rather than printed in an order that may not be TLC's
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails
 #[test]
 fn review_fixtures_exit_as_tlc_does() {
     let mut wrong = Vec::new();
@@ -16271,7 +16109,7 @@ fn review_fixtures_exit_as_tlc_does() {
         // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
         ("ChiSquareZero", 10),
         // records Java builds print in its order, records the spec writes in TLC's
-        ("ExecShapeBuilt", 1),
+        ("ExecShapeBuilt", 0),
         ("ExecShapeLiteral", 10),
         ("CounterExampleLiteral", 10),
         // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
@@ -16344,10 +16182,6 @@ fn review_fixtures_exit_as_tlc_does() {
         if out.status.code() != Some(code) {
             let exit = out.status.code();
             wrong.push(format!("{spec}: {exit:?}, want {code}: {}", stdout(&out)));
-        }
-        if spec == "ExecShapeBuilt" {
-            let text = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
-            assert!(text.contains("result record taken whole"), "{text}");
         }
         if spec == "TextErrors" {
             assert_eq!(
@@ -16778,7 +16612,8 @@ Next == x < 2 /\\ x' = x + 1
                 std::fs::write(dir.path().join(&config), cfg).unwrap();
                 let out = warpspec(&["check", &tla, &config, mode])
                     .args(["--num-traces", "1", "--depth", "5", "--seed", "1"])
-                    .args(["--cpu", "--cpu-backend", backend, "--json"])
+                    .args(["--cpu", "--json"])
+                    .cpu_backend_arg(backend)
                     .current_dir(dir.path())
                     .output()
                     .expect("run warpspec");

@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_abi::initial::{InitialEnd, InitialJudgment};
-use warpspec_abi::{BuildOutcome, FaultCause, FaultKind, FaultStage};
+use warpspec_abi::{BuildOutcome, TrapReason};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedLocal, StagedVal, TypedLocal, TypedVal,
@@ -21,7 +21,7 @@ use super::super::stop::{LR, bug, carry};
 use super::super::symmetry;
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
-use super::{Ctx, Ending, Lowering, u64v};
+use super::{At, Ctx, Ending, Lowering, Making, Room, u64v};
 use crate::pipeline::DeclineRule;
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
@@ -183,7 +183,7 @@ impl<'m> Ctx<'m> {
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
             Action::Disabled => Ok(()),
-            Action::Raise(site) => self.fail(b, Some(*site)),
+            Action::Raise(site) => self.fail(b, At::Check(*site)),
             Action::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.action(b, rest)
@@ -251,12 +251,12 @@ impl<'m> Ctx<'m> {
             },
             Action::Generate(Generated::Incomplete { site, .. }) => {
                 if let Delivery::Initial = self.delivery()?.0 {
-                    return self.fail(b, Some(*site));
+                    return self.fail(b, At::Check(*site));
                 }
                 // An incomplete successor counts as generated. Its site tells the host
                 // that this encoding fault is TLC's unassigned-variable error.
                 self.count_generated(b)?;
-                self.fail_at(b, FaultKind::EncodingLimit, warpspec_abi::INCOMPLETE_SITE)
+                self.fail_incomplete(b)
             }
             Action::Generate(Generated::Complete { state, judge }) => {
                 self.complete(b, state)?;
@@ -320,10 +320,14 @@ impl<'m> Ctx<'m> {
         part: (&Field, &Rep),
         v: &CoreVal,
     ) -> LR<()> {
-        let val = self.operand_in(b, v, part.1)?;
-        let x = b.let_val(&format!("x{}", at.0.index()), val)?;
-        let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_fail(b, fits, None);
-        (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
+        self.making(self.l.made.stored(at.0, v), || {
+            let val = self.operand_in(b, v, part.1)?;
+            let x = b.let_val(&format!("x{}", at.0.index()), val)?;
+            let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| {
+                carry(|k| b.guard(fits, |b| k.hold(self.unfit(b, &x.get(), part))))
+            };
+            (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
+        })
     }
 
     /// Visit just the selected packed slot. An absent key selects none; the Core check
@@ -385,7 +389,10 @@ impl<'m> Ctx<'m> {
                             };
                             let x = self.operand_in(b, value, cell.rep)?;
                             let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.guard_fail(b, fits, None)?;
+                            self.making(self.l.made.stored(*var, value), || {
+                                let part = (cell.field, cell.rep);
+                                carry(|held| b.guard(fits, |b| held.hold(self.unfit(b, &x, part))))
+                            })?;
                             return cell.field.store(b, &t.place(), x, cell.rep, self.u());
                         }
                         self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
@@ -440,7 +447,7 @@ impl<'m> Ctx<'m> {
             }
             Judge::Keep => self.judged(b, BuildOutcome::Built),
             Judge::Prune => self.judged(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, Some(*site)),
+            Judge::Raise(site) => self.fail(b, At::Check(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.judge(b, rest)
@@ -464,19 +471,6 @@ impl<'m> Ctx<'m> {
             return Ok(b.ret(u64v(judgment.to_code()))?);
         }
         self.emission(b, outcome)
-    }
-
-    pub(in crate::pipeline::lower) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        if let Delivery::Measure(meter) = self.delivery()?.0 {
-            return Ok(b.ret(meter.measured(Measurement::Full))?);
-        }
-        self.fail_kind(
-            b,
-            FaultKind::new(
-                FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
-                FaultStage::Next,
-            ),
-        )
     }
 
     pub(super) fn charge(
@@ -577,9 +571,11 @@ impl<'m> Ctx<'m> {
         let Some(ok) = symmetry::judged(b, mode, t)? else {
             return Ok(());
         };
-        let cause = FaultCause::Trap(warpspec_abi::TrapReason::CoupledSymmetry);
-        let kind = FaultKind::new(cause, FaultStage::Next);
-        carry(|k| b.guard(ok, |b| k.hold(self.fail_kind(b, kind))))
+        carry(|k| {
+            b.guard(ok, |b| {
+                k.hold(self.unsited_trap(b, TrapReason::CoupledSymmetry))
+            })
+        })
     }
 
     /// The VIEW's checks on the successor, and that its value fits the key
@@ -606,7 +602,7 @@ impl<'m> Ctx<'m> {
         };
         self.block_then(b, view.body, &|cx, b, v| {
             let Some(view) = &view.shape else {
-                return cx.fail(b, None);
+                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
             };
             let x = cx.operand_in(b, v, &view.rep)?;
             let h = match view.alternatives {
@@ -629,7 +625,7 @@ impl<'m> Ctx<'m> {
         };
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let Some(view) = &view.shape else {
-                return cx.fail(b, None);
+                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
@@ -646,15 +642,19 @@ impl<'m> Ctx<'m> {
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let Some(view) = &view.shape else {
-                return cx.fail(b, None);
+                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
-            let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
-            if let Some(values) = view.alternatives {
-                ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
-            }
-            cx.guard_fail(b, ok, None)
+            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            let Some(values) = view.alternatives else {
+                return cx.making(Making::View, || {
+                    let part = (&view.field, &view.rep);
+                    carry(|k| b.guard(ok, |b| k.hold(cx.unfit(b, &x.get(), part))))
+                });
+            };
+            let ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
+            cx.making(Making::View, || cx.guard_fail(b, ok, At::Room(Room::Forms)))
         };
         self.block_then(b, view.body, &fits)
     }

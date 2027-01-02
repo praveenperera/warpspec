@@ -7,6 +7,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "../support/live_tlc.rs"]
+pub mod live_tlc;
+
 use crate::harness::{AUTO_COLD, BackendList, SelectCpu, counts, json, run, tier0};
 
 /// The CPU backends every audit case runs on: the JIT, the default backend on a cold check

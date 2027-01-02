@@ -204,9 +204,10 @@ to evaluate; it needs `java` and the jar.
 ## TLC's own test models
 
 Use `--backend auto-cold` (the default) to check without a warm cache, or select
-`jit`, `interp` or `rustc`. The suite checks which engine ran. A match also requires
-the same named violation, trace values and ordered prints. TLC writes prints to
-a separate file so they cannot be confused with diagnostic messages.
+`jit`, `interp` or `rustc`, which runs the `warpspec-reference` beside `--warpspec`. The
+suite checks which engine ran. A match also requires the same named violation, trace
+values and ordered prints. TLC writes prints to a separate file so they cannot be confused
+with diagnostic messages.
 
 `cargo xtask verify tlc-suite` runs every model of tlaplus/tlaplus's
 `tlatools/org.lamport.tlatools/test-model` (the specs TLC's own JUnit tests check), at the
@@ -295,7 +296,8 @@ what each mismatch and TLC bug is.
 with TLC (`-workers 1 -seed 0 -fp 0`) and with `warpspec check --cpu --tlc-ints --json`, side
 by side, and writes `summary.json`, `report.md` and `models.tsv` under `--out-dir`
 (`results/conformance`). Use `--backend auto-cold` (the default) for a check without a
-compiled cache, or `--backend jit`, `interp` or `rustc` to force an engine.
+compiled cache, or `--backend jit`, `interp` or `rustc` to force an engine; `rustc` runs the
+`warpspec-reference` beside `--warpspec`.
 `--backend auto-warm` builds first and requires a reported compiled cache hit.
 Reports show the request, the selected CPU engine and the cache result.
 
@@ -354,7 +356,7 @@ CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversaria
 `simulation-order`, `set-quantifier`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
 `filter-fault`, and `community` for sequence folds and nested SVG traces using
 `CommunityModules-deps.jar`). The checks compare the interpreter, cold
-default, Cranelift and rustc searches, continuation, DFID and seeded walks with pinned TLC.
+default, Cranelift and rustc reference searches, continuation, DFID and seeded walks with pinned TLC.
 The thread checks (`threads*`) and storage checks (`compact`, `spill`) also compare directly
 against pinned TLC. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
@@ -720,9 +722,9 @@ The same rules hold for the helpers and tables tests share. To replace a test, a
 must exist and run in CI. If the code a deleted test named is gone too, name that code in
 `code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
 the code is there. For a test of a removed command or file, write `words_gone = ["verify old-suite"]`
-with words its strings have in a row. The entry fails while a file under `xtask`, `src`, `crates`
-or `scripts` other than Markdown has them, tests included, or while each word still names code. One word
-that is no path is refused. An entry for a weakened test holds the digest of its new expectations,
+with words its strings have in a row. The entry fails while a tracked source, test, workflow or
+document other than `CHANGELOG.md` and the recorded `results` has them, or while each word still names
+code. One word that is no path, and fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads
@@ -932,6 +934,27 @@ std and the host with `-Zsanitizer=address` and then `-Zsanitizer=thread` (each 
 host's unit tests and its chaos and forced-spill suites, whose host runs are instrumented
 too; `--threads` (default `1,4,8`) keeps the instrumented chaos matrix small. It needs a
 nightly toolchain with `rust-src` and says how to install whichever is missing.
+
+`cargo xtask verify gpu --bin WARPSPEC --out DIR` runs the CUDA kernels of a built WarpSpec
+under compute-sanitizer's `memcheck`, `racecheck` and `synccheck`. `specs/gpu/sanitizer.toml`
+names small models for the search, symmetry, trace, simulation and liveness kernels, and each
+runs with direct PTX and with NVRTC. A run passes only if the GPU gave the listed answer and the
+tool's summary counts nothing. A tool that printed no summary fails the run. So that a blind tool
+cannot pass, kernels with a planted out-of-bounds write, shared-memory race and bad warp barrier
+run first and must be reported, and a program without CUDA must not count as clean.
+
+`racecheck` looks only at shared memory and `synccheck` only at barriers. The command disassembles
+the kernels each `memcheck` run cached, and where they hold neither, it records the tool as
+`not_applicable` with the reason. The planted kernels check that reading too. Today's kernels have no
+shared memory and no barrier, only shuffles over the full warp, so `memcheck` is the only tool that
+says anything about them. No tool sees a race on global memory, where the search keeps its tables,
+queues and counters, and the record lists that under `not_covered`.
+
+It starts only in a job of the GPU job queue, which sets `HOMEBASED_JOB_ID` and
+`CUDA_VISIBLE_DEVICES`. An empty `CUDA_VISIBLE_DEVICES` is no protection: compute-sanitizer starts
+its target without it. Every finished run is kept under `DIR/runs`, so a job that had to yield
+(exit 75) goes on from there, and `DIR/gpu.json` has all results with the binary's SHA-256, the
+GPU and the tool's version. A directory with another binary's runs is refused.
 
 ## Built-in models
 

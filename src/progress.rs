@@ -1,8 +1,7 @@
 //! Live progress while a long search runs
 //!
 //! The searches publish what they have counted into one meter for the process: the drivers
-//! running in this process through `warpspec_host::progress`'s hook ([`from_drivers`]), the
-//! rustc runner as `warpspec-progress {...}` lines on its stderr ([`runner_line`]), and the
+//! running in this process through `warpspec_host::progress`'s hook ([`from_drivers`]), and the
 //! interpreter through [`Interpreter`], which also reports within a wide level. A search that
 //! ended pauses the meter, so no report shows its counts as if it still ran while its trace
 //! is built or its finalizers run. While a [`Reporter`] lives, a background thread reads the
@@ -28,7 +27,7 @@ pub(crate) const INTERVAL_ENV: &str = "WARPSPEC_PROGRESS_INTERVAL";
 /// What runs the search a report is about
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Search {
-    /// `interpreter`, `Cranelift JIT` or `rustc runner`
+    /// `interpreter` or `Cranelift JIT`
     pub engine: &'static str,
     /// Why it runs in place of the engine the check would have used
     pub reason: Option<String>,
@@ -182,9 +181,8 @@ pub(crate) fn pause() {
     }
 }
 
-/// Takes a count from drivers running in this process, as [`runner_line`] takes one a runner
-/// child writes
-fn from_drivers(e: Event) {
+/// Takes a count from the host's drivers
+pub(crate) fn from_drivers(e: Event) {
     match e {
         Event::Paused => pause(),
         Event::Count(s) => meter().record(s),
@@ -208,17 +206,6 @@ impl Drop for Drivers {
         warpspec_host::progress::set_hook(None);
         pause();
     }
-}
-
-/// Takes a line of a runner's stderr: a progress line is recorded and consumed (true), and
-/// any other is left for the runner's log (false)
-pub(crate) fn runner_line(line: &str) -> bool {
-    match Event::parse(line) {
-        Some(Some(event)) => from_drivers(event),
-        Some(None) => {}
-        None => return false,
-    }
-    true
 }
 
 /// The interpreter's search, whose counts a SIGTERM reports as it stops

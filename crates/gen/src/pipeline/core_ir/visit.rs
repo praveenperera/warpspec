@@ -38,6 +38,8 @@ pub(crate) trait Visit<'a> {
     fn seen(&mut self, _: Seen<'a>) {}
     fn image(&mut self, _: &'a [(CanonValue, CanonValue)]) {}
     fn yields(&mut self, _: &'a Block, _: &'a Sort) {}
+    /// The value `dst` of an `If`, once both its arms are visited
+    fn joined(&mut self, _dst: TempId, _arms: [&'a Block; 2]) {}
     fn fault(&mut self) {}
 
     fn read(&mut self, v: &'a CoreVal) {
@@ -165,16 +167,17 @@ pub(crate) trait Visit<'a> {
             },
             Stmt::If {
                 cond,
+                join,
                 sort,
                 then,
                 els,
-                ..
             } => {
                 self.read(cond);
                 self.yields(then, sort);
                 self.yields(els, sort);
                 self.block(then);
                 self.block(els);
+                self.joined(*join, [then, els]);
             }
             Stmt::Fold { plan, body, .. } => match plan {
                 FoldPlan::Quantifier { plan, .. } => {

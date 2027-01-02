@@ -9,6 +9,7 @@ use crate::eval::context::Ctx;
 use crate::eval::memo::Kept;
 use crate::eval::passed::PassedStates;
 use crate::eval::state_memo::{MemoShape, StateMemo};
+use crate::reach::Reader;
 use crate::tlc_eval::ContextUse;
 use crate::value::{self, Value};
 
@@ -27,6 +28,9 @@ pub(crate) struct CachePlan {
     pub(crate) predicate: PredicatePlan,
     /// What the definition's body needs to know of TLC's `Context` where it is used
     pub(crate) context: ContextUse,
+    /// The first code that reads its value whole, which a decline to copy a function it holds
+    /// names
+    pub(crate) whole_reader: Option<Reader>,
 }
 
 #[derive(Clone, Debug, Default)]

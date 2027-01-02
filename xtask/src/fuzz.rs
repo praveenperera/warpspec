@@ -50,7 +50,7 @@ pub enum FuzzCommand {
     Adapter(AdapterArgs),
     /// Generate specs with records, sequences, functions, CHOOSE, LOCAL definitions and
     /// constraints, compare TLC with warpspec's BFS, --threads, --compact, --continue and
-    /// --dfid, and its Cranelift and C CPU backends with its rustc runner, and minimize every
+    /// --dfid, and its JIT with the rustc reference (`warpspec-reference`), and minimize every
     /// mismatch into a reproducer; exits 1 when any mismatch was found
     Diff(diff::DiffArgs),
     /// Split a `fuzz diff` campaign into index ranges and print them as a GitHub Actions matrix

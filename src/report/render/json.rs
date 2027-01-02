@@ -15,7 +15,7 @@ use warpspec_interp::{
 };
 use warpspec_value::TlcError;
 
-pub(in crate::report) struct Json<'o>(pub(in crate::report) &'o Output);
+pub(in super::super) struct Json<'o>(pub(in super::super) &'o Output);
 
 impl Render for Json<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {
@@ -196,7 +196,7 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
 
 /// What TLC met as it recovered `trace`'s initial state or rebuilt its last step, by its name in
 /// `trace_rebuild`; none where it gave the state again, or prints another in its place and goes on
-pub(in crate::report) fn rebuild_error(trace: &Trace) -> Option<&'static str> {
+pub(in super::super) fn rebuild_error(trace: &Trace) -> Option<&'static str> {
     let outcome = trace.recovery.as_ref()?.decided.outcome();
     let TraceRecoveryOutcome::FailedLikeTlc(failure) = outcome else {
         return None;
@@ -338,7 +338,7 @@ fn error(v: &Verdict, message: &str) -> Value {
 }
 
 /// The `postcondition` field, none where nothing was to be checked
-pub(in crate::report) fn checks<'a>(
+pub(in super::super) fn checks<'a>(
     post: &Postconditions,
     prints: impl Iterator<Item = &'a Vec<String>>,
 ) -> Option<Value> {

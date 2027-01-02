@@ -130,7 +130,7 @@ pub(super) fn unreduced_liveness<'p>(
     drop(s);
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
-    let Some(found) = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)? else {
+    let Some(found) = live::check_finished(m, &g, None, &exec).map_err(stop)? else {
         return Ok(None);
     };
     let properties = found.name(m, &g.plan).map_err(stop)?;

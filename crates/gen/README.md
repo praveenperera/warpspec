@@ -1,7 +1,7 @@
 # warpspec-gen
 
 Compiles a check that startup resolved into verified LIR, which every compiled engine runs: the
-Cranelift JIT, the rustc runner, the LIR interpreter, Metal and CUDA.
+Cranelift JIT, the rustc reference, the LIR interpreter, Metal and CUDA.
 
 What it cannot compile as TLC behaves it declines with a typed reason, and another engine checks
 the model. It never changes an answer to compile more.
@@ -183,14 +183,14 @@ key in [src/cache/key.rs](../../src/cache/key.rs).
   counters.
 - **On failure:** nothing catches a field named as unread that the compiler does read: a cached
   model would be reused for another input. Tests: [src/cache/key.rs](../../src/cache/key.rs).
-- **A change reaches:** every cached JIT and rustc model, which recompiles once.
+- **A change reaches:** every cached JIT model, which recompiles once.
 
 ## Tests
 
 | To check | Run |
 | --- | --- |
 | Counts and verdicts against the interpreter, on every CPU engine | [tests/pipeline_parity.rs](tests/pipeline_parity.rs), [tests/context_matrix.rs](tests/context_matrix.rs) |
-| The same words through the JIT, the GPU trace layout and the rustc runner | [tests/pipeline_values.rs](tests/pipeline_values.rs) |
+| The same words through the JIT, the GPU trace layout and the rustc reference | [tests/pipeline_values.rs](tests/pipeline_values.rs) |
 | Faults planted in the LIR are found | [tests/step_parity_planted_faults.rs](tests/step_parity_planted_faults.rs) |
 | Order of checks and actions | [tests/pipeline_actions.rs](tests/pipeline_actions.rs), [tests/pipeline_entries.rs](tests/pipeline_entries.rs) |
 | Init, liveness and SYMMETRY | [tests/pipeline_init.rs](tests/pipeline_init.rs), [tests/pipeline_liveness.rs](tests/pipeline_liveness.rs), [tests/symmetry.rs](tests/symmetry.rs) |
