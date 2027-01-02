@@ -587,6 +587,7 @@ impl<'p> Machine<'p> {
         let made_unsourced = || {
             warpspec_tlc_value::set_enum_items(v)
                 .is_some_and(|sets| sets.iter().all(members_hold_no_source))
+                && !self.adopted_within(v)
         };
         let built_unsourced = !sets.is_empty()
             && sets
@@ -626,7 +627,8 @@ impl<'p> Machine<'p> {
                 .off_stack(|| self.eval(from.e, &from.env, &from.cx))
                 .ok()?;
             Some(Compared {
-                own: self.own_source(from.e, &v, &from.env, &from.cx),
+                // as written, since a name is what shares the value with another use
+                own: self.own_source(e, &v, &at.env, &at.cx),
                 made: self.made(from.e, &from.env, &from.cx),
                 v,
             })
@@ -643,7 +645,9 @@ impl<'p> Machine<'p> {
             for asked in &kept {
                 match value::eq(&asked.v, &new.v, self.budget()) {
                     Ok(equal) => held = equal,
-                    Err(_) if is_scalar(&asked.v) => return ValueSource::Unsourced,
+                    Err(_) if is_scalar(&asked.v) && !self.adopted(&asked.v) => {
+                        return ValueSource::Unsourced;
+                    }
                     Err(_) => return self.compares(asked, new),
                 }
                 if held {
@@ -659,13 +663,21 @@ impl<'p> Machine<'p> {
 
     /// The source an error of `x.equals(y)` leaves through, where `x` is no scalar
     fn compares(&self, x: &Compared, y: &Compared) -> ValueSource {
+        // TLC compares an unbuilt function through the one it builds of it, which holds no source
+        if !self.listing_failed(x.own)
+            && let Value::LazyFun(id) = x.v
+            && let Some(v) = self.built_graph(id)
+        {
+            let (own, made) = (ValueSource::Parts, x.made.clone());
+            return self.compares(&Compared { v, own, made }, y);
+        }
         if matches!(x.own, ValueSource::Parts | ValueSource::Unsourced)
             && self.equality_meets_no_source(&x.v, &y.v, &x.made)
         {
             return ValueSource::Unsourced;
         }
-        let asked = self.asked(y.own.of(&y.v), &y.v);
-        self.between(x.own.of(&x.v), asked)
+        let asked = self.asked(self.with_parts(y.own, &y.v), &y.v);
+        self.between(self.with_parts(x.own, &x.v), asked)
     }
 
     /// The source of `key`, a key of the function `f` builds in `env` and `cx`, as far as the set
@@ -678,7 +690,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> ValueSource {
         if !self.adopted(key) && self.made(f, env, cx).key().unsourced() {
-            return ValueSource::Parts.of(key);
+            return self.with_parts(ValueSource::Parts, key);
         }
         let Ok(at) = self.origin(f, env, cx) else {
             return ValueSource::Unknown;
@@ -686,7 +698,7 @@ impl<'p> Machine<'p> {
         match &at.e.kind {
             ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
                 let keys = self.key_sources(&binds[0].set, &at.env, &at.cx);
-                self.member_source(&keys, key).of(key)
+                self.with_parts(self.member_source(&keys, key), key)
             }
             _ => ValueSource::Unknown,
         }
@@ -695,7 +707,7 @@ impl<'p> Machine<'p> {
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
     /// tells of it, else what the expression does ([`Self::built_by`])
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
-        self.own_source(e, v, env, cx).of(v)
+        self.with_parts(self.own_source(e, v, env, cx), v)
     }
 
     /// [`Self::receiver`], telling a value that holds no source itself from one none of whose
@@ -1088,6 +1100,15 @@ impl<'p> Machine<'p> {
             Conversion::WholeOnly(built.clone())
         })?;
         Ok(built)
+    }
+
+    /// The function the lazy function `id` was built into, none while it is unbuilt
+    pub(crate) fn built_graph(&self, id: value::LazyFunId) -> Option<Value> {
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        match pending.view() {
+            Ok(FunctionView::Graph(graph)) => Some(graph.clone()),
+            Ok(FunctionView::Lambda(_)) | Err(_) => None,
+        }
     }
 
     fn build_graph(&self, pending: value::PendingFunction<LazyFunEntry<'p>>) -> R<Value> {

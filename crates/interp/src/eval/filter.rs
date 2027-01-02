@@ -570,7 +570,7 @@ impl<'p> Machine<'p> {
     }
 
     /// The set the lazy filter `id` filters
-    pub(super) fn filter_set(&self, id: value::LazyFilterId) -> Value {
+    pub(crate) fn filter_set(&self, id: value::LazyFilterId) -> Value {
         self.lazy.filters.borrow()[id.0 as usize].set.clone()
     }
 
