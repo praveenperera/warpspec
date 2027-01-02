@@ -12462,16 +12462,38 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 
+        // warpspec removes only what it made: a directory of another process, even one whose
+        // pid this one's begins, and one of its own that holds someone else's file stay
+        let other = spill.join(format!("warpspec-spill-{pid}0-17"));
+        std::fs::create_dir(&other).expect("another process's directory");
+        let mut kept = vec![other.clone()];
+        if sig == libc::SIGTERM {
+            for dir in std::fs::read_dir(&spill).expect("spill dir").flatten() {
+                if dir.file_name().to_string_lossy().starts_with(&ours) {
+                    std::fs::write(dir.path().join("notes.txt"), b"keep").expect("a file");
+                    kept.push(dir.path());
+                }
+            }
+            assert!(kept.len() > 1, "no directory of {pid} is left to write in");
+        }
+
         // SAFETY: kill has no memory-safety preconditions
         assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
         let status = child.wait().expect("wait for warpspec");
         assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
-        let left: Vec<_> = std::fs::read_dir(&spill)
+        let mut left: Vec<_> = std::fs::read_dir(&spill)
             .expect("spill dir")
             .flatten()
-            .map(|e| e.file_name())
+            .map(|e| e.path())
             .collect();
-        assert!(left.is_empty(), "signal {sig} left {left:?}");
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept, "signal {sig}");
+        for dir in kept {
+            let notes = std::fs::read_to_string(dir.join("notes.txt")).unwrap_or_default();
+            assert_eq!(notes == "keep", dir != other, "{}", dir.display());
+            std::fs::remove_dir_all(dir).expect("remove it");
+        }
     }
 }
 

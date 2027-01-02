@@ -8,6 +8,7 @@ use super::check_workspace;
 use super::citations::navigation;
 use super::deps::{DepKind, WorkspaceDeps};
 use super::report::{ArchReport, Found, Location, RuleKind};
+use super::scan::{Omit, production_tokens};
 use super::rules::{
     BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
     OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, SINGLE_OWNERS, SLOT_FUNCTIONS,
@@ -793,6 +794,32 @@ fn backend_build_decodes_fail_in_every_backend() {
             );
         }
     }
+}
+
+/// The rustc reference mounts the product's modules this way, and the rules read them there
+#[test]
+fn an_inline_module_reads_the_directory_its_path_names() {
+    let f = Fixture::clean();
+    let root = f.dir.path().canonicalize().unwrap();
+    f.write(
+        "crates/mount/src/main.rs",
+        "#[path = \"../../../src\"]\nmod product { mod mounted; }\nmod own { mod inner; }\n",
+    );
+    f.write("src/mounted.rs", "fn shared() {}");
+    f.write("crates/mount/src/own/inner.rs", "fn inner() {}");
+    let mut found = Found::default();
+    let src = root.join("crates/mount/src");
+    let read = production_tokens(&root, &src, Omit::TestsAndProofs, &mut found);
+    for file in ["src/mounted.rs", "crates/mount/src/own/inner.rs"] {
+        assert!(read.contains_key(Path::new(file)), "{file}: {:?}", read.keys());
+    }
+
+    // nothing but the reference itself may use it
+    let mut deps = clean_deps();
+    deps.add_edge("warpspec-reference", "warpspec-gen", DepKind::Normal);
+    assert!(f.check(&deps).is_clean());
+    deps.add_edge("warpspec", "warpspec-reference", DepKind::Normal);
+    assert_eq!(f.check(&deps).kinds(), only(RuleKind::UnlistedDependency));
 }
 
 #[test]
