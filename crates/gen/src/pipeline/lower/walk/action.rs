@@ -273,6 +273,11 @@ impl<'m> Ctx<'m> {
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
         }
+        // every store below replaces only the bits of its part, so one copy of the whole state
+        // settles each variable that stays as it was
+        if self.l.parts.keeps_any(state) {
+            b.assign_local(t, self.state()?.get())?;
+        }
         for (i, ((v, field), rep)) in state
             .iter()
             .zip(self.l.fields)
@@ -334,8 +339,9 @@ impl<'m> Ctx<'m> {
         Ok(())
     }
 
-    /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
-    /// was, whose bits need no check, or with some entries replaced, which alone are checked
+    /// Writes what changed of variable `i` in the successor `t`, a copy of the state, where the
+    /// temporary `v` is that variable as it was, whose bits need no check, or with some entries
+    /// replaced, which alone are checked
     pub(super) fn updated(
         &self,
         b: &mut BlockBuilder<'_, '_>,
@@ -347,10 +353,7 @@ impl<'m> Ctx<'m> {
             Some(Part::Read {
                 var,
                 side: Side::Current,
-            }) if var.index() == i => {
-                self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
-                Ok(true)
-            }
+            }) if var.index() == i => Ok(true),
             Some(Part::Update {
                 var,
                 base,
@@ -360,7 +363,6 @@ impl<'m> Ctx<'m> {
                 if let Some((keys, _)) = self.l.vars().fixed(*var, key) {
                     // every preceding update in this chain replaced this same entry. Its
                     // RHS ran at the original statement, but only the final value must fit
-                    self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
                     self.selected(b, key, keys, |b, k| {
                         let Some(entry) = self.l.vars().entry(*var, k) else {
                             return bug("missing fixed entry");

@@ -509,6 +509,27 @@ impl Parts {
         parts
     }
 
+    /// Whether the complete successor `state` leaves some variable as it was, whole or but for
+    /// the entries it replaces
+    pub fn keeps_any(&self, state: &[CoreVal]) -> bool {
+        state.iter().enumerate().any(|(i, v)| match v {
+            CoreVal::Dynamic(t, _) => match self.defs.get(t) {
+                Some(
+                    Part::Read {
+                        var,
+                        side: Side::Current,
+                    }
+                    | Part::Update { var, .. },
+                ) => var.index() == i,
+                Some(Part::Read {
+                    side: Side::Next, ..
+                })
+                | None => false,
+            },
+            CoreVal::Static(_) => false,
+        })
+    }
+
     /// Whether the temporary `t` stays packed in its state, so nothing reads a register of it
     pub fn stays_packed(&self, t: TempId) -> bool {
         self.columns.contains_key(&t)

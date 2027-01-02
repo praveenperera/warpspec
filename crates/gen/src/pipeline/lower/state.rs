@@ -25,14 +25,13 @@ use std::collections::BTreeMap;
 use coding::EnumValues;
 use plan::Fields;
 use runs::packed_seq_runs;
-use warpspec_lir::build::state::{Leaf, read, write};
+use warpspec_lir::build::state::{Leaf, write};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
 
 use super::rep::{Rep, Universes};
 use super::stop::{LR, bug};
-use super::walk::u64v;
 use crate::pipeline::control::Polling;
 use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
@@ -219,35 +218,6 @@ impl Field {
     /// Writes zero bits into every leaf of this part of the state at `place`
     fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
         self.each_leaf(&mut |l| write(b, place.clone(), l, StagedVal::u64(0)))
-    }
-
-    /// Writes this part of `state` into the state at `place` as the bits it is packed in,
-    /// which a value a state holds already fits
-    pub fn copy(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        place: &StagedPlace,
-        state: &StagedVal,
-    ) -> BuildResult<()> {
-        let mut words: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-        self.each_leaf(&mut |l| {
-            words.entry(l.word()).or_insert((l.state_words(), 0)).1 |= l.bits();
-            Ok(())
-        })?;
-        for (word, (state_words, bits)) in words {
-            let whole = Leaf::new(state_words, word, 0, 64)?;
-            let mut value = read(state.clone(), whole)?;
-            if bits != u64::MAX {
-                let kept = place
-                    .clone()
-                    .index(u64v(word))?
-                    .get()
-                    .bit_and(u64v(!bits))?;
-                value = kept.bit_or(value.bit_and(u64v(bits))?)?;
-            }
-            write(b, place.clone(), whole, value)?;
-        }
-        Ok(())
     }
 }
 
