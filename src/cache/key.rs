@@ -146,6 +146,7 @@ pub(crate) fn package_key(code_key: &Key, package: &CompiledPackage) -> Key {
                 package.plan(),
                 package.layout(),
                 package.artifact_id(),
+                package.run_constants(),
             )
         ),
     );
@@ -377,5 +378,276 @@ mod tests {
             worker_keys[1].bytes(),
             "specs that observe TLCGet(\"config\").worker at startup must keep distinct cache keys"
         );
+    }
+
+    #[test]
+    fn input_key_isolates_search_run_constants() {
+        let dir = tempfile::tempdir().unwrap();
+        let tla = dir.path().join("M.tla");
+        let cfg = dir.path().join("M.cfg");
+        let key_with = |body: &str, options: Options, walk: Option<warpspec_interp::WalkPlan>| {
+            fs::write(&tla, body).unwrap();
+            fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+            // Hold the source digest fixed so only `feed_compiler_input` can distinguish keys.
+            let fixed_sources = sources(&tla, &cfg).unwrap();
+            let effects = crate::dispatch::CheckEffects::new().unwrap();
+            let run_cfg = RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options,
+            };
+            let take = |outcome: StartupOutcome<'_, _>| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected search");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                fixed_sources
+                    .input_key(&input, CompilePlan::default())
+                    .map_err(|e| Stop::Fault(e.to_string()))
+            };
+            match walk {
+                Some(wp) => warpspec_interp::startup_walk(&tla, &cfg, run_cfg, wp, take).unwrap(),
+                None => startup(&tla, &cfg, run_cfg, take).unwrap(),
+            }
+        };
+
+        // 1. Different -D values change the key when the spec reads TLCGet("-D...") in search.
+        let reads_jvm = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Dmy.key\")\nNext == x' = x\n====\n";
+        let mut opt_a = Options::default();
+        opt_a.jvm.set("my.key", "alpha");
+        let mut opt_b = Options::default();
+        opt_b.jvm.set("my.key", "beta");
+        let mut opt_unrelated = Options::default();
+        opt_unrelated.jvm.set("my.key", "alpha");
+        opt_unrelated.jvm.set("other.key", "ignored");
+        let k_a = key_with(reads_jvm, opt_a, None);
+        let k_b = key_with(reads_jvm, opt_b, None);
+        let k_unrel = key_with(reads_jvm, opt_unrelated, None);
+        assert_ne!(k_a.bytes(), k_b.bytes(), "-D value must key compiled model");
+        assert_eq!(
+            k_a.bytes(),
+            k_unrel.bytes(),
+            "unrelated -D properties must not invalidate the input key"
+        );
+
+        // 2. Worker count changes the key when Init reads TLCGet("config").worker.
+        let reads_worker = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"config\").worker\nNext == x' = x\n====\n";
+        let k_w1 = key_with(
+            reads_worker,
+            Options {
+                workers: 1,
+                worker_choice: warpspec_interp::WorkerChoice::Requested,
+                ..Options::default()
+            },
+            None,
+        );
+        let k_w4 = key_with(
+            reads_worker,
+            Options {
+                workers: 4,
+                worker_choice: warpspec_interp::WorkerChoice::Requested,
+                ..Options::default()
+            },
+            None,
+        );
+        assert_ne!(
+            k_w1.bytes(),
+            k_w4.bytes(),
+            "search-level TLCGet(\"config\").worker must key compiled model"
+        );
+        let plain = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+        let k_plain_w1 = key_with(
+            plain,
+            Options {
+                workers: 1,
+                worker_choice: warpspec_interp::WorkerChoice::Requested,
+                ..Options::default()
+            },
+            None,
+        );
+        let k_plain_w4 = key_with(
+            plain,
+            Options {
+                workers: 4,
+                worker_choice: warpspec_interp::WorkerChoice::Requested,
+                ..Options::default()
+            },
+            None,
+        );
+        assert_eq!(
+            k_plain_w1.bytes(),
+            k_plain_w4.bytes(),
+            "plain spec without TLCGet(\"config\") must keep sharing cache across worker counts"
+        );
+
+        // 3. Mode (plain vs --simulate) and --seed change the key for TLCGet("config").
+        let reads_mode = "---- MODULE M ----\nEXTENDS TLC, Sequences\nVARIABLE x\nRead(k) == TLCGet(k).mode\nInit == x = Read(\"con\" \\o \"fig\")\nNext == x' = x\n====\n";
+        let k_bfs = key_with(reads_mode, Options::default(), None);
+        let sim_plan = |kind: warpspec_interp::WalkKind, seed: u64, depth: u64, traces: u64| {
+            warpspec_interp::WalkPlan {
+                kind,
+                configured_traces: traces as i64,
+                aril: 0,
+                options: warpspec_interp::SimOptions {
+                    traces,
+                    depth,
+                    seed,
+                    startup_seed: seed,
+                    replay: None,
+                    refuse_draws: false,
+                    file: None,
+                    workers: 1,
+                    per_worker: Some(traces),
+                },
+            }
+        };
+        let k_sim = key_with(
+            reads_mode,
+            Options {
+                simulate_mode: true,
+                seed: Some(7),
+                ..Options::default()
+            },
+            Some(sim_plan(warpspec_interp::WalkKind::Simulate, 7, 10, 2)),
+        );
+        let k_gen = key_with(
+            reads_mode,
+            Options {
+                simulate_mode: true,
+                seed: Some(7),
+                ..Options::default()
+            },
+            Some(sim_plan(warpspec_interp::WalkKind::Generate, 7, 10, 2)),
+        );
+        assert_ne!(k_bfs.bytes(), k_sim.bytes(), "BFS vs simulate must differ");
+        assert_ne!(
+            k_sim.bytes(),
+            k_gen.bytes(),
+            "simulate vs generate must differ"
+        );
+
+        let reads_seed = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"config\").seed\nNext == x' = x\n====\n";
+        let k_s1 = key_with(
+            reads_seed,
+            Options {
+                seed: Some(11),
+                ..Options::default()
+            },
+            None,
+        );
+        let k_s2 = key_with(
+            reads_seed,
+            Options {
+                seed: Some(22),
+                ..Options::default()
+            },
+            None,
+        );
+        assert_ne!(k_s1.bytes(), k_s2.bytes(), "--seed must key compiled model");
+    }
+
+    #[test]
+    fn warm_startup_meta_rejects_mismatched_run_constants() {
+        use crate::cache::{StoredRunConstant, WarmStartupMeta};
+        use warpspec_gen::pipeline::types::{
+            ConfigField, RunConstant, RunConstantOutcome, RunConstantValue,
+        };
+
+        let meta = |entries: Vec<(RunConstant, RunConstantOutcome)>| WarmStartupMeta {
+            code_key: "0".repeat(64),
+            name: "M".into(),
+            modules: Vec::new(),
+            absent_shadows: Vec::new(),
+            message_modules: Vec::new(),
+            constant_invariants: Vec::new(),
+            state_properties: Vec::new(),
+            temporal: None,
+            notes: Vec::new(),
+            under_symmetry: None,
+            bounded_by_slots: false,
+            deadlock: true,
+            liveness: false,
+            walk_actions: None,
+            init_generated: 1,
+            run_constants: entries.iter().map(StoredRunConstant::from_entry).collect(),
+        };
+
+        let worker_meta = meta(vec![(
+            RunConstant::ConfigField(ConfigField::Worker),
+            RunConstantOutcome::Value(RunConstantValue::Int(1)),
+        )]);
+        let w1 = Options {
+            workers: 1,
+            worker_choice: warpspec_interp::WorkerChoice::Requested,
+            ..Options::default()
+        };
+        let w4 = Options {
+            workers: 4,
+            worker_choice: warpspec_interp::WorkerChoice::Requested,
+            ..Options::default()
+        };
+        assert!(worker_meta.run_constants_match(&w1, None));
+        assert!(!worker_meta.run_constants_match(&w4, None));
+
+        let jvm_meta = meta(vec![(
+            RunConstant::JvmProperty("-Dmy.prop".into()),
+            RunConstantOutcome::Value(RunConstantValue::Str("one".into())),
+        )]);
+        let mut p1 = Options::default();
+        p1.jvm.set("my.prop", "one");
+        let mut p2 = Options::default();
+        p2.jvm.set("my.prop", "two");
+        assert!(jvm_meta.run_constants_match(&p1, None));
+        assert!(!jvm_meta.run_constants_match(&p2, None));
+
+        let mode_meta = meta(vec![(
+            RunConstant::ConfigField(ConfigField::Mode),
+            RunConstantOutcome::Value(RunConstantValue::Str("simulate".into())),
+        )]);
+        let sim_opts = Options {
+            simulate_mode: true,
+            ..Options::default()
+        };
+        let mk_wp = |kind| warpspec_interp::WalkPlan {
+            kind,
+            configured_traces: 3,
+            aril: 0,
+            options: warpspec_interp::SimOptions {
+                traces: 3,
+                depth: 5,
+                seed: 1,
+                startup_seed: 1,
+                replay: None,
+                refuse_draws: false,
+                file: None,
+                workers: 1,
+                per_worker: Some(3),
+            },
+        };
+        let sim_wp = mk_wp(warpspec_interp::WalkKind::Simulate);
+        let gen_wp = mk_wp(warpspec_interp::WalkKind::Generate);
+        assert!(mode_meta.run_constants_match(&sim_opts, Some(&sim_wp)));
+        assert!(!mode_meta.run_constants_match(&sim_opts, Some(&gen_wp)));
+        assert!(!mode_meta.run_constants_match(&Options::default(), None));
+
+        let seed_meta = meta(vec![(
+            RunConstant::ConfigField(ConfigField::Seed),
+            RunConstantOutcome::Value(RunConstantValue::Str("42".into())),
+        )]);
+        let s42 = Options {
+            seed: Some(42),
+            ..Options::default()
+        };
+        let s99 = Options {
+            seed: Some(99),
+            ..Options::default()
+        };
+        assert!(seed_meta.run_constants_match(&s42, None));
+        assert!(!seed_meta.run_constants_match(&s99, None));
     }
 }

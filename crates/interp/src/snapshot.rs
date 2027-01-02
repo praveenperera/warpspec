@@ -719,8 +719,11 @@ impl StartupSnapshot {
                 seed: prog.seed,
                 check_deadlock: prog.check_deadlock,
                 max_set_size: prog.max_set_size,
-                walk: m.search.walk.get().map(|w| {
-                    warpspec_sema::startup::WalkOptions {
+                walk: m
+                    .search
+                    .walk
+                    .get()
+                    .map(|w| warpspec_sema::startup::WalkOptions {
                         kind: match w.kind {
                             crate::WalkKind::Simulate => warpspec_sema::startup::WalkKind::Simulate,
                             crate::WalkKind::Generate => warpspec_sema::startup::WalkKind::Generate,
@@ -728,8 +731,7 @@ impl StartupSnapshot {
                         traces: w.traces,
                         depth: w.depth,
                         seed: prog.simulation_seed,
-                    }
-                }),
+                    }),
             },
             output,
             inputs: m.authority.captured_inputs(),

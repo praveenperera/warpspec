@@ -222,7 +222,10 @@ impl<'a> RunConstants<'a> {
                     None => Err(unmodeled()),
                 },
                 "traces" => match walk {
-                    Some(w) => Ok((ConfigField::Traces, RunConstantValue::Int(i64::from(w.traces as i32)))),
+                    Some(w) => Ok((
+                        ConfigField::Traces,
+                        RunConstantValue::Int(i64::from(w.traces as i32)),
+                    )),
                     None => Err(unmodeled()),
                 },
                 "deadlock" => Ok((
@@ -282,7 +285,10 @@ impl<'a> RunConstants<'a> {
                 self.resolve_config_field(field.as_str()).map(|(_, v)| v)
             }
             RunConstant::ConfigDomain => Ok(RunConstantValue::StrSet(
-                self.config_domain().iter().map(|&s| s.to_string()).collect(),
+                self.config_domain()
+                    .iter()
+                    .map(|&s| s.to_string())
+                    .collect(),
             )),
         }
     }
@@ -587,7 +593,15 @@ pub fn scan_run_constants<'a>(
     let mut visited: HashSet<(OpId, Vec<Option<String>>)> = HashSet::new();
     let mut env = StringEnv::new();
     for root in roots {
-        walk_scan(root, names, ops, &is_kept, &mut env, &mut visited, &mut scan);
+        walk_scan(
+            root,
+            names,
+            ops,
+            &is_kept,
+            &mut env,
+            &mut visited,
+            &mut scan,
+        );
     }
     scan
 }
@@ -607,10 +621,12 @@ fn walk_scan(
                 walk_scan(a, names, ops, is_kept, env, visited, scan);
             }
             match args.as_slice() {
-                [Expr {
-                    kind: ExprKind::Lit(Literal::Int(_)),
-                    ..
-                }] => {}
+                [
+                    Expr {
+                        kind: ExprKind::Lit(Literal::Int(_)),
+                        ..
+                    },
+                ] => {}
                 [arg] => {
                     if let Some(key) = static_string_expr(arg, names, ops, env, MAX_STATIC_DEPTH) {
                         match classify_tlc_get_key(&key) {
@@ -788,7 +804,10 @@ mod tests {
             classify_tlc_get_key("-Dcustom.flag"),
             Some(RunConstantKey::JvmProperty)
         );
-        assert_eq!(classify_tlc_get_key("-D"), Some(RunConstantKey::JvmProperty));
+        assert_eq!(
+            classify_tlc_get_key("-D"),
+            Some(RunConstantKey::JvmProperty)
+        );
 
         for dynamic in [
             "level",
@@ -959,5 +978,169 @@ mod tests {
             rc_gen.resolve_config_field("seed"),
             Err(RunConstantError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn resolve_outcome_distinguishes_values_eval_errors_and_unsupported() {
+        let jvm = JvmProperties::default();
+        let cfg = bfs_options();
+        let rc = RunConstants::new(&jvm, &cfg);
+
+        assert_eq!(
+            rc.resolve_outcome(&RunConstant::ConfigField(ConfigField::Mode)),
+            Ok(RunConstantOutcome::Value(RunConstantValue::Str(
+                "bfs".into()
+            )))
+        );
+        assert!(matches!(
+            rc.resolve_outcome(&RunConstant::ConfigField(ConfigField::Sched)),
+            Ok(RunConstantOutcome::EvalError(_))
+        ));
+        assert!(
+            rc.resolve_outcome(&RunConstant::ConfigField(ConfigField::Install))
+                .is_err()
+        );
+        assert!(matches!(
+            rc.resolve_outcome(&RunConstant::JvmProperty("-D".into())),
+            Ok(RunConstantOutcome::EvalError(_))
+        ));
+        assert_eq!(
+            rc.resolve_outcome(&RunConstant::ConfigDomain),
+            Ok(RunConstantOutcome::Value(RunConstantValue::StrSet(
+                BFS_CONFIG_DOMAIN.iter().map(|s| (*s).into()).collect()
+            )))
+        );
+    }
+
+    #[test]
+    fn scan_and_runtime_observation_track_concat_operator_args_and_dynamic_keys() {
+        use crate::evaluation::Startup;
+        use crate::hir::{Expr, ExprKind, Literal, LocalSlot, NameTable, OpDef, OpId, Reference};
+        use crate::order::Interner;
+
+        let interner = Interner::default();
+        let table = NameTable::default();
+        let n_con = table.name(&interner, "con");
+        let n_fig = table.name(&interner, "fig");
+        let n_d = table.name(&interner, "-D");
+        let n_foo = table.name(&interner, "my.foo");
+        let n_level = table.name(&interner, "level");
+        let names = table.recorded();
+
+        let make_concat_config = || {
+            Expr::new(ExprKind::Builtin(
+                BuiltinId::Concat,
+                vec![
+                    Expr::new(ExprKind::Lit(Literal::Str(n_con))),
+                    Expr::new(ExprKind::Lit(Literal::Str(n_fig))),
+                ],
+            ))
+        };
+        let make_concat_jvm = || {
+            Expr::new(ExprKind::Builtin(
+                BuiltinId::Concat,
+                vec![
+                    Expr::new(ExprKind::Lit(Literal::Str(n_d))),
+                    Expr::new(ExprKind::Lit(Literal::Str(n_foo))),
+                ],
+            ))
+        };
+        let tlc_get_concat_config = Expr::new(ExprKind::Builtin(
+            BuiltinId::TlcGet,
+            vec![make_concat_config()],
+        ));
+        let tlc_get_concat_jvm = Expr::new(ExprKind::Builtin(
+            BuiltinId::TlcGet,
+            vec![make_concat_jvm()],
+        ));
+        let tlc_get_level = Expr::new(ExprKind::Builtin(
+            BuiltinId::TlcGet,
+            vec![Expr::new(ExprKind::Lit(Literal::Str(n_level)))],
+        ));
+        let tlc_get_var = Expr::new(ExprKind::Builtin(
+            BuiltinId::TlcGet,
+            vec![Expr::new(ExprKind::Var(crate::hir::VarId::from_index(0)))],
+        ));
+
+        // ReadKey(k) == TLCGet(k)
+        let read_key_op = OpDef {
+            name: "ReadKey".into(),
+            literal_body: false,
+            written_operands: None,
+            params: vec![0],
+            body: Expr::new(ExprKind::Builtin(
+                BuiltinId::TlcGet,
+                vec![Expr::with_reference(
+                    ExprKind::Local(LocalSlot { depth: 0, idx: 0 }),
+                    Reference::direct(),
+                )],
+            )),
+            constant: false,
+            startup: Startup::PerUse,
+            startup_reads_state: false,
+            least_level: 0,
+            read_once: Vec::new(),
+            uses_cfg_replace: false,
+            recursive: false,
+            library: false,
+            rec_fn: false,
+            rec_dom_owner: None,
+        };
+        let ops = vec![read_key_op];
+
+        assert!(expr_is_static_run_constant_tlc_get(
+            &tlc_get_concat_config,
+            &names,
+            &ops
+        ));
+        assert!(expr_is_static_run_constant_tlc_get(
+            &tlc_get_concat_jvm,
+            &names,
+            &ops
+        ));
+        assert!(!expr_is_static_run_constant_tlc_get(
+            &tlc_get_level,
+            &names,
+            &ops
+        ));
+        assert!(!expr_is_static_run_constant_tlc_get(
+            &tlc_get_var,
+            &names,
+            &ops
+        ));
+
+        // Passing constant strings into ReadKey(k) is recognized as non-runtime and scanned accurately
+        let call_config = Expr::with_reference(
+            ExprKind::Call(OpId::from_index(0), vec![make_concat_config()]),
+            Reference::direct(),
+        );
+        let call_jvm = Expr::with_reference(
+            ExprKind::Call(OpId::from_index(0), vec![make_concat_jvm()]),
+            Reference::direct(),
+        );
+        assert!(!roots_observe_runtime(
+            &names,
+            &ops,
+            [&call_config, &call_jvm]
+        ));
+        assert!(roots_observe_runtime(&names, &ops, [&tlc_get_level]));
+        assert!(roots_observe_runtime(&names, &ops, [&tlc_get_var]));
+
+        let scan_cfg = scan_run_constants(&names, &ops, [&call_config], |_| false);
+        assert!(scan_cfg.reads_config);
+        assert!(!scan_cfg.reads_all_jvm);
+        assert!(scan_cfg.jvm_keys.is_empty());
+
+        let scan_jvm = scan_run_constants(&names, &ops, [&call_jvm], |_| false);
+        assert!(!scan_jvm.reads_config);
+        assert!(!scan_jvm.reads_all_jvm);
+        assert_eq!(
+            scan_jvm.jvm_keys.into_iter().collect::<Vec<_>>(),
+            vec!["-Dmy.foo".to_string()]
+        );
+
+        let scan_dyn = scan_run_constants(&names, &ops, [&tlc_get_var], |_| false);
+        assert!(scan_dyn.reads_config);
+        assert!(scan_dyn.reads_all_jvm);
     }
 }

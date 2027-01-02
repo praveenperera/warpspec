@@ -28,8 +28,8 @@ pub fn feed_compiler_input(
     let CompilerView {
         jvm,
         identity,
-        program: _,
-        plan: _,
+        program,
+        plan: check_plan,
         names,
         made_models,
         startup,
@@ -44,15 +44,84 @@ pub fn feed_compiler_input(
         request,
     } = &**input;
 
+    let scan = scan_input_run_constants(
+        program,
+        check_plan,
+        startup,
+        checks,
+        actions,
+        let_groups,
+        temporal.as_ref(),
+    );
+
     let mut key = InputEncoder { sink, let_groups };
     key.bytes(identity.name.as_bytes());
     key.tag(u8::from(jvm.cdot_disabled().is_some()));
+    key.run_constants(jvm, config, &scan);
     key.startup(startup, names, made_models);
-    key.options(config, *request, plan);
+    key.options(config, scan.reads_config, *request, plan);
     key.checks(checks);
     key.list(actions, InputEncoder::action);
     key.symmetry(symmetry, *under_symmetry);
     key.temporal(temporal.as_ref());
+}
+
+fn scan_input_run_constants<'a>(
+    program: &'a warpspec_sema::plan::ResolvedProgram,
+    check_plan: &'a warpspec_sema::plan::CheckPlan,
+    startup: &CanonStartup,
+    checks: &ActiveChecks<'a>,
+    actions: &[StartupAction<'a>],
+    let_groups: &HashMap<ExprId, &'a hir::LetGroup>,
+    temporal: Option<&TemporalPlan<'a>>,
+) -> warpspec_sema::run_constants::RunConstantScan {
+    let mut roots: Vec<&'a hir::Expr> = Vec::new();
+    roots.extend(check_plan.init.as_ref());
+    roots.extend(check_plan.view.as_ref());
+    roots.extend(actions.iter().map(|a| a.expr));
+    for list in [
+        &checks.invariants,
+        &checks.init,
+        &checks.action,
+        &checks.temporal,
+    ] {
+        roots.extend(list.iter().map(|c| c.expr));
+    }
+    roots.extend(checks.constraints.iter().map(|c| c.expr));
+    roots.extend(checks.action_constraints.iter().map(|c| c.expr));
+    if let Some(t) = temporal {
+        let mut push_atom = |a: &TemporalAtom<'a>| match a.test {
+            TemporalTest::Pred(e) | TemporalTest::Bare(e) => roots.push(e),
+            TemporalTest::Enabled { act, sub }
+            | TemporalTest::Angle { act, sub, .. }
+            | TemporalTest::Square { act, sub }
+            | TemporalTest::Implied { act, sub } => {
+                roots.push(act);
+                roots.push(sub);
+            }
+        };
+        for a in t.state.iter().chain(&t.step) {
+            push_atom(a);
+        }
+        if let Some(r) = &t.replay {
+            for a in r.state.iter().chain(&r.step) {
+                push_atom(a);
+            }
+        }
+    }
+    for group in let_groups.values() {
+        roots.extend(group.defs.iter().map(|d| &d.body));
+    }
+    let kept = |id: hir::OpId| {
+        program.ops[id].params.is_empty()
+            && matches!(startup.memos.get(id.index()), Some(Some(Ok(_))))
+    };
+    warpspec_sema::run_constants::scan_run_constants(
+        &program.names,
+        program.ops.as_slice(),
+        roots,
+        kept,
+    )
 }
 
 struct InputEncoder<'a, F> {
@@ -117,8 +186,48 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
         }
     }
 
-    fn options(&mut self, config: &CheckerOptions, request: CompileRequest, plan: CompilePlan) {
-        self.bytes(format!("{:?}", cache_config(config)).as_bytes());
+    fn run_constants(
+        &mut self,
+        jvm: &warpspec_sema::JvmProperties,
+        config: &CheckerOptions,
+        scan: &warpspec_sema::run_constants::RunConstantScan,
+    ) {
+        if scan.reads_all_jvm {
+            self.tag(1);
+            self.bytes(format!("{:?}", jvm.profile()).as_bytes());
+            let entries: Vec<_> = jvm.iter().collect();
+            self.num(entries.len() as u64);
+            for (k, v) in entries {
+                self.bytes(k.as_bytes());
+                self.bytes(v.as_bytes());
+            }
+        } else {
+            self.tag(0);
+            let rc = warpspec_sema::run_constants::RunConstants::new(jvm, config);
+            self.num(scan.jvm_keys.len() as u64);
+            for k in &scan.jvm_keys {
+                self.bytes(k.as_bytes());
+                let outcome = rc.resolve_outcome(
+                    &warpspec_sema::run_constants::RunConstant::JvmProperty(k.clone()),
+                );
+                self.bytes(format!("{outcome:?}").as_bytes());
+            }
+        }
+    }
+
+    fn options(
+        &mut self,
+        config: &CheckerOptions,
+        reads_config: bool,
+        request: CompileRequest,
+        plan: CompilePlan,
+    ) {
+        self.tag(u8::from(reads_config));
+        if reads_config {
+            self.bytes(format!("{config:?}").as_bytes());
+        } else {
+            self.bytes(format!("{:?}", cache_config(config)).as_bytes());
+        }
         self.bytes(format!("{request:?}").as_bytes());
         self.bytes(format!("{:?}", plan.cache_projection()).as_bytes());
     }
@@ -675,12 +784,14 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 }
 
-/// Only the scheduler's worker count can vary between runs of the same code.
-/// Expansion policy stays part of the key. Any worker count the model observed
-/// is already in the startup values and registers serialized separately
+/// When the search does not read `TLCGet("config")`, only the scheduler's worker count and
+/// random-walk parameters can vary between runs of the same code. Expansion policy stays part of
+/// the key. Any worker count the model observed at startup is already in the startup values and
+/// registers serialized separately.
 fn cache_config(config: &CheckerOptions) -> CheckerOptions {
     CheckerOptions {
         workers: 1,
+        walk: None,
         ..config.clone()
     }
 }

@@ -118,6 +118,7 @@ impl Candidate {
                 liveness: request.liveness,
                 walk_actions,
                 init_generated,
+                run_constants: model.run_constants(),
             },
         })
     }

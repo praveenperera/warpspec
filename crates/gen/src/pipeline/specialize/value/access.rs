@@ -393,9 +393,7 @@ impl<'a> Spec<'a> {
                         Some(field) => self.resolve_config_field_run_constant(&field, id),
                         None => self.fail(
                             FaultCause::EvalError,
-                            format!(
-                                "Attempted to apply TLCGet(\"config\") to non-field key {fv}"
-                            ),
+                            format!("Attempted to apply TLCGet(\"config\") to non-field key {fv}"),
                             id,
                         ),
                     },

@@ -494,6 +494,17 @@ impl ExecModel {
             Self::Cached(c) => c.install_arena(bytes),
         }
     }
+
+    fn run_constants(&self) -> Vec<crate::cache::StoredRunConstant> {
+        match self {
+            Self::Compiled(p) => p
+                .run_constants()
+                .iter()
+                .map(crate::cache::StoredRunConstant::from_entry)
+                .collect(),
+            Self::Cached(c) => c.run_constants.clone(),
+        }
+    }
 }
 
 /// Where a check's compiled model came from, with what only that origin has. A cached model

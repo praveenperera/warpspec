@@ -17,6 +17,10 @@ pub use super::schema::{
     Bounds, LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, Sort, StateSchema, VarRepr,
     Width,
 };
+pub use warpspec_sema::run_constants::{
+    ConfigField, RunConstant, RunConstantOutcome, RunConstantValue, RunConstants,
+};
 pub use warpspec_sema::startup::{
-    CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform, StartupIdentity,
+    CheckerOptions, CompileRequest, CompileTarget, EffectGrant, ExpansionPolicy, ModelPurpose,
+    ProbePlatform, StartupIdentity, StateAdmission, WalkKind as ConfigWalkKind, WalkOptions,
 };

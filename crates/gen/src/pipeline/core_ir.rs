@@ -812,8 +812,10 @@ pub struct CoreProgram {
     /// The sort of each temporary, by id
     pub temps: Vec<Sort>,
     /// Run constants folded into this compiled program, with their resolved outcome
-    pub run_constants:
-        BTreeMap<warpspec_sema::run_constants::RunConstant, warpspec_sema::run_constants::RunConstantOutcome>,
+    pub run_constants: BTreeMap<
+        warpspec_sema::run_constants::RunConstant,
+        warpspec_sema::run_constants::RunConstantOutcome,
+    >,
 }
 
 impl CoreProgram {
@@ -1310,8 +1312,10 @@ pub struct CoreParts {
     pub invariants: Vec<Invariant>,
     pub view: Option<Block>,
     pub live: Option<LiveProgram>,
-    pub run_constants:
-        BTreeMap<warpspec_sema::run_constants::RunConstant, warpspec_sema::run_constants::RunConstantOutcome>,
+    pub run_constants: BTreeMap<
+        warpspec_sema::run_constants::RunConstant,
+        warpspec_sema::run_constants::RunConstantOutcome,
+    >,
 }
 
 /// Calls `f` on each operand of `expr`, in order

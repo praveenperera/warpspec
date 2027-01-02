@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::GenerationLimit,
+    types::{
+        ConfigField, GenerationLimit, RunConstant, RunConstantOutcome, RunConstantValue,
+        RunConstants,
+    },
 };
 use warpspec_lir::{
     cpu::lower_cpu_module,
@@ -33,6 +36,122 @@ enum StoredStrings {
     Some,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredConfigField {
+    Mode,
+    Deadlock,
+    Worker,
+    Seed,
+    Fingerprint,
+    Depth,
+    Traces,
+    Sched,
+    Aril,
+    Install,
+}
+
+impl From<ConfigField> for StoredConfigField {
+    fn from(f: ConfigField) -> Self {
+        match f {
+            ConfigField::Mode => Self::Mode,
+            ConfigField::Deadlock => Self::Deadlock,
+            ConfigField::Worker => Self::Worker,
+            ConfigField::Seed => Self::Seed,
+            ConfigField::Fingerprint => Self::Fingerprint,
+            ConfigField::Depth => Self::Depth,
+            ConfigField::Traces => Self::Traces,
+            ConfigField::Sched => Self::Sched,
+            ConfigField::Aril => Self::Aril,
+            ConfigField::Install => Self::Install,
+        }
+    }
+}
+
+impl From<StoredConfigField> for ConfigField {
+    fn from(f: StoredConfigField) -> Self {
+        match f {
+            StoredConfigField::Mode => Self::Mode,
+            StoredConfigField::Deadlock => Self::Deadlock,
+            StoredConfigField::Worker => Self::Worker,
+            StoredConfigField::Seed => Self::Seed,
+            StoredConfigField::Fingerprint => Self::Fingerprint,
+            StoredConfigField::Depth => Self::Depth,
+            StoredConfigField::Traces => Self::Traces,
+            StoredConfigField::Sched => Self::Sched,
+            StoredConfigField::Aril => Self::Aril,
+            StoredConfigField::Install => Self::Install,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredRunConstantKey {
+    JvmProperty(String),
+    ConfigField(StoredConfigField),
+    ConfigDomain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredRunConstantValue {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    StrSet(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredRunConstantOutcome {
+    Value(StoredRunConstantValue),
+    EvalError(String),
+}
+
+/// Persisted record of one run constant folded into a compiled model, so warm-startup reuse
+/// verifies every folded value against the current run's options.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredRunConstant {
+    key: StoredRunConstantKey,
+    outcome: StoredRunConstantOutcome,
+}
+
+impl StoredRunConstant {
+    pub(crate) fn from_entry((key, outcome): &(RunConstant, RunConstantOutcome)) -> Self {
+        let key = match key {
+            RunConstant::JvmProperty(k) => StoredRunConstantKey::JvmProperty(k.clone()),
+            RunConstant::ConfigField(f) => StoredRunConstantKey::ConfigField((*f).into()),
+            RunConstant::ConfigDomain => StoredRunConstantKey::ConfigDomain,
+        };
+        let outcome = match outcome {
+            RunConstantOutcome::Value(v) => StoredRunConstantOutcome::Value(match v {
+                RunConstantValue::Bool(b) => StoredRunConstantValue::Bool(*b),
+                RunConstantValue::Int(i) => StoredRunConstantValue::Int(*i),
+                RunConstantValue::Str(s) => StoredRunConstantValue::Str(s.clone()),
+                RunConstantValue::StrSet(xs) => StoredRunConstantValue::StrSet(xs.clone()),
+            }),
+            RunConstantOutcome::EvalError(msg) => StoredRunConstantOutcome::EvalError(msg.clone()),
+        };
+        Self { key, outcome }
+    }
+
+    pub(crate) fn matches(&self, rc: &RunConstants<'_>) -> bool {
+        let key = match &self.key {
+            StoredRunConstantKey::JvmProperty(k) => RunConstant::JvmProperty(k.clone()),
+            StoredRunConstantKey::ConfigField(f) => RunConstant::ConfigField((*f).clone().into()),
+            StoredRunConstantKey::ConfigDomain => RunConstant::ConfigDomain,
+        };
+        let expected = match &self.outcome {
+            StoredRunConstantOutcome::Value(v) => RunConstantOutcome::Value(match v {
+                StoredRunConstantValue::Bool(b) => RunConstantValue::Bool(*b),
+                StoredRunConstantValue::Int(i) => RunConstantValue::Int(*i),
+                StoredRunConstantValue::Str(s) => RunConstantValue::Str(s.clone()),
+                StoredRunConstantValue::StrSet(xs) => RunConstantValue::StrSet(xs.clone()),
+            }),
+            StoredRunConstantOutcome::EvalError(msg) => RunConstantOutcome::EvalError(msg.clone()),
+        };
+        rc.resolve_outcome(&key)
+            .is_ok_and(|actual| actual == expected)
+    }
+}
+
 /// The exact model metadata, arena seeds and claim binding of one code image, bound to that
 /// image by its SHA-256
 #[derive(Serialize, Deserialize)]
@@ -48,6 +167,7 @@ pub(super) struct JitMeta {
     pub(super) unkeyed_init: Vec<UnkeyedInit>,
     pub(super) checks_liveness: bool,
     pub(super) slot_famw: Option<u64>,
+    pub(super) run_constants: Vec<StoredRunConstant>,
     temps: usize,
 }
 
@@ -71,6 +191,11 @@ impl JitMeta {
             unkeyed_init: m.meta.unkeyed_init.clone(),
             checks_liveness: package.checks_liveness(),
             slot_famw: m.shape().map(|s| s.famw),
+            run_constants: package
+                .run_constants()
+                .iter()
+                .map(StoredRunConstant::from_entry)
+                .collect(),
             temps: package.temps(),
         })
     }

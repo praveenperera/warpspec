@@ -8,7 +8,7 @@ use super::{
     key::{self, Key},
     lease::{Published, SharedLayout},
     lookup::{WarmLookup, load_warm_jit},
-    meta::cached_request,
+    meta::{StoredRunConstant, cached_request},
     model::WarmJit,
     policy, resolve,
 };
@@ -45,6 +45,7 @@ pub(crate) struct WarmStartupMeta {
     pub(crate) liveness: bool,
     pub(crate) walk_actions: Option<u32>,
     pub(crate) init_generated: u64,
+    pub(crate) run_constants: Vec<StoredRunConstant>,
 }
 
 /// A validated pre-startup warm entry together with its loaded JIT image and metadata
@@ -81,6 +82,53 @@ impl WarmStartupMeta {
             std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         };
         self.modules.iter().all(same_text) && self.absent_shadows.iter().all(is_absent)
+    }
+
+    /// Whether every run constant folded into the cached model still resolves to the same outcome
+    /// under `options` and `walk_plan`.
+    pub(crate) fn run_constants_match(
+        &self,
+        options: &Options,
+        walk_plan: Option<&warpspec_interp::WalkPlan>,
+    ) -> bool {
+        if self.run_constants.is_empty() {
+            return true;
+        }
+        use warpspec_gen::pipeline::types::{
+            CheckerOptions, ConfigWalkKind, ExpansionPolicy, RunConstants, StateAdmission,
+            WalkOptions,
+        };
+        let walk = walk_plan.map(|wp| WalkOptions {
+            kind: match wp.kind {
+                warpspec_interp::WalkKind::Simulate => ConfigWalkKind::Simulate,
+                warpspec_interp::WalkKind::Generate => ConfigWalkKind::Generate,
+            },
+            traces: wp.configured_traces,
+            depth: wp.options.depth,
+            seed: options.seed,
+        });
+        let config = CheckerOptions {
+            admission: if walk_plan.is_some() || options.simulate_mode {
+                StateAdmission::RandomWalk
+            } else {
+                StateAdmission::Fingerprint
+            },
+            expansion: if options.continue_search {
+                ExpansionPolicy::Continue
+            } else {
+                ExpansionPolicy::StopOnViolation
+            },
+            integers: options.integers,
+            after_assigned: options.after_assigned,
+            workers: options.tlc_workers(),
+            fp: options.fp,
+            seed: options.seed,
+            check_deadlock: self.deadlock && !options.no_deadlock,
+            max_set_size: options.max_set_size,
+            walk,
+        };
+        let rc = RunConstants::new(&options.jvm, &config);
+        self.run_constants.iter().all(|entry| entry.matches(&rc))
     }
 }
 

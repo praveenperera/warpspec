@@ -52,6 +52,7 @@ mod runner;
 mod startup;
 
 pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
+pub(crate) use meta::StoredRunConstant;
 pub(crate) use model::{CachedModel, WarmJit};
 pub(crate) use policy::{DEFAULT_LIMIT, Limits};
 pub(crate) use runner::RunnerDir;

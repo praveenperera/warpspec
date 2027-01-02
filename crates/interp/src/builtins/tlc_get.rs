@@ -140,7 +140,9 @@ impl<'p> Machine<'p> {
                 .map(Value::Int)
         };
         match key {
-            Value::Str(s) if classify_tlc_get_key(s.as_str()) == Some(RunConstantKey::JvmProperty) => {
+            Value::Str(s)
+                if classify_tlc_get_key(s.as_str()) == Some(RunConstantKey::JvmProperty) =>
+            {
                 let cfg = self.checker_options();
                 self.value_from_run_constant(
                     RunConstants::new(&self.prog.jvm, &cfg).resolve_jvm_property(s.as_str()),

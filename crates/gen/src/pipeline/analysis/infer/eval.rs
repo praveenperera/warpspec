@@ -766,7 +766,8 @@ impl<'a> Infer<'a, '_> {
                     &self.input.jvm,
                     self.input.config,
                 );
-                let items: Vec<String> = rc.config_domain().iter().map(|s| (*s).to_owned()).collect();
+                let items: Vec<String> =
+                    rc.config_domain().iter().map(|s| (*s).to_owned()).collect();
                 return self.run_constant_shape(
                     warpspec_sema::run_constants::RunConstantValue::StrSet(items),
                 );
@@ -817,10 +818,8 @@ impl<'a> Infer<'a, '_> {
     }
 
     fn resolve_config_field_shape(&mut self, field: &str) -> ShapeId {
-        let rc = warpspec_sema::run_constants::RunConstants::new(
-            &self.input.jvm,
-            self.input.config,
-        );
+        let rc =
+            warpspec_sema::run_constants::RunConstants::new(&self.input.jvm, self.input.config);
         match rc.resolve_config_field(field) {
             Ok((_, val)) => self.run_constant_shape(val),
             Err(warpspec_sema::run_constants::RunConstantError::Eval(_)) => Shapes::BOTTOM,

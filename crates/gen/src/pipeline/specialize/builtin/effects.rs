@@ -237,9 +237,7 @@ impl<'a> Spec<'a> {
                     }
                     _ => return Ok(None),
                 },
-                ExprKind::Call(op, args)
-                    if !crate::pipeline::analysis::kept(self.input, *op) =>
-                {
+                ExprKind::Call(op, args) if !crate::pipeline::analysis::kept(self.input, *op) => {
                     let def = &self.input.program.ops[*op];
                     if def.recursive
                         || def.params.len() != args.len()
@@ -251,11 +249,8 @@ impl<'a> Spec<'a> {
                     {
                         return Ok(None);
                     }
-                    let (body, next_env) = self.call_frame(
-                        &super::super::env::Callable::Global(*op),
-                        args,
-                        &cur,
-                    )?;
+                    let (body, next_env) =
+                        self.call_frame(&super::super::env::Callable::Global(*op), args, &cur)?;
                     e = body;
                     cur = next_env;
                 }
@@ -312,10 +307,8 @@ impl<'a> Spec<'a> {
         constant: warpspec_sema::run_constants::RunConstant,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let rc = warpspec_sema::run_constants::RunConstants::new(
-            &self.input.jvm,
-            self.input.config,
-        );
+        let rc =
+            warpspec_sema::run_constants::RunConstants::new(&self.input.jvm, self.input.config);
         match rc.resolve_outcome(&constant) {
             Ok(outcome) => self.run_constant_val(constant, outcome, id),
             Err(why) => Err(Halt::Decline(Decline::path(
@@ -336,10 +329,8 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
-        let rc = warpspec_sema::run_constants::RunConstants::new(
-            &self.input.jvm,
-            self.input.config,
-        );
+        let rc =
+            warpspec_sema::run_constants::RunConstants::new(&self.input.jvm, self.input.config);
         match rc.resolve_config_field(field) {
             Ok((cf, v)) => self.run_constant_val(
                 warpspec_sema::run_constants::RunConstant::ConfigField(cf),

@@ -1,6 +1,9 @@
 //! A model rebuilt from a cached code image and its metadata, ready to check
 
-use super::{lookup::CodeUse, meta::JitMeta};
+use super::{
+    lookup::CodeUse,
+    meta::{JitMeta, StoredRunConstant},
+};
 use std::sync::Arc;
 use warpspec_abi::wire::claim::{ArtifactId, ExitClaim, UnkeyedInit};
 use warpspec_cranelift::wscode::Artifact;
@@ -29,6 +32,7 @@ pub(crate) struct CachedModel {
     pub(crate) unkeyed_init: Vec<UnkeyedInit>,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
+    pub(crate) run_constants: Vec<StoredRunConstant>,
     slot_famw: Option<u64>,
     arena: Option<Arc<warpspec_intern::gm::Model>>,
 }
@@ -74,6 +78,7 @@ impl CachedModel {
             unkeyed_init: meta.unkeyed_init,
             checks_liveness: meta.checks_liveness,
             module_digest: meta.module_digest,
+            run_constants: meta.run_constants,
             slot_famw: meta.slot_famw,
             arena: None,
         })

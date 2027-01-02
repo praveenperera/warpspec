@@ -78,6 +78,9 @@ pub(super) fn try_run(
         return WarmRun::Fallthrough(Box::new(output));
     };
     let LoadedWarmStartup { warm, jit } = loaded;
+    if !warm.run_constants_match(&r.options, walk_plan) {
+        return WarmRun::Fallthrough(Box::new(output));
+    }
     if jit.model.meta.runtime.is_some() || jit.model.meta.dropped_checks {
         return WarmRun::Fallthrough(Box::new(output));
     }
