@@ -195,7 +195,7 @@ impl<'a> Spec<'a> {
 
     /// `\div` (floor division, an error on 0) or `%` (the floor remainder, an error unless the
     /// divisor is positive)
-    pub(super) fn divide(
+    pub(in crate::pipeline::specialize) fn divide(
         &mut self,
         div: Division,
         x: CoreVal,

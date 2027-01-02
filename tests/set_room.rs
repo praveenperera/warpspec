@@ -62,7 +62,7 @@ fn a_receiver_that_is_only_bounded_answers_past_its_bound() {
     counted("UnionChain", 17, 11..=15);
     counted("TwoClauses", 17, 11..=15);
     counted("OtherClause", 16, 11..=15);
-    counted("MinusRepeats", 16, 1..=0);
+    counted("MinusRepeats", 16, 19..=19);
     for name in ["UnionChain", "TwoClauses", "OtherClause", "MinusRepeats"] {
         for limit in 11..=18 {
             let spec = format!("tests/specs/room/{name}.tla");
@@ -132,5 +132,73 @@ fn a_set_taken_out_of_a_function_keeps_its_bound() {
             let trace = v["trace"].as_array().map_or(0, Vec::len);
             assert_eq!(trace, if code == 0 { 0 } else { 2 }, "{spec} {backend}");
         }
+    }
+}
+
+/// TLC lists a product or a record set as `\E` or `\A` starts to walk it, one value for each
+/// choice of its parts. The compiled walk holds one at a time, and counts as many
+#[test]
+fn a_product_a_bound_walks_is_counted_as_tlc_lists_it() {
+    for (name, code, totals) in [
+        ("WalkDefined", 0, (351, 651, 26)),
+        ("WalkRecord", 0, (351, 651, 26)),
+        ("WalkTuple", 0, (351, 651, 26)),
+        ("WalkBesideRange", 0, (700, 1_876, 26)),
+        ("WalkThree", 0, (2_882, 6_556, 21)),
+        ("WalkFiltered", 0, (4, 8, 4)),
+        ("WalkInvariant", 0, (18, 18, 18)),
+        ("WalkViolated", 12, (108, 187, 15)),
+        ("WalkFails", 75, (93, 158, 14)),
+    ] {
+        let spec = format!("tests/specs/room/{name}.tla");
+        for (backend, flags) in [
+            ("jit", &[][..]),
+            (AUTO_COLD, &[]),
+            ("auto", &["--compact", "65536"]),
+        ] {
+            let (got, v) = check(&spec, backend, flags);
+            assert_eq!(got, code, "{name} {backend} {flags:?}: {v}");
+            assert_eq!(counts(&v), totals, "{name} {backend} {flags:?}");
+            let trace = v["trace"].as_array().map_or(0, Vec::len) as u64;
+            let length = if code == 0 { 0 } else { totals.2 };
+            assert_eq!(trace, length, "{name} {backend} {flags:?}: {v}");
+        }
+    }
+    // the distinct states, states generated and depth TLC reports with its size error
+    for (name, limit, code, totals) in [
+        ("WalkDefined", 35, 75, (1, 1, 1)),
+        ("WalkDefined", 36, 75, (3, 3, 2)),
+        ("WalkDefined", 143, 75, (35, 55, 8)),
+        ("WalkRecord", 60, 75, (6, 7, 3)),
+        ("WalkBesideRange", 143, 75, (54, 112, 7)),
+        ("WalkInvariant", 35, 75, (1, 1, 1)),
+        ("WalkInvariant", 60, 76, (3, 3, 3)),
+        ("WalkThree", 143, 75, (1, 1, 1)),
+        ("WalkFiltered", 11, 75, (1, 1, 1)),
+        ("WalkFiltered", 35, 0, (4, 8, 4)),
+    ] {
+        let spec = format!("tests/specs/room/{name}.tla");
+        for backend in ["jit", "interp"] {
+            let what = format!("{name} {limit} {backend}");
+            let (got, v) = check(&spec, backend, &["--max-set-size", &limit.to_string()]);
+            assert_eq!(got, code, "{what}: {v}");
+            assert_eq!(counts(&v), totals, "{what}");
+            if code != 0 {
+                let message = v["error"]["message"].as_str().unwrap();
+                assert!(message.contains(TOO_MANY), "{what}: {message}");
+            }
+        }
+    }
+}
+
+/// Three templates of up to some hundreds of strands each, whose product has few members in
+/// every state reached and more than any register holds by their widths alone
+#[test]
+fn a_product_of_counters_that_stay_small_answers() {
+    let spec = "corpus/examples/specifications/glowingRaccoon/product.tla";
+    for (backend, flags) in [("jit", &[][..]), ("auto", &["--compact", "65536"])] {
+        let (code, v) = check(spec, backend, flags);
+        assert_eq!(code, 0, "{backend} {flags:?}: {v}");
+        assert_eq!(counts(&v), (305, 376, 23), "{backend} {flags:?}");
     }
 }

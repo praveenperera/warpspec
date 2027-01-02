@@ -5,6 +5,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Name, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
+use warpspec_value::integer::Division;
 
 use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::SetVal;
@@ -593,6 +594,43 @@ impl<'a> Spec<'a> {
             false => Listed::Once,
         };
         self.charge_listing(charge, listed, id)
+    }
+
+    /// Charges the listing TLC makes of a product or a record set as a bound starts to walk it:
+    /// TLC's error where the members it has pass `-maxSetSize`
+    pub(super) fn charge_walk(&mut self, parts: &[Factor<CoreVal>], id: Option<ExprId>) -> R<()> {
+        let sizes: Vec<_> = (parts.iter())
+            .map(|part| self.most(part.set()).map(u64::from))
+            .collect();
+        let charge = (parts.iter().zip(&sizes))
+            .try_fold(CardinalityCharge::EMPTY_PRODUCT, |charge, (part, size)| {
+                charge.product(part.charge((*size)?))
+            });
+        let canonical = parts.iter().all(|part| match part.walk {
+            SetWalk::Canonical => true,
+            SetWalk::Lazy(_) => false,
+        });
+        let limit = self.vector_limit();
+        if charge.is_some_and(|charge| charge.entries <= limit) || !canonical {
+            return self.charge_product(parts.iter().zip(sizes), id);
+        }
+        let Ok(max) = i32::try_from(limit) else {
+            return self.lists(None, id);
+        };
+        // dividing the limit by each count in turn is exact and cannot pass the integers
+        let (zero, one) = (self.tree.int(0), self.tree.int(1));
+        let (zero, one) = (CoreVal::Static(zero), CoreVal::Static(one));
+        let mut room = CoreVal::Static(self.tree.int(max));
+        let mut empty = self.bool(false);
+        for part in parts {
+            let count = self.set_count(part.set(), id)?;
+            let none = self.eq(count.clone(), zero.clone(), id)?;
+            let by = self.cond(none.clone(), |_| Ok(one.clone()), |_| Ok(count))?;
+            room = self.divide(Division::Quotient, room, by, id)?;
+            empty = self.short(false, empty, |_| Ok(none))?;
+        }
+        let fits = self.short(false, empty, |s| s.compare(CoreBinOp::Le, one, room, id))?;
+        self.check_set_size(fits, id)
     }
 
     /// How a set built by walking contexts that cost `charge` stays within `-maxSetSize`, where

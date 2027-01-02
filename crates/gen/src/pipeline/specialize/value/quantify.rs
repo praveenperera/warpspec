@@ -5,7 +5,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
-use super::super::sets::TupleWidth;
+use super::super::sets::{BoundWalk, TupleWidth};
 use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
@@ -43,7 +43,7 @@ impl<'a> Spec<'a> {
             return Ok(self.bool(forall));
         }
         let Some(statics) = statics else {
-            if let ([bind], [Domain::Set(base)]) = (binds, domains.as_slice())
+            if let ([bind], [BoundWalk::Each(Domain::Set(base))]) = (binds, domains.as_slice())
                 && let Some(v) = self.static_quantifier(forall, (base, bind, body), env, st, id)?
             {
                 return Ok(v);
@@ -68,7 +68,7 @@ impl<'a> Spec<'a> {
     /// quantifier over them is unrolled rather than a loop
     pub(in crate::pipeline::specialize) fn unrolled(
         &mut self,
-        domains: &[Domain],
+        domains: &[BoundWalk],
     ) -> Option<Vec<CanonValue>> {
         let sets = static_domains(domains)?;
         let contexts = (sets.iter())
@@ -99,13 +99,13 @@ impl<'a> Spec<'a> {
     fn quant_loop(
         &mut self,
         forall: bool,
-        (binds, domains): (&'a [Bind], Vec<Domain>),
+        (binds, domains): (&'a [Bind], Vec<BoundWalk>),
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let (plan, members) = self.plan(domains);
+        let (plan, members) = self.walk_plan(domains);
         let acc = self.b.fresh_temp(Sort::Bool);
         let body = self.looped(|s| {
             s.block(|s| {

@@ -11,7 +11,7 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
-use super::super::sets::{TupleWidth, member_frames, ranked_fields};
+use super::super::sets::{BoundWalk, Join, TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
@@ -24,6 +24,13 @@ use crate::pipeline::core_ir::{
     Sort,
 };
 use crate::pipeline::types::TrapReason;
+
+/// What the parts of a product or a record set come to
+pub(in crate::pipeline::specialize) enum Factored {
+    /// The whole set, where its parts are known at compile time or one never has a member
+    Listed(CoreVal),
+    Parts(Vec<Factor<CoreVal>>, Join),
+}
 
 impl<'a> Spec<'a> {
     pub(super) fn set_literal(
@@ -102,7 +109,7 @@ impl<'a> Spec<'a> {
         Ok(self.bind(CoreExpr::MakeSeq(vs), Sort::Tuple(ss)))
     }
 
-    pub(super) fn make_record(
+    pub(in crate::pipeline::specialize) fn make_record(
         &mut self,
         fs: Vec<(Name, CoreVal)>,
         id: Option<ExprId>,
@@ -695,6 +702,18 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
+        let factors = self.record_factors(fs, id, env, st)?;
+        self.built_product(factors, id)
+    }
+
+    /// The field sets of `[f1: S1, ...]` in the order TLC walks them
+    pub(in crate::pipeline::specialize) fn record_factors(
+        &mut self,
+        fs: &'a [(warpspec_sema::hir::Name, Expr)],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Factored> {
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
             let name = self.ranked_name(self.input.program.names.text(*n))?;
@@ -714,19 +733,25 @@ impl<'a> Spec<'a> {
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
             {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+                let empty = self.op(self.tree.set(Vec::new()), id)?;
+                return Ok(Factored::Listed(CoreVal::Static(empty)));
             }
             vals.push(self.factor(v, x, env, st));
         }
         if let Some(choices) = vals.iter().map(Factor::constant).collect() {
             return self
                 .build_static_product(keys, choices, "a set of records", id)
-                .map(CoreVal::Static);
+                .map(|set| Factored::Listed(CoreVal::Static(set)));
         }
-        self.dynamic_product(vals, id, move |s, members| {
-            let fields = names.iter().copied().zip(members).collect();
-            s.make_record(fields, id)
-        })
+        Ok(Factored::Parts(vals, Join::Record(names.into())))
+    }
+
+    /// The set a product or a record set is, for a use that needs more than a walk of it
+    fn built_product(&mut self, factors: Factored, id: Option<ExprId>) -> R<CoreVal> {
+        match factors {
+            Factored::Listed(set) => Ok(set),
+            Factored::Parts(parts, join) => self.dynamic_product(parts, &join, id),
+        }
     }
 
     /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order
@@ -737,6 +762,18 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
+        let factors = self.product_factors(xs, id, env, st)?;
+        self.built_product(factors, id)
+    }
+
+    /// The sets of `S1 \X ... \X Sn` in the order TLC walks them
+    pub(in crate::pipeline::specialize) fn product_factors(
+        &mut self,
+        xs: &'a [Expr],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Factored> {
         let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());
         for (i, x) in xs.iter().enumerate() {
@@ -753,16 +790,17 @@ impl<'a> Spec<'a> {
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
             {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+                let empty = self.op(self.tree.set(Vec::new()), id)?;
+                return Ok(Factored::Listed(CoreVal::Static(empty)));
             }
             vals.push(self.factor(v, x, env, st));
         }
         if let Some(choices) = vals.iter().map(Factor::constant).collect() {
             return self
                 .build_static_product(keys, choices, "a product of sets", id)
-                .map(CoreVal::Static);
+                .map(|set| Factored::Listed(CoreVal::Static(set)));
         }
-        self.dynamic_product(vals, id, move |s, members| s.make_seq(members, id))
+        Ok(Factored::Parts(vals, Join::Tuple))
     }
 
     /// Lists a static function, record or Cartesian product set over `keys` and `choices`
@@ -797,8 +835,8 @@ impl<'a> Spec<'a> {
     fn dynamic_product(
         &mut self,
         vals: Vec<Factor<CoreVal>>,
+        join: &Join,
         id: Option<ExprId>,
-        build: impl FnOnce(&mut Self, Vec<CoreVal>) -> R<CoreVal>,
     ) -> R<CoreVal> {
         let sizes: Vec<_> = vals
             .iter()
@@ -809,7 +847,7 @@ impl<'a> Spec<'a> {
         let (plan, members) = self.plan(domains.collect());
         let body = self.looped(|s| {
             s.block(|s| {
-                let v = build(s, members)?;
+                let v = s.join(members, join, id)?;
                 Ok(match s.needs_arena(&[&v]) {
                     true => s.whole(v, id),
                     false => v,
@@ -908,17 +946,18 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
         .collect()
 }
 
-/// The set `domain` is when its members are known at compile time
-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
-    match domain {
-        Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
-        Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,
+/// The set a bound ranges over when its members are known at compile time
+pub(super) fn static_domain(walk: &BoundWalk) -> Option<CanonValue> {
+    match walk {
+        BoundWalk::Each(Domain::Set(CoreVal::Static(set))) => Some(set.clone()),
+        BoundWalk::Each(Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. })
+        | BoundWalk::Joined(..) => None,
     }
 }
 
-/// The sets of `domains` when the members of every one are known at compile time
+/// The sets of the bounds `domains` when the members of every one are known at compile time
 pub(in crate::pipeline::specialize) fn static_domains(
-    domains: &[Domain],
+    domains: &[BoundWalk],
 ) -> Option<Vec<CanonValue>> {
     domains.iter().map(static_domain).collect()
 }

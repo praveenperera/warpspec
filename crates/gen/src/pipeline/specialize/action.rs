@@ -36,7 +36,7 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
-use super::sets::Stream;
+use super::sets::{BoundMember, BoundWalk, Stream};
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
@@ -193,7 +193,7 @@ impl<'a> Cont<'a> {
 type Unchanged<'a> = Rc<[Part<'a, Env<'a>>]>;
 
 enum ForallDomains {
-    Unordered(Vec<Domain>),
+    Unordered(Vec<BoundWalk>),
     IntervalTail { first: i32, last: i32 },
 }
 
@@ -1049,7 +1049,9 @@ impl<'a> Spec<'a> {
         } else {
             // Init runs over listed members alone
             let sets = self.bind_sets(binds, env, &st, id)?;
-            sets.into_iter().map(Domain::Set).collect()
+            sets.into_iter()
+                .map(|s| BoundWalk::Each(Domain::Set(s)))
+                .collect()
         };
         let statics = if st.mode.action() {
             self.unrolled(&domains)
@@ -1068,7 +1070,8 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
-            None if let ([bind], [Domain::Set(set)]) = (binds, domains.as_slice())
+            None if let ([bind], [BoundWalk::Each(Domain::Set(set))]) =
+                (binds, domains.as_slice())
                 && !bind.tuple
                 && let Some(members) = self.narrowed_members(set) =>
             {
@@ -1084,7 +1087,7 @@ impl<'a> Spec<'a> {
                 Ok(choose(alts))
             }
             None => {
-                let (plan, members) = self.plan(domains);
+                let (plan, members) = self.walk_plan(domains);
                 let body = self.looped(|s| {
                     s.region(|s| {
                         let benv = s.bind_members(binds, members, env, id)?;
@@ -1116,14 +1119,15 @@ impl<'a> Spec<'a> {
         } else {
             // Init runs over listed members alone
             (self.bind_sets(binds, env, &st, id)?.into_iter())
-                .map(Domain::Set)
+                .map(|s| BoundWalk::Each(Domain::Set(s)))
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
             if self.intermediate.is_some() {
                 return unsupported("a dynamic universal on an intermediate state");
             }
-            if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
+            if let ([bind], [BoundWalk::Each(Domain::Interval { lo, hi })]) =
+                (binds, domains.as_slice())
                 && !bind.tuple
                 && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
                 && first < last
@@ -1209,27 +1213,27 @@ impl<'a> Spec<'a> {
                 // is already walked, and first < last ensures first + 1 fits.
                 let lo = CoreVal::Static(self.tree.int(!last));
                 let hi = CoreVal::Static(self.tree.int(!(first + 1)));
-                (vec![Domain::Interval { lo, hi }], true)
+                (vec![BoundWalk::Each(Domain::Interval { lo, hi })], true)
             }
         };
         let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned(&st)));
-        let passes = |s: &mut Self, mut members: Vec<CoreVal>| {
-            if reversed {
+        let passes = |s: &mut Self, mut members: Vec<BoundMember>| {
+            if reversed && let [BoundMember::Whole(x)] = members.as_mut_slice() {
                 let minus_one = CoreVal::Static(s.tree.int(-1));
-                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, members[0].clone());
-                members[0] = s.bind(reverse, Sort::Int);
+                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, x.clone());
+                *x = s.bind(reverse, Sort::Int);
             }
             let benv = s.bind_members(binds, members, env, id)?;
             s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
         };
         // one path for each member at most is a test, which stops at the first that fails
         let single = self.trial(|s| {
-            let (_, members) = s.plan(domains.clone());
+            let (_, members) = s.walk_plan(domains.clone());
             s.looped(|s| passes(s, members)).map(|a| one_path(&a))
         })?;
         let ways = self.order_free(reversed && single, id, |s| {
-            let (plan, members) = s.plan(domains);
+            let (plan, members) = s.walk_plan(domains);
             if single {
                 let acc = s.b.fresh_temp(Sort::Bool);
                 let body = s.looped(|s| {

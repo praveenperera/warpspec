@@ -50,7 +50,7 @@ use crate::pipeline::core_ir::{
 };
 use crate::pipeline::types::DeclineReason;
 
-pub(super) use binds::TupleWidth;
+pub(super) use binds::{BoundMember, BoundWalk, Join, TupleWidth};
 pub(super) use stream::Stream;
 pub(super) use structure::ranked_fields;
 
