@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from ci_tests import (CLI, RELEASE_ONLY_SHARDED, ROOT, SAMPLED, XTASK, Claim, Target,
+from ci_tests import (CLI, PLATFORM_RUSTC, RELEASE_ONLY_SHARDED, ROOT, SAMPLED, XTASK, Claim, Target,
                       focused_plan, linux_matrix, pr_plan, unplanned_targets, workspace_at)
 
 DOC = ROOT / "docs/fast-feedback.md"
@@ -121,7 +121,7 @@ SKIPS = (
          "the change reaches the host crate, or what the action installs and checks",
          "the change cannot fail them", BATCH),
     Skip("`rustc` comparison",
-         lambda job: job.workflow == "soundness-audit.yml" and job.name.startswith("rustc-"),
+         lambda job: job.job == "platform-rustc" or job.workflow == "soundness-audit.yml" and job.name.startswith("rustc-"),
          "the `soundness-audit` label asks for it",
          "it builds one runner per spec and costs more than all other tests", AUDIT),
     Skip("Full soundness audit", lambda job: job.name.startswith("soundness_audit "),
@@ -179,6 +179,7 @@ def left_out() -> set[Job]:
     least = focused_plan(workspace_at(ROOT), Claim(frozenset(), frozenset()))
     audit = {Job("soundness-audit.yml", "shards", j["name"])
              for j in linux_matrix(soundness_only=True)}
+    audit |= {Job("soundness-audit.yml", "platform-rustc", f"{system}-rustc") for system in PLATFORM_RUSTC}
     return (ci_jobs(pr_plan(set(), full_batch=True)) - ci_jobs(least) | audit
             | {*ARCHIVES, *PROOFS, SENTINEL, GRADER, *FUZZ})
 

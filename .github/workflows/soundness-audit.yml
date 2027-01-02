@@ -176,8 +176,55 @@ jobs:
           path: ${{ runner.temp }}/result
           if-no-files-found: error
 
+  # The suites that made the rustc comparison on macOS and Windows before pull requests left it
+  # out (PLATFORM_RUSTC). Each job builds for itself. Its limit is twice the time expected from
+  # the last run that made the comparison there, rounded up to 10 minutes: 55 on macOS, 40 on
+  # Windows
+  platform-rustc:
+    name: ${{ matrix.part }}
+    needs: plan
+    if: inputs.shards == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: macos-rustc, os: macos-15, cache: macos, minutes: 110}
+          - {part: windows-rustc, os: windows-latest, cache: windows, minutes: 80}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.minutes }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache }}
+          save-if: false
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Run the tests
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+          PART: ${{ matrix.part }}
+        run: |
+          rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          python3 scripts/ci_tests.py run "$PART"
+
   inventory:
-    needs: [plan, build, shards]
+    needs: [plan, build, shards, platform-rustc]
     if: always() && needs.plan.result != 'skipped'
     runs-on: ubuntu-24.04
     outputs:
@@ -199,4 +246,7 @@ jobs:
         run: |
           python3 scripts/ci_tests.py audit-summary "$RUNNER_TEMP/results" "$SHA" "$SHARDS" |
             tee -a "$GITHUB_STEP_SUMMARY" | sed 's/^/summary=/' >> "$GITHUB_OUTPUT"
+          # a retry of chosen shards leaves the other systems out
+          if [ -n "$SHARDS" ]; then expected=skipped; else expected=success; fi
+          test "${{ needs.platform-rustc.result }}" = "$expected"
           test "${{ needs.plan.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.shards.result }}" = success

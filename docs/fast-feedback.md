@@ -84,7 +84,7 @@ does not exist.
 | macOS suites | `cli` 1–2 of 2, `generator`, `metal` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal` for the Metal crate | Linux runs the same tests, except for Metal | `ci.yml` `macos`: `full-ci` label or push to `master` |
 | Windows suites | `cli` 1–2 of 2, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
 | Standalone host and installed action | `action`, `host` | The change reaches the host crate, or what the action installs and checks | The change cannot fail them | `ci.yml` `action`, `ci.yml` `host`: `full-ci` label or push to `master` |
-| `rustc` comparison | `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1 | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
+| `rustc` comparison | `macos-rustc`, `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1, `windows-rustc` | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `platform-rustc`, `soundness-audit.yml` `shards`: by hand |
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Release archives and packaged install | `build-linux`, `crates-smoke`, `upload-assets` | The change touches the release files, npm packages or manifests | They take about 20 minutes, and `master` checks them before any tag | `release.yml` `build-linux`, `release.yml` `crates-smoke`, `release.yml` `upload-assets`: push to `master` |
 | Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a path the workflow lists | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
@@ -104,11 +104,14 @@ These checks run in no workflow. They are known holes, not intentional skips:
 
 <!-- end of skips -->
 
-The `rustc` comparison runs on Linux only. The generator tests that run whole checks used to
-compare with `rustc` on macOS and Windows too, and now run there with `auto`, `interp` and
-`jit`. This skip is intentional, because those tests built several runners each and made theirs
-the slowest jobs. `cache_eviction`, `code_cache` and `progress` still build and run `rustc`
-runners on both systems.
+The tests that run whole checks on macOS and Windows compare with `rustc` there too, in the jobs
+`macos-rustc` and `windows-rustc` of `soundness-audit.yml`. On Windows, `windows-tlc` of
+`nightly-soundness.yml` compares the tests in `tests/tlc.rs`: nightly or by hand, and a release
+needs its success. On a pull request these tests run with `auto`, `interp` and `jit`.
+`LINUX_ONLY_RUSTC` in `scripts/ci_tests.py` lists the suites that only Linux compares, with the
+reason. Preflight fails when any other suite that can make the comparison runs on a system where
+no job makes it. `cache_eviction`, `code_cache` and `progress` build and run `rustc` runners on
+both systems in the full batch.
 
 GitHub runs a scheduled workflow only on `master`, so the nightly run never sees a branch. To
 get the `rustc` comparison and the full audit before a merge, dispatch them on the branch:

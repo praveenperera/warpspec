@@ -1156,9 +1156,19 @@ class RustcComparison(unittest.TestCase):
             self.assertIn("ref: ${{ needs.plan.outputs.sha }}", jobs[job])
         self.assertIn("needs: [plan, build]", jobs["shards"])
         self.assertIn("WARPSPEC_PREBUILT_MANIFEST=", jobs["shards"])
-        for job in jobs.keys() - {"inventory"}:
-            self.assertIn(f'test "${{{{ needs.{job}.result }}}}" = success', jobs["inventory"])
-        self.assertIn("needs: [plan, build, shards]", jobs["inventory"])
+        lines = jobs["inventory"].split("SHARDS: ${{ inputs.shards }}\n")[1]
+        step = lines[lines.index("          # a retry"):]
+        needed = dict.fromkeys(jobs.keys() - {"inventory"}, "success")
+        for shards, changed, passes in [
+            ("", {}, True), ("2,5", {"platform-rustc": "skipped"}, True), ("", {"platform-rustc": "skipped"}, False),
+            *(("", {job: "failure"}, False) for job in needed),
+            *(("2,5", {"platform-rustc": "skipped", job: "failure"}, False) for job in needed),
+        ]:
+            results = needed | changed
+            script = re.sub(r"\$\{\{ needs\.([\w-]+)\.result \}\}", lambda job: results[job[1]], step)
+            done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env={**os.environ, "SHARDS": shards})
+            self.assertEqual(done.returncode == 0, passes, (shards, changed))
+        self.assertIn("needs: [plan, build, shards, platform-rustc]", jobs["inventory"])
 
     def test_a_retry_of_chosen_audit_shards_leaves_the_comparison_out(self):
         self.assertEqual([j["name"] for j in ci.linux_matrix(soundness_only=True, ids="2,5")],
@@ -1179,6 +1189,47 @@ class RustcComparison(unittest.TestCase):
         with patch.object(ci_impact.Workspace, "gated_by",
                           return_value=gated | {ci.Target("warpspec-gen", "new_suite")}):
             self.rejected("warpspec-gen/new_suite")
+
+    def test_each_system_compares_the_suites_it_compared_before(self):
+        moved = ("alias", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
+        for system, suites, skips in (("macos", (*moved, "tlc"), ["real_rustc", "metal"]),
+                                      ("windows", moved, ["real_rustc"])):
+            ran = []
+            with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
+                    patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
+                ci.main(["run", f"{system}-rustc"])
+            self.assertEqual([on for on, _ in ran], ["1", "1"])
+            build, tests = (args for _, args in ran)
+            self.assertEqual(build, (*tests[:tests.index("--")], "--no-run"))
+            self.assertEqual(re.findall(r"--test (\S+)", " ".join(tests)), sorted(suites))
+            self.assertEqual(re.findall(r"--skip (\S+)", " ".join(tests)), skips)
+
+    def test_a_system_without_the_comparison_is_refused(self):
+        audit, nightly = self.workflows["soundness-audit.yml"], self.workflows["nightly-soundness.yml"]
+        for system in ("macos", "windows"):
+            row = re.search(rf"^ +- {{part: {system}-rustc,.*\n", audit, re.M)[0]
+            self.rejected(f"{system}: no job there compares with the rustc backend in warpspec/alias, ",
+                          soundness_audit=audit.replace(row, ""))
+        self.rejected("macos: no job", soundness_audit=audit.replace('run "$PART"\n', 'plan "$PART"\n'))
+        for lost in (f'{ci.TEST_RUSTC}: "1"', " --test tlc"):
+            self.assertEqual(nightly.count(lost), 1)
+            self.rejected("windows: no job there compares with the rustc backend in warpspec/tlc",
+                          nightly_soundness=nightly.replace(lost, ""))
+
+    def test_a_suite_new_to_a_system_needs_a_comparison_or_a_reason(self):
+        with patch.object(ci, "PLATFORM_CLI", (*ci.PLATFORM_CLI, "widen")):
+            self.rejected("macos: no job there compares with the rustc backend in warpspec/widen")
+        [row] = ci.LINUX_ONLY_RUSTC
+        for change, message in (
+            ({"suites": row.suites[1:]}, "no job there compares with the rustc backend in warpspec/conform"),
+            ({"systems": ("macos",)}, "windows: no job there"),
+            ({"suites": (*row.suites, "alias")}, "excuses without need warpspec/alias"),
+            ({"suites": (*row.suites, "progress")}, "excuses without need warpspec/progress"),
+        ):
+            with patch.object(ci, "LINUX_ONLY_RUSTC", (replace(row, **change),)):
+                self.rejected(message)
+        with patch.object(ci, "PLATFORM_RUSTC", {**ci.PLATFORM_RUSTC, "macos": (*ci.PLATFORM_RUSTC["macos"], "progress")}):
+            self.rejected("in suites that cannot: warpspec/progress")
 
     def test_the_workflow_must_set_the_variable_and_be_called(self):
         audit = self.workflows["soundness-audit.yml"]

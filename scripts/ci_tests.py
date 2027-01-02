@@ -20,6 +20,8 @@ The jobs of `matrix` and `pr-plan` run these parts:
   rustc-check K/N, rustc-tlc K/N, rustc-cross_product K/N, rustc-cli K/N
                      the suites that compare with the rustc backend, with that comparison on;
                      soundness-audit.yml runs them nightly and before a release
+  macos-rustc, windows-rustc
+                     the suites in PLATFORM_RUSTC with that comparison on, in the same workflow
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
 A sharded suite is split test by test: its tests, as `--list` names them, are sorted and either
@@ -131,7 +133,25 @@ PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
 # The jobs they share, each of which builds warpspec: 10 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
 PLATFORM_SHARDS = {"macos": 2, "windows": 2}
-PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator")}
+# the suites those systems compared with the rustc backend when that left pull requests.
+# nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
+PLATFORM_RUSTC = {"macos": ("alias", *PLATFORM_GENERATED, "tlc"), "windows": ("alias", *PLATFORM_GENERATED)}
+
+
+@dataclass(frozen=True)
+class LinuxOnly:
+    """Suites that run on a system without the rustc comparison they can make"""
+
+    suites: tuple[str, ...]
+    systems: tuple[str, ...]
+    reason: str
+
+
+LINUX_ONLY_RUSTC = (
+    LinuxOnly(("conform", "dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
+              "only Linux compared them when the comparison left pull requests"),
+)
+PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator", "rustc")}
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
     "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
@@ -661,6 +681,49 @@ def validate_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
         fail(f"release.yml must call {home}")
     if not any(re.search(r"^  schedule:$", workflows[name], re.M) for name in callers):
         fail(f"no scheduled workflow calls {home}")
+    validate_platform_rustc(workspace, workflows)
+
+
+def workflow_job(workflow: str, name: str) -> str:
+    """The text of a job, empty when the workflow has none of that name"""
+    found = re.search(rf"^  {re.escape(name)}:\n((?:(?:    .*)?\n| *#.*\n)*)", workflow.partition("\njobs:\n")[2], re.M)
+    return found[1] if found else ""
+
+
+def platform_targets(workspace: Workspace, system: str) -> set[Target]:
+    """Every target the full batch runs on a system"""
+    libraries = ("warpspec-gen", "warpspec-cachefile", *(("warpspec-metal",) if system == "macos" else ()))
+    return {Target(CLI, None), *(Target(CLI, suite) for suite in (*PLATFORM_CLI, "tlc")),
+            *(target for name in libraries for target in workspace.own_targets(workspace.packages[name]))}
+
+
+def compared_on(workflows: dict[str, str], system: str) -> set[Target]:
+    """The targets a job compares with the rustc backend on a system other than Linux"""
+    job = workflow_job(workflows["soundness-audit.yml"], "platform-rustc")
+    suites = set()
+    if f"part: {system}-rustc," in job and re.search(r'^ +python3 scripts/ci_tests\.py run "\$PART"$', job, re.M):
+        suites |= set(PLATFORM_RUSTC[system])
+    nightly = workflow_job(workflows["nightly-soundness.yml"], "windows-tlc")
+    if system == "windows" and f'{TEST_RUSTC}: "1"' in nightly \
+            and re.search(r"^ +cargo test .*-p warpspec --test tlc$", nightly, re.M):
+        suites.add("tlc")
+    return {Target(CLI, suite) for suite in suites}
+
+
+def validate_platform_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
+    """A suite that can compare with the rustc backend does on every system that runs it, or says why not"""
+    for system in PLATFORM_SHARDS:
+        gated = workspace.gated_by(TEST_RUSTC) & platform_targets(workspace, system)
+        compared = compared_on(workflows, system)
+        excused = {Target(CLI, suite) for row in LINUX_ONLY_RUSTC if system in row.systems for suite in row.suites}
+        for targets, message in (
+            (gated - compared - excused, "no job there compares with the rustc backend in"),
+            (excused - gated | excused & compared, "LINUX_ONLY_RUSTC excuses without need"),
+            (compared - gated, "a job compares with the rustc backend in suites that cannot:"),
+        ):
+            if targets:
+                names = sorted(f"{t.package}/{t.suite or 'unit tests'}" for t in targets)
+                fail(f"{system}: {message} {', '.join(names)}")
 
 
 def platform_suites(workspace: Workspace, workflow: str, system: str) -> set[str]:
@@ -1275,6 +1338,12 @@ def platform_shards(system: str) -> list[list[str]]:
 
 def platform_commands(system: str, part: str, shard: str | None) -> Iterator[PlatformCommand]:
     """What one macOS or Windows job runs"""
+    # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
+    # these runners, and Linux runs them. The metal job runs the tests that open a GPU
+    skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
+    if part == "rustc":
+        yield PlatformCommand((CLI,), suite_flags(PLATFORM_RUSTC[system]), skips)
+        return
     if part == "generator":
         yield PlatformCommand(("warpspec-gen", "warpspec-cachefile"))
         return
@@ -1286,9 +1355,6 @@ def platform_commands(system: str, part: str, shard: str | None) -> Iterator[Pla
     else:
         k = parse_shard(f"{system}-{part}", shard, PLATFORM_SHARDS[system])
         units = platform_shards(system)[k - 1]
-    # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
-    # these runners, and Linux runs them. The metal job runs the tests that open a GPU
-    skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
     suites = {unit for unit in units if unit != METAL and not unit.startswith("tlc ")}
     serial = suites & SERIAL_CLI if system == "macos" else set()
     if suites - serial:
@@ -1330,7 +1396,7 @@ def run_platform(system: str, part: str, shard: str | None) -> None:
 
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     validate_groups()
-    if part in RUSTC_SHARDS:
+    if part in RUSTC_SHARDS or part in {f"{system}-rustc" for system in PLATFORM_RUSTC}:
         os.environ[TEST_RUSTC] = "1"
     if part in {"cli", "rustc-cli"}:
         run_cli(part, shard, extra)
