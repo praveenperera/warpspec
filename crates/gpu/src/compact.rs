@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use warpspec_store::cset;
 
 use crate::error::SearchError;
-pub use device::{CompactDevice, DeviceCompactConfig, DeviceCompactOutcome, run_device_compact};
+pub use device::{
+    CompactDevice, DeviceCompactConfig, DeviceCompactOutcome, SetStats, run_device_compact,
+};
 pub use host::{HostCompactOutcome, run_host_compact};
 
 /// Validates `--compact` bucket bounds before starting a compact or spill search.

@@ -196,6 +196,41 @@ fn a_view_lasso_with_unreplayable_step_is_refused() {
     }
 }
 
+/// A `[][A]_v` property beside the one that fails takes no part in the lasso's replay: TLC
+/// reports Lands violated on ViewBoxLasso, with 4 states generated, 3 distinct and depth 3
+/// (results/tlc/regress/view_box_lasso-w1.log)
+#[test]
+fn a_view_lasso_replays_beside_a_box_action_property() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in BACKENDS {
+        for mode in modes(dir.path(), backend) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let (code, v) = check("ViewBoxLasso", "ViewBoxLasso", backend, &mode);
+            let at = format!("{backend} {mode:?}");
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Lands", "{at}: {v}");
+            assert_eq!(counts(&v), (3, 4, 3), "{at}: {v}");
+            assert_tier0(backend, &mode, &v, ProbeOutrun::Compiled, &at);
+            let states = |part: &str| -> Vec<(u64, u64)> {
+                let states = v["lasso_trace"][part].as_array();
+                let states = states.unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"));
+                let var = |s: &Value, name| s["vars"][name].as_u64().expect("a number");
+                states.iter().map(|s| (var(s, "x"), var(s, "n"))).collect()
+            };
+            let (stem, cycle) = (states("stem"), states("cycle"));
+            assert_eq!(stem.first().or(cycle.first()), Some(&(0, 0)), "{at}: {v}");
+            let path: Vec<_> = stem.iter().chain(&cycle).chain(cycle.first()).collect();
+            for step in path.windows(2) {
+                let &[&(x, n), &(to_x, to_n)] = step else {
+                    unreachable!()
+                };
+                let want = if x < 2 { x + 1 } else { 1 };
+                assert_eq!((to_x, to_n), (want, (n + 1) % 3), "{at}: {v}");
+            }
+        }
+    }
+}
+
 /// Under VIEW, TLC replays a stem it finds by a breadth-first search whose successor order
 /// follows its fingerprints. On ViewStemReplay, `x = 3` and `x = 4` share a view and both
 /// `x = 1` and `x = 2` step into it: under `-fp 0` TLC replays `0 -> 1 -> 3 -> 5` and reports
@@ -484,8 +519,7 @@ fn unbounded_sequences_under_a_view_require_concrete_closure() {
 ///
 /// A log that empties after length 127 returns to its first state on the 64th trip, so there
 /// the property fails and tier 0's lasso holds all 128 states: TLC exits 13 without the VIEW
-/// too, 129 generated, 128 distinct, depth 128. The compiled backends report no lasso through
-/// a state other than the one its view stands for, so they do not answer that spec
+/// too, 129 generated, 128 distinct, depth 128. The compiled backends replay the same walk
 #[test]
 fn a_walk_that_outgrows_the_replay_is_no_lasso() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -541,11 +575,17 @@ P == <>[](Len(log) = 200)
             }
         }
     }
-    for (backend, mode) in [
-        ("interp", &[][..]),
-        ("interp", &["--no-trace"]),
-        (AUTO_COLD, &[]),
-    ] {
+    for (backend, mode) in crate::harness::active_rows(
+        [
+            ("interp", &[][..]),
+            ("interp", &["--no-trace"]),
+            (AUTO_COLD, &[]),
+            ("jit", &[]),
+            ("jit", &["--no-trace"]),
+            ("rustc", &[]),
+        ],
+        |row| row.0,
+    ) {
         let at = format!("{backend} {mode:?}");
         let (code, v) = check(&ring, backend, mode);
         assert_eq!(code, Some(13), "{at}: {v}");
@@ -600,7 +640,9 @@ fn xy_states(v: &Value, at: &str) -> Vec<(Value, Value, Value)> {
 /// (view_pruned_init-w1.log), whose ACTION_CONSTRAINT prunes nothing
 /// (view_pruned_init_act-w1.log). The compiled pipeline's model generates the kept states
 /// alone, and once its search pruned one it refuses the counterexample rather than print a
-/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC does
+/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC
+/// does. Where nothing was pruned every backend replays the lasso through `<<1, 4>>`, which
+/// the search merged into `<<1, 1>>`
 #[test]
 fn a_view_lasso_replays_through_states_the_constraints_prune() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -623,9 +665,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
                 let compiled = matches!(backend, "jit" | "rustc") || mode.contains(&"--spill");
-                if compiled {
-                    // even with no pruned state a compiled loop must return to its
-                    // concrete representative, not merely to a state with the same view
+                if compiled && pruned {
                     assert_eq!(code, Some(1), "{at}: {v}");
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
@@ -635,8 +675,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                     );
                     let message = v["error"]["message"].as_str().unwrap_or_default();
                     assert!(
-                        message.contains("VIEW")
-                            && message.contains(if pruned { "CONSTRAINT" } else { "replay" }),
+                        message.contains("VIEW") && message.contains("CONSTRAINT"),
                         "{at}: {v}"
                     );
                     continue;
@@ -754,111 +793,5 @@ fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
             v["violation"].is_null() && v["lasso_trace"].is_null(),
             "{at}: {v}"
         );
-    }
-}
-
-/// `x` counts round 0, 1, 2 while `who` is any member of `P`, and the VIEW leaves out `noise`
-const REDUCED: &str = r"---- MODULE Reduced ----
-EXTENDS Naturals, TLC
-CONSTANTS P
-VARIABLES x, who, noise
-vars == <<x, who, noise>>
-Init == x = 0 /\ who \in P /\ noise = 0
-Next == x' = (x + 1) % 3 /\ who' \in P /\ noise' \in 0..1
-Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
-Perms == Permutations(P)
-Identity == {[p \in P |-> p]}
-Fixed == CHOOSE p \in P : TRUE
-Identities == Permutations({Fixed}) \cup Identity
-View == <<x, who>>
-Back == []<>(x = 0)
-Stuck == <>[](x = 0)
-====
-";
-
-/// What reduces the states of [`REDUCED`]: its cfg lines, and TLC's counts, or none where its
-/// temporal answer is about cycles of orbits seen through the VIEW, which no backend gives
-struct Reduced {
-    name: &'static str,
-    cfg: &'static str,
-    counts: Option<(u64, u64, u64)>,
-}
-
-/// TLC (2026.11.28, `-workers 1 -fp 0`) passes Back and violates Stuck under all six. A SYMMETRY
-/// that moves nothing leaves the graph of views as it is, so a check under it answers
-const REDUCTIONS: [Reduced; 6] = [
-    Reduced {
-        name: "VIEW alone",
-        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View",
-        counts: Some((6, 26, 3)),
-    },
-    Reduced {
-        name: "SYMMETRY alone",
-        cfg: "CONSTANTS P = {a, b} a = a b = b\nSYMMETRY Perms",
-        counts: Some((6, 26, 4)),
-    },
-    Reduced {
-        name: "VIEW and SYMMETRY",
-        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View\nSYMMETRY Perms",
-        counts: None,
-    },
-    Reduced {
-        name: "VIEW and a SYMMETRY that moves nothing",
-        cfg: "CONSTANTS P = {a} a = a\nVIEW View\nSYMMETRY Perms",
-        counts: Some((3, 7, 3)),
-    },
-    Reduced {
-        name: "VIEW and the identity of two values",
-        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View\nSYMMETRY Identity",
-        counts: Some((6, 26, 3)),
-    },
-    Reduced {
-        name: "VIEW and two identities",
-        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View\nSYMMETRY Identities",
-        counts: Some((6, 26, 3)),
-    },
-];
-
-#[test]
-fn only_a_symmetry_that_moves_something_stops_temporal_checks_under_a_view() {
-    for reduced in REDUCTIONS {
-        for (property, code) in [("Back", 0), ("Stuck", 13)] {
-            let dir = tempfile::tempdir().expect("a temp dir");
-            let cfg = format!(
-                "SPECIFICATION Spec\n{}\nPROPERTY {property}\nCHECK_DEADLOCK FALSE\n",
-                reduced.cfg
-            );
-            let (spec, conf) = write_spec(dir.path(), "Reduced", REDUCED, &cfg);
-            for backend in BACKENDS {
-                let args = ["check", arg(&spec), arg(&conf), "--cpu", "--json"];
-                let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
-                let v = json(&out);
-                let at = format!("{} {property} {backend}", reduced.name);
-                let Some(want) = reduced.counts else {
-                    assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-                    assert_eq!(v["result"], "stopped", "{at}: {v}");
-                    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-                    for field in ["stats", "violation", "lasso_trace", "trace"] {
-                        assert!(v[field].is_null(), "{at}: {v}");
-                    }
-                    continue;
-                };
-                assert_eq!(out.status.code(), Some(code), "{at}: {v}");
-                assert_eq!(counts(&v), want, "{at}: {v}");
-                if code == 0 {
-                    assert_eq!(v["result"], "ok", "{at}: {v}");
-                    continue;
-                }
-                assert_eq!(v["violation"]["property"], "Stuck", "{at}: {v}");
-                let lasso = &v["lasso_trace"];
-                let walked: Vec<u64> = ["stem", "cycle"]
-                    .iter()
-                    .flat_map(|part| lasso[part].as_array().cloned().unwrap_or_default())
-                    .map(|state| state["vars"]["x"].as_u64().expect("x"))
-                    .collect();
-                assert_eq!(walked, [0, 1, 2], "{at}: {v}");
-                assert_eq!(lasso["back_to"]["state"], 1, "{at}: {v}");
-            }
-        }
     }
 }

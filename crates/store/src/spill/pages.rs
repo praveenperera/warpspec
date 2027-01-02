@@ -4,49 +4,27 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::path::PathBuf;
 
 use eyre::{Result, ensure, eyre};
 
 use super::pio::FileExt;
-use super::{Config, SpillDir, as_bytes, as_bytes_mut};
+use super::{Config, Store, as_bytes, as_bytes_mut};
 
 /// Most words a page holds: 512 KiB, which a growing array never copies again
 const PAGE: u64 = 1 << 16;
 /// Pages read back from the file that stay in memory
 const CACHED: usize = 4;
 
-/// The file of the pages that left memory
-struct PageFile {
-    // dropped before its directory is removed
-    file: File,
-    _dir: SpillDir,
-}
-
 struct Filed {
-    root: PathBuf,
-    /// Made when the first page leaves memory, so an array that never outgrows its share needs
-    /// no directory
-    pages: Option<PageFile>,
+    // dropped before the store removes its directory
+    file: File,
+    _store: Store,
     /// Pages written to the file, each at its number's offset
     written: usize,
     /// Pages memory may hold besides the cached ones
     resident: usize,
     /// The pages read last, the most recent first
     cache: RefCell<Vec<(usize, Vec<u64>)>>,
-}
-
-impl Filed {
-    fn file(&mut self) -> Result<&File> {
-        let pages = match self.pages.take() {
-            Some(pages) => pages,
-            None => {
-                let dir = SpillDir::new(&self.root)?;
-                PageFile { file: dir.file()?, _dir: dir }
-            }
-        };
-        Ok(&self.pages.insert(pages).file)
-    }
 }
 
 /// Records of `width` words each, numbered in the order they were pushed
@@ -77,10 +55,11 @@ impl Pages {
         let filed = match spill {
             None => None,
             Some(cfg) => {
+                let store = Store::new(cfg, 1)?;
                 let resident = usize::try_from(cfg.ram / bytes).unwrap_or(usize::MAX);
                 Some(Filed {
-                    root: cfg.dir.clone(),
-                    pages: None,
+                    file: store.file()?,
+                    _store: store,
                     written: 0,
                     resident: resident.saturating_sub(CACHED).max(1),
                     cache: RefCell::default(),
@@ -134,7 +113,7 @@ impl Pages {
             let offset = (self.first as u64)
                 .checked_mul(bytes)
                 .ok_or_else(|| eyre!("page file offset overflow"))?;
-            filed.file()?.write_all_at(as_bytes(page), offset)?;
+            filed.file.write_all_at(as_bytes(page), offset)?;
             filed.written += 1;
             self.evict_oldest();
         }
@@ -188,8 +167,7 @@ impl Pages {
                 let words = self.width << self.shift;
                 buffer.try_reserve_exact(words.saturating_sub(buffer.len()))?;
                 buffer.resize(words, 0);
-                let pages = filed.pages.as_ref().ok_or_else(|| eyre!("page {page} left memory with no file"))?;
-                pages.file.read_exact_at(as_bytes_mut(&mut buffer), page as u64 * self.page_bytes())?;
+                filed.file.read_exact_at(as_bytes_mut(&mut buffer), page as u64 * self.page_bytes())?;
                 cache.insert(0, (page, buffer));
             }
         }
@@ -230,13 +208,9 @@ mod tests {
             }
             assert!(pages.with(20_000, |_| ()).is_err());
             drop(pages);
-            match cfg {
-                Some(cfg) if cfg.ram < 1 << 30 => {
-                    assert_eq!(cfg.dir.read_dir().unwrap().count(), 0);
-                    std::fs::remove_dir(cfg.dir).unwrap();
-                }
-                Some(cfg) => assert!(!cfg.dir.exists(), "a directory no page needed"),
-                None => {}
+            if let Some(cfg) = cfg {
+                assert_eq!(cfg.dir.read_dir().unwrap().count(), 0);
+                std::fs::remove_dir(cfg.dir).unwrap();
             }
         }
     }
@@ -279,9 +253,7 @@ mod tests {
             pages.push(&record(next)).unwrap();
             assert!(pages.with(next, |w| w == record(next)).unwrap());
             drop(pages);
-            if let Some(cfg) = cfg
-                && filed > 0
-            {
+            if let Some(cfg) = cfg {
                 std::fs::remove_dir(cfg.dir).unwrap();
             }
         }
@@ -310,8 +282,7 @@ mod tests {
         let ro_path = root.join("readonly.bin");
         File::create(&ro_path).unwrap();
         let ro = File::open(&ro_path).unwrap();
-        let file = |pages: &mut Pages, f| std::mem::replace(&mut pages.filed.as_mut().unwrap().pages.as_mut().unwrap().file, f);
-        let saved = file(&mut pages, ro);
+        let saved = std::mem::replace(&mut pages.filed.as_mut().unwrap().file, ro);
 
         assert!(pages.push(&record(initial)).is_err());
         assert_eq!(pages.len(), initial);
@@ -322,7 +293,7 @@ mod tests {
         }
 
         // restoring the writable file leaves earlier spilled pages intact and allows retry
-        drop(file(&mut pages, saved));
+        pages.filed.as_mut().unwrap().file = saved;
         pages.push(&record(initial)).unwrap();
         assert_eq!(pages.len(), initial + 1);
         assert_eq!(pages.filed.as_ref().unwrap().written, 2);

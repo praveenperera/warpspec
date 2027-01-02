@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{self as audit, Decline as Stop};
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
@@ -84,15 +84,6 @@ Inv == y = {expected}
                 assert_eq!(counts(&v), (257, 514, 1), "{at}");
                 assert_eq!(v["stats"]["init"], 257, "{at}");
                 assert_eq!(v["stats"]["init_generated"], 257, "{at}");
-            } else if forced(b) {
-                // Witness verification replays the live TLCGet in Init.
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                for field in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
-                    assert!(v[field].is_null(), "{field}: {at}");
-                }
             } else {
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["result"], "violation", "{at}");
@@ -196,19 +187,16 @@ fn subseteq_stops_at_the_first_missing_element() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS m = m t = a_1\n";
-    let why = Stop::Runner("unsupported construct in compiled model");
-    audit::assert_verdict_declined(
+    audit::assert_verdict_everywhere(
         "missing",
         &spec("{{m}, {m,t}}"),
         cfg,
-        why,
         audit::Answer::passed((2, 5, 2)),
     );
-    audit::assert_verdict_declined(
+    audit::assert_verdict_everywhere(
         "typed",
         &spec("{{m}, {t}, {m,t}}"),
         cfg,
-        why,
         audit::Answer::invariant_error(
             76,
             "Inv",
@@ -499,31 +487,19 @@ fn cfg_names_keep_their_written_bodies_past_scoped_overrides() {
     check_non_boolean_invariant(tla, cfg, &[("Helper", helper)], "K");
 }
 
-// the packed invariant bit cannot represent the non-boolean replay error
+/// The compiled search declines such an invariant, whose bit cannot say that TLC's value is no
+/// Boolean, and the interpreter finds the error in the initial state
 fn check_non_boolean_invariant(tla: &str, cfg: &str, others: &[(&str, &str)], name: &str) {
+    let trace = [json!({"x":"0"})];
+    let want = audit::Answer::invariant_error(75, name, (1, 1, 1), &trace);
+    let why =
+        Stop::Generation("unsupported feature: an invariant that evaluates to a non-boolean value");
     for b in EVERY_BACKEND {
         for (at, (code, v)) in check_modes(tla, cfg, others, b) {
             if forced(b) {
-                audit::assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Stop::Generation(
-                        "unsupported feature: an invariant that evaluates to a non-boolean value",
-                    ),
-                );
+                audit::assert_declined_from(&at, code, &v, why, &want);
             } else {
-                audit::assert_answer(
-                    &at,
-                    code,
-                    &v,
-                    &audit::Answer::invariant_error(
-                        75,
-                        name,
-                        (1, 1, 1),
-                        &[serde_json::json!({"x":"0"})],
-                    ),
-                );
+                audit::assert_answer(&at, code, &v, &want);
             }
         }
     }
@@ -555,7 +531,7 @@ fn startup_names_are_checked_as_tlc_does() {
 
 /// TLC sorts the left side of `\subseteq` before it tests any element, and fails on two it
 /// cannot compare, a Boolean beside an integer or two differently typed model values, so
-/// each NEXT fails on the first state (exit 75). The compiled searches decline such a set
+/// each NEXT fails on the first state (exit 75)
 #[test]
 fn subseteq_sorts_its_left_side_first() {
     for (set, of) in [
@@ -570,13 +546,8 @@ fn subseteq_sorts_its_left_side_first() {
         let cfg = "INIT Init\nNEXT Next\nCONSTANT A = a_1\nCONSTANT B = b_1\nCONSTANT C = b_2\n";
         for b in EVERY_BACKEND {
             for (at, (code, v)) in check_modes(&tla, cfg, &[], b) {
-                let at = format!("{set} on {at}");
-                if forced(b) {
-                    Decline::MixedSet.assert(&at, code, &v);
-                    continue;
-                }
                 let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
-                answer.assert(&at, code, &v);
+                answer.assert_on(b, &format!("{set} on {at}"), code, &v);
             }
         }
     }
@@ -586,8 +557,7 @@ fn subseteq_sorts_its_left_side_first() {
 /// it never normalizes `{TRUE, 1}` there: against `{}` or an untyped model value no member
 /// compares it, and the subset is FALSE (exit 0, 2 distinct, 3 generated), while against
 /// `{0}`'s set TLC compares the two sets and stops, on the first state checked (exit 75)
-/// or on the step to `x = 1` (exit 76). No order sorts `{TRUE, 1}`, so the compiled searches
-/// decline each
+/// or on the step to `x = 1` (exit 76)
 #[test]
 fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
     let spec = |guard: &str, of: &str| {
@@ -610,7 +580,7 @@ fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
         ("x = 0", "{{0, 2, 3}}", at_step),
     ] {
         let what = format!("{guard} / {of}");
-        audit::assert_verdict_declined(&what, &spec(guard, of), cfg, Stop::SetOrder, answer);
+        audit::assert_verdict_everywhere(&what, &spec(guard, of), cfg, answer);
     }
 }
 
@@ -1298,7 +1268,6 @@ Next == UNCHANGED x
 #[test]
 fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
     let cfg = "INIT Init\nNEXT Next\n";
-    let decline = "unsupported feature: an ENABLED outside a predicate over a stored state";
     for (action, message) in [
         (
             "IF UNCHANGED x THEN x' = x ELSE FALSE",
@@ -1312,7 +1281,8 @@ fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ ENABLED ({action})\nNext == UNCHANGED x\n====\n"
         );
-        check_init_modes(&tla, cfg, InitResult::Error(message), decline, decline);
+        let simulated = "Init fails before the first state";
+        check_init_modes(&tla, cfg, InitResult::Error(message), None, simulated);
     }
 }
 
@@ -1359,15 +1329,30 @@ fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
     check_init_modes(tla, cfg, want, decline, INTERPRETED_WALK);
 }
 
+/// Checks `want` on every engine and search. A compiled engine declines for `decline`, or stops
+/// for `simulation_decline` under `--simulate`, where it is given, and otherwise answers too.
+/// Where it declines, the interpreter still finds an initial state that fails
 fn check_init_modes(
     tla: &str,
     cfg: &str,
     want: InitResult,
-    decline: &'static str,
-    simulation_decline: &'static str,
+    decline: impl Into<Option<&'static str>>,
+    simulation_decline: impl Into<Option<&'static str>>,
 ) {
     use InitResult::{Empty, Error, Pass, ViolatesAt, WorkerError, WorkerRegister};
 
+    let (decline, simulation_decline) = (decline.into(), simulation_decline.into());
+    let violating = match want {
+        ViolatesAt(x, _) => vec![json!({"x": x})],
+        _ => vec![],
+    };
+    let searched = match want {
+        Pass(prints) => audit::Answer::passed((1, 2, 1)).printing(prints),
+        WorkerRegister => audit::Answer::passed((1, 2, 1)),
+        Empty => audit::Answer::passed((0, 0, 0)),
+        Error(_) | WorkerError(_) => audit::Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+        ViolatesAt(..) => audit::Answer::violated_initially("Inv", &violating),
+    };
     let dir = tempfile::tempdir().unwrap();
     let simulation = [
         "--simulate",
@@ -1395,14 +1380,19 @@ fn check_init_modes(
                 }
                 continue;
             }
-            if forced(b) {
-                let why = if args == simulation {
-                    simulation_decline
-                } else {
-                    decline
-                };
+            if args == simulation
+                && let Some(why) = simulation_decline
+                && forced(b)
+            {
                 audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 assert_eq!(v["error"]["message"], why, "{at}: {v}");
+                continue;
+            }
+            if args != simulation
+                && let Some(why) = decline
+                && forced(b)
+            {
+                audit::assert_declined_from(&at, code, &v, Stop::Generation(why), &searched);
                 continue;
             }
             let prints: &[&str] = match want {
@@ -1420,7 +1410,7 @@ fn check_init_modes(
                         };
                         audit::assert_declined(&at, code, &v, stop);
                     } else {
-                        audit::assert_answer(&at, code, &v, &audit::Answer::passed((0, 0, 0)));
+                        audit::assert_answer(&at, code, &v, &searched);
                     }
                     continue;
                 }
@@ -1442,23 +1432,12 @@ fn check_init_modes(
                             "{at}: {v}"
                         );
                     } else {
-                        audit::assert_answer(
-                            &at,
-                            code,
-                            &v,
-                            &audit::Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
-                        );
+                        audit::assert_answer(&at, code, &v, &searched);
                     }
                     continue;
                 }
-                ViolatesAt(x, initial) => {
-                    let trace = [json!({"x": x})];
-                    audit::assert_answer(
-                        &at,
-                        code,
-                        &v,
-                        &audit::Answer::violated_initially("Inv", &trace),
-                    );
+                ViolatesAt(_, initial) => {
+                    audit::assert_answer(&at, code, &v, &searched);
                     if args == simulation {
                         assert_eq!(v["simulation"]["states_generated"], initial, "{at}: {v}");
                     }
@@ -1476,12 +1455,7 @@ fn check_init_modes(
                     "{at}: {v}"
                 );
             } else {
-                audit::assert_answer(
-                    &at,
-                    code,
-                    &v,
-                    &audit::Answer::passed((1, 2, 1)).printing(prints),
-                );
+                audit::assert_answer(&at, code, &v, &searched);
             }
         }
     }
@@ -1667,11 +1641,10 @@ fn record_membership_compares_fields_in_tlc_order() {
     };
     let plain = "INIT Init\nNEXT Next\n";
     let checked = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    audit::assert_verdict_declined(
+    audit::assert_verdict_everywhere(
         "record comparison",
         &inv(differs),
         checked,
-        Stop::Receiver("check equality of"),
         audit::Answer::passed((1, 2, 1)),
     );
     for b in EVERY_BACKEND {

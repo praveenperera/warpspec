@@ -233,8 +233,7 @@ impl<'m> Tr<'_, 'm> {
             }
             labels.push(l);
         }
-        let trap = self.b.label();
-        let default = default.unwrap_or(trap);
+        let default = default.unwrap_or(self.trap);
         if matches!(value, Val::W(_)) {
             self.b.goto(default);
         } else {
@@ -245,8 +244,6 @@ impl<'m> Tr<'_, 'm> {
             self.block(&arm.body)?;
             self.b.goto(merge);
         }
-        self.b.place(trap);
-        self.b.push(Inst::Trap);
         self.b.place(merge);
         Ok(())
     }

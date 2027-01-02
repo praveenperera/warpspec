@@ -7,11 +7,13 @@
 
 use serde_json::Value;
 
+use crate::evaluation_order::leaves_initial_open;
 use crate::harness::AUTO_COLD;
-use crate::support::{Tlc, assert_report, check, write_spec};
+use crate::support::{Ends, Tlc, assert_report, check, every_run_ends, write_spec};
 
 /// Checks `Inv == inv` on a two-state spec on the interpreter and every CPU backend, wanting
-/// `tier0` from the interpreter and `compiled` from the rest
+/// `tier0` from the interpreter and `compiled` from the rest. Where the compiler declines, the
+/// interpreter finds an error `tier0` holds in the initial state
 fn assert_bound(name: &str, inv: &str, tier0: &Tlc, compiled: &Tlc) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = format!(
@@ -28,6 +30,7 @@ fn assert_bound(name: &str, inv: &str, tier0: &Tlc, compiled: &Tlc) {
         let (code, v): (Option<i32>, Value) = check(&spec, &cfg, backend, &[]);
         let want = match (backend, compiled) {
             ("interp", _) | (AUTO_COLD, Tlc::Unsupported) => tier0,
+            (_, Tlc::Unsupported) if leaves_initial_open(&v) => tier0,
             _ => compiled,
         };
         assert_report(&format!("{name} on {backend}"), code, v, want);
@@ -54,10 +57,7 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == (\\E <<a,b>> \\in {{{element}}} : TRUE) /\\ x' = (x+1)%3\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
-        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD])
-            .into_iter()
-            .filter(|b| name != "BindConstantFunction" || *b == "interp")
-        {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let (code, v) = check(&spec, &cfg, backend, &[]);
             if backend != "interp" && code == Some(1) {
                 assert_report(name, code, v, &Tlc::Refused);
@@ -94,7 +94,7 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         "PastEmptyMixed",
         "\\A i \\in {}, j \\in {1, \"a\"} : TRUE",
         &Tlc::Evaluation,
-        &stop,
+        &Tlc::Evaluation,
     );
     // a product built at run time fails TLC's enumeration or not by its parts in order,
     // which the compiled checks do not settle, so they refuse it while tier 0 (and
@@ -119,6 +119,10 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         |row| row.0,
     ) {
         let (code, v): (Option<i32>, Value) = check(&spec, &cfg, backend, &[]);
+        let want = match leaves_initial_open(&v) {
+            true => &Tlc::Evaluation,
+            false => want,
+        };
         assert_report(
             &format!("PastEmptyRuntimeProduct on {backend}"),
             code,
@@ -449,4 +453,34 @@ Inv == \A f \in s : f[0] < f[1]
             ],
         ),
     );
+}
+
+/// A tuple pattern asks each member for a tuple, and TLC refuses a function equal to one (exit
+/// 76, TLC 2026.11.28). A compiled search that read the components of such a member passed
+#[test]
+fn a_tuple_pattern_never_binds_a_function() {
+    for (name, test) in [
+        ("Lone", r"\E <<a, b>> \in {F} : a = 1"),
+        ("Beside", r"\A <<a, b>> \in {F, <<3, 4>>} : a # 7"),
+        ("United", r"\E <<a, b>> \in {F} \cup {<<1, 3>>} : a = 1"),
+        ("Nested", r"\E <<a, b>> \in UNION {{F}} : a = 1"),
+        ("Updated", r"\E <<a, b>> \in {[F EXCEPT ![1] = 1]} : a = 1"),
+        ("Merged", r"\E <<a, b>> \in {1 :> 1 @@ 2 :> 2} : a = 1"),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             F == [i \\in 1..2 |-> i]\nInit == x = 0\nNext == x = 0 /\\ x' = 1\n\
+             Inv == x = 0 \\/ ({test})\n====\n"
+        );
+        every_run_ends(
+            name,
+            (&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[]),
+            Ends::Fails {
+                code: 76,
+                kind: "evaluation",
+                counts: (2, 2, 2),
+            },
+            Some("runner"),
+        );
+    }
 }

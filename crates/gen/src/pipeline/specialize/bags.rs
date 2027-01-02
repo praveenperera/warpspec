@@ -40,7 +40,7 @@ impl<'a> Spec<'a> {
                 id,
             )?;
             if op == Combine::Sum {
-                self.check(valid, FaultCause::ModuleError, "Expected a bag".into(), id)?;
+                self.check_bag(valid, bag, id)?;
             } else {
                 self.trap_unless(
                     valid,
@@ -60,6 +60,7 @@ impl<'a> Spec<'a> {
                     "bag arithmetic with incomparable keys",
                 );
             };
+            let models = self.op(self.tree.set(models.to_vec()), id)?;
             for domain in [&l, &r] {
                 let safe = self.on_arena_or_trap(
                     ArenaOp::SubsetEq,
@@ -192,8 +193,10 @@ impl<'a> Spec<'a> {
                         counts.push(count);
                     }
                 }
+                // the keys all compare, so TLC prints the bag where it prints its counts
+                let printed = s.make_seq(counts.clone(), id)?;
                 return counts.into_iter().try_fold(s.int(0)?, |acc, count| {
-                    s.bag_step(BagScan::Cardinality, acc, count, id)
+                    s.bag_step(BagScan::Cardinality, &printed, acc, count, id)
                 });
             }
             let v = operand(s, e)?;
@@ -225,7 +228,13 @@ impl<'a> Spec<'a> {
                     self.charge(graph.len())?;
                     let seed = self.bag_seed(*scan)?;
                     return (0..graph.len()).try_fold(seed, |acc, i| {
-                        self.bag_step(*scan, acc, CoreVal::Static(graph.val_child(i).clone()), id)
+                        self.bag_step(
+                            *scan,
+                            &bag,
+                            acc,
+                            CoreVal::Static(graph.val_child(i).clone()),
+                            id,
+                        )
                     });
                 }
                 self.domain(bag.clone(), id)?
@@ -240,12 +249,15 @@ impl<'a> Spec<'a> {
             }
             CoreVal::Dynamic(_, sort) if sort.is_function() => self.domain(bag.clone(), id)?,
             _ if validate => return Ok(self.bool(false)),
+            // `CopiesIn` and `BagIn` fail before they print the bag
             _ => {
-                return self.fail(
-                    ArenaOp::ModuleDomain.fault_cause(),
-                    "Expected a function with a finite domain".into(),
-                    id,
-                );
+                let label = "Expected a function with a finite domain".into();
+                return match query {
+                    BagQuery::Scan(_) => self.fail_printed(&bag, label, id),
+                    BagQuery::CopiesIn(_) | BagQuery::BagIn(_) => {
+                        self.fail(ArenaOp::ModuleDomain.fault_cause(), label, id)
+                    }
+                };
             }
         };
         match query {
@@ -273,7 +285,7 @@ impl<'a> Spec<'a> {
                 let seed = self.bag_seed(*scan)?;
                 let step = |s: &mut Self, acc, key| {
                     let v = s.apply(bag.clone(), key, id)?;
-                    s.bag_step(*scan, acc, v, id)
+                    s.bag_step(*scan, &bag, acc, v, id)
                 };
                 // fixed keys keep heterogeneous fields separate
                 if let CoreVal::Static(keys) = &domain {
@@ -292,6 +304,28 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// The check `(+)` makes of an operand: one that is no function fails before TLC prints it,
+    /// and a function with a count that is no positive integer after
+    fn check_bag(&mut self, valid: CoreVal, bag: &CoreVal, id: Option<ExprId>) -> R<()> {
+        let label = "Expected a bag";
+        if self.always_sorted(bag) {
+            return self.check(valid, FaultCause::ModuleError, label.into(), id);
+        }
+        let kept = self.cond(
+            valid,
+            |s| Ok(s.bool(true)),
+            |s| {
+                let is_set = s.is_set(bag, id)?;
+                s.cond(
+                    is_set,
+                    |s| s.fail(FaultCause::ModuleError, label.into(), id),
+                    |s| s.fail_printed(bag, label.into(), id),
+                )
+            },
+        );
+        kept.map(drop)
+    }
+
     fn bag_seed(&self, scan: BagScan) -> R<CoreVal> {
         match scan {
             BagScan::Valid => Ok(self.bool(true)),
@@ -302,11 +336,11 @@ impl<'a> Spec<'a> {
     fn bag_step(
         &mut self,
         scan: BagScan,
+        bag: &CoreVal,
         acc: CoreVal,
         count: CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let cause = ArenaOp::ModuleDomain.fault_cause();
         match scan {
             BagScan::Valid => {
                 if sorts::of(&count) != Sort::Int {
@@ -316,9 +350,9 @@ impl<'a> Spec<'a> {
                 Ok(self.connect(true, acc, positive))
             }
             BagScan::Cardinality => {
-                let count = self.integer(count, cause, id)?;
+                let count = self.integer_printed(count, bag, id)?;
                 let positive = self.compare(CoreBinOp::Gt, count.clone(), self.int(0)?, id)?;
-                self.check(positive, cause, "Expected a positive bag count".into(), id)?;
+                self.check_printed(positive, bag, "Expected a positive bag count".into(), id)?;
                 self.arith(CoreBinOp::Add, acc, count, id)
             }
         }

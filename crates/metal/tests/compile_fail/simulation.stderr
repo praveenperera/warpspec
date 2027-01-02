@@ -1,0 +1,35 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/simulation.rs:5:28
+  |
+5 |     let _ = Simulator::new(model, StepRule::Successor);
+  |             -------------- ^^^^^ expected `Admitted<'_, Simulate, Model>`, found `&Model`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `warpspec_lir::admission::Admitted<'_, warpspec_lir::admission::Simulate, Model>`
+          found reference `&Model`
+note: associated function defined here
+ --> src/sim.rs
+  |
+  | impl<'m> Simulator<'m> {
+  |     /// Compiles the admitted model with the simulation kernels, which take steps by `rule`
+  |     pub fn new(admitted: Admitted<'m, Simulate, Model>, rule: StepRule) -> Result<Self> {
+  |            ^^^
+
+error[E0308]: mismatched types
+ --> tests/compile_fail/simulation.rs:6:29
+  |
+6 |     let _ = Simulator::open(model, StepRule::Successor);
+  |             --------------- ^^^^^ expected `Admitted<'_, Simulate, Model>`, found `&Model`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `warpspec_lir::admission::Admitted<'_, warpspec_lir::admission::Simulate, Model>`
+          found reference `&Model`
+note: associated function defined here
+ --> src/sim.rs
+  |
+  | impl<'m> Simulator<'m> {
+...
+  |     pub fn open(
+  |            ^^^^

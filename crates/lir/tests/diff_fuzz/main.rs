@@ -25,6 +25,7 @@ pub mod fixtures;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::{Dialect, GpuModule, emit, verify_probe};
 
@@ -430,7 +431,7 @@ fn every_model_compiles_as_host_cpp() {
                         let code = emit(&GpuModule::try_from(m.clone()).ok()?, d).ok()?;
                         let key = match d {
                             Dialect::Msl => "ulong key; fingerprint(s, key)",
-                            Dialect::Cuda => "auto key = fingerprint(s)",
+                            Dialect::Cuda => "ws_u64 key; fingerprint(s, key)",
                         };
                         let tu = format!(
                             "{}{code}\ntemplate <typename T> struct ws_probe_sink {{ void generated() {{}} void overflow() {{}} void emit(const T&) {{}} }};\nint main() {{ State s{{}}; ws_probe_sink<State> k; {key}; return (int)(successors(s, k) + invariants_hold(s) + key + CHECK_DEADLOCK); }}\n",
@@ -463,7 +464,7 @@ fn interpreter_bounds_recursion_and_nested_blocks() {
         interp::Error,
         ir::{Block, ExprKind, Int::U32, Pass, Stmt, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let u = Ty::Int(U32);
     m.declare_func("down", vec![(Pass::Value, u.clone())], u.clone(), false)
         .unwrap();
@@ -572,7 +573,7 @@ fn deep_select_chain_uses_constant_stack() {
                 stmts: vec![Stmt::Return(Some(expr))],
             },
         }],
-        meta: Default::default(),
+        meta: warpspec_lir::ir::Meta::empty(warpspec_lir::CheckCoverage::UNPRUNED),
         live: warpspec_lir::ir::Liveness::Off,
         pruned_trace: None,
         intern: None,
@@ -647,7 +648,7 @@ fn interpreter_rejects_writes_through_shared_references() {
         build::{ModuleBuilder, StagedArg as A, StagedVal as V},
         ir::{Int::U32, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     for name in ["put", "lend", "forward"] {
         m.func(name, Ty::Unit, false, |f| {
             let x = f.param("x", Ty::Int(U32), Pass::RefMut)?;

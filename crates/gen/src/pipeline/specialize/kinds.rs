@@ -8,13 +8,15 @@
 
 use std::collections::BTreeMap;
 
-use warpspec_sema::hir::{Expr, ExprId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_value::canon::Node;
 
 use super::builtin::holds_set;
 use super::env::Env;
-use super::value::{comparable, contains_model, mixed};
+use super::value::{comparable, contains_model, disjoint_value_class, mixed};
 use super::{CoreVal, R, Spec, St, sorts};
-use crate::pipeline::types::Sort;
+use crate::pipeline::analysis::FuncKind;
+use crate::pipeline::types::{DeclineReason, Sort};
 
 /// The fields of a record sort by name
 type Row = BTreeMap<String, Sort>;
@@ -74,6 +76,58 @@ fn partless(a: &Sort, b: &Sort) -> bool {
     let set = |s: &Sort| matches!(s, Sort::Set(_));
     let known = |s: &Sort| !matches!(s, Sort::Dynamic | Sort::Bottom);
     bare(a) || bare(b) || known(a) && known(b) && set(a) != set(b)
+}
+
+/// Whether any empty function in a value of `s`, a function TLC holds as `kind`, converts to the
+/// empty record: one on an interval does not, and an equality with a record fails on it
+pub(super) fn one_empty(s: &Sort, kind: FuncKind) -> bool {
+    let inner = |s: &Sort| one_empty(s, FuncKind::Unknown);
+    let converts = || kind.converts_empty_to_record() == Some(true);
+    match s {
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => true,
+        Sort::Set(x) => inner(x),
+        Sort::Tuple(xs) => (!xs.is_empty() || converts()) && xs.iter().all(inner),
+        Sort::Seq(x) => converts() && inner(x),
+        Sort::Function { dom, range } => converts() && inner(dom) && inner(range),
+        Sort::Record(fs) => fs.values().all(inner),
+        Sort::Variants(rows) => rows.iter().all(|fs| fs.values().all(inner)),
+        Sort::Dynamic => false,
+    }
+}
+
+/// Whether a value of `s` holds a set or a function of no members, whose kind it does not show
+fn unshown(s: &Sort) -> bool {
+    match s {
+        Sort::Bottom => true,
+        _ => within(s, unshown),
+    }
+}
+
+/// Whether some part of `s` has values of several kinds
+fn mixes(s: &Sort) -> bool {
+    match s {
+        Sort::Dynamic => true,
+        _ => within(s, mixes),
+    }
+}
+
+/// Whether `test` holds of a part right below `s`
+fn within(s: &Sort, test: fn(&Sort) -> bool) -> bool {
+    match s {
+        Sort::Bottom
+        | Sort::Dynamic
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model => false,
+        Sort::Set(x) | Sort::Seq(x) => test(x),
+        Sort::Tuple(xs) => xs.iter().any(test),
+        Sort::Function { dom, range } => test(dom) || test(range),
+        Sort::Record(_) | Sort::Variants(_) => {
+            sorts::rows(s).iter().any(|row| row.values().any(test))
+        }
+    }
 }
 
 /// Whether the values of `s` are all of one kind
@@ -138,6 +192,103 @@ impl<'a> Spec<'a> {
         )
     }
 
+    /// Declines a set that may have members of several kinds, which TLC compares where it builds
+    /// the set at once
+    pub(super) fn one_kind(&self, set: &CoreVal, id: Option<ExprId>) -> R<()> {
+        if uniform(&sorts::elem(&sorts::of(set))) {
+            return Ok(());
+        }
+        mixed(
+            id,
+            "membership in a set whose lazy TLC form the syntax does not tell".into(),
+        )
+    }
+
+    /// Declines a test of `x` against `set`, unless TLC answers it alike from the members of the
+    /// set and from the parts it built the set from. Every part of `x` has to be of the kind of
+    /// the members' at that place, so no comparison fails in either form, and no function in `x`
+    /// may be an empty one that fails where the equal member does not, as `empties_alike` tells
+    pub(super) fn either_form(
+        &mut self,
+        x: &CoreVal,
+        empties_alike: bool,
+        set: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let (xs, member) = (sorts::of(x), sorts::elem(&sorts::of(set)));
+        let clash = self.types.clash() && (contains_model(&xs) || contains_model(&member));
+        if clash || !alike(&xs, &member) || !empties_alike {
+            return mixed(
+                id,
+                "membership in a set whose lazy TLC form the syntax does not tell".into(),
+            );
+        }
+        self.tested_untold = true;
+        Ok(())
+    }
+
+    /// Notes `v`, the value of `e`, where it is a set that TLC keeps by parts whose kinds it does
+    /// not show: a member of `{"a"} \X {}` is compared with `"a"`, and one of
+    /// `{Q \in SUBSET {"a"} : Q = {}}` has its members compared with `"a"`
+    pub(super) fn lose_parts(&mut self, e: &'a Expr, env: &Env<'a>, st: &St, v: &CoreVal) {
+        if self.parts_lost {
+            return;
+        }
+        let sort = sorts::of(v);
+        let listed = match v {
+            CoreVal::Static(c) => matches!(c.node(), Node::Set(_)),
+            CoreVal::Dynamic(..) => matches!(
+                e.kind,
+                ExprKind::SetEnum(_)
+                    | ExprKind::SetMap(..)
+                    | ExprKind::SetFilter(..)
+                    | ExprKind::Product(_)
+                    | ExprKind::RecordSet(_)
+                    | ExprKind::FuncSet(..)
+                    | ExprKind::Builtin(
+                        BuiltinId::Union
+                            | BuiltinId::BigUnion
+                            | BuiltinId::Intersect
+                            | BuiltinId::SetMinus,
+                        _
+                    )
+            ),
+        };
+        // a set of several kinds may have others keep members of one
+        if listed && mixes(&sort) {
+            self.parts_lost = true;
+            return;
+        }
+        let hidden = match &e.kind {
+            ExprKind::Product(_) | ExprKind::RecordSet(_) | ExprKind::FuncSet(..) => {
+                sort == sorts::set(Sort::Bottom)
+            }
+            ExprKind::SetFilter(..) => unshown(&sort),
+            ExprKind::Builtin(b, _) => match b {
+                BuiltinId::Union | BuiltinId::BigUnion => sort == sorts::set(Sort::Bottom),
+                BuiltinId::Intersect | BuiltinId::SetMinus => unshown(&sort),
+                _ => false,
+            },
+            _ => false,
+        };
+        if hidden {
+            self.parts_lost = self.form(st, e, env).reduces() != Some(true);
+        }
+    }
+
+    /// Declines the program where a set tested as [`Self::either_form`] says may be one
+    /// [`Self::lose_parts`] noted, or hold its parts
+    pub(super) fn parts_shown(&self) -> Result<(), DeclineReason> {
+        match self.tested_untold && self.parts_lost {
+            false => Ok(()),
+            true => Err(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: None,
+                why: "membership in a set TLC may keep by parts an empty set does not show".into(),
+            }),
+        }
+    }
+
     /// [`Self::compared`] for the members `vs` of one set, the values of `xs`
     pub(super) fn members_compared(
         &self,
@@ -161,9 +312,12 @@ impl<'a> Spec<'a> {
         let doubt = (sorts.iter().enumerate())
             .flat_map(|(i, a)| sorts[..i].iter().map(move |b| (b, a)))
             .find(|(a, b)| !self.settles(a, b));
+        // members of two kinds fail to sort in any order, however TLC holds the others
+        let classes: Option<Vec<_>> = sorts.iter().map(disjoint_value_class).collect();
+        let fails = classes.is_some_and(|cs| cs.iter().any(|c| *c != cs[0]));
         match doubt {
-            Some((a, b)) => self.compared(a, b, id, unlisted),
-            None => Ok(()),
+            Some((a, b)) if !fails => self.compared(a, b, id, unlisted),
+            Some(_) | None => Ok(()),
         }
     }
 }

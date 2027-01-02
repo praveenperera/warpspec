@@ -1,6 +1,9 @@
 //! What every kernel is built from: parameters, loops over a launch's threads, state words,
 //! and the counters added into the stats words
 
+use warpspec_abi::kernel::INV_KEY_TOP;
+use warpspec_abi::kernel::cuda::{ST_ADDED, ST_ERR, ST_GEN_ALL, ST_GEN_IN, ST_INV};
+
 use crate::isa::{
     Atom, Body, Class, Cmp, Function, Inst, It, Kind, Mt, Op2, Reg, Space, Src, Sreg,
 };
@@ -200,7 +203,7 @@ pub(crate) fn shfl64(b: &mut Body, a: Reg, lane: u32) -> Reg {
     d
 }
 
-/// Warp-reduces the four counters and adds them into stats[0..4] from lane 0; every lane of
+/// Warp-reduces the four counters and adds them into the stats words from lane 0; every lane of
 /// the warp must reach this, so callers guard work with branches around it, never a return
 pub(crate) fn flush(b: &mut Body, stats: Reg, counts: [Reg; 4]) {
     let [a, g, c, e] = counts;
@@ -219,21 +222,18 @@ pub(crate) fn flush(b: &mut Body, stats: Reg, counts: [Reg; 4]) {
     let not0 = b.setp(Cmp::Ne, It::U32, lane, 0);
     let done = b.label();
     b.branch(not0, true, done);
-    for (k, (r, op)) in [
-        (a, Atom::Add),
-        (g, Atom::Add),
-        (c, Atom::Add),
-        (e, Atom::Or),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (at, r, op) in [
+        (ST_GEN_ALL, a, Atom::Add),
+        (ST_GEN_IN, g, Atom::Add),
+        (ST_ADDED, c, Atom::Add),
+        (ST_ERR, e, Atom::Or),
+    ] {
         let d = b.reg(Class::B64);
         b.push(Inst::Atom {
             op,
             d,
             a: stats,
-            off: 8 * k as i64,
+            off: at.offset() as i64,
             b: Src::Reg(r),
             c: None,
         });
@@ -241,20 +241,20 @@ pub(crate) fn flush(b: &mut Body, stats: Reg, counts: [Reg; 4]) {
     b.place(done);
 }
 
-/// Adds a thread's lowest failed-invariant code to stats[4] as `u32::MAX - inv`, so the most
+/// Adds a thread's lowest failed-invariant code to [`ST_INV`] as `INV_KEY_TOP - inv`, so the most
 /// of them is the lowest code and zero means none
 pub(crate) fn flush_inv(b: &mut Body, stats: Reg, inv: Reg) {
     let none = b.setp(Cmp::Eq, It::U32, inv, 0);
     let done = b.label();
     b.branch(none, true, done);
-    let key = b.op2(Op2::Sub, It::U32, 0xffff_ffffu64, inv);
+    let key = b.op2(Op2::Sub, It::U32, u64::from(INV_KEY_TOP), inv);
     let key = b.cvt(It::U64, It::U32, key);
     let d = b.reg(Class::B64);
     b.push(Inst::Atom {
         op: Atom::Max,
         d,
         a: stats,
-        off: 32,
+        off: ST_INV.offset() as i64,
         b: Src::Reg(key),
         c: None,
     });

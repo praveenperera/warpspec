@@ -180,7 +180,7 @@ Inv == n <= 6",
 }
 
 #[test]
-fn a_large_initial_filter_with_too_much_work_is_declined() {
+fn a_large_initial_filter_with_much_work_is_answered() {
     on_checker_stack(|| {
         let case = Case::new(
             "Triples",
@@ -191,17 +191,8 @@ Init == edges \in {E \in SUBSET (SUBSET (1..4)) :
 Next == UNCHANGED edges",
             "INIT Init\nNEXT Next\n",
         );
-        let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::UnsupportedFeature {
-            why,
-            ..
-        }))) = case.compile_under(&Unbounded)
-        else {
-            panic!("expected the filter's work to stop the compiler")
-        };
-        assert_eq!(
-            why,
-            "a large initial filter with more than 1000000 steps of work"
-        );
+        // every set of node sets, each with up to 4,096 triples to test
+        check(case, 65_536, 131_072, 65_536, 1);
     });
 }
 
@@ -245,5 +236,27 @@ Inv == x <= 3",
         );
         // `A` assigns `x` before it asks whether `B` may assign it
         check(case, 1, 21, 13, 7);
+    });
+}
+
+/// TLC: 12 states generated, 9 distinct, depth 4. Each ENABLED reads the state it is met in: what
+/// Init assigned so far, the successor, the source of the step or its end
+#[test]
+fn an_enabled_outside_a_stored_state_reads_the_state_it_is_met_in() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Met",
+            r"EXTENDS Naturals
+VARIABLES x, s
+vars == <<x, s>>
+Up(n) == ENABLED (x < n /\ x' = x + 1 /\ UNCHANGED s)
+Has(n) == ENABLED (n \in s /\ s' = s \ {n} /\ UNCHANGED x)
+Init == x \in 0..3 /\ s = {x} /\ Up(3)
+Next == x < 5 /\ x' = x + 1 /\ s' = s \cup {x'} /\ Has(x)' /\ ~Has(x + 1)'
+Con == Up(4) /\ Has(x)
+Act == Up(3) /\ Up(4)' /\ ENABLED <<x' \in s /\ s' = {}>>_vars",
+            "INIT Init\nNEXT Next\nCONSTRAINT Con\nACTION_CONSTRAINT Act\nCHECK_DEADLOCK FALSE\n",
+        );
+        check(case, 3, 12, 9, 4);
     });
 }

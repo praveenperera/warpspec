@@ -115,15 +115,6 @@ const VALUES: &[&str] = &[
 
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
 const GUARD_WITNESSES: &[&str] = &["multiplicity", "liveness_atoms", "enabled_overflow"];
-// what runs a compiled model on the CPU: the JIT, and the reference's rustc runners
-const RUNNERS: &[&str] = &[
-    "emitted_stop",
-    "trace_rebuild",
-    "tier0_race",
-    "view_symmetry_cmp",
-    "intern_order",
-    "pruned_invariant",
-];
 // the CLI resolves a check and picks who answers it, before and beside the search
 const DISPATCH: &[&str] = &[
     "skipped_liveness",
@@ -237,11 +228,14 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/gen/src/pipeline/specialize",
         &[
             "evaluation_order",
+            "known_sets",
             "let_effects",
             "runtime_effects",
+            "runtime_kinds",
             "successor_order",
             "pruned_invariant",
             "argument_order",
+            "unlike_values",
             "lazy_filter_errors",
         ],
     ),
@@ -258,6 +252,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/gen/src/pipeline/lower",
         &[
             "evaluation_order",
+            "known_sets",
             "pruned_invariant",
             "successor_order",
             "check_order",
@@ -275,6 +270,7 @@ const RULES: &[(&str, &[&str])] = &[
         &[
             "assigned",
             "composition",
+            "composition_places",
             "filtered_init",
             "lazy_filter_errors",
             "multiplicity",
@@ -361,7 +357,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/gen/src/pipeline/analysis/infer",
-        &["level_bounds", "possible_dump"],
+        &["composition_places", "level_bounds", "possible_dump"],
     ),
     (
         "crates/gen/src/pipeline/symmetry",
@@ -404,6 +400,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/pipeline/specialize/value",
         &[
+            "composition_places",
             "lazy_apply",
             "argument_order",
             "lazy_filter_errors",
@@ -520,7 +517,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["trace_validation", "invariant_replay", "trace_rebuild"],
     ),
     (
-        "crates/host/src/model_abi",
+        "crates/host/src/compiled",
         &["emitted_stop", "trace_rebuild", "replay_raise"],
     ),
     (
@@ -556,6 +553,7 @@ const RULES: &[(&str, &[&str])] = &[
         &[
             "assigned",
             "composition",
+            "composition_places",
             "multiplicity",
             "let_effects",
             "startup",
@@ -718,7 +716,6 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/pcal/", &["startup_errors"]),
     ("crates/ptx/", ENGINE_TESTS),
     ("crates/ptx/fixtures/", &["liveness_atoms"]),
-    ("crates/reference/", RUNNERS),
     (
         "crates/sema/",
         &["operator_scope", "instance_refs", "copied_operators"],
@@ -766,10 +763,15 @@ const RULES: &[(&str, &[&str])] = &[
             "spec_conjuncts",
             "property_instances",
             "instance_enabled",
+            "parameterized_enabled",
             "overrides",
             "standard_replacement",
             "startup_scope",
         ],
+    ),
+    (
+        "crates/sema/src/resolve/fresh",
+        &["instance_enabled", "parameterized_enabled"],
     ),
     ("crates/store/", &["symmetry_storage", "full_table"]),
     ("crates/store/src/dense", &["dense_bitmap"]),
@@ -941,9 +943,17 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("src/gen", &["generator_record"]),
     ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
-    ("src/runner", RUNNERS),
-    ("src/engine", RUNNERS),
-    ("src/engine", &["warm_cache"]),
+    (
+        "src/runner",
+        &[
+            "emitted_stop",
+            "trace_rebuild",
+            "tier0_race",
+            "view_symmetry_cmp",
+            "intern_order",
+            "pruned_invariant",
+        ],
+    ),
     (SUITE, SHARED_TESTS),
     ("tests/soundness_audit/fixtures/", &["hostile_text"]),
     ("tests/soundness_audit/support.rs", SHARED_TESTS),
@@ -1227,10 +1237,6 @@ mod tests {
             ("src/main.rs", "runtime_effects"),
             ("src/report.rs", "stop_totals"),
             ("src/runner/jit.rs", "trace_rebuild"),
-            ("src/engine.rs", "warm_cache"),
-            ("src/engine.rs", "pruned_invariant"),
-            ("crates/reference/Cargo.toml", "emitted_stop"),
-            ("crates/reference/src/engine.rs", "trace_rebuild"),
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
             assert!(selected.contains(module), "{path}: {selected:?}");

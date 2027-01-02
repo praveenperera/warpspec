@@ -17,7 +17,8 @@
 //! `ws_below` another; the ordered walk is inlined into the step
 
 use warpspec_abi::TracedBuild;
-use warpspec_abi::walk::{GAMMA, MAX_DEVICE_RETRIES, RETRY_SEED, StepRule};
+use warpspec_abi::kernel::{self, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
+use warpspec_abi::walk::{GAMMA, MAX_DEVICE_RETRIES, MIX_1, MIX_2, RETRY_SEED, StepRule};
 use warpspec_lir::ir::Module;
 use warpspec_lir::traced::TraceWalk;
 
@@ -27,23 +28,19 @@ use crate::isa::{
     Sreg, Sym,
 };
 use crate::kernels::{
-    INVARIANTS_FN, Kernels, entry, entry_addr, entry_points, func_n, invariant_code, kernel_params,
-    load_state, mov, shfl64, store_state, tid, update,
+    Kernels, entry, entry_addr, entry_points, func_n, invariant_code, kernel_params, load_state,
+    mov, shfl64, store_state, tid, update,
 };
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, TraceArgs, TraceSink};
 
-/// cu/sim.cuh's walk states
-const RUNNING: u64 = 0;
-const DONE: u64 = 1;
-const FAILED: u64 = 2;
-const ABANDONED: u64 = 3;
-
-const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
-const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
-const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
+// a walk's status is the low half of a 64-bit word here
+const RUNNING: u64 = kernel::WALK_RUNNING as u64;
+const DONE: u64 = kernel::WALK_DONE as u64;
+const FAILED: u64 = kernel::WALK_FAILED as u64;
+const ABANDONED: u64 = kernel::WALK_ABANDONED as u64;
 
 /// Words of a walk record
-const WALK_WORDS: u64 = 6;
+const WALK_WORDS: u64 = kernel::cuda::WALK_WORDS as u64;
 
 const BELOW_FN: &str = "ws_below";
 const STEP_FN: &str = "ws_sim_step";
@@ -64,7 +61,7 @@ pub(crate) fn module(m: &Module, rule: StepRule, target: Target) -> R<Ptx> {
         pruned: PrunedCodes::of(&m.meta),
     };
     let funcs = vec![
-        k.state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
+        k.invariants_fn(&mut data)?,
         below_fn(),
         step_fn(&k, rule, &m.meta.tlc_action_ids, &mut data)?,
         start(w),
@@ -86,10 +83,10 @@ pub(crate) fn module(m: &Module, rule: StepRule, target: Target) -> R<Ptx> {
 fn mix(b: &mut Body, z: Reg) -> Reg {
     let s = b.op2(Op2::Shr, It::U64, z, 30);
     let z = b.op2(Op2::Xor, It::U64, z, s);
-    let z = b.op2(Op2::Mul, It::U64, z, 0xBF58_476D_1CE4_E5B9);
+    let z = b.op2(Op2::Mul, It::U64, z, MIX_1);
     let s = b.op2(Op2::Shr, It::U64, z, 27);
     let z = b.op2(Op2::Xor, It::U64, z, s);
-    let z = b.op2(Op2::Mul, It::U64, z, 0x94D0_49BB_1331_11EB);
+    let z = b.op2(Op2::Mul, It::U64, z, MIX_2);
     let s = b.op2(Op2::Shr, It::U64, z, 31);
     b.op2(Op2::Xor, It::U64, z, s)
 }

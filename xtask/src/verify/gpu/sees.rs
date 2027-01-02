@@ -85,7 +85,7 @@ impl Toolkit<'_> {
         fs::create_dir_all(&self.scratch)?;
         for fault in Fault::ALL {
             let file = |ending: &str| self.scratch.join(format!("{}.{ending}", fault.name()));
-            fs::write(file("ptx"), fault.ptx())?;
+            fs::write(file("ptx"), fault.planted().ptx())?;
             let mut ptxas = self.tool("ptxas");
             ptxas.args(["-arch", arch]).arg(file("ptx"));
             printed(ptxas.arg("-o").arg(file("cubin")))?;

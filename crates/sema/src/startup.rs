@@ -9,7 +9,7 @@ use std::ops::Deref;
 use warpspec_abi::wire::claim::{ArtifactId, StartupId};
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
-use crate::hir::{ConstId, Expr, ExprId, LetGroup};
+use crate::hir::{ConstId, Expr, ExprId, LetGroup, OpId};
 use crate::plan::{CheckPlan, ResolvedProgram};
 use crate::symmetry::SymmetryGroup;
 
@@ -334,6 +334,8 @@ pub struct CompilerView<'s> {
     pub checks: ActiveChecks<'s>,
     /// Next's actions as startup split them, in TLC's order
     pub actions: Vec<StartupAction<'s>>,
+    /// Resolved expressions indexed by id, for resolving captured lazy arguments
+    pub exprs: HashMap<ExprId, &'s Expr>,
     /// LET groups indexed by the first definition's body id, for resolving captured definitions
     pub let_groups: HashMap<ExprId, &'s LetGroup>,
     /// The evaluated symmetry group, decomposed into independent direct-product factors
@@ -462,11 +464,27 @@ pub struct CheckSource {
 /// evaluates it where the check reads it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeferredBinding {
-    /// An operator argument not yet evaluated
+    /// An operator argument not yet evaluated, past the [`CAPTURED_ARGUMENTS`] of its scope
     Argument,
-    /// An operator passed as an argument
+    /// An operator passed as an argument, past the [`CAPTURED_ARGUMENTS`] of its scope, or one
+    /// nothing defines
     Operator,
     /// A LET definition, identified by its body expression id
+    Definition(ExprId),
+}
+
+/// How many lazy arguments and operators a captured scope names. Each carries a scope of its own, and the
+/// arguments of an unfolded recursion share theirs, which a captured scope repeats at each use
+pub const CAPTURED_ARGUMENTS: usize = 64;
+
+/// An operator startup passed as an argument
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedOperator {
+    /// A module definition, whose scope is empty
+    Global(OpId),
+    /// The LAMBDA with this body, in the scope it was written in
+    Lambda(ExprId),
+    /// The LET definition with this body, whose scope's innermost frame is its LET's
     Definition(ExprId),
 }
 
@@ -475,6 +493,10 @@ pub enum DeferredBinding {
 pub enum CapturedBinding {
     /// A value startup computed, or why it has no canonical form
     Value(Result<CanonValue, AdmissionError>),
+    /// A lazy argument expression with the scope its free locals read
+    Argument(ExprId, Box<CapturedScope>),
+    /// An operator argument with the scope its free locals read
+    Operator(CapturedOperator, Box<CapturedScope>),
     /// A binding that is no value
     Deferred(DeferredBinding),
 }

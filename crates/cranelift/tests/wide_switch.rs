@@ -3,6 +3,7 @@
 //! and on every edge value the two builds and the LIR interpreter must agree bit for bit
 
 use warpspec_cranelift::compile_functions;
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Stmt};
 
@@ -113,7 +114,7 @@ fn wide_matches_agree_with_rustc_and_the_interpreter() {
         build::{ModuleBuilder, StagedVal as V},
         ir::{Pass, Ty},
     };
-    let mut builder = ModuleBuilder::new();
+    let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let u = Ty::Int(Int::U64);
     for &name in NAMES {
         builder

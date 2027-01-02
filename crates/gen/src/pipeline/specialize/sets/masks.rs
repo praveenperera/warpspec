@@ -10,7 +10,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
 use super::super::folds::Values;
-use super::super::{Halt, MAX_NARROWED, R, Spec, St, sorts, static_bool};
+use super::super::{Before, Halt, MAX_NARROWED, R, Spec, St, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
 use crate::pipeline::analysis::{FuncKind, Shape, ShapeId};
@@ -77,14 +77,14 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Values> {
-        // an intermediate state gives unprimed reads values of its own
-        let probe = match self.intermediate {
-            None => {
+        // the states a composition walks through give unprimed reads values of their own
+        let probe = match st.before {
+            Before::Stored => {
                 let (stage, raising) = (self.stage, self.raising);
                 self.probes
                     .probe((kind, width, body), env, st, stage, raising)
             }
-            Some(_) => None,
+            Before::Walked { .. } => None,
         };
         if let Some(probe) = &probe
             && let Some(values) = self.answered(probe, universe, st)?
@@ -404,16 +404,7 @@ impl<'a> Spec<'a> {
 
     /// The strings and model values lowering can meet, or more
     fn atoms(&self) -> AtomCounts {
-        let models = self.models.as_ref().and_then(|models| match models.node() {
-            Node::Set(xs) => Some(xs.len()),
-            Node::Bool(_)
-            | Node::Int(_)
-            | Node::Str(_)
-            | Node::Model(_)
-            | Node::Seq(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => None,
-        });
+        let models = self.models.as_ref().map(|models| models.len());
         AtomCounts {
             strs: self.input.names.len(),
             models: models.unwrap_or(usize::MAX),

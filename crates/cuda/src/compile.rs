@@ -12,7 +12,7 @@ mod nvrtc;
 use std::fmt;
 
 use crate::driver::{Device, DriverError, Image, Module};
-use crate::{Model, Program};
+use crate::{Model, ModelMeta, Program};
 use cache::CacheStatus;
 pub use cache::{CUBIN_CACHE_MAGIC, KERNEL_HEAD, PTX_CACHE_HEADER, is_kernel_head};
 pub(crate) use cache::{read_cached_with_prefix, write_cached};
@@ -20,6 +20,7 @@ pub(crate) use direct::target;
 pub use direct::{compile_direct, compile_direct_for_device, compile_direct_program};
 pub use error::CompileError;
 pub use nvrtc::{compile, compile_program, options};
+use warpspec_lir::admission::{self, Mode};
 
 /// A model's kernels, compiled or read from the cache, with the model they were compiled
 /// from. The state layout the search sizes its buffers by is the one the kernels were built for
@@ -50,6 +51,23 @@ impl fmt::Display for Compiler {
         match self {
             Self::Nvrtc(v) => write!(f, "NVRTC {v}"),
             Self::DirectPtx => f.write_str("the built-in direct PTX emitter"),
+        }
+    }
+}
+
+impl admission::Artifact for Kernels {
+    fn meta(&self) -> &ModelMeta {
+        self.model.meta()
+    }
+
+    fn holds(&self, mode: Mode) -> bool {
+        match (self.program, mode) {
+            (Program::Search, Mode::Search | Mode::Compact | Mode::Trace)
+            | (Program::Simulate(_), Mode::Simulate) => true,
+            (Program::Search, Mode::Simulate | Mode::Live)
+            | (Program::Simulate(_), Mode::Search | Mode::Compact | Mode::Trace | Mode::Live) => {
+                false
+            }
         }
     }
 }
@@ -170,6 +188,8 @@ mod tests {
     use warpspec_lir::gpu::{Blocker, IntegerLimit};
     use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
+    const CONSTANTS: &str = "#define WS_ST_ERR 3u\n";
+
     #[test]
     fn a_ptx_only_cache_hit_depends_on_the_compilation_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -199,6 +219,7 @@ mod tests {
                 "M",
                 "module",
                 GENERATOR_CONTRACT_HASH,
+                CONSTANTS,
             );
             assert!(write_program(&cache, &key, None, Some(ptx)));
             let ((code, text), status) = producer
@@ -228,7 +249,7 @@ mod tests {
             source: "model",
         };
         let key = |producer: Producer<'_>, arch, program, abi| {
-            producer.key(arch, program, "M", "module", abi)
+            producer.key(arch, program, "M", "module", abi, CONSTANTS)
         };
         let current = |producer| key(producer, "sm_120", Program::Search, GENERATOR_CONTRACT_HASH);
         let ptx = direct((13, 2));
@@ -267,6 +288,54 @@ mod tests {
             assert!(read_program(&cache, &other).is_none());
         }
         assert_ne!(current(nvrtc("13.2")), current(nvrtc("13.1")));
+    }
+
+    /// Kernels compiled with one value of a constant are never served to a host built with
+    /// another, whichever compiler made them
+    #[test]
+    fn every_kernel_constant_is_part_of_the_cache_key() {
+        use warpspec_abi::kernel::{KernelConst, KernelValue, SHARED, cuda};
+        use warpspec_lir::{define_constants, kernel_constants};
+
+        let table: Vec<KernelConst> = SHARED.iter().chain(cuda::CONSTANTS).copied().collect();
+        let render = |table: &[KernelConst]| define_constants(table, Dialect::Cuda);
+        let built = render(&table);
+        assert_eq!(built, kernel_constants(Dialect::Cuda));
+        let keys = |constants: &str| {
+            let nvrtc = Producer::Nvrtc {
+                version: "13.2",
+                options: &[],
+                source: "model",
+            };
+            let search = [Producer::Direct { driver: None }, nvrtc].map(|producer| {
+                producer.key(
+                    "sm_120",
+                    Program::Search,
+                    "M",
+                    "module",
+                    GENERATOR_CONTRACT_HASH,
+                    constants,
+                )
+            });
+            (
+                search,
+                crate::live::live_key("sm_120", "1", "{}", "module", constants),
+            )
+        };
+        let (search, live) = keys(&built);
+        assert_eq!(keys(&built), (search.clone(), live.clone()));
+        for i in 0..table.len() {
+            let mut changed = table.clone();
+            changed[i].value = match changed[i].value {
+                KernelValue::U32(v) => KernelValue::U32(v ^ 1),
+                KernelValue::U64(v) => KernelValue::U64(v ^ 1),
+            };
+            let (other, other_live) = keys(&render(&changed));
+            for (key, other) in search.iter().zip(&other) {
+                assert_ne!(key, other, "{}", table[i].name);
+            }
+            assert_ne!(live, other_live, "{}", table[i].name);
+        }
     }
 
     #[test]
@@ -400,7 +469,7 @@ mod tests {
         use warpspec_lir::ir::{Int, Pass, Ty};
 
         let mut m = warpspec_gen::fixtures::width(1).into_module();
-        let mut checks = ModuleBuilder::new();
+        let mut checks = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
         checks
             .func("invariants_hold", Ty::Int(Int::U32), false, |f| {
                 let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
@@ -457,7 +526,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(ir.meta.pruned_checks && ir.meta.pruned_lowered);
+        assert!(ir.meta.checks.pruned_codes().is_some());
         cuda_model("pruned", ir.clone())
     }
 
@@ -752,25 +821,16 @@ mod tests {
 
     #[test]
     fn agrees_and_nvrtc_preserve_refusal_kinds() {
-        use serde_json::json;
         use warpspec_lir::gpu::Kind;
-        use warpspec_lir::meta::{ModelMeta, Pruned};
+        use warpspec_lir::meta::ModelMeta;
+        use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks};
 
-        let base_meta = ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata");
-        let ir = warpspec_lir::ir::Meta {
-            words: 1,
-            ..warpspec_lir::ir::Meta::default()
-        };
+        let base_meta = ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None);
+        let ir = warpspec_gen::fixtures::width(1).meta.clone();
         assert!(agrees(&ir, &base_meta).is_ok());
 
         let mut skipped = base_meta.clone();
-        skipped.pruned = Pruned::Skipped;
+        skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
         let err = agrees(&ir, &skipped).expect_err("skipped pruned checks must be refused");
         assert_eq!(err.kind, Kind::PrunedChecks);
         assert_eq!(
@@ -784,7 +844,8 @@ mod tests {
         ));
 
         let mut dropped = base_meta;
-        dropped.dropped_checks = true;
+        dropped.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
         let err = agrees(&ir, &dropped).expect_err("dropped checks must be refused");
         assert_eq!(err.kind, Kind::UnsupportedConstruct);
         assert_eq!(

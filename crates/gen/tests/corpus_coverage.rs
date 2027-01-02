@@ -31,15 +31,17 @@ fn configured_processes_keep_a_listed_domain() {
     });
 }
 
+/// TLC fails to sort the domain `q \cup {"client"}` before the first state, which the compiler
+/// finds out too: Init has no state to compile
 #[test]
-fn interval_replacements_and_typed_model_mismatches_still_decline() {
+fn interval_replacements_and_typed_model_mismatches_fail_in_init() {
     on_checker_stack(|| {
         for binding in ["q <- Ids", "q = {Q_a}"] {
             let cfg = format!("CONSTANT {binding}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
             Case::new("Client", CLIENT, &cfg).declines(
                 End::InitError,
                 (0, 0, 0),
-                Decline::Identity,
+                Decline::InitialEvaluation,
             );
         }
     });
@@ -176,7 +178,7 @@ Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {3, 4} |-> k]
         )
         .compiles(End::Pass, (4, 8, 4));
 
-        // a record fails on the key even where the function of an unknown form is empty
+        // TLC leaves an empty function of any form as it is at an integer
         Case::new(
             "RecordForm",
             r#"EXTENDS Integers
@@ -186,7 +188,18 @@ Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {y \in {"a"} : x > 0} |-> 1]
         \/ x = 1 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]"#,
             cfg,
         )
-        .stops(End::Pass, Some((2, 3, 2)), Some(TrapReason::MixedKinds));
+        .compiles(End::Pass, (2, 3, 2));
+
+        // a record with a field fails on the key
+        Case::new(
+            "FilledRecordForm",
+            r#"EXTENDS Integers
+VARIABLES f, x
+Init == x = 1 /\ f \in {[a |-> 1], [k \in {} |-> 1]}
+Next == x = 1 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]"#,
+            cfg,
+        )
+        .compiles(End::NextError, (2, 3, 1));
     });
 }
 
@@ -207,10 +220,10 @@ fn explicit_history_limits_keep_checked_element_slots() {
                 let VarRepr::Function { range, .. } = &layout.plan().schema.vars[0].repr else {
                     panic!("expected a reader function")
                 };
-                let VarRepr::Seq { max_len, elem, .. } = &**range else {
+                let VarRepr::Seq { len, elem, .. } = &**range else {
                     panic!("expected checked element slots")
                 };
-                assert_eq!(*max_len, expected);
+                assert_eq!(len.most(), expected);
                 assert_eq!(**elem, VarRepr::Interned);
             });
         }

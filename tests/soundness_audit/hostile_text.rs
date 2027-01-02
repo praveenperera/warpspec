@@ -6,7 +6,10 @@
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
-use crate::evaluation_order::{Decline as SearchDecline, assert_declined, assert_declined_after};
+use crate::evaluation_order::{
+    Decline as SearchDecline, assert_decline_noted, assert_declined, assert_declined_after,
+    leaves_initial_open,
+};
 use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -1222,38 +1225,34 @@ fn unlisted_sets_do_not_become_json_strings() {
                 "--json",
             ]);
             let v = json(&out);
-            if matches!(b, "jit" | "rustc") {
-                assert_record_refusal(b, out.status.code(), &v);
-            } else {
-                assert_eq!(out.status.code(), Some(12), "{b}: {v}");
-                assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-                if view.is_empty() {
-                    assert_eq!(v["trace_dumps"][0]["format"], "json", "{b}: {v}");
-                    let dump: Value =
-                        serde_json::from_slice(&std::fs::read(&dest).unwrap()).unwrap();
-                    let subsets = dump["counterexample"]["state"][0][1]["x"]
-                        .as_array()
-                        .unwrap();
-                    assert_eq!(subsets.len(), 8192, "{b}");
-                    let mut expected = (0..8192)
-                        .map(|mask| {
-                            (1..=13)
-                                .filter(|n| mask & (1 << (n - 1)) != 0)
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>();
-                    expected.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-                    for (subset, members) in subsets.iter().zip(expected) {
-                        assert_eq!(subset, &json!(members), "{b}");
-                    }
-                    continue;
+            assert!(!forced(b) || leaves_initial_open(&v), "{b}: {v}");
+            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+            if view.is_empty() {
+                assert_eq!(v["trace_dumps"][0]["format"], "json", "{b}: {v}");
+                let dump: Value = serde_json::from_slice(&std::fs::read(&dest).unwrap()).unwrap();
+                let subsets = dump["counterexample"]["state"][0][1]["x"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(subsets.len(), 8192, "{b}");
+                let mut expected = (0..8192)
+                    .map(|mask| {
+                        (1..=13)
+                            .filter(|n| mask & (1 << (n - 1)) != 0)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                expected.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+                for (subset, members) in subsets.iter().zip(expected) {
+                    assert_eq!(subset, &json!(members), "{b}");
                 }
-                assert!(v.get("trace_dumps").is_none(), "{b}: {v}");
-                let check = &v["postcondition"]["checked"][0];
-                assert_eq!(check["name"], "_JsonTrace", "{b}: {v}");
-                assert_eq!(check["kind"], "postcondition", "{b}: {v}");
-                assert_eq!(check["outcome"], "failed", "{b}: {v}");
+                continue;
             }
+            assert!(v.get("trace_dumps").is_none(), "{b}: {v}");
+            let check = &v["postcondition"]["checked"][0];
+            assert_eq!(check["name"], "_JsonTrace", "{b}: {v}");
+            assert_eq!(check["kind"], "postcondition", "{b}: {v}");
+            assert_eq!(check["outcome"], "failed", "{b}: {v}");
             assert!(
                 !dest.exists() || std::fs::metadata(dest).unwrap().len() == 0,
                 "{b}: {v}"
@@ -1689,8 +1688,8 @@ fn search_time_string_order_is_not_lexical() {
                         "TLC's order of names is not known here: compared strings first made during search",
                     ),
                 };
-                assert_declined(b, out.status.code(), &v, why);
-                continue;
+                assert!(leaves_initial_open(&v), "{i} {b}: {v}");
+                assert_decline_noted(b, &v, why);
             }
             assert_eq!(out.status.code(), Some(12), "{i} {b}: {v}");
             assert_eq!(v["prints"], json!([]), "{b}: {v}");

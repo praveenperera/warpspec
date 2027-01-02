@@ -514,8 +514,6 @@ fn iterating_a_written_record_follows_the_names_order() {
     follows_tlc(&case);
 }
 
-const PARTS: Stop =
-    Stop::Identity("a comparison with a set TLC may compare by parts of several kinds");
 const LAZY: Stop =
     Stop::Identity("membership in a set whose lazy TLC form the syntax does not tell");
 
@@ -524,7 +522,7 @@ fn check_product(name: &str, tla: &Path, cfg: &Path, decline: Option<Stop>, answ
         let (code, v) = check(tla, cfg, backend, &[]);
         let at = format!("{name} on {backend}");
         if let Some(why) = decline.filter(|_| forced(backend)) {
-            audit::assert_declined(&at, code, &v, why);
+            audit::assert_declined_from(&at, code, &v, why, &answer);
         } else {
             audit::assert_answer(&at, code, &v, &answer);
         }
@@ -537,8 +535,8 @@ fn check_product(name: &str, tla: &Path, cfg: &Path, decline: Option<Stop>, answ
 /// walk meets it. A lazy union tests the operand TLC computed at once first, the rest in written
 /// order, and stops at the first that holds, and two products compare their field sets in the
 /// same lockstep. Each spec interns `b` before
-/// `c` before `a`, so the products' walks meet `b` first. The default check gives TLC
-/// 2026.11.28's answer; the compiled backends give it too or refuse before searching
+/// `c` before `a`, so the products' walks meet `b` first. Every backend gives TLC
+/// 2026.11.28's answer
 #[test]
 fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -551,14 +549,12 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[b |-> 1, c |-> 2]}",
             format!(r"s \subseteq {product}"),
             raised,
-            None,
         ),
         (
             "RcdLockAlias",
             "{[b |-> 1, c |-> 2]}",
             r#"LET R == [a : {}, b : {"bad"}] IN s \subseteq R"#.to_string(),
             raised,
-            None,
         ),
         // one field against two: false before any field is tested
         (
@@ -566,7 +562,6 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[b |-> 1]}",
             format!(r"s \subseteq {product}"),
             Ends::Violates,
-            None,
         ),
         // c is interned first here, so the walk meets c against b and stops false
         (
@@ -574,21 +569,18 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[c |-> 2, b |-> 1]}",
             format!(r"s \subseteq {product}"),
             Ends::Violates,
-            None,
         ),
         (
             "RcdLockUnionHolds",
             "{[b |-> 1, c |-> 2]}",
             format!(r"s \subseteq ([b : {{1}}, c : {{2}}] \cup {product})"),
             Ends::Passes(1, 2, 1),
-            None,
         ),
         (
             "RcdLockUnionRaises",
             "{[b |-> 1, c |-> 2]}",
             format!(r"s \subseteq ({product} \cup [b : {{1}}, c : {{2}}])"),
             raised,
-            None,
         ),
         // TLC keeps a lazy union with its enumerated operand first, so the literal holds the
         // candidate before the product compares 2 with "bad", whichever side it is written on
@@ -597,35 +589,30 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[a |-> 1, b |-> 2]}",
             format!(r"s \subseteq ({product} \cup {{[a |-> 1, b |-> 2]}})"),
             Ends::Passes(1, 2, 1),
-            None,
         ),
         (
             "RcdLockUnionWritten",
             "{[a |-> 1, b |-> 2]}",
             format!(r"s \subseteq ({{[a |-> 1, b |-> 2]}} \cup {product})"),
             Ends::Passes(1, 2, 1),
-            None,
         ),
         (
             "RcdLockIn",
             "{[b |-> 1, c |-> 2]}",
             format!(r"\A r \in s : r \in {product}"),
             raised,
-            None,
         ),
         (
             "RcdLockNotIn",
             "{[b |-> 1, c |-> 2]}",
             format!(r"\A r \in s : r \notin {product}"),
             raised,
-            None,
         ),
         (
             "RcdLockProducts",
             "{[b |-> 1, c |-> 2]}",
             format!(r"[b : {{1}}, c : {{2}}] = {product}"),
             raised,
-            Some(PARTS),
         ),
         // a record compares its whole domain first
         (
@@ -633,10 +620,9 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[b |-> 1, c |-> 2]}",
             r#"\A r \in s : r = [a |-> 1, b |-> "bad"]"#.to_string(),
             Ends::Violates,
-            None,
         ),
     ];
-    for (name, init, inv, tlc, decline) in cases {
+    for (name, init, inv, tlc) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -649,9 +635,7 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
         for backend in EVERY_BACKEND {
             let (code, v) = check(&tla, &cfg, backend, &[]);
             let at = format!("{name} on {backend}");
-            if let Some(why) = decline.filter(|_| forced(backend)) {
-                audit::assert_declined(&at, code, &v, why);
-            } else if matches!(tlc, Ends::Raises(..)) {
+            if matches!(tlc, Ends::Raises(..)) {
                 audit::assert_answer(
                     &at,
                     code,
@@ -732,7 +716,7 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
                 (1, 1, 1),
                 &[json!({"s":"{[b |-> \"bad\", a |-> 1]}","t":"{[b |-> 0, c |-> 1]}"})],
             ),
-            Some(PARTS),
+            None,
         ),
         (
             "HeldRcdDefField",
@@ -773,7 +757,7 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
                 (1, 1, 1),
                 &[json!({"u":"{[a |-> 1, b |-> 0], [a |-> 2, b |-> 0]}"})],
             ),
-            Some(Stop::MemberOrder),
+            Some(Stop::SetOrder),
         ),
         // the same once a successor holds the union
         (
@@ -860,7 +844,7 @@ fn a_record_product_inside_a_compared_value_walks_its_fields() {
         (
             "NestLiteral",
             format!("Cardinality({{{bad}, {{{ok}}}}}) = 7"),
-            Some(Stop::SetOrder),
+            None,
         ),
         (
             "NestShape",
@@ -875,12 +859,23 @@ fn a_record_product_inside_a_compared_value_walks_its_fields() {
         (
             "NestExcept",
             format!(r"[[r \in {{{bad}}} |-> 0] EXCEPT ![{ok}] = 1] = 0"),
-            None,
+            Some(Stop::SetOrder),
         ),
         (
             "NestAtAt",
             format!("(({bad} :> 0) @@ ({ok} :> 1)) = 0"),
-            None,
+            Some(Stop::SetOrder),
+        ),
+        // a passing test here would show a key lost or joined without TLC's comparison
+        (
+            "NestAtAtSize",
+            format!("Cardinality(DOMAIN (({bad} :> 0) @@ ({ok} :> 1))) = 2"),
+            Some(Stop::SetOrder),
+        ),
+        (
+            "NestExceptKept",
+            format!(r"[[r \in {{{bad}}} |-> 0] EXCEPT ![{ok}] = 1][{bad}] = 0"),
+            Some(Stop::SetOrder),
         ),
     ];
     for (name, inv, decline) in cases {

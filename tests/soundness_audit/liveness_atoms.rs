@@ -71,9 +71,6 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{property} {b} {extra:?}: {v}");
-                if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
@@ -544,10 +541,6 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                let composed = name == "CdotMaskedError";
-                if left_to_interpreter(&at, (b, extra), composed, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
@@ -661,28 +654,18 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
     }
 }
 
-/// An atom failing on the first initial state, the states TLC counts and whether the compiled
-/// backends take it
+/// An atom failing on the first initial state and the states TLC counts
 struct InitAtomCase {
     atom: &'static str,
     generated: u64,
-    compiled: bool,
 }
 
 const fn init_atom(atom: &'static str, generated: u64) -> InitAtomCase {
-    InitAtomCase {
-        atom,
-        generated,
-        compiled: true,
-    }
+    InitAtomCase { atom, generated }
 }
 
 fn check_init_atom(case: InitAtomCase) {
-    let InitAtomCase {
-        atom,
-        generated,
-        compiled,
-    } = case;
+    let InitAtomCase { atom, generated } = case;
     let text = format!(
         r"---- MODULE InitAtom ----
 EXTENDS Integers, FiniteSets
@@ -716,9 +699,6 @@ L == <>({atom})
         ]);
         let v = json(&out);
         let at = format!("{atom} {b}: {v}");
-        if left_to_interpreter(&at, (b, &[]), !compiled, out.status.code(), &v) {
-            continue;
-        }
         assert_eq!(out.status.code(), Some(75), "{at}");
         assert_eq!(v["error"]["kind"], "property_evaluation", "{at}");
         let s = stop_totals(&v);
@@ -737,8 +717,7 @@ crate::support::case_tests! {
     member => init_atom(r"1 \in F", 2),
     not_member => init_atom(r"1 \notin F", 2),
     member_in_exists => init_atom(r"\E i \in {1} : i \in F", 2),
-    // no compiler lists an infinite set
-    cardinality => InitAtomCase { compiled: false, ..init_atom(r"Cardinality(F) = 1", 2) },
+    cardinality => init_atom(r"Cardinality(F) = 1", 2),
     division => init_atom(r"1 \div y = 1", 2),
     enabled_member => init_atom(r"ENABLED (x' = 1 /\ 1 \in F)", 2),
     intersection => init_atom(r"1 \in (F \cap {1})", 5),
@@ -1689,10 +1668,6 @@ P == [][IF n = 0 THEN Q ELSE ~Q]_n
             ]);
             let v = json(&out);
             let at = format!("{} {b}: {v}", c.name);
-            let composed = c.name.contains("Cdot");
-            if left_to_interpreter(&at, (b, &[]), composed, out.status.code(), &v) {
-                continue;
-            }
             assert_eq!(out.status.code(), Some(c.exit), "{at}");
             if let Some(want) = c.pass_counts {
                 assert_eq!(v["result"], "ok", "{at}");
@@ -2244,11 +2219,6 @@ Prop == [](ENABLED ({action}) ~> x = 1)
             let (code, v) =
                 crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
             let at = format!("{action} on {backend}: {v}");
-            // Compiled checks decline filters with uncertain fault order and ENABLED
-            // on a partially assigned witness. Cold auto must answer either case
-            if left_to_interpreter(&at, (backend, &[]), true, code, &v) {
-                continue;
-            }
             assert_eq!(code, Some(exit), "{at}");
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
@@ -2286,6 +2256,7 @@ fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: D
     check_witness_atom(init, next, action, goal, want, AtomSupport::Interpreter);
 }
 
+/// Which backends answer an atom past the initial states, whose errors every backend gives
 #[derive(Clone, Copy)]
 enum AtomSupport {
     Interpreter,
@@ -2325,7 +2296,18 @@ Prop == [](({guard}ENABLED ({action})) ~> {goal})
         let (code, v) =
             crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
         let at = format!("{action} on {backend}: {v}");
-        let deferred = matches!(support, AtomSupport::Interpreter);
+        let deferred = match (support, want) {
+            (AtomSupport::Interpreter, DeferredAtom::Successor | DeferredAtom::Pass) => true,
+            (
+                AtomSupport::Interpreter,
+                DeferredAtom::Undefined
+                | DeferredAtom::Incomplete
+                | DeferredAtom::Membership
+                | DeferredAtom::Runtime
+                | DeferredAtom::Module,
+            )
+            | (AtomSupport::All, _) => false,
+        };
         if left_to_interpreter(&at, (backend, &[]), deferred, code, &v) {
             continue;
         }
@@ -2588,8 +2570,10 @@ P == [](ENABLED (x' = 1 /\ {action}) ~> x = 1)
             let (code, v) =
                 crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
             let at = format!("{action} on {backend}: {v}");
-            // explicit compiled backends have no operand plan for this Java method
-            if left_to_interpreter(&at, (backend, &[]), action.contains("SortSeq"), code, &v) {
+            // explicit compiled backends have no operand plan for this Java method, and the
+            // interpreter checks only the initial state for them
+            let unplanned = want.is_none() && action.contains("SortSeq");
+            if left_to_interpreter(&at, (backend, &[]), unplanned, code, &v) {
                 continue;
             }
             let Some(message) = want else {

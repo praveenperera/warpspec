@@ -164,19 +164,14 @@ fn a_constant_bag_keeps_its_operators_limit() {
             assert_passed(&at, &check("n' = n", sum, engine), (1, 2, 1));
         }
     }
-    for (limited, planned) in [
-        ("BagUnion({SetToBag(1..6), SetToBag(7..12)}) # <<>>", false),
-        ("BagOfAll(LAMBDA e : e, SetToBag(1..11)) # <<>>", false),
-        (r"([i \in 1..10 |-> 1] @@ (11 :> 1)) # <<>>", true),
+    for limited in [
+        "BagUnion({SetToBag(1..6), SetToBag(7..12)}) # <<>>",
+        "BagOfAll(LAMBDA e : e, SetToBag(1..11)) # <<>>",
+        r"([i \in 1..10 |-> 1] @@ (11 :> 1)) # <<>>",
     ] {
         for engine in crate::harness::active_backends(ALL) {
             let at = format!("{limited} on {engine}");
-            let answer = check("n' = n", limited, engine);
-            if planned || DYNAMIC.contains(&engine) {
-                assert_limited(&at, &answer, 75, 1);
-            } else {
-                assert_declined(&at, &answer, "generation", "unsupported");
-            }
+            assert_limited(&at, &check("n' = n", limited, engine), 75, 1);
         }
     }
 }
@@ -339,7 +334,7 @@ fn an_empty_bag_ignores_an_update_at_any_key() {
         ("SetToBag(1..0)", true),
         ("SetToBag(3..k)", true),
         ("(SetToBag(3..k) (+) EmptyBag)", false),
-        ("(SetToBag({k}) (-) SetToBag({k}))", false),
+        ("(SetToBag({k}) (-) SetToBag({k}))", true),
         ("BagUnion({})", true),
     ] {
         let inv = update(bag);
@@ -378,16 +373,11 @@ fn a_failing_function_on_a_bag_domain_ends_the_check() {
     let zero = r"The second argument of \div is 0.";
     let over = |set: &str| format!(r"DOMAIN [z \in {set} |-> 1 \div Cardinality(z)] # {{}}");
     let sized = |set: &str| format!(r"n' = Cardinality(DOMAIN [z \in {set} |-> 1 \div 0])");
-    for (set, planned) in [("SUBSET {n}", false), ("SUBSET {1}", true)] {
+    for set in ["SUBSET {n}", "SUBSET {1}"] {
         let inv = over(&format!("DOMAIN SetToBag({set})"));
         for engine in crate::harness::active_backends(ALL) {
             let at = format!("{inv} on {engine}");
-            let answer = check(next, &inv, engine);
-            if planned || DYNAMIC.contains(&engine) {
-                assert_fails_at_start(&at, &answer, zero);
-            } else {
-                assert_declined(&at, &answer, "runner", "unsupported");
-            }
+            assert_fails_at_start(&at, &check(next, &inv, engine), zero);
         }
     }
     let unread = over("SUBSET {n}");

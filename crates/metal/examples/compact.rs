@@ -12,6 +12,7 @@ mod model;
 #[cfg(target_os = "macos")]
 fn main() {
     use std::path::PathBuf;
+    use warpspec_lir::admission::Admitted;
     use warpspec_metal::compact::{self, Options, SpillOptions};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,7 +45,7 @@ fn main() {
             }),
     };
     let model = model::lowered(name);
-    let out = compact::run(&model, &opts).expect("search");
+    let out = compact::run(Admitted::check(&model).unwrap(), &opts).expect("search");
     let t = out.totals;
     println!(
         "{}",

@@ -90,11 +90,11 @@ The run counts as evidence only if all of these are true:
 - The first line of the log is the candidate commit, and `git status` printed nothing after it.
 - The log names an Apple GPU as the chipset model.
 - The block ended with exit code 0.
-- 17 test binaries passed, and none of them ignored a test or ran none:
+- 18 test binaries passed, and none of them ignored a test or ran none:
 
 ```bash
 test "$(head -n 1 "$inputs/metal.log")" = "$(git rev-parse HEAD)"
-test "$(grep -c '^test result: ok' "$inputs/metal.log")" -eq 17
+test "$(grep -c '^test result: ok' "$inputs/metal.log")" -eq 18
 test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$inputs/metal.log")" -eq 0
 ```
 
@@ -318,14 +318,14 @@ For a registry retry, run **Release** manually with `tag` set to an already publ
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` runs each compiled model through its search drivers. `xtask` and `warpspec-reference` (`crates/reference/`), which only tests use, aren't published.
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` isn't published.
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` updates the versions, pins and npm packages and refreshes the Cargo lockfiles for the workspace, `crates/host` and `xtask`.
 
 Two xtasks check this before a tag:
 
 - `cargo xtask package-check` (run by CI) checks that each published crate has a description, license and repository, pins its internal dependencies exactly, packages under crates.io's 10 MiB limit, and reads no file outside itself.
-- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with it on the JIT, comparing the verdict and counts with TLC's.
+- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with the rustc runner that install builds, comparing the verdict and counts with TLC's.
 
 ## Publishing
 

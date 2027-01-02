@@ -155,7 +155,7 @@ fn an_empty_factor_hides_only_the_errors_after_it() {
         format!(r"({{1}} \X {BAD} \X {{}}) = {{}}"),
     ] {
         let model = Model::new(&invariant(&expr), "");
-        for backend in INTERPRETED {
+        for backend in INTERPRETED.into_iter().chain(COMPILED) {
             let (exit, v) = model.check(warpspec, backend, &harness::cache_dir());
             assert_eq!(exit, 75, "{backend} {expr}: {v}");
             assert_eq!(v["error"]["kind"], "evaluation", "{backend} {expr}: {v}");
@@ -164,10 +164,6 @@ fn an_empty_factor_hides_only_the_errors_after_it() {
             let trace = v["trace"].as_array().unwrap();
             assert_eq!(trace.len(), 1, "{backend} {expr}: {v}");
             assert_eq!(trace[0]["tla"], json!({"x": "0"}), "{backend} {expr}: {v}");
-        }
-        for backend in COMPILED {
-            let v = model.refuses(backend);
-            assert_eq!(v["error"]["kind"], "generation", "{backend} {expr}: {v}");
         }
     }
 }

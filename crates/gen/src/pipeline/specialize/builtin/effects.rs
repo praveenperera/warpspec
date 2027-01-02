@@ -9,6 +9,7 @@ use warpspec_value::canon::{Reader, to_tlc_string};
 use super::super::entries::{Evaluated, RawEntries};
 use super::super::env::{Bound, Env};
 use super::super::lexical::StateRead;
+use super::super::value::Demand;
 use super::super::{
     Fails, Halt, Mode, R, Raising, Spec, St, sorts, static_bool, static_int, static_str,
     unsupported,
@@ -37,11 +38,20 @@ impl<'a> Spec<'a> {
                 "a TLCEval override that can hide a state read from SANY",
             );
         }
+        // TLC only lists a set it computes again for each state or context, which an enumeration
+        // already is. It sorts the one it computes once, as it keeps that
+        let demand = match bound || read == StateRead::Visible {
+            true if self.form(st, operand, env).reduces() == Some(true) => Demand::Value,
+            true => Demand::Converted,
+            false => Demand::Normalized,
+        };
         // keep fingerprint mode for VIEW keys (including symmetry and forced
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.caught(), |s| s.operand(operand, env, st));
+        let result = self.raising(self.raising.caught(), |s| {
+            s.operand_by(operand, env, st, demand)
+        });
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {
@@ -63,7 +73,7 @@ impl<'a> Spec<'a> {
             );
         }
         if let Err(Halt::Fails(Fails::Raise(id))) = &result {
-            let site = &self.b.sites()[usize::try_from(id.0).expect("site index fits usize")];
+            let site = self.b.fault_site(*id);
             if wraps(site) {
                 return self.fail(FaultCause::EvalError, site.label.clone(), site.expr);
             }

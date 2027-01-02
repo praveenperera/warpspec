@@ -3,9 +3,6 @@
 //! `RUSTC` pointing at `/nonexistent`) and verifies JIT, `VIEW`, >64-word states, interned
 //! values, liveness, and Tier-0 end to end
 
-#[path = "support/harness.rs"]
-mod harness;
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -117,7 +114,7 @@ fn counts(v: &Value) -> (u64, u64, u64) {
 fn single_binary_without_cargo_or_path_checks_all_modes() {
     let iso = Isolated::new();
 
-    // 0. doctor reports ready with the built-in JIT and no Rust toolchain
+    // 0. doctor reports ready with built-in JIT/runtime and no Rust toolchain
     let doc_out = iso
         .cmd(&["doctor", "--json"])
         .output()
@@ -126,6 +123,10 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
     assert_eq!(doc["jit"]["available"], true, "{doc}");
+    assert_eq!(doc["runtime"]["available"], true, "{doc}");
+    assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
+    assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
+    assert_eq!(doc["rust"]["available"], false, "{doc}");
 
     // 1. JIT basic safety violation + trace
     let basic = iso.write_spec(
@@ -152,25 +153,29 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (3, 4, 3), "{v}");
 
-    // 3. >64-word state under JIT (5 functions x 60 entries x 16 bits > 64 words)
+    // 3. >64-word state under JIT: every entry of five functions changes at each step
+    let moved: Vec<_> = (1..=5).map(|i| format!("f{i}")).collect();
+    let conjuncts = |each: &dyn Fn(&str) -> String| {
+        let parts: Vec<_> = moved.iter().map(|f| each(f)).collect();
+        parts.join(" /\\ ")
+    };
     let wide = iso.write_spec(
         "WideState",
-        "---- MODULE WideState ----\n\
-         EXTENDS Naturals\n\
-         VARIABLES f1, f2, f3, f4, f5, k\n\
-         Init == /\\ k = 0\n\
-                 /\\ f1 = [i \\in 1..60 |-> i * 1000]\n\
-                 /\\ f2 = [i \\in 1..60 |-> i * 1000]\n\
-                 /\\ f3 = [i \\in 1..60 |-> i * 1000]\n\
-                 /\\ f4 = [i \\in 1..60 |-> i * 1000]\n\
-                 /\\ f5 = [i \\in 1..60 |-> i * 1000]\n\
-         Next == /\\ k' = (k + 1) % 3\n\
-                 /\\ f1' = [f1 EXCEPT ![1] = (k + 1) * 1000]\n\
-                 /\\ f2' = [f2 EXCEPT ![1] = (k + 1) * 1000]\n\
-                 /\\ f3' = [f3 EXCEPT ![1] = (k + 1) * 1000]\n\
-                 /\\ f4' = [f4 EXCEPT ![1] = (k + 1) * 1000]\n\
-                 /\\ f5' = [f5 EXCEPT ![1] = (k + 1) * 1000]\n\
-         ====\n",
+        &format!(
+            r"---- MODULE WideState ----
+EXTENDS Naturals
+VARIABLES k, {vars}
+Start == [i \in 1..60 |-> i * 1000]
+Moved(f) == [i \in 1..60 |-> (f[i] * 7 + k) % 100003]
+Init == k = 0 /\ {init}
+Next == \/ k < 3 /\ k' = k + 1 /\ {next}
+        \/ k = 3 /\ UNCHANGED <<k, {vars}>>
+====
+",
+            vars = moved.join(", "),
+            init = conjuncts(&|f| format!("{f} = Start")),
+            next = conjuncts(&|f| format!("{f}' = Moved({f})")),
+        ),
         "INIT Init\nNEXT Next\n",
     );
     let (out, v) = iso.check_jit(&wide);
@@ -290,7 +295,7 @@ fn sigterm_during_ioexec_kills_child_process() {
         .expect("write spec");
         std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
 
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             spec.to_str().expect("utf-8"),

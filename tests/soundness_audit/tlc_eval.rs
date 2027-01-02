@@ -424,9 +424,12 @@ fn a_function_over_sets_it_lists_fails_where_an_entry_fails() {
                 kind,
                 counts: (1, 1, 1),
             };
-            let (want, refused) = match listed {
-                true => (raised, Some("runner")),
-                false => (Ends::Passes(2, 2, 2), None),
+            let (want, refused) = match (listed, kind) {
+                // a forced backend traps here, and the interpreter then finds TLC's error in
+                // the initial states
+                (true, "evaluation") => (raised, None),
+                (true, _) => (raised, Some("runner")),
+                (false, _) => (Ends::Passes(2, 2, 2), None),
             };
             every_run_ends(&what, (&tla, cfg, &[]), want, refused);
         }

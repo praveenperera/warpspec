@@ -150,9 +150,9 @@ fn separate_tag_spaces() {
                 site: NO_SITE
             })
     );
-    assert!(TraceSlots::from_model(true, true, false).is_err());
+    assert!(TraceSlots::from_model(true, false).is_err());
     assert!(matches!(
-        TraceSlots::from_model(true, true, true),
+        TraceSlots::from_model(true, true),
         Ok(TraceSlots::WithPruned)
     ));
 }

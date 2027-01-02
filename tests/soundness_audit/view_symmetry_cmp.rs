@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::evaluation_order::leaves_initial_open;
 use crate::harness::{AUTO_COLD, counts, json, run, tier0};
 use crate::support::{Tlc, arg, assert_report, write_spec};
 
@@ -38,9 +39,14 @@ fn check_with(
 /// TLC cannot compare
 const UNSETTLED: Tlc = Tlc::Stopped("runner");
 
-/// Asserts a compiled run reports `want`, where [`UNSETTLED`] is the value core's own stop
-fn assert_compiled(at: &str, code: Option<i32>, v: Value, want: &Tlc) {
+/// Asserts a compiled run reports `want`, where [`UNSETTLED`] is the value core's own stop. It
+/// gives TLC's `cold` there where Init fails, since the interpreter finds that failure
+fn assert_compiled(at: &str, code: Option<i32>, v: Value, want: &Tlc, cold: &Tlc) {
     if matches!(want, Tlc::Stopped("runner")) {
+        if matches!(cold, Tlc::InitEvaluation) && leaves_initial_open(&v) {
+            assert_report(at, code, v, cold);
+            return;
+        }
         assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["reason"], "unsettled", "{at}: {v}");
         let message = v["error"]["message"].as_str().unwrap_or_default();
@@ -118,7 +124,7 @@ fn check_auto_and_compiled(
     // 4. Compiled exact: jit and rustc
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(spec, conf, &["--cpu-backend", backend], &[]);
-        assert_compiled(&format!("{name} {backend}"), code, v, compiled_want);
+        assert_compiled(&format!("{name} {backend}"), code, v, compiled_want, cold);
     }
 
     // 5. Compiled compact and spill: jit and rustc
@@ -129,7 +135,13 @@ fn check_auto_and_compiled(
             &["--cpu-backend", backend, "--compact", "1024"],
             &[],
         );
-        assert_compiled(&format!("{name} {backend} compact"), code, v, compact_want);
+        assert_compiled(
+            &format!("{name} {backend} compact"),
+            code,
+            v,
+            compact_want,
+            cold,
+        );
 
         let _ = std::fs::remove_dir_all(&spill);
         let (code, v) = check_with(
@@ -147,7 +159,13 @@ fn check_auto_and_compiled(
             ],
             &[],
         );
-        assert_compiled(&format!("{name} {backend} spill"), code, v, compact_want);
+        assert_compiled(
+            &format!("{name} {backend} spill"),
+            code,
+            v,
+            compact_want,
+            cold,
+        );
     }
 }
 
@@ -225,7 +243,7 @@ Next == UNCHANGED <<x, y>>
         view_eq_fun_tla,
         view_eq_fun_cfg,
         &Tlc::InitEvaluation,
-        &Tlc::Refused,
+        &Tlc::InitEvaluation,
         &Tlc::Refused,
     );
 

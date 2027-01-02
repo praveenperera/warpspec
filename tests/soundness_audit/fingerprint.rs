@@ -2,8 +2,8 @@
 //! `{1, TRUE}`, stops TLC with an error where a successor the search keeps holds it, and
 //! stops it computing the initial states where an initial state does
 
-use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
-use crate::support::{Verdict, assert_verdict, assert_verdict_past};
+use crate::gen_error_class::{Answer, assert_every_answer};
+use crate::support::{Verdict, assert_verdict};
 
 /// The module `M` with `vars`, `init` and `next`
 fn spec(vars: &str, init: &str, next: &str) -> String {
@@ -15,20 +15,16 @@ fn spec(vars: &str, init: &str, next: &str) -> String {
 const CFG: &str = "INIT Init\nNEXT Next\n";
 
 /// TLC: a successor holding `{1, TRUE}` fails to fingerprint (exit 75), whether the set is
-/// written out or chosen as the state reads. No order sorts the set's members, so the compiled
-/// searches decline it
+/// written out or chosen as the state reads.
 #[test]
 fn a_successor_holding_an_unordered_set_is_an_error() {
-    assert_verdict_declined(
+    assert_every_answer(
         "literal",
         &spec("x", "x = {}", "x' = {1, TRUE}"),
         CFG,
-        &[],
-        Decline::MixedSet,
-        Verdict::Error(75),
         &Answer::new(75, (1, 2, 1)).trace(&["x = {}"]),
     );
-    crate::evaluation_order::assert_verdict_declined(
+    assert_every_answer(
         "chosen",
         &spec(
             "x, s",
@@ -36,30 +32,17 @@ fn a_successor_holding_an_unordered_set_is_an_error() {
             "x' = 1 /\\ s' = IF x = 0 THEN {1, TRUE} ELSE {}",
         ),
         CFG,
-        crate::evaluation_order::Decline::SetOrder,
-        crate::evaluation_order::Answer::error(
-            75,
-            "next_evaluation",
-            (1, 2, 1),
-            &[serde_json::json!({"s": "{}", "x": "0"})],
-        ),
+        &Answer::new(75, (1, 2, 1)).trace(&["s = {}, x = 0"]),
     );
 }
 
 /// TLC: an initial state holding `{1, TRUE}` throws while it computes the initial states
-/// (exit 255): tier 0 reproduces TLC's exit 255, and the compiled checks refuse rather than
-/// answer
+/// (exit 255)
 #[test]
 fn an_initial_state_holding_an_unordered_set_is_refused() {
     for next in ["x' = x", "UNCHANGED x"] {
-        assert_verdict_past(
-            next,
-            &spec("x", "x = {1, TRUE}", next),
-            CFG,
-            &[],
-            Verdict::Refused,
-            Verdict::Error(255),
-        );
+        let tla = spec("x", "x = {1, TRUE}", next);
+        assert_verdict(next, &tla, CFG, &[], Verdict::Error(255));
     }
 }
 
@@ -122,23 +105,12 @@ fn check_view((expr, want): (&str, ViewResult)) {
         let out = run(&args);
         (out.status.code(), json(&out))
     };
-    // the compiled search orders the view's members before the search, so asked for by name it
-    // declines whether TLC's fingerprint meets the incomparable pair or not
     let tla = view_spec(expr);
-    let declined = || {
-        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-            for extra in [&[][..], &["--no-trace"][..]] {
-                let (code, v) = run_view(&tla, backend, extra);
-                Decline::MixedSet.assert(&format!("{expr} on {backend} {extra:?}"), code, &v);
-            }
-        }
-    };
-    let answers = [AUTO_COLD, "interp"]
+    let answers = crate::harness::active_backends(&["jit", "rustc", AUTO_COLD, "interp"])
         .into_iter()
         .flat_map(|b| [(b, &[][..]), (b, &["--no-trace"][..])]);
     match want {
         ViewResult::Empty => {
-            declined();
             for (backend, extra) in answers {
                 let (code, v) = run_view(&tla, backend, extra);
                 let at = format!("{expr} on {backend} {extra:?}");
@@ -147,7 +119,6 @@ fn check_view((expr, want): (&str, ViewResult)) {
             }
         }
         ViewResult::FingerprintError => {
-            declined();
             for (backend, extra) in answers {
                 let (code, v) = run_view(&tla, backend, extra);
                 let at = format!("{expr} on {backend} {extra:?}");
@@ -155,7 +126,7 @@ fn check_view((expr, want): (&str, ViewResult)) {
                 if extra.is_empty() {
                     answer = answer.trace(&["x = 0"]);
                 }
-                answer.assert(&at, code, &v);
+                answer.assert_on(backend, &at, code, &v);
                 assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
                 assert!(v["violation"].is_null(), "{at}: {v}");
             }

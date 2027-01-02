@@ -29,13 +29,6 @@ struct TrArgs {
     ulong n;
 };
 
-/// The slot of no build
-constant uint WS_NO_SLOT = 0xffffffffu;
-
-/// Where ws_tr_count's counts stop: the host refuses a state that reaches it rather than lay
-/// out a wrapped count that ws_tr_emit would write past
-constant uint WS_TR_SATURATED = 0xffffffffu;
-
 /// Whether a pruned successor's failed check is a sequence cut short, which the trace reads
 /// as a successor that overflowed
 inline bool ws_tr_truncated(uint code) {
@@ -48,6 +41,8 @@ inline bool ws_tr_pruned_inv(uint code) {
 }
 
 /// Counts a state's kept successors and failed pruned ones, and finds its first overflow
+/// A count stops at WS_SATURATED: the host refuses a state that reaches it rather than lay out a
+/// wrapped count that ws_tr_emit would write past
 struct TrCount {
     uint kids;
     uint over;
@@ -59,7 +54,7 @@ struct TrCount {
     uint pruned_n;
 
     bool trace_kept(uint k, uint j, thread const State& t) {
-        kids = j > WS_TR_SATURATED - kids ? WS_TR_SATURATED : kids + j;
+        kids = j > WS_SATURATED - kids ? WS_SATURATED : kids + j;
         return false;
     }
 
@@ -77,7 +72,7 @@ struct TrCount {
             if (over == WS_NO_SLOT && trunc == WS_NO_SLOT) {
                 trunc = k;
             }
-        } else if (ws_tr_pruned_inv(code) && pruned_n != WS_TR_SATURATED) {
+        } else if (ws_tr_pruned_inv(code) && pruned_n != WS_SATURATED) {
             pruned_n += 1;
         }
         return false;
@@ -124,7 +119,7 @@ struct TrEmit {
             pcode[pat] = c;
             pslot[pat] = k;
             // capped as the count is and as the PTX kernel stores it, never wrapped
-            pafter[pat] = at - at0 < WS_TR_SATURATED ? uint(at - at0) : WS_TR_SATURATED;
+            pafter[pat] = at - at0 < WS_SATURATED ? uint(at - at0) : WS_SATURATED;
             for (ulong j = 0; j < N; j++) {
                 pit[pat * N + j] = from[j];
             }
@@ -205,7 +200,7 @@ kernel void ws_tr_count(
     over[tid] = c.over != WS_NO_SLOT ? c.over : c.trunc;
     // host/src/generated.rs's TRUNCATED_SITE for a cut, and its NO_SITE for no overflow
     over_site[tid] = c.over != WS_NO_SLOT ? c.site
-        : (c.trunc != WS_NO_SLOT ? 0xfffffffffffffffeul : 0xfffffffffffffffful);
+        : (c.trunc != WS_NO_SLOT ? WS_TRUNCATED_SITE : WS_NO_SITE);
     npruned[tid] = c.pruned_n;
 }
 

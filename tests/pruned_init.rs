@@ -515,14 +515,9 @@ Next == x' = x",
                 cache.clone()
             };
             let r = check(&spec, &cfg, &images, backend, &[]);
-            if matches!(failure, Failure::BeforeEmission) {
-                // no compiled search starts before a first-branch fault
-                verify(&r);
-            } else {
-                assert_eq!(r["exit_code"], 1, "{r}");
-                assert_eq!(r["error"]["reason"], "unsupported", "{r}");
-                assert!(r["trace"].is_null() && r["stats"].is_null(), "{r}");
-            }
+            // the compiled search declines, and the interpreter answers for the initial states
+            verify(&r);
+            assert!(r["cpu_backend"].is_null(), "{r}");
         }
     }
 }
@@ -572,16 +567,10 @@ Inv == x < 5
                 for field in ["stats", "compiled_bfs", "stopped_bfs", "violation"] {
                     assert!(r[field].is_null(), "{r}");
                 }
-                if matches!(backend, "jit" | "rustc") {
-                    assert_eq!(r["exit_code"], 1, "{r}");
-                    assert_eq!(r["error"]["reason"], "unsupported", "{r}");
-                    assert!(r["trace"].is_null(), "{r}");
-                } else {
-                    assert_eq!(r["exit_code"], 255, "{r}");
-                    assert_eq!(r["error"]["kind"], "init_evaluation", "{r}");
-                    assert_eq!(r["trace"].as_array().unwrap().len(), 1, "{r}");
-                    assert_eq!(r["trace"][0]["vars"], json!({"x": null}), "{r}");
-                }
+                assert_eq!(r["exit_code"], 255, "{r}");
+                assert_eq!(r["error"]["kind"], "init_evaluation", "{r}");
+                assert_eq!(r["trace"].as_array().unwrap().len(), 1, "{r}");
+                assert_eq!(r["trace"][0]["vars"], json!({"x": null}), "{r}");
             }
         }
     }

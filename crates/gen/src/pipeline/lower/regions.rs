@@ -248,13 +248,7 @@ fn binds(s: &Stmt) -> Option<(TempId, Sort)> {
     match s {
         Stmt::Let { dst, sort, .. } => Some((*dst, sort.clone())),
         Stmt::If { join, sort, .. } => Some((*join, sort.clone())),
-        Stmt::Fold { acc, plan, .. } => Some((
-            *acc,
-            match plan {
-                FoldPlan::Quantifier { .. } => Sort::Bool,
-                FoldPlan::Value { sort, .. } => sort.clone(),
-            },
-        )),
+        Stmt::Fold { acc, plan, .. } => Some((*acc, plan.sort())),
         Stmt::Witness { dst, search } => Some((*dst, search.seek.sort())),
         Stmt::Check { .. } | Stmt::Effect { .. } => None,
     }
@@ -479,12 +473,19 @@ impl Names<'_> {
                         self.val(seed);
                         self.bind(acc);
                         match source {
-                            FoldSource::Members(plan) => self.plan(plan),
+                            FoldSource::Members(plan) | FoldSource::Backward(plan) => {
+                                self.plan(plan)
+                            }
                             FoldSource::Copies { count, invalid } => {
                                 self.val(count);
                                 self.site(invalid);
                             }
+                            FoldSource::While { .. } => {}
                         }
+                    }
+                    FoldPlan::Entries { at, .. } => {
+                        self.bind(at);
+                        self.bind(acc);
                     }
                 }
                 self.block(body);
@@ -577,6 +578,13 @@ impl Names<'_> {
             CoreExpr::MakeSeq(xs) => xs.iter_mut().for_each(|x| self.val(x)),
             CoreExpr::MakeRecord(fs) => fs.iter_mut().for_each(|(_, x)| self.val(x)),
             CoreExpr::Except { base, key, value } => {
+                self.val(base);
+                self.val(key);
+                self.val(value);
+            }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => {
                 self.val(base);
                 self.val(key);
                 self.val(value);
@@ -699,6 +707,7 @@ impl Size<'_> {
             CoreExpr::MakeRecord(fs) => 2 + fs.len(),
             CoreExpr::Except { base, key, .. } => 6 + 3 * of(base) + scanned(base, key),
             CoreExpr::Insert { base, .. } => 8 + 3 * of(base),
+            CoreExpr::Put { base, key, .. } => 24 + 3 * of(base) + scanned(base, key),
             CoreExpr::Convert { value, .. } => 6 + 12 * of(value).max(leaves(sort)),
             CoreExpr::Arena { .. } => 10,
         })

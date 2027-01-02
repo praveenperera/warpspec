@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use warpspec_cachefile::CacheDir;
-use warpspec_lir::Dialect;
 use warpspec_lir::gpu::IntegerLimit;
+use warpspec_lir::{Dialect, kernel_constants};
 use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
 use crate::compile::cache::Producer;
@@ -85,7 +85,14 @@ pub fn compile_program(
         options: &opts,
         source: &src,
     };
-    let key = producer.key(arch, program, &meta.name, &digest, GENERATOR_CONTRACT_HASH);
+    let key = producer.key(
+        arch,
+        program,
+        &meta.name,
+        &digest,
+        GENERATOR_CONTRACT_HASH,
+        &kernel_constants(Dialect::Cuda),
+    );
     let ((cubin, ptx), cache) = producer.cached(cache, &key, arch, || {
         // a target this NVRTC dropped fails here with what it does support, rather than as a
         // compile error that reads like a fault in the model; an NVRTC that cannot list its

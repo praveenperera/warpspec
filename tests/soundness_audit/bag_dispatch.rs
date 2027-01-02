@@ -349,11 +349,12 @@ fn subbags_and_interleaved_bag_counts_match_tlc() {
     let sum = r"([a \in {1,3} |-> 1] (+) [a \in {2,3} |-> 2]) = <<1,2,3>>";
     verify(imports, sum, &[], Tlc::Passed((1, 2, 1)));
 
-    // SubBag mixes an empty tuple and records when it builds the set of bags
+    // SubBag mixes an empty tuple and records when it builds the set of bags, and no proof
+    // tells which of the two TLC asks
     let inv = format!(r#"Cardinality(SubBag([a \in {{"S"}} |-> 2])) = 3 /\ {sum}"#);
     for (at, backend, code, v) in runs(imports, &inv, &[]) {
         if forces_compiled(backend) {
-            assert_declined(&at, code, &v, Decline::Incomparable);
+            assert_declined(&at, code, &v, Decline::Receiver("check equality of"));
         } else {
             assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
         }

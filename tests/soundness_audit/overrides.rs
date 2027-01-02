@@ -114,13 +114,7 @@ Inv == /\ IsPrefix(x,x)
         let spec = format!(
             "---- MODULE M ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = [a |-> 1]\nNext == x' = x\nInv == {call}\n====\n"
         );
-        let backends: &[_] = if call == "Contains(x, 1)" {
-            assert_compiled_override_stop(&spec);
-            &[AUTO_COLD, "interp"]
-        } else {
-            &[AUTO_COLD, "interp", "jit", "rustc"]
-        };
-        for backend in crate::harness::active_backends(backends) {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             for (at, (code, report)) in check_modes(&spec, CFG, &[], backend) {
                 let context = format!("{call} on {at}: {report}");
                 assert_eq!(code, Some(75), "{context}");

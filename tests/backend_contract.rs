@@ -1,12 +1,8 @@
 //! The same Cut checks and witnesses through each forced runner
-
 #[path = "support/harness.rs"]
 mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
-#[allow(dead_code)]
-#[path = "../crates/reference/src/rustc/mod.rs"]
-mod rustc;
 use serde_json::{Value, json};
 use std::{fs, process::Command, sync::LazyLock};
 use warpspec_abi::wire::claim::{
@@ -63,7 +59,7 @@ fn check_spec(
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
     fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
-    let mut cmd = Command::new(harness::program_for(args));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     // tier 0 answers models this small before a cold JIT is built, so with it on, the engine
     // that answers depends on what the code cache already holds
     cmd.current_dir(dir.path())
@@ -381,7 +377,7 @@ fn cuda_compilers() {
 fn text_output_reports_decline_note_and_forced_refusal_hint() {
     let dir = fixture("");
     let run_text = |args: &[&str]| {
-        Command::new(harness::program_for(args))
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
             .args(["check", "Cut.tla"])
             .args(args)
@@ -481,7 +477,7 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
 fn forced_refusal_and_automatic_fallback() {
     let check_with_gpu_env = |cfg: &str, args: &[&str], no_gpu: bool, exit: i32| -> Value {
         let dir = fixture(cfg);
-        let mut cmd = Command::new(harness::program_for(args));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.current_dir(dir.path())
             .args(["check", "Cut.tla", "--json"])
             .args(args)
@@ -733,8 +729,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert_ne!(request.execution, again.execution);
         assert_eq!(request.startup, again.startup);
         assert_eq!(
-            rustc::prepare(&package, &request).unwrap().label(),
-            rustc::prepare(&package, &again).unwrap().label()
+            runner::rustc::prepare(&package, &request).unwrap().label(),
+            runner::rustc::prepare(&package, &again).unwrap().label()
         );
         assert!(
             ready
@@ -773,8 +769,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert!(ready.packed_request(&bound, &passing).is_err());
         assert!(matches!(runner::jit::JitRun::new(&passing, &request),
             Err(runner::jit::JitError::Refused(_))));
-        assert!(matches!(rustc::prepare(&passing, &request),
-            Err(rustc::Refused::Request(_))));
+        assert!(matches!(runner::rustc::prepare(&passing, &request),
+            Err(runner::rustc::Refused::Request(_))));
         let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search_with(&Default::default()).unwrap();
         assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionStop(e))
             if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));

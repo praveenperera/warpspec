@@ -2,8 +2,6 @@
 mod fixtures;
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
 
 use harness::{SelectCpu, counts, json};
 use std::process::Command;
@@ -78,10 +76,13 @@ fn parity(
         }
     }
 
-    if let Some(classpath) = live_tlc::with_community() {
+    let tools = harness::repo().join("tools");
+    let jar = tools.join("tla2tools.jar");
+    let community = tools.join("CommunityModules-deps.jar");
+    if jar.is_file() && (kind != Kind::Fold || community.is_file()) {
         let tlc = Command::new("timeout")
             .args(["-k", "3", "30", "java", "-XX:+UseParallelGC", "-cp"])
-            .arg(classpath)
+            .arg(std::env::join_paths([jar, community]).unwrap())
             .args([
                 "tlc2.TLC",
                 "-cleanup",

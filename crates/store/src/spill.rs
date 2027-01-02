@@ -393,7 +393,7 @@ fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
 
 impl SpillDir {
     pub fn new(root: &Path) -> Result<Self> {
-        let path = own_dir(root).map_err(|e| eyre!("no spill directory in {}: {e}", root.display()))?;
+        let path = own_dir(root).map_err(|e| eyre!("--spill {}: {e}", root.display()))?;
         Ok(Self { path, seq: AtomicU64::new(0) })
     }
 
@@ -2008,7 +2008,7 @@ mod tests {
         let cfg = Config { dir: dir("at-once"), ram: 0 };
         let mut held = Vec::new();
         for _ in 0..100 {
-            held.push((SpillDir::new(&cfg.dir).unwrap(), DiscoveryRuns::new(&cfg).unwrap(), Store::new(&cfg, 1).unwrap()));
+            held.push((Pages::new(1, Some(&cfg)).unwrap(), DiscoveryRuns::new(&cfg).unwrap(), Store::new(&cfg, 1).unwrap()));
         }
         // the clock may give every name another time, so the last part alone must differ
         let last = |e: std::io::Result<std::fs::DirEntry>| {

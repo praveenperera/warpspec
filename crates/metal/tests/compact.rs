@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use warpspec_lir::admission::{Admitted, Compact, Simulate};
+use warpspec_lir::meta::ViewMode;
 use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options as Plain};
 use warpspec_metal::compact::{self, Options, Outcome, SpillOptions};
@@ -39,7 +41,8 @@ fn opts(buckets: u64, cands: u64, spill: Option<(PathBuf, u64)>) -> Options {
 
 fn run(model: &Model, o: &Options) -> Outcome {
     let name = &model.meta().name;
-    let out = compact::run(model, o).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let out = compact::run(Admitted::check(model).unwrap(), o)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!(
         "{name} buckets {} cands {}: {:?} search {:.3} s gpu {:.3} s spill {}",
         o.buckets,
@@ -139,7 +142,11 @@ fn compact_without_spill_keeps_tlc_counts_or_stops_full() {
     }
 
     let model = lowered("ewd998_n3");
-    let err = compact::run(&model, &opts(1 << 14, 1 << 16, None)).expect_err("a full set");
+    let err = compact::run(
+        Admitted::check(&model).unwrap(),
+        &opts(1 << 14, 1 << 16, None),
+    )
+    .expect_err("a full set");
     assert!(
         format!("{err}").starts_with("checker error: compact set full at depth "),
         "{err}"
@@ -154,7 +161,8 @@ fn forced_spills_stop_where_the_plain_search_stops() {
         ("trace_twoinv", "invariant violated: "),
     ] {
         let model = lowered(name);
-        let plain = bfs::run(&model, &Plain::fixed(18, 1 << 16)).expect("plain search");
+        let plain = bfs::run(Admitted::check(&model).unwrap(), &Plain::fixed(18, 1 << 16))
+            .expect("plain search");
         let out = run(&model, &opts(16, 64, Some((spill_dir(name), 0))));
         let (a, b) = (
             plain.stop.expect("plain stops"),
@@ -169,26 +177,21 @@ fn forced_spills_stop_where_the_plain_search_stops() {
     }
 }
 
-/// The compact search, spilling or not, and the simulator refuse a model with a VIEW
-/// themselves, in the CPU runner's words, whoever calls them
+/// A model with a VIEW is admitted to neither the compact search, spilling or not, nor the
+/// simulator, in the CPU runner's words
 #[test]
 fn a_view_model_is_refused_by_the_compact_search_and_the_simulator() {
     let model = lowered("view_init_grow");
-    let dir = std::env::temp_dir();
-    for spill in [None, Some((dir, 0))] {
-        let err = compact::run(&model, &opts(1 << 14, 1 << 16, spill)).expect_err("refused");
-        assert!(
-            err.to_string()
-                .starts_with("--compact under the cfg's VIEW is not supported"),
-            "{err}"
-        );
-    }
-    let err = warpspec_metal::sim::Simulator::new(&model, warpspec_metal::StepRule::Successor)
-        .err()
-        .expect("refused");
-    assert!(
-        err.to_string()
-            .starts_with("--simulate under the cfg's VIEW is not supported"),
-        "{err}"
+    assert_eq!(
+        Admitted::<Compact, _>::check(&model)
+            .unwrap_err()
+            .to_string(),
+        ViewMode::Compact.why()
+    );
+    assert_eq!(
+        Admitted::<Simulate, _>::check(&model)
+            .unwrap_err()
+            .to_string(),
+        ViewMode::Simulate.why()
     );
 }

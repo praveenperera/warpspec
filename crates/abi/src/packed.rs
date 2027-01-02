@@ -1,7 +1,7 @@
 //! Packed `build` results, successor step events, invariant/pruned codes, overflow site
 //! sentinels, and search error bitmasks.
 
-use crate::{FaultCause, TrapReason};
+use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, FaultCause, TrapReason};
 
 /// Low 2-bit mask selecting the [`BuildOutcome`] from a packed `build` return value.
 pub const OUTCOME_MASK: u32 = 3;
@@ -130,29 +130,8 @@ pub const KIND_SEQ: u32 = 1;
 pub const KIND_REC: u32 = 2;
 pub const KIND_FUN: u32 = 3;
 
-/// Search error bit: an invariant failed, raised an error, or overflowed.
-pub const ERR_INVARIANT: u64 = 1;
-/// Search error bit: a GPU frontier or candidate buffer filled.
-pub const ERR_FRONTIER_FULL: u64 = 2;
-/// Search error bit: a successor left the encoding or raised a TLC error.
-pub const ERR_ENCODING: u64 = 4;
-/// Search error bit: the open-addressing fingerprint table filled.
-pub const ERR_TABLE_FULL: u64 = 8;
-/// Search error bit: a reachable state has no successor and deadlock checking is on.
-pub const ERR_DEADLOCK: u64 = 16;
-/// Search error bit: the compact visited set had no free entry for a new state.
-pub const ERR_SET_FULL: u64 = 32;
-/// Liveness recording error bit: more states than the state buffer holds.
-pub const ERR_STATES_FULL: u64 = 64;
-/// Liveness recording error bit: more edges than the edge buffers hold.
-pub const ERR_EDGES_FULL: u64 = 128;
-/// Liveness recording error bit: two distinct initial states share a fingerprint.
-pub const ERR_INIT: u64 = 256;
 /// Mask of the three spec-level search error bits (as opposed to capacity bits).
 pub const SPEC_ERRORS: u64 = ERR_DEADLOCK | ERR_INVARIANT | ERR_ENCODING;
-
-/// Liveness kernel fairness need kind: action disabled.
-pub const NEED_DISABLED: u64 = 1;
 
 /// Decoded outcome of a slot `build` call.
 #[repr(u32)]
@@ -437,6 +416,9 @@ impl<S: core::fmt::Display> core::fmt::Display for InvFailure<S> {
     }
 }
 
+/// The bit no invariant or pruned-state failure code sets
+const CODE_RESERVED: u32 = 1 << 31;
+
 /// Flag masks describing how a model encodes invariant and pruned-state failure codes.
 ///
 /// Current models always use [`Self::CANONICAL`]; metadata parsed from older generators may
@@ -475,7 +457,7 @@ impl PrunedCodes {
     /// Decodes a nonzero invariant failure, rejecting pruned flags and misplaced traps.
     #[inline]
     pub const fn decode_inv(self, code: u32) -> Option<DecodedInvCode> {
-        if code & (self.property | self.truncated) != 0 {
+        if code & (self.property | self.truncated | CODE_RESERVED) != 0 {
             return None;
         }
         let mask = self.trap_mask();
@@ -512,7 +494,7 @@ impl PrunedCodes {
             return Some(DecodedPrunedCode::Truncated);
         }
         if code & self.property != 0 {
-            if code & self.truncated != 0 {
+            if code & (self.truncated | CODE_RESERVED) != 0 {
                 return None;
             }
             let trap_mask = self.trap_mask();
@@ -595,23 +577,6 @@ pub enum SiteRef {
     Truncated,
     /// [`NO_SITE`]: no overflow site named.
     None,
-}
-
-impl SiteRef {
-    /// The word that names this site, which [`classify_site`] reads back
-    #[inline]
-    pub const fn word(self) -> u64 {
-        match self {
-            Self::EvalError => 0,
-            Self::Table(id) => id,
-            Self::Generated => GENERATED_SITE,
-            Self::Composed => COMPOSED_SITE,
-            Self::Incomplete => INCOMPLETE_SITE,
-            Self::Fork => FORK_SITE,
-            Self::Truncated => TRUNCATED_SITE,
-            Self::None => NO_SITE,
-        }
-    }
 }
 
 #[inline]

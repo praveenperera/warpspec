@@ -5,8 +5,9 @@ use super::*;
 pub(super) fn admit(
     request: &Request,
     outcome: &SearchExit,
+    naming: Naming,
 ) -> ResultOf<(ClosingTotals, HistoryIndex)> {
-    let mut context = AdmissionContext::new(request);
+    let mut context = AdmissionContext::new(request, naming);
     let totals = context.exit(outcome)?;
     Ok((totals, context.index))
 }
@@ -195,13 +196,16 @@ impl Admission {
 }
 
 impl<'a> AdmissionContext<'a> {
-    fn new(request: &'a Request) -> Self {
+    fn new(request: &'a Request, naming: Naming) -> Self {
         Self {
             request,
             mode: request.search.mode(),
             names: HashMap::new(),
             graph: Graph::default(),
-            index: HistoryIndex::default(),
+            index: HistoryIndex {
+                naming,
+                ..HistoryIndex::default()
+            },
         }
     }
     fn name(&mut self, list: List, check: &'a Check) -> ResultOf<()> {
@@ -767,6 +771,7 @@ impl<'a> AdmissionContext<'a> {
         if let Some(h) = history {
             self.graph.root(l.initial, &l.nodes[0].state, h)?
         }
+        let found = history.is_some() && l.states == LassoStates::Found;
         let mut edges = HashMap::new();
         for (i, n) in l.nodes.iter().enumerate() {
             self.state(&n.state)?;
@@ -775,7 +780,7 @@ impl<'a> AdmissionContext<'a> {
             match &n.edge {
                 Edge::Stutter {} => {
                     require(n.state == *target)?;
-                    if history.is_some() {
+                    if found {
                         // BFS dequeues a prefix of the discovery order
                         let id = *self
                             .graph
@@ -786,7 +791,7 @@ impl<'a> AdmissionContext<'a> {
                     }
                 }
                 Edge::Real { occurrence: o } => {
-                    if history.is_some() {
+                    if found {
                         require(
                             self.graph.transitions.get(&(&n.state, o)) == Some(&target.as_slice()),
                         )?
@@ -1355,7 +1360,7 @@ mod tests {
                 }),
             },
         };
-        let mut context = AdmissionContext::new(&request);
+        let mut context = AdmissionContext::new(&request, Naming::Named);
         assert_eq!(
             context.simulation(&exit, &walk).unwrap(),
             ClosingTotals::Unavailable

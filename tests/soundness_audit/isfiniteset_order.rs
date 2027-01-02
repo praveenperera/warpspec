@@ -2,8 +2,12 @@
 //! across `SetOfFcnsValue`, `SetOfTuplesValue`, `SetOfRcdsValue`, `Sequences`, `SubsetValue`,
 //! and `SetPredValue`, matching TLC's Java rules across `interp`, `auto-cold`, `jit`, and `rustc`
 
+use serde_json::json;
+
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined};
+use crate::gen_error_class::forced;
 use crate::harness::AUTO_COLD;
-use crate::support::{Tlc, assert_report, check, write_spec};
+use crate::support::{Tlc, arg, assert_report, check, check_modes, write_spec};
 
 const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
     all: &["interp", AUTO_COLD, "jit", "rustc"],
@@ -245,12 +249,167 @@ fn lazy_set_constructors_do_not_trigger_isfiniteset_errors() {
         let at = format!("LazyFuncEmptyDomSeqIntv {backend}: {v}");
         // a compiled backend holds no infinite set as a value
         if matches!(backend, "jit" | "rustc") {
-            assert_report(&at, code, v, &Tlc::Unsupported);
+            assert_report(&at, code, v, &Tlc::TooLarge);
             continue;
         }
         assert_eq!(code, Some(0), "{at}");
         assert_eq!(v["result"], "ok", "{at}");
         assert_eq!(v["stats"]["distinct"], 1, "{at}");
         assert_eq!(v["stats"]["generated"], 2, "{at}");
+    }
+}
+
+/// Checks that `test` of the last of 5001 states gives `want` on a default check, whose compiled
+/// search takes over from the interpreter before it gets there. `--compact` and `--spill`, which
+/// only the compiled search has, give it too or stop for `declined`
+fn check_late(what: &str, test: &str, want: &Answer, declined: Option<Decline>) {
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+         Next == x < 5000 /\\ x' = x + 1\nInv == x < 5000 \\/ {test}\n====\n"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+    let compact = ["--compact", "65536", "--skip-liveness"].map(String::from);
+    let spill = ["--spill", arg(&dir.path().join("spill"))].map(String::from);
+    let spilled = [&compact[..], &spill].concat();
+    for (backend, flags) in [
+        ("interp", &[][..]),
+        (AUTO_COLD, &[]),
+        ("auto", &[]),
+        ("auto", &compact),
+        ("auto", &spilled),
+    ] {
+        let (code, v) = check(&spec, &conf, backend, flags);
+        let at = format!("{what} on {backend} {flags:?}");
+        match declined {
+            Some(why) if !flags.is_empty() => assert_declined(&at, code, &v, why),
+            Some(_) | None => assert_answer(&at, code, &v, want),
+        }
+    }
+}
+
+#[test]
+fn a_factor_whose_test_fails_late_is_asked_by_every_default_search() {
+    let steps: Vec<_> = (0..=5000).map(|x| json!({"x": x.to_string()})).collect();
+    let fails = Answer::invariant_error(76, "Inv", (5001, 5001, 5001), &steps);
+    let failing = r"{a \in SUBSET {x} : 1 \div 0 = 0}";
+    for (what, set) in [
+        ("domain", format!("[{failing} -> {{x}}]")),
+        ("range", format!("[{{1}} -> {failing}]")),
+        ("infinite range", format!("[{failing} -> Nat]")),
+    ] {
+        let test = format!("IsFiniteSet({set})");
+        check_late(what, &test, &fails, Some(Decline::SetOrder));
+    }
+}
+
+/// TLC's `isFinite` is true of a function, a tuple and a record, and a filter asks it of the
+/// value it filters. It fails on a number, and on a function TLC has not built
+#[test]
+fn a_filter_over_a_function_is_finite() {
+    let steps: Vec<_> = (0..=5000).map(|x| json!({"x": x.to_string()})).collect();
+    let fails = Answer::invariant_error(76, "Inv", (5001, 5001, 5001), &steps);
+    let passes = Answer::passed((5001, 5001, 5001));
+    let unplanned = Some(Decline::Runner("unsupported construct in compiled model"));
+    for (what, over, want, declined) in [
+        ("function", r"[i \in {5} |-> x]", &passes, unplanned),
+        ("tuple", "<<x, 8>>", &passes, unplanned),
+        ("record", "[a |-> x]", &passes, unplanned),
+        (
+            "unbuilt function",
+            r"[i \in SUBSET {1} |-> x]",
+            &fails,
+            unplanned,
+        ),
+        ("number", "x", &fails, None),
+    ] {
+        let test = format!(r"IsFiniteSet({{i \in {over} : i = 1}})");
+        check_late(what, &test, want, declined);
+    }
+    let unread = r"{} \cap {i \in [j \in {5} |-> x] : i = 1} = {}";
+    check_late("unread filter", unread, &passes, None);
+}
+
+/// TLC asks a finite factor of a set of functions, of records or of a product whether it is
+/// empty, which tests its members where it keeps them by a test, and the test may fail
+#[test]
+fn isfiniteset_asks_a_factor_whose_test_fails_whether_it_is_empty() {
+    let failing = r"{a \in SUBSET {x} : 1 \div 0 = 0}";
+    let cap = r"((SUBSET {x}) \cap ({x} \X {x}))";
+    let steps: Vec<_> = (0..=2).map(|x| json!({"x": x.to_string()})).collect();
+    let fails = Answer::invariant_error(76, "Inv", (3, 3, 3), &steps);
+    let passes = Answer::passed((3, 3, 3));
+    for (what, set, want, compiled) in [
+        (
+            "domain",
+            format!("[{failing} -> {{x}}]"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "range",
+            format!("[{{1}} -> {failing}]"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "product",
+            format!(r"{failing} \X {{x}}"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "field",
+            format!("[a : {failing}, b : {{x}}]"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "cap",
+            format!(r"{cap} \X {{x}}"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "union",
+            format!(r"({failing} \cup SUBSET {{1}}) \X {{x}}"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "nested",
+            format!(r"({failing} \X {{1}}) \X {{x}}"),
+            fails,
+            Some(Decline::SetOrder),
+        ),
+        (
+            "powerset",
+            format!(r"(SUBSET {failing}) \X {{x}}"),
+            passes,
+            None,
+        ),
+        (
+            "filter",
+            r"[{a \in SUBSET {x} : a = {}} -> {x}]".into(),
+            passes,
+            None,
+        ),
+        ("interval", r"(1..x) \X {x}".into(), passes, None),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 2 /\\ x' = x + 1\nInv == x < 2 \\/ IsFiniteSet({set})\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        for backend in ALL_BACKENDS {
+            for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                let at = format!("{what} on {at}");
+                match compiled {
+                    Some(why) if forced(backend) => assert_declined(&at, code, &v, why),
+                    Some(_) | None => assert_answer(&at, code, &v, &want),
+                }
+            }
+        }
     }
 }

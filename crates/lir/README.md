@@ -44,7 +44,8 @@ modules each own one part:
   Kani proofs
 - `src/c/`: `dialect.rs` (every difference between MSL and CUDA), `module.rs`
   (module text and the entry points), `function.rs` (statements), `expr.rs`,
-  `exits.rs` (labels and breaks) and `guard.rs` (the trap helpers)
+  `exits.rs` (labels and breaks), `guard.rs` (the trap helpers) and `head.rs`
+  (the words and shared constants a kernel program starts with)
 - `src/rust_emit/`: `module.rs`, `metadata.rs`, `liveness.rs` and `pruned.rs`
   (items), `function.rs`, `place.rs`, `expr.rs` and `literal.rs` (code),
   `scope.rs`, `inline.rs` and `borrow.rs` (bindings, inlining and reference

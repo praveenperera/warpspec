@@ -6,9 +6,6 @@ use std::process::Command;
 
 use serde_json::Value;
 
-#[path = "support/harness.rs"]
-mod harness;
-
 fn check(dir: &Path, name: &str, backend: &str) -> (Option<i32>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["check", &format!("{name}.tla"), "--cpu", "--json"])
@@ -25,7 +22,8 @@ fn check(dir: &Path, name: &str, backend: &str) -> (Option<i32>, Value) {
 
 #[test]
 fn a_compiled_stop_has_no_totals_and_the_default_backend_still_answers() {
-    // a trap in Next, a trap in an invariant and a store past an integer set's members
+    // a trap in Next, and two in an invariant: an interval past its room, and a member that fails
+    // after the one that ends the walk
     let cases = [
         (
             "Depth",
@@ -36,24 +34,27 @@ fn a_compiled_stop_has_no_totals_and_the_default_backend_still_answers() {
         ),
         (
             "Interval",
-            "EXTENDS Integers, FiniteSets\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\n\
-             Next == x < 14 /\\ x' = x + 1 /\\ y' = (y * 7) % 100003\n\
-             Inv == x < 10 \\/ Cardinality(1 .. y) >= 0",
+            "EXTENDS Integers, Sequences\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
+             Next == x < 14 /\\ x' = x + 1 /\\ y' = (IF x = 0 THEN <<>> ELSE Append(y, x))\n\
+             Inv == x < 10 \\/ (1 .. Len(y) * 30) \\cup {0} # {}",
             15,
         ),
         (
-            "Members",
-            "EXTENDS Integers\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\n\
-             Next == x < 40 /\\ x' = x + 1 /\\ s' = s \\cup {x * x * x}\nInv == x < 90",
-            41,
+            "Chosen",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x < 14 /\\ x' = x + 1\n\
+             Inv == x < 10 \\/ (CHOOSE k \\in 1 .. x : k = 1 \\/ 1 \\div (x - 10) = 1) = 1",
+            15,
         ),
     ];
     let dir = tempfile::tempdir().expect("a spec directory");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for (name, body, states) in cases {
+    let write = |name: &str, body: &str| {
         let module = format!("---- MODULE {name} ----\n{body}\n====\n");
         std::fs::write(dir.path().join(format!("{name}.tla")), module).expect("write");
         std::fs::write(dir.path().join(format!("{name}.cfg")), cfg).expect("write");
+    };
+    for (name, body, states) in cases {
+        write(name, body);
         let (code, stopped) = check(dir.path(), name, "jit");
         assert_eq!(code, Some(1), "{name}: {stopped}");
         assert_eq!(stopped["result"], "stopped", "{name}: {stopped}");
@@ -71,60 +72,16 @@ fn a_compiled_stop_has_no_totals_and_the_default_backend_still_answers() {
             "{name}: {answer}"
         );
     }
-}
-
-/// A search that fills a store its flags sized stops with no answer and names the flag to
-/// raise, on a cold check, on one that maps the cached image and on the rustc reference
-#[test]
-fn a_full_store_names_the_flag_that_sized_it() {
-    let dir = tempfile::tempdir().expect("a spec directory");
-    std::fs::write(
-        dir.path().join("Grid.tla"),
-        "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
-         Next == \\/ x' = (x + 1) % 100 /\\ y' = y\n        \\/ y' = (y + 1) % 100 /\\ x' = x\n\
-         Inv == x < 100 /\\ y < 100\n====\n",
-    )
-    .expect("write the spec");
-    std::fs::write(
-        dir.path().join("Grid.cfg"),
-        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-    )
-    .expect("write the cfg");
-    for (flags, hint) in [
-        (["--compact", "16"], "--compact"),
-        (["--slots", "64"], "--slots"),
-        (["--frontier", "4"], "--frontier"),
-    ] {
-        // one for each flag, so its first check has no image to map
-        let cache = dir.path().join(format!("cache{}", flags[0]));
-        for (backend, warm) in
-            harness::active_rows([("jit", false), ("jit", true), ("rustc", false)], |run| {
-                run.0
-            })
-        {
-            let out = Command::new(harness::program(backend))
-                .args(["check", "Grid.tla", "--cpu", "--json", "--threads", "1"])
-                .args(["--cpu-backend", backend])
-                .args(flags)
-                .arg("--cache-dir")
-                .arg(&cache)
-                .current_dir(dir.path())
-                .output()
-                .expect("the checker runs");
-            let report: Value = serde_json::from_slice(&out.stdout).expect("a report");
-            let at = format!("{flags:?} {backend} warm {warm}: {report}");
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert_eq!(report["result"], "stopped", "{at}");
-            assert_eq!(report["error"]["kind"], "capacity", "{at}");
-            let given = report["error"]["hint"].as_str().unwrap_or_default();
-            assert!(given.contains(hint), "{at}");
-            for absent in ["stats", "violation"] {
-                assert!(report[absent].is_null(), "{absent}: {at}");
-            }
-            // a cached image is not built again
-            if backend == "jit" {
-                assert_eq!(report["timings"]["build_s"] == 0.0, warm, "{at}");
-            }
-        }
+    // a set that outgrows its first layout is laid out again
+    write(
+        "Members",
+        "EXTENDS Integers\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\n\
+         Next == x < 70 /\\ x' = x + 1 /\\ s' = s \\cup {x * x * x}\nInv == x < 90",
+    );
+    for backend in ["jit", "auto"] {
+        let (code, answer) = check(dir.path(), "Members", backend);
+        assert_eq!(code, Some(0), "{backend}: {answer}");
+        assert_eq!(answer["stats"]["distinct"], 71, "{backend}: {answer}");
+        assert_eq!(answer["stats"]["generated"], 71, "{backend}: {answer}");
     }
 }

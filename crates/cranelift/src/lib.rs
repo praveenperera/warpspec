@@ -47,8 +47,8 @@
 #![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,7 +57,7 @@ use cranelift_codegen::isa::CallConv;
 use warpspec_lir::ir::{ConstVal, Func, HostFn, Int, Intern, Meta, Module, Pass, Ty};
 use warpspec_lir::{ProbeModule, Purpose, Verified, VerifiedModule};
 
-use crate::image::{Code, Export, Image, Loaded};
+use crate::image::{Code, Image, Loaded};
 
 pub mod bfs;
 mod exec;
@@ -419,7 +419,8 @@ impl StateBuf {
     }
 
     /// Like [`Self::forward`], with each run of kept states delivered as a
-    /// contiguous slice of whole states, split at the forwarding buffer limit
+    /// contiguous slice of whole states, split at the forwarding buffer limit. A
+    /// panic in `each` stops the deliveries and is raised again once the compiled code returned
     ///
     /// # Safety
     /// As for [`Self::forward`]
@@ -428,11 +429,19 @@ impl StateBuf {
         each: &mut F,
         run: impl FnOnce(*mut Sink),
     ) {
+        /// The callback, and the first panic it raised, held across the compiled frames
+        struct Delivery<'f, F> {
+            each: &'f mut F,
+            panic: Option<Box<dyn std::any::Any + Send>>,
+        }
         /// # Safety
-        /// `ctx` is the `F` `forward_chunks` borrowed
+        /// `ctx` is the `Delivery` `forward_chunks` made
         unsafe fn call<F: FnMut(Forwarded<'_>)>(ctx: *mut std::ffi::c_void, x: Forwarded<'_>) {
             // SAFETY: the caller's contract
-            unsafe { (*ctx.cast::<F>())(x) }
+            let to = unsafe { &mut *ctx.cast::<Delivery<'_, F>>() };
+            if to.panic.is_none() {
+                to.panic = catch_unwind(AssertUnwindSafe(|| (to.each)(x))).err();
+            }
         }
         struct ResetForward<'a>(&'a mut StateBuf);
         impl Drop for ResetForward<'_> {
@@ -441,13 +450,17 @@ impl StateBuf {
             }
         }
         self.clear();
+        let mut delivery = Delivery { each, panic: None };
         self.forward = Some(Forward {
-            ctx: std::ptr::from_mut(each).cast(),
+            ctx: std::ptr::from_mut(&mut delivery).cast(),
             each: call::<F>,
         });
         {
             let guard = ResetForward(self);
             run(guard.0.sink());
+        }
+        if let Some(panic) = delivery.panic {
+            resume_unwind(panic);
         }
         debug_assert!(self.sink.len <= self.sink.cap);
         // not `finish`, which would record the trailing constrained states as events this
@@ -719,15 +732,14 @@ unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
 
 /// `successors(s, sink)`
 pub type SuccessorsFn = unsafe extern "C" fn(*const u64, *mut Sink) -> u32;
-/// `invariants_hold(ctx, s)`. `ctx` is ignored: it is there so the code itself is the model
-/// ABI's table entry, with no call in between
-pub type InvariantsFn = unsafe extern "C" fn(*mut c_void, *const u64) -> u32;
-/// `fingerprint(ctx, s)`, `ctx` ignored as [`InvariantsFn`]'s
-pub type FingerprintFn = unsafe extern "C" fn(*mut c_void, *const u64) -> u64;
-/// `invariant_failed(ctx, s, k)`, `ctx` ignored as [`InvariantsFn`]'s
-pub type InvariantFailedFn = unsafe extern "C" fn(*mut c_void, *const u64, u32) -> u32;
+/// `invariants_hold(s)`
+pub type InvariantsFn = unsafe extern "C" fn(*const u64) -> u32;
+/// `fingerprint(s)`
+pub type FingerprintFn = unsafe extern "C" fn(*const u64) -> u64;
+/// `invariant_failed(s, k)`
+pub type InvariantFailedFn = unsafe extern "C" fn(*const u64, u32) -> u32;
 
-/// The compiled entry points, for a host's function table
+/// The compiled entry points, for the host
 ///
 /// Each takes a pointer to one state's `words` words. Those words must remain immutable
 /// throughout the call, including callbacks, and must not alias the sink's buffer.
@@ -739,7 +751,7 @@ pub struct EntryPoints {
     pub fingerprint: FingerprintFn,
     /// For a model that has `fingerprint_hi`, which a `--fp128` run pairs with `fingerprint`
     pub fingerprint_hi: Option<FingerprintFn>,
-    /// Optional `invariant_failed(ctx, s, k)` entry point for checking one invariant at a time
+    /// Optional `invariant_failed(s, k)` entry point for checking one invariant at a time
     pub invariant_failed: Option<InvariantFailedFn>,
     /// For a model that calls the checker's runtime
     pub rt_start: Option<RtStartFn>,
@@ -817,28 +829,26 @@ impl LoadedCode {
     fn invariants_hold(&self, s: &[u64]) -> u32 {
         assert_eq!(s.len(), self.words(), "a state of the model's width");
         // SAFETY: `s` holds one state
-        unsafe { (self.entry.invariants_hold)(std::ptr::null_mut(), s.as_ptr()) }
+        unsafe { (self.entry.invariants_hold)(s.as_ptr()) }
     }
 
     fn fingerprint(&self, s: &[u64]) -> u64 {
         assert_eq!(s.len(), self.words(), "a state of the model's width");
         // SAFETY: `s` holds one state
-        unsafe { (self.entry.fingerprint)(std::ptr::null_mut(), s.as_ptr()) }
+        unsafe { (self.entry.fingerprint)(s.as_ptr()) }
     }
 
     fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
         assert_eq!(s.len(), self.words(), "a state of the model's width");
         // SAFETY: `s` holds one state, and the entry has `fingerprint`'s signature
-        self.entry
-            .fingerprint_hi
-            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr()) })
+        self.entry.fingerprint_hi.map(|f| unsafe { f(s.as_ptr()) })
     }
 
     fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
         assert_eq!(s.len(), self.words(), "a state of the model's width");
         let f = self.entry.invariant_failed?;
         // SAFETY: `s` holds one state
-        Some(unsafe { f(std::ptr::null_mut(), s.as_ptr(), k) })
+        Some(unsafe { f(s.as_ptr(), k) })
     }
 }
 
@@ -872,7 +882,7 @@ macro_rules! searchable {
             }
 
             fn init_pruned(&self) -> &[u32] {
-                &self.loaded.meta.init_pruned
+                (self.loaded.meta.checks.pruned_codes()).map_or(&[], |codes| &codes.init)
             }
 
             fn init_at(&self) -> &[u32] {
@@ -1035,14 +1045,15 @@ pub(crate) struct ImageParts {
 }
 
 impl ImageParts {
-    fn compile(m: &Module, runtime: bool) -> Result<Self, Error> {
+    fn compile<P: Purpose>(m: &Verified<P>, runtime: bool) -> Result<Self, Error> {
         let exports = checked_exports(m)?;
-        let one_by_one = exports.iter().any(|e| e.name == "invariant_failed");
-        let module_digest =
-            warpspec_lir::wire::module_digest(m).map_err(|reason| Error::new("module", reason))?;
+        let one_by_one = exports.contains(&"invariant_failed");
+        let module_digest = m
+            .digest()
+            .map_err(|reason| Error::new("module", reason))?
+            .to_owned();
         // only what the entry points call is compiled, so only that is optimized
-        let names: Vec<&str> = exports.iter().map(|e| e.name).collect();
-        let optimized = warpspec_lir::opt::optimize_reachable(m, &names);
+        let optimized = warpspec_lir::opt::optimize_reachable(m, &exports);
         let m = &optimized;
         Ok(ImageParts {
             image: Image::compile(m, &exports, runtime)?,
@@ -1193,6 +1204,21 @@ impl ModelImage {
         &self.parts.meta
     }
 
+    /// What the model's arena starts from, for a model whose code calls one
+    pub fn intern(&self) -> Option<&Intern> {
+        self.parts.intern.as_ref()
+    }
+
+    /// Whether the code has an `invariant_failed` entry
+    pub fn has_invariant_failed(&self) -> bool {
+        self.parts.one_by_one
+    }
+
+    /// SHA-256 digest of the module the code was compiled from
+    pub fn module_digest(&self) -> &str {
+        &self.parts.module_digest
+    }
+
     /// The bytes the code, its constants and its import table map
     pub fn code_size(&self) -> usize {
         self.parts.image.size()
@@ -1279,7 +1305,7 @@ fn signature_matches(
 }
 
 /// The host exports only signatures checked against the entry points it calls.
-fn checked_exports(m: &Module) -> Result<Vec<Export<'static>>, Error> {
+fn checked_exports(m: &Module) -> Result<Vec<&'static str>, Error> {
     if m.meta.words == 0 {
         return Err(Error::new("module", "a model of zero-word states"));
     }
@@ -1296,15 +1322,14 @@ fn checked_exports(m: &Module) -> Result<Vec<Export<'static>>, Error> {
         Start,
     }
     use HostCall::*;
-    for (entry, call) in [
-        (Export::plain("successors"), Successors),
-        (Export::abi("invariants_hold"), State(Int::U32)),
-        (Export::abi("fingerprint"), State(Int::U64)),
-        (Export::plain("rt_start"), Start),
-        (Export::abi("fingerprint_hi"), State(Int::U64)),
-        (Export::abi("invariant_failed"), Invariant),
+    for (name, call) in [
+        ("successors", Successors),
+        ("invariants_hold", State(Int::U32)),
+        ("fingerprint", State(Int::U64)),
+        ("rt_start", Start),
+        ("fingerprint_hi", State(Int::U64)),
+        ("invariant_failed", Invariant),
     ] {
-        let name = entry.name;
         let (params, ret, args) = match call {
             Successors => (&[state][..], Int::U32, "&State, sink"),
             State(ret) => (&[state][..], ret, "&State"),
@@ -1324,23 +1349,19 @@ fn checked_exports(m: &Module) -> Result<Vec<Export<'static>>, Error> {
                 format!("not the signature the host calls (fn({args}) -> {ret:?})"),
             ));
         }
-        exports.push(entry);
+        exports.push(name);
     }
     Ok(exports)
 }
 
 /// Compiles the functions `exports` of `m` and loads them against `hosts`
 pub(crate) fn jit(m: &Module, exports: &[&str], hosts: &Hosts) -> Result<Loaded, Error> {
-    let exports: Vec<Export<'_>> = exports.iter().map(|&n| Export::plain(n)).collect();
-    Image::compile(m, &exports, hosts.runtime.is_some())?.load(hosts)
+    Image::compile(m, exports, hosts.runtime.is_some())?.load(hosts)
 }
 
-/// The native signature of an exported function, after an ignored context pointer when `ctx`
-pub(crate) fn signature(f: &Func, call_conv: CallConv, ctx: bool) -> Result<Signature, String> {
+/// The native signature of an exported function
+pub(crate) fn signature(f: &Func, call_conv: CallConv) -> Result<Signature, String> {
     let mut sig = Signature::new(call_conv);
-    if ctx {
-        sig.params.push(AbiParam::new(types::I64));
-    }
     for p in &f.params {
         let ty = &f
             .locals
@@ -1519,6 +1540,51 @@ mod tests {
         assert_eq!(buf.generated_count(), 2 * n + 3);
         assert_eq!(buf.store.capacity(), CHUNK_WORDS);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_callback_panic_waits_for_the_compiled_code_and_leaves_the_buffer_usable() {
+        let mut buf = StateBuf::new(1);
+        let (mut calls, mut finished) = (0, false);
+        let mut each = |event: Forwarded<'_>| {
+            calls += 1;
+            panic!("stopped at {event:?}");
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the closure drives the sink as compiled code does; the constrained
+            // successors before each emit deliver through an `extern "C"` function
+            unsafe {
+                buf.forward_chunks(&mut each, |s| {
+                    for word in [1, 2] {
+                        generated(s);
+                        generated(s);
+                        emit(s, word);
+                    }
+                    finished = true;
+                });
+            }
+        }));
+        let why = caught.unwrap_err();
+        assert_eq!(
+            why.downcast_ref::<String>().unwrap(),
+            "stopped at Constrained"
+        );
+        assert_eq!((calls, finished), (1, true));
+
+        let mut got = Vec::new();
+        let mut each = |event: Forwarded<'_>| {
+            if let Forwarded::State(words) = event {
+                got.extend_from_slice(words);
+            }
+        };
+        // SAFETY: as above
+        unsafe {
+            buf.forward_chunks(&mut each, |s| {
+                generated(s);
+                emit(s, 9);
+            });
+        }
+        assert_eq!(got, [9]);
     }
 
     #[test]

@@ -220,7 +220,7 @@ impl Module {
 
 impl Device {
     /// Loads `image` into this device's context
-    pub fn load_module(&self, image: Image) -> Result<Module, DriverError> {
+    pub(crate) fn load_module(&self, image: Image) -> Result<Module, DriverError> {
         self.ctx.bind()?;
         let mut raw: CuModule = std::ptr::null_mut();
         // SAFETY: the image is NUL-terminated PTX or a CUBIN whose ELF tables lie inside it
@@ -233,5 +233,14 @@ impl Device {
                 raw,
             }),
         })
+    }
+
+    /// Loads a kernel that holds no model, so that no admission covers it
+    #[cfg(feature = "planted")]
+    pub(crate) fn load_planted(
+        &self,
+        kernel: crate::planted::Planted,
+    ) -> Result<Module, DriverError> {
+        self.load_module(Image::ptx(&kernel.ptx())?)
     }
 }

@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::gen_error_class::{check_every_mode, forced_run};
+use crate::gen_error_class::check_every_mode;
 use crate::harness::counts;
 use crate::support::{Ends, every_run_ends, stopped_counts};
 
@@ -216,20 +216,6 @@ fn empty_set_short_circuits_match_tlc() {
     ]);
 }
 
-fn assert_clean_forced_stop(at: &str, code: Option<i32>, v: &Value) {
-    assert_eq!(code, Some(1), "{at}: {v}");
-    assert_eq!(v["result"], "stopped", "{at}: {v}");
-    let kind = v["error"]["kind"].as_str().unwrap_or_default();
-    let reason = v["error"]["reason"].as_str().unwrap_or_default();
-    assert!(
-        matches!(kind, "generation" | "runner") && matches!(reason, "unsupported" | "unsettled"),
-        "expected clean stop (generation|runner with unsupported|unsettled), not {kind}/{reason} ({at}): {v}"
-    );
-    for part in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
-        assert!(v[part].is_null(), "{at}: {part}: {v}");
-    }
-}
-
 /// Lazy empty sets (`[{1} -> {}]`, `{} \X {1}`, `[a : {}]`, `(SUBSET {1}) \ (SUBSET {1})`,
 /// `[{1} -> E]`, `[1..2 -> S]`) are NOT `Reducible` in TLC, so `\cup` never takes the reducible
 /// empty-set shortcut on them:
@@ -271,15 +257,11 @@ fn lazy_empty_sets_never_take_reducible_shortcut() {
     for (name, expr) in next_cases {
         let tla = spec(name, expr);
         check_every_mode(dir.path(), name, &tla, CFG, |at, code, v| {
-            if forced_run(at) {
-                assert_clean_forced_stop(at, code, v);
-            } else {
-                assert_eq!(code, Some(75), "{at}: {v}");
-                assert_eq!(v["result"], "error", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
-                assert_eq!(stopped_counts(v), (2, 2, 2), "{at}: {v}");
-                assert_eq!(trace_xs(v), [0, 1], "{at}: {v}");
-            }
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(stopped_counts(v), (2, 2, 2), "{at}: {v}");
+            assert_eq!(trace_xs(v), [0, 1], "{at}: {v}");
         });
     }
 
@@ -299,16 +281,12 @@ fn lazy_empty_sets_never_take_reducible_shortcut() {
         inv_tla,
         inv_cfg,
         |at, code, v| {
-            if forced_run(at) {
-                assert_clean_forced_stop(at, code, v);
-            } else {
-                assert_eq!(code, Some(76), "{at}: {v}");
-                assert_eq!(v["result"], "error", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-                assert_eq!(stopped_counts(v), (3, 3, 3), "{at}: {v}");
-                assert_eq!(trace_xs(v), [0, 1, 2], "{at}: {v}");
-            }
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(stopped_counts(v), (3, 3, 3), "{at}: {v}");
+            assert_eq!(trace_xs(v), [0, 1, 2], "{at}: {v}");
         },
     );
 }
@@ -470,7 +448,7 @@ fn select_seq_takes_an_empty_sequence_and_no_empty_string() {
             r#"x = <<1>> \/ x = """#,
             "SelectSeq(x, LAMBDA v: v > 0) # <<0>>",
             fails(2, 3),
-            Some("encoding_overflow"),
+            None,
         ),
         (
             "a string beside a number",

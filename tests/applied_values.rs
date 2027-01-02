@@ -200,14 +200,14 @@ fn java_checks_operator_arguments_before_iterating() {
         ("FiniteSetsExt", "FoldSet(Bin, 0, {})"),
         ("BagsExt", "FoldBag(Bin, 0, <<>>)"),
     ];
-    // SelectSeq compiles with an operator and is refused with a literal in its place
     let selected = ("SequencesExt", "SelectSeq(<<1>>, Op)");
-    let cases = (refused.map(|c| (c, [Compilation::Refused; 2])).into_iter())
-        .chain(folds.map(|c| (c, [Compilation::Required; 2])))
-        .chain([(selected, [Compilation::Refused, Compilation::Required])]);
-    for ((module, expr), [literal, operator]) in cases {
+    let cases = (refused.map(|c| (c, Compilation::Refused)).into_iter())
+        .chain(folds.map(|c| (c, Compilation::Required)))
+        .chain([(selected, Compilation::Required)]);
+    for ((module, expr), operator) in cases {
         for (op, bin, outcome, compilation) in [
-            ("1", "1", Outcome::InitError, literal),
+            // where Init fails on a literal, the interpreter answers for a declined search
+            ("1", "1", Outcome::InitError, Compilation::Required),
             ("TRUE", "a < b", Outcome::Pass(2, 1), operator),
         ] {
             let source = format!(
@@ -229,7 +229,11 @@ fn only_select_seq_skips_the_literal_check_on_empty_input() {
         let source = format!(
             "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, SequencesExt\nVARIABLE x\nOp(a) == {body}\nInit == x = RemoveFirstMatch(<<>>, Op)\nNext == UNCHANGED x\n===="
         );
-        check(&source, outcome, &[], Compilation::Refused);
+        let compilation = match outcome {
+            Outcome::InitError => Compilation::Required,
+            Outcome::Pass(..) => Compilation::Refused,
+        };
+        check(&source, outcome, &[], compilation);
     }
     for expr in ["SelectSeq(<<>>, Op)", "Len(SelectSeq(<<>>, Op))"] {
         let source = format!(

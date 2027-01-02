@@ -9,9 +9,7 @@ use warpspec_lir::ir::{Int, Liveness, Pass, Ty};
 use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
-use std::ffi::c_void;
-
-use crate::image::{Code, Export, Image};
+use crate::image::{Code, Image};
 
 /// The optional export that tells the `[][A]_v` conjuncts' errors apart
 const FAULT: &str = "live_step_fault";
@@ -22,29 +20,28 @@ const ATOM_FAULT: &str = "live_atom_fault";
 /// The export, under a VIEW, that evaluates the tableaux's state atoms alone
 const TABLEAU: &str = "live_tableau";
 
-/// `live_state(ctx, s, init, out)`: sets bit k of `out` when state atom k holds in `s`, an
+/// `live_state(s, init, out)`: sets bit k of `out` when state atom k holds in `s`, an
 /// initial state when `init` is set; returns 0, or 1 + the index of an atom whose evaluation
-/// failed. `ctx` is ignored, so the code itself is the model ABI's table entry
-pub type LiveStateFn = unsafe extern "C" fn(*mut c_void, *const u64, bool, *mut u64) -> u32;
-/// `live_step(ctx, s, t, real, out)`: sets bit k of `out` when step atom k holds on `s -> t`, a
+/// failed
+pub type LiveStateFn = unsafe extern "C" fn(*const u64, bool, *mut u64) -> u32;
+/// `live_step(s, t, real, out)`: sets bit k of `out` when step atom k holds on `s -> t`, a
 /// transition Next generated when `real` is set; returns as [`LiveStateFn`]
-pub type LiveStepFn =
-    unsafe extern "C" fn(*mut c_void, *const u64, *const u64, bool, *mut u64) -> u32;
-/// `live_step_fault(ctx, s, t)`: the `FAULT_*` code of the first check that fails among the
-/// PROPERTY's `[][A]_v` conjuncts on `s -> t`, or 0; `ctx` is ignored, as [`LiveStateFn`]'s
-pub type LiveStepFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64) -> u32;
-/// `live_init(ctx, s, out)`: sets bit k of `out` for the state atom k of each PROPERTY's
+pub type LiveStepFn = unsafe extern "C" fn(*const u64, *const u64, bool, *mut u64) -> u32;
+/// `live_step_fault(s, t)`: the `FAULT_*` code of the first check that fails among the
+/// PROPERTY's `[][A]_v` conjuncts on `s -> t`, or 0
+pub type LiveStepFaultFn = unsafe extern "C" fn(*const u64, *const u64) -> u32;
+/// `live_init(s, out)`: sets bit k of `out` for the state atom k of each PROPERTY's
 /// initial predicate that holds in `s`, evaluating no other atom; returns as
-/// [`LiveStateFn`]. `ctx` is ignored, as [`LiveStateFn`]'s
-pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
-/// `live_atom_fault(ctx, s, t, k)`: the `FAULT_*` code of the first check that fails in atom
+/// [`LiveStateFn`]
+pub type LiveInitFn = unsafe extern "C" fn(*const u64, *mut u64) -> u32;
+/// `live_atom_fault(s, t, k)`: the `FAULT_*` code of the first check that fails in atom
 /// `k`, the state atoms counted first: a state atom on `s`, a step atom on `s -> t`; 0 when
-/// none does. `ctx` is ignored, as [`LiveStateFn`]'s
-pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64, u32) -> u32;
-/// `live_tableau(ctx, s, out)`: sets bit k of `out` for each state atom k the tableaux read
+/// none does
+pub type LiveAtomFaultFn = unsafe extern "C" fn(*const u64, *const u64, u32) -> u32;
+/// `live_tableau(s, out)`: sets bit k of `out` for each state atom k the tableaux read
 /// that holds in `s`, evaluating no other atom; returns as [`LiveStateFn`] on a state that is
-/// not initial. `ctx` is ignored, as [`LiveStateFn`]'s
-pub type LiveTableauFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
+/// not initial
+pub type LiveTableauFn = unsafe extern "C" fn(*const u64, *mut u64) -> u32;
 
 /// A model's liveness atoms, compiled to native code
 pub struct LiveModel {
@@ -118,7 +115,7 @@ impl LiveImage {
                     "not the signature the liveness pass calls",
                 ));
             }
-            exports.push(Export::abi(name));
+            exports.push(name);
         }
 
         // the atoms are ordinary functions of a module without a liveness pass of its own
@@ -127,8 +124,7 @@ impl LiveImage {
         with.live = Liveness::Off;
         // a model that calls the runtime has no liveness pass, which the generator refuses
         // the atoms call few of the model's functions, so the rest is not optimized again
-        let names: Vec<&str> = exports.iter().map(|e| e.name).collect();
-        let image = Image::compile(&opt::optimize_reachable(&with, &names), &exports, false)?;
+        let image = Image::compile(&opt::optimize_reachable(&with, &exports), &exports, false)?;
         Ok(Some(LiveImage {
             image,
             words: m.meta.words as usize,
@@ -266,7 +262,7 @@ impl LiveModel {
         assert_eq!(out.len(), self.state_words, "a word per 64 state atoms");
         // SAFETY: `s` holds one state and `out` every state atom's bit
         self.tableau
-            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr(), out.as_mut_ptr()) })
+            .map(|f| unsafe { f(s.as_ptr(), out.as_mut_ptr()) })
     }
 
     /// The `FAULT_*` code of the first check that fails in atom `k`, the state atoms counted
@@ -276,9 +272,8 @@ impl LiveModel {
         assert_eq!(s.len(), self.words, "a state of the model's width");
         assert_eq!(t.len(), self.words, "a state of the model's width");
         // SAFETY: `s` and `t` each hold one state
-        self.atom_fault.map_or(0, |f| unsafe {
-            f(std::ptr::null_mut(), s.as_ptr(), t.as_ptr(), k)
-        })
+        self.atom_fault
+            .map_or(0, |f| unsafe { f(s.as_ptr(), t.as_ptr(), k) })
     }
 
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
@@ -287,9 +282,8 @@ impl LiveModel {
         assert_eq!(s.len(), self.words, "a state of the model's width");
         assert_eq!(t.len(), self.words, "a state of the model's width");
         // SAFETY: `s` and `t` each hold one state
-        self.step_fault.map_or(0, |f| unsafe {
-            f(std::ptr::null_mut(), s.as_ptr(), t.as_ptr())
-        })
+        self.step_fault
+            .map_or(0, |f| unsafe { f(s.as_ptr(), t.as_ptr()) })
     }
 
     /// Ors the state atoms that hold in `s` into `out`; 0, or 1 + the atom whose evaluation
@@ -298,7 +292,7 @@ impl LiveModel {
         assert_eq!(s.len(), self.words, "a state of the model's width");
         assert_eq!(out.len(), self.state_words, "a word per 64 state atoms");
         // SAFETY: `s` holds one state and `out` every state atom's bit
-        unsafe { (self.state)(std::ptr::null_mut(), s.as_ptr(), init, out.as_mut_ptr()) }
+        unsafe { (self.state)(s.as_ptr(), init, out.as_mut_ptr()) }
     }
 
     /// Ors the step atoms that hold on `s -> t` into `out`; as [`LiveModel::live_state`]
@@ -307,14 +301,6 @@ impl LiveModel {
         assert_eq!(t.len(), self.words, "a state of the model's width");
         assert_eq!(out.len(), self.step_words, "a word per 64 step atoms");
         // SAFETY: `s` and `t` hold one state each and `out` every step atom's bit
-        unsafe {
-            (self.step)(
-                std::ptr::null_mut(),
-                s.as_ptr(),
-                t.as_ptr(),
-                real,
-                out.as_mut_ptr(),
-            )
-        }
+        unsafe { (self.step)(s.as_ptr(), t.as_ptr(), real, out.as_mut_ptr()) }
     }
 }

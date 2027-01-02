@@ -22,8 +22,8 @@ reason = "A worker that panics or gives up while starting still ends the start o
 [[replaced]]
 test = "warpspec/warpspec::cache::lease::tests::a_lease_outlives_the_layout_hold_it_was_taken_under"
 change = "deleted"
-protected_by = ["warpspec/warpspec::cache::tests::cleaning_removes_what_old_releases_built_except_a_runner_in_use"]
-reason = "Takes the layout alone while another check holds the lease of an older release's runner, which keeps that runner, and removes it once the lease is released. The product makes no runner now"
+protected_by = ["warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released"]
+reason = "Takes the layout alone while the lease lives, which keeps its runner, and reclaims the runner once the lease is released"
 
 [[replaced]]
 test = "warpspec-gen/lib::pipeline::lower::rep::capacity::tests::val_info_and_layout_handle_function_repr_with_tuple_sort"
@@ -1138,628 +1138,709 @@ protected_by = ["warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_
 reason = "The JIT gives the answer either way. The probe it runs beside stops at the register write, or is outrun before it gets there, and the test requires the typed reason of each"
 
 [[replaced]]
+test = "warpspec-cuda/lib::live::tests::incomplete_checks_stop_liveness_before_device_access"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-cuda/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses a model that lacks a check in every mode, and no CUDA entry point compiles without an admission"
+
+[[replaced]]
+test = "warpspec-cuda/lib::search::tests::a_model_that_left_out_a_check_never_reaches_a_cuda_device"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-cuda/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses a model that lacks a check in every mode, and no CUDA entry point compiles without an admission"
+
+[[replaced]]
+test = "warpspec-cuda/lib::search::tests::kernels_read_keys_through_ws_key"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/trap_parity::cxx::cuda_searches_stop_at_a_state_without_a_key",
+    "warpspec-lir/trap_parity::cxx::cuda_compact_searches_stop_at_a_state_without_a_key",
+    "warpspec-lir/trap_parity::cxx::cuda_traces_mark_a_state_without_a_key",
+]
+reason = "It counted calls in kernel text. These run the kernels on a state whose key traps, which a kernel that called the fingerprint itself would take for a seen state"
+
+[[replaced]]
+test = "warpspec-cuda/lib::search::tests::the_nvrtc_kernels_share_the_control_words"
+change = "deleted"
+protected_by = [
+    "warpspec-abi/lib::kernel::tests::a_backend_reads_one_value_for_each_name",
+    "warpspec-abi/lib::kernel::tests::places_in_one_buffer_are_apart_and_inside_it",
+    "warpspec-cuda/lib::compile::tests::every_kernel_constant_is_part_of_the_cache_key",
+    "warpspec-lir/trap_parity::cxx::cuda_reports_a_deadlock_only_under_its_runs_flag",
+]
+reason = "It searched kernel text for copies of the constants. The host and the kernels now read one table, whose places these check and whose rendering the kernels are built from. The last runs the search's deadlock flag"
+
+[[replaced]]
+test = "warpspec-cuda/lib::sim::tests::no_initial_state_stops_a_walk"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "A walk needs an admission to simulate, which a model without an initial state is refused, so no walk starts that could stop"
+
+[[replaced]]
+test = "warpspec-cuda/lib::sim::tests::sim_kernels_match_abi_error_bits"
+change = "deleted"
+protected_by = [
+    "warpspec-abi/lib::kernel::tests::a_backend_reads_one_value_for_each_name",
+    "warpspec-cuda/lib::compile::tests::every_kernel_constant_is_part_of_the_cache_key",
+]
+reason = "It searched kernel text for copies of the error bits. The host and the kernels now read one table, and the kernels are built from its rendering"
+
+[[replaced]]
+test = "warpspec-cuda/sim::no_initial_state_walks_nothing"
+change = { weakened = "56059615e72aa20b17884b880cb1f8971b6a5e29c4307c213a79cb6246be367e" }
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "A walk needs an admission to simulate, which a model without an initial state is refused, so no walk starts that could stop"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_maps::a_gpu_target_declines_a_map"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_maps::a_map_packs_alike_on_every_target"]
+reason = "A GPU target now compiles each of these models, with the CPU's layout"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::refusals::a_model_that_left_out_a_check_is_refused_before_a_verdict_search"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses dropped and skipped checks in every mode, and no shared search or tracer compiles without an admission"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::refusals::every_shared_search_refuses_a_model_that_left_out_a_check"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses dropped and skipped checks in every mode, and no shared search or tracer compiles without an admission"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::refusals::plain_bfs_view_refuses_lowered_liveness"
+change = "deleted"
+protected_by = ["warpspec-gpu/lib::mock::refusals::a_view_refuses_the_modes_it_breaks"]
+reason = "Requires the same refusal of a VIEW with liveness in every mode, the plain search among them"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::refusals::shared_tracer_refuses_models_with_incomplete_checks"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses dropped and skipped checks in every mode, and no shared search or tracer compiles without an admission"
+
+[[replaced]]
+test = "warpspec-lir/lower::varying_domain_declines_gpu_and_fixed_domain_lowers_to_both_dialects"
+change = "deleted"
+protected_by = ["warpspec-lir/lower::an_absent_key_fails_its_invariant_in_both_dialects"]
+reason = "Makes the same checks of the fixed domain in both dialects. The varying domain now compiles, and its invariant must hand off in place of the decline"
+
+[[replaced]]
+test = "warpspec-lir/trap_parity::cxx::cuda_traps_where_rust_does"
+change = "deleted"
+protected_by = ["warpspec-lir/trap_parity::cxx::kernels_set_their_trap_flag_where_rust_panics"]
+reason = "Runs the same calls, raw and optimized, in CUDA C++ and in MSL"
+
+[[replaced]]
+test = "warpspec-lir/trap_parity::cxx::msl_entry_points_refuse_a_state_that_traps"
+change = "deleted"
+protected_by = ["warpspec-lir/trap_parity::cxx::entry_points_refuse_a_state_that_traps"]
+reason = "Requires the same lines of MSL and of CUDA C++"
+
+[[replaced]]
+test = "warpspec-lir/trap_parity::cxx::msl_liveness_atoms_report_a_trap"
+change = "deleted"
+protected_by = ["warpspec-lir/trap_parity::cxx::liveness_atoms_report_a_trap"]
+reason = "Requires the same codes of MSL and of CUDA C++"
+
+[[replaced]]
+test = "warpspec-lir/trap_parity::cxx::msl_sets_its_trap_flag_where_rust_panics"
+change = "deleted"
+protected_by = ["warpspec-lir/trap_parity::cxx::kernels_set_their_trap_flag_where_rust_panics"]
+reason = "Runs the same calls, raw and optimized, in CUDA C++ and in MSL"
+
+[[replaced]]
+test = "warpspec-lir/trap_parity::cxx::msl_trace_walks_saturate_on_a_trap"
+change = "deleted"
+protected_by = ["warpspec-lir/trap_parity::cxx::trace_walks_saturate_on_a_trap"]
+reason = "Requires the same counts of MSL and of CUDA C++"
+
+[[replaced]]
+test = "warpspec-metal/lib::bfs::tests::a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses a model that lacks a check in every mode, for both backends. Metal's entry points take nothing but an admission, which its compile_fail test requires on a Mac"
+
+[[replaced]]
+test = "warpspec-metal/lib::bfs::tests::a_model_that_left_out_a_check_never_reaches_the_search"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses a model that lacks a check in every mode, for both backends. Metal's entry points take nothing but an admission, which its compile_fail test requires on a Mac"
+
+[[replaced]]
+test = "warpspec-metal/lib::compact::tests::a_model_that_left_out_a_check_never_reaches_the_compact_search"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "Admission refuses a model that lacks a check in every mode, for both backends. Metal's entry points take nothing but an admission, which its compile_fail test requires on a Mac"
+
+[[replaced]]
+test = "warpspec-metal/lib::tests::kernels_read_keys_through_the_prelude"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/trap_parity::cxx::msl_searches_stop_at_a_state_without_a_key",
+    "warpspec-lir/trap_parity::cxx::msl_compact_searches_stop_at_a_state_without_a_key",
+    "warpspec-lir/trap_parity::cxx::msl_liveness_recording_stops_at_a_state_without_a_key",
+    "warpspec-lir/trap_parity::cxx::msl_traces_mark_a_state_without_a_key",
+]
+reason = "It counted calls in kernel text. These run the kernels on a state whose key traps, which a kernel that called the fingerprint itself would take for a seen state"
+
+[[replaced]]
+test = "warpspec-metal/lib::tests::metal_kernels_match_warpspec_abi_constants"
+change = "deleted"
+protected_by = [
+    "warpspec-abi/lib::kernel::tests::a_backend_reads_one_value_for_each_name",
+    "warpspec-abi/lib::kernel::tests::places_in_one_buffer_are_apart_and_inside_it",
+    "warpspec-lir/trap_parity::cxx::msl_searches_stop_at_a_state_without_a_key",
+    "warpspec-lir/trap_parity::cxx::msl_liveness_recording_stops_at_a_state_without_a_key",
+]
+reason = "It searched kernel text for copies of the constants. The host and the kernels now read one table, and the last two run Metal's kernels with its error bits"
+
+[[replaced]]
+test = "warpspec-metal/sim::no_initial_state_walks_nothing"
+change = { weakened = "7ebe5efa5973ce6b24a49dc0ee198220d80e36384eb063ab8bc79ed868119027" }
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for",
+    "warpspec-gpu/compile_fail::no_launch_without_admission",
+]
+reason = "A walk needs an admission to simulate, which a model without an initial state is refused, so no walk starts that could stop"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::varying_domain_declines_on_gpu_target"
+change = "deleted"
+protected_by = ["warpspec-ptx/lib::tests::a_function_of_two_kinds_of_value_hands_off_in_ptx"]
+reason = "The model now compiles for a GPU, and its search must stop with the code that hands the state off"
+
+[[replaced]]
+test = "warpspec/device_result::a_finite_failure_never_reaches_a_liveness_pass"
+change = { weakened = "37466e7286d32d8d17c6c9f560bfca00d22db22389c6b7206d6c661292073292" }
+protected_by = ["warpspec/device_result::a_finite_failure_never_reaches_a_liveness_pass"]
+reason = "The same model is refused for the same reason, by the admission a tracer needs in place of the tracer"
+
+[[replaced]]
+test = "warpspec/metal_matrix::metal::initial_endpoint"
+change = { weakened = "abf2b5d7c28444aedc3cc461a51bfb401e2e73cb5a5d0526fe890ce5c6ef8d8b" }
+protected_by = ["warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for"]
+reason = "The searches and the trace must give the same stop and path. Only a simulation opened for its initial codes is gone, which the admission now refuses a model without initial states"
+
+[[replaced]]
+test = "warpspec/metal_matrix::metal::view_projection"
+change = { weakened = "fa5cd94ae878be58cc698b8eec10540eea27d540ba1d66eac102f3c59ba42edd" }
+protected_by = ["warpspec-gpu/lib::mock::refusals::a_view_refuses_the_modes_it_breaks"]
+reason = "The search must give the same answer. The compact search under a VIEW is refused by its admission, which names the reason"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::ptx_batched_search"
+change = { weakened = "e23d050edca4914d23047b4c966e80ca5f2e88176cd725096c05acb2763dca65" }
+protected_by = ["warpspec-ptx/lib::tests::batched_searches_grow_the_table_and_match_the_interpreter"]
+reason = "The same helper with the constants under their new path. This test still requires its answers to be the interpreter's"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::initial"
+change = { weakened = "7e4a7c9b2da1a15ffdd7ab5266b92106baf9f010f647b4fa4c8e2ebd14ae127d" }
+protected_by = ["warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for"]
+reason = "The searches and the trace must give the same stop and path. Only a simulation opened for its initial codes is gone, which the admission now refuses a model without initial states"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::initial"
+change = { weakened = "7e4a7c9b2da1a15ffdd7ab5266b92106baf9f010f647b4fa4c8e2ebd14ae127d" }
+protected_by = ["warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for"]
+reason = "The searches and the trace must give the same stop and path. Only a simulation opened for its initial codes is gone, which the admission now refuses a model without initial states"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/device_result::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/device_result::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/device_result::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/device_walks::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/device_walks::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/device_walks::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
+test = "warpspec/metal_package::device::Mismatch::fmt"
+change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/metal_package::device::cuda::build"
+change = { weakened = "0b30011a8558ed9fe2e55d85ff2f92f5d44092da9695698e7b1c415526099e0e" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "A device search's options no longer hold a compact set or a spill directory, so there is no such request to refuse. The command still refuses --compact and --spill on a GPU, each by name"
+
+[[replaced]]
+test = "warpspec/metal_package::device::result::DeviceStop::of_search"
+change = { weakened = "96ba88eb0109baa9e5db68f407dce735aec334cadf9a3e4a889ede371d728b60" }
+protected_by = [
+    "warpspec/device_result::incomplete_or_corrupted_metadata_is_refused",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "A search no longer starts on a model without its checks, so its error has no such case. The admission's refusal must become the same metadata stop"
+
+[[replaced]]
 test = "xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"
 change = { weakened = "6c911f7e98c0b7e60dc08cea119cd2c04da5c1b083307ab418ef52024c0631e6" }
 protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"]
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
 
 [[replaced]]
-test = "warpspec-host/lib::search::visited::tests::automatic_storage_stays_in_memory_and_takes_the_key_the_model_allows"
-change = "deleted"
-protected_by = ["warpspec-host/lib::search::visited::tests::automatic_storage_starts_in_memory_and_takes_the_key_the_model_allows"]
-reason = "Makes the same two checks of the bitmap and of the 64-bit table, on storage resolved as a run resolves it"
-
-[[replaced]]
-test = "warpspec-host/lib::storage::tests::automatic_budget_is_one_snapshot_for_all_consumers"
+test = "warpspec-host/lib::model_abi::tests::a_pruned_event_carries_only_a_code_the_abi_defines"
 change = "deleted"
 protected_by = [
-    "warpspec-host/lib::storage::tests::a_growing_table_shares_half_the_memory_with_its_graph",
-    "warpspec-host/lib::storage::tests::every_store_has_the_graph_s_directory_for_every_request",
+    "warpspec-host/lib::model_abi::tests::bad_tables_are_refused",
+    "warpspec-host/lib::compiled::tests::an_unknown_pruned_code_stops_the_run",
 ]
-reason = "The first has the same budgets of every store and the bound of half the memory. The second has the graph's budget, its directory and the override for every request"
+reason = "The first refuses a table whose initial codes the ABI does not define, the second stops a run whose walk gives such a code"
 
 [[replaced]]
-test = "warpspec-host/lib::storage::tests::fixed_and_explicit_limits_do_not_probe_automatic_memory"
+test = "warpspec-host/lib::model_abi::tests::a_run_admits_only_driven_widths"
+change = "deleted"
+protected_by = ["warpspec-host/lib::compiled::tests::every_width_has_a_driver"]
+reason = "Holds the same refusals of 0, one past the widest and the largest number, and the driver of 65 words"
+
+[[replaced]]
+test = "warpspec-host/lib::model_abi::tests::claim_alone_distinguishes_unsettled_from_invalid_handle"
 change = "deleted"
 protected_by = [
-    "warpspec-host/lib::storage::tests::a_fixed_table_spills_only_where_the_user_says",
-    "warpspec-host/lib::storage::tests::every_store_has_the_graph_s_directory_for_every_request",
+    "warpspec-host/lib::compiled::parity::a_search_with_an_unanswered_arena_operation_gives_no_answer",
+    "warpspec-host/lib::model_abi::tests::an_arena_that_left_an_operation_unanswered_gives_no_answer",
 ]
-reason = "The first refuses automatic memory for a fixed table, which spills nothing unless asked. The second has the budgets of an explicit limit"
+reason = "The same two ends, a stop and an internal error, for a model compiled in the process and for a library"
 
 [[replaced]]
-test = "warpspec/cache_eviction::a_zero_cache_limit_keeps_no_rustc_build_or_runner"
+test = "warpspec-host/lib::model_abi::tests::conform_alone_discards_an_answer_with_an_unanswered_arena_operation"
 change = "deleted"
-protected_by = ["warpspec/cache_eviction::a_zero_cache_limit_keeps_no_jit_code"]
-reason = "The JIT is the compiled engine, and a limit of 0 keeps none of its code"
+protected_by = ["warpspec-host/lib::compiled::parity::a_matched_log_with_an_unanswered_arena_operation_gives_no_answer"]
+reason = "The same three ends of a matched log on the typed interface"
 
 [[replaced]]
-test = "warpspec/cache_eviction::racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt"
+test = "warpspec-host/lib::model_abi::tests::diehard_violation_and_trace_match"
 change = "deleted"
 protected_by = [
-    "warpspec/warm_traced_cache::cache_corruption_truncation_and_concurrent_writes_stay_safe",
-    "warpspec/code_cache::rebuilds_corruption_and_keys_imports_flags_and_checks",
+    "warpspec-host/lib::compiled::parity::diehard_matches_on_every_table_and_width",
+    "warpspec-host/lib::model_abi::tests::violations_deadlocks_and_values_match_in_every_version",
 ]
-reason = "The first races cold checks for one JIT entry, and both rebuild a damaged one"
+reason = "The first compares the whole exit under every table, width and search, the second the same model as a library of each layout"
 
 [[replaced]]
-test = "warpspec/check::a_build_with_the_cache_off_never_claims_a_rustc_runner"
-change = "deleted"
-protected_by = ["warpspec/check::a_build_with_the_cache_off_compiles_the_model"]
-reason = "A build with the cache off still compiles on the JIT, and no runner can be asked for"
-
-[[replaced]]
-test = "warpspec/check::a_pruned_runtime_tree_is_rewritten"
-change = "deleted"
-protected_by = ["warpspec/code_cache::what_removed_rustc_runners_left_is_counted_and_evicted"]
-reason = "No check unpacks runtime sources. The trees older releases left are counted and evicted"
-
-[[replaced]]
-test = "warpspec/check::cargo_build_target_config_still_runs_this_spec"
-change = "deleted"
-protected_by = ["warpspec/check::a_cargo_build_target_still_runs_this_spec_on_the_reference"]
-reason = "The same cargo configuration and spec on the reference, whose builds it also keeps apart"
-
-[[replaced]]
-test = "warpspec/check::checks_run_without_cargo_on_path"
-change = { weakened = "309184ee37c4ca0f2f5c23b4917d93435a85a5c45a1bf2e5fe8ade37e7c0c9b5" }
-protected_by = ["warpspec/removed_cpu_backend::every_spelling_of_the_flag_is_refused_by_name_in_every_command"]
-reason = "No engine needs cargo, so none stops for want of it. Asking for the removed one is refused by name"
-
-[[replaced]]
-test = "warpspec/code_cache::failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry"
-change = "deleted"
-protected_by = ["warpspec/code_cache::what_removed_rustc_runners_left_is_counted_and_evicted"]
-reason = "A check builds nothing with cargo. The builds older releases left are counted, cleaned and evicted"
-
-[[replaced]]
-test = "warpspec/conform::rustc_runners_follow_the_cache_policy"
-change = "deleted"
-protected_by = ["warpspec/conform::compiled_matchers_follow_the_cache_policy"]
-reason = "The same log and limits on the JIT: one image for two runs and none with a limit of 0"
-
-[[replaced]]
-test = "warpspec/dispatch_faults::a_failed_runner_build_is_not_a_refusal"
+test = "warpspec-host/lib::model_abi::tests::misaligned_ordered_build_state_is_malformed_and_claim_alone_refuses_installed_model"
 change = "deleted"
 protected_by = [
-    "warpspec/warpspec::engine::tests::a_probe_offered_as_a_runner_is_a_failure_and_no_decline",
-    "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy",
+    "warpspec-host/lib::model_abi::tests::contract_breaks_stop_the_runner",
+    "warpspec-host/lib::compiled::tests::a_build_no_walk_makes_is_malformed",
+    "warpspec-host/lib::compiled::tests::a_runtime_model_starts_its_own_runtime_and_leaves_nothing_behind",
 ]
-reason = "Nothing is built by another process. A failure of the JIT or of its claim is still a failure and no refusal"
+reason = "A misaligned state stops a library and a malformed build stops a walk. No model stays installed after a run, which the third requires"
 
 [[replaced]]
-test = "warpspec/dispatch_soundness::automatic_integer_overflow_reuses_startup_but_respects_explicit_limits"
-change = "deleted"
-protected_by = ["warpspec/dispatch_soundness::automatic_integer_overflow_reuses_startup"]
-reason = "The same prints, writes and totals. An automatic check whose explicit --int-bits is outgrown now goes on to TLC's answer on the interpreter, which the test requires"
-
-[[replaced]]
-test = "warpspec/dispatch_soundness::automatic_search_can_leave_a_default_layout_but_never_a_requested_limit"
+test = "warpspec-host/lib::model_abi::tests::multiword_values_and_deadlock_match"
 change = "deleted"
 protected_by = [
-    "warpspec/dispatch_soundness::automatic_search_leaves_a_layout_that_an_open_bound_outgrows",
-    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
+    "warpspec-host/lib::compiled::parity::multiword_values_deadlocks_and_overflows_match",
+    "warpspec-host/lib::model_abi::tests::violations_deadlocks_and_values_match_in_every_version",
 ]
-reason = "An automatic check gives TLC's answer whoever chose the room, and a forced engine or compiled storage still stops. The specs of the old test have proven bounds, which now keep their room"
+reason = "The same models on the typed interface and as libraries of each layout"
 
 [[replaced]]
-test = "warpspec/eval_errors::an_encoding_overflow_names_the_limit_a_value_passed"
+test = "warpspec-host/lib::model_abi::tests::overflow_trace_names_the_action_overflow_slot_gives"
+change = "deleted"
+protected_by = ["warpspec-host/lib::model_abi::tests::an_error_is_told_as_far_as_the_version_tells_it"]
+reason = "Tells the error, its site and its action as far as versions 21, 9 and 1 give them"
+
+[[replaced]]
+test = "warpspec-host/lib::model_abi::tests::the_search_needs_the_ordered_walk"
 change = "deleted"
 protected_by = [
-    "warpspec/eval_errors::an_encoding_overflow_stops_only_a_forced_compiled_check",
-    "warpspec/trap_reasons::a_value_that_does_not_fit_is_named_with_its_limit",
+    "warpspec-host/lib::model_abi::tests::a_table_without_named_builds_answers",
+    "warpspec-host/model_abi::released_libraries_answer_as_their_runner_answered",
 ]
-reason = "The old spec's bound is proven, so every engine now gives TLC's 41 states. The first has the stop on an open bound, and the second the name and limit a stop gives"
+reason = "It required a refusal of every released library. They answer again, as v0.4.0's runner did"
 
 [[replaced]]
-test = "warpspec/everystate_cli_parity::lncheck_off_is_refused_and_checking_at_the_end_answers"
+test = "warpspec-host/lib::model_abi::tests::v14_absent_overflow_next_leaves_the_trace_rebuild_unresolved"
+change = "deleted"
+protected_by = ["warpspec-host/lib::model_abi::tests::a_version_without_overflow_next_leaves_a_rebuild_unknown"]
+reason = "Versions 14 and 15 without and with the function, decoded into the fact the trace rebuild reads"
+
+[[replaced]]
+test = "warpspec-host/lib::model_abi::tests::view_library_liveness"
 change = "deleted"
 protected_by = [
-    "warpspec/everystate_cli_parity::lncheck_final_searches_for_the_cycles_that_off_leaves_out",
-    "warpspec/everystate_cli_parity::lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties",
+    "warpspec-host/lib::compiled::parity::a_views_liveness_runs_on_the_graph_of_views",
+    "warpspec-host/lib::model_abi::tests::a_views_liveness_needs_the_atoms_its_tableaux_read",
+    "warpspec-host/model_abi::view_liveness_needs_the_tableau_atoms_of_version_11",
 ]
-reason = "The same specs with -lncheck final. With -lncheck off both now require TLC's answers in place of a refusal"
+reason = "The same lasso on 64 and 128 bit keys, and the refusal of VIEW with SYMMETRY. The others hold what each library version needs"
 
 [[replaced]]
-test = "warpspec/handles::signals_pause_rustc_runner_and_recover_uninterrupted_result"
-change = "deleted"
-protected_by = ["warpspec/handles::signals_pause_a_compiled_search_and_recover_the_uninterrupted_result"]
-reason = "Pauses a JIT search and a reference search by SIGTERM and SIGINT, and resumes each to the uninterrupted totals"
-
-[[replaced]]
-test = "warpspec/rustc_package::the_runtime_extracts_outside_the_checkout_and_refuses_a_changed_tree"
-change = "deleted"
-protected_by = ["warpspec/single_binary::single_binary_without_cargo_or_path_checks_all_modes"]
-reason = "The binary unpacks no sources. Copied alone to an empty directory it answers in every mode"
-
-[[replaced]]
-test = "warpspec/single_binary::single_binary_without_cargo_or_path_checks_all_modes"
-change = { weakened = "68cc6434c13bc4c5bc07adaa46430b13a14205065ee97ab3683a67fbd8d6b2f5" }
-protected_by = ["warpspec/cache_doctor::detects_corrupt_images_and_blank_directories"]
-reason = "doctor reports no cargo and no unpacked sources, as nothing uses them. The other test requires both fields to be absent"
-
-[[replaced]]
-test = "warpspec/soundness_audit::same_level::an_overflow_no_layout_holds_beside_a_violation_stops_the_check"
-change = { weakened = "ee8302d59f09ea304968308b743fefc057c287c23d6fcc50ed9d24efe95d2366" }
-protected_by = ["warpspec/widen::an_open_bound_has_the_room_of_its_own_flag"]
-reason = "--no-auto-widen no longer ends the build before the compiler declines this model, so the test requires one refusal in every mode. The other test requires an encoding stop to carry no part of an answer"
-
-[[replaced]]
-test = "warpspec/sparse_limits::explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer"
+test = "warpspec-host/model_abi::a_library_without_the_ordered_walk_is_refused"
 change = "deleted"
 protected_by = [
-    "warpspec/sparse_limits::a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer",
-    "warpspec/sparse_limits::pruned_trace_holds_all_members_independently_of_the_kept_limit",
+    "warpspec-host/model_abi::an_older_runtime_library_answers_where_its_start_comes_first",
+    "warpspec-host/model_abi::released_libraries_answer_as_their_runner_answered",
 ]
-reason = "The first has the same stop where nothing proves the capacity. The second requires TLC's answer for the old spec and flags, whose capacity is proven"
+reason = "It required a refusal of a version 11 library. Such a library answers again wherever its version gives the order the run needs"
 
 [[replaced]]
-test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp"
-change = "deleted"
-protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_interp"]
-reason = "The same fixtures, all with TLC's exit code. The two that were refused now answer"
-
-[[replaced]]
-test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_the_interpreter_s_refusal_under_auto"
-change = "deleted"
-protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_auto"]
-reason = "The same fixtures, all with TLC's exit code. The two that were refused now answer"
-
-[[replaced]]
-test = "warpspec/tlc::help_separates_the_options_it_runs_from_those_it_refuses"
-change = "deleted"
-protected_by = ["warpspec/tlc::help_lists_the_options_it_runs"]
-reason = "No recognized option is refused any more, so the help has one list, with -lncheck off in it"
-
-[[replaced]]
-test = "warpspec/tool_frames::compare_with_local_tlc_when_available"
-change = "deleted"
-protected_by = ["warpspec/tool_frames::the_fixtures_frames_are_tlcs"]
-reason = "The same comparison under a new name, with the jar from the one place that finds it"
-
-[[replaced]]
-test = "warpspec/warpspec::dispatch::gpu_report::tests::an_encoding_hint_stays_within_its_flag"
-change = "deleted"
-code_gone = ["LimitSource"]
-reason = "The compiler no longer declines a model for a selected limit, so there is no such hint"
-
-[[replaced]]
-test = "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy"
-change = { weakened = "c3088b9f0a9e582d44b4783502d4fa6cacba684c685fc53e2bab976acebe039d" }
-protected_by = ["warpspec/trap_reasons::a_stop_names_its_check_only_where_the_model_has_no_other_for_it"]
-reason = "The test makes the same checks on the one engine left, and adds that an unknown check number is a fault. The other test has the stop's text in a whole check"
-
-[[replaced]]
-test = "warpspec/widen::locked_layout_names_the_first_field_before_search"
+test = "warpspec-lir/lib::meta::tests::a_dropped_check_survives_the_metadata_wire"
 change = "deleted"
 protected_by = [
-    "warpspec/widen::an_open_bound_has_the_room_of_its_own_flag",
-    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
+    "warpspec-lir/lib::meta::tests::a_gpu_refuses_each_missing_check_by_its_kind",
+    "warpspec-lir/lib::wire::tests::every_metadata_field_is_required",
 ]
-reason = "The first has the same empty stop for each kind of limit. The second requires TLC's answer for the old specs, whose bounds are proven"
+reason = "The single coverage value names each missing check, and metadata without it does not parse"
 
 [[replaced]]
-test = "warpspec/widen::only_the_constrained_length_gets_an_extra_slot"
+test = "warpspec-lir/lib::meta::tests::older_metadata_leaves_liveness_to_the_cpu"
 change = "deleted"
-protected_by = ["warpspec/widen::a_constrained_length_keeps_its_successor_with_or_without_cap_room"]
-reason = "The same spec and flags, with TLC's violation where two of the three cases stopped"
+protected_by = ["warpspec-lir/lib::meta::tests::every_field_is_required"]
+reason = "Metadata without the liveness fields is refused, so no default stands in for them"
 
 [[replaced]]
-test = "xtask/lib::fuzz::oracle::tests::a_created_model_stays_while_another_check_holds_the_cache"
+test = "warpspec-lir/lib::wire::tests::missing_check_policy_is_not_a_verdict"
 change = "deleted"
-code_gone = ["CreatedModels"]
-reason = "The fuzzer leaves no runner in a cache of the product. The reference trims its own store"
+protected_by = ["warpspec-lir/lib::wire::tests::every_metadata_field_is_required"]
+reason = "Metadata that does not say which checks the model makes does not parse"
 
 [[replaced]]
-test = "xtask/lib::fuzz::oracle::tests::a_run_owns_only_a_model_it_created"
+test = "warpspec-trace/lib::gen_meta::tests::gen_hint_and_temporal_failure_use_abi_wire_tags"
 change = "deleted"
-protected_by = ["xtask/lib::fuzz::oracle::tests::each_backend_runs_its_own_program"]
-reason = "Has the same three states of the cache. A run names no directory to remove"
+protected_by = ["warpspec-abi/lib::tests::site_sentinels_and_stop_wire_tags_round_trip"]
+reason = "It held the tags of the record the old generator process wrote, crates/trace/src/gen_meta.rs, which commit 0e5367ab3 deletes as nothing writes or reads it. This holds the tags that remain, each way, from their one owner"
 
 [[replaced]]
-test = "xtask/lib::fuzz::oracle::tests::warpspec_reports"
-change = { weakened = "97c10d4cf8efff7432c4c78a6ab64a2f1b73575bf7881d2b735caef56cfbb36c" }
-protected_by = ["xtask/lib::fuzz::oracle::tests::each_backend_runs_its_own_program"]
-reason = "A run names no directory to remove. The other test reads the rest of the cache's report"
-
-[[replaced]]
-test = "warpspec/warpspec::cache::runner::tests::a_failed_publication_leaves_no_entry_and_never_takes_a_foreign_directory"
+test = "warpspec-trace/lib::gen_meta::tests::spec_text_round_trips_as_data"
 change = "deleted"
-code_gone = ["RunnerEntry"]
-reason = "The product writes no runner, so it has none to publish or to find incomplete"
+protected_by = [
+    "warpspec/soundness_audit::generator_record::a_string_cannot_add_a_note",
+    "warpspec/soundness_audit::generator_record::a_string_cannot_rewrite_the_generator_error",
+]
+reason = "It wrote hostile text into the old generator's record and read it back. Commit 0e5367ab3 deletes the record, crates/trace/src/gen_meta.rs, as nothing writes or reads it. These run such text through whole checks: it can neither add a note nor rewrite an error"
 
 [[replaced]]
-test = "warpspec/warpspec::cache::runner::tests::a_runner_is_complete_only_while_its_stamp_names_its_bytes"
+test = "warpspec/native_package::claim_alone_checks_width_before_callbacks_and_cleans_up_after_errors_and_panics"
 change = "deleted"
-code_gone = ["RunnerEntry"]
-reason = "The product writes no runner, so it has none to publish or to find incomplete"
+protected_by = [
+    "warpspec/native_package::claim_alone_refuses_contradictory_facts_before_the_code_runs",
+    "warpspec/native_package::claim_alone_runs_the_model_and_cleans_up_after_a_panic",
+]
+reason = "The first refuses before any callback, the second resets the runtime after a panic and runs the model again. A run is now admitted for the width its own facts give (`words: facts.words` in src/runner/native.rs), so the two widths the old test set apart cannot differ, and Init is data in those facts, so no Init call can fail"
 
 [[replaced]]
-test = "warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released"
+test = "warpspec-gen/pipeline_analysis::a_guarded_or_constrained_integer_packs_into_its_range"
+change = { weakened = "a0092f815e8f036d605e9308b87e5a6b290df00da7e859b6775bf268e62627c5" }
+protected_by = ["warpspec-gen/pipeline_specialize::a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them"]
+reason = "Only the flags that said a plan has constraints are gone, as no code read them. This compiles a constrained model and requires its checks on pruned states"
+
+[[replaced]]
+test = "warpspec/backend_contract::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/claim_decode_and_view_replay::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/device_walks::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/dfid::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/duplicate_init::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/fp128::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/generate_mode::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/native_package::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/runner_wire::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec/rustc_package::runner::jit::JitRun::from_cached"
+change = { weakened = "84296c1359b4ea51737c57a901fabc9f41b7bdc2661022ed28443d6fe95459ed" }
+protected_by = ["warpspec/warpspec::cache::tests::warm_jit_validates_metadata_checksum_and_wscode_hash"]
+reason = "Product code, not a test: it gained the refusal of an artifact whose digest does not parse, and reads the arena and Init's stop from the compiled image alone, so no second copy can disagree with it"
+
+[[replaced]]
+test = "warpspec-host/lib::model_abi::tests::every_width_has_a_driver"
+change = { weakened = "71fbc20627bfa745a86eb9bb9928e5819a827d7c6eb90cf3c58f1f8db0045ff1" }
+protected_by = ["warpspec-host/lib::compiled::tests::events_reach_the_sink_in_order_padded_to_the_driver_width"]
+reason = "The same widths, now asked of `Width::of`, which took over from `width_for` and refuses 0 and one past the widest"
+
+[[replaced]]
+test = "warpspec-cuda/lib::live::tests::incomplete_checks_stop_liveness_before_device_access"
 change = "deleted"
-protected_by = ["warpspec/warpspec::cache::tests::cleaning_removes_what_old_releases_built_except_a_runner_in_use"]
-reason = "The same eviction beside a lease, of the runners older releases left"
+protected_by = ["warpspec-cuda/lib::live::tests::incomplete_checks_admit_no_liveness_launch"]
+reason = "The same two models, without a configured check and without the checks on pruned states, each with its own refusal. Both liveness entry points take only the value this admission gives, so neither can reach a device without it"
 
 [[replaced]]
-test = "warpspec/duplicate_init::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+test = "warpspec-cuda/lib::search::tests::a_model_that_left_out_a_check_never_reaches_a_cuda_device"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = ["warpspec-cuda/lib::search::tests::kernels_are_admitted_only_with_every_check_and_for_their_own_modes"]
+reason = "Requires the refusal of the same two models for the search, the compact search, the simulator and the tracer. Each of them takes only the value this admission gives"
 
 [[replaced]]
-test = "warpspec/duplicate_init::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+test = "warpspec-gpu/lib::mock::refusals::a_model_that_left_out_a_check_is_refused_before_a_verdict_search"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = [
+    "warpspec-gpu/lib::mock::refusals::a_model_with_every_check_is_admitted_to_the_modes_it_has_tables_for",
+    "warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check",
+]
+reason = "The first admits the complete model, the second refuses the one without a check in every mode"
 
 [[replaced]]
-test = "warpspec/duplicate_init::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+test = "warpspec-gpu/lib::mock::refusals::every_shared_search_refuses_a_model_that_left_out_a_check"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = ["warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check"]
+reason = "The plain, compact and spill searches take only the value an admission gives, and this requires that no mode admits such a model"
 
 [[replaced]]
-test = "warpspec/fp128::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+test = "warpspec-gpu/lib::mock::refusals::plain_bfs_view_refuses_lowered_liveness"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = ["warpspec-gpu/lib::mock::refusals::a_view_refuses_the_modes_it_breaks"]
+reason = "The same refusal of lowered liveness under a VIEW, now in every mode"
 
 [[replaced]]
-test = "warpspec/fp128::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+test = "warpspec-gpu/lib::mock::refusals::shared_tracer_refuses_models_with_incomplete_checks"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = ["warpspec-gpu/lib::mock::refusals::no_mode_launches_kernels_that_lack_a_check"]
+reason = "The tracer takes only the value an admission gives, and this requires each of the two refusals for it too"
 
 [[replaced]]
-test = "warpspec/fp128::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+test = "warpspec-metal/lib::bfs::tests::a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = ["warpspec-metal/lib::tests::models_are_admitted_only_with_every_check_and_outside_a_view_that_breaks_them"]
+reason = "The same two refusals for the simulator, the tracer and the liveness pass, which take only the value this admission gives"
 
 [[replaced]]
-test = "warpspec/generate_mode::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+test = "warpspec-metal/lib::bfs::tests::a_model_that_left_out_a_check_never_reaches_the_search"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
+protected_by = ["warpspec-metal/lib::tests::models_are_admitted_only_with_every_check_and_outside_a_view_that_breaks_them"]
+reason = "The same refusal for the search, which takes only the value this admission gives"
 
 [[replaced]]
-test = "warpspec/generate_mode::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+test = "warpspec-metal/lib::compact::tests::a_model_that_left_out_a_check_never_reaches_the_compact_search"
 change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/generate_mode::runner::rustc::tests::identical_source_keeps_installed_models_separate"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/native_package::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/native_package::runner::pause::tests::forwarded_signal_survives_before_handler_install"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/native_package::runner::rustc::tests::identical_source_keeps_installed_models_separate"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/runner_wire::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/runner_wire::runner::pause::tests::forwarded_signal_survives_before_handler_install"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/runner_wire::runner::rustc::tests::identical_source_keeps_installed_models_separate"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/rustc_package::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/rustc_package::runner::pause::tests::forwarded_signal_survives_before_handler_install"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/rustc_package::runner::rustc::tests::identical_source_keeps_installed_models_separate"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/warpspec::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/warpspec::runner::pause::tests::forwarded_signal_survives_before_handler_install"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/warpspec::runner::rustc::tests::identical_source_keeps_installed_models_separate"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec-gen/analysis_models::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/checkpoint_coordination::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/context_matrix::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/corpus_coverage::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/finite_domains::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/hostile_text::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/jit_perf_parity::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/layout_register_forms::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/let_provenance::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/maps::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_builtins::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_fast_symmetry::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_lost_jit_limits::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_packed_queues::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_set_counting::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_shared_reads::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_small_shapes::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_startup_consts::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_tagged_scalar_compare::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/perf_temp_set_masks::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/pipeline_analysis::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/pipeline_liveness::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/pipeline_parity::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/set_builtins::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/set_vectors::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/step_parity_planted_faults::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec-gen/symmetry::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec/check::a_pruned_successor_past_its_cap_passes_or_names_what_overflowed"
-change = "deleted"
-protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes", "warpspec/trap_reasons::each_value_that_outgrows_its_room_is_named"]
-reason = "The same models in the same modes. The wide one now passes with TLC's totals where it stopped, as its bound is proven. A sequence past an open bound still stops and is named"
-
-[[replaced]]
-test = "warpspec-interp/startup_reachability::a_repeated_operator_is_one_through_the_definitions_it_reads"
-change = "deleted"
-protected_by = ["warpspec-interp/startup_reachability::a_repeated_operator_is_one_through_what_it_reads"]
-reason = "Renamed with five more cases. An operator that reads a constant of its own module, which was refused, now has to give TLC's counts"
-
-[[replaced]]
-test = "warpspec/duplicate_init::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/fp128::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/generate_mode::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/native_package::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/runner_wire::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/rustc_package::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec/warpspec::runner::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"
-change = "deleted"
-protected_by = ["warpspec-reference/units::rustc::pause::tests::a_dropped_runner_is_reaped_before_the_handlers_go_back"]
-reason = "The same test, in the reference that now holds the code"
-
-[[replaced]]
-test = "warpspec-gen/steps_regress::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec/small_shapes_cli::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec/symmetry::parity::Decline::from"
-change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
-protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
-reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
-
-[[replaced]]
-test = "warpspec/cli_surface::backend_environment_and_precedence"
-change = { weakened = "e97b9f6dc8fcde5bd348b616c75bc32a60facf4591ac7bca3f96d76059b570ba" }
-protected_by = ["warpspec/removed_cpu_backend::every_spelling_of_the_variable_is_refused_by_name_in_every_command"]
-reason = "The product has no rustc backend, and the other test requires WARPSPEC_CPU_BACKEND=rust to be refused by name"
-
-[[replaced]]
-test = "warpspec/warpspec::cache::tests::only_a_limit_the_user_set_counts_shared_build_directories"
-change = "deleted"
-protected_by = ["warpspec/warpspec::cache::tests::the_default_limit_removes_what_old_releases_built_before_any_image"]
-reason = "No engine builds in a shared directory now, so the default limit removes one an older release left. The other test requires that, and that one under the limit stays"
-
-[[replaced]]
-test = "xtask/lib::arch::tests::a_unit_test_builds_a_runner_only_through_the_gate"
-change = "deleted"
-protected_by = ["xtask/lib::arch::tests::a_unit_test_builds_no_runner"]
-reason = "The unit tests have no gated way to build a runner now, so the rule rejects every build. The other test has each shape that remains"
-
-[[replaced]]
-test = "warpspec/soundness_audit::union_staging::a_conditional_operand_is_tested_in_the_arm_taken"
-change = { weakened = "e669599a1e6b2d271c36b7aa27302893c98cb8e7cebc9fefb7808087fafded33" }
-protected_by = ["warpspec/soundness_audit::union_staging::a_conditional_operand_is_tested_in_the_arm_taken"]
-reason = "The JIT refused both models before and refuses them now for another typed reason, which the test requires. The interpreter still gives TLC's exit 76 and 75"
+protected_by = ["warpspec-metal/lib::tests::models_are_admitted_only_with_every_check_and_outside_a_view_that_breaks_them"]
+reason = "The same refusal for the compact search, which takes only the value this admission gives"

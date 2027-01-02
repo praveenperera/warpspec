@@ -16,7 +16,7 @@ use crate::evaluation_order::{
     Answer, Decline, assert_answer, assert_declined, assert_verdict_declined, forces_compiled,
 };
 use crate::gen_error_class::EVERY_BACKEND;
-use crate::harness::{AUTO_COLD, SelectCpu, cache_dir, counts, gen_cmd, json, run, stdout};
+use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, json, run, stdout};
 use crate::support::{
     BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdicts, check, modes,
     write_spec,
@@ -674,7 +674,7 @@ fn check_set_size(
                 },
             )
             .env("WARPSPEC_NO_GPU", "1")
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .output()
             .expect("run warpspec tlc");
         let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
@@ -735,9 +735,8 @@ fn a_guarded_union_past_max_set_size_is_never_passed() {
 
 /// A union of a set of records held interned, as one with a field past 2^29 is, with a built
 /// set of ten more: TLC 2026.11.28 under `-maxSetSize 10` lists its 11 members to count them
-/// and stops (exit 75). The interned union skipped the bound and the compiled checks passed;
-/// they now count its members as the model runs and stop there, where the generator cannot
-/// tell whether TLC lists it, and the interpreter and default check give TLC's error
+/// and stops (exit 75). The interned union skipped the bound and the compiled checks passed.
+/// Every backend gives TLC's error and counts
 #[test]
 fn an_interned_union_past_max_set_size_is_never_passed() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -756,13 +755,18 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
             backend,
             &["--tlc-ints", "--max-set-size", "10", "--threads", "1"].map(String::from),
         );
-        assert_eq!(code, Some(1), "{backend}: {report}");
-        assert_eq!(report["result"], "stopped", "{backend}: {report}");
-        assert_eq!(
-            report["error"]["reason"], "unsettled",
+        assert_eq!(code, Some(75), "{backend}: {report}");
+        assert_eq!(report["result"], "error", "{backend}: {report}");
+        assert!(
+            report["error"]["message"].as_str().is_some_and(
+                |m| m.contains("Attempted to construct a set with too many elements (>10).")
+            ),
             "{backend}: {report}"
         );
-        assert!(report["stats"].is_null(), "{backend}: {report}");
+        let totals = crate::support::stop_totals(&report);
+        for (count, want) in [("generated", 2), ("distinct", 2), ("queue", 1)] {
+            assert_eq!(totals[count], want, "{backend}: {report}");
+        }
     }
     for backend in ["interp", "auto"] {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -770,7 +774,7 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
             .arg(&spec)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .output()
             .expect("run warpspec tlc");
         let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));

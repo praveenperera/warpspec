@@ -17,6 +17,7 @@
 
 use serde_json::Value;
 
+use crate::evaluation_order::leaves_initial_open;
 use crate::gen_error_class::{forced, transcript};
 use crate::harness::counts;
 use crate::support::{
@@ -57,8 +58,8 @@ fn interp_exit(tla: &str, cfg: &str) -> Option<i32> {
 }
 
 /// Every run of a lazy filter whose predicate raises, or prints, where only the run would
-/// tell whether and how TLC raises it, stops without an answer: TLC 2026.11.28's verdict for
-/// each case is in its comment, and the compiled checks gave 255 or an error before
+/// tell whether and how TLC raises it, gives TLC 2026.11.28's verdict, in the case's comment,
+/// or stops without an answer. The compiled checks gave 255 or an error before
 #[test]
 fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
     let cases: Vec<(&str, String, String)> = vec![
@@ -126,9 +127,10 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
     // Cases that tier 0 evaluates directly to TLC's exact verdict (via `Lazy::FailedFilter` +
     // fingerprint-time normalization) while the compiled backends (`jit`, `rustc`) still refuse
     let tier0_verdict = |name: &str| match name {
-        "Disabled" => Some((0, Some((1, 1, 1)))),
-        "CountedAlone" => Some((255, None)),
-        "PrintsNeverListed" => Some((0, Some((2, 2, 2)))),
+        "Incomplete" => Some((75, (1, 2, 1))),
+        "Disabled" => Some((0, (1, 1, 1))),
+        "CountedAlone" => Some((255, (1, 1, 1))),
+        "NeverListed" | "CoreNeverListed" | "PrintsNeverListed" => Some((0, (2, 2, 2))),
         _ => None,
     };
     for (name, tla, cfg) in &cases {
@@ -144,10 +146,7 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
                 {
                     assert_eq!(code, Some(want_code), "{at}");
                     assert_eq!(v["prints"], serde_json::json!([]), "{at}");
-                    if let Some(want_counts) = want_counts {
-                        assert_eq!(v["result"], "ok", "{at}");
-                        assert_eq!(counts(&v), want_counts, "{at}");
-                    }
+                    assert_eq!(stopped_counts(&v), want_counts, "{at}");
                 } else {
                     assert_eq!(code, Some(1), "{at}");
                 }
@@ -381,11 +380,9 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
 }
 
 /// Walking a lazy filter whose predicate raises an error (`A \cap F`, `F`, or `F \cup S`)
-/// interleaves state emission with lazy predicate evaluation in TLC. Compiled backends (`jit`,
-/// `rustc`) stop cleanly with `unsettled` (exit 1) rather than forcing the filter eagerly or
-/// producing wrong counts, while `auto` (exact mode) falls back to the interpreter, which
-/// answers TLC's exact exit 255 and `(distinct, generated)` counts for `WalkedAlone` and
-/// `WalkedInUnion` and stops cleanly on `A \cap F`
+/// interleaves state emission with lazy predicate evaluation in TLC. Every engine gives TLC's
+/// exit 255 and `(distinct, generated)` counts for `WalkedAlone` and `WalkedInUnion`, and stops
+/// with `unsettled` (exit 1) on `A \cap F` rather than forcing the filter or counting wrongly
 #[test]
 fn a_walk_tests_a_lazy_filter_as_tlc_does() {
     hidden_members_never_pass();
@@ -410,7 +407,7 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
             Some((255, (2, 2))),
         ),
     ];
-    for (name, rhs, interp_answer) in &cases {
+    for (name, rhs, answer) in &cases {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES t\n\
              Init == t = <<0, 0>>\nNext == t = <<0, 0>> /\\ t' \\in {rhs}\n====\n"
@@ -422,10 +419,7 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
             for mode in modes(dir.path(), name) {
                 let (code, v) = check(&spec, &conf, b, &mode);
                 let at = format!("{name} on {b} {mode:?}: {v}");
-                if b == "auto-cold"
-                    && mode.is_empty()
-                    && let Some((exit, (distinct, generated))) = interp_answer
-                {
+                if let Some((exit, (distinct, generated))) = answer {
                     assert_eq!(code, Some(*exit), "{at}");
                     assert_eq!(v["violation"], Value::Null, "{at}");
                     assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
@@ -446,7 +440,7 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
                 }
             }
         }
-        let want_interp = interp_answer.map_or(1, |(exit, _)| exit);
+        let want_interp = answer.map_or(1, |(exit, _)| exit);
         assert_eq!(
             interp_exit(&tla, &cfg),
             Some(want_interp),
@@ -485,7 +479,7 @@ fn hidden_members_never_pass() {
         (
             "{p \\in {m, \"a\"} \\X {1} : p[1] = m}",
             "<<m, 1>> \\in s",
-            1,
+            0,
             0,
         ),
         (
@@ -775,7 +769,9 @@ F == {{p \in (0..1) \X (0..1) : 6 \div p[1] > 0}}
         );
         for backend in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, &cfg(carried), &[], backend) {
-                if matches!(backend, "jit" | "rustc") {
+                // the state holds the union, so Init fails, which the interpreter finds
+                let open = carried && leaves_initial_open(&v);
+                if matches!(backend, "jit" | "rustc") && !open {
                     assert_eq!(code, Some(1), "{at}: {v}");
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert_eq!(v["stats"], Value::Null, "{at}: {v}");
@@ -1141,8 +1137,6 @@ fn a_view_wraps_a_filters_error_only_through_the_state() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answered {
     Every,
-    /// No compiler walks an infinite set
-    Interpreter,
     /// Only part of the value the operation works on is the state's, whose source the check does
     /// not track
     Never,
@@ -1193,7 +1187,6 @@ fn check_view(case: ViewCase) {
         let at = format!("{test} on {backend}, where TLC counts {generated}: {v}");
         let answers = match answered {
             Answered::Every => true,
-            Answered::Interpreter => !matches!(backend, "jit" | "rustc"),
             Answered::Never => false,
         };
         if answers {
@@ -1219,10 +1212,7 @@ crate::support::case_tests! {
     let_difference => view_case("{}", r"LET H == Nat \ F IN 1 \in H", 1),
     union => view_case("{}", r"1 \in (F \cup {2})", 1),
     product => view_case("{}", r#"<<1, 1>> \in ({"a"} \X {1})"#, 1),
-    enumeration => ViewCase {
-        answered: Answered::Interpreter,
-        ..view_case("{}", r"\E i \in (Nat \cup {1}) : i < 0", 1)
-    },
+    enumeration => view_case("{}", r"\E i \in (Nat \cup {1}) : i < 0", 1),
     state_member => view_case("{1}", r#""a" \in s"#, 3),
     state_member_through_let => view_case("{1}", r#"LET t == s IN "a" \in t"#, 3),
     state_subset => view_case("{1}", r#"s \subseteq {"a"}"#, 3),

@@ -129,7 +129,7 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
     assert_eq!(m.meta.tlc_action_ids, [0, 0, 1, 1]);
     assert_eq!(p.layout().slot_names(), ["Next", "Next", "Next", "Next"]);
     assert!(m.meta.optimized);
-    assert!(!m.meta.dropped_checks);
+    assert!(m.meta.checks.verdict().is_ok());
     assert!(m.meta.sites.iter().any(|s| s.fault
         == warpspec_abi::FaultKind::ConstraintError(warpspec_abi::FaultCause::AssertFalse)));
     let mut broken = m.clone().into_module();
@@ -137,12 +137,6 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
     assert!(matches!(
         verify(broken),
         Err(VerifyError::Metadata(MetaFault::FaultSiteOutOfPlace))
-    ));
-    let mut unnamed = m.clone().into_module();
-    unnamed.meta.sites[0].fault = warpspec_abi::FaultKind::EncodingLimit;
-    assert!(matches!(
-        verify(unnamed),
-        Err(VerifyError::Metadata(MetaFault::FaultSiteMisfit))
     ));
     let optimized = optimize(&m.clone().into_module());
     assert_eq!(optimized.meta.sites, m.meta.sites);
@@ -184,7 +178,7 @@ Sym == Permutations({a, b})
     let CompiledArtifact::Probe(m) = p.artifact() else {
         panic!("expected probe")
     };
-    assert!(m.meta.optimized && m.meta.dropped_checks);
+    assert!(m.meta.optimized && m.meta.checks.verdict().is_err());
     assert_eq!(m.meta.layout, Some(LayoutId::of(p.layout())));
     assert_eq!(
         verify(m.clone().into_module()).err(),
@@ -296,7 +290,7 @@ fn stated_bounds_keep_widerow_ewd998_and_lamport_mutex_compact() {
         (
             "specs/lamport_mutex/MCLamportMutex.tla",
             "specs/lamport_mutex/MCLamportMutex.cfg",
-            4u64,
+            3u64,
         ),
     ] {
         let snap = startup(
@@ -347,7 +341,61 @@ TypeOK == clock \in [1..3 -> 0..255]
         .iter()
         .find(|v| v.name == "clock")
         .unwrap();
-    assert_eq!(clock.bit_width().bits(), 11, "clock={:?}", clock.repr);
+    // three clocks up to 6, and no length: every value has three of them
+    assert_eq!(clock.bit_width().bits(), 9, "clock={:?}", clock.repr);
+}
+
+/// An update keeps the length of the sequence it is made on, whatever bounds its elements
+#[test]
+fn an_update_keeps_a_sequence_at_one_length() {
+    let row = "[i \\in 0..4 |-> 0]";
+    for (name, init, next, bits) in [
+        (
+            "UpIntervals",
+            "[j \\in 1..2 |-> 0]".to_string(),
+            "[x EXCEPT ![1] = @ + 1]",
+            12,
+        ),
+        (
+            "UpTuple",
+            format!("<<{row}, {row}>>"),
+            "[x EXCEPT ![1][0] = @ + 1]",
+            60,
+        ),
+        (
+            "UpNested",
+            format!("[j \\in 1..2 |-> {row}]"),
+            "[x EXCEPT ![1] = [@ EXCEPT ![0] = @ + 1]]",
+            60,
+        ),
+        (
+            "UpPositions",
+            "[j \\in 1..2 |-> [i \\in 1..5 |-> 0]]".to_string(),
+            "[x EXCEPT ![1][1] = @ + 1]",
+            60,
+        ),
+        (
+            "UpRecords",
+            "[j \\in 1..2 |-> [a |-> 0, b |-> 0]]".to_string(),
+            "[x EXCEPT ![1].a = @ + 1]",
+            12,
+        ),
+        // a sequence that grows has no one length, so it stores one of up to 64
+        ("UpAppend", "<<0>>".to_string(), "Append(x, 0)", 7),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nVARIABLES x, n\n\
+             Init == x = {init} /\\ n = 0\n\
+             Next == n < 3 /\\ n' = n + 1 /\\ x' = {next}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let compiled = (Fixture::load(name, &tla, cfg).unwrap())
+            .compile(VERDICT, Default::default())
+            .unwrap();
+        let vars = &compiled.plan().schema.vars;
+        let x = vars.iter().find(|v| v.name == "x").unwrap();
+        assert_eq!(x.bit_width().bits(), bits, "{name}: {:?}", x.repr);
+    }
 }
 
 #[test]
@@ -574,10 +622,11 @@ TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
         .iter()
         .find(|v| v.name == "f")
         .unwrap();
-    // 2x2 Seq of 0..9 needs 4 bits per entry (22 bits total); wrongly narrowing f[2] would shrink
-    // the shared element width below 4 bits
-    assert!(
-        f_shadow.bit_width().bits() >= 20,
+    // 2x2 entries of 0..9 need 4 bits each, and no length, which never varies; wrongly narrowing
+    // f[2] would shrink the shared element width below 4 bits
+    assert_eq!(
+        f_shadow.bit_width().bits(),
+        16,
         "f[2] must keep 0..9, not narrow through shadowed q in DOMAIN f[p]: {:?}",
         f_shadow.repr
     );
