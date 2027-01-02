@@ -575,8 +575,10 @@ fn a_signal_pauses_a_search_that_can_be_saved() {
                 });
             }
             let run = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-            let run = run.expect("run warpspec");
+            let mut run = run.expect("run warpspec");
             while !Path::new(&saved).join("lock").exists() {
+                let ended = run.try_wait().expect("look at warpspec");
+                assert!(ended.is_none(), "{at}: it ended first, {ended:?}");
                 std::thread::sleep(Duration::from_millis(5));
             }
             std::thread::sleep(Duration::from_millis(500));
