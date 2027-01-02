@@ -359,6 +359,7 @@ impl<'a> Eligible<'a> {
             // a warm run answers before the interpreter could
             probes: _,
             barred: _,
+            stored: _,
             room: _,
             // `try_run` refuses a graph budget for a temporal check
             live_spill_ram: _,

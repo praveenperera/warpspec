@@ -60,8 +60,10 @@ pub(super) fn execute<'a>(
         return interpret_only(ready, plan.interpreter(), output);
     };
     // a compiled search hands its whole graph over once it ends, which costs memory for every
-    // step, where the interpreter writes each step as it takes it
+    // step, where the interpreter writes each step as it takes it. An option on that memory is
+    // for the compiled search, which then goes first
     if let Some(flag) = plan.options.graph
+        && !plan.options.stored
         && let Some(may) = policy.may_interpret()
     {
         let flag = if output.tlc.is_some() {

@@ -200,6 +200,8 @@ pub(super) struct Plan {
     pub(super) live_spill_ram: LiveSpillRam,
     /// How much the options let a search keep
     pub(super) room: Room,
+    /// Whether an option makes a compiled search keep its states another way
+    pub(super) stored: bool,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -507,6 +509,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
     .map_err(|e| Refusal::Storage(e.to_string()))?;
     Ok(Plan {
         room: Room::of(&storage),
+        stored: stores(&r.asked()).is_some(),
         storage,
         depth,
         barred: needs_compiled(&r.asked()),

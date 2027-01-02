@@ -448,7 +448,7 @@ fn a_compact_search_spills_its_graph_where_the_user_says() {
         "specs/regress/LiveCounter.tla",
         "specs/regress/LiveCounter.cfg",
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // a runner's dependencies take too long to compile for a cache of its own
         let cache = if backend == "jit" {
             own.clone()

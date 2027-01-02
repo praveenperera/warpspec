@@ -599,7 +599,7 @@ fn an_invariant_that_is_no_boolean_is_placed_in_the_replay() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (tla, cfg) = spec(&c);
         let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
-        for run in RUNS {
+        for run in crate::harness::active_backends(&RUNS) {
             let at = format!("{} on {run}", c.name);
             let (backend, extra) = run_args(run, dir.path());
             let (code, v) = check(&p, &f, backend, &extra);
@@ -611,7 +611,7 @@ fn an_invariant_that_is_no_boolean_is_placed_in_the_replay() {
             let counts = ["generated", "distinct", "depth"].map(|k| s[k].as_u64());
             assert_eq!(counts, [3, 2, 2].map(Some), "{at}: {v}");
         }
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             for (extra, reports) in [(None, 1), (Some("-continue"), 2)] {
                 let args: Vec<_> = extra.into_iter().chain([c.name]).collect();
                 let (code, text) = tlc(dir.path(), backend, &args);

@@ -10519,22 +10519,22 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 
 /// A pruned successor's sequence one element past Cap's cap is stored whole, so the check
 /// passes as TLC does, with 1 distinct state of 2 generated. Where its wide elements leave no
-/// room for the 13th, the compiled check without widening stops as an encoding overflow and
-/// names it, and the interpreter answers unless the check asked for a compact set
+/// room for the 13th, a check that requires the compiler and may not widen stops as an encoding
+/// overflow and names it, and the interpreter answers for the default engine
 #[test]
 fn a_pruned_successor_past_its_cap_passes_or_names_what_overflowed() {
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        for (spec, widen, compiles) in [
-            ("PrunedTruncated", false, true),
-            ("PrunedTruncated", true, true),
-            ("PrunedTruncatedWide", false, false),
-            ("PrunedTruncatedWide", true, true),
+        for (spec, widen, backend, fits) in [
+            ("PrunedTruncated", false, "auto", true),
+            ("PrunedTruncated", true, "auto", true),
+            ("PrunedTruncatedWide", false, "auto", true),
+            ("PrunedTruncatedWide", false, "jit", false),
+            ("PrunedTruncatedWide", true, "auto", true),
         ] {
-            // the interpreter has no compact set to answer with
-            let fits = compiles || mode != ["--compact", "1024"];
-            let what = format!("{spec} {mode:?} widen {widen}");
+            let what = format!("{spec} {backend} {mode:?} widen {widen}");
             let path = format!("tests/specs/{spec}.tla");
             let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
+            args.extend(["--cpu-backend", backend]);
             args.extend(mode);
             if !widen {
                 args.push("--no-auto-widen");
@@ -14860,7 +14860,10 @@ mod runtime_builtins {
         let ck = dir.path().join("ck");
         let ck = ck.to_str().expect("utf-8 path");
         for (extra, want) in [
-            (&["--compact", "4096"][..], "unsupported effect: "),
+            (
+                &["--compact", "4096", "--cpu-backend", "jit"][..],
+                "unsupported effect: ",
+            ),
             (
                 &["--dfid", "10"][..],
                 "TLC cannot access worker registers before the DFID worker starts",
@@ -14872,10 +14875,13 @@ mod runtime_builtins {
             assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
         }
 
-        let (out, v) = check("RuntimeInitSet", &["--cpu", "--threads", "4"]);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(counts(&v), (3, 3, 3), "{v}");
-        assert_eq!(v["threads"], 1, "{v}");
+        for extra in [&[][..], &["--compact", "4096"]] {
+            let args = [&["--cpu", "--threads", "4"][..], extra].concat();
+            let (out, v) = check("RuntimeInitSet", &args);
+            assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{extra:?}: {v}");
+            assert_eq!(v["threads"], 1, "{extra:?}: {v}");
+        }
     }
 
     /// A register that only Init sets keeps the model off the GPU: the finalizers need it, and

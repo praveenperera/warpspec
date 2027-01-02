@@ -372,13 +372,12 @@ fn coverage_keeps_the_requested_storage() {
         );
         assert_eq!(r["coverage"], plain["coverage"], "{flags:?}");
     }
-    // only a compiled search spills, so automatic selection keeps one
-    let r = run(
-        check(&dir).args(["--cpu", "--coverage", "--spill", "spill"]),
-        0,
-    );
-    assert_eq!(r["cpu_backend"], "jit");
-    assert_eq!(r["coverage"], plain["coverage"]);
+    // only a compiled search spills, so automatic selection tries one first
+    for flags in [&["--spill", "spill"][..], &["--frontier", "64"]] {
+        let r = run(check(&dir).args(["--cpu", "--coverage"]).args(flags), 0);
+        assert_eq!(r["cpu_backend"], "jit", "{flags:?}");
+        assert_eq!(r["coverage"], plain["coverage"], "{flags:?}");
+    }
 }
 
 #[test]
@@ -1153,8 +1152,13 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
     let forced_jit = run(check(&dir).args(["--cpu-backend", "jit"]), 1);
     assert_eq!(forced_jit["result"], "stopped");
     assert_eq!(forced_jit["prints"], json!(["\"startup\""]));
-    let spill = run(check(&dir).args(["--spill", "disk"]), 1);
-    assert_eq!(spill["prints"], json!(["\"startup\""]));
+    let spill = ["--spill", "disk"];
+    let forced = run(check(&dir).args(["--cpu-backend", "jit"]).args(spill), 1);
+    assert_eq!(forced["prints"], json!(["\"startup\""]));
+    // the default engine answers under the option, as it does without it
+    let spilled = run(check(&dir).args(spill), 0);
+    assert_eq!(spilled["prints"], control["prints"]);
+    assert_eq!(harness::counts(&spilled), harness::counts(&control));
 
     // --gpu still preserves startup prints when startup settles on a false ASSUME
     fs::write(
