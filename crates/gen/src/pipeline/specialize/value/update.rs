@@ -7,12 +7,12 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env, Source};
 use super::super::varying::varies;
-use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
+use super::super::{R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported};
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
 use super::{Demand, Made};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
-use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
+use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
 
 enum UpdateBase {
     InDomain(CoreVal),
@@ -332,14 +332,47 @@ impl<'a> Spec<'a> {
             return self.except_one(f, k.clone(), new, id);
         }
         let has = self.has_key(&f, f_kind, k, id)?;
+        let tested = has.clone();
         self.cond(
             has,
             |s| {
-                let at = s.apply(f.clone(), k.clone(), id)?;
+                let at = s.entry_at(&f, k, &tested, id)?;
                 update(s, at)
             },
             |_| Ok(f.clone()),
         )
+    }
+
+    /// The entry of `f` at `k`, where `tested` found it in the domain. Testing a position again
+    /// would leave an error that no run raises, and a loop does not carry what may fail
+    fn entry_at(
+        &mut self,
+        f: &CoreVal,
+        k: &CoreVal,
+        tested: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let (fs, ks) = (sorts::of(f), sorts::of(k));
+        let by_value = match &fs {
+            Sort::Seq(_) | Sort::Tuple(_) => ks == Sort::Int,
+            Sort::Record(_) => ks == Sort::Str,
+            Sort::Function { dom, .. } => matches!(ks, Sort::Int | Sort::Str) && **dom == ks,
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Symbol
+            | Sort::Set(_)
+            | Sort::Variants(_)
+            | Sort::Dynamic => false,
+        };
+        let sort = sorts::apply(&fs);
+        if !by_value || sorts::has_dynamic(&sort) || static_bool(tested).is_some() {
+            return self.apply(f.clone(), k.clone(), id);
+        }
+        let entry = CoreExpr::Binary(CoreBinOp::Apply, f.clone(), k.clone());
+        Ok(self.bind(entry, sort))
     }
 
     /// `[f EXCEPT ![k] = v]` for a key in the domain, every part evaluated

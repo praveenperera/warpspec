@@ -3051,6 +3051,25 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         phase: EffectPhase::Successor,
         number,
     };
+    // `IF x # 0` around the statements of each arm
+    let branched = |then: Vec<Stmt>, els: Vec<Stmt>| {
+        let arm = |stmts| Block {
+            stmts,
+            end: End::Yield(one.clone()),
+        };
+        let conditional = Stmt::If {
+            cond: CoreVal::Dynamic(TempId(1), Sort::Bool),
+            join: TempId(3),
+            sort: Sort::Int,
+            then: arm(then),
+            els: arm(els),
+        };
+        let temps = vec![Sort::Int, Sort::Bool, Sort::Int, Sort::Int];
+        program(vec![ne(TempId(1), 0), conditional], temps, keep(x.clone()))
+    };
+    // the conditional around a division proves what a check before it would
+    let divided = branched(vec![div(TempId(2))], vec![]);
+    assert_eq!(verify_program(divided).err(), None);
     let cases: Vec<(&str, CoreProgram, CoreVerifyError)> = vec![
         // what one arm binds read after the conditional
         (
@@ -3142,6 +3161,12 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                 guarded.clone(),
                 keep(x.clone()),
             ),
+            CoreVerifyError::UnguardedPartial(TempId(2)),
+        ),
+        // a division in the arm where its divisor is 0
+        (
+            "guard_of_the_other_arm",
+            branched(vec![], vec![div(TempId(2))]),
             CoreVerifyError::UnguardedPartial(TempId(2)),
         ),
         // one temporary generated twice

@@ -222,6 +222,8 @@ struct Verifier<'p> {
     /// The node each pure temporary binds, which a guard is read through
     defs: HashMap<TempId, CoreExpr>,
     scopes: Vec<HashSet<TempId>>,
+    /// The conditions of the conditionals whose first arm the point is in, which hold there
+    held: Vec<CoreVal>,
     /// The number of the last successor effect met in walk order
     effects: u64,
     /// How many run-time loops enclose the point
@@ -246,6 +248,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defined: HashSet::new(),
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
+        held: Vec::new(),
         effects: 0,
         loops: 0,
         total,
@@ -666,19 +669,13 @@ impl Verifier<'_> {
                         Def::Expr(e) => {
                             self.expr(e, r)?;
                             self.set_expr(*dst, sort, e, r)?;
-                            // the check just before must prove the operation's own condition
-                            // on its own operands
-                            let cond = match i.checked_sub(1).map(|j| &stmts[j]) {
+                            // the check just before, or a conditional around the operation,
+                            // must prove the operation's own condition on its own operands
+                            let checked = match i.checked_sub(1).map(|j| &stmts[j]) {
                                 Some(Stmt::Check { cond, .. }) => Some(cond),
                                 _ => None,
                             };
-                            let guarded = cond.is_some_and(|cond| self.proves(cond, e));
-                            let keys = cond.and_then(|cond| self.tested_keys(cond, e));
-                            if partial(e)
-                                && !guarded
-                                && !total_on(e)
-                                && !(self.total)(e, keys.as_ref())
-                            {
+                            if partial(e) && !total_on(e) && !self.guarded(checked, e) {
                                 return Err(CoreVerifyError::UnguardedPartial(*dst));
                             }
                             self.defs.insert(*dst, e.clone());
@@ -727,7 +724,9 @@ impl Verifier<'_> {
                     els,
                 } => {
                     self.boolean(cond, "a conditional")?;
+                    self.held.push(cond.clone());
                     self.scoped(|v| v.block(then, sort, r))?;
+                    self.held.pop();
                     self.scoped(|v| v.block(els, sort, r))?;
                     self.define(*join, sort)?;
                 }
@@ -812,6 +811,19 @@ impl Verifier<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the condition `checked` just before the partial `e`, or one held around it, proves
+    /// that it cannot fail
+    fn guarded(&mut self, checked: Option<&CoreVal>, e: &CoreExpr) -> bool {
+        let conds: Vec<_> = checked.into_iter().chain(&self.held).collect();
+        if conds.iter().any(|cond| self.proves(cond, e)) {
+            return true;
+        }
+        let keys: Vec<_> = (conds.iter())
+            .filter_map(|cond| self.tested_keys(cond, e))
+            .collect();
+        (self.total)(e, None) || keys.iter().any(|keys| (self.total)(e, Some(keys)))
     }
 
     /// Whether `cond` holding proves the partial `e` cannot fail: `q # 0` before `p \div q`,
