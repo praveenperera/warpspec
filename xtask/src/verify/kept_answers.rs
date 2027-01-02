@@ -127,11 +127,11 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
     match command {
         Command::Check(args) => check(root, &args),
         Command::Judge(args) => {
-            let record = Record::load(root)?;
+            let shipped = shipped(root)?;
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
             let evidence = read_evidence(&args.evidence)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
-            report(root, &record, (args.scope, shard), &commit, &evidence)
+            report(&shipped, (args.scope, shard), &commit, &evidence)
         }
         Command::Baseline(args) => baseline(root, &args),
         Command::OpenLosses(args) => open_losses(root, &args),
@@ -200,7 +200,7 @@ fn runs(
 }
 
 fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
-    let record = Record::load(root)?;
+    let shipped = shipped(root)?;
     let head = revision(root)?;
     let commit = args.commit.clone().unwrap_or_else(|| head.clone());
     let work = tempfile::tempdir()?;
@@ -209,7 +209,7 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
     } else {
         isolated(root, &commit, &work.path().join("candidate"))?
     };
-    let evidence = evidence(root, &record, &args.run, &bin, &commit)?;
+    let evidence = evidence(root, &shipped.record, &args.run, &bin, &commit)?;
     ensure!(
         revision(root)? == head,
         "the checkout changed during the run"
@@ -219,8 +219,7 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
             .wrap_err_with(|| format!("writing {}", path.display()))?;
     }
     report(
-        root,
-        &record,
+        &shipped,
         (args.run.scope, args.run.shard()),
         &commit,
         &evidence,
@@ -281,13 +280,16 @@ fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
     Ok(others.is_empty())
 }
 
-fn report(
-    root: &Path,
-    record: &Record,
-    (scope, shard): (Scope, Shards),
-    commit: &CommitSha,
-    evidence: &Evidence,
-) -> Result<bool> {
+/// Everything a build is judged against, as the checkout has it
+struct Shipped {
+    record: Record,
+    differences: Differences,
+    open: OpenLosses,
+}
+
+/// Reads `results/kept-answers`, and fails where its files do not agree
+fn shipped(root: &Path) -> Result<Shipped> {
+    let record = Record::load(root)?;
     let differences = Differences::load(root)?;
     differences.check(|id| record.rows.contains_key(id) || record.options.contains_key(id))?;
     let open = OpenLosses::load(root)?;
@@ -296,6 +298,23 @@ fn report(
             .is_some_and(|row| row.modes(Scope::Full).any(|has| has == *mode)),
         Cell::Options(list) => record.options.contains_key(list),
     })?;
+    Ok(Shipped {
+        record,
+        differences,
+        open,
+    })
+}
+
+fn report(
+    Shipped {
+        record,
+        differences,
+        open,
+    }: &Shipped,
+    (scope, shard): (Scope, Shards),
+    commit: &CommitSha,
+    evidence: &Evidence,
+) -> Result<bool> {
     let Judgement {
         failures,
         excused,
@@ -308,8 +327,8 @@ fn report(
         evidence,
         judge::Reviewed {
             stops: allowed::ENTRIES,
-            differences: &differences,
-            open: &open,
+            differences,
+            open,
         },
     );
     for excused in &excused {

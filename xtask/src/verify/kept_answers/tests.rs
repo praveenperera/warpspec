@@ -1292,6 +1292,14 @@ fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invarian
     );
 }
 
+/// Each row, the panel, the lists beside them and the entries in the code agree
+#[test]
+fn check_accepts_the_record_it_ships_with() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let record = super::shipped(root).unwrap().record;
+    assert_eq!(record.rows.len(), record.panel.cases().len());
+}
+
 #[test]
 fn a_continued_search_gives_the_failure_it_exits_for() {
     let state = |at: u32, x: u32| message(2217, 4, &format!("{at}: <Next>\nx = {x}"));

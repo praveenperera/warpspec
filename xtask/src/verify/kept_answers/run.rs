@@ -66,10 +66,15 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         answer::of_tool_run(ran, search)
     };
     let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
-        let answers = SEEDS
-            .iter()
-            .map(|seed| run(search, &[&["-seed", seed], flags].concat()))
-            .collect::<Result<Vec<_>>>()?;
+        let mut answers = Vec::new();
+        for seed in SEEDS {
+            let answer = run(search, &[&["-seed", seed], flags].concat())?;
+            // the search has no answer then, whatever the other seeds give
+            if let Tlc::NotCaptured(_) = answer {
+                return Ok(answer);
+            }
+            answers.push(answer);
+        }
         Ok(Tlc::of_walks(answers))
     };
     let walks = |search: Search, flag: &str| {
