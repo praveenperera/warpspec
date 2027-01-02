@@ -724,7 +724,9 @@ impl<'a> Resolved<'a> {
                     continue;
                 };
                 let id = selection.op();
-                let kept = match levels[id.index()] > max {
+                // TLC reads no level here; an ENABLED hides the action a LET around it defines
+                let exceeds = levels[id.index()] > max && loader.original_level(&n.name, id) > max;
+                let kept = match exceeds {
                     true => Err(unsupported(format!(
                         "the {} {n} exceeds {max} level",
                         field.keyword()
