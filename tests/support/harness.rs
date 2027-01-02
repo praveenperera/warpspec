@@ -102,7 +102,7 @@ fn guard_unfiltered_audit() {
                  and runs only before a release. Pass a module or test filter \
                  (`cargo test --test soundness_audit <module>`), run one shard \
                  (`scripts/ci_tests.py run soundness_audit K/18`), or set \
-                 {FULL_SOUNDNESS_AUDIT}=1 for an intentional full run"
+                 {FULL_SOUNDNESS_AUDIT}=1 and {TEST_RUSTC}=1 for an intentional full run"
             )
         })
     });
@@ -129,18 +129,32 @@ pub fn test_rustc_enabled() -> bool {
     std::env::var(TEST_RUSTC).is_ok_and(|v| v == "1")
 }
 
+/// What a test that has nothing left to run panics with, so that it is not listed as passed
+const ONLY_RUSTC: &str = "this test only runs rustc: set WARPSPEC_TEST_RUSTC=1 to run it, or leave \
+                          such tests out with `cargo test -- --skip _on_rustc`";
+
 /// The rows that run, those of the `rustc` backend only where `rustc` is set
+///
+/// # Panics
+///
+/// When that leaves none of the rows it was given
 pub fn rows_to_run<R>(
     rows: impl IntoIterator<Item = R>,
     backend: impl for<'r> Fn(&'r R) -> &'r str,
     rustc: bool,
 ) -> Vec<R> {
-    rows.into_iter()
+    let mut given = false;
+    let kept: Vec<R> = rows
+        .into_iter()
+        .inspect(|_| given = true)
         .filter(|row| rustc || backend(row) != "rustc")
-        .collect()
+        .collect();
+    assert!(!given || !kept.is_empty(), "{ONLY_RUSTC}");
+    kept
 }
 
-/// Filters `"rustc"` out of a slice of CPU backend names unless [`TEST_RUSTC`] is `"1"`
+/// Filters `"rustc"` out of a slice of CPU backend names unless [`TEST_RUSTC`] is `"1"`, and
+/// panics as [`rows_to_run`] does
 pub fn active_backends<'a>(backends: &[&'a str]) -> Vec<&'a str> {
     active_rows(backends.iter().copied(), |backend| backend)
 }
@@ -172,12 +186,20 @@ pub struct BackendList {
 }
 
 impl BackendList {
+    /// The backends that run
+    ///
+    /// # Panics
+    ///
+    /// When `all` names some and [`TEST_RUSTC`] leaves none
     pub fn as_slice(self) -> &'static [&'static str] {
-        if test_rustc_enabled() {
-            self.all
-        } else {
-            self.fast
-        }
+        self.to_run(test_rustc_enabled())
+    }
+
+    /// [`BackendList::as_slice`] with `rustc` runs on or off
+    pub fn to_run(self, rustc: bool) -> &'static [&'static str] {
+        let run = if rustc { self.all } else { self.fast };
+        assert!(!run.is_empty() || self.all.is_empty(), "{ONLY_RUSTC}");
+        run
     }
 
     pub fn iter(self) -> std::slice::Iter<'static, &'static str> {
