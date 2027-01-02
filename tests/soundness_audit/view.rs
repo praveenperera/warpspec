@@ -24,28 +24,30 @@ fn view(
         format!("INIT Init\nNEXT Next\nINVARIANT I\nVIEW V\n{cfg}"),
     )
     .unwrap();
-    let (code, text) = tlc(dir, AUTO_COLD, &["-view", name]);
-    match shown {
-        Ok([first, second]) => {
-            assert_eq!(code, Some(12), "{name}: {text}");
-            let states = between(&text, "State 1:", " states generated")
-                .lines()
-                .map(|l| match l.starts_with("State 2: <Next") {
-                    true => "State 2: <Next>",
-                    false => l,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(
-                states,
-                format!("State 1: <Initial predicate>\n{first}\nState 2: <Next>\n{second}"),
-                "{name}: {text}"
-            );
-        }
-        Err(why) => {
-            assert_eq!(code, Some(1), "{name}: {text}");
-            assert!(text.contains(why), "{name}: {text}");
-            assert!(!text.contains("<Initial predicate>"), "{name}: {text}");
+    for b in [AUTO_COLD, "jit"] {
+        let (code, text) = tlc(dir, b, &["-view", name]);
+        match shown {
+            Ok([first, second]) => {
+                assert_eq!(code, Some(12), "{b} {name}: {text}");
+                let states = between(&text, "State 1:", " states generated")
+                    .lines()
+                    .map(|l| match l.starts_with("State 2: <Next") {
+                        true => "State 2: <Next>",
+                        false => l,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(
+                    states,
+                    format!("State 1: <Initial predicate>\n{first}\nState 2: <Next>\n{second}"),
+                    "{b} {name}: {text}"
+                );
+            }
+            Err(why) => {
+                assert_eq!(code, Some(1), "{b} {name}: {text}");
+                assert!(text.contains(why), "{b} {name}: {text}");
+                assert!(!text.contains("<Initial predicate>"), "{b} {name}: {text}");
+            }
         }
     }
     for b in BACKENDS.into_iter().chain(["interp"]) {

@@ -204,3 +204,28 @@ Post == PrintT(ToString(TLCGet("stats"))) /\ PrintT(TLCGet("stats"))
         }
     }
 }
+
+/// A definition of `TLCGet("level")` is 0 while an ASSUME reads it and the state's own level
+/// in the search, so startup's value is never kept for it
+#[test]
+fn a_definition_of_the_level_is_read_again_at_every_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "LevelDefinition",
+        "---- MODULE LevelDefinition ----\nEXTENDS Naturals, TLC\nVARIABLE x\nLvl == TLCGet(\"level\")\nASSUME Lvl = 0\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == Lvl = x + 1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ALL_BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        let at = format!("{backend}: {v}");
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+            continue;
+        }
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["stats"]["distinct"], 3, "{at}");
+        assert_eq!(v["stats"]["generated"], 3, "{at}");
+    }
+}

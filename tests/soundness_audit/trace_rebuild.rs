@@ -208,8 +208,8 @@ fn the_matching_action_sets_the_limit_of_recovery() {
         let (code, text) = tlc(d, b, &["TraceSameAction"]);
         assert_eq!(code, Some(12), "TraceSameAction {b}: {text}");
         assert!(
-            text.contains("State 1:")
-                && text.contains("x = 0")
+            text.contains("State 1: <Initial predicate>\nx = 0")
+                && text.contains("The exception was a tlc2.tool.EvalException")
                 && !text.contains("State 2:")
                 && text.contains(
                     "2 states generated, 2 distinct states found, 0 states left on queue."

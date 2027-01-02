@@ -267,6 +267,7 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
     }
     for inv in [
         "[a |-> 0] # <<0, 1>>",
+        "[a |-> 0] # [i \\in 2..3 |-> x]",
         "[i \\in 2..1 |-> x] \\notin {[a |-> 0]}",
         "{[a |-> 0]} # {[i \\in 2..1 |-> 0]}",
     ] {

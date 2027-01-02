@@ -256,6 +256,58 @@ fn the_report_names_each_builtin_that_keeps_a_model_off_the_gpu() {
     );
 }
 
+/// A blocker's place is the module's own declaration or definition of the name, not the LET
+/// local or the proof's DEFINE of the same name before it
+#[test]
+fn a_blocker_names_the_top_level_declaration_and_definition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Places.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Places ----
+EXTENDS Naturals
+VARIABLES x,
+  box
+Inc(n) == n + 1
+Local == LET Seen == x
+         IN Seen >= 0
+THEOREM Holds == x = x
+  <1>1. DEFINE Seen == 1
+  <1> QED
+Seen == x = Inc(1)
+Init == x = 0 /\ box = <<0>>
+Next == /\ x < 2
+        /\ x' = Inc(x)
+        /\ box' = IF x = 0 THEN {box} ELSE [a |-> box]
+====
+",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Local\n_POSSIBLE Seen\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write the cfg");
+    let v = report_json(spec.to_str().expect("utf-8 path"), &[]);
+    let places: Vec<_> = v["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| {
+            let at = &b["location"];
+            (&b["subject"]["name"], &at["line"], &at["column"])
+        })
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (&json!("Seen"), &json!(11), &json!(1)),
+            (&json!("box"), &json!(4), &json!(3)),
+        ],
+        "{v}"
+    );
+}
+
 /// A spec that stops a check stops the report with the check's report and exit code
 #[test]
 fn a_spec_that_does_not_parse_keeps_the_checks_exit_code() {

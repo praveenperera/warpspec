@@ -3110,9 +3110,13 @@ mod tests {
                 0
             }
 
-            // x = 9 violates Inv
+            // x = 9 violates Inv, whose value at x = 8 leaves its encoding
             fn invariants_hold(s: &Self::St) -> u32 {
-                u32::from(s[0] == 9)
+                match s[0] {
+                    9 => 1,
+                    8 => 1 | INV_OVF,
+                    _ => 0,
+                }
             }
 
             fn invariant_failures(s: &Self::St, f: &mut dyn FnMut(u32)) {
@@ -3529,6 +3533,26 @@ mod tests {
                 Event::Successor { row: 0, emission: 0, .. },
                 Event::Successor { row: 0, emission: 1, .. }
             ]));
+        }
+
+        /// An invariant whose value leaves its encoding is no violation a continued search can
+        /// list and go on from: the search stops there with no answer, whether TLC keeps the
+        /// successor or prunes it and whatever violations came before
+        #[test]
+        fn a_continued_search_stops_where_an_invariant_leaves_its_encoding() {
+            let _runtime = crate::rt::test_support::runtime_alone();
+            let continued = |overflow| settle_with(vec![(0, 1, KEPT, 9), overflow], Count::Exact, Search::Continue, false);
+            assert_eq!(
+                refusal(&continued((0, 1, BuildOutcome::Pruned { code: 1 | INV_OVF }, 5))),
+                "missing continued pruned invariant evidence"
+            );
+            assert_eq!(refusal(&continued((0, 1, KEPT, 8))), "missing successor invariant evidence");
+            // without the overflow the same search ends with the violation alone
+            use warpspec_abi::wire::claim::ContinueExit;
+            let SearchExit::Continue(ContinueExit::Finished { violations, .. }) = continued((0, 1, KEPT, 1)) else {
+                panic!("the search finishes")
+            };
+            assert_eq!(violations.len(), 1);
         }
 
         #[test]
