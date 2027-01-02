@@ -947,6 +947,7 @@ impl<'a> Spec<'a> {
                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
             }
+            Stream::Raises(failing) => Ok(failing.action()),
             Stream::Static(ms) => {
                 if st.mode == Mode::Init
                     && matches!(binding, Binding::Stored)

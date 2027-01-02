@@ -9,7 +9,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::recursion::constant;
 use super::class::{Basis, SetClass, ValueClass, bound};
 use super::scope::Slots;
-use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
+use super::{Asked, ExceptUpdate, Forms, Inside, Origin, ShapeFrames};
 
 /// How TLC represents a function's domain for `EXCEPT` key checks and `toRcd()` conversion
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -459,12 +459,19 @@ impl<'a, 'v> Forms<'a, 'v> {
         frames: &F,
         depth: u32,
     ) -> impl Iterator<Item = &'a Expr> {
-        let a = self.class(left, frames, depth);
-        let (first, other) = match (a.reduces(), self.class(right, frames, depth).reduces()) {
+        let (a, b) = (
+            self.class(left, frames, depth),
+            self.class(right, frames, depth),
+        );
+        let (first, other) = match (a.reduces(), b.reduces()) {
             (Some(true), _) => (left, None),
             (Some(false), Some(true)) => (right, None),
-            (Some(false), Some(false)) if a != SetClass::Lazy(LazyForm::Infinite) => (left, None),
-            _ => (left, Some(right)),
+            (Some(false), Some(false)) => match a.enumerable() {
+                Some(true) => (left, None),
+                Some(false) => (right, None),
+                None => (left, Some(right)),
+            },
+            (Some(false) | None, _) => (left, Some(right)),
         };
         std::iter::once(first).chain(other)
     }

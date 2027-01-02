@@ -5,6 +5,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_value::canon::CanonValue;
 
 use super::super::env::{Bound, Callable, Env, lookup};
+use super::super::outcome::Failing;
 use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
 use super::{SetVal, member_frames};
@@ -26,6 +27,8 @@ pub(in crate::pipeline::specialize) enum Stream {
     Dynamic(CoreVal),
     /// A lazy union enumerates its two streams without deduplicating their overlap
     Concat(Box<[Stream; 2]>),
+    /// Listing the next member raises
+    Raises(Failing),
 }
 
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
@@ -120,6 +123,14 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
             && let [a, b] = args.as_slice()
         {
+            if *op == BuiltinId::Intersect
+                && class == SetClass::Lazy(LazyForm::Intersect)
+                && self.form(st, a, env).enumerable() == Some(false)
+            {
+                let keep = Keep::In(self.set_val(a, env, st)?);
+                let base = self.stream(b, env, st)?;
+                return self.kept_stream(base, &keep, st, id);
+            }
             if !self.narrows_lazily(st, e, a, class, env)? {
                 return self.whole_stream(e, env, st);
             }
@@ -344,8 +355,20 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Stream> {
-        let Stream::Static(ms) = base else {
-            return unsupported("a lazy set narrowed as it enumerates members known at run time");
+        let ms = match base {
+            Stream::Static(ms) => ms,
+            Stream::Concat(parts) => {
+                let [first, second] = *parts;
+                let first = self.kept_stream(first, keep, st, id)?;
+                let second = self.kept_stream(second, keep, st, id)?;
+                return Ok(Stream::Concat(Box::new([first, second])));
+            }
+            Stream::Raises(failing) => return Ok(Stream::Raises(failing)),
+            Stream::Dynamic(_) => {
+                return unsupported(
+                    "a lazy set narrowed as it enumerates members known at run time",
+                );
+            }
         };
         let mut out = Vec::with_capacity(ms.len());
         for m in ms {
@@ -366,8 +389,12 @@ impl<'a> Spec<'a> {
                         );
                     }
                 },
-                Err(Halt::Fails(_)) => {
-                    return unsupported("a lazy set whose member test fails as it enumerates");
+                Err(Halt::Fails(fails)) => {
+                    let raises = Stream::Raises(Failing { stmts, fails });
+                    return Ok(match out.is_empty() {
+                        true => raises,
+                        false => Stream::Concat(Box::new([Stream::Static(out), raises])),
+                    });
                 }
                 Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
             }

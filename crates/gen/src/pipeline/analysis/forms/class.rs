@@ -144,6 +144,25 @@ impl SetClass {
         }
     }
 
+    /// Whether the value TLC holds can list its members (`Enumerable`), even where listing an
+    /// operand inside it fails
+    pub fn enumerable(self) -> Option<bool> {
+        match self {
+            SetClass::Enumerated | SetClass::Interval | SetClass::Reduced => Some(true),
+            SetClass::Lazy(form) => match form {
+                LazyForm::Infinite => Some(false),
+                LazyForm::Subset
+                | LazyForm::Union
+                | LazyForm::BigUnion
+                | LazyForm::Intersect
+                | LazyForm::Difference
+                | LazyForm::Filter
+                | LazyForm::Product => Some(true),
+            },
+            SetClass::Unknown => None,
+        }
+    }
+
     /// Whether TLC lists the set in canonical order, each member once
     pub fn lists_canonically(self) -> bool {
         match self {

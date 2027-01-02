@@ -1609,6 +1609,16 @@ fn a_cap_with_an_unenumerable_left_operand_lists_the_right() {
             Some((4, 8, 1)),
         ),
         ("CapRightTuples", "x \\in (Int \\cap ({1} \\X {0}))", None),
+        (
+            "CapRightFiltered",
+            "x \\in (Nat \\cap (UNION {-2..-1, 0..1}))",
+            Some((2, 4, 1)),
+        ),
+        (
+            "CapOfCap",
+            "x \\in (Nat \\cap (Int \\cap (UNION {-2..-1, 0..1})))",
+            Some((2, 4, 1)),
+        ),
     ];
     for (name, init, want) in cases {
         let (tla, cfg) = write_spec(
@@ -1617,19 +1627,72 @@ fn a_cap_with_an_unenumerable_left_operand_lists_the_right() {
             &with_ints(name, init),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = if name == "CapRightRanges" {
-            Decline::Identity(
-                "an assignment from a set TLC may or may not keep lazily over a set that repeats members",
-            )
-        } else {
-            Decline::InfiniteSet
-        };
         let answer = want.map_or_else(
             || Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
             Answer::passed,
         );
-        verify(&tla, &cfg, Some(why), answer);
+        verify(&tla, &cfg, None, answer);
     }
+}
+
+/// A membership assignment takes each member as `elements()` gives it: the members before one
+/// whose test raises make their states first, and one the walk meets twice makes two. TLC
+/// 2026.11.28 gives each exit code and count
+#[test]
+fn a_member_test_that_raises_counts_the_members_before_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let zero = [json!({"x": "0"})];
+    let next = |set: &str| format!("Init == x = 0\nNext == x = 0 /\\ x' \\in ({set})");
+    let init = |set: &str| format!("Init == x \\in ({set})\nNext == UNCHANGED x");
+    let late = "(UNION {1..2, 3..4}) \\cup (Int \\cap ({1} \\X {0}))";
+    let cases = [
+        (
+            "CupThenFails",
+            init(late),
+            Answer::error(75, "init_evaluation", (4, 4, 1), &[]),
+        ),
+        (
+            "CapFailsNext",
+            next(late),
+            Answer::error(255, "next_evaluation", (5, 5, 2), &zero),
+        ),
+        (
+            "DiffFailsFirst",
+            next("(UNION {1..2, 3..4}) \\ ({3} \\X {0})"),
+            Answer::error(75, "next_evaluation", (1, 1, 1), &zero),
+        ),
+        (
+            "FilterFailsLate",
+            next("{y \\in UNION {1..2, 3..4} : IF y = 3 THEN <<1>>[y] = 1 ELSE TRUE}"),
+            Answer::error(75, "next_evaluation", (3, 3, 2), &zero),
+        ),
+    ];
+    for (name, defs, want) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\n{defs}\n====\n"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        verify(&tla, &cfg, None, want);
+    }
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "CapRepeats",
+        &format!(
+            "---- MODULE CapRepeats ----\nEXTENDS Integers\nVARIABLE x\n{}\n====\n",
+            init("Int \\cap (UNION {1..2, 2..3})")
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    verify(
+        &tla,
+        &cfg,
+        Some(Decline::Identity(
+            "an assignment from a UNION whose order the syntax does not tell",
+        )),
+        Answer::passed((3, 7, 1)),
+    );
 }
 
 /// TLC's `SetCapValue$Enumerator` selects which operand to enumerate by the outer value's
