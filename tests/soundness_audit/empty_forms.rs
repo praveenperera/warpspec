@@ -253,6 +253,8 @@ enum FormResult {
     /// TLC raises exit 75 looking up a tuple's key or converting an interval-domain function.
     /// Only the interpreter retains the form
     Stops,
+    /// TLC raises exit 75 looking up a key of a tuple the text shows
+    Fails,
     /// TLC raises exit 75 choosing from an empty difference
     EmptyChoice,
 }
@@ -271,7 +273,7 @@ fn check_form(body: &str, expected: FormResult) {
                 FormResult::Pass => Tlc::Passed((2, 3, 2)),
                 FormResult::Stops if backend == AUTO_COLD && mode.is_empty() => Tlc::Evaluation,
                 FormResult::Stops => Tlc::Unsupported,
-                FormResult::EmptyChoice => Tlc::Evaluation,
+                FormResult::Fails | FormResult::EmptyChoice => Tlc::Evaluation,
             };
             let (code, report) = check(&spec, &cfg, backend, &mode);
             let report = assert_report(&at, code, report, &want);
@@ -291,7 +293,7 @@ fn check_form(body: &str, expected: FormResult) {
 
 #[test]
 fn except_selects_from_the_result_of_earlier_updates() {
-    use FormResult::{Pass, Stops};
+    use FormResult::{Fails, Pass, Stops};
     for (inv, expected) in [
         (
             r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>, ![1]["a"] = x] = << <<>> >>"#,
@@ -301,7 +303,7 @@ fn except_selects_from_the_result_of_earlier_updates() {
             r#"[<<[i \in {} |-> x]>> EXCEPT ![1]["a"] = x] = << <<>> >>"#,
             Pass,
         ),
-        (r#"[<< <<>> >> EXCEPT ![1]["a"] = x] = << <<>> >>"#, Stops),
+        (r#"[<< <<>> >> EXCEPT ![1]["a"] = x] = << <<>> >>"#, Fails),
         (
             r#"[[a |-> [i \in {} |-> x]] EXCEPT !.a = <<>>, !.a["a"] = x] = [a |-> <<>>]"#,
             Stops,

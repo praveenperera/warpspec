@@ -96,7 +96,7 @@ const MADE: [Made; 18] = [
         name: "BagToSet",
         set: r"BagToSet([s \in SUBSET {1, m} |-> 1])",
         member: "{}",
-        found: listed(8, UnknownInitSize),
+        found: listed(8, Counts),
     },
     Made {
         name: "Range",

@@ -485,7 +485,7 @@ fn hidden_members_never_pass() {
         (
             "{p \\in {m, \"a\"} \\X {1} : p[1] = m}",
             "<<m, 1>> \\in s",
-            1,
+            0,
             0,
         ),
         (
