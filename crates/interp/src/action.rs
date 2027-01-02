@@ -434,6 +434,20 @@ pub(crate) fn enumerate_named<'p>(
     enumerate_counting(m, s, next, sink, &Cell::new(0))
 }
 
+/// [`enumerate_named`] from TLC's action `first` on. An error comes with the index of the
+/// action it was raised in
+pub(crate) fn enumerate_from(
+    m: &Machine<'_>,
+    s: &[Value],
+    next: &mut Vec<Option<Value>>,
+    sink: &mut Sink<'_>,
+    first: usize,
+) -> Result<u64, (usize, NextFault)> {
+    let at = Cell::new(first);
+    enumerate_actions(m, s, next, sink, Actions::From(&at), &Cell::new(0))
+        .map_err(|e| (at.get(), e))
+}
+
 /// [`enumerate_named`], with the intermediate states counted so far in `composed`: all of a
 /// composition's before its first successor, so the sink reads how many TLC has generated where
 /// the search stops
@@ -444,7 +458,7 @@ pub(crate) fn enumerate_counting(
     sink: &mut Sink<'_>,
     composed: &Cell<u64>,
 ) -> Result<u64, NextFault> {
-    enumerate_actions(m, s, next, sink, None, composed)
+    enumerate_actions(m, s, next, sink, Actions::All, composed)
 }
 
 /// Collect one StateVec before ModelChecker.doNext starts checking it
@@ -461,7 +475,7 @@ pub(crate) fn diagnostic_action(
         s,
         next,
         &mut Sink::Recovery(&boundary, emit),
-        Some(index),
+        Actions::One(index),
         &Cell::new(0),
     )
 }
@@ -476,7 +490,15 @@ pub(crate) fn action_states(
     index: usize,
     sink: &mut Sink<'_>,
 ) -> Result<u64, NextFault> {
-    enumerate_actions(m, s, next, sink, Some(index), &Cell::new(0))
+    enumerate_actions(m, s, next, sink, Actions::One(index), &Cell::new(0))
+}
+
+/// Which of the actions Next splits into an enumeration runs
+enum Actions<'a> {
+    All,
+    One(usize),
+    /// From this one on, left at the one that runs
+    From(&'a Cell<usize>),
 }
 
 fn enumerate_actions(
@@ -484,12 +506,13 @@ fn enumerate_actions(
     s: &[Value],
     next: &mut Vec<Option<Value>>,
     sink: &mut Sink<'_>,
-    index: Option<usize>,
+    actions: Actions<'_>,
     composed: &Cell<u64>,
 ) -> Result<u64, NextFault> {
     composed.set(0);
     // only the search's own enumeration asks the CONSTRAINT as it builds a successor
-    let batched = matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || index.is_some();
+    let batched =
+        matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || matches!(actions, Actions::One(_));
     let mut e = Enum {
         m,
         s: St::Full(s),
@@ -514,10 +537,18 @@ fn enumerate_actions(
             split::SplitFailure::Refused(f) => f,
             split::SplitFailure::Startup(m) => Fault::unsupported(m),
         })
-        .and_then(|actions| {
+        .and_then(|all| {
             s.iter().try_for_each(|v| m.clear_sources(v))?;
-            let selected = index.map_or(actions, |i| &actions[i..=i]);
-            for action in selected {
+            let selected = match actions {
+                Actions::All => 0..all.len(),
+                Actions::One(i) => i..i + 1,
+                Actions::From(at) => at.get()..all.len(),
+            };
+            for i in selected {
+                if let Actions::From(at) = actions {
+                    at.set(i);
+                }
+                let action = &all[i];
                 if !e.go(action.pred, &action.env, None, &action.act)? {
                     break;
                 }

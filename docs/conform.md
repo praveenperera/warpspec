@@ -4,7 +4,7 @@
 
 To compare WarpSpec with TLC on a suite of models, use [`cargo xtask verify-conformance --suite tlc-test-model`](../xtask/README.md#conformance-suites). It compares checker results, including traces and printed output. Use `--backend` for that command and `--cpu-backend` for log matching.
 
-`warpspec conform` reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. With `--cpu-backend auto`, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
+`warpspec conform` reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. With `--cpu-backend auto`, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or an error leaves out the steps that could explain the log. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
 
 If compilation exceeds a limit you set with `--max-temps` or `--max-code-mb`, the command stops with exit 1 even under `auto`. These limits do not apply to `interp`.
 
@@ -90,7 +90,7 @@ The first line is matched against `Init`'s states (those the `CONSTRAINT` keeps)
 - by one step of `Next`, after up to `--hidden N` steps the log did not record (0 by default). A line's action applies to its own step, not to the hidden ones before it
 - by a stuttering step, which repeats the state, unless `--no-stutter`. A line that names an action never matches a stuttering step
 
-States that fail a `CONSTRAINT` or `ACTION_CONSTRAINT` cannot match. A false predicate on a pruned state cannot cause a log violation. An error while evaluating an active check on that state still stops the run. Matching keeps distinct full states even when `VIEW` or `SYMMETRY` gives them the same fingerprint.
+States that fail a `CONSTRAINT` or `ACTION_CONSTRAINT` are not states of the model. They cannot match, and no check runs on them. `warpspec check` differs: as TLC does, it checks the invariants on a pruned state too. Matching keeps distinct full states even when `VIEW` or `SYMMETRY` gives them the same fingerprint.
 
 The `explored` count includes every generated successor copy, including copies that constraints prune. Repeated copies can lead to one frontier state. Stuttering and work to find the nearest states after a mismatch do not increase the count.
 
@@ -100,15 +100,17 @@ A spec that calls TLC's runtime operators runs as `check` runs it. The `ASSUMEs`
 
 ## Checks along the log
 
-The cfg's invariants are checked on every matched state and on every hidden state on any path of at most `--hidden` hidden steps to it. A hidden state that leads to no match is not checked, so an evaluation error or encoding overflow there does not stop the run, on any CPU backend. With `--no-invariants`, a successor the `CONSTRAINT` prunes is not checked either, even when its compiled encoding cut a sequence short. The initial-state `PROPERTIES` are checked on the first line's matches. The `[][A]_v` `PROPERTIES` are checked on every step of `Next` on those paths.
+The cfg's invariants are checked on every matched state and on every hidden state on any path of at most `--hidden` hidden steps to it. A hidden state that leads to no match is not checked, so an evaluation error or encoding overflow there does not stop the run, on any CPU backend. The initial-state `PROPERTIES` are checked on the first line's matches. The `[][A]_v` `PROPERTIES` are checked on every step of `Next` on those paths.
 
 Under partial observations or hidden steps, a log prefix may be consistent with multiple spec behaviors where some satisfy all checks and others violate a check. `warpspec conform` reports a violation (exit code 22) only when **every** spec behavior consistent with the log up to that observation violates a check; if at least one consistent behavior remains clean, matching continues along both clean and violating paths and a conforming run emits a note naming the undecidable check. A line that pins down the hidden variables resolves the ambiguity.
 
-Temporal `PROPERTIES` (`<>P`, `~>`, fairness) are not checked: no finite log violates them. The report lists them under `unchecked_properties`. Each state's checks run in TLC's order. On an initial state, TLC evaluates the temporal atoms needed to build the initial tableau, then invariants, then initial-state properties in cfg order, then the remaining temporal state atoms. On a successor, the invariants come before the action properties. The first failing check determines the report. Only a predicate that evaluates to false can cause exit 22. An evaluation error, including an error in a temporal atom, stops the check with exit 1. A `PROPERTY` of the form `[]P`, with `P` a state predicate, is an invariant to `warpspec`, as it is to TLC, so it is checked as one and stays checked under `--skip-liveness`. `--no-invariants` checks neither the invariants nor the `PROPERTIES`, and `--skip-liveness` drops the other `PROPERTIES` from the model, as for `check`.
+Temporal `PROPERTIES` (`<>P`, `~>`, fairness) are not checked: no finite log violates them. The report lists them under `unchecked_properties`. Each state's checks run in TLC's order. On an initial state, TLC evaluates the temporal atoms needed to build the initial tableau, then invariants, then initial-state properties in cfg order, then the remaining temporal state atoms. On a successor, the invariants come before the action properties. The first failing check determines the report. A check fails when it is false or when evaluating it raises an error that TLC raises too, such as a division by zero. The report then gives `invariant evaluation error` or `property evaluation error` as its kind, also for a state predicate of a temporal property. A check WarpSpec itself cannot decide, such as one whose value exceeds the encoding, never counts as a failure: `auto` uses the interpreter, and an explicit compiler stops with exit 1. A `PROPERTY` of the form `[]P`, with `P` a state predicate, is an invariant to `warpspec`, as it is to TLC, so it is checked as one and stays checked under `--skip-liveness`. `--no-invariants` checks neither the invariants nor the `PROPERTIES`, and `--skip-liveness` drops the other `PROPERTIES` from the model, as for `check`.
 
 ## When the log does not conform
 
 The report names the first line no state matches, what it observed, and the candidates nearest to it: `Init`'s states for the first line, else every state the previous line's matches reach as the matching does (stuttering, and up to `--hidden` + 1 steps). Candidates are ranked by how many observed variables they get wrong, plus one when their action is not the one the line names; on a tie, one with the line's action comes first, then a step of `Next` before a stuttering step, then the order the search met them. A state reached more than once is listed once, at its best rank. For each it gives the actions from the matched state (each with its constant arguments, as in `Step(1)`), its state, and each wrong variable with the log's value and the spec's. A transition mismatch also gives the states the previous line matched and the behavior up to the state the nearest candidate steps from, or up to the first state the previous line matched when there is no candidate (as when that state deadlocks under `--no-stutter`). `--nearest N` (default 3) sets how many matched states and candidates are shown.
+
+If `Init` or `Next` raises an error, the states it gave before the error and those of the other actions can still explain the log. The command then exits 0, with a note that names the error. It reports no mismatch and no violation after such an error, since a missing step might have explained the log, and stops with exit 1.
 
 A mismatch requires a complete search for matching states. If automatic selection retries an incomplete compiled run, only the interpreter’s result is used. A stop returns exit 1 with no match counts, mismatch, violation, or behavior.
 
@@ -119,7 +121,7 @@ A mismatch requires a complete search for matching states. If automatic selectio
 | 0 | The log conforms |
 | 20 | The first line matches no initial state |
 | 21 | A later line matches no state the spec reaches |
-| 22 | Every matching path has a false invariant, initial-state property or `[][A]_v` property |
+| 22 | Every matching path fails an invariant, an initial-state property or a `[][A]_v` property |
 | 1 | A usage, log, spec, build or evaluation error, an incomplete check, or a limit exceeded |
 
 ## JSON output
@@ -138,7 +140,7 @@ A mismatch requires a complete search for matching states. If automatic selectio
 | `checked` | The `invariants` and `properties` checked along the log |
 | `unchecked_properties` | Temporal properties not checked |
 | `mismatch` | Exits 20 and 21 include `line`, `expected` (`vars`, `action`), `nearest` and either `init_states` or `last_matched` (`line`, `total`, `states`). The report omits absent `trace` and empty `notes` |
-| `violation` | For exit 22: `line`, `hidden` (whether the failing state was a hidden step before `line`), `kind` (`invariant`, `action property` or `initial-state property`), `name` and `trace` |
+| `violation` | For exit 22: `line`, `hidden` (whether the failing state was a hidden step before `line`), `kind` (`invariant`, `action property`, `initial-state property`, `invariant evaluation error` or `property evaluation error`), `name` and `trace` |
 | `behavior` | For exit 0 with `--behavior`: one full-state matching spec behavior (array of trace steps) |
 | `error` | `null` on a completed check. Exit 1 gives `kind`, `message` and `hint`, plus `reason` for runner faults |
 | `notes`, `cache`, `timings` | Model and engine notes, a `null` cache report, and `generate_s`, `build_s`, `run_s` and `total_s` in seconds. Completed checks also report `seconds` for the log walk |

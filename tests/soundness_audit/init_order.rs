@@ -1791,10 +1791,12 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     }
 }
 
-/// Conform checks Inv on the pruned x = 0 even when the log starts at x = 1.
-/// BFS stops there with 1 generated, 0 distinct and 0 queued.
+/// A conformance check matches a log against every state Init allows, past a pruned initial state
+/// whose invariant raises. In `ConformCut` the CONSTRAINT prunes `x = 0`, where Inv divides by
+/// zero, so TLC 2026.11.28 BFS stops there (exit 75, `1 generated, 0 distinct, 0 queued`), but the
+/// log `{"x":1}` starts in Init's `x = 1` and conforms, with or without `--no-invariants`
 #[test]
-fn conform_stops_on_a_pruned_invariant_error_unless_disabled() {
+fn conform_keeps_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE ConformCut ----
 EXTENDS Naturals
@@ -1812,10 +1814,7 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     let stopped =
         serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
     for b in EVERY_BACKEND {
-        for (extra, exit, verdict) in [
-            (&[][..], 1, "error"),
-            (&["--no-invariants"][..], 0, "conforms"),
-        ] {
+        for extra in [&[][..], &["--no-invariants"][..]] {
             let mut args = vec![
                 "conform",
                 arg(&spec),
@@ -1828,14 +1827,9 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             args.extend_from_slice(extra);
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(exit), "conform {b} {extra:?}: {v}");
-            assert_eq!(v["verdict"], verdict, "conform {b} {extra:?}: {v}");
-            if exit == 0 {
-                assert_eq!(v["matched"], 1, "{b}: {v}");
-            } else {
-                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
-                assert!(v["matched"].is_null(), "{b}: {v}");
-            }
+            assert_eq!(out.status.code(), Some(0), "conform {b} {extra:?}: {v}");
+            assert_eq!(v["verdict"], "conforms", "conform {b} {extra:?}: {v}");
+            assert_eq!(v["matched"], 1, "{b}: {v}");
         }
 
         let (code, v) = check(dir.path(), "ConformCut", tla, cfg, b, &[]);

@@ -3316,7 +3316,7 @@ mod tests {
         #[test]
         fn conform_refuses_unfinished_walks() {
             use crate::conform::test_support::expansion;
-            use warpspec_abi::{INV_EVAL_ERROR, MULT_MAX, PRUNED_TRUNCATED};
+            use warpspec_abi::{FAULT_OVERFLOW, MULT_MAX};
 
             for (copies, outcome, count, malformed) in [
                 (1, KEPT, Count::Exact, true),
@@ -3325,39 +3325,68 @@ mod tests {
                 (0, KEPT, Count::Exact, false),
                 (MULT_MAX + 1, KEPT, Count::Exact, false),
                 (1, BuildOutcome::Fork, Count::Exact, false),
-                (1, BuildOutcome::Failed { fault: FAULT_EVAL, site: 0 }, Count::Exact, false),
-                (1, BuildOutcome::Pruned { code: PRUNED_TRUNCATED }, Count::Exact, false),
-                (1, BuildOutcome::Pruned { code: INV_EVAL_ERROR | 1 }, Count::Exact, false),
+                (1, BuildOutcome::Failed { fault: FAULT_OVERFLOW, site: 0 }, Count::Exact, false),
+                (1, BuildOutcome::Pruned { code: u32::MAX }, Count::Exact, false),
             ] {
                 SCRIPT.with_borrow_mut(|s| *s = Script { builds: vec![(0, copies, outcome, 1)], count, malformed });
                 assert!(expansion::<Scripted>().is_err(), "{copies} {outcome:?}");
             }
         }
 
-        /// A pruned successor its slot cut short holds no value to check, which stops matching
-        /// only while a check is on, as the interpreter checks a pruned state only then
+        /// No behavior a log follows passes through a pruned successor, so matching goes past one
+        /// its slot cut short or whose check raised, whether or not it checks anything itself
         #[test]
-        fn conform_stops_on_a_cut_pruned_successor_only_while_checking() {
+        fn conform_passes_over_the_checks_of_pruned_successors() {
             use crate::conform::{Match, MatchOptions, observe::RawLog, reply};
             use crate::generated::WithModel;
-            use warpspec_abi::PRUNED_TRUNCATED;
+            use warpspec_abi::{INV_EVAL_ERROR, PRUNED_TRUNCATED};
 
             let log = RawLog::parse("[{},{}]").unwrap();
-            for no_invariants in [true, false] {
+            for (code, no_invariants) in [
+                (PRUNED_TRUNCATED, true),
+                (PRUNED_TRUNCATED, false),
+                (INV_EVAL_ERROR | 1, true),
+                (INV_EVAL_ERROR | 1, false),
+            ] {
                 SCRIPT.with_borrow_mut(|s| *s = Script {
-                    builds: vec![(0, 1, BuildOutcome::Pruned { code: PRUNED_TRUNCATED }, 2), (0, 1, KEPT, 1)],
+                    builds: vec![(0, 1, BuildOutcome::Pruned { code }, 2), (0, 1, KEPT, 1)],
                     count: Count::Exact,
                     malformed: false,
                 });
                 let options = MatchOptions { hidden: 0, no_stutter: true, no_invariants, max_frontier: 1, nearest: 1, behavior: false };
                 let report = reply(Match { log: &log, options: &options, skip_liveness: false }.run::<Scripted>()).unwrap();
-                if no_invariants {
+                assert_eq!(report["status"], "ok", "{report}");
+                let answer = &report["conform"];
+                assert_eq!(answer["verdict"], "conforms");
+                assert_eq!(answer["explored"], 2);
+                assert_eq!(answer["matched"], 2);
+                assert_eq!(answer["frontier"], 1);
+            }
+        }
+
+        /// A successor Next raises on leaves the others, which can show that a log conforms. A
+        /// mismatch might only be the missing step, so it is no answer
+        #[test]
+        fn conform_answers_past_a_raised_successor_only_where_the_log_conforms() {
+            use crate::conform::{Match, MatchOptions, observe::RawLog, reply};
+            use crate::generated::WithModel;
+
+            let log = RawLog::parse("[{},{}]").unwrap();
+            let raised = BuildOutcome::Failed { fault: FAULT_EVAL, site: 0 };
+            for (builds, conforms) in [
+                (vec![(0, 1, raised, 2), (0, 1, KEPT, 1)], true),
+                (vec![(0, 1, KEPT, 1), (0, 1, raised, 2)], true),
+                (vec![(0, 1, raised, 2)], false),
+            ] {
+                SCRIPT.with_borrow_mut(|s| *s = Script { builds, count: Count::Exact, malformed: false });
+                let options = MatchOptions { hidden: 0, no_stutter: true, no_invariants: false, max_frontier: 1, nearest: 1, behavior: false };
+                let report = reply(Match { log: &log, options: &options, skip_liveness: false }.run::<Scripted>()).unwrap();
+                if conforms {
                     assert_eq!(report["status"], "ok", "{report}");
                     let answer = &report["conform"];
                     assert_eq!(answer["verdict"], "conforms");
-                    assert_eq!(answer["explored"], 2);
-                    assert_eq!(answer["matched"], 2);
-                    assert_eq!(answer["frontier"], 1);
+                    assert_eq!(answer["explored"], 1);
+                    assert!(answer["notes"][0].as_str().unwrap().contains("the log conforms without"), "{report}");
                 } else {
                     assert_eq!(report["status"], "incomplete", "{report}");
                     assert!(report.get("conform").is_none(), "{report}");

@@ -16,11 +16,12 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::conform::{
     Match, MatchOptions,
-    observe::{FalsePredicate, RawLog},
+    observe::{FailedCheck, RawLog},
 };
 use warpspec_interp::{
     self as interp, ConformStop, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
 };
+use warpspec_lir::ir::InitStop;
 
 #[derive(Args)]
 pub(crate) struct Conform {
@@ -150,7 +151,7 @@ struct Violation {
     line: Option<u64>,
     /// The failing state was reached in a hidden step before `line`
     hidden: bool,
-    kind: FalsePredicate,
+    kind: FailedCheck,
     name: String,
     trace: Vec<Step>,
 }
@@ -447,9 +448,15 @@ fn print_human(run: &Run) {
         }
         Verdict::Violation { violation: v } => {
             let what = match v.kind {
-                FalsePredicate::Invariant => format!("Invariant {} is violated", v.name),
-                FalsePredicate::Action | FalsePredicate::Initial => {
+                FailedCheck::Invariant => format!("Invariant {} is violated", v.name),
+                FailedCheck::Action | FailedCheck::Initial => {
                     format!("Property {} is violated", v.name)
+                }
+                FailedCheck::InvariantError => {
+                    format!("Invariant evaluation error in {}", v.name)
+                }
+                FailedCheck::PropertyError => {
+                    format!("Property evaluation error in {}", v.name)
                 }
             };
             let at = match (v.line, v.hidden) {
@@ -668,8 +675,12 @@ impl Execution {
         let model = package
             .lir()
             .ok_or_else(|| Failure::runner("missing CPU verdict model"))?;
-        if model.meta.init_stop.is_some() {
-            return Err(Failure::declined("incomplete initial states"));
+        // an error in Init itself leaves the initial states before it, which can be enough
+        match model.meta.init_stop {
+            None | Some(InitStop::Eval(_) | InitStop::Generation { .. }) => {}
+            Some(InitStop::View | InitStop::Constraint(_)) => {
+                return Err(Failure::declined("incomplete initial states"));
+            }
         }
         let bound = ready
             .bind_input(&input)

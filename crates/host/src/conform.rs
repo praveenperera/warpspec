@@ -41,11 +41,11 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, WrapErr, bail};
 use serde_json::{Value, json};
 use warpspec_abi::check_order::PrunedCheck;
-use warpspec_abi::{FaultCause, FaultKind, MULT_MAX, decode_inv_code};
+use warpspec_abi::{FaultCause, FaultKind, FaultStage, MULT_MAX, decode_inv_code};
 
-use crate::generated::{BuildOutcome, Fault, GenArgs, InvFailure, OrderedWalk, Spec, SpecMeta, WithModel, parse_inv_failure_meta, rt_begin, writes_registers};
+use crate::generated::{BuildOutcome, Fault, GenArgs, InitStop, InvFailure, OrderedWalk, Spec, SpecMeta, WithModel, parse_inv_failure_meta, rt_begin, writes_registers};
 use crate::trace;
-use observe::{FalsePredicate, Observation, RawLog, first_action_note, mixed_violation_note, undecidable_note};
+use observe::{FailedCheck, Observation, RawLog, first_action_note, mixed_violation_note, raised_note, temporal_property, undecidable_note};
 
 #[derive(Debug)]
 enum MatchStop {
@@ -54,13 +54,15 @@ enum MatchStop {
 }
 
 impl MatchStop {
-    fn check_fault(check: &str, fault: Option<Fault>) -> Self {
+    /// Why `check` gave no answer, unless it raised an error TLC raises too
+    fn check_fault(check: &str, fault: Option<Fault>) -> Option<Self> {
         let message = match fault {
             Some(Fault::Trap(trap)) if !trap.is_encoding_limit() => format!("{check} stopped: {}", trap.description()),
             Some(Fault::Overflow | Fault::Trap(_)) => format!("encoding overflow checking {check}"),
-            _ => format!("could not evaluate {check}"),
+            None => format!("could not evaluate {check}"),
+            Some(Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown | Fault::Assert) => return None,
         };
-        Self::Incomplete(message)
+        Some(Self::Incomplete(message))
     }
 }
 
@@ -146,7 +148,7 @@ struct Node<St> {
 /// A check failure found on one state or step
 #[derive(Clone, Debug)]
 struct CheckFail {
-    kind: FalsePredicate,
+    kind: FailedCheck,
     name: String,
 }
 
@@ -155,7 +157,7 @@ struct CheckFail {
 struct Failed {
     node: usize,
     obs_line: usize,
-    kind: FalsePredicate,
+    kind: FailedCheck,
     name: String,
 }
 
@@ -166,7 +168,7 @@ struct FrontierState {
     violated: Option<(usize, Failed)>,
     /// Distinct `(kind, name)` checks that appear as the first failure on some consistent
     /// violating behavior ending here
-    failures: Vec<(FalsePredicate, String)>,
+    failures: Vec<(FailedCheck, String)>,
 }
 
 impl FrontierState {
@@ -241,7 +243,7 @@ struct Tmp<St> {
     level: u64,
     clean: Option<(CleanRef, u32)>,
     violated: Option<TmpViol>,
-    failures: Vec<(FalsePredicate, String)>,
+    failures: Vec<(FailedCheck, String)>,
 }
 
 /// How the violated half of a matched state was reached in `advance`
@@ -260,7 +262,7 @@ struct FoundMatch<St> {
     level: u64,
     clean: Option<(CleanRef, Via)>,
     violated: Option<FoundViol>,
-    failures: Vec<(FalsePredicate, String)>,
+    failures: Vec<(FailedCheck, String)>,
 }
 
 /// A step of Next in `advance`, by what the state it steps from hands on
@@ -268,13 +270,13 @@ struct ReachStep<'a> {
     /// The clean half of the source, and the check this step is the first to fail
     clean: Option<(CleanRef, Option<CheckFail>)>,
     /// The violated half of the source, and its failures
-    violated: Option<&'a (ViolRef, Vec<(FalsePredicate, String)>)>,
+    violated: Option<&'a (ViolRef, Vec<(FailedCheck, String)>)>,
 }
 
 impl ReachStep<'_> {
     /// Adds the failures of the behaviors that take this step. The source's come before the
     /// step's own, as on the interpreter
-    fn merge_into(&self, failures: &mut Vec<(FalsePredicate, String)>) {
+    fn merge_into(&self, failures: &mut Vec<(FailedCheck, String)>) {
         if let Some((_, inherited)) = self.violated {
             merge_failures(failures, inherited);
         }
@@ -439,39 +441,8 @@ impl Checks {
         }
     }
 
-    // a pruned state cannot witness a violation, but an unfinished check can stop the run
-    fn pruned(&self, meta: &'static SpecMeta, code: u32, properties: &[(&str, u32)]) -> Result<()> {
-        let incomplete = match PrunedCheck::from_code(code) {
-            Some(PrunedCheck::Invariant { code, fatal }) => {
-                match parse_inv_failure_meta(meta, code) {
-                    Ok(failure) if self.invariants && fatal => {
-                        return CheckFail::invariant(failure, code).map(|_| ());
-                    }
-                    Ok(_) => false,
-                    Err(_) => true,
-                }
-            }
-            Some(PrunedCheck::Property { index, error }) => {
-                match properties.get(index) {
-                    Some(&(name, _)) => {
-                        if let Some(error) = error {
-                            bail!(MatchStop::check_fault(name, Some(error.into())));
-                        }
-                        false
-                    }
-                    None => !properties.is_empty(),
-                }
-            }
-            // the cut state holds no value to check, which matters only when a check is on
-            Some(PrunedCheck::Truncated) => self.invariants || !properties.is_empty(),
-            None => true,
-        };
-        if incomplete {
-            bail!(MatchStop::Incomplete(format!("incomplete check on a pruned state ({code:#x})")));
-        }
-        Ok(())
-    }
 }
+
 
 /// A deduplication key for a spec state: its own words plus level when runtime operators run
 type StateKey = (Vec<u64>, u64);
@@ -500,13 +471,13 @@ fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     out
 }
 
-fn push_failure(list: &mut Vec<(FalsePredicate, String)>, kind: FalsePredicate, name: &str) {
+fn push_failure(list: &mut Vec<(FailedCheck, String)>, kind: FailedCheck, name: &str) {
     if !list.iter().any(|(k, n)| *k == kind && n == name) {
         list.push((kind, name.to_string()));
     }
 }
 
-fn merge_failures(dst: &mut Vec<(FalsePredicate, String)>, src: &[(FalsePredicate, String)]) {
+fn merge_failures(dst: &mut Vec<(FailedCheck, String)>, src: &[(FailedCheck, String)]) {
     for (k, n) in src {
         push_failure(dst, *k, n);
     }
@@ -515,13 +486,23 @@ fn merge_failures(dst: &mut Vec<(FalsePredicate, String)>, src: &[(FalsePredicat
 impl CheckFail {
     fn invariant(failure: InvFailure, code: u32) -> Result<Self> {
         match failure {
-            InvFailure::Violated(name) => Ok(Self { kind: FalsePredicate::Invariant, name: name.into() }),
-            InvFailure::EvalError(name) => bail!(MatchStop::check_fault(&format!("invariant {name}"), None)),
+            InvFailure::Violated(name) => Ok(Self { kind: FailedCheck::Invariant, name: name.into() }),
+            InvFailure::EvalError(name) => Ok(Self { kind: FailedCheck::InvariantError, name: name.into() }),
             InvFailure::Overflow(name) => {
-                let trap = decode_inv_code(code).and_then(|decoded| decoded.trap);
-                let fault = trap.map_or(Fault::Overflow, Fault::Trap);
-                bail!(MatchStop::check_fault(&format!("invariant {name}"), Some(fault)));
+                let message = match decode_inv_code(code).and_then(|decoded| decoded.trap) {
+                    Some(trap) if !trap.is_encoding_limit() => format!("invariant {name} stopped: {}", trap.description()),
+                    Some(_) | None => format!("encoding overflow checking invariant {name}"),
+                };
+                bail!(MatchStop::Incomplete(message));
             }
+        }
+    }
+
+    /// The failure of property `name`, whose evaluation met `fault`
+    fn property(name: String, fault: Option<Fault>) -> Result<Self> {
+        match MatchStop::check_fault(&name, fault) {
+            Some(stop) => bail!(stop),
+            None => Ok(Self { kind: FailedCheck::PropertyError, name }),
         }
     }
 }
@@ -644,6 +625,8 @@ struct Diagnosis<St> {
 struct Expansion<St> {
     edges: Vec<(u32, St)>,
     generated: u32,
+    /// The first error that left successors out, one TLC raises too
+    raised: Option<String>,
 }
 
 struct Engine<'a> {
@@ -655,14 +638,25 @@ struct Engine<'a> {
     /// Successors computed
     explored: u64,
     frontier_max: usize,
+    /// The first error that left out initial states or successors. What was found still shows
+    /// that a log conforms, and nothing else follows from it
+    raised: Option<String>,
 }
 
 impl Engine<'_> {
-    /// A missing branch can change even a matching observation from a violation to a pass
+    /// Stops where a missing branch could turn a mismatch or a violation into a pass
+    fn complete(&self) -> Result<()> {
+        match &self.raised {
+            None => Ok(()),
+            Some(why) => bail!(MatchStop::Incomplete(why.clone())),
+        }
+    }
+
     fn successors(&self, s: &[u64], level: u64) -> Result<Expansion<State>> {
         at_level(level);
         let mut edges = Vec::new();
-        let mut generated = 0u32;
+        let (mut counted, mut unbuilt) = (0u32, 0u32);
+        let mut raised = None;
         let mut failure = None;
         let meta = self.ops.meta;
         let walk = (self.ops.ordered_builds)(s, &mut |slot, copies, outcome, state| {
@@ -673,23 +667,47 @@ impl Engine<'_> {
                 if copies > 1 && meta.runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
                     bail!(MatchStop::Incomplete("cannot repeat an effectful successor".into()));
                 }
-                generated = generated.checked_add(copies)
+                counted = counted.checked_add(copies)
                     .ok_or_else(|| MatchStop::Incomplete("successor count overflow".into()))?;
                 match outcome {
                     BuildOutcome::Kept => edges.push((slot, state.into())),
+                    // a pruned state is no state of the model, so no behavior a log follows
+                    // passes through it and its checks say nothing about the log
                     BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
-                    BuildOutcome::Pruned { code } => self.checks.pruned(meta, code, self.checks.action)?,
+                    BuildOutcome::Pruned { code } => {
+                        if PrunedCheck::from_code(code).is_none() {
+                            bail!("invalid check of a pruned successor ({code:#x})");
+                        }
+                    }
                     BuildOutcome::Failed { site: warpspec_abi::INCOMPLETE_SITE, .. } | BuildOutcome::Fork => {
                         bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name(meta, slot))));
                     }
                     BuildOutcome::Failed { fault, .. } => {
                         let action = slot_name(meta, slot);
-                        let message = match FaultKind::from_code(fault).map(FaultKind::cause) {
-                            Some(FaultCause::Trap(trap)) if !trap.is_encoding_limit() => format!("successor of {action} stopped: {}", trap.description()),
-                            Some(cause) if cause.is_encoding_limit() => format!("encoding overflow computing a successor of {action}"),
-                            _ => format!("could not evaluate every successor of {action}"),
+                        let unevaluated = format!("could not evaluate every successor of {action}");
+                        let Some(fault) = FaultKind::from_code(fault) else {
+                            bail!(MatchStop::Incomplete(unevaluated));
                         };
-                        bail!(MatchStop::Incomplete(message));
+                        match fault.cause() {
+                            FaultCause::Trap(trap) if !trap.is_encoding_limit() => {
+                                bail!(MatchStop::Incomplete(format!("successor of {action} stopped: {}", trap.description())));
+                            }
+                            FaultCause::Trap(_) | FaultCause::EncodingLimit => {
+                                bail!(MatchStop::Incomplete(format!("encoding overflow computing a successor of {action}")));
+                            }
+                            FaultCause::EvalError
+                            | FaultCause::AssertFalse
+                            | FaultCause::ModuleError
+                            | FaultCause::UndefinedIdent
+                            | FaultCause::UnknownError => {
+                                raised.get_or_insert(unevaluated);
+                            }
+                        }
+                        match fault.stage() {
+                            // Next raised before it gave a successor
+                            FaultStage::Next => unbuilt += copies,
+                            FaultStage::Constraint | FaultStage::ActionConstraint => {}
+                        }
                     }
                 }
                 Ok(())
@@ -703,16 +721,19 @@ impl Engine<'_> {
         match walk {
             OrderedWalk::Malformed => bail!("malformed ordered successor walk"),
             OrderedWalk::Missing => bail!("model lacks an ordered successor walk"),
-            OrderedWalk::Walked(n) if n != generated || n == u32::MAX => {
+            OrderedWalk::Walked(n) if n != counted || n == u32::MAX => {
                 bail!("incomplete successor count");
             }
-            OrderedWalk::Walked(_) => Ok(Expansion { edges, generated }),
+            OrderedWalk::Walked(_) => Ok(Expansion { edges, generated: counted - unbuilt, raised }),
         }
     }
 
     /// Count generated copies only when advancing the log, before frontier deduplication
     fn expand(&mut self, s: &[u64], level: u64) -> Result<Vec<(u32, State)>> {
         let expansion = self.successors(s, level)?;
+        if self.raised.is_none() {
+            self.raised = expansion.raised;
+        }
         self.explored = self.explored.checked_add(u64::from(expansion.generated))
             .ok_or_else(|| MatchStop::Incomplete("total successor count overflow".into()))?;
         Ok(expansion.edges)
@@ -743,12 +764,12 @@ impl Engine<'_> {
                 crate::check_order::InitialConformFail::TemporalAtom(a)
                 | crate::check_order::InitialConformFail::PropertyError(a) => {
                     let name = atom_property(self.ops.meta, self.checks.init, a);
-                    bail!(MatchStop::check_fault(&name, (self.ops.initial_atom_fault)(s, a)));
+                    return CheckFail::property(name, (self.ops.initial_atom_fault)(s, a)).map(Some);
                 }
                 crate::check_order::InitialConformFail::Invariant(code) => {
                     return CheckFail::invariant(parse_inv_failure_meta(self.ops.meta, code)?, code).map(Some);
                 }
-                crate::check_order::InitialConformFail::Property(p) => (FalsePredicate::Initial, p.to_string()),
+                crate::check_order::InitialConformFail::Property(p) => (FailedCheck::Initial, p.to_string()),
             };
             return Ok(Some(CheckFail { kind, name }));
         }
@@ -772,9 +793,9 @@ impl Engine<'_> {
                 let (kind, name) = match fail {
                     crate::check_order::ActionFail::Error(k) => {
                         let name = self.checks.action[k].0;
-                        bail!(MatchStop::check_fault(name, (self.ops.step_fault)(from, to)));
+                        return CheckFail::property(name.to_owned(), (self.ops.step_fault)(from, to)).map(Some);
                     }
-                    crate::check_order::ActionFail::Violated(k) => (FalsePredicate::Action, self.checks.action[k].0.to_string()),
+                    crate::check_order::ActionFail::Violated(k) => (FailedCheck::Action, self.checks.action[k].0.to_string()),
                 };
                 return Ok(Some(CheckFail { kind, name }));
             }
@@ -1140,7 +1161,7 @@ impl Engine<'_> {
             let dst_key = key(ops, &wt.state, wt.level);
             let mut clean: Option<(CleanRef, u32)> = None;
             let mut violated: Option<TmpViol> = None;
-            let mut failures: Vec<(FalsePredicate, String)> = Vec::new();
+            let mut failures: Vec<(FailedCheck, String)> = Vec::new();
             for edge in &wt.edges {
                 let (src_state, src_level, clean_ref, viol_src) = match edge.from {
                     WalkRef::Frontier(fi) => {
@@ -1207,7 +1228,7 @@ impl Engine<'_> {
             let dst_key = key(ops, &wm.state, wm.level);
             let mut clean: Option<(CleanRef, Via)> = None;
             let mut violated: Option<FoundViol> = None;
-            let mut failures: Vec<(FalsePredicate, String)> = Vec::new();
+            let mut failures: Vec<(FailedCheck, String)> = Vec::new();
             for edge in wm.edges {
                 let (src_state, src_level, clean_ref, viol_src) = match edge.from {
                     WalkRef::Frontier(fi) => {
@@ -1473,7 +1494,7 @@ fn atom_property(meta: &'static SpecMeta, props: &[(&str, u32)], atom: u32) -> S
         .iter()
         .find(|(_, a)| *a == atom)
         .map(|(p, _)| p.to_string())
-        .or_else(|| live.atom_names.get(atom as usize).map(|a| format!("{a} (of a temporal property conform does not otherwise check)")))
+        .or_else(|| live.atom_names.get(atom as usize).map(|a| temporal_property(a.split(':').next().unwrap_or(a))))
         .unwrap_or_else(|| format!("property atom {atom}"))
 }
 
@@ -1548,12 +1569,14 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
         Err(e) => return Ok(log_error(e)),
     };
     let checks = Checks::of(meta, skip_liveness, c);
-    if meta.init_error.is_some() {
-        bail!(MatchStop::Incomplete("incomplete initial state enumeration".into()));
-    }
-    for &code in meta.init_pruned {
-        checks.pruned(meta, code, checks.init)?;
-    }
+    let raised = match meta.init_error {
+        None => None,
+        // the states Init gave before the error are still initial states
+        Some(InitStop::Eval(why) | InitStop::Generation { message: why, .. }) => Some(why.to_string()),
+        Some(InitStop::View | InitStop::Constraint(_)) => {
+            bail!(MatchStop::Incomplete("incomplete initial state enumeration".into()));
+        }
+    };
     let mut notes: Vec<String> = first_action_note(&log.steps[0]).into_iter().collect();
     let unchecked = distinct(meta.live.checks.iter().map(|(p, _, _)| *p));
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
@@ -1569,7 +1592,7 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
     let mut seen: HashSet<Vec<u64>> = HashSet::new();
     let init: Vec<State> = (ops.init)().into_iter().filter(|s| seen.insert(s[..ops.words].to_vec())).collect();
     drop(seen);
-    let mut e = Engine { ops, c, init, nodes: Vec::new(), checks, explored: 0, frontier_max: 0 };
+    let mut e = Engine { ops, c, init, nodes: Vec::new(), checks, explored: 0, frontier_max: 0, raised };
 
     let live = &meta.live;
     let mut state_bits = vec![0u64; live.state_atoms.div_ceil(64).max(1)];
@@ -1603,6 +1626,7 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
     for (i, o) in log.steps.iter().enumerate() {
         let next = if i == 0 { std::mem::take(&mut initial) } else { e.advance(&frontier, o, &mut step_bits)? };
         if next.is_empty() {
+            e.complete()?;
             let (verdict, prev, prev_line) = if i == 0 {
                 ("init_mismatch", None, None)
             } else {
@@ -1616,7 +1640,8 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
         e.frontier_max = e.frontier_max.max(frontier.len());
         // report a violation only when every consistent behavior up to this observation fails
         if frontier.iter().all(|fs| fs.clean.is_none()) {
-            let mut all_failures: Vec<(FalsePredicate, String)> = Vec::new();
+            e.complete()?;
+            let mut all_failures: Vec<(FailedCheck, String)> = Vec::new();
             for fs in &frontier {
                 merge_failures(&mut all_failures, &fs.failures);
             }
@@ -1631,7 +1656,8 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
 
     let conforms = outcome["verdict"] == "conforms";
     if conforms {
-        let mut undecidable: Vec<(FalsePredicate, String)> = Vec::new();
+        notes.extend(e.raised.as_deref().map(raised_note));
+        let mut undecidable: Vec<(FailedCheck, String)> = Vec::new();
         for fs in &frontier {
             merge_failures(&mut undecidable, &fs.failures);
         }
@@ -1668,24 +1694,21 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
 pub(crate) mod test_support {
     use super::*;
 
-    /// A pruned successor cut short stops matching only while a check needs its value, so a
-    /// model without invariants or properties matches past it as `--no-invariants` does
+    /// A model without invariants checks none, as one with them does under `--no-invariants`
     #[cfg(warpspec_repo_models)]
     #[test]
     fn a_model_without_invariants_checks_none() {
         use crate::generated::{trace_diehard, trace_overflow};
-        use warpspec_abi::PRUNED_TRUNCATED;
 
-        fn cut<P: Spec>(no_invariants: bool) -> (bool, bool) {
+        fn checked<P: Spec>(no_invariants: bool) -> bool {
             let c = MatchOptions { hidden: 0, no_stutter: true, no_invariants, max_frontier: 1, nearest: 1, behavior: false };
-            let checks = Checks::of(P::meta(), false, &c);
-            (checks.invariants, checks.pruned(P::meta(), PRUNED_TRUNCATED, checks.action).is_ok())
+            Checks::of(P::meta(), false, &c).invariants
         }
         assert!(trace_overflow::INVARIANT_NAMES.is_empty());
-        assert_eq!(cut::<trace_overflow::Params>(false), (false, true));
-        assert_eq!(cut::<trace_overflow::Params>(true), (false, true));
-        assert_eq!(cut::<trace_diehard::Params>(false), (true, false));
-        assert_eq!(cut::<trace_diehard::Params>(true), (false, true));
+        assert!(!checked::<trace_overflow::Params>(false));
+        assert!(!checked::<trace_overflow::Params>(true));
+        assert!(checked::<trace_diehard::Params>(false));
+        assert!(!checked::<trace_diehard::Params>(true));
     }
 
     type Row = (u32, Vec<(u32, [u64; 1])>);
@@ -1700,6 +1723,7 @@ pub(crate) mod test_support {
             checks: Checks::of(P::meta(), false, &c),
             explored: 0,
             frontier_max: 0,
+            raised: None,
         };
         let expansion = engine.successors(&[0], 1)?;
         Ok((expansion.generated, expansion.edges.into_iter().map(|(k, s)| (k, [s[0]])).collect()))
