@@ -1904,6 +1904,16 @@ impl ExitClaim {
     pub fn outcome(&self) -> &SearchExit {
         &self.0.outcome
     }
+    /// Whether the search stopped because a store it was given took no more states
+    pub fn ran_out(&self) -> bool {
+        matches!(
+            self.outcome(),
+            SearchExit::Stopped(EngineStop {
+                reason: Stop::Capacity { .. },
+                ..
+            })
+        )
+    }
     /// Bound model and execution options
     pub fn request(&self) -> &Request {
         &self.0.request

@@ -196,7 +196,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         };
         assert!(matches!(
             claim_decline(engine, &capacity, &mut report::Output::default()),
-            Err(Stop::Limit(_))
+            Err(Stop::TableFull(_))
         ));
     }
     assert!(matches!(Run::from(JitError::Probe), Run::Failed(_)));

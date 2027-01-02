@@ -20,6 +20,7 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
+use warpspec_abi::CapacityKind;
 use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
@@ -340,6 +341,11 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return self.paused(exit);
         }
+        if let SearchExit::Stopped(stop) = exit.claim().outcome()
+            && let ClaimStop::Capacity { limit } = stop.reason
+        {
+            return self.ran_out(limit, search.fixed_slots, exit);
+        }
         let arena = exit.take_arena();
         let claim = exit.claim();
         if let SearchExit::Stopped(stop) = claim.outcome() {
@@ -368,6 +374,16 @@ impl<'a, 'run> Attempt<'a, 'run> {
         })
     }
 
+    fn ran_out(self, limit: CapacityKind, fixed_slots: bool, exit: HostExit) -> Outcome {
+        if fixed_slots {
+            self.output.hint = Some("Increase --slots or use a growing table");
+        }
+        let (_, registers, _) = exit.into_parts();
+        let effects = proposed(registers, self.engine())?;
+        let Self { ready, output, .. } = self;
+        Err(output.capacity_stop(limit, || ready.full_table(effects.prints)))
+    }
+
     fn stopped(
         self,
         mut search: Search<'run, '_>,
@@ -392,9 +408,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     }
                 };
             }
-        }
-        if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
-            self.output.hint = Some("Increase --slots or use a growing table");
         }
         let reason = claim_decline(self.engine(), reason, self.output)?;
         self.decline(reason)

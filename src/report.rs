@@ -413,9 +413,17 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    /// The stop of a search that ran out of `limit`, where `full` is the one of a full table
+    pub(crate) fn capacity_stop(
+        &mut self,
+        limit: warpspec_abi::CapacityKind,
+        full: impl FnOnce() -> Stop,
+    ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
-        Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
+        match limit {
+            warpspec_abi::CapacityKind::TableFull => full(),
+            _ => Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire())),
+        }
     }
 
     pub(crate) fn compile_summary(&self) -> Value {

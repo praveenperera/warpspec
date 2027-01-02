@@ -1248,6 +1248,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(self.startup_prints())
     }
 
+    /// The stop of a check whose compiled search filled its table, having proposed `prints`, which
+    /// happen now
+    pub fn full_table(self, prints: ProposedPrints) -> Stop {
+        if !prints.is_empty() && !crate::par::search_uses_impure(&self.m) {
+            return self.rejected();
+        }
+        match self.m.print_proposed(prints) {
+            Ok(()) => Stop::TableFull(self.m.output.prints.take()),
+            Err(f) => after_startup(&self.m, stop(f)),
+        }
+    }
+
     fn decoder(
         &self,
         input: &BoundInput<'run, '_>,

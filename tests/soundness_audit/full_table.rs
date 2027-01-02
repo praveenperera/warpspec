@@ -171,21 +171,17 @@ fn xys(v: &Value) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Asserts a check stopped with its table full and no part of an answer. A compiled search and
-/// the interpreter word it apart
-fn assert_table_full(at: &str, code: Option<i32>, v: &Value, message: &str) {
+/// Asserts a check stopped with its table full and no part of an answer
+fn assert_table_full(at: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
     assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
-    assert_eq!(v["error"]["message"], message, "{at}: {v}");
+    assert_eq!(v["error"]["message"], "table full", "{at}: {v}");
     for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
         assert!(v[part].is_null(), "{at}: {part}: {v}");
     }
     assert_eq!(v["prints"], json!([]), "{at}: {v}");
 }
-
-const COMPILED_FULL: &str = "search capacity exhausted: table_full";
-const INTERP_FULL: &str = "table full";
 
 #[test]
 fn a_full_table_reports_the_first_failure_after_it() {
@@ -225,19 +221,13 @@ fn full_stops_halts_level_cleanly_under_symmetry_view_and_runtime() {
     let (rt_spec, rt_conf) = write_spec(dir.path(), "RuntimeTblDl", RUNTIME_TBL_DL, DET_TBL_DL_CFG);
 
     for b in EVERY_BACKEND {
-        // the interpreter refuses both, so the default backend goes on to the compiled search
-        let full = if b == "interp" {
-            INTERP_FULL
-        } else {
-            COMPILED_FULL
-        };
         for (name, spec, conf) in [
             ("SymTblDl", &sym_spec, &sym_conf),
             ("ViewTblDl", &view_spec, &view_conf),
         ] {
             for threads in ["1", "4"] {
                 let (code, v) = check_threads(spec, conf, b, threads, &["--slots", "64"]);
-                assert_table_full(&format!("{name} {b} t={threads}"), code, &v, full);
+                assert_table_full(&format!("{name} {b} t={threads}"), code, &v);
             }
             if name == "SymTblDl" && forced(b) {
                 let (code, v) =
@@ -264,7 +254,7 @@ fn full_stops_halts_level_cleanly_under_symmetry_view_and_runtime() {
 
         let (code, v) = check_threads(&rt_spec, &rt_conf, b, "1", &["--slots", "64"]);
         let at = format!("RuntimeTblDl {b}");
-        assert_table_full(&at, code, &v, INTERP_FULL);
+        assert_table_full(&at, code, &v);
     }
 }
 
@@ -283,12 +273,7 @@ fn single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals() {
         for threads in ["1", "4"] {
             let (code, v) = check_threads(&inv_spec, &inv_conf, b, threads, &["--slots", "64"]);
             if forced(b) {
-                assert_table_full(
-                    &format!("DetTblDl {b} t={threads}"),
-                    code,
-                    &v,
-                    COMPILED_FULL,
-                );
+                assert_table_full(&format!("DetTblDl {b} t={threads}"), code, &v);
                 continue;
             }
             assert_eq!(code, Some(12), "DetTblDl {b} t={threads}: {v}");
@@ -317,7 +302,7 @@ fn single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals() {
 
         let (code, v) = check_threads(&dl_spec, &dl_conf, b, "1", &["--slots", "64"]);
         if forced(b) {
-            assert_table_full(&format!("DetTblDeadlock {b}"), code, &v, COMPILED_FULL);
+            assert_table_full(&format!("DetTblDeadlock {b}"), code, &v);
             continue;
         }
         assert_eq!(code, Some(11), "DetTblDeadlock {b}: {v}");

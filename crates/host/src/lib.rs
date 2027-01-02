@@ -1035,7 +1035,7 @@ impl HostExit {
         let stopped = matches!(claim.outcome(), SearchExit::Startup(_) | SearchExit::Stopped(_));
         let paused = matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_)));
         ensure!(
-            matches!(registers, Registers::Unavailable {}) == stopped,
+            matches!(registers, Registers::Unavailable {}) == (stopped && !claim.ran_out()),
             "wrong register provenance"
         );
         if let Registers::Recorded(effects) = &registers {

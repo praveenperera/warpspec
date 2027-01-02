@@ -158,7 +158,7 @@ pub(super) fn try_run(
             output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-            let stop = output.capacity_stop(*limit);
+            let stop = output.capacity_stop(*limit, || Stop::TableFull(PrintLog::default()));
             return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);

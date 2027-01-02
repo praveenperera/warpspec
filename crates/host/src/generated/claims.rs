@@ -109,7 +109,8 @@ impl WithModel for ClaimSearch<'_> {
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
-        if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+        let stopped = matches!(claim.outcome(), SearchExit::Stopped(_));
+        if stopped && !claim.ran_out() {
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
@@ -119,7 +120,7 @@ impl WithModel for ClaimSearch<'_> {
             Some(effects) if meta.runtime.is_some() => Registers::Recorded(effects),
             Some(_) | None => Registers::Unchanged {},
         };
-        if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+        if stopped || matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, registers, SeenStates::Unavailable {})?
                 .with_state(arena, checkpoint));
         }
