@@ -117,7 +117,12 @@ fn comparisons_of_unlike_keys() {
         Decline::Identity,
     );
     Case::regress("MapTupleModel", "MapTupleModelConst").stops(End::Refused, None, None);
-    Case::regress("MapTupleSource", "MapTupleSourceSet").stops(End::Pass, Some((2, 4, 1)), None);
+    // the comparison stops the run. The trap is the test that `d` is a set, which passes
+    Case::regress("MapTupleSource", "MapTupleSourceSet").stops(
+        End::Pass,
+        Some((2, 4, 1)),
+        Some(TrapReason::Unsupported),
+    );
     Case::regress("MapSortInterval", "MapSortIntervalModel").stops(
         End::NextError,
         Some((2, 3, 1)),
