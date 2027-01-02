@@ -136,6 +136,13 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
     }
 
+    fn sort(&self, slot: LocalSlot) -> Option<Sort> {
+        match lookup(self, slot)? {
+            (Bound::Val(v), _) => Some(sorts::of(&v.value)),
+            (Bound::Lazy(_) | Bound::Let(_) | Bound::Op(_), _) => None,
+        }
+    }
+
     fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         if let Some((Bound::Val(v), _)) = lookup(self, slot)
             && functionless(&sorts::of(&v.value))

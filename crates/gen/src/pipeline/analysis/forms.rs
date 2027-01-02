@@ -13,6 +13,7 @@ mod frozen;
 mod kinds;
 mod scope;
 mod settle;
+mod sorts;
 mod variables;
 
 use std::cell::Cell;
@@ -26,7 +27,7 @@ use warpspec_sema::hir::{
 };
 use warpspec_sema::startup::CompilerInput;
 
-use super::super::core_ir::SetOp;
+use super::super::core_ir::{SetOp, Sort};
 use super::callgraph::kept;
 use super::effects::EffectFacts;
 
@@ -34,6 +35,7 @@ use class::Operands;
 pub(crate) use class::{Basis, SetClass, UnionOrder, ValueClass};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
+pub(crate) use sorts::{AssignedSorts, SlotSorts};
 pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
 
@@ -317,6 +319,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     }
     /// How TLC represents the function `slot` was given, where evaluating it proved that
     fn func_kind(&self, _slot: LocalSlot) -> Option<FuncKind> {
+        None
+    }
+    /// The sort of the value `slot` was given
+    fn sort(&self, _slot: LocalSlot) -> Option<Sort> {
         None
     }
     /// Bind `@` to the part selected before this update

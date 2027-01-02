@@ -539,7 +539,7 @@ impl<'a, 'v> Forms<'a, 'v> {
     }
 
     /// The class of a value taken out of another one. What is asked of every set in a value
-    /// holds of one that is no set too
+    /// holds of one that is no set too, so only its sort tells that it is one
     pub(super) fn held<F: ShapeFrames<'a>>(
         &self,
         e: &'a Expr,
@@ -553,10 +553,11 @@ impl<'a, 'v> Forms<'a, 'v> {
         } else {
             SetClass::Unknown
         };
-        ValueClass {
-            class,
-            basis: Basis::IfSet,
-        }
+        let basis = match class.reduces().is_some() && self.only_sets(e, frames, depth) {
+            true => Basis::Set,
+            false => Basis::IfSet,
+        };
+        ValueClass { class, basis }
     }
 
     /// The value of a literal or a name for a constant
