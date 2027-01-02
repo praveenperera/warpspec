@@ -9,6 +9,16 @@ use super::super::effects::EffectFacts;
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
 
+/// What the members of a set show of the kinds its parts test
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Without a member there is no key to test
+    Alone,
+    /// A member of another part can hide that this one is empty, and it still tests every key, as
+    /// a product does. A powerset is never empty, and a listed set without a member tests nothing
+    Joined,
+}
+
 /// How TLC holds a set
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SetClass {
@@ -464,26 +474,42 @@ impl<'a, 'v> Forms<'a, 'v> {
         false
     }
 
-    /// Whether the lazy set `e` is built of powersets, products and enumerations alone, so none of
-    /// its parts holds a set of another kind that its members do not show
+    /// Whether testing a key of the kind of the members of `e` fails nowhere that listing `e` does
+    /// not. A filter or a difference tests no more of a key than it did to list it
     pub(super) fn of_one_kind<F: ShapeFrames<'a>>(
         &self,
         e: &'a Expr,
         frames: &F,
         depth: u32,
     ) -> bool {
+        self.one_kind(e, frames, Shown::Alone, depth)
+    }
+
+    fn one_kind<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        shown: Shown,
+        depth: u32,
+    ) -> bool {
         let Some(next) = self.next(depth) else {
             return false;
         };
         if let Some((e, frames)) = self.follow(e, frames) {
-            return self.of_one_kind(e, &frames, next);
+            return self.one_kind(e, &frames, shown, next);
         }
-        let part = |x: &'a Expr| self.of_one_kind(x, frames, next);
+        let part = |x: &'a Expr| self.one_kind(x, frames, shown, next);
+        let alone = shown == Shown::Alone;
         match &e.kind {
             ExprKind::Builtin(BuiltinId::Subset, args) => args.iter().all(part),
-            ExprKind::FuncSet(from, to) => part(from) && part(to),
-            ExprKind::RecordSet(fields) => fields.iter().all(|(_, x)| part(x)),
-            ExprKind::Product(sets) => sets.iter().all(part),
+            ExprKind::Builtin(BuiltinId::Union | BuiltinId::Intersect, args) => args
+                .iter()
+                .all(|x| self.one_kind(x, frames, Shown::Joined, next)),
+            ExprKind::FuncSet(from, to) => alone && part(from) && part(to),
+            ExprKind::RecordSet(fields) => alone && fields.iter().all(|(_, x)| part(x)),
+            ExprKind::Product(sets) => alone && sets.iter().all(part),
+            ExprKind::SetFilter(b, _) => alone && !b.tuple && part(&b.set),
+            ExprKind::Builtin(BuiltinId::SetMinus, args) => alone && args.first().is_some_and(part),
             _ => self.class(e, frames, next).reduces() == Some(true),
         }
     }

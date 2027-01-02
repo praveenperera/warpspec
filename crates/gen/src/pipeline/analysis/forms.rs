@@ -328,6 +328,9 @@ enum Asked {
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
+    /// [`Asked::NonInterval`], and testing a key of the kind of its keys fails for no function in
+    /// it, whether TLC has built that function or not
+    Alike,
 }
 
 /// What the assignments of the search say of each variable, or of a single witness value
@@ -346,6 +349,7 @@ pub(crate) struct VarForms<T = Holders> {
     records: T,
     enum_sets: T,
     non_interval: T,
+    alike: T,
 }
 
 impl<T> VarForms<T> {
@@ -364,6 +368,7 @@ impl<T> VarForms<T> {
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
+            alike: f(Asked::Alike),
         }
     }
 
@@ -382,6 +387,7 @@ impl<T> VarForms<T> {
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
+            Asked::Alike => &self.alike,
         }
     }
 }

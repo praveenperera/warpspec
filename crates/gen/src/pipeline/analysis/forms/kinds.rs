@@ -175,6 +175,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             } else {
                 FuncKind::Built
             }
+        } else if self.settled_as(Asked::Alike, e, frames, depth) {
+            FuncKind::LazyAlike
         } else if self.settled_as(Asked::NonInterval, e, frames, depth) {
             FuncKind::NonInterval
         } else {
