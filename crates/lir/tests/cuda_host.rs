@@ -580,6 +580,19 @@ fn cuda_and_msl_host_builds_agree() {
             ),
             "{name}: {reason}"
         );
+        // a probe leaves the checks on pruned states out, and searches alike in both languages
+        let probe = |d| {
+            let low = gpu_probe(name, d).unwrap_or_else(|e| panic!("{name} {d:?}: {e}"));
+            assert_eq!(low.meta().pruned, Pruned::Skipped, "{name}");
+            let (tu, flags): (String, &[&str]) = match d {
+                Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
+                Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
+            };
+            build_run(&format!("{name}.{d:?}.probe"), &tu, flags).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let cuda = probe(Dialect::Cuda);
+        assert!(cuda.starts_with("{\"distinct\":"), "{name}: {cuda}");
+        assert_eq!(cuda, probe(Dialect::Msl), "{name}");
     }
     let compared = compared.into_inner();
     assert!(compared >= 20);
