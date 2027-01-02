@@ -373,6 +373,7 @@ fn an_error_on_one_state_leaves_the_rest_aliased() {
 /// A finalizer reads the completed search's counts on each row where they are requested
 #[test]
 fn alias_reads_distinct_after_search() {
+    let _ = 1;
     let later = json(&check(&[
         "check",
         SHAPES,
