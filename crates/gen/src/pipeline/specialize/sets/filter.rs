@@ -3,10 +3,12 @@
 use std::fmt;
 
 use warpspec_lir::budget::NODE_LIMIT;
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
+use warpspec_value::MAX_SUBSET_BASE;
 use warpspec_value::canon::{CanonValue, OpError, ops};
 
-use super::super::env::Env;
+use super::super::env::{Bound, Env};
+use super::super::folds::free_slots;
 use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
@@ -160,6 +162,74 @@ impl<'a> Spec<'a> {
                     id,
                 )
             }
+        }
+    }
+
+    /// The members of Y that `{E \in SUBSET Y : \A e \in E : P}` keeps, whose subsets are the
+    /// filter: a subset of Y has only members that satisfy P exactly where it is a subset of
+    /// those. Taken where `SUBSET Y` is too large to list, P does not name E, P is decided
+    /// without an error on each member of Y, which TLC meets as the singletons, and the subsets
+    /// kept fit `-maxSetSize`
+    fn subsets_of_kept(
+        &mut self,
+        b: &'a Bind,
+        p: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<CanonValue>> {
+        let (ExprKind::Builtin(BuiltinId::Subset, of), ExprKind::Quant(true, binds, body)) =
+            (&b.set.kind, &p.kind)
+        else {
+            return Ok(None);
+        };
+        let ([base], [each]) = (of.as_slice(), binds.as_slice()) else {
+            return Ok(None);
+        };
+        // E is the one name of the frame around the quantifier
+        let named = LocalSlot { depth: 0, idx: 0 };
+        let single = |b: &Bind| !b.tuple && b.n == 1;
+        let mut read = Vec::new();
+        free_slots(body, 1, &mut read);
+        if !single(b)
+            || !single(each)
+            || !matches!(each.set.kind, ExprKind::Local(slot) if slot == named)
+            || read.iter().any(|slot| slot.depth == named.depth)
+            || self.facts.effects.at(p.id()).any()
+        {
+            return Ok(None);
+        }
+        let folded = self.try_fold(|s| {
+            let base_value = s.value(base, env, st)?;
+            let CoreVal::Static(all) = s.enumerable(base_value, Some(base.id()))? else {
+                return Ok(None);
+            };
+            let members = s.set_members(&all, Some(base.id()))?.to_vec();
+            if members.len() <= MAX_SUBSET_BASE {
+                return Ok(None);
+            }
+            let outer = s.push_env(env, vec![Bound::value(CoreVal::Static(all))]);
+            let mut kept = Vec::new();
+            for x in members {
+                let inner = s.push_env(&outer, vec![Bound::value(CoreVal::Static(x.clone()))]);
+                let satisfied = s.truth(body, &inner, st, "a quantified predicate")?;
+                match static_bool(&satisfied) {
+                    Some(true) => kept.push(x),
+                    Some(false) => {}
+                    None => return Ok(None),
+                }
+            }
+            // each subset is an entry TLC appends as it lists the filter
+            let entries = u32::try_from(kept.len())
+                .ok()
+                .and_then(|n| 1u64.checked_shl(n));
+            if entries.is_none_or(|n| n > s.vector_limit()) {
+                return Ok(None);
+            }
+            s.op(s.tree.set(kept), Some(base.id())).map(Some)
+        });
+        match folded {
+            Err(Halt::Decline(_) | Halt::Fails(_)) => Ok(None),
+            result => result,
         }
     }
 
@@ -407,6 +477,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
+        if let Some(kept) = self.subsets_of_kept(b, p, env, st)? {
+            let all = ops::subset::<_, OpError>(self.tree, &kept);
+            return self.op(all, id).map(CoreVal::Static);
+        }
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));

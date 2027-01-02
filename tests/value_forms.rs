@@ -1497,3 +1497,71 @@ Perms == Permutations({a, b})",
         },
     ]);
 }
+
+/// TLC tests `{q \in SUBSET S : \A e \in q : P(e)}` subset by subset. The members of S that satisfy P
+/// decide it, so a base whose subsets are too many to list still compiles
+#[test]
+fn the_subsets_of_a_large_set_are_kept_by_their_members() {
+    models(&[
+        Model {
+            name: "LargeEqual",
+            defs: r"B == {q \in SUBSET (1..21) : \A e \in q : e < 3}
+None == {q \in SUBSET (1..21) : \A e \in q : e > 21}
+Bad == {q \in SUBSET (1..21) : \A e \in q : 6 \div (21 - e) > 5}",
+            init: "s = {1}",
+            next: "s' = s",
+            test: r"B = SUBSET {1, 2} /\ {{}, {1}, {2}, {1, 2}} = B",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "LargeOther",
+            defs: r"B == {q \in SUBSET (1..21) : \A e \in q : e < 3}
+None == {q \in SUBSET (1..21) : \A e \in q : e > 21}
+Bad == {q \in SUBSET (1..21) : \A e \in q : 6 \div (21 - e) > 5}",
+            init: "s = {1}",
+            next: "s' = s",
+            test: "B = {{}, {1}, {2}, {1, 3}}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "LargeWalked",
+            defs: r"B == {q \in SUBSET (1..21) : \A e \in q : e < 3}
+None == {q \in SUBSET (1..21) : \A e \in q : e > 21}
+Bad == {q \in SUBSET (1..21) : \A e \in q : 6 \div (21 - e) > 5}",
+            init: "s = {1}",
+            next: r"\E q \in B : s' = q",
+            test: r"s' \in B",
+            inv: r"s \in B",
+            cfg: "",
+            want: (0, (10, 42, 2)),
+        },
+        Model {
+            name: "LargeNone",
+            defs: r"B == {q \in SUBSET (1..21) : \A e \in q : e < 3}
+None == {q \in SUBSET (1..21) : \A e \in q : e > 21}
+Bad == {q \in SUBSET (1..21) : \A e \in q : 6 \div (21 - e) > 5}",
+            init: "s = {1}",
+            next: "s' = s",
+            test: r"None = {{}} /\ None # {}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "LargeInner",
+            defs: r"B == {q \in SUBSET (1..21) : \A e \in q : e < 3}
+None == {q \in SUBSET (1..21) : \A e \in q : e > 21}
+Bad == {q \in SUBSET (1..21) : \A e \in q : 6 \div (21 - e) > 5}",
+            init: "s = {1}",
+            next: "s' = s",
+            test: "[v |-> <<B, n>>] = [v |-> <<SUBSET {1, 2}, 1>>]",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (3, 5, 2)),
+        },
+    ]);
+}
