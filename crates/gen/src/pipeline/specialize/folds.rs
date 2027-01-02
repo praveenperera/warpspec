@@ -72,9 +72,11 @@ impl Captured {
             Source::MemberOf(set) if is_closed(set.expr) => {
                 Self::MemberOf(set.expr.id(), slot.idx, v.value)
             }
-            Source::MemberOf(_) | Source::Unknown | Source::Startup | Source::PartOf(..) => {
-                Self::Bound(frame.id()?, slot.idx)
-            }
+            Source::MemberOf(_)
+            | Source::ValueOf(_)
+            | Source::Unknown
+            | Source::Startup
+            | Source::PartOf(..) => Self::Bound(frame.id()?, slot.idx),
         })
     }
 }

@@ -148,6 +148,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::NonInterval => props.non_interval,
                 },
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
+                Origin::ValueOf(x, at) => self.settled(x, &at, next),
                 Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
                 Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
             },

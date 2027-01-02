@@ -284,6 +284,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Local(slot) if let Some(kind) = frames.func_kind(*slot) => kind,
             ExprKind::Local(slot) => match frames.origin(*slot) {
                 Origin::MemberOf(set, at) => self.member_func_kind(set, &at, next),
+                Origin::ValueOf(x, at) => self.func_kind(x, &at, next),
                 Origin::PartOf(u, at) => {
                     let inside = Inside {
                         depth: u.path.len(),
@@ -541,6 +542,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Functionless => true,
                 Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
+                Origin::ValueOf(x, at) => self.settled(x, &at, next),
                 _ => self.settled_as(Asked::Built, e, frames, next),
             },
             ExprKind::Call(op, _) => {

@@ -93,6 +93,200 @@ fn models(models: &[Model]) {
     }
 }
 
+/// The rows of the corpus that test a member of such a set
+#[test]
+fn listed_and_built_sets_are_tested_as_tlc_tests_them() {
+    for (spec, cfg, want) in [
+        ("specs/regress/GuardedCase", "", (0, (48, 303, 6))),
+        ("specs/regress/InternSym", "", (0, (31, 86, 3))),
+        ("specs/regress/InternSym", "Trace", (12, (7, 17, 3))),
+        ("specs/regress/MemFilter", "", (0, (7, 8, 3))),
+        ("specs/regress/RecAccumLoop", "", (0, (32768, 245761, 16))),
+        ("tests/specs/ListedSeqOps", "", (0, (1802, 3213, 13))),
+        ("tests/specs/ListedSubSeqAlwaysError", "", (255, (1, 1, 1))),
+        ("tests/specs/ListedSubSeqEdgeCases", "", (0, (10, 44, 4))),
+        ("tests/specs/ListedSubSeqError", "", (255, (6, 7, 3))),
+        ("tests/specs/tlc/LazyTupCupFiltMem", "", (11, (2, 2, 2))),
+    ] {
+        every_engine(&format!("{spec}.tla"), &format!("{spec}{cfg}.cfg"), want);
+    }
+}
+
+/// A set the spec does not tell the form of is tested by its members where no part of the member
+/// tested can fail a comparison in either form
+#[test]
+fn a_member_of_the_sets_own_kind_is_tested_in_either_form() {
+    models(&[
+        Model {
+            name: "Ints",
+            defs: "",
+            init: r"(s = {1, 2} \/ s = UNION {1..n, 3..4})",
+            next: r"(s' = s \/ s' = UNION {1..n, 3..4})",
+            test: r"3 \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (10, 24, 3)),
+        },
+        Model {
+            name: "Pairs",
+            defs: "",
+            init: r"(s = {<<1, 2>>} \/ s = {1, 2} \X {n, 2})",
+            next: r"(s' = s \/ s' = {1, 2} \X {n, 2})",
+            test: r"<<n, 1>> \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (9, 22, 3)),
+        },
+        Model {
+            name: "Rows",
+            defs: "",
+            init: r"(s = {[p |-> 1, q |-> 2]} \/ s = [p : {1, n}, q : {1, 2}])",
+            next: r"(s' = s \/ s' = [p : {1, n}, q : {1, 2}])",
+            test: r"[q |-> 1, p |-> n] \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (9, 22, 3)),
+        },
+        Model {
+            name: "Graphs",
+            defs: "",
+            init: r"(s = {[i \in 1..2 |-> 1]} \/ s = [1..2 -> {1, n}])",
+            next: r"(s' = s \/ s' = [1..2 -> {1, n}])",
+            test: r"<<1, n>> \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (7, 18, 3)),
+        },
+        Model {
+            name: "Powers",
+            defs: "",
+            init: r"(s = {{1}} \/ s = SUBSET {1, n})",
+            next: r"(s' = s \/ s' = SUBSET {1, n})",
+            test: r"{n, 1} \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (9, 22, 3)),
+        },
+        Model {
+            name: "Models",
+            defs: "",
+            init: r"(s = {a} \/ s = {x \in {a, b} \cup {y \in {b} : n = 1} : x # a})",
+            next: r"(s' = s \/ s' = {x \in {a, b} \cup {y \in {b} : n = 1} : x # a})",
+            test: r"b \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (6, 16, 2)),
+        },
+        Model {
+            name: "InTuple",
+            defs: "",
+            init: r"(s = <<{1, 2}, 0>> \/ s = <<{i \in 1..4 : i > n}, 0>>)",
+            next: "s' = s",
+            test: r"3 \in s[1]",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 12, 3)),
+        },
+        Model {
+            name: "InRecord",
+            defs: "",
+            init: r"(s = [k |-> {<<1, 2>>}] \/ s = [k |-> {1, 2} \X {n, 2}])",
+            next: "s' = s",
+            test: r"<<n, 1>> \in s.k",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (7, 11, 3)),
+        },
+        Model {
+            name: "InSet",
+            defs: "",
+            init: r"(s = {{<<1, 2>>}} \/ s = {{1, 2} \X {n, 2}})",
+            next: "s' = s",
+            test: r"\E t \in s : <<n, 1>> \in t",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (7, 11, 3)),
+        },
+        Model {
+            name: "InFunction",
+            defs: "",
+            init: r#"(s = [k \in {"u"} |-> {1, 2}] \/ s = [k \in {"u"} |-> {i \in 1..4 : i > n}])"#,
+            next: "s' = s",
+            test: r#"3 \in s["u"]"#,
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 12, 3)),
+        },
+        Model {
+            name: "Viewed",
+            defs: "View == <<n, r, s = s>>",
+            init: r"(s = {1, 2} \/ s = {i \in 1..4 : i > n})",
+            next: "s' = s",
+            test: r"3 \in s",
+            inv: "n > 0",
+            cfg: "VIEW View\n",
+            want: (0, (2, 6, 1)),
+        },
+        Model {
+            name: "Permuted",
+            defs: "Swaps == Permutations({a, b})",
+            init: r"(s = {{a}, {b}} \/ s = SUBSET {a, b})",
+            next: "s' = s",
+            test: r"{a} \in s",
+            inv: "n > 0",
+            cfg: "SYMMETRY Swaps\n",
+            want: (0, (8, 12, 2)),
+        },
+    ]);
+}
+
+/// A filter's name stands for the member tested, whose own members are known from where it came
+#[test]
+fn a_filters_name_keeps_what_is_known_of_the_member_tested() {
+    models(&[
+        Model {
+            name: "Joined",
+            defs: "",
+            init: "s = {1..n}",
+            next: "s' = {1..n'}",
+            test: r"s \in {d \in SUBSET SUBSET (1..2) : UNION d = 1..n}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "Nested",
+            defs: "",
+            init: "s = {{1}, 1..n}",
+            next: "s' = {{1}, 1..n'}",
+            test: r"s \in {d \in {e \in SUBSET SUBSET (1..3) : UNION e # {}} : Cardinality(UNION d) = n}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "Members",
+            defs: "",
+            init: "s = {{{1}}, {1..n}}",
+            next: "s' = {{{1}}, {1..n'}}",
+            test: r"s \subseteq {d \in SUBSET SUBSET (1..2) : UNION d \subseteq 1..n}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "Paired",
+            defs: "",
+            init: "s = {{1}, 1..n}",
+            next: "s' = {{1}, 1..n'}",
+            test: r"<<s, 1>> \in {d \in (SUBSET SUBSET (1..2)) \X {1} : UNION d[1] = 1..n}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+    ]);
+}
+
 /// A variable passed to an operator takes only the values the operator gives that parameter
 #[test]
 fn a_variable_passed_to_an_operator_is_assigned_only_what_its_parameter_is() {

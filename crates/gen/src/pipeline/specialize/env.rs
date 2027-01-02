@@ -74,6 +74,7 @@ impl Frame<'_> {
 }
 
 /// Where the values of a frame come from
+#[derive(Clone)]
 pub(crate) enum Source<'a> {
     /// The walk does not say
     Unknown,
@@ -81,6 +82,8 @@ pub(crate) enum Source<'a> {
     Startup,
     /// Each is a member of the scoped set expression, or a part of one
     MemberOf(Scoped<'a>),
+    /// It is the value of the scoped expression
+    ValueOf(Scoped<'a>),
     /// The value selected before this EXCEPT clause
     PartOf(ExceptUpdate<'a>, Env<'a>),
 }

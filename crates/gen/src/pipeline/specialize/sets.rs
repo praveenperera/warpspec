@@ -149,6 +149,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
             }
             Source::Startup => Origin::Settled,
             Source::MemberOf(scoped) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Source::ValueOf(scoped) => Origin::ValueOf(scoped.expr, scoped.env.clone()),
             Source::Unknown => Origin::Unknown,
         }
     }
@@ -175,9 +176,14 @@ pub(super) fn member_frames<'a>(binds: &'a [Bind], env: &Env<'a>) -> Env<'a> {
 /// A set as membership tests it, its parts evaluated
 pub(super) enum SetVal<'a> {
     Value(CoreVal),
-    /// A set TLC may hold lazily without a syntactic structure this pass decomposes: testing
-    /// any member against it declines or traps instead of guessing canonical membership
-    Opaque,
+    /// A set the syntax does not tell the form of: TLC tests a member against the members it
+    /// listed or against the parts it built the set from. [`Spec::either_form`] compiles the
+    /// tests both answer alike
+    Either {
+        set: CoreVal,
+        /// Whether TLC converts each empty function in the member tested to the empty record
+        empties_convert: bool,
+    },
     /// A set TLC may test in another order, or compute where this tests it by its parts
     Doubtful(Box<SetVal<'a>>),
     Listed(Vec<CoreVal>),
@@ -202,6 +208,8 @@ pub(super) enum SetVal<'a> {
         base: Box<SetVal<'a>>,
         pred: &'a Expr,
         env: Env<'a>,
+        /// Where the member its name stands for comes from
+        from: Source<'a>,
     },
     /// A fresh composite set whose inner module and assert errors wrap as core evaluation errors
     Sourced(Box<SetVal<'a>>),
@@ -209,6 +217,61 @@ pub(super) enum SetVal<'a> {
 
 /// The field sets of a record set in their names' rank order
 type SetVals<'a> = RankedFields<SetVal<'a>>;
+
+impl<'a> SetVal<'a> {
+    /// The set as it tests members known to be `tested`
+    fn testing(self, tested: &Tested<'a>) -> Self {
+        let whole = |s: Box<Self>| Box::new(s.testing(tested));
+        // what holds of every part of the member holds of the parts tested against a part
+        let part = Tested {
+            from: Source::Unknown,
+            ..*tested
+        };
+        let inner = |s: Box<Self>| Box::new(s.testing(&part));
+        match self {
+            Self::Filter {
+                base, pred, env, ..
+            } => Self::Filter {
+                base: whole(base),
+                pred,
+                env,
+                from: tested.from.clone(),
+            },
+            Self::Either { set, .. } => Self::Either {
+                set,
+                empties_convert: tested.empties_convert,
+            },
+            Self::Doubtful(s) => Self::Doubtful(whole(s)),
+            Self::Sourced(s) => Self::Sourced(whole(s)),
+            Self::Intersect(a, b) => Self::Intersect(whole(a), whole(b)),
+            Self::Difference(a, b) => Self::Difference(whole(a), whole(b)),
+            Self::Union(parts) => {
+                Self::Union(parts.into_iter().map(|p| p.testing(tested)).collect())
+            }
+            Self::Sequences(s) => Self::Sequences(inner(s)),
+            Self::Subset(s) => Self::Subset(inner(s)),
+            Self::FuncSet(d, r) => Self::FuncSet(inner(d), inner(r)),
+            Self::RecordSet(fields) => Self::RecordSet(fields.map(|s| s.testing(&part))),
+            Self::Product(parts) => {
+                Self::Product(parts.into_iter().map(|p| p.testing(&part)).collect())
+            }
+            Self::Value(_)
+            | Self::Listed(_)
+            | Self::Nat
+            | Self::Int
+            | Self::Strings
+            | Self::Interval(..) => self,
+        }
+    }
+}
+
+/// What the syntax tells of a member tested against a set
+struct Tested<'a> {
+    /// Where it comes from, which the name of a filter keeps
+    from: Source<'a>,
+    /// Whether TLC converts each empty function in it to the empty record
+    empties_convert: bool,
+}
 
 impl<'a> Spec<'a> {
     /// `v` as a domain TLC can enumerate, its error for one it cannot
@@ -642,6 +705,7 @@ impl<'a> Spec<'a> {
                     base: Box::new(base),
                     pred,
                     env,
+                    from: Source::Unknown,
                 })
             }
             SetForm::Sourced(inner) => Ok(SetVal::Sourced(Box::new(self.form_val(*inner, st)?))),
@@ -657,15 +721,21 @@ impl<'a> Spec<'a> {
                 frames: env,
                 class,
             } => {
-                let val = self.value(expr, &env, st)?;
                 if class.reduces() != Some(true) {
+                    // TLC may list no member here, and a stop is the answer to one that fails
+                    let val =
+                        self.order_free(false, Some(expr.id()), |s| s.value(expr, &env, st))?;
                     // a proven non-set cannot be a lazy TLC set, so let membership raise
                     // TLC's exact non-set evaluation error
                     if !matches!(sorts::of(&val), Sort::Set(_) | Sort::Dynamic | Sort::Bottom) {
                         return Ok(SetVal::Value(val));
                     }
-                    return Ok(SetVal::Opaque);
+                    return Ok(SetVal::Either {
+                        set: val,
+                        empties_convert: false,
+                    });
                 }
+                let val = self.value(expr, &env, st)?;
                 let known = self.computed_val(st, expr, &env, &val);
                 let set = SetVal::Value(val);
                 // a set TLC keeps tests a member by its parts, in an order its value loses

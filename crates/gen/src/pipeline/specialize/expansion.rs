@@ -200,6 +200,7 @@ fn specialize_search<'i, 's>(
     };
     s.fold_spent = 0;
     let live = s.live(search)?;
+    s.parts_shown()?;
     let init_reads = s.init_reads;
     let budget = s.budget;
     let unrolled = s.unrolled;

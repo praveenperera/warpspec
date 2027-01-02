@@ -167,6 +167,17 @@ impl<'v> FormScope<'v> {
         self.converted && Forms::new(input, self, None, Asked::Listable).settled(e, frames, DEPTH)
     }
 
+    /// Whether no function in the value of `e` is one over an interval, so that TLC converts each
+    /// empty one to the empty record
+    pub(crate) fn empties_convert<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::NonInterval).settled(e, frames, DEPTH)
+    }
+
     pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(
         self,
         input: &'a CompilerInput<'a>,

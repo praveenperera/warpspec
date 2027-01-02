@@ -273,6 +273,8 @@ pub(crate) enum Origin<'a, F> {
     Constant(ConstProps),
     /// It is a member of a set, or a part of one
     MemberOf(&'a Expr, F),
+    /// It is the value of an expression
+    ValueOf(&'a Expr, F),
     /// It is the value selected by an EXCEPT clause
     PartOf(ExceptUpdate<'a>, F),
     /// It is parameter `.1` of the definition with body `.0`

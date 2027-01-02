@@ -5,17 +5,18 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
-use super::super::env::{Bound, Env};
+use super::super::env::{Bound, Env, Scoped, Source};
+use super::super::kinds::one_empty;
 use super::super::value::mixed;
 use super::super::varying::varies;
 use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
     unsupported,
 };
-use super::SetVal;
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
+use super::{SetVal, Tested};
 use crate::pipeline::analysis::{FuncKind, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan,
@@ -38,7 +39,8 @@ impl<'a> Spec<'a> {
         let left_val = self.value(left, env, st)?;
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
-        let target = self.set_val(right, env, st)?;
+        let tested = self.told_of(left, env, st, Source::MemberOf);
+        let target = self.set_val(right, env, st)?.testing(&tested);
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let r = self.order_free(known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
@@ -48,6 +50,23 @@ impl<'a> Spec<'a> {
         });
         self.unlisted = outer;
         r
+    }
+
+    /// What the syntax tells of the value of `e`, or of its members, which come `from` it
+    fn told_of(
+        &self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        from: fn(Scoped<'a>) -> Source<'a>,
+    ) -> Tested<'a> {
+        Tested {
+            from: from(Scoped {
+                expr: e,
+                env: env.clone(),
+            }),
+            empties_convert: self.form_scope(st).empties_convert(self.input, e, env),
+        }
     }
 
     /// Whether `x`, a member of the set a `\cap` or `\` lists, is in the other operand `target`:
@@ -234,7 +253,8 @@ impl<'a> Spec<'a> {
             return Ok(found);
         }
         let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
-        let sv = self.form_val(form, st)?;
+        let tested = self.told_of(x, env, st, Source::ValueOf);
+        let sv = self.form_val(form, st)?.testing(&tested);
         let unlisted = self.may_be_unlisted(st, x, env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
         let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
@@ -271,7 +291,7 @@ impl<'a> Spec<'a> {
         } else {
             x
         };
-        if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Opaque) {
+        if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Either { .. }) {
             return self.member_inner(x, s, x_kind, st, id);
         }
         if matches!(x, CoreVal::Dynamic(_, Sort::Dynamic))
@@ -345,10 +365,14 @@ impl<'a> Spec<'a> {
                 }
                 self.contains(x, set.clone(), id)
             }
-            SetVal::Opaque => mixed(
-                id,
-                "membership in a set whose lazy TLC form the syntax does not tell".into(),
-            ),
+            SetVal::Either {
+                set,
+                empties_convert,
+            } => {
+                let converts = *empties_convert || one_empty(&sorts::of(&x), x_kind);
+                self.either_form(&x, converts, set, id)?;
+                self.order_free(false, id, |s| s.contains(x, set.clone(), id))
+            }
             SetVal::Doubtful(set) => {
                 let outer = std::mem::replace(&mut self.unlisted, true);
                 let r = self.order_free(false, id, |s| s.member(x, set, x_kind, st, id));
@@ -416,7 +440,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Strings
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
-                    | SetVal::Opaque
+                    | SetVal::Either { .. }
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
                     | SetVal::Sequences(_)
@@ -524,7 +548,7 @@ impl<'a> Spec<'a> {
                     // an interval equals the enumeration of its members
                     SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
                     SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
-                    SetVal::Opaque
+                    SetVal::Either { .. }
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
                     | SetVal::Nat
@@ -798,12 +822,17 @@ impl<'a> Spec<'a> {
                     id,
                 ),
             },
-            SetVal::Filter { base, pred, env } => {
+            SetVal::Filter {
+                base,
+                pred,
+                env,
+                from,
+            } => {
                 // SetPredValue.member catches failures in both the base test and the predicate
                 self.raising(self.raising.caught(), |s| {
                     let inside = s.member(x.clone(), base, x_kind, st, id)?;
                     s.short(true, inside, |s| {
-                        let benv = s.push_env(env, vec![Bound::value(x)]);
+                        let benv = s.push_env_from(env, vec![Bound::value(x)], from.clone());
                         s.truth(pred, &benv, st, "a set filter's predicate")
                     })
                 })

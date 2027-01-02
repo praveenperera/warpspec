@@ -360,6 +360,12 @@ pub(crate) struct Spec<'a> {
     models: Option<CanonValue>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// Whether a set TLC may hold by its parts or its members was tested as either
+    /// ([`Self::either_form`])
+    tested_either: bool,
+    /// Whether a set TLC keeps by its parts had no members here, so that no sort shows the kinds
+    /// those parts fail on
+    parts_lost: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -435,6 +441,8 @@ impl<'a> Spec<'a> {
             loops: 0,
             depth: 0,
             unlisted: false,
+            tested_either: false,
+            parts_lost: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,
