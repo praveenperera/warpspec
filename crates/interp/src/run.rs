@@ -760,7 +760,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// Whether the continued search needs checks or effects absent from the wire history
     pub fn continue_needs_interpreter(&self) -> bool {
         self.prog.continue_search.is_some()
-            && (!self.prog.prop_parts.is_empty() || self.needs_tlc_runtime())
+            && (!self.prog.prop_parts.is_empty() || self.transcript_needs_interpreter())
     }
 
     /// Whether the search touches anything of TLC's runtime, prints and registers included
@@ -963,6 +963,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 )))
             }
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
+                w.confirm_prints(&self.m);
                 let history = w
                     .graph(&self.m)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;

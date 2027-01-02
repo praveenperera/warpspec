@@ -8,7 +8,7 @@ use warpspec_abi::wire::ProposedPrints;
 use warpspec_sema::hir::JavaNative;
 
 use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
-use crate::check::PrintPhase;
+use crate::check::{PrintPhase, WitnessMismatch};
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine, Stage};
 use crate::execution::{Context, Counterexample, Final};
@@ -70,7 +70,18 @@ impl<'p> Machine<'p> {
 
     pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
         if self.effects() == Effects::Rehearsed {
-            return Ok(());
+            let mut proposed = self.output.proposed.borrow_mut();
+            let Some(proposed) = proposed.as_mut() else {
+                return Ok(());
+            };
+            let claimed = proposed.next();
+            if claimed.as_ref() != Some(&line) {
+                return Err(WitnessMismatch::Print {
+                    claimed,
+                    actual: line,
+                }
+                .into_fault());
+            }
         }
         // the host gives back the lines it lets print
         let mut allowed = Vec::with_capacity(1);
@@ -81,6 +92,14 @@ impl<'p> Machine<'p> {
             self.output.prints.record(values);
         }
         Ok(())
+    }
+
+    /// Makes the lines of `prints` as the run that confirms their claim comes to each
+    pub(crate) fn confirm_prints(&self, prints: ProposedPrints) {
+        let ProposedPrints { initial, search } = prints;
+        let mut lines = initial;
+        lines.extend(search.into_iter().flat_map(|search| search.lines));
+        *self.output.proposed.borrow_mut() = Some(lines.into_iter());
     }
 
     /// Prints what a compiled search printed, each line in the phase it belongs to, and leaves

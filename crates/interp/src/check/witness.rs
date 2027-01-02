@@ -62,6 +62,14 @@ pub(crate) enum WitnessMismatch {
         actual: u64,
     },
     SeenStateMissing,
+    /// A continued claim's next line, none where it has no more
+    Print {
+        claimed: Option<Vec<String>>,
+        actual: Vec<String>,
+    },
+    UnmadePrints {
+        count: usize,
+    },
     EmptyExpansionHistory,
     UnsupportedSearchExit,
     ClosingTotalsUnavailable,
@@ -411,6 +419,12 @@ impl fmt::Display for WitnessMismatch {
             }
             Self::DiscoveryMissingFromSeen => {
                 write!(f, "discovery state missing from supplied seen set")
+            }
+            Self::Print { claimed, actual } => {
+                write!(f, "the claim prints {claimed:?} where the run prints {actual:?}")
+            }
+            Self::UnmadePrints { count } => {
+                write!(f, "the claim prints {count} lines the run does not come to")
             }
             Self::UnfinishedPassTotals => write!(f, "pass claim totals are not finished"),
             Self::MissingInitialTotals => write!(f, "claim missing initial state totals"),

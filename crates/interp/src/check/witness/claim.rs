@@ -96,6 +96,11 @@ impl Lookups {
             )?;
             *s.m.seen_states.borrow_mut() = seen;
         }
+        if let Some(left) = s.m.output.proposed.take() {
+            return check(left.len() == 0, || WitnessMismatch::UnmadePrints {
+                count: left.len(),
+            });
+        }
         // only a search that failed in Init printed nothing after it
         let init = matches!(s.evidence.0.terminal()?, Terminal::Init(_));
         let prints = if init {
@@ -500,6 +505,16 @@ impl WireReplay {
     }
 
     /// Checks what the claim looked up against the search `s` that confirmed the rest of it
+    /// Has the run make a continued claim's lines as it confirms them, between what TLC prints
+    /// recovering each trace
+    pub(crate) fn confirm_prints(&self, m: &Machine<'_>) {
+        if self.continued.is_some()
+            && let Some(lookups) = self.pending.borrow_mut().as_mut()
+        {
+            m.confirm_prints(std::mem::take(&mut lookups.done.prints));
+        }
+    }
+
     pub(super) fn confirm_lookups(&self, s: &Search<'_, '_, Claimed>) -> R<()> {
         let lookups = self
             .pending

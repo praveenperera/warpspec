@@ -155,7 +155,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // the ALIAS prints with a continued violation's trace, before the rest of the
                 // claim is checked. A claim that fails later drops the report with the prints
                 let _run = self.m.run_effects();
-                recover()
+                let before = self.m.registers.values.borrow().clone();
+                let recovered = recover()?;
+                // the compiled search went on from the registers it left, not from these
+                if *self.m.registers.values.borrow() != before {
+                    return Err(recovery("a register the continued search reads later"));
+                }
+                Ok(recovered)
             }
         }
     }

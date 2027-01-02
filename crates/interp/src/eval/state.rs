@@ -97,6 +97,9 @@ pub(crate) struct Output {
     /// Whether the check wrote a file or started a process, which an evaluation after it
     /// would read past
     pub(crate) changed_world: Cell<bool>,
+    /// The lines a continued claim proposes, each made as the run that confirms the claim comes
+    /// to it, so that what TLC prints recovering a trace stands between them
+    pub(crate) proposed: RefCell<Option<std::vec::IntoIter<Vec<String>>>>,
     /// State writes wait until the checker knows whether TLC would reconstruct a trace
     pub(crate) pending_writes: RefCell<BudgetedVec<PendingWrite>>,
 }

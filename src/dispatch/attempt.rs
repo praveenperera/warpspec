@@ -105,7 +105,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if self.ready.continue_needs_interpreter() {
             return self.decline(Fallback::new(
                 FallbackKind::Routed(Route::Continue),
-                "continued checks with properties or runtime effects require the interpreter"
+                "continued checks with properties, host reads or random draws require the interpreter"
                     .into(),
             ));
         }

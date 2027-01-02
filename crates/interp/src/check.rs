@@ -55,7 +55,7 @@ pub(crate) use witness::claim::{
     BoundEvidence, ClaimedRow, Lookups, MatchedClaim, SearchedEffects, SeenInput, WireReplay,
 };
 pub(crate) use witness::cursor::Cursor;
-pub(crate) use witness::mismatch;
+pub(crate) use witness::{WitnessMismatch, mismatch};
 pub(crate) use witness::words::{StateWords, replay_matches};
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
