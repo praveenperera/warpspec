@@ -190,10 +190,6 @@ pub struct Run {
     /// the finite trace violates that property
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub one_of: Vec<String>,
-    /// warpspec's cached model directory when this run created it, for the session to remove
-    /// ([`Warpspec::check`] clears it for one that was there before)
-    #[serde(skip)]
-    pub model_dir: Option<PathBuf>,
     pub cache: super::diff::CacheState,
     pub generated: Option<u64>,
     pub states: Vec<String>,
@@ -221,7 +217,6 @@ impl Run {
             parallel_batches: None,
             fallback: false,
             one_of: Vec::new(),
-            model_dir: None,
             cache: super::diff::CacheState::Unreported,
             generated: None,
             states: Vec::new(),
@@ -267,7 +262,7 @@ pub enum TlcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBackend {
-    /// The compiled rustc runner
+    /// A runner rustc built, which only `crates/reference` runs
     Rustc,
     /// Cranelift in-process, driving the host's search through the model ABI
     Jit,
@@ -308,7 +303,7 @@ pub enum WsMode {
     Walk(Walk),
     /// `--dfid N`
     Dfid(u32),
-    /// The breadth-first search on one thread under a zero-rustc backend
+    /// The breadth-first search on one thread under a named backend
     Backend(CpuBackend),
 }
 
@@ -896,75 +891,24 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
 /// Where a [`WsMode::Spill`] run spills, under the case's directory
 const SPILL_DIR: &str = "ws-spill";
 
-/// warpspec, with the generator built beside it
+/// warpspec, and the reference that checks each model on rustc
 #[derive(Clone, Debug)]
 pub struct Warpspec {
     pub bin: WarpspecBin,
-    /// One cache for the campaign: every mode of a spec reuses the runner built for it
+    /// `warpspec-reference`, which keeps its runners in a store of its own
+    pub reference: PathBuf,
+    /// One cache for the campaign: every mode of a spec reuses the code compiled for it
     pub cache_dir: PathBuf,
     pub timeout: Duration,
-    /// The models the campaign's runs created in that cache
-    pub created: Arc<CreatedModels>,
-}
-
-/// Model directories a campaign created in a warpspec cache and no longer needs. Two cases that
-/// compile to the same code share a runner, so one is removed only under the lock warpspec holds
-/// shared while it builds or runs one: another case may be about to start it
-#[derive(Debug)]
-pub struct CreatedModels {
-    /// The cache's layout directory, which holds the lock and the models
-    layout: PathBuf,
-    done: Mutex<Vec<PathBuf>>,
-}
-
-impl CreatedModels {
-    pub fn new(cache_dir: &Path) -> Self {
-        Self {
-            layout: cache_dir.join("v1"),
-            done: Mutex::default(),
-        }
-    }
-
-    /// Removes `dirs` and every model still waiting, or leaves them all for a later call while a
-    /// check is using the cache
-    pub fn release(&self, dirs: impl IntoIterator<Item = PathBuf>) {
-        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        done.extend(dirs);
-        if !done.is_empty()
-            && let Ok(lock) = self.lock_file()
-            && lock.try_lock().is_ok()
-        {
-            Self::remove(&mut done);
-        }
-    }
-
-    fn lock_file(&self) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.layout.join("cache.lock"))
-    }
-
-    fn remove(done: &mut Vec<PathBuf>) {
-        for dir in done.drain(..) {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-impl Drop for CreatedModels {
-    fn drop(&mut self) {
-        // the campaign's own checks are over; what another user of the cache still holds up is
-        // left to warpspec, which keeps the cache under its limit
-        self.release([]);
-    }
 }
 
 impl Warpspec {
     pub fn command(&self, dir: &Path, module: &str, mode: WsMode) -> Command {
-        let mut cmd = Command::new(self.bin.path());
+        let program = match mode.backend() {
+            CpuBackend::Rustc => self.reference.as_path(),
+            CpuBackend::Jit | CpuBackend::Interp | CpuBackend::Auto => self.bin.path(),
+        };
+        let mut cmd = Command::new(program);
         cmd.current_dir(dir)
             .env("WARPSPEC_NO_GPU", "1")
             .env_remove("WARPSPEC_TEST_CACHE_DIR")
@@ -1042,10 +986,6 @@ impl Warpspec {
             std::fs::create_dir_all(dir.join(SPILL_DIR))?;
         }
         let mut cmd = self.command(dir, module, mode);
-        // a model directory is this run's only if it was not there before: the cache may
-        // hold the caller's models, or one another backend built
-        let models = self.cache_dir.join("v1/models");
-        let before = model_dirs(&models)?;
         Ok(match util::capture(&mut cmd, Some(self.timeout))? {
             Waited::TimedOut => Run::new(
                 Outcome::Unanswered(Unanswered::Timeout),
@@ -1068,12 +1008,6 @@ impl Warpspec {
                 let mut run = tlc.check_report(dir, module, &raw, parsed);
                 if run.outcome == Outcome::Fault && run.detail.is_empty() {
                     run.detail = one_line(&util::tail_lines(&c.stderr, 5));
-                }
-                if !run.model_dir.as_ref().is_some_and(|d| {
-                    d.parent() == Some(&models)
-                        && d.file_name().is_some_and(|n| !before.contains(n))
-                }) {
-                    run.model_dir = None;
                 }
                 run
             }
@@ -1107,15 +1041,6 @@ fn stop_outcome(error: &ReportError, exit: i32) -> Outcome {
         Stopped::Unsupported => Outcome::Unanswered(Unanswered::Backend),
         Stopped::Capacity | Stopped::Unsettled => Outcome::Unanswered(Unanswered::Refused),
         Stopped::Fault => Outcome::Fault,
-    }
-}
-
-/// The model directories in a cache's `v1/models/`, by name
-fn model_dirs(models: &Path) -> Result<std::collections::HashSet<std::ffi::OsString>> {
-    match std::fs::read_dir(models) {
-        Ok(entries) => entries.map(|entry| Ok(entry?.file_name())).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -1281,7 +1206,6 @@ fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Ru
             Some(false) => CacheState::Built,
             None => CacheState::Unreported,
         };
-        run.model_dir = cache.dir;
     }
     run
 }
@@ -1641,21 +1565,27 @@ mod tests {
         }
     }
 
-    /// A warpspec that reports `<cache>/v1/models/k` as its model, creating it as a run would
+    /// A warpspec and a reference that pass, each naming its own engine and its first use
     fn fake_warpspec(dir: &Path) -> Warpspec {
         use std::os::unix::fs::PermissionsExt;
-        let bin = dir.join("warpspec");
-        let cache = dir.join("cache");
-        let script = format!(
-            "#!/bin/sh\nmkdir -p '{m}'\nprintf '%s' '{{\"result\":\"ok\",\"exit_code\":0,\"stats\":{{\"distinct\":1,\"generated\":1,\"depth\":1}},\"cpu_backend\":\"rustc\",\"threads\":1,\"backend\":\"cpu\",\"mode\":\"exhaustive\",\"cache\":{{\"dir\":\"{m}\",\"hit\":false}}}}'\n",
-            m = cache.join("v1/models/k").display()
-        );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = |name: &str, engine: &str| {
+            let bin = dir.join(name);
+            let script = format!(
+                r#"#!/bin/sh
+hit=false
+[ -e "$0.ran" ] && hit=true
+: > "$0.ran"
+printf '{{"result":"ok","exit_code":0,"stats":{{"distinct":1,"generated":1,"depth":1}},"cpu_backend":"{engine}","threads":1,"backend":"cpu","mode":"exhaustive","cache":{{"dir":"k","hit":%s}}}}\n' $hit
+"#
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
         Warpspec {
-            bin: WarpspecBin::resolve(&bin).unwrap(),
-            created: Arc::new(CreatedModels::new(&cache)),
-            cache_dir: cache,
+            bin: WarpspecBin::resolve(&program("warpspec", "jit")).unwrap(),
+            reference: program("warpspec-reference", "rustc"),
+            cache_dir: dir.join("cache"),
             timeout: Duration::from_secs(10),
         }
     }
@@ -1805,33 +1735,6 @@ mod tests {
     }
 
     #[test]
-    fn a_created_model_stays_while_another_check_holds_the_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = |k: &str| {
-            let model = dir.path().join("v1/models").join(k);
-            std::fs::create_dir_all(&model).unwrap();
-            model
-        };
-        let (a, b, c, kept) = (model("a"), model("b"), model("c"), model("kept"));
-        let created = CreatedModels::new(dir.path());
-        // warpspec holds the lock shared from finding a runner until the runner ends
-        let running = created.lock_file().unwrap();
-        running.lock_shared().unwrap();
-        created.release([a.clone()]);
-        assert!(a.is_dir(), "a check may be starting this runner");
-        running.unlock().unwrap();
-        created.release([b.clone()]);
-        assert!(!a.exists() && !b.exists());
-        running.lock_shared().unwrap();
-        created.release([c.clone()]);
-        assert!(c.is_dir());
-        running.unlock().unwrap();
-        drop(created);
-        assert!(!c.exists(), "the campaign removes what it put off");
-        assert!(kept.is_dir(), "the campaign did not create this one");
-    }
-
-    #[test]
     fn only_the_default_integer_check_omits_tlc_integers() {
         let dir = tempfile::tempdir().unwrap();
         let ws = fake_warpspec(dir.path());
@@ -1860,11 +1763,13 @@ mod tests {
         }
     }
 
+    /// Every mode on rustc runs the reference and every other one warpspec, and a run says
+    /// whether its model was built or reused
     #[test]
-    fn a_run_owns_only_a_model_it_created() {
+    fn each_backend_runs_its_own_program() {
+        use super::super::diff::CacheState;
         let dir = tempfile::tempdir().unwrap();
         let ws = fake_warpspec(dir.path());
-        let model = ws.cache_dir.join("v1/models/k");
         let tlc = Tlc {
             java: "java".into(),
             jar: dir.path().join("tla2tools.jar"),
@@ -1872,16 +1777,17 @@ mod tests {
             timeout: ws.timeout,
             cache: crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly),
         };
-        let created = ws.check(dir.path(), "M", WsMode::Bfs, &tlc).unwrap();
-        assert_eq!(created.outcome, Outcome::Pass, "{created:?}");
-        assert_eq!(created.model_dir.as_deref(), Some(model.as_path()));
-        // the same model again, as another backend or the caller's cache would hold it: the
-        // report still says the runner was not cached, and the directory is not this run's
-        let again = ws.check(dir.path(), "M", WsMode::Bfs, &tlc).unwrap();
-        assert_eq!(again.outcome, Outcome::Pass);
-        assert_eq!(again.model_dir, None);
-        use super::super::diff::CacheState;
-        assert_eq!(again.cache, CacheState::Built);
+        for (mode, backend) in [
+            (WsMode::Bfs, "rustc"),
+            (WsMode::Backend(CpuBackend::Jit), "jit"),
+        ] {
+            for cache in [CacheState::Built, CacheState::Reused] {
+                let run = ws.check(dir.path(), "M", mode, &tlc).unwrap();
+                assert_eq!(run.outcome, Outcome::Pass, "{run:?}");
+                assert_eq!(run.backend.as_deref(), Some(backend));
+                assert_eq!(run.cache, cache);
+            }
+        }
         let hit = r#"{"result":"ok","exit_code":0,"cpu_backend":"rustc","cache":{"hit":true,"inputs_hit":false}}"#;
         assert_eq!(
             parse_warpspec(hit, Some(0), CpuBackend::Rustc).cache,
@@ -2422,7 +2328,6 @@ mod tests {
                 depth: Some(3)
             })
         );
-        assert_eq!(run.model_dir, Some(PathBuf::from("/c/models/k")));
         assert_eq!(run.backend.as_deref(), Some("rustc"));
         // a report the exit status contradicts is warpspec's fault
         assert_eq!(parse_warpspec(pass, Some(1), rustc).outcome, Outcome::Fault);

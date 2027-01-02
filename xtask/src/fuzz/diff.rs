@@ -5,7 +5,7 @@
 //!
 //! | Check | Reference | warpspec | Compared |
 //! |---|---|---|---|
-//! | `bfs` | TLC, one worker | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass the distinct and generated states and the depth; on a violation the state sequence and the invariant |
+//! | `bfs` | TLC, one worker | `--cpu --threads 1` on the rustc reference | verdict; on a pass the distinct and generated states and the depth; on a violation the state sequence and the invariant |
 //! | `threads`, `threads-jit`, `threads-interp` | TLC | rustc, JIT or interpreter configured for four workers | verdict, counts, state sequence, invariant |
 //! | `compact` | TLC | `--compact 2^14` | verdict, counts, state sequence, invariant |
 //! | `spill` | TLC | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, state sequence, invariant |
@@ -20,7 +20,7 @@
 //! one of the adversarial families in [`super::templates`], which minimize as text.
 //!
 //! A report naming a different backend from the one requested is a fault. A run with no answer (an encoding stop, a
-//! refusal, a timeout, a model the zero-rustc backend cannot lower) leaves
+//! refusal, a timeout, a model the compiler cannot lower) leaves
 //! its check uncompared. A warpspec fault is always a mismatch,
 //! and so is a stop on an initial value outside the encoding warpspec inferred where TLC gave
 //! a verdict: Init produced that value, so the inference is wrong.
@@ -50,7 +50,7 @@ use serde_json::json;
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
 use super::oracle::{
-    CpuBackend, CreatedModels, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered,
+    CpuBackend, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered,
     Walk, Warpspec, WsMode,
 };
 use super::spec::{self, MODULE, Spec};
@@ -543,15 +543,6 @@ impl<'a> Session<'a> {
     }
 }
 
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        // a run reports its model directory only when it created it, so a model the
-        // --cache-dir held before the session stays
-        let created = self.ws.values().filter_map(|r| r.model_dir.clone());
-        self.oracles.warpspec.created.release(created);
-    }
-}
-
 /// What a check compares
 struct Rules {
     pass_depth: bool,
@@ -1017,8 +1008,8 @@ pub struct DiffArgs {
     /// Where summary.json, specs.tsv and the reproducers go
     #[arg(long)]
     pub out: PathBuf,
-    /// The warpspec binary (default:
-    /// ~/.cache/tla-gpu/target-fuzz/release/warpspec)
+    /// The warpspec binary (default: ~/.cache/tla-gpu/target-fuzz/release/warpspec). Checks on
+    /// rustc run the warpspec-reference beside it
     #[arg(long, env = "WARPSPEC_BIN")]
     pub warpspec: Option<PathBuf>,
     /// The pinned tla2tools jar (defaults to tools/tla2tools.jar in this or the main checkout).
@@ -1174,10 +1165,11 @@ pub fn oracles(
     let bin = WarpspecBin::resolve(&bin)?;
     if !bin.path().is_file() {
         bail!(
-            "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec` or pass --warpspec",
+            "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p warpspec-reference` or pass --warpspec",
             bin.path().display()
         );
     }
+    let reference = crate::verify::trace_validate::reference_bin(bin.path())?;
     let root = util::absolute(root)?;
     let (jar, community) = super::setup::differential_jars(&root, tla2tools)?;
     fs::create_dir_all(&cache_dir)?;
@@ -1197,7 +1189,7 @@ pub fn oracles(
         },
         warpspec: Warpspec {
             bin,
-            created: Arc::new(CreatedModels::new(&cache_dir)),
+            reference,
             cache_dir,
             timeout,
         },
@@ -3656,12 +3648,10 @@ mod tests {
         let built = Run {
             backend: Some("rustc".into()),
             cache: CacheState::Built,
-            model_dir: Some(PathBuf::from("/c/models/k")),
             ..run(Outcome::Pass, Some((1, 1, 1)), None)
         };
         let reused = Run {
             cache: CacheState::Reused,
-            model_dir: None,
             ..built.clone()
         };
         let stopped = run(Outcome::Unanswered(Unanswered::Timeout), None, None);

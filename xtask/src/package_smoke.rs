@@ -1,14 +1,13 @@
 //! `cargo xtask package-smoke`: builds `warpspec` from the published crates' `.crate` files
-//! alone, as `cargo install warpspec` does, and checks a spec with it on the rustc runner.
+//! alone, as `cargo install warpspec` does, and checks a spec with it on the JIT.
 //!
 //! Each crate is packaged as `cargo publish` would upload it, unpacked outside the checkout,
 //! and the CLI is installed from its unpacked tarball with crates.io's copy of every warpspec
 //! crate patched to its unpacked tarball. A packaged lock file names its sibling warpspec crates
 //! from crates.io once they are published, which a lock written before they are cannot, so the
-//! unpacked locks name them as crates.io would, with each `.crate` file's checksum; the CLI's
-//! build script must turn host's back into path dependencies for the runner build's `--locked`.
-//! The installed binary then reports its runtime through `doctor` and checks a spec with
-//! `--cpu-backend rustc`, which builds a runner from the embedded tree, against TLC's counts
+//! unpacked locks name them as crates.io would, with each `.crate` file's checksum. The
+//! installed binary then reports a working JIT through `doctor` and checks a spec with
+//! `--cpu-backend jit` against TLC's counts
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,9 +64,8 @@ pub fn run(root: &Path, work: Option<PathBuf>, keep: bool) -> Result<()> {
     let installed = started.elapsed();
 
     let cache = work.join("cache");
-    let hash = doctor(&bin, &cache)?;
+    doctor(&bin, &cache)?;
     check(root, &bin, &cache, &work.join("specs"))?;
-    runtime_tree(&cache, &hash)?;
     println!(
         "package-smoke passed: packaged in {:.0?}, installed in {:.0?}, checked in {:.0?}",
         packaged,
@@ -218,28 +216,20 @@ fn json(cmd: &mut Command) -> Result<(Option<i32>, Value)> {
     Ok((output.status.code(), value))
 }
 
-/// The doctor finds the runtime sources embedded and ready for standalone runner builds; returns
-/// the hash that names them
-fn doctor(bin: &Path, cache: &Path) -> Result<String> {
+/// The doctor finds the JIT working on the installed binary's host
+fn doctor(bin: &Path, cache: &Path) -> Result<()> {
     let (_, v) = json(
         Command::new(bin)
             .args(["doctor", "--json", "--cache-dir"])
             .arg(cache),
     )?;
-    println!("doctor: runtime {}", v["runtime"]);
+    println!("doctor: jit {}", v["jit"]);
     ensure!(v["ok"] == true, "doctor reported not ok: {v}");
-    ensure!(
-        v["runtime"]["available"] == true,
-        "runtime not embedded: {v}"
-    );
-    v["runtime"]["hash"]
-        .as_str()
-        .filter(|hash| !hash.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| eyre!("runtime hash missing: {v}"))
+    ensure!(v["jit"]["available"] == true, "the JIT is unavailable: {v}");
+    Ok(())
 }
 
-/// The installed binary checks the spec on the rustc runner, outside the checkout, with TLC's
+/// The installed binary checks the spec on the JIT, outside the checkout, with TLC's
 /// verdict and counts
 fn check(root: &Path, bin: &Path, cache: &Path, specs: &Path) -> Result<()> {
     std::fs::create_dir_all(specs)?;
@@ -257,7 +247,7 @@ fn check(root: &Path, bin: &Path, cache: &Path, specs: &Path) -> Result<()> {
     let (code, v) = json(
         Command::new(bin)
             .args(["check", &format!("{name}.tla"), &format!("{name}.cfg")])
-            .args(["--cpu", "--cpu-backend", "rustc", "--json"])
+            .args(["--cpu", "--cpu-backend", "jit", "--json"])
             .args(SPEC_ARGS)
             .arg("--cache-dir")
             .arg(cache)
@@ -269,118 +259,17 @@ fn check(root: &Path, bin: &Path, cache: &Path, specs: &Path) -> Result<()> {
         v["stats"]["depth"].as_u64(),
     );
     println!(
-        "check {name} --cpu-backend rustc: {} {counts:?} in {:.0?}",
+        "check {name} --cpu-backend jit: {} {counts:?} in {:.0?}",
         v["result"],
         started.elapsed()
     );
     ensure!(code == Some(0), "exit code {code:?}: {v}");
     ensure!(v["result"] == "ok", "result: {v}");
-    ensure!(v["cpu_backend"] == "rustc", "backend: {v}");
+    ensure!(v["cpu_backend"] == "jit", "backend: {v}");
     let want = TLC_COUNTS;
     ensure!(
         counts == (Some(want.0), Some(want.1), Some(want.2)),
         "counts {counts:?}, TLC's are {want:?}: {v}"
-    );
-    Ok(())
-}
-
-/// The one entry of `dir`, which must be named `name`
-fn only_entry(dir: &Path, name: &str) -> Result<PathBuf> {
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .wrap_err_with(|| format!("reading {}", dir.display()))?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<_>>()?;
-    match entries.as_slice() {
-        [entry] if entry.file_name().is_some_and(|n| n == name) => Ok(entry.clone()),
-        _ => bail!(
-            "expected only {name} in {}, found {entries:?}",
-            dir.display()
-        ),
-    }
-}
-
-/// The runtime tree the check built its runner from, named by the `hash` the doctor reports,
-/// holds the published crates' sources
-fn runtime_tree(cache: &Path, hash: &str) -> Result<()> {
-    // each runtime's runners build in a target directory of their own, which holds the tree
-    let work = only_entry(&cache.join("v1/targets"), hash)?;
-    let tree = only_entry(&work.join("runtime"), hash)?;
-    for file in [
-        "abi/Cargo.toml",
-        "abi/src/lib.rs",
-        "host/Cargo.toml",
-        "host/Cargo.lock",
-        "host/build.rs",
-        "intern/Cargo.toml",
-        "store/Cargo.toml",
-        "store/src/cset.rs",
-        "tableau/src/product.rs",
-        "trace/Cargo.toml",
-        "trace/build.rs",
-        "value/Cargo.toml",
-        "value/build.rs",
-        "value/src/canon.rs",
-    ] {
-        ensure!(tree.join(file).is_file(), "{} lacks {file}", tree.display());
-    }
-    // runners build on the value core alone, never on the TLC object model
-    ensure!(
-        !tree.join("tlc-value").exists(),
-        "{} holds tlc-value",
-        tree.display()
-    );
-    let manifest: toml::Table =
-        toml::from_str(&std::fs::read_to_string(tree.join("host/Cargo.toml"))?)?;
-    for (dep, path) in [
-        ("warpspec-abi", "../abi"),
-        ("warpspec-intern", "../intern"),
-        ("warpspec-store", "../store"),
-        ("warpspec-tableau", "../tableau"),
-        ("warpspec-trace", "../trace"),
-    ] {
-        let found = manifest
-            .get("dependencies")
-            .and_then(|d| d.get(dep))
-            .and_then(|d| d.get("path"))
-            .and_then(toml::Value::as_str);
-        ensure!(
-            found == Some(path),
-            "host/Cargo.toml names {dep} at {found:?}, not by its path {path}"
-        );
-    }
-    let intern: toml::Table =
-        toml::from_str(&std::fs::read_to_string(tree.join("intern/Cargo.toml"))?)?;
-    let found = intern
-        .get("dependencies")
-        .and_then(|d| d.get("warpspec-value"))
-        .and_then(|d| d.get("path"))
-        .and_then(toml::Value::as_str);
-    ensure!(
-        found == Some("../value"),
-        "intern/Cargo.toml names warpspec-value at {found:?}, not by its path ../value"
-    );
-    let lock: toml::Table =
-        toml::from_str(&std::fs::read_to_string(tree.join("host/Cargo.lock"))?)?;
-    let sourced: Vec<&str> = lock
-        .get("package")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|p| {
-            p.get("name")
-                .and_then(toml::Value::as_str)
-                .is_some_and(|n| n.starts_with("warpspec-"))
-                && p.get("source").is_some()
-        })
-        .filter_map(|p| p.get("name").and_then(toml::Value::as_str))
-        .collect();
-    ensure!(
-        sourced.is_empty(),
-        "host/Cargo.lock still names {sourced:?} from a registry"
-    );
-    println!(
-        "runtime tree {} holds the published sources",
-        tree.display()
     );
     Ok(())
 }

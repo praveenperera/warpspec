@@ -113,7 +113,7 @@ pub enum Cmd {
         verbose: bool,
     },
     /// Package every published crate, install warpspec from the tarballs alone outside the
-    /// checkout, and check a spec with it on the rustc runner
+    /// checkout, and check a spec with it on the JIT
     PackageSmoke {
         /// Work here instead of a fresh temporary directory, which must be outside the checkout
         #[arg(long)]
