@@ -1072,3 +1072,109 @@ fn asking_whether_a_set_is_finite_sorts_nothing() {
         ],
     );
 }
+
+/// TLC keeps a function over no set as it was written and converts it only to compare it, apply
+/// it past its domain test or hand it to a sequence operator, which is when it lists the domain
+#[test]
+fn a_function_over_no_set_fails_where_tlc_converts_it() {
+    check_formulas(
+        &[
+            ("AgainstModelValue", r"V # [k \in V |-> 0]"),
+            ("DomainOnly", r"DOMAIN [k \in V |-> 0] # {}"),
+            ("AskedFirst", r"[k \in {1} \cup V |-> 2][1] = 2"),
+            ("HeldItem", r"<<[k \in V |-> 0], 1>>[2] = 1"),
+            (
+                "ChosenBranch",
+                r"[k \in IF x = 7 THEN V ELSE {1} |-> 0] = <<0>>",
+            ),
+        ],
+        &[
+            ("AgainstTuple", r"[k \in V |-> 0] # <<0>>"),
+            ("TupleAgainst", r"<<0>> # [k \in V |-> 0]"),
+            ("AgainstItself", r"[k \in V |-> 0] = [k \in V |-> 0]"),
+            ("Applied", r"[k \in V |-> 0][1] = 0"),
+            (
+                "AppliedChoice",
+                r"(IF x < 9 THEN [k \in V |-> 0] ELSE <<>>)[1] = 0",
+            ),
+            ("Updated", r"[[k \in V |-> 0] EXCEPT ![1] = 2][1] = 2"),
+            ("SequenceOf", r"Len([k \in V |-> 0]) = 0"),
+            ("InSequences", r"[k \in V |-> 0] \in Seq({0})"),
+            ("InLiteral", r"<<0>> \in {[k \in V |-> 0]}"),
+            ("InSortedSet", r"[k \in V |-> 0] \in S"),
+            (
+                "Entries",
+                r"[j \in S |-> [k \in V |-> 0]] = [j \in S |-> [k \in V |-> 0]]",
+            ),
+            ("Field", r"[a |-> [k \in V |-> 0]].a # <<0>>"),
+            ("Item", r"<<[k \in V |-> 0], 1>>[1] = <<1>>"),
+            ("Member", r"\A f \in {[k \in V |-> 0]} : f # <<0>>"),
+        ],
+    );
+}
+
+/// A set a state variable, one of its parts or a bound name holds is a set TLC has listed, so a
+/// function over it is built as one over a literal is
+#[test]
+fn a_function_over_a_set_the_state_holds_is_built() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let name = "HeldDomains";
+    let first = [serde_json::json!({
+        "x": "0",
+        "d": "{}",
+        "f": "<<{}, {}>>",
+        "r": "[a |-> {}, b |-> 1]",
+        "q": "<<{}, {1}>>",
+    })];
+    for (test, holds) in [
+        (r"[k \in d |-> 0] # [k \in d |-> 1] \/ d = {}", true),
+        (r"([k \in d |-> 0] = <<0>>) = (d = {1})", true),
+        (r"([k \in f[1] |-> 0] = <<0>>) = (f[2] = {1})", true),
+        (r"([k \in r.a |-> 0] = <<0>>) = (r.a = {1})", true),
+        (r"([k \in Head(q) |-> 0] = <<0>>) = (q[1] = {1})", true),
+        (r"([k \in d' |-> 0] = <<0>>) = (d' = {1})", true),
+        (
+            r"\A s \in {d, {1}} : ([k \in s |-> 0] = <<0>>) = (s = {1})",
+            true,
+        ),
+        (
+            r"LET s == CHOOSE s \in {d} : TRUE IN ([k \in s |-> 0] = <<0>>) = (s = {1})",
+            true,
+        ),
+        (
+            r"LET P(s) == [k \in s |-> 0] = <<0>> IN P(d) = (d = {1})",
+            true,
+        ),
+        (r"[k \in d |-> 0] # [k \in V |-> 0]", false),
+        (r"[k \in V \cup d |-> 0] # <<0>>", false),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, Sequences
+CONSTANTS V
+VARIABLES d, f, r, q, x
+Init == /\ x = 0
+        /\ d \in {{{{1}}, {{1, 2}}, {{}}}}
+        /\ f = [i \in {{1, 2}} |-> d]
+        /\ r = [a |-> d, b |-> 1]
+        /\ q = <<d, {{1}}>>
+Next == /\ x < 1
+        /\ x' = x + 1
+        /\ d' \in {{{{1}}, {{1, 2}}}}
+        /\ UNCHANGED <<f, r, q>>
+        /\ {test}
+====
+"
+        );
+        let cfg = "CONSTANTS V = V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let want = match holds {
+                true => Answer::passed((9, 9, 2)),
+                false => Answer::error(75, "next_evaluation", (3, 3, 1), &first),
+            };
+            assert_answer(&format!("{backend}: {test}"), code, &v, &want);
+        }
+    }
+}

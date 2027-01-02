@@ -261,8 +261,16 @@ impl<'a> Spec<'a> {
                     id,
                 );
             }
+            if x_is_set && self.constructor(b, env).is_some() && self.quiet(b, st) {
+                self.value_by(b, env, st, Demand::Evaluated)?;
+                return self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check equality of a set and a function".into(),
+                    id,
+                );
+            }
             // a model value is unequal to anything, whatever listing it would raise
-            let b_demand = match x_is_set || !may_be_model(&sorts::of(&x)) {
+            let b_demand = match x_is_set || !may_be_model(&x) {
                 true => eq_demand,
                 false => Demand::Value,
             };
@@ -324,6 +332,16 @@ impl<'a> Spec<'a> {
         let (Some(f), Some(g)) = (self.constructor(a, env), self.constructor(b, env)) else {
             return Ok(());
         };
+        for (x, c) in [(a, &f), (b, &g)] {
+            if self.held_unbuilt(c.binds, &c.env, st)?
+                && self.or_declined(|s| s.value(x, env, st))?.is_none()
+            {
+                for operand in [a, b] {
+                    self.value_by(operand, env, st, Demand::Evaluated)?;
+                }
+                self.value_by(x, env, st, Demand::Normalized)?;
+            }
+        }
         let ([over], [also]) = (f.binds, g.binds) else {
             return Ok(());
         };
@@ -500,6 +518,7 @@ impl<'a> Spec<'a> {
                 arms.iter().any(|(p, x)| rec(p) || rec(x)) || other.as_deref().is_some_and(rec)
             }
             ExprKind::SetFilter(b, p) | ExprKind::Choose(b, p) => rec(&b.set) || rec(p),
+            ExprKind::Let(group, body) => group.defs.iter().any(|d| rec(&d.body)) || rec(body),
             ExprKind::SetMap(body, binds)
             | ExprKind::Quant(_, binds, body)
             | ExprKind::FuncCons(binds, body) => binds.iter().any(|b| rec(&b.set)) || rec(body),
@@ -540,7 +559,6 @@ impl<'a> Spec<'a> {
             | ExprKind::CallLocal(..)
             | ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
-            | ExprKind::Let(..)
             | ExprKind::Except(..)
             | ExprKind::App(..)
             | ExprKind::Unchanged(_)
@@ -1063,8 +1081,12 @@ fn may_skip_listing_eq(a: SetClass, b: SetClass) -> bool {
 }
 
 /// Whether a value of sort `s` may be a model value
-pub(in crate::pipeline::specialize) fn may_be_model(s: &Sort) -> bool {
-    match s {
+pub(in crate::pipeline::specialize) fn may_be_model(v: &CoreVal) -> bool {
+    let sort = match v {
+        CoreVal::Static(c) => return matches!(c.node(), Node::Model(_)),
+        CoreVal::Dynamic(_, sort) => sort,
+    };
+    match sort {
         Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom => true,
         Sort::Bool
         | Sort::Int

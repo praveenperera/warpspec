@@ -184,6 +184,20 @@ impl<'a> Spec<'a> {
             let ends = self.or_declined(|s| Ok([s.value(lo, env, st)?, s.value(hi, env, st)?]))?;
             return Ok(ends.and_then(|[lo, hi]| Some(static_int(&lo)? > static_int(&hi)?)));
         }
+        if let SetForm::BigUnion { sets, frames, .. } = factor {
+            let mut empty = true;
+            for set in *sets {
+                let Some(CoreVal::Static(v)) = self.or_declined(|s| s.value(set, frames, st))?
+                else {
+                    return Ok(None);
+                };
+                let Some(xs) = members(&v) else {
+                    return Ok(None);
+                };
+                empty &= xs.is_empty();
+            }
+            return Ok(Some(empty));
+        }
         if let SetForm::Value { expr, frames, .. } = factor {
             if let ExprKind::SetEnum(xs) = &expr.kind {
                 return Ok(Some(xs.is_empty()));

@@ -327,22 +327,70 @@ impl<'a> Spec<'a> {
             };
             return self.varying_cons(binds, domain.clone(), body, env, st, (width, e.id()));
         };
+        if d.is_evaluated() && builds {
+            // the entries are evaluated, and one of them may be held without a value of its own
+            let whole = self.or_declined(|s| {
+                s.function_entries(binds, body, env, st, &statics, (width, raising))
+            })?;
+            if let Some(whole) = whole {
+                return Ok(whole);
+            }
+            for ctx in self.contexts(&statics)? {
+                self.raising(raising, |s| {
+                    let inner = s.bind_walked(binds, &ctx, width, env, id)?;
+                    s.value_by(body, &inner, st, Demand::Evaluated)
+                })?;
+            }
+            return self.op(self.tree.seq(Vec::new()), id).map(CoreVal::Static);
+        }
         self.function_entries(binds, body, env, st, &statics, (width, raising))
     }
 
-    /// Whether TLC keeps a function over `binds` unbuilt as a domain is no set, each of them
-    /// evaluated here
+    /// Whether TLC keeps a function over `binds` unbuilt as a domain is none it computes at once,
+    /// each of them evaluated here
     pub(super) fn held_unbuilt(&mut self, binds: &'a [Bind], env: &Env<'a>, st: &St) -> R<bool> {
-        let none = self.or_declined(|s| {
-            let mut none = false;
+        let held = self.or_declined(|s| {
+            let mut held = false;
             for b in binds.iter().filter(|b| !b.shares_set) {
-                let set = s.value(&b.set, env, st)?;
-                none |= !is_always_set(&b.set)
-                    && matches!(&set, CoreVal::Static(v) if members(v).is_none());
+                s.value_by(&b.set, env, st, Demand::Evaluated)?;
+                held = held || s.never_reducible(&b.set, env, st)?;
             }
-            Ok(none)
+            Ok(held)
         })?;
-        Ok(none == Some(true))
+        Ok(held == Some(true))
+    }
+
+    /// Whether `e` is known to evaluate to what TLC does not compute with at once: no set, a set it
+    /// always keeps lazily, or an operation it keeps lazily as an operand is one of those
+    fn never_reducible(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return Ok(false);
+        };
+        if self.form(st, e, &env).reduces() == Some(false) {
+            return Ok(true);
+        }
+        if let ExprKind::Builtin(op, args) = &e.kind
+            && let [a, b] = args.as_slice()
+        {
+            let left = self.never_reducible(a, &env, st)?;
+            if *op == BuiltinId::Union {
+                return Ok(left || self.never_reducible(b, &env, st)?);
+            }
+            if *op == BuiltinId::Intersect {
+                return Ok(left && self.never_reducible(b, &env, st)?);
+            }
+            if *op == BuiltinId::SetMinus {
+                return Ok(left);
+            }
+        }
+        if let ExprKind::SetFilter(b, _) = &e.kind {
+            return self.never_reducible(&b.set, &env, st);
+        }
+        if is_always_set(e) {
+            return Ok(false);
+        }
+        let v = self.or_declined(|s| s.value(e, &env, st))?;
+        Ok(matches!(v, Some(CoreVal::Static(v)) if members(&v).is_none()))
     }
 
     pub(super) fn function_entries(
@@ -598,7 +646,7 @@ impl<'a> Spec<'a> {
         let mut compared = Vec::with_capacity(xs.len());
         for x in xs {
             let known = self.or_declined(|s| s.value(x, env, st))?;
-            compared.push(known.map(|v| may_be_model(&sorts::of(&v))));
+            compared.push(known.map(|v| may_be_model(&v)));
         }
         // each member after the first is compared with one before it, as the receiver
         let later = compared

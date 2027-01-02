@@ -362,7 +362,7 @@ impl<'a> Spec<'a> {
         if !self.quiet(set, st) {
             return Ok(false);
         }
-        let told = |v: &CoreVal| !may_be_model(&sorts::of(v));
+        let told = |v: &CoreVal| !may_be_model(v);
         if let ExprKind::SetEnum(items) = &set.kind {
             for item in items {
                 if self
@@ -390,7 +390,7 @@ impl<'a> Spec<'a> {
             Some(CoreVal::Static(v)) => match members(&v) {
                 Some(xs) => {
                     !xs.is_empty()
-                        && (sorted || xs.iter().all(|x| !may_be_model(&sorts::of_value(x))))
+                        && (sorted || xs.iter().all(|x| !matches!(x.node(), Node::Model(_))))
                 }
                 None => true,
             },
@@ -455,6 +455,19 @@ impl<'a> Spec<'a> {
             return self.member_of_choice((x, x_env, xv), &choice, st);
         }
         let id = Some(s.id());
+        // TLC compares the first member it listed whatever the others are, and a function it keeps
+        // unbuilt is converted to be compared with anything
+        if let ExprKind::SetEnum(items) = &s.kind
+            && let [first, ..] = items.as_slice()
+            && self.constructor(first, env).is_some()
+            && items.iter().all(|x| self.quiet(x, st))
+            && self.or_declined(|s| s.value(first, env, st))?.is_none()
+        {
+            for item in items {
+                self.value_by(item, env, st, Demand::Evaluated)?;
+            }
+            self.value_by(first, env, st, Demand::Normalized)?;
+        }
         let form = self.inspected(s, env, st);
         let x_kind = self.func_kind(st, x, x_env);
         // a fresh enumeration has not been normalized. TLC evaluates all
