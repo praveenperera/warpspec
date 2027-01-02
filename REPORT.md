@@ -52,16 +52,18 @@ Also fixed on the way:
 | An output that names the spec, cfg or a module: 48 cases over `gen`, `check` and `tlc`, also through links | n/a | `gen` refused; `check --dump-dot` replaced the spec | Replaced inputs, exit 0 | 48 of 48 refused or harmless, every input unchanged |
 | `specs` lock model, 20 distinct, 49 generated, with foreign files at the cache's names | not run | Answered, kept them | Answered, deleted and replaced them | Answered, kept them |
 | `GenStop` (`-dfid 3`) | Error while computing initial states: set `{1}` compared with `1` | Stopped, generator limit | Same error as TLC | Same error as TLC |
-| `EWD998PCal`, N = 2, default check | not run: see below | ok, 13,840 generated, 2,360 distinct, depth 24 | not run | the same, through the interpreter |
+| `EWD998PCal`, N = 2, default check | 13,840 generated, 2,360 distinct, depth 24, no error | ok, 13,840 generated, 2,360 distinct, depth 24 | not run | the same, through the interpreter |
 | `EWD998PCal`, N = 2, forced JIT | n/a | Refused, exit 1 | not run | Refused, exit 1 |
 | `EWD998PCal`, N = 3 as shipped, forced JIT | n/a | Refused, exit 1 | not run | Refused, exit 1 |
 | `InternShapes`, JIT, `--cache-max 1`, twice | not run | 107 distinct, second run warm | not run | 107 distinct, second run cold |
 
-TLC could not parse `EWD998PCal` here: the module `TLAPS` is not on this machine. The changelog's claim that the JIT runs this model is corrected.
+TLC read `TLAPS` from `crates/modules/tlapm`. The changelog's claim that the JIT runs this model is corrected.
 
 ## Checks
 
 Final runs are in progress. Passed so far: formatting, clippy for the workspace and `xtask`, `check-arch`, `check-internal-ids`, the command-line program's unit tests, `cache_eviction`, `cache_doctor`, `output_safety`, `schema`, `cli_surface`, `gen_outputs`, `single_binary`.
+
+Two tests in `tests/check.rs` fail on the base commit's binary in the same way, and are outside this task: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties`. Both answered in v0.4.0 and now stop.
 
 ## v0.4.0's tests
 
