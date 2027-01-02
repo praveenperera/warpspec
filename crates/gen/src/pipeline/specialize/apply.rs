@@ -19,7 +19,7 @@ use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
-use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
+use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -153,8 +153,7 @@ impl<'a> Spec<'a> {
             });
         }
         if let ExprKind::Call(op, args) = &f.kind
-            && (!args.is_empty()
-                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
+            && (!args.is_empty() || !kept(self.input, *op))
             && !self.facts.effects.op(*op).any()
         {
             let def = &self.input.program.ops[*op];

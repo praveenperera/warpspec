@@ -37,7 +37,7 @@ pub(crate) use checks::{
 };
 use checks::{ActiveId, Decision};
 pub(crate) use checks::{DomainPhase, constant_error};
-pub(crate) use frozen::{FrozenChecks, program_nodes};
+pub(crate) use frozen::{FrozenChecks, opaque, program_nodes};
 pub(crate) use transport::{Installed, ReadAtoms, TransportRefusal, WorkerPlan};
 
 /// Inputs to checker construction after TLC has processed the configuration

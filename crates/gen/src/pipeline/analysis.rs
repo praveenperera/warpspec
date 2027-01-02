@@ -818,6 +818,10 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
             return input.program.ops[*id].body.is_bare_literal()
                 || matches!(input.startup.memos.get(id.index()), Some(Some(_)));
         }
+        // TLC evaluates the bounds once and an entry at each use, as the search does
+        ExprKind::FuncCons(binds, _) => {
+            return binds.iter().all(|b| startup_constructor(input, &b.set));
+        }
         ExprKind::Label(_)
         | ExprKind::RecordSet(_)
         | ExprKind::FuncSet(..)

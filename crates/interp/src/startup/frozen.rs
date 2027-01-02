@@ -498,7 +498,7 @@ impl FrozenChecks {
 }
 
 /// Why a value that lives in one machine has no canonical form
-fn opaque() -> AdmissionError {
+pub(crate) fn opaque() -> AdmissionError {
     AdmissionError::Decline(Decline::Identity(
         "a lazy function or filter startup bound, which lives in one machine".into(),
     ))
