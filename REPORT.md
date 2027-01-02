@@ -22,11 +22,16 @@ rustc runner through the same log). The commits named `WIP` have no tests of the
 
 ## State of the four tasks
 
-1. Suites and sweep: not run on the changed code yet. The run on the unchanged head was stopped
-   after 9 of 271 test programs (none failed), because the code under it has changed.
-2. Coverage and state list under liveness: implemented. Tests and documentation follow.
-3. Not started.
+1. Suites and sweep: the optimized test build of the finished code is running, nothing has run yet.
+2. Coverage and state list under liveness, and the Init row: done, with `tests/coverage.rs` (72 TLC
+   answers, each in the interpreter, forced `jit` and `auto`; all four tests fail on the head this
+   session began with) and the documentation.
+3. Done: see `docs/tlc-compatibility.md`, "State dumps and coverage".
 4. Not started.
+
+400 random specs against TLC (half with SYMMETRY, VIEW, CONSTRAINT or a temporal property), in the
+interpreter: 379 equal in exit, totals, every row, state list and trace (depth checked on 200), 16 differ (11 violations
+in Init, where TLC prints no coverage, and 5 other lassos) and 5 are refused, as on the base.
 
 ## Compared with TLC so far (interpreter and forced `jit`: exit, totals, every row, state list)
 
