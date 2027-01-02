@@ -252,8 +252,9 @@ fn a_compiled_check_the_generator_refuses_falls_back() {
     for (module, how, kind, backend) in [
         // the generator holds Seq(Int) and Nat
         ("Unbounded", "promoted", None, "jit"),
-        // it declines a cfg's `Seq <- Short` and UndirectedGraphs's Java method
-        ("StandardReplace", "fallback", Some("declined"), "interp"),
+        // and a cfg's `Seq <- Short`
+        ("StandardReplace", "promoted", None, "jit"),
+        // it declines UndirectedGraphs's Java method
         ("Components", "fallback", Some("declined"), "interp"),
         // the JIT stops at DyadicRationals's Java method
         ("Dyadic", "fallback", Some("unsupported"), "interp"),
@@ -645,9 +646,12 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(41), "{v}");
     }
 
-    // a variable held as handles into the interned arena, whose members of different kinds the
-    // JIT will not order, cold on tier 0 and handed back to it: TLC's counts either way
-    for (env, how) in [(&stay[..], "checked"), (&promote[..], "fallback")] {
+    // a variable held as handles into the interned arena, cold on tier 0 and past its limit on
+    // the JIT
+    for (env, how, backend) in [
+        (&stay[..], "checked", "interp"),
+        (&promote[..], "promoted", "jit"),
+    ] {
         let (code, v) = check(
             &[
                 "check",
@@ -660,7 +664,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         );
         assert_eq!(code, Some(0), "{v}");
         assert_eq!(outcome(&v), how, "{v}");
-        assert_eq!(v["cpu_backend"], "interp", "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
         assert_eq!(counts(&v), (31, 86, 3), "{v}");
     }
 

@@ -174,7 +174,7 @@ fn snapshot_fold_stays_within_budget() {
             let v = json(&out);
             assert_eq!(status, out.status);
             assert_eq!(status.code(), Some(exit), "{v}");
-            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(v["cpu_backend"], "jit");
             assert_eq!(counts(&v), (860, 1763, 9));
             assert_eq!(v["violation"]["property"].as_str(), violated, "{v}");
             if violated.is_none() {
