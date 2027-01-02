@@ -25,3 +25,28 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | RecTreeSplit | 27 / 38 | same | stops at run time: encoding |
 | RecFaultOrder | exit 14, 2 / 2 | exit 14 | stops at run time: recursion limit |
 | DeepRecursion | Java stack overflow here | answers 1 / 2 | stops: 256 nested calls |
+
+# Changed so far
+
+| Commit subject | Rule | Test that fails without it |
+| --- | --- | --- |
+| Copy unchanged variables of a successor once | a successor starts as one copy of the state; only what an action changes is written | `crates/gen/tests/unchanged_variables.rs` |
+| Move large values as bytes in the JIT | a value of more than 64 leaves stays in memory and moves in a loop | `crates/cranelift/tests/bulk.rs` |
+| Know how TLC holds a chosen subset | a member of `SUBSET T` is an enumeration whatever its elements hold (read in TLC's `SubsetValue` enumerators) | `crates/gen/tests/held_forms.rs` |
+| Know what SelectSeq and bit operations give | `SelectSeq` keeps its argument's elements; `Bitwise` gives integers | `crates/gen/tests/held_forms.rs` |
+
+# What multiplies the work
+
+- SDP: every one of 72 successor walks copied each unchanged variable by itself (about 130,000 of 598,000 nodes), and the slot walk is written three times. Once that was gone, Cranelift took over 90 s on sets of 64 subsets of 32 records, moved field by field.
+- AnomaliesCosmosDB: the copied `IF` continuations (1,754 calls of `ApplyTraceElement`), times the constant definition `AllTraces` evaluated again at each use (10,515 times, about 700 nodes each).
+- BufferedRandomAccessFile: names an `INSTANCE ... WITH` substitutes are evaluated again at each use (`LogicalFileContent` 3,391 times in the property checks).
+
+# State of each model (forced JIT)
+
+- SDP_Attack_New_Solution_Spec: with the work above, `--seq-words 8` gives TLC's 2,881 / 6,826 in 7.3 s and about 490 MB. Without the option it stops with `encoding_overflow`: the guessed room for a sequence is too small. `cloud/jit-representation` has a retry that widens exactly those guesses, so this model needs that branch too.
+- SDP_Attack_Spec: with `--seq-words 4` TLC's exit 12, 526 / 1,103. Measured with a raised node limit (measurement only): it is still just past the real limit, and 17 s is slower than v0.4.0's 8.8 s. Open.
+- The other models: not fixed yet.
+
+# Not mine, seen on the way
+
+- `warpspec-cranelift`'s `compile_fail::a_probe_cannot_reach_a_verdict` fails on the untouched branch too (compiler wording of `probe_module_compiles_as_model.rs`).
