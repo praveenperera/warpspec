@@ -154,6 +154,7 @@ libtest threads the jobs used and a pattern for their names:
 ```sh
 python3 scripts/ci_timings.py RUN
 python3 scripts/ci_timings.py RUN check 1 'test \(check .*'
+python3 scripts/ci_timings.py RUN windows-cli 1 'windows \(cli .*'
 ```
 
 On a pull request, `failed-last` first runs the Linux tests that failed in the
