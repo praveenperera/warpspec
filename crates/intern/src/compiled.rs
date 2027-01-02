@@ -161,46 +161,36 @@ impl CompiledArena {
         gm::is_a_bag(self.get(), x)
     }
 
-    pub fn eq(&self, x: u32, y: u32) -> (bool, bool) {
-        gm::eq(self.get(), x, y)
+    pub fn eq(&self, x: u32, y: u32, held: u32) -> (bool, bool) {
+        gm::eq(self.get(), x, y, held)
     }
 
-    /// [`CompiledArena::eq`] on values the bits of `held` are true of
-    pub fn eq_as(&self, x: u32, y: u32, held: u32) -> (bool, bool) {
-        gm::eq_as(self.get(), x, y, held)
+    pub fn mem(&self, x: u32, s: u32, held: u32) -> (bool, bool) {
+        gm::mem(self.get(), x, s, held)
     }
 
-    /// [`CompiledArena::mem`] on values the bits of `held` are true of
-    pub fn mem_as(&self, x: u32, s: u32, held: u32) -> (bool, bool) {
-        gm::mem_as(self.get(), x, s, held)
+    pub fn union(&self, x: u32, y: u32, held: u32) -> (u32, bool) {
+        gm::union(self.get(), x, y, held)
     }
 
-    pub fn mem(&self, x: u32, s: u32) -> (bool, bool) {
-        gm::mem(self.get(), x, s)
+    pub fn inter(&self, x: u32, y: u32, held: u32) -> (u32, bool) {
+        gm::inter(self.get(), x, y, held)
     }
 
-    pub fn union(&self, x: u32, y: u32) -> (u32, bool) {
-        gm::union(self.get(), x, y)
+    pub fn diff(&self, x: u32, y: u32, held: u32) -> (u32, bool) {
+        gm::diff(self.get(), x, y, held)
     }
 
-    pub fn inter(&self, x: u32, y: u32) -> (u32, bool) {
-        gm::inter(self.get(), x, y)
-    }
-
-    pub fn diff(&self, x: u32, y: u32) -> (u32, bool) {
-        gm::diff(self.get(), x, y)
-    }
-
-    pub fn subseteq(&self, x: u32, y: u32) -> (bool, bool) {
-        gm::subseteq(self.get(), x, y)
+    pub fn subseteq(&self, x: u32, y: u32, held: u32) -> (bool, bool) {
+        gm::subseteq(self.get(), x, y, held)
     }
 
     pub fn card(&self, s: u32) -> (i64, bool) {
         tlc_int(gm::card(self.get(), s))
     }
 
-    pub fn big_union(&self, s: u32) -> (u32, bool) {
-        gm::big_union(self.get(), s)
+    pub fn big_union(&self, s: u32, held: u32) -> (u32, bool) {
+        gm::big_union(self.get(), s, held)
     }
 
     pub fn powerset(&self, s: u32) -> (u32, bool) {
@@ -236,28 +226,28 @@ impl CompiledArena {
         usize::try_from(n).is_ok_and(|n| gm::is_tuple(self.get(), x, n))
     }
 
-    pub fn apply(&self, f: u32, x: u32) -> (u32, bool) {
-        gm::apply(self.get(), f, x)
+    pub fn apply(&self, f: u32, x: u32, held: u32) -> (u32, bool) {
+        gm::apply(self.get(), f, x, held)
     }
 
     pub fn field(&self, r: u32, name: u32) -> (u32, bool) {
         gm::field(self.get(), r, name)
     }
 
-    pub fn except(&self, f: u32, x: u32, v: u32) -> (u32, bool) {
-        gm::except(self.get(), f, x, v)
+    pub fn except(&self, f: u32, x: u32, v: u32, held: u32) -> (u32, bool) {
+        gm::except(self.get(), f, x, v, held)
     }
 
-    pub fn range(&self, f: u32) -> (u32, bool) {
-        gm::range(self.get(), f)
+    pub fn range(&self, f: u32, held: u32) -> (u32, bool) {
+        gm::range(self.get(), f, held)
     }
 
     pub fn domain(&self, f: u32) -> (u32, bool) {
         gm::domain(self.get(), f)
     }
 
-    pub fn func_merge(&self, f: u32, g: u32) -> (u32, bool) {
-        gm::func_merge(self.get(), f, g)
+    pub fn func_merge(&self, f: u32, g: u32, held: u32) -> (u32, bool) {
+        gm::func_merge(self.get(), f, g, held)
     }
 
     pub fn single(&self, x: u32, v: u32) -> (u32, bool) {
@@ -342,13 +332,8 @@ impl CompiledArena {
     }
 
     /// The set of buffer `v`'s handles, consuming it
-    pub fn set_of_vec(&self, v: u64) -> (u32, bool) {
-        Bufs::consume(v, |b| gm::set_of(self.get(), &b.one))
-    }
-
-    /// [`CompiledArena::set_of_vec`] on values the bits of `held` are true of
-    pub fn set_of_vec_as(&self, v: u64, held: u32) -> (u32, bool) {
-        Bufs::consume(v, |b| gm::set_of_as(self.get(), &b.one, held))
+    pub fn set_of_vec(&self, v: u64, held: u32) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::set_of(self.get(), &b.one, held))
     }
 
     /// The sequence of buffer `v`'s handles, consuming it
@@ -362,8 +347,8 @@ impl CompiledArena {
     }
 
     /// The function of buffer `v`'s (key, value) pairs, consuming it
-    pub fn fun_of_vec(&self, v: u64) -> (u32, bool) {
-        Bufs::consume(v, |b| gm::fun_of(self.get(), &b.two))
+    pub fn fun_of_vec(&self, v: u64, held: u32) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::fun_of(self.get(), &b.two, held))
     }
 
     /// Reject an invalid state handle before sending any part of it to the visitor

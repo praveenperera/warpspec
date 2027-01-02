@@ -77,6 +77,21 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        let member = sorts::elem(&sorts::elem(&sorts::of(&v)));
+        match comparable(&member, &member, self.types) {
+            true => self.flattened(v, sets, env, st, id),
+            false => self.holding([sets], env, st, |s| s.flattened(v, sets, env, st, id)),
+        }
+    }
+
+    fn flattened(
+        &mut self,
+        v: CoreVal,
+        sets: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         let walk = self.union_walk(sets, env, st);
         let (value, listed) = match v {
             CoreVal::Static(s) => {
@@ -106,7 +121,7 @@ impl<'a> Spec<'a> {
                 };
                 let charge = sizes.and_then(|sizes| walk.charge_each(&sizes));
                 let listed = self.charge_union(walk, charge, id)?;
-                let r = ops::big_union::<_, OpError>(self.tree, &s);
+                let r = ops::big_union::<_, OpError>(&self.told(), &s);
                 (CoreVal::Static(self.op(r, id)?), listed)
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_))
@@ -144,6 +159,17 @@ impl<'a> Spec<'a> {
         &mut self,
         args: &'a [Expr],
         [f, g]: [CoreVal; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.holding(args, env, st, |s| s.merge_values(args, [f, g], id))
+    }
+
+    fn merge_values(
+        &mut self,
+        args: &'a [Expr],
+        [f, g]: [CoreVal; 2],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let limit = self.vector_limit();
@@ -154,7 +180,7 @@ impl<'a> Spec<'a> {
             };
             let most = size(left).zip(size(right)).map(|(n, m)| n + m);
             if most.is_some_and(|n| n > limit) {
-                let merged = ops::merge_fcn::<_, OpError>(self.tree, left, right).ok();
+                let merged = ops::merge_fcn::<_, OpError>(&self.told(), left, right).ok();
                 let entries = merged.as_ref().and_then(size);
                 if entries.is_none_or(|n| n > limit) {
                     return Err(DeclineReason::UnboundedSet {
@@ -166,7 +192,7 @@ impl<'a> Spec<'a> {
                 }
             }
             return self.folded(&[f, g], "a merge of functions", id, |s, v| {
-                ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
+                ops::merge_fcn::<_, OpError>(&s.told(), &v[0], &v[1])
             });
         }
         let Some(entries) = self.merged_most(args, [&f, &g], id)? else {
@@ -335,9 +361,9 @@ impl<'a> Spec<'a> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
             self.count_operands(op, [&a, &b], reduces, listing, id)?;
             let r = match op {
-                SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
-                SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
-                SetOp::Difference => ops::diff::<_, OpError>(self.tree, x, y),
+                SetOp::Union => ops::union::<_, OpError>(&self.told(), x, y),
+                SetOp::Intersect => ops::intersect::<_, OpError>(&self.told(), x, y),
+                SetOp::Difference => ops::diff::<_, OpError>(&self.told(), x, y),
             };
             return self.op(r, id).map(CoreVal::Static);
         }

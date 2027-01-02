@@ -2,7 +2,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, PathEl};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Held, Node, OpError, ops};
 
 use super::super::env::{Bound, Env, Source};
 use super::super::varying::varies;
@@ -124,10 +124,37 @@ impl<'a> Spec<'a> {
                     |_| Ok(fv.clone()),
                 )?;
             } else {
-                fv = self.except_at(UpdateBase::Graph(fv), update, &keys, env, st, id)?;
+                let update_at =
+                    |s: &mut Self| s.except_at(UpdateBase::Graph(fv), update, &keys, env, st, id);
+                fv = match self.holds_update(update, env, st) {
+                    Some(held) => self.holding_all(held, update_at)?,
+                    None => update_at(self)?,
+                };
             }
         }
         Ok(fv)
+    }
+
+    /// How TLC may hold the function `update` selects from and the keys along its path, none
+    /// where each key is a name or a number
+    fn holds_update(&self, update: ExceptUpdate<'a>, env: &Env<'a>, st: &St) -> Option<Vec<Held>> {
+        let atom = |args: &[Expr]| matches!(args, [x] if matches!(x.kind, ExprKind::Lit(_)));
+        let keys: Vec<&'a [Expr]> = (update.path.iter())
+            .filter_map(|el| match el {
+                PathEl::Idx(args) => (!atom(args)).then_some(args.as_slice()),
+                PathEl::Field(_) => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let values = [update.base].into_iter();
+        let values = values.chain(update.earlier.iter().map(|(_, x)| x));
+        let function = values
+            .map(|x| self.held(st, x, env))
+            .fold(Held::NONE, Held::join);
+        let keys = keys.into_iter().map(|args| self.held_key(st, args, env));
+        Some([function].into_iter().chain(keys).collect())
     }
 
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
@@ -292,7 +319,7 @@ impl<'a> Spec<'a> {
                 }
                 GraphKeys::Mixed | GraphKeys::Tuple | GraphKeys::Interval | GraphKeys::Record => {}
             }
-            let old = ops::except_value::<_, OpError>(self.tree, g, key);
+            let old = ops::except_value::<_, OpError>(&self.told(), g, key);
             return match self.op(old, id)? {
                 Some(at) => update(self, CoreVal::Static(at)),
                 None => Ok(f),
@@ -322,7 +349,7 @@ impl<'a> Spec<'a> {
     /// `[f EXCEPT ![k] = v]` for a key in the domain, every part evaluated
     fn except_one(&mut self, f: CoreVal, k: CoreVal, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(key), CoreVal::Static(nv)) = (&f, &k, &v) {
-            let r = ops::except::<_, OpError>(self.tree, g, key, nv);
+            let r = ops::except::<_, OpError>(&self.told(), g, key, nv);
             return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);

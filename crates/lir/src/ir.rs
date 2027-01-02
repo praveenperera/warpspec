@@ -503,7 +503,7 @@ impl HostFn {
 /// `gm::FAILED` fails in turn. A handle is a `u32`
 ///
 /// Compiled code calls each through one native signature,
-/// `extern "C" fn(ctx: *const c_void, a: u64, b: u64, c: u64) -> u64`, its arguments in
+/// `extern "C" fn(ctx: *const c_void, a: u64, b: u64, c: u64, d: u64) -> u64`, its arguments in
 /// order, each extended to 64 bits (a bool is 0 or 1, a signed integer sign-extended) and the
 /// unused ones 0. A function that can fail packs its value's low 32 bits (a handle, a count,
 /// a bool as 0 or 1, a 32-bit integer's two's complement, which the caller sign-extends) with
@@ -520,19 +520,14 @@ pub enum ArenaFn {
     GetInt,
     /// `get_bool(x: u32) -> (bool, bool)`
     GetBool,
-    /// `eq(x: u32, y: u32) -> (bool, bool)`
+    /// `eq(x: u32, y: u32, held: u32) -> (bool, bool)`
     Eq,
-    /// `mem(x: u32, s: u32) -> (bool, bool)`
+    /// `mem(x: u32, s: u32, held: u32) -> (bool, bool)`
     Mem,
-    /// `eq_as(x: u32, y: u32, held: u32) -> (bool, bool)`: [`ArenaFn::Eq`] on values whose
-    /// functions TLC holds as the bits `held` say
-    EqAs,
-    /// `mem_as(x: u32, s: u32, held: u32) -> (bool, bool)`
-    MemAs,
     Union,
     Inter,
     Diff,
-    /// `subseteq(x: u32, y: u32) -> (bool, bool)`
+    /// `subseteq(x: u32, y: u32, held: u32) -> (bool, bool)`
     Subseteq,
     /// `card(s: u32) -> (i64, bool)`
     Card,
@@ -551,7 +546,7 @@ pub enum ArenaFn {
     Apply,
     /// `field(r: u32, name: u32) -> (u32, bool)`, the name a seeded string id
     Field,
-    /// `except(f: u32, x: u32, v: u32) -> (u32, bool)`
+    /// `except(f: u32, x: u32, v: u32, held: u32) -> (u32, bool)`
     Except,
     Range,
     Domain,
@@ -583,14 +578,12 @@ pub enum ArenaFn {
     VecPush,
     /// `vec_push2(v: u64, x: u32, y: u32)`: a pair, for a record's or function's buffer
     VecPush2,
-    /// `set_of_vec(v: u64) -> (u32, bool)`: the set of the buffer's handles, consuming it
+    /// `set_of_vec(v: u64, held: u32) -> (u32, bool)`: the set of the buffer's handles, consuming it
     SetOfVec,
-    /// `set_of_vec_as(v: u64, held: u32) -> (u32, bool)`
-    SetOfVecAs,
     SeqOfVec,
     /// `rec_of_vec(v: u64) -> (u32, bool)`: the record of the buffer's (field id, value) pairs
     RecOfVec,
-    /// `fun_of_vec(v: u64) -> (u32, bool)`: the function of the buffer's (key, value) pairs
+    /// `fun_of_vec(v: u64, held: u32) -> (u32, bool)`: the function of the buffer's (key, value) pairs
     FunOfVec,
     /// `is_a_bag(x: u32) -> (bool, bool)`
     IsABag,
@@ -600,7 +593,7 @@ impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 47] = [
+    pub const ALL: [ArenaFn; 44] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -608,8 +601,6 @@ impl ArenaFn {
         ArenaFn::GetBool,
         ArenaFn::Eq,
         ArenaFn::Mem,
-        ArenaFn::EqAs,
-        ArenaFn::MemAs,
         ArenaFn::Union,
         ArenaFn::Inter,
         ArenaFn::Diff,
@@ -643,7 +634,6 @@ impl ArenaFn {
         ArenaFn::VecPush,
         ArenaFn::VecPush2,
         ArenaFn::SetOfVec,
-        ArenaFn::SetOfVecAs,
         ArenaFn::SeqOfVec,
         ArenaFn::RecOfVec,
         ArenaFn::FunOfVec,
@@ -661,8 +651,6 @@ impl ArenaFn {
             ArenaFn::GetBool => "get_bool",
             ArenaFn::Eq => "eq",
             ArenaFn::Mem => "mem",
-            ArenaFn::EqAs => "eq_as",
-            ArenaFn::MemAs => "mem_as",
             ArenaFn::Union => "union",
             ArenaFn::Inter => "inter",
             ArenaFn::Diff => "diff",
@@ -696,7 +684,6 @@ impl ArenaFn {
             ArenaFn::VecPush => "vec_push",
             ArenaFn::VecPush2 => "vec_push2",
             ArenaFn::SetOfVec => "set_of_vec",
-            ArenaFn::SetOfVecAs => "set_of_vec_as",
             ArenaFn::SeqOfVec => "seq_of_vec",
             ArenaFn::RecOfVec => "rec_of_vec",
             ArenaFn::FunOfVec => "fun_of_vec",
@@ -704,8 +691,37 @@ impl ArenaFn {
         }
     }
 
+    /// Whether its answer may turn on how TLC holds the values it compares. Its last operand is
+    /// then the bits of what is known of that
+    pub const fn compares(self) -> bool {
+        matches!(
+            self,
+            ArenaFn::Eq
+                | ArenaFn::Mem
+                | ArenaFn::Union
+                | ArenaFn::Inter
+                | ArenaFn::Diff
+                | ArenaFn::Subseteq
+                | ArenaFn::BigUnion
+                | ArenaFn::Apply
+                | ArenaFn::Except
+                | ArenaFn::Range
+                | ArenaFn::FuncMerge
+                | ArenaFn::SetOfVec
+                | ArenaFn::FunOfVec
+        )
+    }
+
     /// Its parameter types and result type
     pub fn sig(self) -> (Vec<Ty>, Ty) {
+        let (mut params, ret) = self.operands();
+        if self.compares() {
+            params.push(Ty::Int(Int::U32));
+        }
+        (params, ret)
+    }
+
+    fn operands(self) -> (Vec<Ty>, Ty) {
         let (b, i, h, u) = (
             Ty::Bool,
             Ty::Int(Int::I64),
@@ -721,7 +737,6 @@ impl ArenaFn {
             ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len => (vec![h], ok(i)),
             ArenaFn::GetBool | ArenaFn::IsABag => (vec![h], ok(b)),
             ArenaFn::Eq | ArenaFn::Mem | ArenaFn::Subseteq => (vec![h.clone(), h], ok(b)),
-            ArenaFn::EqAs | ArenaFn::MemAs => (vec![h.clone(), h.clone(), h], ok(b)),
             ArenaFn::MemLazy | ArenaFn::SubseteqLazy => (vec![h.clone(), h], ok(b)),
             ArenaFn::Union
             | ArenaFn::Inter
@@ -749,7 +764,6 @@ impl ArenaFn {
             ArenaFn::VecNew => (vec![], u),
             ArenaFn::VecPush => (vec![u, h], Ty::Unit),
             ArenaFn::VecPush2 => (vec![u, h.clone(), h], Ty::Unit),
-            ArenaFn::SetOfVecAs => (vec![u, h.clone()], ok(h)),
             ArenaFn::SetOfVec | ArenaFn::SeqOfVec | ArenaFn::RecOfVec | ArenaFn::FunOfVec => {
                 (vec![u], ok(h))
             }

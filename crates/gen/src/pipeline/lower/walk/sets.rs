@@ -11,9 +11,10 @@ use super::super::rep::{Kind, Rep, SetRep, Universes};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::coerce::Conversion;
-use super::varying::asked_of;
 use super::{Ctx, row_sort, u64v};
-use crate::pipeline::core_ir::{Block, Collect, CoreBinOp, CoreVal, IterPlan, SetExpr, SetOp, SetSource};
+use crate::pipeline::core_ir::{
+    Block, Collect, CoreBinOp, CoreVal, IterPlan, SetExpr, SetOp, SetSource,
+};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
 
@@ -435,9 +436,8 @@ impl<'m> Ctx<'m> {
                     return bug("an operation on sets held whole outside the arena");
                 }
             }
-            let mut xs = vec![out.get()];
-            let f = asked_of(*held, ArenaFn::SetOfVec, ArenaFn::SetOfVecAs, &mut xs);
-            return self.arena(b, f, xs, None);
+            let xs = vec![out.get(), StagedVal::u32(held.bits())];
+            return self.arena(b, ArenaFn::SetOfVec, xs, None);
         }
         let elem = self.elem_rep(rep)?;
         if let SetSource::Combine(op, x, y) = source

@@ -285,39 +285,27 @@ impl InternArena {
 
     /// `x \in s`
     pub fn rt_mem(&self, x: Handle, s: Handle) -> Rt<bool> {
-        ops::mem(self, self.checked(x)?, self.checked(s)?)
-    }
-
-    /// [`InternArena::rt_eq`] on values `held` is true of
-    pub fn rt_eq_as(&self, a: Handle, b: Handle, held: Held) -> Rt<bool> {
-        let (a, b) = (self.checked(a)?, self.checked(b)?);
-        Ok(canon::eq(&Told::new(self, held), a, b)?)
-    }
-
-    /// [`InternArena::rt_mem`] on values `held` is true of
-    pub fn rt_mem_as(&self, x: Handle, s: Handle, held: Held) -> Rt<bool> {
-        let (x, s) = (self.checked(x)?, self.checked(s)?);
-        ops::mem(&Told::new(self, held), x, s)
+        self.holding(Held::ANY).mem(x, s)
     }
 
     /// `a \cup b`
     pub fn rt_union(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::union(self, self.checked(a)?, self.checked(b)?)
+        self.holding(Held::ANY).union(a, b)
     }
 
     /// `a \cap b`
     pub fn rt_intersect(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::intersect(self, self.checked(a)?, self.checked(b)?)
+        self.holding(Held::ANY).intersect(a, b)
     }
 
     /// `a \ b`
     pub fn rt_diff(&self, a: Handle, b: Handle) -> Rt<Handle> {
-        ops::diff(self, self.checked(a)?, self.checked(b)?)
+        self.holding(Held::ANY).diff(a, b)
     }
 
     /// `a \subseteq b`
     pub fn rt_is_subseteq(&self, a: Handle, b: Handle) -> Rt<bool> {
-        ops::is_subseteq(self, self.checked(a)?, self.checked(b)?)
+        self.holding(Held::ANY).is_subseteq(a, b)
     }
 
     /// `Cardinality(s)`
@@ -332,7 +320,7 @@ impl InternArena {
 
     /// `UNION s`, for a set of sets
     pub fn rt_big_union(&self, s: Handle) -> Rt<Handle> {
-        ops::big_union(self, self.checked(s)?)
+        self.holding(Held::ANY).big_union(s)
     }
 
     /// `{x \in s : p(x)}`
@@ -363,7 +351,7 @@ impl InternArena {
 
     /// `f[x]`, an error outside `DOMAIN f`
     pub fn rt_apply(&self, f: Handle, x: Handle) -> Rt<Handle> {
-        ops::apply(self, self.checked(f)?, self.checked(x)?)
+        self.holding(Held::ANY).apply(f, x)
     }
 
     /// `r.name`, which TLC evaluates as `r["name"]`, so it also applies a function whose
@@ -374,23 +362,119 @@ impl InternArena {
 
     /// `Range(f)` of the CommunityModules: `{f[x] : x \in DOMAIN f}`
     pub fn rt_range(&self, f: Handle) -> Rt<Handle> {
-        ops::range(self, self.checked(f)?)
+        self.holding(Held::ANY).range(f)
     }
 
     /// `[f EXCEPT ![x] = v]`; with `x` outside `DOMAIN f` the result is `f`, as TLA+ defines
     /// it
     pub fn rt_except(&self, f: Handle, x: Handle, v: Handle) -> Rt<Handle> {
-        ops::except(self, self.checked(f)?, self.checked(x)?, self.checked(v)?)
+        self.holding(Held::ANY).except(f, x, v)
     }
 
     /// `f @@ g`: on `DOMAIN f \cup DOMAIN g`, `f`'s value where `f` is defined and `g`'s
     /// elsewhere
     pub fn rt_func_merge(&self, f: Handle, g: Handle) -> Rt<Handle> {
-        ops::merge_fcn(self, self.checked(f)?, self.checked(g)?)
+        self.holding(Held::ANY).func_merge(f, g)
     }
 
     /// `x :> v`, the function on `{x}`
     pub fn rt_override(&self, x: Handle, v: Handle) -> Rt<Handle> {
         ops::single(self, self.checked(x)?, self.checked(v)?)
+    }
+}
+
+/// The arena beside what is known of the operands of one operation that compares values
+pub struct Holding<'a> {
+    arena: &'a InternArena,
+    held: Held,
+}
+
+impl InternArena {
+    /// Operations on values `held` is true of
+    pub fn holding(&self, held: Held) -> Holding<'_> {
+        Holding { arena: self, held }
+    }
+}
+
+impl Holding<'_> {
+    fn told(&self) -> Told<'_, InternArena> {
+        Told::new(self.arena, self.held)
+    }
+
+    fn one(&self, x: Handle) -> Rt<Handle> {
+        self.arena.checked(x)
+    }
+
+    /// TLC's `a = b`
+    pub fn eq(&self, a: Handle, b: Handle) -> Rt<bool> {
+        Ok(canon::eq(&self.told(), self.one(a)?, self.one(b)?)?)
+    }
+
+    /// `x \in s`
+    pub fn mem(&self, x: Handle, s: Handle) -> Rt<bool> {
+        ops::mem(&self.told(), self.one(x)?, self.one(s)?)
+    }
+
+    /// `a \cup b`
+    pub fn union(&self, a: Handle, b: Handle) -> Rt<Handle> {
+        ops::union(&self.told(), self.one(a)?, self.one(b)?)
+    }
+
+    /// `a \cap b`
+    pub fn intersect(&self, a: Handle, b: Handle) -> Rt<Handle> {
+        ops::intersect(&self.told(), self.one(a)?, self.one(b)?)
+    }
+
+    /// `a \ b`
+    pub fn diff(&self, a: Handle, b: Handle) -> Rt<Handle> {
+        ops::diff(&self.told(), self.one(a)?, self.one(b)?)
+    }
+
+    /// `a \subseteq b`
+    pub fn is_subseteq(&self, a: Handle, b: Handle) -> Rt<bool> {
+        ops::is_subseteq(&self.told(), self.one(a)?, self.one(b)?)
+    }
+
+    /// `UNION s`
+    pub fn big_union(&self, s: Handle) -> Rt<Handle> {
+        ops::big_union(&self.told(), self.one(s)?)
+    }
+
+    /// `f[x]`
+    pub fn apply(&self, f: Handle, x: Handle) -> Rt<Handle> {
+        ops::apply(&self.told(), self.one(f)?, self.one(x)?)
+    }
+
+    /// `Range(f)`
+    pub fn range(&self, f: Handle) -> Rt<Handle> {
+        ops::range(&self.told(), self.one(f)?)
+    }
+
+    /// `[f EXCEPT ![x] = v]`
+    pub fn except(&self, f: Handle, x: Handle, v: Handle) -> Rt<Handle> {
+        ops::except(&self.told(), self.one(f)?, self.one(x)?, self.one(v)?)
+    }
+
+    /// `f @@ g`
+    pub fn func_merge(&self, f: Handle, g: Handle) -> Rt<Handle> {
+        ops::merge_fcn(&self.told(), self.one(f)?, self.one(g)?)
+    }
+
+    /// The set of `xs`
+    pub fn set(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        // a mixed-sort diagnostic can print the entire set, including later operands
+        for &x in &xs {
+            self.one(x)?;
+        }
+        ops::set(&self.told(), xs)
+    }
+
+    /// The function with this graph
+    pub fn func(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
+        for &(k, v) in &kv {
+            self.one(k)?;
+            self.one(v)?;
+        }
+        ops::function(&self.told(), kv)
     }
 }

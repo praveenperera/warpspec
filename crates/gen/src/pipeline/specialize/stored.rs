@@ -633,10 +633,7 @@ impl Spec<'_> {
             return Ok(self.bool(equal));
         }
         let reflexive = xs.iter().any(|x| self.always_sorted(x));
-        self.on_arena(ArenaOp::Eq {
-                reflexive,
-                held: self.functions,
-            }, xs, id)
+        self.on_arena(ArenaOp::Eq { reflexive }, xs, id)
     }
 
     /// Whether two temporaries are equal exactly where their registers are: they have one form,
@@ -700,7 +697,7 @@ impl Spec<'_> {
         let xs: Vec<ProvenShape> = args.iter().map(|x| self.shape(x)).collect();
         let b = match op {
             ArenaOp::Eq { .. }
-            | ArenaOp::In { .. }
+            | ArenaOp::In
             | ArenaOp::SubsetEq
             | ArenaOp::IsEmptySet
             | ArenaOp::InNatSeq

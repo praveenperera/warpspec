@@ -130,9 +130,6 @@ imports! {
     105 => Arena(ArenaFn::RecOfVec),
     106 => Arena(ArenaFn::FunOfVec),
     107 => Arena(ArenaFn::IsABag),
-    108 => Arena(ArenaFn::EqAs),
-    109 => Arena(ArenaFn::MemAs),
-    110 => Arena(ArenaFn::SetOfVecAs),
     254 => ArenaCtx,
     255 => I128,
 }

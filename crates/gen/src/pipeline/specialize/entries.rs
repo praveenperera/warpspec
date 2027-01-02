@@ -864,7 +864,9 @@ impl<'a> Spec<'a> {
         let reduces = [ca, cb].map(|c| c == Some(true));
         if op != SetOp::Union && reduces[0] && !reduces[1] {
             let a = self.operand(left, env, st)?;
-            return self.narrow_by(a, right, (left, env, st), op, id);
+            return self.holding([left, right], env, st, |s| {
+                s.narrow_by(a, right, (left, env, st), op, id)
+            });
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
             let target = self.set_val(left, env, st)?;
@@ -874,17 +876,42 @@ impl<'a> Spec<'a> {
                 self.require_distinct(left, env, st, id)?;
                 self.require_distinct(right, env, st, id)?;
             }
-            return self.narrow_receiver(b, target, (right, env, st), op, id);
+            return self.holding([left, right], env, st, |s| {
+                s.narrow_receiver(b, target, (right, env, st), op, id)
+            });
         }
         let a = self.operand(left, env, st)?;
         let b = self.operand(right, env, st)?;
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
-        let reduces = [ca, cb].map(|c| c == Some(true));
         let known = self.computed_val(st, left, env, &a.value)
             && self.computed_val(st, right, env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
         self.compared(&sa, &sb, id, |_| !known)?;
+        let combine =
+            |s: &mut Self| s.combine_values(op, right, [a, b], ([ca, cb], known), env, st, id);
+        match comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types) {
+            true => combine(self),
+            false => self.holding([left, right], env, st, combine),
+        }
+    }
+
+    /// `op` on the values `a` and `b`, the second of `right`. TLC computes each at once or not as
+    /// `classes` say, and is `known` to list both in order
+    #[expect(clippy::too_many_arguments)]
+    fn combine_values(
+        &mut self,
+        op: SetOp,
+        right: &'a Expr,
+        [a, b]: [Evaluated; 2],
+        (classes, known): ([Option<bool>; 2], bool),
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let [ca, cb] = classes;
+        let reduces = classes.map(|c| c == Some(true));
+        let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
         if op == SetOp::Union && reduces[0] && empty_set(&a.value) {
             return Ok(b);
         }

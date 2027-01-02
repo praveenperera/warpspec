@@ -218,6 +218,8 @@ pub enum CoreExpr {
     /// `op` on whole values of varying shape, which a run stops at `site` where it fails
     Arena {
         op: ArenaOp,
+        /// What is known of how TLC holds the operands
+        held: Held,
         args: Vec<CoreVal>,
         site: FaultSiteId,
     },
@@ -230,7 +232,6 @@ pub enum ArenaOp {
     /// that a value may fail to equal itself, as one holding a set TLC cannot sort does
     Eq {
         reflexive: bool,
-        held: Held,
     },
     /// Test the graph directly when the receiver or its counts vary in kind
     IsABag,
@@ -241,9 +242,7 @@ pub enum ArenaOp {
     /// Whether a record update has a string key, before checking its domain
     RecordKey,
     /// Membership of the first operand in the second
-    In {
-        held: Held,
-    },
+    In,
     SubsetEq,
     Combine(SetOp),
     Flatten,
@@ -284,7 +283,7 @@ impl ArenaOp {
     pub fn sorts(self) -> (&'static [Sort], Sort) {
         const ANY: Sort = Sort::Dynamic;
         match self {
-            Self::Eq { .. } | Self::In { .. } | Self::SubsetEq | Self::IsEmptySet => {
+            Self::Eq { .. } | Self::In | Self::SubsetEq | Self::IsEmptySet => {
                 (&[ANY, ANY], Sort::Bool)
             }
             Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
@@ -314,7 +313,7 @@ impl ArenaOp {
         match self {
             Self::Eq { .. }
             | Self::IsABag
-            | Self::In { .. }
+            | Self::In
             | Self::SubsetEq
             | Self::IsEmptySet
             | Self::Combine(_)

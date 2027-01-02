@@ -761,7 +761,12 @@ impl<'m> Ctx<'m> {
             CoreExpr::Except { base, key, value } => self.except(b, base, key, value, rep),
             CoreExpr::Insert { base, key, value } => self.put(b, base, key, value, rep),
             CoreExpr::Convert { value, site } => self.convert(b, value, rep, *site),
-            CoreExpr::Arena { op, args, site } => self.on_arena(b, *op, args, *site),
+            CoreExpr::Arena {
+                op,
+                held,
+                args,
+                site,
+            } => self.on_arena(b, (*op, *held), args, *site),
         }
     }
 }

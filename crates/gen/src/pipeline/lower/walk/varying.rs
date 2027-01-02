@@ -55,7 +55,7 @@ impl Ctx<'_> {
     pub(super) fn on_arena(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        op: ArenaOp,
+        (op, held): (ArenaOp, Held),
         args: &[CoreVal],
         site: FaultSiteId,
     ) -> LR<StagedVal> {
@@ -71,24 +71,15 @@ impl Ctx<'_> {
             Ok(ArenaFn::MemLazy)
         };
         let f = match op {
-            ArenaOp::Eq {
-                reflexive: false,
-                held,
-            } => asked_of(held, ArenaFn::Eq, ArenaFn::EqAs, &mut xs),
-            ArenaOp::Eq {
-                reflexive: true,
-                held: functions,
-            } => {
+            ArenaOp::Eq { reflexive: false } => ArenaFn::Eq,
+            ArenaOp::Eq { reflexive: true } => {
                 let x = b.share("left_handle", xs[0].clone())?;
                 let y = b.share("right_handle", xs[1].clone())?;
                 let equal = b.let_val("equal", same_handle(&x, &y)?)?;
+                let xs = vec![x, y, StagedVal::u32(held.bits())];
                 carry(|held| {
                     b.if_then(equal.get().logical_not()?, |b| {
-                        let checked = {
-                            let mut xs = vec![x, y];
-                            let f = asked_of(functions, ArenaFn::Eq, ArenaFn::EqAs, &mut xs);
-                            held.hold(self.arena(b, f, xs, site))?
-                        };
+                        let checked = held.hold(self.arena(b, ArenaFn::Eq, xs, site))?;
                         b.assign_local(&equal, checked)
                     })
                 })?;
@@ -98,7 +89,7 @@ impl Ctx<'_> {
             ArenaOp::ProductArity(n) => membership(LazySet::Product(vec![LazySet::Any; n]))?,
             ArenaOp::RecordKey => membership(LazySet::Str)?,
             ArenaOp::IsABag => ArenaFn::IsABag,
-            ArenaOp::In { held } => asked_of(held, ArenaFn::Mem, ArenaFn::MemAs, &mut xs),
+            ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,
             ArenaOp::Combine(SetOp::Intersect) => ArenaFn::Inter,
@@ -131,6 +122,9 @@ impl Ctx<'_> {
             ArenaOp::Single => ArenaFn::Single,
             ArenaOp::Merge => ArenaFn::FuncMerge,
         };
+        if f.compares() {
+            xs.push(StagedVal::u32(held.bits()));
+        }
         self.arena(b, f, xs, site)
     }
 
@@ -477,10 +471,15 @@ impl Ctx<'_> {
         arg: StagedVal,
         parents: &[StagedLocal],
     ) -> LR<StagedVal> {
-        if parents.is_empty() {
-            return self.arena(b, op, vec![arg], None);
+        let mut args = vec![arg];
+        // a register form lists its parts in order, each comparable with the next
+        if op.compares() {
+            args.push(StagedVal::u32(Held::ANY.bits()));
         }
-        let result = b.let_val("arena", StagedVal::arena(op, vec![arg])?)?;
+        if parents.is_empty() {
+            return self.arena(b, op, args, None);
+        }
+        let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
         carry(|held| {
             b.guard(result.get().field(1)?, |b| {
                 for parent in parents.iter().rev() {
@@ -593,7 +592,8 @@ impl Ctx<'_> {
                 let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
                 self.each_whole(b, ArenaFn::Members, dom, site, &|b, _, key| {
                     let at = self.known(b, key.clone(), *k, site)?;
-                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key], site)?;
+                    let any = StagedVal::u32(Held::ANY.bits());
+                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key, any], site)?;
                     let part = self.typed(b, part, r, site)?;
                     b.assign(out.place().field(1)?.index(at.clone())?, part)?;
                     let keys = out.get().field(0)?.bit_or(u64v(1).shift_left(at)?)?;
@@ -716,19 +716,4 @@ impl Ctx<'_> {
 /// Whether two records have the same fields
 fn same_names(xs: &[(String, Rep)], ys: &[(String, Rep)]) -> bool {
     xs.len() == ys.len() && xs.iter().zip(ys).all(|((x, _), (y, _))| x == y)
-}
-
-/// `plain`, or where the operands `xs` hold functions in fewer classes than a canonical value
-/// allows, `told`, which takes the facts as one operand more
-pub(super) fn asked_of(
-    held: Held,
-    plain: ArenaFn,
-    told: ArenaFn,
-    xs: &mut Vec<StagedVal>,
-) -> ArenaFn {
-    if held == Held::ANY {
-        return plain;
-    }
-    xs.push(StagedVal::u32(held.bits()));
-    told
 }

@@ -145,10 +145,11 @@ impl<'a> Spec<'a> {
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
-        match Entered::of(e, st) {
-            Some(entered) => self.entered_value(entered, e, env, st, d),
-            None => self.form_value(e, env, st, d),
-        }
+        // what is known of the values compared now says nothing of those `e` compares
+        self.holding_any(|s| match Entered::of(e, st) {
+            Some(entered) => s.entered_value(entered, e, env, st, d),
+            None => s.form_value(e, env, st, d),
+        })
     }
 
     /// The value of a form that has it whole, before the demand

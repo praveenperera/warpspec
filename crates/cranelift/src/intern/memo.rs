@@ -82,12 +82,12 @@ pub(super) enum Part {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Literal {
-    Set,
     /// A set of values the bits are true of
-    SetAs(u32),
+    Set(u32),
     Sequence,
     Record,
-    Function,
+    /// A function on keys the bits are true of
+    Function(u32),
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -125,11 +125,10 @@ impl Literal {
     fn build(self, arena: &CompiledArena, parts: &Parts) -> (u32, bool) {
         let a = arena.get();
         match self {
-            Self::Set => gm::set_of(a, &parts.one),
-            Self::SetAs(held) => gm::set_of_as(a, &parts.one, held),
+            Self::Set(held) => gm::set_of(a, &parts.one, held),
             Self::Sequence => gm::seq_of(a, &parts.one),
             Self::Record => gm::rec_of(a, &parts.two),
-            Self::Function => gm::fun_of(a, &parts.two),
+            Self::Function(held) => gm::fun_of(a, &parts.two, held),
         }
     }
 
@@ -150,11 +149,10 @@ impl Literal {
 
     fn tag(self) -> u64 {
         match self {
-            Self::Set => 1,
-            Self::Sequence => 2,
-            Self::Record => 3,
-            Self::Function => 4,
-            Self::SetAs(held) => 5 + u64::from(held),
+            Self::Sequence => 1,
+            Self::Record => 2,
+            Self::Set(held) => 3 + 2 * u64::from(held),
+            Self::Function(held) => 4 + 2 * u64::from(held),
         }
     }
 

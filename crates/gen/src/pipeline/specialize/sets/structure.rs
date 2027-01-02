@@ -2,7 +2,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
-use warpspec_value::canon::{CanonValue, Held, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
+use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
 
 use super::super::value::{comparable, mixed};
 use super::super::{
@@ -137,10 +137,7 @@ impl<'a> Spec<'a> {
         if x_kind.converts_empty_to_record() != Some(true) {
             let empty = self.op(self.tree.set(Vec::new()), id)?;
             let is_empty = self.on_arena_or_trap(
-                ArenaOp::Eq {
-                    reflexive: true,
-                    held: Held::ANY,
-                },
+                ArenaOp::Eq { reflexive: true },
                 [have.clone(), CoreVal::Static(empty)],
                 id,
             )?;
@@ -153,10 +150,7 @@ impl<'a> Spec<'a> {
             )?;
         }
         let names = [have.clone(), CoreVal::Static(names)];
-        let here = self.on_arena_or_trap(ArenaOp::Eq {
-                    reflexive: true,
-                    held: Held::ANY,
-                }, names, id)?;
+        let here = self.on_arena_or_trap(ArenaOp::Eq { reflexive: true }, names, id)?;
         self.cond(
             here,
             |s| {
@@ -174,7 +168,7 @@ impl<'a> Spec<'a> {
                     for (key, (_, want)) in keys.iter().zip(&fields) {
                         let key = CoreVal::Static(key.clone());
                         let pair = [key.clone(), have.clone()];
-                        let held = s.on_arena(ArenaOp::In { held: Held::ANY }, pair, id)?;
+                        let held = s.on_arena(ArenaOp::In, pair, id)?;
                         s.short(true, held, |s| {
                             let v = s.apply(x.clone(), key, id)?;
                             s.member(v, want, FuncKind::Unknown, st, id)

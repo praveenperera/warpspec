@@ -1027,7 +1027,7 @@ impl Verifier<'_> {
                 self.site(*site, r)?;
                 sorts::has_dynamic(sort) || sorts::has_dynamic(&sorts::of(value))
             }
-            CoreExpr::Arena { op, args, site } => {
+            CoreExpr::Arena { op, args, site, .. } => {
                 self.site(*site, r)?;
                 let (want, result) = op.sorts();
                 *sort == result

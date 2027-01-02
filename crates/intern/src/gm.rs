@@ -288,14 +288,9 @@ pub fn is_a_bag(a: &InternArena, x: u32) -> (bool, bool) {
 /// `x = y`, raising TLC's error on values it cannot compare. Two failed results are not equal
 /// values: the comparison fails with them
 #[inline]
-pub fn eq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    on(a, [x, y], false, |[x, y]| a.rt_eq(x, y))
-}
-
-/// [`eq`] on values the bits of `held` are true of
-pub fn eq_as(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
+pub fn eq(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
     on(a, [x, y], false, |[x, y]| {
-        a.rt_eq_as(x, y, Held::from_bits(held))
+        a.holding(Held::from_bits(held)).eq(x, y)
     })
 }
 
@@ -312,14 +307,9 @@ fn literal(
 }
 
 /// The set of `xs`, sorted and deduplicated
-pub fn set_of(a: &InternArena, xs: &[u32]) -> (u32, bool) {
-    set_of_as(a, xs, Held::ANY.bits())
-}
-
-/// [`set_of`] on values the bits of `held` are true of
-pub fn set_of_as(a: &InternArena, xs: &[u32], held: u32) -> (u32, bool) {
+pub fn set_of(a: &InternArena, xs: &[u32], held: u32) -> (u32, bool) {
     literal(a, handles(xs.iter().copied()), |xs| {
-        a.intern_set_as(xs, Held::from_bits(held))
+        a.holding(Held::from_bits(held)).set(xs)
     })
 }
 
@@ -340,10 +330,10 @@ pub fn rec_of(a: &InternArena, fs: &[(u32, u32)]) -> (u32, bool) {
 }
 
 /// The function with this graph
-pub fn fun_of(a: &InternArena, kv: &[(u32, u32)]) -> (u32, bool) {
+pub fn fun_of(a: &InternArena, kv: &[(u32, u32)], held: u32) -> (u32, bool) {
     literal(a, handles(kv.iter().flat_map(|&(k, x)| [k, x])), |xs| {
         let kv = xs.as_chunks::<2>().0.iter().map(|&[k, x]| (k, x));
-        a.intern_func(kv.collect())
+        a.holding(Held::from_bits(held)).func(kv.collect())
     })
 }
 
@@ -371,31 +361,34 @@ pub fn elems(a: &InternArena, s: u32) -> (&[u32], bool) {
 
 /// `x \in s`
 #[inline]
-pub fn mem(a: &InternArena, x: u32, s: u32) -> (bool, bool) {
-    on(a, [x, s], false, |[x, s]| a.rt_mem(x, s))
-}
-
-/// [`mem`] on values the bits of `held` are true of
-pub fn mem_as(a: &InternArena, x: u32, s: u32, held: u32) -> (bool, bool) {
+pub fn mem(a: &InternArena, x: u32, s: u32, held: u32) -> (bool, bool) {
     on(a, [x, s], false, |[x, s]| {
-        a.rt_mem_as(x, s, Held::from_bits(held))
+        a.holding(Held::from_bits(held)).mem(x, s)
     })
 }
 
-pub fn union(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hon(a, [x, y], |[x, y]| a.rt_union(x, y))
+pub fn union(a: &InternArena, x: u32, y: u32, held: u32) -> (u32, bool) {
+    hon(a, [x, y], |[x, y]| {
+        a.holding(Held::from_bits(held)).union(x, y)
+    })
 }
 
-pub fn inter(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hon(a, [x, y], |[x, y]| a.rt_intersect(x, y))
+pub fn inter(a: &InternArena, x: u32, y: u32, held: u32) -> (u32, bool) {
+    hon(a, [x, y], |[x, y]| {
+        a.holding(Held::from_bits(held)).intersect(x, y)
+    })
 }
 
-pub fn diff(a: &InternArena, x: u32, y: u32) -> (u32, bool) {
-    hon(a, [x, y], |[x, y]| a.rt_diff(x, y))
+pub fn diff(a: &InternArena, x: u32, y: u32, held: u32) -> (u32, bool) {
+    hon(a, [x, y], |[x, y]| {
+        a.holding(Held::from_bits(held)).diff(x, y)
+    })
 }
 
-pub fn subseteq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
-    on(a, [x, y], false, |[x, y]| a.rt_is_subseteq(x, y))
+pub fn subseteq(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
+    on(a, [x, y], false, |[x, y]| {
+        a.holding(Held::from_bits(held)).is_subseteq(x, y)
+    })
 }
 
 pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
@@ -403,8 +396,8 @@ pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
 }
 
 /// `UNION s`
-pub fn big_union(a: &InternArena, s: u32) -> (u32, bool) {
-    hon(a, [s], |[s]| a.rt_big_union(s))
+pub fn big_union(a: &InternArena, s: u32, held: u32) -> (u32, bool) {
+    hon(a, [s], |[s]| a.holding(Held::from_bits(held)).big_union(s))
 }
 
 /// `SUBSET s`
@@ -444,8 +437,10 @@ pub fn is_tuple(a: &InternArena, x: u32, n: usize) -> bool {
 }
 
 /// `f[x]`, a sequence index included
-pub fn apply(a: &InternArena, f: u32, x: u32) -> (u32, bool) {
-    hon(a, [f, x], |[f, x]| a.rt_apply(f, x))
+pub fn apply(a: &InternArena, f: u32, x: u32, held: u32) -> (u32, bool) {
+    hon(a, [f, x], |[f, x]| {
+        a.holding(Held::from_bits(held)).apply(f, x)
+    })
 }
 
 /// `r.name`, the name a seeded string id
@@ -454,13 +449,15 @@ pub fn field(a: &InternArena, r: u32, name: u32) -> (u32, bool) {
 }
 
 /// `[f EXCEPT ![x] = v]`
-pub fn except(a: &InternArena, f: u32, x: u32, v: u32) -> (u32, bool) {
-    hon(a, [f, x, v], |[f, x, v]| a.rt_except(f, x, v))
+pub fn except(a: &InternArena, f: u32, x: u32, v: u32, held: u32) -> (u32, bool) {
+    hon(a, [f, x, v], |[f, x, v]| {
+        a.holding(Held::from_bits(held)).except(f, x, v)
+    })
 }
 
 /// `Range(f)`: the values of a function, sequence or record
-pub fn range(a: &InternArena, f: u32) -> (u32, bool) {
-    hon(a, [f], |[f]| a.rt_range(f))
+pub fn range(a: &InternArena, f: u32, held: u32) -> (u32, bool) {
+    hon(a, [f], |[f]| a.holding(Held::from_bits(held)).range(f))
 }
 
 pub fn domain(a: &InternArena, f: u32) -> (u32, bool) {
@@ -468,8 +465,10 @@ pub fn domain(a: &InternArena, f: u32) -> (u32, bool) {
 }
 
 /// `f @@ g`
-pub fn func_merge(a: &InternArena, f: u32, g: u32) -> (u32, bool) {
-    hon(a, [f, g], |[f, g]| a.rt_func_merge(f, g))
+pub fn func_merge(a: &InternArena, f: u32, g: u32, held: u32) -> (u32, bool) {
+    hon(a, [f, g], |[f, g]| {
+        a.holding(Held::from_bits(held)).func_merge(f, g)
+    })
 }
 
 /// `x :> v`

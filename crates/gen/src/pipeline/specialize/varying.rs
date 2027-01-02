@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
-use warpspec_value::canon::{CanonValue, Held, Node, Tree};
+use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::{R, Spec, sorts, unsupported};
 use crate::pipeline::core_ir::{
@@ -184,7 +184,16 @@ impl Spec<'_> {
             format!("{op:?} of values TLC fails on"),
             id,
         );
-        Ok(self.bind(CoreExpr::Arena { op, args, site }, result))
+        let held = self.functions;
+        Ok(self.bind(
+            CoreExpr::Arena {
+                op,
+                held,
+                args,
+                site,
+            },
+            result,
+        ))
     }
 
     /// [`Self::on_arena`] where TLC may answer a value of another kind rather than fail, so a
@@ -260,7 +269,7 @@ impl Spec<'_> {
         if super::members(&models).is_some_and(|xs| xs.is_empty()) {
             return Ok(self.bool(false));
         }
-        self.on_arena(ArenaOp::In { held: Held::ANY }, [x.clone(), CoreVal::Static(models)], id)
+        self.on_arena(ArenaOp::In, [x.clone(), CoreVal::Static(models)], id)
     }
 
     /// Whether `x` passes `test`, which no model value does

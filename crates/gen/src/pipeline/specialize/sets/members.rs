@@ -43,7 +43,12 @@ impl<'a> Spec<'a> {
         let r = self.order_free(known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
             s.raising(s.raising.source_demoted(), |s| {
-                s.all_members(left_val, &target, elem_kind, st, id)
+                let member = sorts::elem(&sorts::of(&left_val));
+                let test = |s: &mut Self| s.all_members(left_val, &target, elem_kind, st, id);
+                match target.compares_all(&member, s.types) {
+                    true => test(s),
+                    false => s.holding([left, right], env, st, test),
+                }
             })
         });
         self.unlisted = outer;
@@ -241,7 +246,12 @@ impl<'a> Spec<'a> {
         let unlisted = self.may_be_unlisted(st, x, env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
         let r = self.order_free(known, id, |s| {
-            s.holding([x, set], env, st, |s| s.member(xv, &sv, x_kind, st, id))
+            let compares = sv.compares_all(&sorts::of(&xv), s.types);
+            let test = |s: &mut Self| s.member(xv, &sv, x_kind, st, id);
+            match compares {
+                true => test(s),
+                false => s.holding([x, set], env, st, test),
+            }
         });
         self.unlisted = outer;
         r
@@ -811,7 +821,7 @@ impl<'a> Spec<'a> {
                     let inside = s.member(x.clone(), base, x_kind, st, id)?;
                     s.short(true, inside, |s| {
                         let benv = s.push_env(env, vec![Bound::value(x)]);
-                        s.holding_any(|s| s.truth(pred, &benv, st, "a set filter's predicate"))
+                        s.truth(pred, &benv, st, "a set filter's predicate")
                     })
                 })
             }

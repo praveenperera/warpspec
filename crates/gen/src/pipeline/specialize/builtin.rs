@@ -215,7 +215,11 @@ impl<'a> Spec<'a> {
                         .zip(&vals)
                         .all(|(a, v)| s.computed_val(st, a, env, v))
                 })?;
-                self.subseteq(arg(0), arg(1), id)
+                let members = sorts.map(|sort| sorts::elem(&sort));
+                match comparable(&members[0], &members[1], self.types) {
+                    true => self.subseteq(arg(0), arg(1), id),
+                    false => self.holding(args, env, st, |s| s.subseteq(arg(0), arg(1), id)),
+                }
             }
             B::Subset => match arg(0) {
                 CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
@@ -264,7 +268,7 @@ impl<'a> Spec<'a> {
             }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
-            B::AtAt => self.merge(args, [arg(0), arg(1)], id),
+            B::AtAt => self.merge(args, [arg(0), arg(1)], env, st, id),
             B::ColonGt if all_static(&vals).is_none() => {
                 self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id)
             }

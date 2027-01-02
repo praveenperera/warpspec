@@ -3,7 +3,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Name};
-use warpspec_value::canon::{Held, Node, OpError, ops};
+use warpspec_value::canon::{Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::entries::Evaluated;
@@ -179,7 +179,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(g), CoreVal::Static(x)) = (&f, &k) {
-            let r = ops::apply::<_, OpError>(self.tree, g, x);
+            let r = ops::apply::<_, OpError>(&self.told(), g, x);
             return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
@@ -364,7 +364,17 @@ impl<'a> Spec<'a> {
                 return unsupported("a tuple key that may exceed the arity of a lazy function");
             }
         }
-        self.apply(fv, k, id)
+        let holds = |s: &mut Self| s.apply(fv.clone(), k.clone(), id);
+        let known = match &fs {
+            Sort::Function { dom, .. } => comparable(&sorts::of(&k), dom, self.types),
+            Sort::Dynamic => false,
+            _ => true,
+        };
+        if known {
+            return holds(self);
+        }
+        let held = [self.held(st, f, env), self.held_key(st, args, env)];
+        self.holding_all(held, holds)
     }
 
     /// TLC's error where `key` is not in the evaluated `domain` of a function
@@ -436,6 +446,7 @@ impl<'a> Spec<'a> {
                 let site = self.site(FaultCause::ModuleError, error.into(), id);
                 let tuple = CoreExpr::Arena {
                     op: ArenaOp::TupleLen,
+                    held: self.functions,
                     args: vec![value.clone()],
                     site,
                 };
@@ -597,7 +608,7 @@ impl<'a> Spec<'a> {
             }
             GraphKeys::Record if ks != Sort::Str => {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena(ArenaOp::In { held: Held::ANY }, [k.clone(), dom], id);
+                return self.on_arena(ArenaOp::In, [k.clone(), dom], id);
             }
             GraphKeys::Listed => {
                 if ks == Sort::Model
@@ -650,7 +661,7 @@ impl<'a> Spec<'a> {
                 if f_kind == GraphKeys::Listed && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena_or_trap(ArenaOp::In { held: Held::ANY }, [k.clone(), dom], id);
+                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
             }
             Sort::Dynamic
                 if matches!(
@@ -659,7 +670,7 @@ impl<'a> Spec<'a> {
                 ) && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena_or_trap(ArenaOp::In { held: Held::ANY }, [k.clone(), dom], id);
+                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
             }
             Sort::Dynamic if ks == Sort::Int && self.has_arena() => {
                 // a history stored whole has no element sort in its register. Check

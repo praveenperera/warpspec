@@ -239,16 +239,14 @@ impl Sink for ArenaSink {
             ArenaFn::GetInt => pair_i64(a.get_int(u32_arg(0)?)),
             ArenaFn::GetBool => pair_bool(a.get_bool(u32_arg(0)?)),
             ArenaFn::IsABag => pair_bool(a.is_a_bag(u32_arg(0)?)),
-            ArenaFn::Eq => pair_bool(a.eq(u32_arg(0)?, u32_arg(1)?)),
-            ArenaFn::Mem => pair_bool(a.mem(u32_arg(0)?, u32_arg(1)?)),
-            ArenaFn::EqAs => pair_bool(a.eq_as(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
-            ArenaFn::MemAs => pair_bool(a.mem_as(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
-            ArenaFn::Union => pair_u32(a.union(u32_arg(0)?, u32_arg(1)?)),
-            ArenaFn::Inter => pair_u32(a.inter(u32_arg(0)?, u32_arg(1)?)),
-            ArenaFn::Diff => pair_u32(a.diff(u32_arg(0)?, u32_arg(1)?)),
-            ArenaFn::Subseteq => pair_bool(a.subseteq(u32_arg(0)?, u32_arg(1)?)),
+            ArenaFn::Eq => pair_bool(a.eq(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
+            ArenaFn::Mem => pair_bool(a.mem(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
+            ArenaFn::Union => pair_u32(a.union(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
+            ArenaFn::Inter => pair_u32(a.inter(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
+            ArenaFn::Diff => pair_u32(a.diff(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
+            ArenaFn::Subseteq => pair_bool(a.subseteq(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
             ArenaFn::Card => pair_i64(a.card(u32_arg(0)?)),
-            ArenaFn::BigUnion => pair_u32(a.big_union(u32_arg(0)?)),
+            ArenaFn::BigUnion => pair_u32(a.big_union(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Powerset => pair_u32(a.powerset(u32_arg(0)?)),
             ArenaFn::Len => pair_i64(a.len(u32_arg(0)?)),
             ArenaFn::Head => pair_u32(a.head(u32_arg(0)?)),
@@ -257,12 +255,14 @@ impl Sink for ArenaSink {
             ArenaFn::Concat => pair_u32(a.concat(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Subseq => pair_u32(a.subseq(u32_arg(0)?, i64_arg(1)?, i64_arg(2)?)),
             ArenaFn::IsTuple => Value::Bool(a.is_tuple(u32_arg(0)?, u64_arg(1)?)),
-            ArenaFn::Apply => pair_u32(a.apply(u32_arg(0)?, u32_arg(1)?)),
+            ArenaFn::Apply => pair_u32(a.apply(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
             ArenaFn::Field => pair_u32(a.field(u32_arg(0)?, u32_arg(1)?)),
-            ArenaFn::Except => pair_u32(a.except(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
-            ArenaFn::Range => pair_u32(a.range(u32_arg(0)?)),
+            ArenaFn::Except => {
+                pair_u32(a.except(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?, u32_arg(3)?))
+            }
+            ArenaFn::Range => pair_u32(a.range(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Domain => pair_u32(a.domain(u32_arg(0)?)),
-            ArenaFn::FuncMerge => pair_u32(a.func_merge(u32_arg(0)?, u32_arg(1)?)),
+            ArenaFn::FuncMerge => pair_u32(a.func_merge(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
             ArenaFn::Single => pair_u32(a.single(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::MemLazy => pair_bool(a.mem_lazy(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::SubseteqLazy => pair_bool(a.subseteq_lazy(u32_arg(0)?, u32_arg(1)?)),
@@ -283,11 +283,10 @@ impl Sink for ArenaSink {
                 a.vec_push2(u64_arg(0)?, u32_arg(1)?, u32_arg(2)?);
                 Value::Unit
             }
-            ArenaFn::SetOfVec => pair_u32(a.set_of_vec(u64_arg(0)?)),
-            ArenaFn::SetOfVecAs => pair_u32(a.set_of_vec_as(u64_arg(0)?, u32_arg(1)?)),
+            ArenaFn::SetOfVec => pair_u32(a.set_of_vec(u64_arg(0)?, u32_arg(1)?)),
             ArenaFn::SeqOfVec => pair_u32(a.seq_of_vec(u64_arg(0)?)),
             ArenaFn::RecOfVec => pair_u32(a.rec_of_vec(u64_arg(0)?)),
-            ArenaFn::FunOfVec => pair_u32(a.fun_of_vec(u64_arg(0)?)),
+            ArenaFn::FunOfVec => pair_u32(a.fun_of_vec(u64_arg(0)?, u32_arg(1)?)),
         })
     }
 }

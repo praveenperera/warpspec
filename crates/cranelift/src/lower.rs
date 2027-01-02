@@ -1790,11 +1790,11 @@ impl<'a> Tr<'a, '_> {
             ));
         }
         let (params, ret) = f.sig();
-        if params.len() != args.len() || args.len() > 3 {
+        if params.len() != args.len() || args.len() > crate::intern::ARGS {
             return Err(format!("gm::{}: argument count", f.name()));
         }
         let mut sig = Signature::new(self.syms.call_conv());
-        for _ in 0..4 {
+        for _ in 0..=crate::intern::ARGS {
             sig.params.push(AbiParam::new(types::I64));
         }
         sig.returns.push(AbiParam::new(types::I64));
@@ -1812,7 +1812,7 @@ impl<'a> Tr<'a, '_> {
                 (true, false) => self.b.ins().uextend(types::I64, v),
             });
         }
-        while vals.len() < 4 {
+        while vals.len() <= crate::intern::ARGS {
             vals.push(self.b.ins().iconst(types::I64, 0));
         }
         let callee = self.import(Import::Arena(f));

@@ -66,7 +66,9 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(cs) = all_static(&vs) {
-            return self.op(ops::set::<_, OpError>(&self.told(), cs), id).map(CoreVal::Static);
+            return self
+                .op(ops::set::<_, OpError>(&self.told(), cs), id)
+                .map(CoreVal::Static);
         }
         if (self.order == super::super::OperandOrder::OnDemand || vs.len() < 2)
             && self.needs_arena(&vs.iter().collect::<Vec<_>>())

@@ -296,6 +296,8 @@ impl GraphDomain {
 /// function of a class takes it away
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Held {
+    /// Whether a function on `1..n`, the empty one included, may be a `TupleValue`
+    pub tuples: bool,
     /// Whether a function on strings may be a `RecordValue`
     pub records: bool,
     /// Whether a function on strings may be an `FcnRcdValue`, as `[x \in S |-> e]` builds
@@ -304,16 +306,28 @@ pub struct Held {
     pub functions_on_intervals: bool,
     /// Whether a nonempty sequence may be an `FcnRcdValue`, on an interval or a listed domain
     pub functions_on_indices: bool,
+    /// Whether the empty function or one with an integer key may be an `FcnRcdValue` on a
+    /// domain that is no interval
+    pub functions_on_lists: bool,
+    /// Whether a set may be one TLC has not listed, such as `S \X T`. It compares two of those
+    /// by their parts, which can fail where their members differ and differ where those fail
+    pub unlisted: bool,
 }
 
 impl Held {
     /// Every class
     pub const ANY: Held = Held {
+        tuples: true,
         records: true,
         functions_on_strings: true,
         functions_on_intervals: true,
         functions_on_indices: true,
+        functions_on_lists: true,
+        unlisted: true,
     };
+
+    /// What holds of values without functions or sets
+    pub const NONE: Held = Held::from_bits(0);
 
     /// The facts as the bits of a word, which [`Held::from_bits`] reads
     pub const fn bits(self) -> u32 {
@@ -321,6 +335,9 @@ impl Held {
             | (self.functions_on_strings as u32) << 1
             | (self.functions_on_intervals as u32) << 2
             | (self.functions_on_indices as u32) << 3
+            | (self.tuples as u32) << 4
+            | (self.functions_on_lists as u32) << 5
+            | (self.unlisted as u32) << 6
     }
 
     /// The facts [`Held::bits`] gave as `bits`
@@ -330,6 +347,9 @@ impl Held {
             functions_on_strings: bits & 2 != 0,
             functions_on_intervals: bits & 4 != 0,
             functions_on_indices: bits & 8 != 0,
+            tuples: bits & 16 != 0,
+            functions_on_lists: bits & 32 != 0,
+            unlisted: bits & 64 != 0,
         }
     }
 
@@ -339,18 +359,34 @@ impl Held {
         Self::from_bits(self.bits() | o.bits())
     }
 
-    /// Whether a function with this domain may be of class `kind`
-    #[inline]
+    /// Whether a function with this domain may be of class `kind`. Every class may hold it where
+    /// the facts leave none, as then there is no such function
     pub const fn admits(self, kind: FcnKind, domain: GraphDomain) -> bool {
-        match (kind, domain) {
-            (FcnKind::Record, _) => self.records || !self.functions_on_strings,
-            (FcnKind::DomainFcn, GraphDomain::Fields) => self.functions_on_strings,
-            (FcnKind::IntervalFcn, GraphDomain::Sequence) => {
-                self.functions_on_intervals && self.functions_on_indices
+        self.leaves(kind, domain) || {
+            let kinds = domain.kinds();
+            let mut i = 0;
+            while i < kinds.len() {
+                if self.leaves(kinds[i], domain) {
+                    return false;
+                }
+                i += 1;
             }
-            (FcnKind::DomainFcn, GraphDomain::Sequence) => self.functions_on_indices,
-            (FcnKind::IntervalFcn, _) => self.functions_on_intervals,
-            (FcnKind::Tuple | FcnKind::DomainFcn, _) => true,
+            true
+        }
+    }
+
+    const fn leaves(self, kind: FcnKind, domain: GraphDomain) -> bool {
+        let indices = self.functions_on_indices || !matches!(domain, GraphDomain::Sequence);
+        match (kind, domain) {
+            (FcnKind::Tuple, _) => self.tuples,
+            (FcnKind::Record, _) => self.records,
+            (FcnKind::IntervalFcn, _) => self.functions_on_intervals && indices,
+            (FcnKind::DomainFcn, GraphDomain::Fields) => self.functions_on_strings,
+            (FcnKind::DomainFcn, GraphDomain::Listed) => true,
+            (
+                FcnKind::DomainFcn,
+                GraphDomain::Empty | GraphDomain::Sequence | GraphDomain::Integers,
+            ) => self.functions_on_lists && indices,
         }
     }
 }

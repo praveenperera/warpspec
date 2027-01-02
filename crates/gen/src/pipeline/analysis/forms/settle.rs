@@ -12,7 +12,9 @@ use super::super::callgraph::kept;
 use super::class::{SetClass, bound};
 use super::scope::Slots;
 use super::variables::Given;
-use super::{Asked, DEPTH, ExceptUpdate, Forms, HeldClass, MAX_REPEATS, Origin, STEPS, ShapeFrames};
+use super::{
+    Asked, DEPTH, ExceptUpdate, Forms, HeldClass, MAX_REPEATS, Origin, STEPS, ShapeFrames,
+};
 
 impl<'a, 'v> Forms<'a, 'v> {
     /// Whether every set and function inside `e` satisfies `asked`
@@ -84,6 +86,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             _ => None,
         };
         let no_record = class == Some(HeldClass::Record);
+        let no_tuple = class == Some(HeldClass::Tuple);
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::EvalError(_)
@@ -178,7 +181,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     _ => true,
                 }) && all(xs)
             }
-            ExprKind::Tuple(xs) => !listed && all(xs),
+            ExprKind::Tuple(xs) => !listed && !no_tuple && all(xs),
             ExprKind::Record(fs) => {
                 self.asked != Asked::Listed && !no_record && fs.iter().all(|(_, x)| of(x))
             }
@@ -187,7 +190,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 // each of a part's repeats is walked with every member of the others
                 Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
                 Asked::Unique => all(xs),
-                Asked::Without(_) => all(xs),
+                Asked::Without(_) => !no_tuple && all(xs),
                 _ => (built || tuples || non_interval) && all(xs),
             },
             ExprKind::RecordSet(fs) => match self.asked {
@@ -261,10 +264,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                     }
                     Asked::Tuples => binds.len() > 1 || self.no_sequence(&binds[0].set),
                     Asked::Without(class) => {
-                        // the keys of several names are tuples
-                        (matches!(binds.as_slice(), [b] if b.tuple) || binds.len() > 1 || {
-                            self.keeps_out_of(class, &binds[0].set, frames, next)
-                        }) && binds.iter().all(|b| of(&b.set))
+                        let keys = match binds.as_slice() {
+                            [b] => self.keeps_out_of(class, &b.set, frames, next),
+                            // the keys are tuples, and there may be none
+                            _ => !matches!(class, HeldClass::Tuple | HeldClass::OnList),
+                        };
+                        keys && binds.iter().all(|b| of(&b.set))
                     }
                     Asked::Records => false,
                     Asked::Listed => {
@@ -336,18 +341,23 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 B::Intersect | B::SetMinus => {
                     if listed || enum_sets || non_interval || class.is_some() {
-                        (non_interval || class.is_some() || self.class(e, frames, next) == SetClass::Enumerated)
+                        (non_interval
+                            || class.is_some()
+                            || self.class(e, frames, next) == SetClass::Enumerated)
                             && self.settled_parts(e, frames, next)
                     } else {
                         (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
                 }
-                B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
+                B::Head if no_tuple => all(args),
+                B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => {
+                    !listed && !no_tuple && all(args)
+                }
                 B::ColonGt if let Some(class) = class => {
                     self.key_kept_out(class, &args[0], frames) && all(args)
                 }
                 // it makes an `FcnRcdValue` of a tuple or a record
-                B::AtAt if class.is_some() => no_record && all(args),
+                B::AtAt if class.is_some() => (no_record || no_tuple) && all(args),
                 B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
                 B::Domain if counted => of(&args[0]),
                 B::Domain if self.asked == Asked::EmptyReduced => false,
@@ -416,6 +426,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
                 B::Subset if counted || self.asked == Asked::EmptyReduced => of(&args[0]),
+                B::Seq | B::SelectSeq if no_tuple => false,
                 B::Subset | B::Seq | B::SelectSeq => {
                     (built || tuples || non_interval || class.is_some()) && of(&args[0])
                 }
@@ -519,7 +530,10 @@ impl<'a> Forms<'a, '_> {
                 ) && fs.iter().all(|(_, x)| of(x))
             }
             ExprKind::Product(xs) => {
-                !matches!(self.asked, Asked::Listed | Asked::Records) && xs.iter().all(of)
+                !matches!(
+                    self.asked,
+                    Asked::Listed | Asked::Records | Asked::Without(HeldClass::Tuple)
+                ) && xs.iter().all(of)
             }
             ExprKind::SetFilter(b, _) => of(&b.set),
             ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
@@ -528,7 +542,10 @@ impl<'a> Forms<'a, '_> {
                 }
                 (BuiltinId::Subset, [x]) => of(x),
                 (BuiltinId::Seq, [x]) => {
-                    !matches!(self.asked, Asked::Listed | Asked::Records) && of(x)
+                    !matches!(
+                        self.asked,
+                        Asked::Listed | Asked::Records | Asked::Without(HeldClass::Tuple)
+                    ) && of(x)
                 }
                 (BuiltinId::Union, [a, b]) => of(a) && of(b),
                 (BuiltinId::Intersect, [a, b]) => {
