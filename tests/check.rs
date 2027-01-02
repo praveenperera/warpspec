@@ -7220,27 +7220,35 @@ Next == UNCHANGED <<x, y>>
         );
     }
 
-    /// A safety search that fills a fixed frontier sizes no liveness pass, and the invariant one
-    /// with room finds violated is not the failure TLC reports first where a PROPERTY's initial
-    /// predicate failed before it, so the CPU checks the model
+    /// The liveness pass does not order an invariant the safety search found violated after a
+    /// PROPERTY's initial predicate, which TLC reports first, so the CPU settles the check. A
+    /// frontier that fills in the same search changes nothing, and one Init overfills starts none
     #[test]
     fn an_unsized_liveness_pass_goes_to_the_cpu() {
-        for (cfg, full) in [
-            ("LiveFrontier", "frontier_full"),
-            // two initial states, more than the frontier holds
-            ("LiveFrontierInit", "frontier_overflow"),
+        let spec = "tests/specs/LiveFrontier.tla";
+        let one = [
+            "check",
+            spec,
+            "tests/specs/LiveFrontier.cfg",
+            "--frontier",
+            "1",
+        ];
+        let two = [
+            "check",
+            spec,
+            "tests/specs/LiveFrontierInit.cfg",
+            "--frontier",
+            "1",
+        ];
+        gpu_fills(&two, "frontier_overflow", "--frontier");
+        for v in [
+            cpu_settles(&one, 13, "liveness"),
+            cpu_settles(&one[..3], 13, "liveness"),
+            cpu_answers(&two, 13, "capacity"),
+            cpu_settles(&two[..3], 13, "liveness"),
         ] {
-            let cfg = format!("tests/specs/{cfg}.cfg");
-            let args = ["check", "tests/specs/LiveFrontier.tla", &cfg];
-            let sized = [&args[..], &["--frontier", "1"]].concat();
-            gpu_fills(&sized, full, "--frontier");
-            for v in [
-                cpu_answers(&sized, 13, "capacity"),
-                cpu_settles(&args, 13, "liveness"),
-            ] {
-                assert_eq!(v["violation"]["kind"], "initial", "{v}");
-                assert_eq!(v["violation"]["property"], "P", "{v}");
-            }
+            assert_eq!(v["violation"]["kind"], "initial", "{v}");
+            assert_eq!(v["violation"]["property"], "P", "{v}");
         }
     }
 
