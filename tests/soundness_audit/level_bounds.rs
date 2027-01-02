@@ -179,7 +179,7 @@ fn higher_order_let_properties_preserve_the_operators_level() {
     for (name, formula, unsupported) in [
         ("Prop1", "LET P(v) == <>(x = v) IN []Apply(P, 1)", true),
         ("Prop2", "LET P(v) == x = v IN <>Apply(P, 1)", false),
-        ("Prop3", "LET P(v) == <>(x = v) IN <>Apply(P, 1)", true),
+        ("Prop3", "LET P(v) == <>(x = v) IN <>Apply(P, 1)", false),
         (
             "Rec",
             "LET RECURSIVE P(_) P(v) == IF v = 0 THEN x = 1 ELSE P(v-1) IN <>Apply(P, 1)",
