@@ -11,7 +11,7 @@ This tip can be merged now. It closes four of the six rules, this branch's share
 | --- | --- |
 | Read Java operators' operands from one table; Word failed Java operand checks as TLC does | R09: one table (`crates/sema/src/overrides/call.rs`) gives operand order, checks and errors to the interpreter and the compiler. 9 of 10 rows, with the two commits below |
 | Compile searches that read unchanging files | `ViewSnapshot` (R09): a file an `ASSUME` writes, read in a VIEW, an invariant, a constraint or a property, in place or through a definition. `tests/file_reads.rs` |
-| Wrap bag differences as TLC's integers do | `\sqsubseteq` under `--tlc-ints` where a difference of counts leaves 32 bits, as `docs/cli.md` promises. v0.4.0 answered, wrongly in 5 of 13 cases I ran; all 13 agree with TLC now |
+| Wrap bag differences as TLC's integers do | `\sqsubseteq` under `--tlc-ints` where a difference of counts leaves 32 bits, as `docs/cli.md` promises. I ran 17 cases against TLC and all agree now. v0.4.0 gave a wrong exit code in 4 of the 11 I ran on it. `\ominus` with such counts still stops `jit`; v0.4.0 was wrong there too |
 | Expand a name once in a function kept lazy | `SortSeqRuntime` (R09) on `jit`, `auto`, `--compact` and `--spill`. No limit was raised |
 | Compile powers known only at run time | `DyadicMsgs` (R09) |
 | Answer specs whose Next has no action | R20: all 4 rows, every storage option, `--simulate`, `--skip-liveness` |
@@ -67,7 +67,7 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | `warpspec-gen` suite `pipeline_parity` | `sequences_pack_and_widen` expected a stop that is an answer now; expectation fixed with the `SortSeqRuntime` commit. The rest of the suite still runs |
 | `soundness_audit` `isfiniteset_order` and `java_callbacks_in_a_witness` | pass |
 | `tests/file_reads` (4), `warpspec-sema --lib` (79), `warpspec-interp --lib`, `warpspec-gen --lib` (85) at this tip | pass |
-| `soundness_audit` `bag_order` (48 or so) | running; its formulas agree with TLC one by one |
+| `soundness_audit` `bag_order` (23) | running; its formulas agree with TLC one by one |
 | `cargo fmt --check` | pass |
 | Running now | `tests/tlc`, `tests/schema` and `warpspec-gen --lib` at this tip, `soundness_audit` `isfiniteset_order` and `membership_eval`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
 | Not run yet | clippy, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, compile time and memory against the base |
