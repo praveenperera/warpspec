@@ -337,7 +337,9 @@ fn build_raw(
         Repeats::Called => Regions::of(program, &u, &parts, &tested),
     };
     let made = walk::Made::by(program, &fields);
-    let diagnoses = Diagnoses::of(fields.iter().zip(&var_reps), &u)?;
+    let keyed = view.as_ref().and_then(|view| view.shape.as_ref());
+    let stored = (fields.iter().zip(&var_reps)).chain(keyed.map(|k| (&k.field, &k.rep)));
+    let diagnoses = Diagnoses::of(stored, &u)?;
     let l = Lowering {
         u: &u,
         fields: &fields,

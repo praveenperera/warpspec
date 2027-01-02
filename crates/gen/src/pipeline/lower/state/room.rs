@@ -161,7 +161,7 @@ impl Limits {
 pub struct Diagnoses(Vec<(Rep, Limits)>);
 
 impl Diagnoses {
-    /// One for each kind of part in `parts` with limits to tell apart
+    /// One for each kind of part a walk stores of `parts`, where it has limits to tell apart
     pub fn of<'f>(parts: impl Iterator<Item = (&'f Field, &'f Rep)>, u: &Universes) -> LR<Self> {
         let mut all = Self::default();
         for (field, rep) in parts {
