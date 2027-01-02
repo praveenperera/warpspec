@@ -1,4 +1,9 @@
-HANDOVER: 6e95057b5b255bfc81c431a8b5b33663f600e101
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+This session continues from 6e95057b. Setup repeated in a new VM: clone, fetch, push, Rust 1.100.1, TLC `faafd1753` and the v0.4.0 binary all work, 60 GB free. Everything below the line is the handover text and is replaced part by part.
+
+---
 
 # One owner for four rules: handover
 
