@@ -315,6 +315,117 @@ fn files_go_to_the_cache_where_no_spill_directory_is_named() {
     }
 }
 
+/// Every table under every memory option, with the temporal graph's own budget at its default and
+/// at nothing: TLC's counts and verdicts each time, and every file in the one directory the run's
+/// files go to. A budget too small for the search or its graph must fill that directory, and a
+/// default one must leave it alone. The system's temporary directory is a regular file
+#[cfg(unix)]
+#[test]
+fn every_storage_option_keeps_tlcs_answer_and_one_place_for_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = fresh_dir("combinations");
+    let not_a_dir = root.join("tmp");
+    std::fs::write(&not_a_dir, "").expect("block the temporary directory");
+    let spec = root.join("Grid.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y, z\nv == <<x, y, z>>\n\
+         Init == x = 0 /\\ y = 0 /\\ z = 0\n\
+         Next == \\/ x < 15 /\\ x' = x + 1 /\\ UNCHANGED <<y, z>>\n        \
+         \\/ y < 15 /\\ y' = y + 1 /\\ UNCHANGED <<x, z>>\n        \
+         \\/ z < 15 /\\ z' = z + 1 /\\ UNCHANGED <<x, y>>\n\
+         Spec == Init /\\ [][Next]_v /\\ WF_v(Next)\n\
+         Done == <>(x = 15 /\\ y = 15 /\\ z = 15)\nNever == <>(x > 15)\n====\n",
+    )
+    .expect("write the spec");
+    let cfg = |name: &str, property: &str| {
+        let path = root.join(format!("{name}.cfg"));
+        let text = format!("SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n{property}\n");
+        std::fs::write(&path, text).expect("write the cfg");
+        path
+    };
+    let properties = [
+        (cfg("Safe", ""), false, 0),
+        (cfg("Done", "PROPERTY Done"), true, 0),
+        (cfg("Never", "PROPERTY Never"), true, 13),
+    ];
+    let tables: [&[&str]; 6] = [
+        &[],
+        &["--no-dense-bitmap"],
+        &["--fp128"],
+        &["--slots", "5000"],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--slots", "5000"],
+    ];
+    let mut ran = 0;
+    for (cfg, temporal, code) in &properties {
+        for table in tables {
+            let growing = !table.contains(&"--slots") && !table.contains(&"--compact");
+            let compact = table.contains(&"--compact");
+            for (memory, named, small) in [
+                (&[][..], false, false),
+                (&["--spill"], true, false),
+                (&["--spill", "--spill-ram", "4K"], true, true),
+                (&["--auto-ram", "4K"], false, true),
+            ] {
+                if !growing && memory.first() == Some(&"--auto-ram") {
+                    continue;
+                }
+                for graph_ram in [None, Some("0")] {
+                    let case = root.join(format!("run-{ran}"));
+                    ran += 1;
+                    let (dir, cache) = (case.join("dir"), case.join("cache"));
+                    std::fs::create_dir_all(&dir).expect("make the spill directory");
+                    let made = |d: &Path| std::fs::metadata(d).map(|m| (m.mtime(), m.mtime_nsec()));
+                    let before = made(&dir).expect("the spill directory");
+
+                    let mut cmd = warpspec(&["check"]);
+                    cmd.args([&spec, cfg]).args(["--cpu", "--cpu-backend"]);
+                    cmd.args(["jit", "--threads", "2", "--json"]).args(table);
+                    for flag in memory {
+                        cmd.arg(flag);
+                        if *flag == "--spill" {
+                            cmd.arg(&dir);
+                        }
+                    }
+                    cmd.arg("--cache-dir").arg(&cache).env("TMPDIR", &not_a_dir);
+                    if let Some(ram) = graph_ram {
+                        cmd.env("WARPSPEC_LIVE_SPILL_RAM", ram);
+                    }
+                    let out = cmd.output().expect("run warpspec");
+                    let v = json(&out);
+                    let at = format!("{} {table:?} {memory:?} {graph_ram:?}", cfg.display());
+                    assert_eq!(out.status.code(), Some(*code), "{at}: {v}");
+                    assert_eq!(counts(&v), (4096, 11521, 46), "{at}: {v}");
+
+                    // the graph has a budget of its own beside a compact table or where no
+                    // option sets one, and a share of the search's otherwise
+                    let graph_small = if compact || memory.is_empty() {
+                        graph_ram.is_some()
+                    } else {
+                        small
+                    };
+                    if *temporal {
+                        let spilled = &v["runner"]["extra"]["liveness"]["spilled"];
+                        assert_eq!(*spilled, graph_small, "{at}: {v}");
+                    }
+                    let used = small || *temporal && graph_small;
+                    let in_dir = made(&dir).expect("the spill directory") != before;
+                    let in_cache = spills_in(&cache).exists();
+                    assert_eq!((in_dir, in_cache), (used && named, used && !named), "{at}");
+                    assert_eq!(left_in(&dir), Vec::<String>::new(), "{at}");
+                    if in_cache {
+                        assert_spilled_in(&cache, &at);
+                    }
+                    std::fs::remove_dir_all(&case).expect("remove the case's files");
+                }
+            }
+        }
+    }
+    assert_eq!(ran, 126);
+}
+
 /// A compact table's search and its graph both spill under the user's directory, and the graph
 /// of one with no `--spill` under the cache. The JIT has a cache of its own here, which shows
 /// where each run's files went
