@@ -15,7 +15,7 @@ import tomllib
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
 
 CLI = "warpspec"
@@ -319,6 +319,7 @@ class Workspace:
         linked = self.dependents[owner.name] if mention.included else frozenset()
         return Claim(self.own_targets(owner), linked)
 
+    @cache
     def gated_by(self, variable: str) -> frozenset[Target]:
         """The test targets that read an environment variable, directly or through tests/support"""
         shared = "tests/support/"

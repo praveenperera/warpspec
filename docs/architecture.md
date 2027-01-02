@@ -1335,7 +1335,7 @@ Both commands use this rule. With both `VIEW` and active `SYMMETRY`, removing sy
 
 Every pull request to `master`, merge group and push to `master` runs `.github/workflows/ci.yml` on Linux. CI checks formatting, Clippy with warnings denied and the lockfiles for the workspace, `xtask/` and the standalone host crate.
 
-`scripts/ci_tests.py` plans parallel jobs for the crates, the CLI and `xtask/`. `warpspec-gen` has its own job, and `crates` runs every other library crate. The Linux `cache_eviction` + `upgrade` and `widen` + `cross_product` pairs each run in their own job. Linux splits `tests/check.rs` across eight timing-weighted jobs and `tests/tlc.rs` across three. Each test belongs to exactly one shard of its suite. A shard fails if libtest runs a different set of tests.
+`scripts/ci_tests.py` plans parallel jobs for the crates, the CLI and `xtask/`. `warpspec-gen` has its own job, and `crates` runs every other library crate. The Linux `cache_eviction` + `upgrade` and `widen` + `cross_product` pairs each run in their own job. Linux splits `tests/check.rs` and `tests/tlc.rs` across timing-weighted jobs. Each test belongs to exactly one shard of its suite. A shard fails if libtest runs a different set of tests.
 
 Pull requests run a focused part of that matrix, and merge groups, pushes to `master` and manual runs the whole of it. `scripts/ci_impact.py` decides what a changed path reaches from the cargo manifests and from the files the Rust sources name:
 
@@ -1347,6 +1347,8 @@ Pull requests run a focused part of that matrix, and merge groups, pushes to `ma
 `scripts/test_ci_tests.py` compares this model with the commands each job runs, then checks it for every tracked file.
 
 The syntax tests use pinned versions of tlaplus/Examples, CommunityModules and the TLAPS library. The `xtask` job skips the two suites that need TLC, `trace_validate` and `fuzz_diff`. The host runs its unit tests and chaos-sizing suite in a release build. Pull requests and merge groups plan affected audit workers in `audit-plan` and run fast soundness tests plus the affected audit modules across those workers. The nightly run checks all 18 soundness shards and runs differential fuzzing.
+
+The suites that compare with the `rustc` backend do so only under `WARPSPEC_TEST_RUSTC=1`. Every job of `.github/workflows/soundness-audit.yml` sets it: the soundness shards and the `rustc-check`, `rustc-tlc` and `rustc-cli` jobs, which hold every other suite that reads the variable. The workflow runs nightly and for a release tag, and `scripts/ci_tests.py validate` fails when such a suite has no job in it.
 
 On Windows, pull requests run `python3 scripts/ci_tests.py run windows-tlc-smoke` for exit codes, output frames, file access, views and compiled backends. Merge groups, pushes to `master`, manual CI runs and nightly runs use the full `tests/tlc.rs` suite.
 
