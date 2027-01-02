@@ -195,8 +195,9 @@ pub struct Report {
     /// `_POSSIBLE`'s register on TLC's workers once the search is done; None when the cfg
     /// names no `_POSSIBLE`
     pub possible: Option<PossibleRegisters>,
-    /// The numeric registers `TLCSet` left set
-    pub regs: Vec<i64>,
+    /// Final values of numeric TLC registers (`TLCSet`/`TLCGet`) as TLA+ text, for
+    /// `POSTCONDITION` evaluation after the search finishes
+    pub regs: BTreeMap<i64, String>,
     /// What TLC's ALIAS and POSTCONDITIONs did, where the check ran them itself
     /// ([`crate::FinalizerOwner`])
     pub finalized: Option<Finalized>,

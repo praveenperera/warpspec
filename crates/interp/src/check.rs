@@ -101,9 +101,17 @@ pub(crate) fn conclude<T>(
             Stop::Unsupported("runtime file writes with a trace that TLC may reconstruct".into()),
         ));
     }
-    let regs = (m.registers.values.borrow().keys())
-        .filter_map(|k| match k {
-            crate::eval::Register::Index(id) => Some(*id),
+    let regs = m
+        .registers
+        .values
+        .borrow()
+        .iter()
+        .filter_map(|(k, v)| match k {
+            crate::eval::Register::Index(id) => {
+                // TLC reads no register here, so this may not count as the spec's read of one
+                let text = prog.exec_names.rehearse(|| v.to_string());
+                Some((*id, text))
+            }
             crate::eval::Register::Named(_) => None,
         })
         .collect();

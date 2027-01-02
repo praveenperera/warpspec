@@ -11,6 +11,7 @@
 pub(super) mod keep;
 
 use std::{
+    collections::BTreeMap,
     num::{NonZeroU32, NonZeroU64},
     process::ExitCode,
     sync::Arc,
@@ -330,7 +331,7 @@ fn build_report(
             coverage: None,
             dump: None,
             possible: None,
-            regs: Vec::new(),
+            regs: BTreeMap::new(),
             finalized: None,
         },
         finalized: Finalized {
