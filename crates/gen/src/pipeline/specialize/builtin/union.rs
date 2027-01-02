@@ -7,7 +7,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
 use super::super::sets::TupleWidth;
-use super::super::value::comparable;
+use super::super::value::{comparable, members_incomparable};
 use super::super::{R, Spec, St, members, sorts, unsupported};
 use super::Listing;
 use crate::pipeline::analysis::{Application, application};
@@ -380,6 +380,24 @@ impl<'a> Spec<'a> {
                 ),
                 SetOp::Difference => self.cond(a_empty, |_| Ok(empty.clone()), combine),
             };
+        }
+        // what both list fails at its first comparison, so only an empty side gives a value
+        if op != SetOp::Union && reduces == [true, true] && members_incomparable(&sa, &sb) {
+            let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+            let a_empty = self.is_empty_set(&a, id)?;
+            return self.cond(
+                a_empty,
+                |_| Ok(empty.clone()),
+                |s| {
+                    let b_empty = s.is_empty_set(&b, id)?;
+                    let kept = if op == SetOp::Difference { &a } else { &empty };
+                    s.cond(
+                        b_empty,
+                        |_| Ok(kept.clone()),
+                        |s| s.never_equal([&sa, &sb], id),
+                    )
+                },
+            );
         }
         if !matches!(sa, Sort::Set(_))
             || !matches!(sb, Sort::Set(_))

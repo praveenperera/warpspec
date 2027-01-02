@@ -330,19 +330,14 @@ impl<'a> Spec<'a> {
             }
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
-                if let (Some(ca), Some(cb)) = (disjoint_value_class(&sa), disjoint_value_class(&sb))
-                    && ca != cb
-                {
-                    return self.fail(
-                        FaultCause::EvalError,
-                        format!(
-                            "Attempted to check equality of incompatible values ({sa:?} and {sb:?})"
-                        ),
-                        id,
-                    );
+                if incomparable(&sa, &sb) {
+                    return self.never_equal([&sa, &sb], id);
                 }
                 if !comparable(&sa, &sb, self.types) {
                     if !self.has_arena() {
+                        if members_incomparable(&sa, &sb) {
+                            return self.eq_by_size([&a, &b], id);
+                        }
                         return mixed(
                             id,
                             format!(
@@ -431,6 +426,43 @@ impl<'a> Spec<'a> {
         })
     }
 
+    /// TLC's error for a comparison of two kinds of value, whatever the values
+    pub(in crate::pipeline::specialize) fn never_equal(
+        &mut self,
+        [a, b]: [&Sort; 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.fail(
+            FaultCause::EvalError,
+            format!("Attempted to check equality of incompatible values ({a:?} and {b:?})"),
+            id,
+        )
+    }
+
+    /// `a = b` for sets of members that never compare: TLC looks at their sizes first
+    fn eq_by_size(&mut self, [a, b]: [&CoreVal; 2], id: Option<ExprId>) -> R<CoreVal> {
+        let (n, m) = (self.members_count(a, id)?, self.members_count(b, id)?);
+        let same = self.eq(n, m, id)?;
+        let no = self.bool(false);
+        self.cond(
+            same,
+            |s| {
+                let empty = s.is_empty_set(a, id)?;
+                let yes = s.bool(true);
+                let kinds = [&sorts::of(a), &sorts::of(b)];
+                s.cond(empty, |_| Ok(yes), |s| s.never_equal(kinds, id))
+            },
+            |_| Ok(no),
+        )
+    }
+
+    fn members_count(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match set {
+            CoreVal::Static(c) if let Some(xs) = members(c) => self.int(xs.len()),
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => self.cardinality(set.clone(), id),
+        }
+    }
+
     /// `x \in set` for an evaluated set
     pub(in crate::pipeline::specialize) fn contains(
         &mut self,
@@ -461,7 +493,18 @@ impl<'a> Spec<'a> {
         if !matches!(ss, Sort::Set(_)) {
             return unsupported("membership in a value whose sort is no set");
         }
-        if !comparable(&sorts::of(&x), &sorts::elem(&ss), self.types) {
+        let (sx, member) = (sorts::of(&x), sorts::elem(&ss));
+        if incomparable(&sx, &member) {
+            // TLC compares it with the first member, if there is one
+            let empty = self.is_empty_set(&set, id)?;
+            let outside = self.bool(false);
+            return self.cond(
+                empty,
+                |_| Ok(outside),
+                |s| s.never_equal([&sx, &member], id),
+            );
+        }
+        if !comparable(&sx, &member, self.types) {
             return mixed(
                 id,
                 "membership of a value of another sort than the set's members".into(),
@@ -511,6 +554,18 @@ impl<'a> Spec<'a> {
             || !matches!(sb, Sort::Set(_))
             || !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
         {
+            if members_incomparable(&sa, &sb) {
+                let none = self.is_empty_set(&a, id)?;
+                let (yes, no) = (self.bool(true), self.bool(false));
+                return self.cond(
+                    none,
+                    |_| Ok(yes),
+                    |s| {
+                        let empty = s.is_empty_set(&b, id)?;
+                        s.cond(empty, |_| Ok(no), |s| s.never_equal([&sa, &sb], id))
+                    },
+                );
+            }
             return mixed(
                 id,
                 "a subset test of sets whose members TLC may compare by receiver".into(),
@@ -664,6 +719,16 @@ pub(super) fn disjoint_value_class(s: &Sort) -> Option<u8> {
         | Sort::Function { .. } => Some(4),
         Sort::Bottom | Sort::Symbol | Sort::Model | Sort::Dynamic => None,
     }
+}
+
+/// Whether TLC raises an error on comparing any value of `a` with any of `b`
+pub(in crate::pipeline::specialize) fn incomparable(a: &Sort, b: &Sort) -> bool {
+    matches!((disjoint_value_class(a), disjoint_value_class(b)), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether `a` and `b` are sets, and no member of one compares with any of the other
+pub(in crate::pipeline::specialize) fn members_incomparable(a: &Sort, b: &Sort) -> bool {
+    matches!((a, b), (Sort::Set(a), Sort::Set(b)) if incomparable(a, b))
 }
 
 /// Whether TLC compares values of sorts `a` and `b` by value alone, with no error a receiver

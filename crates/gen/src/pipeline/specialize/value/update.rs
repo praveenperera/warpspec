@@ -9,7 +9,7 @@ use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
 use super::build::ranked;
-use super::compare::{COMPARED_KEYS, comparable, disjoint_value_class, mixed};
+use super::compare::{COMPARED_KEYS, comparable, disjoint_value_class, incomparable, mixed};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
 
@@ -500,7 +500,7 @@ fn never_a_key(key: &Sort, f: &Sort) -> bool {
         | Sort::Set(_)
         | Sort::Dynamic => return false,
     };
-    matches!((disjoint_value_class(key), disjoint_value_class(keys)), (Some(a), Some(b)) if a != b)
+    incomparable(key, keys)
 }
 
 /// Whether only a function TLC lists has keys of sort `dom`: those of a tuple and of a function on

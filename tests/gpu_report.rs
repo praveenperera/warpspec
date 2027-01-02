@@ -642,3 +642,113 @@ fn a_view_error_on_an_initial_state_is_ineligible() {
         "{v}"
     );
 }
+
+/// A value TLC may not have built answers on a GPU where both of its forms do, and so do sets
+/// whose members are of kinds that never compare. PTX and NVRTC read one compiled form
+#[test]
+fn values_held_in_either_form_are_eligible() {
+    let models = [
+        ("specs/regress/LazyAlias.tla", "specs/regress/LazyAlias.cfg"),
+        ("specs/regress/LazyApply.tla", "specs/regress/LazyApply.cfg"),
+        (
+            "specs/regress/MapLazy.tla",
+            "specs/regress/MapLazyHolds.cfg",
+        ),
+        (
+            "specs/regress/RecAccumLoop.tla",
+            "specs/regress/RecAccumLoop.cfg",
+        ),
+        (
+            "specs/regress/SparseDiffKind.tla",
+            "specs/regress/SparseDiffKind.cfg",
+        ),
+        (
+            "specs/regress/SparseEmptyEq.tla",
+            "specs/regress/SparseEmptyEq.cfg",
+        ),
+        (
+            "specs/regress/SparseEqClash.tla",
+            "specs/regress/SparseEqClash.cfg",
+        ),
+        (
+            "specs/regress/SparseEqClass.tla",
+            "specs/regress/SparseEqClass.cfg",
+        ),
+        (
+            "specs/regress/SparseEqSizeKind.tla",
+            "specs/regress/SparseEqSizeKind.cfg",
+        ),
+        (
+            "specs/regress/SparseMemClass.tla",
+            "specs/regress/SparseMemClass.cfg",
+        ),
+        (
+            "specs/regress/SparseMemKind.tla",
+            "specs/regress/SparseMemKind.cfg",
+        ),
+        (
+            "specs/regress/SparseSubsetCap.tla",
+            "specs/regress/SparseSubsetCap.cfg",
+        ),
+        (
+            "specs/regress/SparseSubsetKind.tla",
+            "specs/regress/SparseSubsetKind.cfg",
+        ),
+        (
+            "specs/regress/SubsetFilter.tla",
+            "specs/regress/SubsetFilter.cfg",
+        ),
+        (
+            "specs/regress/SubsetFilterEqual.tla",
+            "specs/regress/SubsetFilterEqual.cfg",
+        ),
+        (
+            "specs/regress/SubsetFilterForms.tla",
+            "specs/regress/SubsetFilterForms.cfg",
+        ),
+        (
+            "specs/regress/SubstScope.tla",
+            "specs/regress/SubstScope.cfg",
+        ),
+        (
+            "tests/specs/ListedSeqOps.tla",
+            "tests/specs/ListedSeqOps.cfg",
+        ),
+        (
+            "tests/specs/ListedSubSeqAlwaysError.tla",
+            "tests/specs/ListedSubSeqAlwaysError.cfg",
+        ),
+        (
+            "tests/specs/ListedSubSeqEdgeCases.tla",
+            "tests/specs/ListedSubSeqEdgeCases.cfg",
+        ),
+        (
+            "tests/specs/ListedSubSeqError.tla",
+            "tests/specs/ListedSubSeqError.cfg",
+        ),
+        (
+            "tests/specs/tier0/StandardReplace.tla",
+            "tests/specs/tier0/StandardReplace.cfg",
+        ),
+        (
+            "tests/specs/tlc/cases/runtime_set_kind_clash/M.tla",
+            "tests/specs/tlc/cases/runtime_set_kind_clash/M.cfg",
+        ),
+    ];
+    for (spec, cfg) in models {
+        for backend in ["ptx", "nvrtc"] {
+            let mut check = warpspec(&["check", spec, cfg, "--gpu-report", "--json"]);
+            check
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("CUDA_VISIBLE_DEVICES", "");
+            if backend == "nvrtc" {
+                check.env("WARPSPEC_CUDA_BACKEND", backend);
+            }
+            let out = check.output().expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{cfg} on {backend}: {v}");
+            assert_eq!(v["eligible"], true, "{cfg} on {backend}: {v}");
+            assert_eq!(v["blockers"], json!([]), "{cfg} on {backend}: {v}");
+        }
+    }
+}
