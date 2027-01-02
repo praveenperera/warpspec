@@ -233,7 +233,12 @@ impl<'a> Spec<'a> {
     }
 
     /// `made` with its value as demand `d` asks for it
-    fn demanded(&mut self, made: Evaluated, d: Demand, id: Option<ExprId>) -> R<Evaluated> {
+    pub(super) fn demanded(
+        &mut self,
+        made: Evaluated,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         Ok(Evaluated {
             value: self.demand(made.value, d, id)?,
             ..made
@@ -251,7 +256,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let entry = self.kept_entry(owned, key, body, env, st, id)?;
-        self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
+        self.entry_value(entry, st, d)
     }
 
     /// The value of a built-in, with the entries TLC gives a set it combines

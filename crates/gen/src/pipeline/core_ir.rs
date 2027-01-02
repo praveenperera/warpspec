@@ -1169,6 +1169,15 @@ impl CoreBuilder {
         (self.temps.len(), self.sites.len(), self.effects) == (mark.temps, mark.sites, mark.effects)
     }
 
+    /// The fault a walk since `mark` ended with at `site`, where it wrote nothing else
+    pub fn only_raised(&self, mark: Mark, site: FaultSiteId) -> Option<&FaultSite> {
+        let quiet = (self.temps.len(), self.effects) == (mark.temps, mark.effects);
+        match self.sites.get(mark.sites..)? {
+            [only] if quiet && only.id == site => Some(only),
+            _ => None,
+        }
+    }
+
     /// Takes back every temporary, site and effect number written since `mark`, whose nested
     /// scopes the caller has closed and dropped
     pub fn rewind(&mut self, mark: Mark) {

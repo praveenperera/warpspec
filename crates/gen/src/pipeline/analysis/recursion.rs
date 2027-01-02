@@ -16,14 +16,19 @@ use warpspec_value::canon::CanonValue;
 /// What a recursive definition's calls to itself do to its arguments
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecursionPlan {
-    /// Every call makes the argument `param` smaller
-    Shrinking { param: usize, by: Shrink },
+    /// Every call makes the argument `param` smaller. A `chain` makes one call at most on any
+    /// path, so unfolding it adds the same at every level
+    Shrinking {
+        param: usize,
+        by: Shrink,
+        chain: bool,
+    },
     /// As [`Self::Shrinking`], and every call is the last thing its caller does
     Loop(LoopShape),
     /// No argument is seen to shrink. A definition evaluated twice on the same arguments
     /// never ends, so the values they may have bound its levels. Bit `i` of `kept` says that
-    /// every call passes the argument `i` on as it is
-    General { kept: u64 },
+    /// every call passes the argument `i` on as it is. A `chain` is as for [`Self::Shrinking`]
+    General { kept: u64, chain: bool },
 }
 
 /// How an argument shrinks
@@ -48,14 +53,25 @@ impl RecursionPlan {
     /// The argument every call shrinks, where there is one
     pub fn measure(self) -> Option<(usize, Shrink)> {
         match self {
-            Self::Shrinking { param, by } | Self::Loop(LoopShape { param, by }) => {
+            Self::Shrinking { param, by, .. } | Self::Loop(LoopShape { param, by }) => {
                 Some((param, by))
             }
             Self::General { .. } => None,
         }
     }
 
-    const UNKNOWN: Self = Self::General { kept: 0 };
+    /// Whether a path makes one call at most
+    pub fn is_chain(self) -> bool {
+        match self {
+            Self::Shrinking { chain, .. } | Self::General { chain, .. } => chain,
+            Self::Loop(_) => true,
+        }
+    }
+
+    const UNKNOWN: Self = Self::General {
+        kept: 0,
+        chain: false,
+    };
 }
 
 /// The plan of every recursive definition the program has
@@ -452,8 +468,10 @@ fn classify(group: &[Member]) -> RecursionPlan {
     let names: Vec<Itself> = group.iter().map(|m| m.itself).collect();
     let params = group.iter().map(|m| m.params).min().unwrap_or(0);
     let mut calls = Calls::new(&names, params, 1);
+    let mut chain = true;
     for m in group {
         calls.visit(m.body, true);
+        chain &= Calls::new(&names, params, 1).on_a_path(m.body) <= 1;
     }
     let Some(shrinks) = &calls.shrinks else {
         return RecursionPlan::UNKNOWN;
@@ -464,8 +482,11 @@ fn classify(group: &[Member]) -> RecursionPlan {
         Some((param, by)) if calls.tail && group.len() == 1 => {
             RecursionPlan::Loop(LoopShape { param, by })
         }
-        Some((param, by)) => RecursionPlan::Shrinking { param, by },
-        None => RecursionPlan::General { kept: calls.kept },
+        Some((param, by)) => RecursionPlan::Shrinking { param, by, chain },
+        None => RecursionPlan::General {
+            kept: calls.kept,
+            chain,
+        },
     }
 }
 
@@ -572,6 +593,72 @@ impl<'c, 'p> Calls<'c, 'p> {
             }
             _ => e.each_child(&mut |c| self.visit(c, false)),
         }
+    }
+
+    /// How many calls of the group one path through `e` makes at most. What may be evaluated
+    /// more than once, such as the body of a quantifier, counts as more than one
+    fn on_a_path(&mut self, e: &'p Expr) -> usize {
+        let many = |calls: usize| calls * 2;
+        if let Some((_, args)) = self.call(e) {
+            return 1 + args.iter().map(|a| self.on_a_path(a)).sum::<usize>();
+        }
+        match &e.kind {
+            ExprKind::If(c, a, b) => self.on_a_path(c) + self.on_a_path(a).max(self.on_a_path(b)),
+            ExprKind::Case(arms, other) => {
+                let guards = arms.iter().map(|(p, _)| self.on_a_path(p)).sum::<usize>();
+                let values = arms.iter().map(|(_, x)| x).chain(other.as_deref());
+                guards + values.map(|x| self.on_a_path(x)).max().unwrap_or(0)
+            }
+            ExprKind::Let(g, body) => {
+                self.frames.push(Some(g));
+                let mut calls = self.on_a_path(body);
+                for d in &g.defs {
+                    let own = usize::from(!d.params.is_empty());
+                    let here = self.on_a_path_within(own, &d.body);
+                    // one without parameters is evaluated once
+                    calls += if own == 0 { here } else { many(here) };
+                }
+                self.frames.pop();
+                calls
+            }
+            ExprKind::Quant(_, binds, body)
+            | ExprKind::SetMap(body, binds)
+            | ExprKind::FuncCons(binds, body) => {
+                let sets = binds.iter().map(|b| self.on_a_path(&b.set)).sum::<usize>();
+                sets + many(self.on_a_path_within(binds.len(), body))
+            }
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                self.on_a_path(&b.set) + many(self.on_a_path_within(1, body))
+            }
+            ExprKind::Lambda(l) => many(self.on_a_path_within(1, &l.body)),
+            ExprKind::Except(f, ups) => {
+                let updates = (ups.iter())
+                    .map(|(path, x)| {
+                        let mut keys = 0;
+                        for el in path {
+                            if let hir::PathEl::Idx(ix) = el {
+                                keys += ix.iter().map(|i| self.on_a_path(i)).sum::<usize>();
+                            }
+                        }
+                        keys + self.on_a_path_within(1, x)
+                    })
+                    .sum::<usize>();
+                self.on_a_path(f) + updates
+            }
+            _ => {
+                let mut calls = 0;
+                e.each_child(&mut |c| calls += self.on_a_path(c));
+                calls
+            }
+        }
+    }
+
+    fn on_a_path_within(&mut self, frames: usize, e: &'p Expr) -> usize {
+        let depth = self.frames.len();
+        self.frames.resize(depth + frames, None);
+        let calls = self.on_a_path(e);
+        self.frames.truncate(depth);
+        calls
     }
 
     fn within(&mut self, frames: usize, e: &'p Expr) {

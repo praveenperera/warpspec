@@ -5,6 +5,7 @@ use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, OpId, VarId};
 
+use super::super::deep::Call;
 use super::super::entries::{Evaluated, LazyListings};
 use super::super::env::{
     Bound, Callable, Env, LazyArgument, LookupCtx, NameId, Named, NamedKey, lookup,
@@ -483,6 +484,9 @@ impl<'a> Spec<'a> {
         f: impl FnOnce(&mut Self) -> R<T>,
     ) -> R<T> {
         if self.depth >= MAX_UNFOLD {
+            if let Some(stages) = &mut self.stages {
+                stages.nests_too_deep();
+            }
             return Err(Halt::from(DeclineReason::UnboundedRecursion {
                 scc: Vec::new(),
                 why: format!("operator calls nest past {MAX_UNFOLD} levels"),
@@ -576,9 +580,23 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<Evaluated> {
-        self.called(c, args, env, st, |s, body, env| {
-            s.evaluated(body, env, st, d)
-        })
+        let (body, env) = self.call_frame(c, args, env)?;
+        match self.recursion_plan(c) {
+            Some(plan) => {
+                let constant = match c {
+                    Callable::Global(op) => self.constant_call(*op),
+                    Callable::Lambda(..) | Callable::Let(..) => false,
+                };
+                let call = Call {
+                    plan,
+                    body,
+                    env,
+                    constant,
+                };
+                self.recursive_value(&call, st, d)
+            }
+            None => self.unfold(|s| s.evaluated(body, &env, st, d)),
+        }
     }
 
     /// The body of the operator `c`, the frames outside its own, and whether TLC's conversion

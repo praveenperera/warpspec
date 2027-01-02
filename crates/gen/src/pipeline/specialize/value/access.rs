@@ -70,7 +70,7 @@ impl<'a> Spec<'a> {
         match self.selected_constructor(f, env, st)? {
             Some(c) => {
                 let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
-                self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
+                self.entry_value(entry, st, d)
             }
             None => {
                 let applied = self.applied(f, args, env, st, id)?;

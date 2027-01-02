@@ -14,6 +14,8 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
+use super::deep::Call;
+use super::entries::Evaluated;
 use super::env::{Bound, Callable, Env, lookup};
 use super::expansion::Written;
 use super::sets::{SetVal, TupleWidth};
@@ -81,6 +83,8 @@ pub(super) struct Entry<'a> {
     pub body: &'a Expr,
     pub env: Env<'a>,
     plan: Option<RecursionPlan>,
+    /// As [`Call::constant`]
+    constant: bool,
 }
 
 /// A recursive definition being unfolded
@@ -114,7 +118,7 @@ fn deep<T>(why: &str) -> R<T> {
 }
 
 /// What is known of the argument a recursive call shrinks
-enum Argument {
+pub(super) enum Argument {
     /// Its value
     Known(ProvenShape),
     /// One of these, which a definition that shrinks no argument takes once each
@@ -260,12 +264,14 @@ impl<'a> Spec<'a> {
                 body,
                 env: self.push_env(&c.env, vec![Bound::Val(key)]),
                 plan: c.plan,
+                constant: false,
             });
         }
         Ok(Entry {
             body: c.body,
             env: inner,
             plan: c.plan,
+            constant: false,
         })
     }
 
@@ -306,6 +312,7 @@ impl<'a> Spec<'a> {
             body,
             env: self.push_env(&None, vec![Bound::Val(key)]),
             plan: self.facts.recursion.op(op),
+            constant: self.constant_call(op),
         })
     }
 
@@ -429,6 +436,28 @@ impl<'a> Spec<'a> {
         self.recurse(entry.plan, entry.body, &entry.env, st, f)
     }
 
+    /// The value of the body of `entry`
+    pub(super) fn entry_value(&mut self, entry: Entry<'a>, st: &St, d: Demand) -> R<Evaluated> {
+        let Entry {
+            body,
+            env,
+            plan,
+            constant,
+        } = entry;
+        match plan {
+            Some(plan) => {
+                let call = Call {
+                    plan,
+                    body,
+                    env,
+                    constant,
+                };
+                self.recursive_value(&call, st, d)
+            }
+            None => self.unfold(|s| s.evaluated(body, &env, st, d)),
+        }
+    }
+
     /// Runs `f` in the body of `c` applied to `args`, which are written in `env`
     pub(super) fn called<T>(
         &mut self,
@@ -443,7 +472,7 @@ impl<'a> Spec<'a> {
         self.recurse(plan, body, &inner, st, f)
     }
 
-    fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
+    pub(super) fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
         match c {
             Callable::Global(op) => self.facts.recursion.op(*op),
             Callable::Let(def, _) => self.facts.recursion.local(def),
@@ -451,7 +480,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn recurse<T>(
+    pub(super) fn recurse<T>(
         &mut self,
         plan: Option<RecursionPlan>,
         body: &'a Expr,
@@ -475,6 +504,11 @@ impl<'a> Spec<'a> {
         Ok(())
     }
 
+    /// Whether the definition with the body `id` is being unfolded
+    pub(super) fn unfolding(&self, id: ExprId) -> bool {
+        self.levels.iter().any(|l| l.body == id)
+    }
+
     /// How many more calls the body `id` may make, entered now with the arguments in `env`
     fn next_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<Level> {
         let counts_on = match plan {
@@ -492,18 +526,30 @@ impl<'a> Spec<'a> {
         let param = match plan {
             RecursionPlan::Shrinking { param, .. }
             | RecursionPlan::Loop(LoopShape { param, .. }) => param,
-            RecursionPlan::General { kept } => return self.repeated(plan, kept, id, slots, st),
+            RecursionPlan::General { kept, .. } => {
+                return self.repeated(plan, kept, id, slots, st);
+            }
         };
         let left = match slots.into_iter().nth(param) {
             None => None,
             Some(slot) => match self.argument(slot, plan, st)? {
                 Argument::Known(_) | Argument::Stops => None,
                 Argument::Bounded(n) if n < MAX_UNFOLD => Some(n),
-                // the body may end or fail before it calls itself
-                Argument::Bounded(_) | Argument::Among(_) | Argument::Open => Some(0),
+                Argument::Bounded(_) | Argument::Among(_) | Argument::Open => {
+                    // the body may end or fail before it calls itself
+                    (!self.unfolds_open(plan)).then_some(0)
+                }
             },
         };
         Ok(Level::entered(id, left))
+    }
+
+    /// Whether a recursion whose arguments bound no depth is unfolded as deep as any may be,
+    /// where a run that goes on stops without an answer. Each level of a chain adds the same
+    fn unfolds_open(&mut self, plan: RecursionPlan) -> bool {
+        let open = plan.is_chain() && self.written != Written::Shallow;
+        self.deepens |= open;
+        open
     }
 
     /// [`Self::next_level`] where no argument shrinks. Each call of a path that ends has
@@ -532,6 +578,8 @@ impl<'a> Spec<'a> {
         // an argument known at compile time may still end it
         let mut known = false;
         let mut bounded = true;
+        // whether the values counted so far may not be all
+        let mut grows = false;
         let mut seen = Vec::with_capacity(slots.len());
         for (i, slot) in slots.into_iter().enumerate() {
             let before = (outer.iter()).find_map(|(_, _, seen)| seen.get(i).copied().flatten());
@@ -550,7 +598,14 @@ impl<'a> Spec<'a> {
                 }
             };
             seen.push(match (before, now) {
-                (before, _) if settled => before,
+                (before, now) if settled => {
+                    grows |= match (before, now) {
+                        (Some(a), Some(b)) => self.shapes.join(a, b) != a,
+                        (None, Some(_)) => true,
+                        (_, None) => false,
+                    };
+                    before
+                }
                 (Some(a), Some(b)) => {
                     let all = self.shapes.join(a, b);
                     self.deepens |= all != a;
@@ -572,15 +627,23 @@ impl<'a> Spec<'a> {
                     calls,
                     seen,
                 }),
+                // counted again from the values of this call
+                None if grows && self.unfolds_open(plan) => Ok(Level::entered(id, None)),
                 None => deep("a call past as many as its arguments have values"),
             },
             Some(_) | None if outer.is_none() || known => Ok(Level::entered(id, None)),
+            Some(_) | None if self.unfolds_open(plan) => Ok(Level::entered(id, None)),
             Some(_) | None => deep("a call whose arguments are all known only at run time"),
         }
     }
 
     /// What a trial walk, which leaves nothing behind, finds of the argument `slot`
-    fn argument(&mut self, slot: Bound<'a>, plan: RecursionPlan, st: &St) -> R<Argument> {
+    pub(super) fn argument(
+        &mut self,
+        slot: Bound<'a>,
+        plan: RecursionPlan,
+        st: &St,
+    ) -> R<Argument> {
         let of = |s: &mut Self, v: &CoreVal| match (v, plan) {
             (CoreVal::Static(_), _) => Argument::Known(s.shape(v)),
             (CoreVal::Dynamic(..), RecursionPlan::General { .. }) => Argument::Among(s.shape(v)),

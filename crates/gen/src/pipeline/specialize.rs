@@ -34,6 +34,7 @@ mod action;
 mod apply;
 mod bags;
 mod builtin;
+mod deep;
 mod entries;
 mod env;
 mod expansion;
@@ -346,6 +347,10 @@ pub(crate) struct Spec<'a> {
     constants: HashMap<OpId, Vec<value::Constant>>,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
+    /// What recursive definitions that read no variable gave
+    calls: deep::Calls,
+    /// The stages of the recursion on known arguments around the current point
+    stages: Option<deep::Stages<'a>>,
     entries: entries::LazyListings,
     /// The effects the target grants, from the input's request
     effects: EffectGrant,
@@ -454,6 +459,8 @@ impl<'a> Spec<'a> {
             kept_domains: kept_domains(input),
             constants: HashMap::new(),
             levels: Vec::new(),
+            calls: deep::Calls::new(),
+            stages: None,
             entries: entries::LazyListings::default(),
             guards: 0,
             order: OperandOrder::OnDemand,

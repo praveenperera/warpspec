@@ -5,8 +5,9 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{Case, End, on_checker_stack};
+use parity::{Case, Decline, End, on_checker_stack};
 use warpspec_gen::pipeline::TrapReason;
+use warpspec_gen::pipeline::schema::Bounds;
 
 const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
@@ -189,7 +190,7 @@ Next == x' = F(x * x) % 49",
 G(n) == IF n = 12 THEN 0 ELSE G(n + 1)",
             "(IF x = 3 THEN G(x) ELSE y)",
         )
-        .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::RecursionDepth));
+        .compiles(End::Pass, (7, 7, 7));
     });
 }
 
@@ -271,5 +272,119 @@ Next == /\ c < 3 /\ t' = (IF c > 1 THEN {} ELSE t) /\ q' = (IF c > 0 THEN <<c>> 
             CFG,
         )
         .compiles(End::NextError, (1, 1, 1));
+    });
+}
+
+/// A call on known arguments is evaluated in stages past the depth the compiler unfolds to. Its
+/// value, an error of a call far down and a definition used more than once are as TLC's
+#[test]
+fn a_deep_call_on_known_arguments_is_evaluated() {
+    on_checker_stack(|| {
+        Case::regress("DeepRecursion", "DeepRecursion").compiles(End::Pass, (1, 2, 1));
+        stepped(
+            "DeepFunction",
+            r"f[n \in 0..900] == IF n < 2 THEN n ELSE (f[n - 1] + 3) % 101
+RECURSIVE Sum(_)
+Sum(n) == IF n = 0 THEN 0 ELSE (n + Sum(n - 1)) % 1009",
+            r"IF Sum(1000) = 46 /\ Sum(900) # 46 /\ f[700] = 75 THEN x ELSE x + 100",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        Case::new(
+            "DeepFault",
+            r"EXTENDS Integers
+RECURSIVE Sum(_)
+Sum(n) == IF n = 7 THEN 1 \div (n - 7) ELSE n + Sum(n - 1)
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ x' = x + 1 /\ (x = 3 => Sum(900) > 0)",
+            CFG,
+        )
+        .compiles(End::NextError, (4, 4, 4));
+    });
+}
+
+/// A definition that calls itself without an end is not taken for one that ends, however it is
+/// evaluated
+#[test]
+fn a_call_that_never_ends_has_no_value() {
+    on_checker_stack(|| {
+        stepped(
+            "Endless",
+            r"RECURSIVE Up(_)
+Up(n) == IF n < 0 THEN 1 ELSE Up(n + 1)",
+            "Up(3)",
+        )
+        .refused(Decline::Recursion);
+    });
+}
+
+/// A few values known only at run time are told apart before the recursion they begin, which
+/// goes deeper than the compiler unfolds
+#[test]
+fn a_deep_call_is_split_by_the_few_values_it_starts_at() {
+    on_checker_stack(|| {
+        stepped(
+            "Split",
+            r"RECURSIVE Cnt(_, _)
+Cnt(n, acc) == IF n = 0 THEN acc ELSE Cnt(n - 1, (acc * 3 + n) % 101)",
+            "Cnt(300 + x, 0) + Cnt(400 - x, 2)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// What a deep call gives is inferred from arguments that are soon the same at every level, so
+/// that a state has room for it
+#[test]
+fn what_a_deep_call_gives_has_a_range() {
+    on_checker_stack(|| {
+        let defs = r"RECURSIVE Cnt(_, _)
+Cnt(n, acc) == IF n = 0 THEN acc ELSE Cnt(n - 1, (acc * 3 + n) % 101)
+f[n \in 0..90] == IF n = 0 THEN 7 ELSE (f[n - 1] + 64) % 99";
+        for (value, most) in [("x + Cnt(70 + x, 0)", 105), ("x + f[80 + x]", 103)] {
+            let model = stepped("DeepRange", defs, value).compiles(End::Pass, (7, 7, 7));
+            let y = &model.package.plan().schema.vars[1];
+            assert_eq!(
+                y.bounds,
+                Bounds::IntRange {
+                    min: 0,
+                    max: most,
+                    open_low: false,
+                    open_high: false
+                },
+                "{value}"
+            );
+        }
+    });
+}
+
+/// A chain of calls is unfolded as deep as any may be where no value bounds it. A run that ends
+/// sooner answers, and one that goes past stops
+#[test]
+fn a_chain_without_a_bound_is_unfolded_and_stops_past_it() {
+    on_checker_stack(|| {
+        let halves = |most: &str| {
+            Case::new(
+                "Halves",
+                &format!(
+                    r"EXTENDS Integers, Sequences
+VARIABLES x, s
+RECURSIVE Bits(_), Gcd(_, _)
+Bits(n) == IF n = 0 THEN <<>> ELSE Append(Bits(n \div 2), n % 2)
+Gcd(a, b) == IF b = 0 THEN a ELSE Gcd(b, a % b)
+Init == x = 1 /\ s = <<<<>>, 0>>
+Next == x < {most} /\ x' = x + 1 /\ s' = <<Bits(x), Gcd(x, 360)>>"
+                ),
+                CFG,
+            )
+        };
+        halves("500").compiles(End::Pass, (500, 500, 500));
+        stepped(
+            "Past",
+            r"RECURSIVE Up(_, _)
+Up(n, k) == IF n >= k THEN n ELSE Up(n + 1, k)",
+            "Up(0, IF x < 5 THEN x ELSE 1000)",
+        )
+        .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::RecursionDepth));
     });
 }
