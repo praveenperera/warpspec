@@ -5,9 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Literal, Name};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
-use warpspec_value::is_name;
+use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 
 use super::super::env::{Callable, Env};
 use super::super::{Halt, Mode, R, Spec, St, sorts, unsupported};
@@ -32,6 +33,10 @@ impl<'a> Spec<'a> {
     /// What TLC writes `e` as
     pub(super) fn shown(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Shown> {
         let Some((described, env)) = self.described(e, env, st, DEPTH) else {
+            if self.never_lists(e, env, st, DEPTH) {
+                let label = "Attempted to enumerate an infinite set to write it".into();
+                return self.fail(FaultCause::EvalError, label, Some(e.id()));
+            }
             let v = self.value(e, env, st)?;
             return self.shown_value(v, (e, env, st));
         };
@@ -91,7 +96,7 @@ impl<'a> Spec<'a> {
             Some("a print of a set that TLC may hold, and print, as an interval")
         } else {
             let shape = self.shape(&v);
-            (self.may_exceed_listing(shape))
+            (self.may_exceed(Listing::new(self.vector_limit()), shape))
                 .then_some("a print of a set so large that TLC may write it as an expression")
         };
         match held {
@@ -102,6 +107,53 @@ impl<'a> Spec<'a> {
                 why: why.into(),
             })),
         }
+    }
+
+    /// Whether TLC fails to write the set `e`, as it lists or sizes an infinite set, or no set, to
+    /// write it. Nothing else `e` evaluates may fail or have an effect
+    fn never_lists(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>, depth: u32) -> bool {
+        use BuiltinId as B;
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return false;
+        };
+        let mut fails =
+            |x: &'a Expr| self.unlisted(x, &env, st) || self.never_lists(x, &env, st, depth);
+        match &e.kind {
+            ExprKind::Builtin(B::Union, xs) => match xs.as_slice() {
+                [a, b] => (fails(a) && (listed(b) || fails(b))) || (listed(a) && fails(b)),
+                _ => false,
+            },
+            ExprKind::Builtin(B::SetMinus, xs) => match xs.as_slice() {
+                [a, b] => fails(a) && (listed(b) || fails(b)),
+                _ => false,
+            },
+            ExprKind::Builtin(B::Subset, xs) => xs.iter().any(fails),
+            ExprKind::Builtin(B::Seq, xs) => match xs.as_slice() {
+                [x] => self.never_lists(x, &env, st, depth),
+                _ => false,
+            },
+            ExprKind::FuncSet(d, r) => {
+                let no_set = matches!(d.kind, ExprKind::Lit(_));
+                (no_set || fails(d)) && (listed(r) || fails(r)) || has_members(d) && fails(r)
+            }
+            ExprKind::Product(xs) => first_fails(&mut xs.iter(), fails),
+            ExprKind::RecordSet(fs) => first_fails(&mut fs.iter().map(|(_, x)| x), fails),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is an infinite set TLC writes by its name
+    fn unlisted(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
+        use BuiltinId as B;
+        self.unwrap_set_tracked(st, e, env).is_some_and(|(e, _)| {
+            matches!(
+                e.kind,
+                ExprKind::Builtin(B::Nat | B::IntSet | B::Strings | B::Seq, _)
+            )
+        })
     }
 
     /// Whether TLC holds the value of the set expression `e` as an interval, which startup keeps
@@ -140,38 +192,41 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Whether a value of `shape` may hold a set of as many members as TLC needs to write it as
-    /// the product, powerset or set of functions or records it was built as
-    fn may_exceed_listing(&self, shape: ProvenShape) -> bool {
-        let rest =
-            |xs: &mut dyn Iterator<Item = ProvenShape>| xs.any(|x| self.may_exceed_listing(x));
+    /// Whether a value of `shape` may hold a set with more members than TLC lists of one it may not
+    /// hold listed
+    fn may_exceed(&self, listing: Listing, shape: ProvenShape) -> bool {
+        let of = |x: ProvenShape| self.may_exceed(listing, x);
         match self.shapes.get(shape) {
             Shape::Bottom | Shape::Int(_) => false,
             Shape::Dynamic => true,
-            Shape::Value(v) => exceeds_listing(v),
-            Shape::Atoms(vs) => vs.iter().any(exceeds_listing),
+            Shape::Value(v) => listing.exceeded_by(v),
+            Shape::Atoms(vs) => vs.iter().any(|v| listing.exceeded_by(v)),
             Shape::Set { elem, card } => {
-                let listed = match self.shapes.get(*elem) {
-                    Shape::Bottom | Shape::Int(_) => None,
-                    Shape::Dynamic | Shape::Set { .. } => Some(LISTED_SUBSETS),
-                    Shape::Value(v) => listed_most(v),
-                    Shape::Atoms(vs) => vs.iter().filter_map(listed_most).min(),
+                let most = match self.shapes.get(*elem) {
+                    Shape::Bottom | Shape::Int(_) => listing.scalars,
+                    Shape::Dynamic | Shape::Set { .. } => listing.subsets,
+                    Shape::Value(v) => listing.of(v),
+                    Shape::Atoms(vs) => {
+                        (vs.iter().map(|v| listing.of(v)).min()).unwrap_or(listing.scalars)
+                    }
                     Shape::Seq { .. }
                     | Shape::Tuple(_)
                     | Shape::Records(_)
                     | Shape::Fun { .. }
-                    | Shape::Map { .. } => Some(LISTED_PRODUCT),
+                    | Shape::Map { .. } => listing.products,
                 };
-                listed.is_some_and(|most| card.is_none_or(|n| n as usize > most))
-                    || self.may_exceed_listing(*elem)
+                let past = match card {
+                    Some(n) => u64::from(*n) > most,
+                    // no search holds a set of as many members as TLC lists by default
+                    None => most < DEFAULT_MAX_SET_SIZE,
+                };
+                past || of(*elem)
             }
-            Shape::Seq { elem, .. } => self.may_exceed_listing(*elem),
-            Shape::Tuple(xs) => rest(&mut xs.iter().copied()),
-            Shape::Records(rows) => {
-                rest(&mut rows.iter().flat_map(|row| row.0.iter().map(|(_, x)| *x)))
-            }
+            Shape::Seq { elem, .. } => of(*elem),
+            Shape::Tuple(xs) => xs.iter().copied().any(of),
+            Shape::Records(rows) => (rows.iter()).any(|row| row.0.iter().any(|(_, x)| of(*x))),
             Shape::Fun { keys, range } | Shape::Map { keys, range } => {
-                keys.iter().any(exceeds_listing) || self.may_exceed_listing(*range)
+                keys.iter().any(|k| listing.exceeded_by(k)) || of(*range)
             }
         }
     }
@@ -395,33 +450,48 @@ impl<'a> Spec<'a> {
     }
 }
 
-/// The most members of a powerset TLC lists to write it, those of a set of 6
-const LISTED_SUBSETS: usize = 64;
-
-/// The most members TLC lists of a product or a set of functions or records to write it
-const LISTED_PRODUCT: usize = 1999;
-
-/// How many members TLC lists of a set it may have built as a product or powerset of members
-/// such as `member`, none where it builds no such set
-fn listed_most(member: &CanonValue) -> Option<usize> {
-    match member.node() {
-        Node::Set(_) => Some(LISTED_SUBSETS),
-        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Some(LISTED_PRODUCT),
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => None,
-    }
+/// How many members TLC lists of a set to write it, by what its members are: past that it may fail
+/// or write the expression the set was built as
+#[derive(Clone, Copy)]
+struct Listing {
+    /// Of sets, which a powerset lists for a set of up to 6
+    subsets: u64,
+    /// Of tuples, records and functions
+    products: u64,
+    scalars: u64,
 }
 
-/// Whether a set in `v` has more members than TLC lists of one it may not hold listed
-fn exceeds_listing(v: &CanonValue) -> bool {
-    match v.node() {
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => false,
-        Node::Set(xs) => {
-            let most = xs.iter().filter_map(listed_most).min();
-            most.is_some_and(|most| xs.len() > most) || xs.iter().any(exceeds_listing)
+impl Listing {
+    fn new(limit: u64) -> Self {
+        Self {
+            subsets: 64,
+            products: limit.min(1999),
+            scalars: limit,
         }
-        Node::Seq(xs) => xs.iter().any(exceeds_listing),
-        Node::Rec(fs) => fs.iter().any(|(_, x)| exceeds_listing(x)),
-        Node::Fun(kv) => (kv.iter()).any(|(k, x)| exceeds_listing(k) || exceeds_listing(x)),
+    }
+
+    /// The most TLC lists of a set of members such as `member`
+    fn of(self, member: &CanonValue) -> u64 {
+        match member.node() {
+            Node::Set(_) => self.subsets,
+            Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => self.products,
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => self.scalars,
+        }
+    }
+
+    /// Whether a set in `v` has more members than that
+    fn exceeded_by(self, v: &CanonValue) -> bool {
+        let of = |x| self.exceeded_by(x);
+        match v.node() {
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => false,
+            Node::Set(xs) => {
+                let most = xs.iter().map(|x| self.of(x)).min();
+                most.is_some_and(|most| xs.len() as u64 > most) || xs.iter().any(of)
+            }
+            Node::Seq(xs) => xs.iter().any(of),
+            Node::Rec(fs) => fs.iter().any(|(_, x)| of(x)),
+            Node::Fun(kv) => kv.iter().any(|(k, x)| of(k) || of(x)),
+        }
     }
 }
 
@@ -435,6 +505,28 @@ fn ends(v: &CanonValue) -> Option<(i32, i32)> {
         _ => None,
     };
     Some((int(xs.first()?)?, int(xs.last()?)?))
+}
+
+/// Whether `e` is a set of literals and variables, which no evaluation fails on
+fn listed(e: &Expr) -> bool {
+    let plain = |x: &Expr| matches!(x.kind, ExprKind::Lit(_) | ExprKind::Var(_));
+    matches!(&e.kind, ExprKind::SetEnum(xs) if xs.iter().all(plain))
+}
+
+/// Whether the first factor of a product that is not a set of literals has what `fails` asks
+fn first_fails<'a>(
+    factors: &mut dyn Iterator<Item = &'a Expr>,
+    mut fails: impl FnMut(&'a Expr) -> bool,
+) -> bool {
+    for x in factors {
+        if fails(x) {
+            return true;
+        }
+        if !(listed(x) && has_members(x)) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether the set literal or interval `e` has a member

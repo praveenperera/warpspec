@@ -38,8 +38,8 @@ pub(crate) enum Decline {
     /// It prints, or reads or writes TLC's registers, where the search evaluates an expression as
     /// often as it likes
     EffectInCheck,
-    /// The compiler has no plan for the ToString operator
-    ToString,
+    /// `ToString` of a record TLC may hold in the order it was built or sorted by name
+    HeldRecord,
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
     /// for its operands
     JavaMethod(&'static str),
@@ -58,7 +58,9 @@ impl Decline {
                 "an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED"
                     .to_string()
             }
-            Self::ToString => "unsupported feature: the operator ToString".to_string(),
+            Self::HeldRecord => {
+                "ToString of a record that TLC may hold, and write, as it was built".to_string()
+            }
             Self::JavaMethod(name) => {
                 format!("{name}, a Java method without a proven operand plan")
             }

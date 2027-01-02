@@ -83,7 +83,6 @@ fn frames(text: &str) -> Vec<String> {
 #[derive(Clone, Copy)]
 enum Decline {
     SetOrder,
-    ToString,
     PrintSet,
 }
 
@@ -93,11 +92,6 @@ fn stopped(out: &Output, backend: &str, why: Decline) {
             "runner",
             "unsettled",
             "result depends on TLC's Java set enumeration order",
-        ),
-        Decline::ToString => (
-            "runner",
-            "unsupported",
-            "unsupported builtin in compiled model",
         ),
         Decline::PrintSet => (
             "generation",
@@ -784,12 +778,12 @@ fn direct_assignments_and_stored_forms() {
 
 #[test]
 fn text_can_determine_the_verdict_and_endpoints() {
-    for (expr, code) in [("1..2", 12), ("{1, 2}", 0)] {
+    for (expr, decline, code) in [("1..2", Some(Decline::PrintSet), 12), ("{1, 2}", None, 0)] {
         let body = format!(
             "Init == x = {{}} /\\ y = 0\nNext == y = 0 /\\ x' = {expr} /\\ y' = 1\nInv == y = 0 \\/ ToString(x) = \"{{1, 2}}\"\n{SHOW}"
         );
         compare_control(
-            Some(Decline::ToString),
+            decline,
             &body,
             "CHECK_DEADLOCK FALSE",
             code,

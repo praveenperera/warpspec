@@ -7355,7 +7355,9 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StringProductBound",
             75,
-            Some("unsupported feature: the operator ToString"),
+            Some(
+                "unsupported feature: a print of a set so large that TLC may write it as an expression",
+            ),
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state

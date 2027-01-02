@@ -1611,7 +1611,7 @@ fn auto_cold_falls_back_to_interp() {
     for backend in CPU_SELECTIONS {
         let (code, v) = case(
             dir.path(),
-            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == ToString(x) # \"\"",
+            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == ToString(DOMAIN <<x, 1>>) # \"\"",
             "INVARIANT Inv",
             &[r#"{"x":0}"#, r#"{"x":1}"#],
             &["--behavior"],
@@ -1622,7 +1622,7 @@ fn auto_cold_falls_back_to_interp() {
             assert!(v["cpu_backend"].is_null(), "{v}");
             assert_eq!(
                 v["error"]["message"],
-                "unsupported feature: the operator ToString"
+                "unsupported feature: a print of a set that TLC may hold, and print, as an interval"
             );
         } else {
             assert_eq!(code, 0, "{backend}: {v}");

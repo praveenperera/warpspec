@@ -205,7 +205,7 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
     });
     // each holds in TLC: 2 states generated, 1 distinct, depth 1
-    let json = Decline::JavaMethod("Json!ToJson");
+    let json = Some(Decline::JavaMethod("Json!ToJson"));
     for (name, why, init, expect) in [
         (
             "FreshJson",
@@ -215,13 +215,13 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         ),
         (
             "FreshString",
-            Decline::ToString,
+            None,
             "ToString([alpha |-> 1, zeta |-> 2])",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshObject",
-            Decline::JavaMethod("Json!ToJsonObject"),
+            Some(Decline::JavaMethod("Json!ToJsonObject")),
             "ToJsonObject([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
@@ -233,7 +233,7 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         ),
         (
             "FreshOperator",
-            Decline::ToString,
+            None,
             "ToString(Mk(1))",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
@@ -248,12 +248,9 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
             name,
             &format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {expect}\n"),
         );
-        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
-            if forced_run(at) {
-                why.assert(at, code, v);
-                return;
-            }
-            Answer::new(0, (1, 2, 1)).assert(at, code, v);
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| match why {
+            Some(why) if forced_run(at) => why.assert(at, code, v),
+            _ => Answer::new(0, (1, 2, 1)).assert(at, code, v),
         });
     }
     // `PrintT` deep-normalizes a copy before it prints, as TLC prints
@@ -293,7 +290,7 @@ Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
             // tier-0 interpreter preserves TLC's written record order and matches TLC directly
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
-            Decline::ToString.assert(at, code, v);
+            Decline::HeldRecord.assert(at, code, v);
         }
     });
 }

@@ -15,7 +15,7 @@
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
-use crate::gen_error_class::{self, Answer, assert_every_run_declined};
+use crate::gen_error_class::{self, Answer};
 use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
@@ -113,15 +113,12 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
 
 #[test]
 fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
-    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv. A compiled search asked
-    // for by name declines ToString, whose text comes from a value's Java class
+    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv
     let init = [json!({ "x": 0 })];
-    assert_every_run_declined(
+    assert_every_run(
         "ForceInterval",
         &[],
-        gen_error_class::Decline::ToString,
-        Tlc::Violated("Inv", &init),
-        &Answer::initial(12, &["x = 0"]),
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
     );
     // TLC shows x = 1..2 as written, and IntervalTrace's two states as intervals.
     for backend in ["interp", AUTO_COLD, "auto"] {
@@ -250,10 +247,10 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
     // warm and cold auto agree with TLC on ToString(1..3) and CHOOSE over strings
-    assert_tier0_only(
+    assert_every_run(
         "ToStringInterval",
-        Decline::Generation("unsupported feature: the operator ToString"),
-        &Tlc::Passed((1, 2, 1)),
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
     assert_every_run(
         "StringBoundInFunc",
