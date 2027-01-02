@@ -659,3 +659,44 @@ Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>][<<<<3, 4
         want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"d":"{<<1, 2>>}","x":"0"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// The members of a set of functions come from the domain and range of the run, in the order TLC
+    /// lists them
+    functions_over_sets_a_run_decides, agrees;
+    count => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {} /\ x = 0
+Next == \E k \in SUBSET {1, 2, 3} : ks' = k /\ x' = Cardinality([ks -> ks])"#,
+        cfg: "",
+        want: Want::Passes((25, 201, 3)),
+    },
+    many_ranges => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {} /\ x = {}
+Next == \E k \in SUBSET {1, 2} : ks' = k /\ x' = [1..Cardinality(ks) -> {<<y, 3>> : y \in ks} \cup k]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (6, 10, 3), &[r#"{"ks":"{}","x":"{}"}"#, r#"{"ks":"{1}","x":"{<<>>}"}"#]),
+    },
+    chosen => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {1, 2} /\ x = <<1, 2>>
+Next == \E k \in {{1, 3}, {2, 4}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> ks] : f[1] # f[2]"#,
+        cfg: "",
+        want: Want::Passes((13, 40, 3)),
+    },
+    none_to_choose => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {1, 2} /\ x = 0
+Next == \E k \in {{1, 3}, {2}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> ks] : f[1] # f[2]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (4, 4, 2), &[r#"{"ks":"{1, 2}","x":"0"}"#, r#"{"ks":"{2}","x":"<<1, 2>>"}"#]),
+    },
+    no_order_kept => Case {
+        body: r#"VARIABLES ks, x
+Init == ks = {1, 2} /\ x = <<1, 1>>
+Next == \E k \in {{1, 3}, {2}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> ks] : f[1] # f[2]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (4, 4, 2), &[r#"{"ks":"{1, 2}","x":"<<1, 1>>"}"#, r#"{"ks":"{2}","x":"<<1, 2>>"}"#]),
+    },
+}

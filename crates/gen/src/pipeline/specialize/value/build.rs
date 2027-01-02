@@ -634,12 +634,17 @@ impl<'a> Spec<'a> {
                 sets(self.shapes.list(shape, FUNC_SET_CASES))
             }
         };
-        let Some((ds, rs)) = ds.zip(rs).filter(|(ds, rs)| {
+        let Some(ds) = ds else {
+            return unsupported("a set of functions over a set known only at run time");
+        };
+        let few = rs.filter(|rs| {
             ds.len()
                 .checked_mul(rs.len())
                 .is_some_and(|n| n <= FUNC_SET_CASES)
-        }) else {
-            return unsupported("a set of functions over a set known only at run time");
+        });
+        let Some(rs) = few else {
+            let range = self.factor(rng, r, env, st);
+            return self.func_set_domains(&dom, &range, &ds, id);
         };
         let mut pairs = Vec::with_capacity(ds.len() * rs.len());
         for di in &ds {
@@ -797,6 +802,41 @@ impl<'a> Spec<'a> {
             },
             sorts::set(elem),
             id,
+        )
+    }
+
+    /// Case-splits `[dom -> range]` over the sets `ds` its domain may be, each a product of the
+    /// members the range has in the run, trapping where the domain is none of them
+    fn func_set_domains(
+        &mut self,
+        dom: &CoreVal,
+        range: &Factor<CoreVal>,
+        ds: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Some((di, rest)) = ds.split_first() else {
+            let site = self.trap(
+                TrapReason::OutsideUniverse,
+                "a function set's domain lies outside its inferred shape".into(),
+                id,
+            );
+            return Err(Halt::Fails(Fails::Raise(site)));
+        };
+        let hit = self.eq(dom.clone(), CoreVal::Static(di.clone()), id)?;
+        self.cond(
+            hit,
+            |s| {
+                let keys = s.set_members(di, id)?.to_vec();
+                if keys.is_empty() {
+                    let empty = s.op(s.tree.seq(Vec::new()), id)?;
+                    return s.op(s.tree.set(vec![empty]), id).map(CoreVal::Static);
+                }
+                let choices = vec![range.clone(); keys.len()];
+                s.dynamic_product(choices, id, |s, members| {
+                    s.make_function(keys.into_iter().zip(members).collect(), id)
+                })
+            },
+            |s| s.func_set_domains(dom, range, rest, id),
         )
     }
 
