@@ -116,7 +116,7 @@ The GPU can check safety with `VIEW` or `SYMMETRY`. Temporal checks with either 
 ```bash
 warpspec check Spec.tla                              # check a spec
 warpspec check Spec.tla --gpu-report                 # report model eligibility and device availability
-warpspec check Spec.tla --build-only                 # compile for the CPU without searching
+warpspec check Spec.tla --build-only                 # compile without searching
 warpspec tlc -workers auto -config MC.cfg Spec.tla   # TLC-compatible CLI
 warpspec sany Spec.tla                               # parse and check without Java
 warpspec pcal -wf Spec.tla                           # translate PlusCal without Java

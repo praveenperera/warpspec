@@ -190,8 +190,7 @@ fn unsupported_requests_stop_without_search_results() {
         &["--gpu", "--generate", "--diff-trace"],
         &["--gpu", "--generate", "--dump-trace-json", "x.json"],
         &["--gpu", "--generate", "--dump-trace-tla", "Trace.tla"],
-        &["--build-only", "--simulate"],
-        &["--build-only", "--gpu"],
+        &["--build-only", "--cpu", "--simulate"],
         &["--build-only", "--cpu-backend", "interp"],
     ] {
         let r = run(check(&dir).args(flags), 1);

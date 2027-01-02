@@ -91,7 +91,7 @@ If a `CONSTRAINT` removes an initial state, the GPU can lack the state values ne
 |---|---|
 | CPU (default when no GPU can run the model) | No extra software. The interpreter and Cranelift JIT are built in. Both can check temporal properties. |
 | Apple silicon GPU | macOS 15 or later. The model is lowered to Metal and compiled in-process, with no Rust toolchain or Xcode |
-| NVIDIA GPU | Only the NVIDIA driver. warpspec writes the kernels as PTX itself for `sm_70` and newer. A check on an older GPU, or of a model the PTX emitter refuses, runs on the CPU. `WARPSPEC_CUDA_BACKEND=nvrtc` compiles with an installed NVRTC instead |
+| NVIDIA GPU | Only the NVIDIA driver. warpspec writes the kernels as PTX itself for `sm_70` and newer. An older GPU, or a model the PTX emitter refuses, needs [NVRTC](#nvrtc), which warpspec finds on the machine or downloads with your consent. Without it the check runs on the CPU |
 | `--cpu-backend rustc` | Stable Rust with Cargo from [rustup.rs](https://rustup.rs); on Windows also the Visual Studio C++ build tools. Automatic selection never invokes rustc. |
 
 <a id="tier-0-and-the-cpu-backends"></a>
@@ -193,7 +193,7 @@ For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one beha
 
 - Compiled checks need a finite layout for each variable. The compiler uses bounds from `Init`, `Next` and invariants such as `x \in S`. It selects the layout before the search. If a value does not fit, automatic selection can retry on the interpreter. A forced CPU compiler stops with an encoding overflow.
 - A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. A function can gain and lose keys as a bag does, and hold up to 64 different keys over the whole search.
-- Metal and NVIDIA GPUs can check liveness if the graph fits in device memory. Liveness needs the CPU with `VIEW` or `SYMMETRY`, or when the model must check states excluded by `CONSTRAINT` or `ACTION_CONSTRAINT`. The CPU also handles temporal properties that require the search to stop at the first finite violation. Automatic selection can fall back to the CPU. `--gpu` stops with exit 1 instead. With `WARPSPEC_CUDA_BACKEND=nvrtc`, NVRTC compiles the search and direct PTX kernels check liveness.
+- Metal and NVIDIA GPUs can check liveness if the graph fits in device memory. Liveness needs the CPU with `VIEW` or `SYMMETRY`, or when the model must check states excluded by `CONSTRAINT` or `ACTION_CONSTRAINT`. The CPU also handles temporal properties that require the search to stop at the first finite violation. Automatic selection can fall back to the CPU. `--gpu` stops with exit 1 instead. Direct PTX kernels check liveness on an NVIDIA GPU, also with `WARPSPEC_CUDA_BACKEND=nvrtc`, where NVRTC compiles the search. NVRTC does not take over a model with temporal properties that direct PTX refuses.
 - A plain breadth-first safety check can use the GPU with `VIEW` or `SYMMETRY`. With `VIEW`, use the CPU interpreter for safety simulation and a compiled CPU backend for `--spill`. `--compact` does not support `VIEW` on any backend.
 - `--continue`, `--dfid`, checkpoints, coverage, state dumps and runtime operations such as `TLCGet`, `TLCSet` and `Print` need the CPU.
 - For a function on a lazy set such as `SUBSET S` or `[S -> T]`, the interpreter tests a lookup key against the original domain and uses that key in the body. After a comparison converts the function to a graph, later lookups see the stored keys and values. A domain saved before conversion does not change. Printing a tuple or record copies its functions; printing a set can convert shared members. If listing can repeat or reorder keys and the graph does not establish the lookup result, the check stops without an answer.
@@ -299,7 +299,7 @@ If a model is over a size limit you can raise, the hint gives the value that adm
 
 The report never prints what the spec's `Print` calls print, writes its files or starts its processes. It treats a CSV, JSON or CBOR write in an `ASSUME` or a constant as done and goes on. If startup needs a process, another kind of write or a read that could depend on a skipped write, the report stops with a usage error (exit 1). It also stops that way if startup finishes with a verdict or an error after a skipped write. A spec or cfg that stops a check, such as a parse error or a false `ASSUME`, stops the report with the same message and exit code, but without anything the spec printed (with `--json`, `prints` is empty); otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
 
-`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--auto-ram`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
+`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--auto-ram`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 
 ### Counterexamples, VIEW and SYMMETRY
 
@@ -328,6 +328,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 |---|---|
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise an NVIDIA GPU); `--gpu` stops with the reasons when the model cannot run there |
 | `--gpu-device N` | The NVIDIA GPU to check on, numbered as CUDA numbers them after `CUDA_VISIBLE_DEVICES` (default 0). Metal takes only 0 |
+| `--install-nvrtc` | Download [NVRTC](#nvrtc) without asking if an NVIDIA check needs it and the machine has none |
 | `--cpu-backend auto\|jit\|interp\|rustc` | Select a backend (default `WARPSPEC_CPU_BACKEND` or `auto`). `auto` can use the interpreter, GPU or Cranelift JIT. Add `--cpu` to exclude the GPU. Each other choice selects that CPU engine directly. `cranelift` is an alias for `jit`. `WARPSPEC_CPU_BACKEND` also accepts `interpreter` and `tier0` for `interp`, and `rust` for `rustc`. |
 | `--threads N\|auto` | CPU threads (default `auto`, one per core). Giving more than one also sets the number of TLC workers the spec sees. By default the spec sees one worker on any machine. On a GPU only a CUDA search with `--spill` uses these threads |
 | `--simulate`, `--generate` | Sample behaviors instead of exploring all states. Use `--num-traces N` (alias `--traces`, default 10000), `--depth N` (default 100, `-1` for no bound), `--seed N` and `--aril N` (default 0). With a seed, `--replay N` selects one behavior by its zero-based number. See [simulation and replay](#simulation-and-replay). |
@@ -355,16 +356,30 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--gpu-report` | Report [GPU eligibility and device availability](#can-it-run-on-the-gpu) without searching. A completed report exits 0 even if the model is ineligible. |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
-| `--build-only` | Compile for the CPU without searching. See [building without a search](#building-without-a-search). |
+| `--build-only` | Compile the kernels or the CPU code the check would run, without searching. See [building without a search](#building-without-a-search). |
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
 
-`--install-nvrtc` is not supported, and a check with it exits 1. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+### NVRTC
+
+NVRTC is NVIDIA's runtime compiler for CUDA. A check on an NVIDIA GPU needs it only if warpspec's own PTX does not do: on a GPU older than `sm_70`, for a model the PTX emitter refuses, or for PTX the driver cannot load. `WARPSPEC_CUDA_BACKEND=nvrtc` compiles every model with it, and `WARPSPEC_CUDA_BACKEND=ptx` never uses it.
+
+warpspec uses the first NVRTC it finds that compiles for the GPU: the library `WARPSPEC_NVRTC` names, a CUDA toolkit, a copy it downloaded before or NVIDIA's Python packages. If there is none, it can download NVIDIA's redistributable NVRTC (51 to 330 MB) into its cache. It never does so without your consent, which is one of:
+
+- `--install-nvrtc`
+- `WARPSPEC_INSTALL_NVRTC` set to `1`, `true` or `yes`
+- a yes at the prompt, which appears only if stdin, stdout and stderr are a terminal. It names the URL, the size, the SHA-256 the download must match, the directory and NVIDIA's license. `--json`, `--quiet` and CI never prompt
+
+The download must match a SHA-256 built into warpspec before anything unpacks it. One that does not is deleted, and nothing is installed. Without consent an automatic check runs on the CPU and `--gpu` stops with exit 1, with a hint that says how to get NVRTC. A `WARPSPEC_NVRTC` that does not load stops `--gpu` too, and no download replaces it. `warpspec cache clean --nvrtc` removes the downloaded copies.
 
 ### Building without a search
 
-`warpspec check Spec.tla --build-only` uses the JIT by default. Use `--cpu-backend rustc` to build a standalone runner instead. A later check can reuse cached code for the same model and settings. A successful build is not a verdict.
+`warpspec check Spec.tla --build-only` compiles what the check would run, which the other options decide as they do for a check. A later check can reuse cached code for the same model and settings. A successful build is not a verdict.
 
-Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write and treats it as done, since the check that follows makes it. It exits 1 if startup needs a process, another kind of write, a later read that could depend on a skipped write, or finishes with a verdict or error after skipping a write (since the skipped write would have run in a real check). It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu`, `--gpu-report`, `--simulate`, `--generate` or `--cpu-backend interp`. With a cache limit of zero the JIT can compile but cannot keep its code. The rustc runner needs a cache and stops with exit 1.
+- On an NVIDIA GPU it compiles the kernels of the search, or of the walks with `--simulate` or `--generate`, and keeps them in the cache. Set `WARPSPEC_ARCH` to a compute capability such as `sm_120` to build for another GPU, or on a machine without one. A check itself ignores `WARPSPEC_ARCH`.
+- With Metal it confirms that the kernels compile. Metal compiles them again in each check, so only the pipelines of `--simulate` and `--generate` are kept.
+- If no GPU can run the model, or with `--cpu`, it builds for the CPU: the JIT's code, or a standalone runner with `--cpu-backend rustc`. `--gpu` stops with exit 1 instead. Walks on the CPU have nothing to build.
+
+Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write and treats it as done, since the check that follows makes it. It exits 1 if startup needs a process, another kind of write, a later read that could depend on a skipped write, or finishes with a verdict or error after skipping a write (since the skipped write would have run in a real check). It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu-report`, `--cpu-backend interp`, or `--cpu` and `--simulate` or `--generate`. With a cache limit of zero the JIT and the GPU compilers can compile but cannot keep their code. The rustc runner needs a cache and stops with exit 1.
 
 ## `warpspec gen`
 

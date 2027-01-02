@@ -17,7 +17,7 @@ curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/in
 # or without installing:           npx warpspec check Spec.tla --json
 ```
 
-A CPU check needs nothing else: a cold check of a small model runs in-process on the built-in interpreter, and larger models compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain. On Apple silicon (macOS 15 or later) the GPU check runs through Metal, also with no toolchain. On an NVIDIA GPU warpspec writes the kernels as PTX itself (`--simulate` included on `sm_70` and newer), so a check needs only the driver; a check on a GPU older than `sm_70`, or of a model the PTX emitter refuses, runs on the CPU. To compile the kernels with NVRTC instead, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+A CPU check needs nothing else: a cold check of a small model runs in-process on the built-in interpreter, and larger models compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain. On Apple silicon (macOS 15 or later) the GPU check runs through Metal, also with no toolchain. On an NVIDIA GPU warpspec writes the kernels as PTX itself (`--simulate` included on `sm_70` and newer), so a check needs only the driver. An older GPU, or a model the PTX emitter refuses, needs NVIDIA's NVRTC: warpspec uses an installed one, or downloads it only with `--install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1` or a yes at its prompt, and otherwise checks on the CPU. Ask the user before you pass `--install-nvrtc`: it downloads 51 to 330 MB under NVIDIA's license. `WARPSPEC_CUDA_BACKEND=nvrtc` compiles every model with it.
 
 Automatic selection can fall back to the interpreter if the compiler refuses a layout or a value exceeds its default capacity. The JIT and rustc runner share `warpspec_abi::MAX_WORDS`, a limit of 512 64-bit words per state. Only the interpreter handles wider states. Selecting `--cpu-backend rustc` requires a stable Rust toolchain from https://rustup.rs (and on Windows the Visual Studio C++ build tools).
 
@@ -123,6 +123,7 @@ INVARIANTS TypeOK MutualExclusion
 
 ```
 warpspec check Spec.tla [Spec.cfg] [--cpu|--gpu] [--cpu-backend auto|jit|interp|rustc]
+              [--gpu-device N] [--install-nvrtc]
               [--threads N|auto] [--slots N] [--compact BUCKETS] [--auto-ram BYTES]
               [--frontier N] [--spill DIR [--spill-ram BYTES]] [--dfid MAX_DEPTH]
               [--checkpoint DIR [--checkpoint-interval SECS]] [--recover DIR]

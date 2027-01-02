@@ -34,6 +34,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
 - A GPU search that fills a table, a frontier or a compact set that cannot grow is run again on the CPU under the same options. `--gpu` stops and names the option to raise. A violation found in the same level is still reported where its trace can be built.
 - `--gpu --threads 1` runs under a `VIEW`. GPU searches keep the state TLC keeps for each view.
+- NVRTC now compiles the search of a model with `PROPERTIES` too, under `WARPSPEC_CUDA_BACKEND=nvrtc`. Direct PTX kernels check its liveness.
+- An NVRTC download replaces a damaged copy in the cache.
 
 ### Interpreter
 

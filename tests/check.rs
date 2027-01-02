@@ -5250,95 +5250,254 @@ fn has_kernels(ptx: &str, names: &[&str]) {
     }
 }
 
-/// Asserts that `--install-nvrtc`, which this release does not offer, stops a check by name
-/// with the environment `env`, whichever backend and arch it asks for, and that no download
-/// starts
+/// A `--gpu --build-only` check for sm_120 on the default CUDA backend (a test sets
+/// `WARPSPEC_CUDA_BACKEND` for another): no GPU probe, nothing downloaded unless a test allows
+/// it, and a fresh cache
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn install_nvrtc_is_refused(env: &[(&str, &str)]) {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    for extra in [&[][..], &["--build-only"][..], &["--simulate"][..]] {
-        let args = ["check", JUGS[0], "--gpu", "--json", "--install-nvrtc"];
-        let out = warpspec(&[&args[..], extra, &["--cache-dir"]].concat())
-            .arg(cache.path())
-            .envs(env.iter().copied())
-            .env_remove("WARPSPEC_NO_GPU")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run warpspec");
-        let v = json(&out);
-        let at = format!("{extra:?} {env:?}");
-        let why = "option --install-nvrtc is not supported";
-        assert_stopped(&at, &out, &v, ("runner", why));
-        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-        assert!(!cache.path().join("nvrtc").exists(), "{at}");
-    }
+fn nvrtc_check(cache: &Path, extra: &[&str]) -> Command {
+    nvrtc_check_of(&["tests/specs/Jugs.tla"], cache, extra)
 }
 
-/// A WARPSPEC_NVRTC that does not load is the error, named by its path, with no other library
-/// tried in its place, and `--install-nvrtc` is refused before anything could download one
+/// [`nvrtc_check`] of the spec (and cfg) `spec`
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_check_of(spec: &[&str], cache: &Path, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.env("WARPSPEC_TIER0", "off");
+    cmd.arg("check")
+        .args(spec)
+        .args(["--gpu", "--build-only"])
+        .args(extra)
+        .arg("--cache-dir")
+        .arg(cache)
+        .env("WARPSPEC_ARCH", "sm_120")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_INSTALL_NVRTC")
+        .stdin(std::process::Stdio::null())
+        .current_dir(repo());
+    cmd
+}
+
+/// Under `WARPSPEC_CUDA_BACKEND=nvrtc`, a WARPSPEC_NVRTC that does not load stops `--gpu`
+/// with the variable named, and even `--install-nvrtc` downloads nothing in its place
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn a_broken_nvrtc_override_is_never_replaced_by_a_download() {
-    use warpspec_cuda::nvrtc::{Candidate, Source, load_first};
-
-    let path = "/nowhere/libnvrtc.so.13";
-    let broken = Candidate {
-        path: path.into(),
-        source: Source::Override,
-    };
-    let err = load_first([broken], None).expect_err("no such library");
-    let why = err.to_string();
-    assert!(why.contains(&format!("{path} (override)")), "{why}");
-    install_nvrtc_is_refused(&[("WARPSPEC_CUDA_BACKEND", "nvrtc"), ("WARPSPEC_NVRTC", path)]);
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+        .env("WARPSPEC_NVRTC", "/nowhere/libnvrtc.so.13")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["kind"], "env", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_NVRTC", "{v}");
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(hint.starts_with("point WARPSPEC_NVRTC at an NVRTC"), "{v}");
+    assert!(!hint.contains("WARPSPEC_INSTALL_NVRTC"), "{v}");
+    let reason = b["reason"].as_str().expect("a reason");
+    assert!(
+        reason.starts_with("WARPSPEC_NVRTC=/nowhere/libnvrtc.so.13 does not load"),
+        "{v}"
+    );
+    assert!(!cache.path().join("nvrtc").exists());
 }
 
-/// The built-in emitter writes the kernels as PTX and keeps them in the cache, with no NVRTC
-/// looked up or downloaded, for a state of one word and of two alike
+/// With `WARPSPEC_CUDA_BACKEND` unset the kernels are written as PTX by the built-in emitter,
+/// with no note asking for NVRTC and nothing looked up or downloaded: a check with `--json`
+/// (or any run without a terminal) never asks, whether or not this machine has NVRTC. A model
+/// whose state is two words wide takes the same path
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn the_default_cuda_backend_writes_ptx_and_fetches_nothing() {
-    use warpspec_cuda::compile::{Compiler, compile_direct};
-
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, _] = kernel_dirs(cache.path());
-    let wide = cuda_model_of("WideFn", WIDE, WIDE_CFG, None);
-    assert_eq!(wide.meta().words, 2);
-    for model in [cuda_model(&JUGS, None), wide] {
-        let kernels = compile_direct(&model, "sm_120", Some(&ptx)).expect("the kernels");
-        assert!(matches!(kernels.compiler(), Compiler::DirectPtx));
-        assert!(kernels.cubin().is_none());
-        let file = ptx.path().join(format!("{}.ptx", kernels.key()));
-        let kept = std::fs::read_to_string(&file).expect("the kept PTX");
-        assert!(kept.contains(kernels.ptx().expect("the PTX")));
-        assert!(kept.contains(".target sm_120"), "{kept:.300}");
+    let wide = tempfile::tempdir().expect("a temporary directory");
+    let (tla, cfg) = (
+        wide.path().join("WideFn.tla"),
+        wide.path().join("WideFn.cfg"),
+    );
+    std::fs::write(&tla, WIDE).expect("write the spec");
+    std::fs::write(&cfg, WIDE_CFG).expect("write the cfg");
+    let wide = [&tla, &cfg].map(|path| path.to_str().expect("utf-8"));
+    for spec in [&["tests/specs/Jugs.tla"][..], &wide[..]] {
+        let out = nvrtc_check_of(spec, cache.path(), &["--json"])
+            .env_remove("WARPSPEC_NVRTC")
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{spec:?}: {v}");
+        assert_eq!(v["result"], "built", "{v}");
+        assert_eq!(
+            Path::new(v["cache"]["dir"].as_str().expect("a dir")),
+            cache.path().join("v1/ptx"),
+            "{v}"
+        );
+        let notes = v["notes"].to_string();
+        assert!(
+            notes.contains("with the built-in direct PTX emitter"),
+            "{v}"
+        );
+        assert!(
+            !notes.contains("NVRTC") && !notes.contains("install-nvrtc"),
+            "{v}"
+        );
     }
     assert!(!cache.path().join("v1/cuda").exists());
     assert!(!cache.path().join("nvrtc").exists());
 }
 
-/// A model the direct PTX emitter refuses, for an arch older than sm_70, starts no download
-/// either: `--install-nvrtc` is refused before the `curl` on PATH could run
-#[test]
+/// Whether an NVRTC is installed on this machine, which leaves a check nothing to download
 #[cfg(target_os = "linux")]
-fn no_nvrtc_download_starts_where_direct_ptx_refuses() {
+fn nvrtc_here() -> bool {
+    warpspec_cuda::nvrtc::Nvrtc::load().is_ok_and(|n| {
+        let source = n.source.name();
+        eprintln!("skipped: this machine has NVRTC at {} ({source})", n.path);
+        true
+    })
+}
+
+/// The PATH whose `curl` is the shell script `body`, kept in `bin`
+#[cfg(target_os = "linux")]
+fn with_curl(bin: &Path, body: &str) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
 
-    let bin = tempfile::tempdir().expect("a temporary directory");
-    let (curl, ran) = (bin.path().join("curl"), bin.path().join("ran"));
-    std::fs::write(
-        &curl,
-        format!("#!/bin/sh\ntouch {}\nexit 7\n", ran.display()),
-    )
-    .expect("write the fake curl");
+    let curl = bin.join("curl");
+    std::fs::write(&curl, format!("#!/bin/sh\n{body}")).expect("write the fake curl");
     std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755))
         .expect("make the fake curl executable");
-    let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))
-    .expect("a PATH");
-    let path = path.to_str().expect("utf-8");
-    install_nvrtc_is_refused(&[("WARPSPEC_ARCH", "sm_61"), ("PATH", path)]);
-    assert!(!ran.exists(), "curl ran");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)))
+        .expect("a PATH")
+}
+
+/// A model only NVRTC could compile for downloads none without the user's consent, and the
+/// refusal says how to give it. `WARPSPEC_INSTALL_NVRTC` gives it as `--install-nvrtc` does
+#[test]
+#[cfg(target_os = "linux")]
+fn nothing_downloads_an_nvrtc_without_consent() {
+    if nvrtc_here() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("a temporary directory");
+    let ran = bin.path().join("ran");
+    let path = with_curl(bin.path(), &format!("touch '{}'\nexit 7\n", ran.display()));
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    for (consent, asks) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+        let mut check = nvrtc_check(cache.path(), &["--json"]);
+        check
+            .env_remove("WARPSPEC_NVRTC")
+            .env("WARPSPEC_ARCH", "sm_61")
+            .env("PATH", &path);
+        if let Some(consent) = consent {
+            check.env("WARPSPEC_INSTALL_NVRTC", consent);
+        }
+        let out = check.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{consent:?}: {v}");
+        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{consent:?}: {v}");
+        assert_eq!(ran.exists(), asks, "{consent:?}: {v}");
+        if !asks {
+            let hint = v["error"]["hint"].as_str().expect("a hint");
+            assert!(
+                hint.starts_with("pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1)"),
+                "{v}"
+            );
+        }
+    }
+    let installs = cache.path().join("nvrtc");
+    assert_eq!(files_under(&installs), [installs.join("install.lock")]);
+}
+
+/// A download whose SHA-256 is not the pinned one is refused before anything reads it, and no
+/// file of it stays in the cache
+#[test]
+#[cfg(target_os = "linux")]
+fn an_nvrtc_download_with_another_hash_leaves_no_file() {
+    if nvrtc_here() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("a temporary directory");
+    let ran = bin.path().join("ran");
+    let path = with_curl(
+        bin.path(),
+        &format!(
+            "touch '{}'\n\
+             while [ $# -gt 0 ]; do\n\
+             if [ \"$1\" = -o ]; then printf 'not the archive' > \"$2\"; fi\n\
+             shift\n\
+             done\n\
+             printf 200\n",
+            ran.display()
+        ),
+    );
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env_remove("WARPSPEC_NVRTC")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env("PATH", &path)
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let reason = v["gpu_ineligible"]["blockers"][0]["reason"]
+        .as_str()
+        .expect("a reason");
+    assert!(
+        reason.starts_with("could not install NVRTC")
+            && reason.contains("has SHA-256")
+            && reason.contains("nothing was installed"),
+        "{v}"
+    );
+    assert!(ran.exists(), "the download ran");
+    let installs = cache.path().join("nvrtc");
+    assert_eq!(files_under(&installs), [installs.join("install.lock")]);
+}
+
+/// A download `--install-nvrtc` asks for that fails (here a `curl` that cannot connect), for a
+/// model the direct PTX emitter refuses (an arch older than sm_70), is named among the
+/// check's blockers, ahead of the refusal. Linux only, where warpspec pins a download and the
+/// fake `curl` runs. Skipped where an NVRTC is installed
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_nvrtc_download_is_named_where_direct_ptx_refuses() {
+    if nvrtc_here() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("a temporary directory");
+    let path = with_curl(
+        bin.path(),
+        "echo 'curl: (7) Failed to connect' >&2\nexit 7\n",
+    );
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env_remove("WARPSPEC_NVRTC")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env("PATH", &path)
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let reasons: Vec<&str> = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| b["reason"].as_str().expect("a reason"))
+        .collect();
+    assert_eq!(reasons.len(), 2, "{v}");
+    assert!(
+        reasons[0].starts_with("could not install NVRTC")
+            && reasons[0].contains("curl")
+            && reasons[0].contains("Failed to connect"),
+        "{v}"
+    );
+    assert_eq!(
+        reasons[1], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
 }
 
 /// A model whose one variable packs into 85 bits, so its state is two words wide
@@ -5354,53 +5513,50 @@ TypeOK == \A i \in 1..5 : f[i] \in {0, 30000, 60000}
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 const WIDE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
 
-/// The direct PTX emitter names an arch older than sm_70 it does not write for, keeping
-/// nothing, and an NVRTC on this machine compiles the same model for it or names the targets
-/// it has
+/// What the direct PTX emitter refuses, an arch older than sm_70, the default backend hands
+/// to NVRTC, found only then: where NVRTC compiles it the check says why it did, and
+/// otherwise the refusal names both reasons, downloading nothing without consent
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
-    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
-
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
-    let model = cuda_model(&JUGS, None);
-    let err = compile_direct_error(&model, "sm_61", &ptx);
-    assert_eq!(
-        err.to_string(),
-        "the direct PTX backend targets sm_70 and newer, not sm_61"
+    let out = nvrtc_check(cache.path(), &["--json"])
+        .env("WARPSPEC_ARCH", "sm_61")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    let refusal = "the direct PTX backend targets sm_70 and newer, not sm_61";
+    if out.status.code() == Some(0) {
+        assert_eq!(v["result"], "built", "{v}");
+        assert_eq!(
+            Path::new(v["cache"]["dir"].as_str().expect("a dir")),
+            cache.path().join("v1/cuda"),
+            "{v}"
+        );
+        assert!(
+            v["notes"].to_string().contains(&format!(
+                "compiled with NVRTC: the direct PTX backend cannot run this model ({refusal})"
+            )),
+            "{v}"
+        );
+    } else {
+        // no NVRTC, or one too new for sm_61: both reasons, the PTX emitter's among them
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        let reasons: Vec<&str> = v["gpu_ineligible"]["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .map(|b| b["reason"].as_str().expect("a reason"))
+            .collect();
+        assert_eq!(reasons.len(), 2, "{v}");
+        assert!(reasons.contains(&refusal), "{v}");
+    }
+    assert!(!cache.path().join("nvrtc").exists());
+    let ptx = cache.path().join("v1/ptx");
+    assert!(
+        !ptx.exists() || std::fs::read_dir(&ptx).expect("ptx/").next().is_none(),
+        "{v}"
     );
-    assert!(!cache.path().join("v1/ptx").exists());
-    let nvrtc = match Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC on this machine ({e}): its half is skipped");
-            return;
-        }
-    };
-    match compile(&nvrtc, &model, "sm_61", Some(&cuda)) {
-        Ok(kernels) => has_kernels(kernels.ptx().expect("the PTX"), &SEARCH_KERNELS),
-        Err(CompileError::UnsupportedArch {
-            arch, supported, ..
-        }) => {
-            assert_eq!(arch, "sm_61");
-            assert!(!supported.contains(&61), "{supported:?}");
-        }
-        Err(e) => panic!("{e}"),
-    }
-}
-
-/// The refusal of the direct PTX search kernels of `model` for `arch`
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn compile_direct_error(
-    model: &warpspec_cuda::Model,
-    arch: &str,
-    cache: &warpspec_cuda::CacheDir,
-) -> warpspec_cuda::CompileError {
-    match warpspec_cuda::compile::compile_direct(model, arch, Some(cache)) {
-        Ok(_) => panic!("direct PTX wrote kernels for {arch}"),
-        Err(e) => e,
-    }
 }
 
 /// Kernels every search module defines
@@ -5413,6 +5569,43 @@ const SEARCH_KERNELS: [&str; 6] = [
     "ws_vinsert",
     "ws_fingerprints",
 ];
+
+/// `WARPSPEC_CUDA_BACKEND=ptx` on a GPU older than sm_70 refuses the model with advice the
+/// check can follow: NVRTC compiles for it only once that setting is unset, so the hint says
+/// that before naming any download
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "ptx")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env_remove("WARPSPEC_NVRTC")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(blockers.len(), 1, "{v}");
+    let b = &blockers[0];
+    assert_eq!(
+        b["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(
+        hint.starts_with("unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc)"),
+        "{v}"
+    );
+    assert!(
+        hint.ends_with("or set WARPSPEC_ARCH if the GPU is not sm_61"),
+        "{v}"
+    );
+    // the flag never downloads where the backend cannot use NVRTC
+    assert!(!cache.path().join("nvrtc").exists());
+}
 
 /// `WARPSPEC_CUDA_BACKEND=ptx` for a GPU older than sm_70 is refused by the arch, for the
 /// search's kernels and the simulation's, and installs nothing
@@ -5431,14 +5624,58 @@ fn direct_ptx_alone_on_an_old_gpu_names_the_arch() {
             }
         }
     }
-    install_nvrtc_is_refused(&[("WARPSPEC_CUDA_BACKEND", "ptx"), ("WARPSPEC_ARCH", "sm_61")]);
+}
+
+/// A liveness check on a GPU older than sm_70 offers no NVRTC download and no backend change:
+/// CUDA runs the liveness pass only with the direct PTX backend's kernels, so `--install-nvrtc`
+/// downloads nothing and no hint names it
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check_of(
+        &[
+            "tests/specs/tier0_liveness/Cycle.tla",
+            "tests/specs/tier0_liveness/CycleOften.cfg",
+        ],
+        cache.path(),
+        &["--json", "--install-nvrtc"],
+    )
+    .env("WARPSPEC_ARCH", "sm_61")
+    .env_remove("WARPSPEC_NVRTC")
+    .env_remove("WARPSPEC_CUDA_BACKEND")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(
+        blockers[0]["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    assert_eq!(
+        blockers[0]["hint"],
+        "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces; or set WARPSPEC_ARCH if the GPU is not sm_61",
+        "{v}"
+    );
+    // WARPSPEC_CUDA_BACKEND is unset and direct PTX has refused, so only skipping helps
+    assert_eq!(blockers.len(), 2, "{v}");
+    assert_eq!(blockers[1]["kind"], "liveness", "{v}");
+    assert_eq!(
+        blockers[1]["hint"],
+        "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
+        "{v}"
+    );
+    assert!(!cache.path().join("nvrtc").exists());
 }
 
 /// The liveness pass has direct PTX's kernels alone, which no NVRTC replaces: they are written
 /// for sm_70 and newer, and an older GPU is refused by its arch with nothing installed
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
+fn direct_ptx_writes_the_liveness_pass_for_sm_70_and_newer() {
     use warpspec_cuda::{CompileError, live::compile_direct_live};
 
     let cache = tempfile::tempdir().expect("a temporary directory");
@@ -5458,7 +5695,6 @@ fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
     assert!(!cache.path().join("v1/ptx").exists());
     let kernels = compile_direct_live(&model, "sm_70", Some(&ptx)).expect("the kernels");
     assert!(kernels.ptx().contains(".target sm_70"));
-    install_nvrtc_is_refused(&[("WARPSPEC_ARCH", "sm_61")]);
 }
 
 /// Direct PTX writes a model whose variable spans both words of its state, loading and storing
@@ -5562,23 +5798,70 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     assert!(cuda.path().join(format!("{}.ptx", other.key())).exists());
 }
 
-/// No environment asks for the NVRTC download either: with none set, or with the consent an
-/// earlier release read, `--install-nvrtc` is refused by name and the cache gains no toolkit
+/// `warpspec check --install-nvrtc` against NVIDIA's server, on a machine with no NVRTC: the
+/// pinned archive downloads, matches its SHA-256 and unpacks NVRTC beside its builtins in the
+/// cache, and the check compiles the model's kernels with that copy, which is on no loader
+/// path. Needs the network, so run it by name:
+/// `cargo test -p warpspec --test check -- --ignored installs_nvidia_s_nvrtc`
 #[test]
+#[ignore = "downloads about 75-115 MB from NVIDIA"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn install_nvrtc_is_refused_with_consent_given() {
-    install_nvrtc_is_refused(&[]);
-    install_nvrtc_is_refused(&[("WARPSPEC_INSTALL_NVRTC", "1")]);
+fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+        .env_remove("WARPSPEC_NVRTC")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json(&out);
+    assert_eq!(v["result"], "built", "{v}");
+    // NVRTC and its builtins land side by side under the cache's nvrtc/ directory, unless
+    // discovery found an NVRTC that compiles for sm_120, which leaves nothing to download
+    let installed = cache.path().join("nvrtc");
+    if !installed.exists() {
+        eprintln!("skipped: an NVRTC on this machine compiles for sm_120, so nothing downloaded");
+        return;
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![installed.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).expect("the installed NVRTC") {
+            let e = e.expect("an entry");
+            if e.file_type().expect("a type").is_dir() {
+                dirs.push(e.path());
+            } else {
+                files.push(e.path());
+            }
+        }
+    }
+    let named = |prefix: &str| {
+        files.iter().find(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
+        })
+    };
+    let library = named("libnvrtc.so")
+        .or_else(|| named("nvrtc64"))
+        .unwrap_or_else(|| panic!("no NVRTC library under {}: {files:?}", installed.display()));
+    let builtins = named("libnvrtc-builtins")
+        .or_else(|| named("nvrtc-builtins64"))
+        .unwrap_or_else(|| panic!("no builtins under {}: {files:?}", installed.display()));
+    assert_eq!(library.parent(), builtins.parent(), "{files:?}");
 }
 
-/// On a machine with NVRTC and no GPU a model's kernels compile in this process for the arch
-/// asked for, and a second build of it loads them from the cache
+/// `--build-only` for an arch, on a machine with NVRTC and no GPU: the model compiles in this
+/// process, with no runner built, and a second check of it loads the kernels from the cache
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_builds_kernels_ahead_without_a_gpu() {
-    use warpspec_cuda::{compile, nvrtc::Nvrtc};
-
-    let nvrtc = match Nvrtc::load() {
+    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
         Ok(n) => n,
         Err(e) => {
             eprintln!("skipped: no NVRTC on this machine ({e})");
@@ -5589,24 +5872,65 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
     let arch = format!("sm_{}", archs.last().expect("a target"));
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [_, cuda] = kernel_dirs(cache.path());
-    let model = cuda_model(&JUGS, None);
-    let build = || compile(&nvrtc, &model, &arch, Some(&cuda)).expect("the kernels");
+    let build = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
+            .args([
+                "check",
+                "tests/specs/Jugs.tla",
+                "--gpu",
+                "--build-only",
+                "--json",
+            ])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_ARCH", &arch)
+            .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+            .env_remove("WARPSPEC_NO_GPU")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        json(&out)
+    };
     let cold = build();
-    assert!(!cold.cached() && cold.cache_written());
-    let kept = |ext: &str| cuda.path().join(format!("{}.{ext}", cold.key()));
-    let cubin = std::fs::read(kept("cubin")).expect("the CUBIN");
+    assert_eq!(cold["result"], "built", "{cold}");
+    assert_eq!(cold["backend"], "gpu", "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let key = cold["cache"]["key"].as_str().expect("a cache key");
+    let kernels = cache.path().join("v1/cuda");
+    assert_eq!(
+        Path::new(cold["cache"]["dir"].as_str().expect("a dir")),
+        kernels
+    );
+    let cubin = std::fs::read(kernels.join(format!("{key}.cubin"))).expect("the CUBIN");
     assert_eq!(&cubin[..12], b"WSCUBIN1\x7fELF");
-    let ptx = std::fs::read_to_string(kept("ptx")).expect("the PTX");
-    has_kernels(&ptx, &SEARCH_KERNELS);
+    let ptx = std::fs::read_to_string(kernels.join(format!("{key}.ptx"))).expect("the PTX");
+    for k in [
+        "ws_seed",
+        "ws_expand",
+        "ws_check",
+        "ws_filter",
+        "ws_vinsert",
+        "ws_fingerprints",
+    ] {
+        assert!(
+            ptx.contains(&format!(".entry {k}(")),
+            "{k} is missing from the PTX"
+        );
+    }
     // nothing of the per-spec runner: no model directory and no cargo target
     assert!(!cache.path().join("v1/models").exists());
     assert!(!cache.path().join("v1/target").exists());
 
     let warm = build();
-    assert!(warm.cached());
-    assert_eq!(warm.key(), cold.key());
-    assert_eq!(warm.cubin(), cold.cubin());
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["cache"]["key"], key, "{warm}");
 }
 
 /// A target the installed NVRTC does not compile for is refused with the toolkit and the
@@ -7040,55 +7364,54 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
     }
 
-    /// `--build-only` builds the CPU's search alone, so with `--gpu` it stops by name, with
-    /// `--simulate` or without, and caches nothing. A model given a pipeline cache keeps its
-    /// simulation kernels' pipelines there, and the next one loads them all
+    /// `--simulate --build-only` builds the simulation kernels' pipelines into the model's
+    /// archive and says so, where the search's `--build-only` only compiles the MSL
     #[test]
     fn simulate_build_only_on_metal_keeps_its_pipelines() {
-        use warpspec_metal::{CacheDir, runtime::ArchiveUse, sim::Simulator};
-
         let dir = tempfile::tempdir().expect("a temporary directory");
-        for (extra, why) in [
-            (&[][..], "--build-only builds for the CPU, not the GPU"),
-            (
-                &["--simulate"][..],
-                "--build-only builds a search, not --simulate or --generate",
-            ),
-        ] {
-            let args = ["check", "tests/specs/Jugs.tla", "--gpu", "--build-only"];
-            let out = warpspec(&[&args[..], &["--json"], extra].concat())
+        let build = |extra: &[&str]| {
+            let args = [
+                &[
+                    "check",
+                    "tests/specs/Jugs.tla",
+                    "--gpu",
+                    "--build-only",
+                    "--json",
+                ][..],
+                extra,
+            ]
+            .concat();
+            // a cache of its own, so the archive count is this test's alone
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .env("WARPSPEC_TIER0", "off")
+                .args(&args)
                 .arg("--cache-dir")
                 .arg(dir.path())
+                .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_NO_GPU")
+                .current_dir(repo())
                 .output()
                 .expect("run warpspec");
-            let v = json(&out);
-            assert_stopped(&format!("{extra:?}"), &out, &v, ("runner", why));
-            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-            assert!(v["cache"].is_null(), "{v}");
-        }
-        assert!(!dir.path().join("v1/models").exists());
-
-        let art = artifact("tests/specs/Jugs.tla", "tests/specs/Jugs.cfg");
-        let mut model = metal_fixture::model(&art);
-        model.set_pipeline_cache(Some(CacheDir::root(dir.path())));
-        let archive = || {
-            let sim = Simulator::new(&model, warpspec_metal::StepRule::Successor);
-            sim.expect("the simulation kernels").archive
+            assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+            json(&out)["notes"].to_string()
         };
-        let cold = archive();
-        assert!(
-            matches!(
-                cold,
-                ArchiveUse::On {
-                    loaded: false,
-                    stored: true,
-                    ..
-                }
-            ),
-            "{cold:?}"
-        );
-        assert_eq!(archive().as_str(), "warm");
+        let archives = || {
+            std::fs::read_dir(dir.path().join("v1/metal"))
+                .into_iter()
+                .flatten()
+                .filter(|f| {
+                    f.as_ref()
+                        .is_ok_and(|f| f.path().extension().is_some_and(|x| x == "metalarchive"))
+                })
+                .count()
+        };
+
+        let search = build(&[]);
+        assert!(search.contains("nothing was cached"), "{search}");
+        assert_eq!(archives(), 0);
+        let sim = build(&["--simulate"]);
+        assert!(sim.contains("kept their pipelines in the cache"), "{sim}");
+        assert_eq!(archives(), 1);
     }
 
     /// `--simulate` walks the CPU runner's behaviors from the same seed, so the failure, its

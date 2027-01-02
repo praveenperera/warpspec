@@ -16,16 +16,40 @@
 //! [`DeviceStop::Device`]: super::DeviceStop::Device
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub use available::{MetalRun, Options, run, run_reporting, search, walk};
+pub use available::{
+    MetalRun, Options, build_search, build_walks, run, run_reporting, search, walk, with_pipelines,
+};
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 pub use unavailable::{run, walk};
 
 use warpspec_lir::{Dialect, RunnableGpu};
 
+use std::time::Duration;
+
 use super::{Artifact, Backend, DeviceRequest, DeviceStop, Mismatch, Runner};
 
 /// Why a host without Metal gives no claim
 pub const UNAVAILABLE: &str = "the Metal backend runs only in a macOS build with Metal";
+
+/// What a build without a run compiled
+#[derive(Clone, Debug)]
+pub struct Built {
+    /// The GPU's name
+    pub device: String,
+    pub kept: Kept,
+    pub spent: Duration,
+}
+
+/// What a build leaves in the cache
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// Nothing: the search's MSL compiled, and no pipeline was built
+    Search,
+    /// Every pipeline of the walks' kernels
+    Walks,
+    /// Nothing of the walks' kernels, whose pipelines had nowhere to go
+    NoWalks,
+}
 
 /// The request must be Metal's and bound to a verified artifact, and `sealed` that very MSL
 /// artifact; None is a model no compiler verified
@@ -49,9 +73,12 @@ fn admit(request: &DeviceRequest<'_>, sealed: Option<&RunnableGpu>) -> Result<()
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod available {
+    use std::time::Duration;
+
+    use warpspec_lir::RunnableGpu;
     use warpspec_metal::Model;
     use warpspec_metal::live::{self, TableFull, TooLarge};
-    use warpspec_metal::runtime::{ArchiveUse, Gpu};
+    use warpspec_metal::runtime::{ArchiveUse, Gpu, archive_writes};
     use warpspec_metal::trace::{MAX_RUN, Tracer};
 
     use warpspec_metal::sim::Simulator;
@@ -60,8 +87,9 @@ mod available {
     use super::super::{
         DeviceExit, DeviceRequest, DeviceStop, GraphSize, MetalLimits, MetalSizes, Mismatch,
         PassEnd, SearchOptions, Visited, WalkRequest, settle_walks, settle_with,
+        toolchain::{KernelCache, Toolchain},
     };
-    use super::admit;
+    use super::{Built, Kept, admit};
 
     use warpspec_metal::bfs::{MAX_FRONTIER, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2};
     use warpspec_metal::compact;
@@ -74,6 +102,64 @@ mod available {
             && METAL_FRONTIER == MAX_FRONTIER
             && METAL_CANDIDATES == compact::MAX_CANDS
     );
+
+    /// Hands `run` the model sealed from `gpu`, whose compiled pipelines go in the toolchain's
+    /// cache
+    pub fn with_pipelines<T>(
+        gpu: &RunnableGpu,
+        toolchain: Toolchain<'_, impl KernelCache>,
+        run: impl FnOnce(&Model) -> Result<T, DeviceStop>,
+    ) -> Result<T, DeviceStop> {
+        let mut model =
+            Model::from_runnable(gpu).map_err(|_| DeviceStop::Request(Mismatch::Model))?;
+        model.set_pipeline_cache(toolchain.directory().cloned());
+        let before = archive_writes();
+        let ran = run(&model);
+        toolchain.finish(archive_writes() != before);
+        ran
+    }
+
+    /// Compiles the MSL of the search `options` asks for, and of the liveness pass the model
+    /// needs, without the pipelines a run builds from it
+    pub fn build_search(
+        request: &DeviceRequest<'_>,
+        model: &Model,
+        options: &SearchOptions,
+    ) -> Result<Built, DeviceStop> {
+        admit(request, model.sealed())?;
+        let gpu = Gpu::new().map_err(|e| DeviceStop::Device(e.to_string()))?;
+        let search = match options.visited {
+            Visited::Table { .. } => model.source(),
+            Visited::Compact { .. } => model.compact_source(),
+        };
+        let live = request.meta().live().then(|| model.live_source());
+        let mut spent = Duration::ZERO;
+        for source in std::iter::once(search).chain(live) {
+            let compiled = gpu
+                .compile(&source)
+                .map_err(|e| DeviceStop::Load(e.to_string()))?;
+            spent += Duration::from_secs_f64(compiled.compile_s);
+        }
+        Ok(Built {
+            device: gpu.name(),
+            kept: Kept::Search,
+            spent,
+        })
+    }
+
+    /// Compiles the kernels that walk `model`, whose pipelines a later walk loads
+    pub fn build_walks(request: &WalkRequest<'_>, model: &Model) -> Result<Built, DeviceStop> {
+        admit(request.device(), model.sealed())?;
+        let sim = Simulator::open(model, request.rule()).map_err(DeviceStop::of_search)?;
+        Ok(Built {
+            device: sim.device(),
+            kept: match sim.archive {
+                ArchiveUse::On { stored: true, .. } => Kept::Walks,
+                ArchiveUse::On { stored: false, .. } | ArchiveUse::Off => Kept::NoWalks,
+            },
+            spent: Duration::from_secs_f64(sim.compile_s),
+        })
+    }
 
     /// Runs the search `options` asks for, in the buffers this GPU has room for, and settles it
     /// into the canonical claim or a typed stop

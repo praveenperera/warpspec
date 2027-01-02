@@ -8,7 +8,7 @@ use super::transcript::StopTranscript;
 use super::{
     Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
 };
-use crate::dispatch::{Engine, Path};
+use crate::dispatch::{DeviceWork, Engine, Path};
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
 use warpspec_gen::pipeline::types::EncodingLimit;
@@ -290,8 +290,13 @@ fn envelope<'a>(
             }
             let cpu = match path {
                 Path::Device(run) => {
-                    if halt.is_none() && !run.search.is_null() {
-                        out["runner"]["extra"] = run.search.clone();
+                    match &run.work {
+                        DeviceWork::Ran(search) => {
+                            if halt.is_none() && !search.is_null() {
+                                out["runner"]["extra"] = search.clone();
+                            }
+                        }
+                        DeviceWork::Built(what) => note(&mut out, what.as_str()),
                     }
                     if let Some(why) = &run.instead_of_ptx {
                         note(

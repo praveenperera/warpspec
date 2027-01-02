@@ -1,19 +1,20 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DispatchPlan, Engine, Fallback, MayInterpret, Path,
-    deadline_from_gpu, execute, interpret, tier0,
+    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Engine, Fallback,
+    MayInterpret, Path, Plan, deadline_from_gpu, execute, interpret, tier0,
 };
 use crate::{
-    cache::Installs,
+    cache::{CodeUse, Installs, KernelSession, Store, key::Key},
     device::{
-        Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, SearchOptions, WalkDecline,
-        cpu_blocker, cuda::Toolchain, run_package,
+        Arch, Backend, BuildFor, Built, ConstraintNames, CudaCompiler, DeviceStop, Mismatch,
+        SearchOptions, WalkDecline, build_package, cpu_blocker, metal::Kept, run_package,
+        toolchain::Toolchain,
     },
     nvrtc, report,
     request::{Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
-use std::{ops::ControlFlow, time::Instant};
+use std::{ops::ControlFlow, sync::Arc, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
@@ -25,10 +26,10 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_interp::{
     BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput, LiveEffects,
-    ReadyRun, Stop,
+    ReadyRun, Registers, SeenStates, StartupSnapshot, Stop, UnusedProof,
 };
 use warpspec_lir::{
-    Blocker,
+    Blocker, VerifiedModule,
     gpu::{Kind, SubjectKind},
     meta::ViewMode,
 };
@@ -82,11 +83,54 @@ enum Stage {
     Run,
 }
 
+/// What keeps a check off the GPU, the blocker to act on first
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Blockers {
+    One([Blocker; 1]),
+    Two([Blocker; 2]),
+}
+
+impl Blockers {
+    fn all(&self) -> &[Blocker] {
+        match self {
+            Self::One(one) => one,
+            Self::Two(two) => two,
+        }
+    }
+
+    fn lead(&self) -> &Blocker {
+        match self {
+            Self::One([lead]) | Self::Two([lead, _]) => lead,
+        }
+    }
+
+    fn reasons(&self) -> String {
+        let reasons: Vec<&str> = self.all().iter().map(|b| b.reason.as_str()).collect();
+        reasons.join("; ")
+    }
+
+    /// Nothing in the spec or the flags lets a blocker without a hint run on the GPU, so the CPU
+    /// is the way to run the check
+    fn or_cpu(self) -> Self {
+        match self {
+            Self::One([one]) => Self::One([or_cpu(one)]),
+            Self::Two([lead, also]) => Self::Two([or_cpu(lead), or_cpu(also)]),
+        }
+    }
+}
+
+impl From<Blocker> for Blockers {
+    fn from(one: Blocker) -> Self {
+        Self::One([one])
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Decline {
     backend: Platform,
     outcome: Outcome,
-    blockers: [Blocker; 1],
+    blockers: Blockers,
     #[serde(skip)]
     stage: Stage,
 }
@@ -102,7 +146,7 @@ impl Decline {
 
     /// How a report names this refusal, which leaves a check no answer
     pub(crate) fn stop_tag(&self) -> StopTag {
-        match (&self.blockers[0].kind, self.stage) {
+        match (&self.blockers.lead().kind, self.stage) {
             (Kind::Device, _) => StopTag::Kind(StopKind::GpuUnavailable),
             (Kind::KernelCompile, _) => StopTag::Kind(StopKind::Build),
             (Kind::Capacity, _) => StopTag::Kind(StopKind::Capacity),
@@ -123,7 +167,7 @@ impl Decline {
     }
 
     pub(crate) fn hint(&self) -> Option<&str> {
-        let hint = self.blockers[0].hint.as_str();
+        let hint = self.blockers.lead().hint.as_str();
         (!hint.is_empty()).then_some(hint)
     }
 
@@ -131,7 +175,7 @@ impl Decline {
         format!(
             "note: {} GPU ineligible ({}); falling back to CPU",
             self.backend.label(),
-            self.blockers[0].reason
+            self.blockers.reasons()
         )
     }
 }
@@ -155,24 +199,29 @@ fn or_cpu(mut why: Blocker) -> Blocker {
 
 pub(super) fn mode(cuda: Cuda, why: &str, output: &mut report::Output) -> Stop {
     let why = or_cpu(cpu_blocker(Kind::Mode, why));
-    refuse(platform(cuda), why, Stage::Run, output)
+    refuse(platform(cuda), why.into(), Stage::Run, output)
 }
 
 pub(super) fn mode_without_cpu(cuda: Cuda, why: &str, output: &mut report::Output) -> Stop {
     refuse(
         platform(cuda),
-        Blocker::new(Kind::Mode, why.to_owned(), ""),
+        Blocker::new(Kind::Mode, why.to_owned(), "").into(),
         Stage::Run,
         output,
     )
 }
 
-fn refuse(backend: Platform, why: Blocker, stage: Stage, output: &mut report::Output) -> Stop {
-    let stop = Stop::Unsupported(why.reason.clone());
+fn refuse(
+    backend: Platform,
+    blockers: Blockers,
+    stage: Stage,
+    output: &mut report::Output,
+) -> Stop {
+    let stop = Stop::Unsupported(blockers.reasons());
     output.decline = Some(Decline {
         backend,
         outcome: Outcome::Refused,
-        blockers: [why],
+        blockers,
         stage,
     });
     stop
@@ -191,6 +240,8 @@ enum Choice {
 enum Refusal {
     /// An option, the device or the search refused the check
     Declined(Blocker),
+    /// Neither CUDA compiler makes kernels for the model
+    Unbuilt([Blocker; 2]),
     /// The model has no GPU search, found before a device ran any of its code
     Uncompiled(Blocker),
     /// Broken evidence or an internal device or claim defect, which the CPU never covers for
@@ -206,22 +257,22 @@ impl Refusal {
         backend: Platform,
         output: &mut report::Output,
     ) -> ControlFlow<Result<report::Completion, Stop>> {
-        let (why, stage) = match self {
+        let (blockers, stage) = match self {
             Self::Damaged(message) => {
                 return ControlFlow::Break(Ok(report::Completion::RunnerFault(message)));
             }
-            Self::Declined(why) => (why, Stage::Run),
-            Self::Uncompiled(why) => (why, Stage::Compile),
+            Self::Declined(why) => (Blockers::from(why), Stage::Run),
+            Self::Unbuilt(why) => (Blockers::Two(why), Stage::Run),
+            Self::Uncompiled(why) => (Blockers::from(why), Stage::Compile),
         };
+        let blockers = blockers.or_cpu();
         match choice {
-            Choice::Required => {
-                ControlFlow::Break(Err(refuse(backend, or_cpu(why), stage, output)))
-            }
+            Choice::Required => ControlFlow::Break(Err(refuse(backend, blockers, stage, output))),
             Choice::Preferred => {
                 output.decline = Some(Decline {
                     backend,
                     outcome: Outcome::CpuFallback,
-                    blockers: [or_cpu(why)],
+                    blockers,
                     stage,
                 });
                 ControlFlow::Continue(())
@@ -260,6 +311,14 @@ impl Route {
     }
 }
 
+/// The CPU engine `selection` names, which tries no GPU
+pub(super) fn cpu_alone(selection: Selection) -> Option<Cpu> {
+    match Route::of(selection) {
+        Route::Cpu(cpu) => Some(cpu),
+        Route::Device { .. } => None,
+    }
+}
+
 /// The compiler and device a GPU run uses
 pub(super) fn target(cuda: Cuda) -> Backend {
     match (platform(cuda), cuda.compiler) {
@@ -294,7 +353,7 @@ pub(super) fn dispatch_walks<'a>(
     selection: Selection,
     cpu_option: Option<CpuOnly>,
     opts: CompileOptions,
-    cache: Option<&crate::cache::Store>,
+    cache: Option<&Store>,
     output: &mut report::Output,
     on_cpu: impl FnOnce(
         ReadyRun<'a, LiveEffects>,
@@ -313,26 +372,14 @@ pub(super) fn dispatch_walks<'a>(
         ControlFlow::Break(stop) => stop,
         ControlFlow::Continue(()) => on_cpu(ready, Cpu::Auto, output),
     };
-    if let Some(why) = cpu_option.map(cpu_only).or_else(|| behavior_files(&ready)) {
-        return unanswered(Refusal::Declined(why), ready, output);
-    }
-    if let Some(why) = walk_runtime(&ready) {
-        return unanswered(Refusal::Uncompiled(why), ready, output);
-    }
-    let snapshot = match ready.snapshot() {
-        Ok(s) => s.clone(),
-        Err(e) => {
-            let why = unsupported(e);
-            return unanswered(Refusal::Uncompiled(why), ready, output);
-        }
+    let snapshot = match walk_snapshot(&ready, cpu_option) {
+        Ok(snapshot) => snapshot,
+        Err(refusal) => return unanswered(refusal, ready, output),
     };
-    let input = match snapshot.compiler_input(CompileRequest::verdict(CompileTarget::Gpu)) {
-        Ok(i) => i,
-        Err(e) => return unanswered(Refusal::Uncompiled(unsupported(e)), ready, output),
+    let input = match walk_input(&snapshot) {
+        Ok(input) => input,
+        Err(refusal) => return unanswered(refusal, ready, output),
     };
-    if let Some(why) = walk_view(&input).or_else(|| walk_liveness(&input)) {
-        return unanswered(Refusal::Uncompiled(why), ready, output);
-    }
     let walked = compiled(&input, opts, output).and_then(|package| {
         let walked = walks(&ready, cuda, &input, &package, cache, output)?;
         Ok((package, walked))
@@ -352,6 +399,41 @@ pub(super) fn dispatch_walks<'a>(
     ready
         .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim)
         .map(report::Completion::finished)
+}
+
+/// What startup left for walks a GPU takes, before anything compiles
+fn walk_snapshot(
+    ready: &ReadyRun<'_, LiveEffects>,
+    cpu_option: Option<CpuOnly>,
+) -> Result<Arc<StartupSnapshot>, Refusal> {
+    if let Some(why) = cpu_option.map(cpu_only).or_else(|| behavior_files(ready)) {
+        return Err(Refusal::Declined(why));
+    }
+    match walk_runtime(ready) {
+        Some(why) => Err(Refusal::Uncompiled(why)),
+        None => snapshot(ready),
+    }
+}
+
+fn walk_input(snapshot: &StartupSnapshot) -> Result<CompilerInput<'_>, Refusal> {
+    let input = gpu_input(snapshot)?;
+    match walk_view(&input).or_else(|| walk_liveness(&input)) {
+        Some(why) => Err(Refusal::Uncompiled(why)),
+        None => Ok(input),
+    }
+}
+
+fn snapshot(ready: &ReadyRun<'_, LiveEffects>) -> Result<Arc<StartupSnapshot>, Refusal> {
+    ready
+        .snapshot()
+        .cloned()
+        .map_err(|e| Refusal::Uncompiled(unsupported(e)))
+}
+
+fn gpu_input(snapshot: &StartupSnapshot) -> Result<CompilerInput<'_>, Refusal> {
+    snapshot
+        .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
+        .map_err(|e| Refusal::Uncompiled(unsupported(e)))
 }
 
 pub(super) fn behavior_files(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker> {
@@ -382,19 +464,10 @@ fn walks<'run, 's>(
     cuda: Cuda,
     input: &'s CompilerInput<'s>,
     package: &CompiledPackage,
-    cache: Option<&crate::cache::Store>,
+    cache: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<Walked<'run, 's>, Refusal> {
-    let model = package
-        .lir()
-        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
-    let init_generated = model.meta.init_generated;
-    let bound = bind(ready, input)?;
-    let request = ready.walk_request(&bound, package).map_err(damaged)?;
-    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
-    if !model.meta.walkable_init() {
-        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
-    }
+    let (bound, request) = walk_request(ready, input, package)?;
     let claim = on_device(
         cuda,
         package,
@@ -407,9 +480,30 @@ fn walks<'run, 's>(
     )?;
     Ok(Walked {
         bound,
-        init_generated,
+        init_generated: lir(package)?.meta.init_generated,
         claim,
     })
+}
+
+/// The walks' request of `package`, which has an initial state a GPU can start from
+fn walk_request<'run, 's>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &'s CompilerInput<'s>,
+    package: &CompiledPackage,
+) -> Result<(BoundInput<'run, 's>, Request), Refusal> {
+    let bound = bind(ready, input)?;
+    let request = ready.walk_request(&bound, package).map_err(damaged)?;
+    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
+    if !lir(package)?.meta.walkable_init() {
+        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
+    }
+    Ok((bound, request))
+}
+
+fn lir(package: &CompiledPackage) -> Result<&VerifiedModule, Refusal> {
+    package
+        .lir()
+        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))
 }
 
 fn bind<'run, 's>(
@@ -435,7 +529,7 @@ fn on_device(
     request: Request,
     constraints: ConstraintNames,
     options: &SearchOptions,
-    cache: Option<&crate::cache::Store>,
+    cache: Option<&Store>,
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Refusal> {
@@ -443,47 +537,19 @@ fn on_device(
     starts(output);
     let started = Instant::now();
     let live = request.liveness;
-    let run = |target| {
-        let session = match target {
-            Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
-            Backend::Metal => None,
-        };
-        let toolchain = Toolchain {
-            nvrtc: &|device| nvrtc::find(&nvrtc_installs(cache)?, device, cuda.install),
-            cache: session,
-        };
+    let device = cuda.device.unwrap_or(0).into();
+    let place = BuildFor::Device(device);
+    let (kernels, ran) = with_kernels(cuda, place, live, cache, |target, toolchain| {
         run_package(
-            (target, cuda.device.unwrap_or(0).into()),
+            (target, device),
             package,
             request.clone(),
             constraints.clone(),
             options,
             toolchain,
         )
-    };
-    let backend = target(cuda);
-    let (backend, ran, instead_of_ptx) = match run(backend) {
-        Err(DeviceStop::Load(why)) => match NvrtcRemedy::of(cuda, backend, live) {
-            NvrtcRemedy::Compiles => {
-                let backend = Backend::Cuda(CudaCompiler::Nvrtc);
-                let ran = run(backend).map_err(|stop| refused_by_both(&why, stop));
-                (backend, ran, Some(why))
-            }
-            NvrtcRemedy::TurnedOff => {
-                let hint = "unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc) so the check can \
-                            compile with NVRTC";
-                let why = Blocker::new(Kind::KernelCompile, why, hint)
-                    .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND");
-                return Err(Refusal::Declined(why));
-            }
-            NvrtcRemedy::None => (backend, Err(DeviceStop::Load(why)), None),
-        },
-        ran => (backend, ran, None),
-    };
-    let mut exit = ran.map_err(|stop| match stop {
-        DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
-        stop => classify_device_stop(stop),
     })?;
+    let mut exit = ran.map_err(|stop| refused_run(stop, options))?;
     if let SearchExit::Stopped(stop) = exit.claim().outcome() {
         return Err(classify_claim_stop(&stop.reason, options));
     }
@@ -495,18 +561,99 @@ fn on_device(
     let search = exit.search.take();
     output.ran(
         Path::Device(DeviceRun {
-            backend,
+            backend: kernels.backend,
             name,
-            search,
-            instead_of_ptx,
+            work: DeviceWork::Ran(search),
+            instead_of_ptx: kernels.instead_of_ptx,
         }),
         started,
     );
     Ok(exit.into_claim())
 }
 
+/// Which kernels a device was given
+struct Kernels {
+    backend: Backend,
+    /// Why NVRTC compiled them in place of direct PTX, when it did
+    instead_of_ptx: Option<String>,
+}
+
+/// What `work` comes to with the kernels of the compiler `cuda` names, or NVRTC's where the
+/// default direct PTX has none for the model on `place`; `live` says the model needs the
+/// liveness pass
+fn with_kernels<T>(
+    cuda: Cuda,
+    place: BuildFor,
+    live: bool,
+    cache: Option<&Store>,
+    work: impl Fn(Backend, Toolchain<'_, KernelSession<'_>>) -> Result<T, DeviceStop>,
+) -> Result<(Kernels, Result<T, DeviceStop>), Refusal> {
+    let run = |target| {
+        let toolchain = Toolchain {
+            nvrtc: &|arch| nvrtc::find(&nvrtc_installs(cache)?, arch, cuda.install),
+            cache: cache.and_then(|store| store.kernel_session(target)),
+        };
+        work(target, toolchain)
+    };
+    let backend = target(cuda);
+    let direct = |ran| {
+        let kernels = Kernels {
+            backend,
+            instead_of_ptx: None,
+        };
+        Ok((kernels, ran))
+    };
+    let ptx = match run(backend) {
+        Err(DeviceStop::Load(why)) => cpu_blocker(Kind::KernelCompile, why),
+        Err(DeviceStop::Arch(why)) => cpu_blocker(Kind::Device, why),
+        ran => return direct(ran),
+    };
+    // a real GPU's arch is no guess of the user's
+    let or_arch = |hint: &str| match place {
+        BuildFor::Device(_) => hint.to_owned(),
+        BuildFor::Arch(arch) => {
+            format!("{hint}; or set WARPSPEC_ARCH if the GPU is not {arch}")
+        }
+    };
+    match NvrtcRemedy::of(cuda, backend, live) {
+        NvrtcRemedy::Compiles => {
+            let backend = Backend::Cuda(CudaCompiler::Nvrtc);
+            let kernels = Kernels {
+                backend,
+                instead_of_ptx: Some(ptx.reason.clone()),
+            };
+            match run(backend) {
+                Err(stop) => refused_by_both(ptx, stop, or_arch).map(|stop| (kernels, Err(stop))),
+                ran => Ok((kernels, ran)),
+            }
+        }
+        NvrtcRemedy::TurnedOff => {
+            let hint = "unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc) so the check can \
+                        compile with NVRTC";
+            Err(Refusal::Declined(
+                Blocker::new(ptx.kind, ptx.reason, or_arch(hint))
+                    .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
+            ))
+        }
+        NvrtcRemedy::NoPass => {
+            let hint = "check on the CPU, as CUDA runs the liveness pass only with the direct PTX \
+                        backend's kernels, which no NVRTC replaces";
+            let skip = Blocker::new(
+                Kind::Liveness,
+                "the cfg's PROPERTIES need the liveness pass, which CUDA runs only with direct \
+                 PTX's kernels, not NVRTC's",
+                "rerun with --skip-liveness to check safety on the GPU, leaving the liveness \
+                 PROPERTIES unchecked",
+            );
+            let ptx = Blocker::new(ptx.kind, ptx.reason, or_arch(hint));
+            Err(Refusal::Unbuilt([ptx, skip]))
+        }
+        NvrtcRemedy::None => Err(Refusal::Declined(ptx)),
+    }
+}
+
 /// The cache's NVRTC installs, which `--no-cache` does not turn off
-fn nvrtc_installs(cache: Option<&crate::cache::Store>) -> Result<Installs, Box<Blocker>> {
+fn nvrtc_installs(cache: Option<&Store>) -> Result<Installs, Box<Blocker>> {
     match cache {
         Some(store) => Ok(store.nvrtc_installs()),
         None => crate::cache::root(None)
@@ -522,8 +669,10 @@ enum NvrtcRemedy {
     Compiles,
     /// It would if `WARPSPEC_CUDA_BACKEND` did not name direct PTX
     TurnedOff,
-    /// Nothing: it or Metal failed already, or the model needs the liveness pass, which has
-    /// direct PTX's kernels alone
+    /// Nothing for a model that needs the liveness pass, which has direct PTX's kernels alone.
+    /// It compiles the model without its PROPERTIES
+    NoPass,
+    /// Nothing: it or Metal failed already, or is turned off and could not run the pass either
     None,
 }
 
@@ -531,32 +680,30 @@ impl NvrtcRemedy {
     fn of(cuda: Cuda, backend: Backend, live: bool) -> Self {
         match (backend, cuda.compiler) {
             (Backend::Metal | Backend::Cuda(CudaCompiler::Nvrtc), _) => Self::None,
-            (Backend::Cuda(CudaCompiler::DirectPtx), _) if live => Self::None,
+            (Backend::Cuda(CudaCompiler::DirectPtx), None) if live => Self::NoPass,
             (Backend::Cuda(CudaCompiler::DirectPtx), None) => Self::Compiles,
+            (Backend::Cuda(CudaCompiler::DirectPtx), Some(_)) if live => Self::None,
             (Backend::Cuda(CudaCompiler::DirectPtx), Some(_)) => Self::TurnedOff,
         }
     }
 }
 
-/// `stop`, which ended the NVRTC run a model took for want of direct PTX kernels, with why it
-/// had none
-fn refused_by_both(ptx: &str, stop: DeviceStop) -> DeviceStop {
-    let both = |why: &dyn std::fmt::Display| {
-        format!(
-            "the direct PTX backend cannot run this model ({ptx}), and neither can NVRTC: {why}"
-        )
-    };
-    match stop {
-        DeviceStop::Load(why) => DeviceStop::Load(both(&why)),
-        DeviceStop::Nvrtc(mut blocker) => {
-            blocker.reason = both(&blocker.reason);
-            DeviceStop::Nvrtc(blocker)
+/// Refuses a model direct PTX has no kernels for, as `ptx` says, when NVRTC made none either,
+/// else gives back the `stop` of a run NVRTC's kernels started. A missing NVRTC comes first,
+/// since its hint says how to get one
+fn refused_by_both(
+    mut ptx: Blocker,
+    stop: DeviceStop,
+    or_arch: impl Fn(&str) -> String,
+) -> Result<DeviceStop, Refusal> {
+    let nvrtc = match stop {
+        DeviceStop::Nvrtc(missing) => {
+            ptx.hint = or_arch(&missing.hint);
+            return Err(Refusal::Unbuilt([*missing, ptx]));
         }
-        DeviceStop::Lowering(mut blocker) => {
-            blocker.reason = both(&blocker.reason);
-            DeviceStop::Lowering(blocker)
-        }
-        // these end a run NVRTC's kernels started, or one no compiler could have started
+        DeviceStop::Load(why) => cpu_blocker(Kind::KernelCompile, why),
+        DeviceStop::Arch(why) => cpu_blocker(Kind::Device, why),
+        DeviceStop::Lowering(why) => *why,
         stop @ (DeviceStop::Options(_)
         | DeviceStop::Device(_)
         | DeviceStop::Memory(_)
@@ -567,8 +714,9 @@ fn refused_by_both(ptx: &str, stop: DeviceStop) -> DeviceStop {
         | DeviceStop::Evidence(_)
         | DeviceStop::Walk(_)
         | DeviceStop::Liveness(_)
-        | DeviceStop::Claim(_)) => stop,
-    }
+        | DeviceStop::Claim(_)) => return Ok(stop),
+    };
+    Err(Refusal::Unbuilt([ptx, nvrtc]))
 }
 
 /// The temporal PROPERTY that keeps random walks off the GPU, if any: the liveness pass checks the
@@ -604,10 +752,11 @@ pub(crate) fn compile_deadline(backend: Platform) -> Decline {
     Decline {
         backend,
         outcome: Outcome::CpuFallback,
-        blockers: [or_cpu(
+        blockers: or_cpu(
             cpu_blocker(Kind::Mode, super::COMPILE_DEADLINE_REASON)
                 .about(SubjectKind::Env, "WARPSPEC_COMPILE_MAX_MS"),
-        )],
+        )
+        .into(),
         stage: Stage::Run,
     }
 }
@@ -891,18 +1040,7 @@ fn claim<'a>(
     output: &mut report::Output,
 ) -> Result<BoundClaim<'a>, Unclaimed> {
     // the cheap blockers come before any probing of hardware or compilation
-    if let Some(option) = plan.options.cpu_only.first().copied() {
-        return Err(Refusal::Declined(cpu_only(option)).into());
-    }
-    if plan.options.spills_graph(ready.has_liveness()) {
-        return Err(Refusal::Declined(live_spill()).into());
-    }
-    let registers = ready
-        .prove_unused()
-        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers()))?;
-    let seen = ready
-        .prove_unused()
-        .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states()))?;
+    let (registers, seen) = unused_by_finalizers(ready, plan.options)?;
     match choice {
         Choice::Required => {}
         Choice::Preferred => {
@@ -920,27 +1058,14 @@ fn claim<'a>(
             probe_device(cuda).map_err(Refusal::Declined)?;
         }
     }
-    let snapshot = ready
-        .snapshot()
-        .map_err(|e| Refusal::Uncompiled(unsupported(e)))?
-        .clone();
-    let input = snapshot
-        .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
-        .map_err(|e| Refusal::Uncompiled(unsupported(e)))?;
+    let snapshot = snapshot(ready)?;
+    let input = gpu_input(&snapshot)?;
     let constraints = constraint_names(input.constraint_names()).map_err(Refusal::Uncompiled)?;
     let package = match choice {
         Choice::Preferred => compiled_beside(&input, opts, engines.tier0, output)?,
         Choice::Required => compiled(&input, opts, output)?,
     };
-    let lir = package
-        .lir()
-        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
-    // initial VIEW evaluation errors have no fault record the GPU can report
-    if lir.meta.view_init_error() {
-        return Err(Refusal::Uncompiled(unsupported(DeviceStop::InitView)).into());
-    }
-    let bound = bind(ready, &input)?;
-    let request = ready.packed_request(&bound, &package).map_err(damaged)?;
+    let (bound, request) = search_request(ready, &input, &package)?;
     if let Some(settled) = engines.tier0.look(output) {
         return Err(Unclaimed::Settled(Box::new(settled)));
     }
@@ -975,6 +1100,222 @@ fn claim<'a>(
     Ok(claim)
 }
 
+/// What a GPU search needs its finalizers to leave alone, once no option keeps it on the CPU
+fn unused_by_finalizers<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    plan: &Plan,
+) -> Result<(UnusedProof<'run, Registers>, UnusedProof<'run, SeenStates>), Refusal> {
+    if let Some(option) = plan.cpu_only.first().copied() {
+        return Err(Refusal::Declined(cpu_only(option)));
+    }
+    if plan.spills_graph(ready.has_liveness()) {
+        return Err(Refusal::Declined(live_spill()));
+    }
+    let registers = ready
+        .prove_unused()
+        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers()))?;
+    let seen = ready
+        .prove_unused()
+        .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states()))?;
+    Ok((registers, seen))
+}
+
+/// The search request of `package`, whose initial states a GPU can check
+fn search_request<'run, 's>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &'s CompilerInput<'s>,
+    package: &CompiledPackage,
+) -> Result<(BoundInput<'run, 's>, Request), Refusal> {
+    // initial VIEW evaluation errors have no fault record the GPU can report
+    if lir(package)?.meta.view_init_error() {
+        return Err(Refusal::Uncompiled(unsupported(DeviceStop::InitView)));
+    }
+    let bound = bind(ready, input)?;
+    let request = ready.packed_request(&bound, package).map_err(damaged)?;
+    Ok((bound, request))
+}
+
+/// What `--build-only` compiles the kernels of
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Work {
+    Search,
+    Walks,
+}
+
+/// Where `--build-only` left a check's code
+pub(super) enum BuildStep {
+    /// The GPU's kernels are built, which `output` reports
+    Built,
+    /// The GPU was asked for and builds nothing
+    Ended(Result<report::Completion, Stop>),
+    /// The CPU the check would run on builds it
+    Cpu(Cpu),
+}
+
+/// Builds the kernels of the GPU the check of `ready` would run on, and runs none
+pub(super) fn build(
+    ready: &ReadyRun<'_, LiveEffects>,
+    selection: Selection,
+    work: Work,
+    plan: &Plan,
+    opts: CompileOptions,
+    cache: Option<&Store>,
+    output: &mut report::Output,
+) -> BuildStep {
+    let (cuda, choice) = match Route::of(selection) {
+        Route::Cpu(cpu) => return BuildStep::Cpu(cpu),
+        Route::Device { cuda, choice } => (cuda, choice),
+    };
+    match build_on_device(ready, cuda, work, plan, opts, cache, output) {
+        Ok(()) => BuildStep::Built,
+        Err(refusal) => match refusal.settle(choice, platform(cuda), output) {
+            ControlFlow::Break(stop) => BuildStep::Ended(stop),
+            ControlFlow::Continue(()) => BuildStep::Cpu(Cpu::Auto),
+        },
+    }
+}
+
+fn build_on_device(
+    ready: &ReadyRun<'_, LiveEffects>,
+    cuda: Cuda,
+    work: Work,
+    plan: &Plan,
+    opts: CompileOptions,
+    cache: Option<&Store>,
+    output: &mut report::Output,
+) -> Result<(), Refusal> {
+    let (place, name) = build_place(cuda).map_err(Refusal::Declined)?;
+    let (package, request, constraints) = match work {
+        Work::Search => {
+            unused_by_finalizers(ready, plan)?;
+            let snapshot = snapshot(ready)?;
+            let input = gpu_input(&snapshot)?;
+            let constraints =
+                constraint_names(input.constraint_names()).map_err(Refusal::Uncompiled)?;
+            let package = compiled(&input, opts, output)?;
+            let (_, request) = search_request(ready, &input, &package)?;
+            (package, request, constraints)
+        }
+        Work::Walks => {
+            let snapshot = walk_snapshot(ready, plan.cpu_only.first().copied())?;
+            let input = walk_input(&snapshot)?;
+            let package = compiled(&input, opts, output)?;
+            let (_, request) = walk_request(ready, &input, &package)?;
+            (package, request, ConstraintNames::default())
+        }
+    };
+    let live = request.liveness;
+    let (kernels, built) = with_kernels(cuda, place, live, cache, |target, toolchain| {
+        build_package(
+            (target, place),
+            &package,
+            request.clone(),
+            constraints.clone(),
+            &plan.gpu,
+            toolchain,
+        )
+    })?;
+    let built = built.map_err(|stop| refused_run(stop, &plan.gpu))?;
+    let (name, spent, code) = match &built {
+        Built::Metal(built) => (built.device.clone(), built.spent, None),
+        Built::Cuda(built) => {
+            let code = built.directory.as_ref().map(|dir| {
+                Key::parse(&built.key)
+                    .map(|key| CodeUse {
+                        key,
+                        hit: built.cached,
+                        dir: dir.clone(),
+                    })
+                    .ok_or_else(|| Refusal::Damaged(format!("the kernel key {}", built.key)))
+            });
+            (name, built.spent, code.transpose()?)
+        }
+    };
+    output.spent_building(spent);
+    output.start(Path::Device(DeviceRun {
+        backend: kernels.backend,
+        name,
+        work: DeviceWork::Built(built_note(&built)),
+        instead_of_ptx: kernels.instead_of_ptx,
+    }));
+    output.cached(code);
+    Ok(())
+}
+
+/// What a build compiled and where it is
+fn built_note(built: &Built) -> String {
+    match built {
+        Built::Metal(built) => match built.kept {
+            Kept::Search => {
+                "Metal compiles the model in-process on every check, so --build-only \
+                             only confirmed that its MSL compiles; nothing was cached"
+            }
+            Kept::Walks => {
+                "Metal compiles the model's MSL in-process on every check; \
+                            --build-only confirmed that its simulation kernels compile and kept \
+                            their pipelines in the cache, which the next --simulate check loads"
+            }
+            Kept::NoWalks => {
+                "Metal compiles the model in-process on every check, so \
+                              --build-only only confirmed that its simulation kernels compile; \
+                              nothing was cached"
+            }
+        }
+        .into(),
+        Built::Cuda(built) => {
+            let live = if built.live {
+                " and its liveness kernels"
+            } else {
+                ""
+            };
+            let kept = built
+                .directory
+                .as_ref()
+                .map(|dir| format!(", cached in {}", dir.display()))
+                .unwrap_or_default();
+            format!(
+                "compiled the model's kernels{live} for {} with {}{kept}",
+                built.arch, built.compiler
+            )
+        }
+    }
+}
+
+/// What `--build-only` builds kernels for, and how a report names it
+fn build_place(cuda: Cuda) -> Result<(BuildFor, String), Blocker> {
+    if let Some(off) = no_gpu_env() {
+        return Err(off);
+    }
+    let arch = match platform(cuda) {
+        Platform::Metal => None,
+        Platform::Cuda => arch_env(),
+    };
+    let Some(arch) = arch else {
+        let name = probe_device(cuda)?;
+        return Ok((BuildFor::Device(cuda.device.unwrap_or(0).into()), name));
+    };
+    match Arch::parse(&arch) {
+        Some(arch) => Ok((
+            BuildFor::Arch(arch),
+            "GPU not probed (WARPSPEC_ARCH)".into(),
+        )),
+        None => Err(Blocker::new(
+            Kind::Device,
+            format!("WARPSPEC_ARCH={arch} is not a PTX target such as sm_120"),
+            "set WARPSPEC_ARCH to the GPU's compute capability as sm_XY, such as sm_120, or unset \
+             it to probe the GPU",
+        )
+        .about(SubjectKind::Env, "WARPSPEC_ARCH")),
+    }
+}
+
+/// The arch `WARPSPEC_ARCH` asks `--build-only` to build CUDA kernels for, without a GPU
+pub(super) fn arch_env() -> Option<String> {
+    std::env::var_os("WARPSPEC_ARCH")
+        .filter(|arch| !arch.is_empty())
+        .map(|arch| arch.to_string_lossy().into_owned())
+}
+
 fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions) -> Refusal {
     match reason {
         ClaimStop::Capacity { limit } => Refusal::Declined(options.full(*limit)),
@@ -995,6 +1336,14 @@ fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions) -> Refusal {
         ClaimStop::Internal { message } => {
             Refusal::Damaged(format!("GPU search failed: {}", message.as_str()))
         }
+    }
+}
+
+/// What `stop` makes of a run sized by `options`
+fn refused_run(stop: DeviceStop, options: &SearchOptions) -> Refusal {
+    match stop {
+        DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
+        stop => classify_device_stop(stop),
     }
 }
 
@@ -1049,7 +1398,7 @@ mod tests {
         let nvrtc = Backend::Cuda(CudaCompiler::Nvrtc);
         for (named, backend, live, remedy) in [
             (None, ptx, false, NvrtcRemedy::Compiles),
-            (None, ptx, true, NvrtcRemedy::None),
+            (None, ptx, true, NvrtcRemedy::NoPass),
             (Some(CudaBackend::Ptx), ptx, false, NvrtcRemedy::TurnedOff),
             (Some(CudaBackend::Ptx), ptx, true, NvrtcRemedy::None),
             (Some(CudaBackend::Nvrtc), nvrtc, false, NvrtcRemedy::None),
@@ -1063,31 +1412,36 @@ mod tests {
         }
     }
 
-    /// A model neither compiler takes is refused with both reasons, and with how to get the
-    /// NVRTC it lacks
+    /// A model neither compiler takes is refused with both reasons, a missing NVRTC's first with
+    /// how to get it
     #[test]
     fn a_model_neither_cuda_compiler_takes_names_both_reasons() {
+        let refused = |stop| {
+            let ptx = cpu_blocker(Kind::KernelCompile, "too wide");
+            let refusal = refused_by_both(ptx, stop, |hint| format!("{hint}; or another arch"));
+            let Err(Refusal::Unbuilt(both)) = refusal else {
+                panic!("both compilers refuse the model")
+            };
+            both
+        };
         let missing = Blocker::new(Kind::Device, "no NVRTC", "pass --install-nvrtc")
             .about(SubjectKind::Flag, "--install-nvrtc");
-        let stop = refused_by_both("too wide", DeviceStop::Nvrtc(Box::new(missing)));
-        let Refusal::Declined(why) = classify_device_stop(stop) else {
-            panic!("a missing NVRTC declines the check")
-        };
-        assert_eq!(why.kind, Kind::Device);
+        let [lead, ptx] = refused(DeviceStop::Nvrtc(Box::new(missing)));
         assert_eq!(
-            why.reason,
-            "the direct PTX backend cannot run this model (too wide), and neither can NVRTC: \
-             no NVRTC"
+            (lead.kind, lead.reason.as_str(), lead.hint.as_str()),
+            (Kind::Device, "no NVRTC", "pass --install-nvrtc")
         );
-        assert_eq!(why.hint, "pass --install-nvrtc");
-        assert_eq!(why.subject.unwrap().name, "--install-nvrtc");
+        assert_eq!(
+            (ptx.reason.as_str(), ptx.hint.as_str()),
+            ("too wide", "pass --install-nvrtc; or another arch")
+        );
 
-        let refused = refused_by_both("too wide", DeviceStop::Load("no 128 bits".into()));
-        let Refusal::Declined(why) = classify_device_stop(refused) else {
-            panic!("a refused model declines the check")
-        };
-        assert_eq!(why.kind, Kind::KernelCompile);
-        assert!(why.reason.contains("too wide") && why.reason.ends_with("no 128 bits"));
+        let [ptx, nvrtc] = refused(DeviceStop::Load("no 128 bits".into()));
+        assert_eq!(ptx.reason, "too wide");
+        assert_eq!(
+            (nvrtc.kind, nvrtc.reason.as_str()),
+            (Kind::KernelCompile, "no 128 bits")
+        );
     }
 
     /// A driver that sees no GPU is told apart from one that fails
@@ -1402,7 +1756,7 @@ mod tests {
             let decline = Decline {
                 backend: Platform::Cuda,
                 outcome: Outcome::Refused,
-                blockers: [b],
+                blockers: b.into(),
                 stage: Stage::Run,
             };
             assert_eq!(decline.stop_tag().kind(), expected_stop_kind);
@@ -1453,7 +1807,7 @@ mod tests {
         let decline = Decline {
             backend: Platform::Cuda,
             outcome: Outcome::Refused,
-            blockers: [enc],
+            blockers: enc.into(),
             stage: Stage::Run,
         };
         assert_eq!(decline.stop_tag().kind(), StopKind::Runner);

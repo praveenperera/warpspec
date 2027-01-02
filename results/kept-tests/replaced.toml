@@ -72,7 +72,7 @@ reason = "The same answer, counts and trace after the same device stop. Only how
 test = "warpspec/warpspec::backend::tests::an_unreadable_proc_is_not_taken_as_no_driver"
 change = "deleted"
 code_gone = ["driver_absent"]
-reason = "driver_absent only decided whether to offer an NVRTC download, and both were deleted with the installer in 49008ebef. A missing driver is now found by loading the driver library, which reads no /proc entry, so there is no unreadable-/proc case"
+reason = "driver_absent read /proc to decide whether the machine has an NVIDIA driver. A missing driver is now found by loading the driver library before a check looks for an NVRTC, which reads no /proc entry, so there is no unreadable-/proc case"
 
 [[replaced]]
 test = "warpspec/warpspec::gpu_build::tests::oxide_build_bypasses_rustc_wrappers_and_shares_one_build_dir"

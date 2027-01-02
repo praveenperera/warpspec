@@ -810,7 +810,7 @@ fn unset_selects_direct_ptx_and_missing_nvrtc_never_changes_a_forced_backend() {
         cmd.env("WARPSPEC_NVRTC", dir.path().join("missing.so"));
         if backend == Some("nvrtc") {
             let v = report(&mut cmd, 1);
-            assert_eq!(v["error"]["kind"], "build", "{v}");
+            assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
             assert_eq!(v["result"], "stopped");
             assert!(v["stats"].is_null() && v["trace"].is_null());
             assert!(!dir.path().join("v1/ptx").exists());

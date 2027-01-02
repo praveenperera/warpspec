@@ -10,12 +10,12 @@
 mod release;
 
 use crate::cache::Installs;
-use crate::device::cpu_blocker;
+use crate::device::Arch;
 use crate::download::{self, Consent, Curl, Fetch, Prompt};
 use release::{EULA, Platform, Release};
 use std::path::{Path, PathBuf};
-use warpspec_cuda::driver::{Device, Driver};
-use warpspec_cuda::nvrtc::{Loaded, Nvrtc, NvrtcError, Source, target_of};
+use warpspec_cuda::driver::Driver;
+use warpspec_cuda::nvrtc::{Loaded, Nvrtc, NvrtcError, Source};
 use warpspec_lir::Blocker;
 use warpspec_lir::gpu::{Kind, SubjectKind};
 
@@ -42,13 +42,9 @@ impl Policy {
     }
 }
 
-/// The NVRTC that compiles for `device`, or why there is none and how to get one
-pub(crate) fn find(
-    installs: &Installs,
-    device: &Device,
-    policy: Policy,
-) -> Result<Nvrtc, Box<Blocker>> {
-    let capability = target_of(device).map_err(|e| Box::new(cpu_blocker(Kind::Device, e)))?;
+/// The NVRTC that compiles for `arch`, or why there is none and how to get one
+pub(crate) fn find(installs: &Installs, arch: Arch, policy: Policy) -> Result<Nvrtc, Box<Blocker>> {
+    let capability = arch.capability();
     let driver = Driver::load().and_then(|driver| driver.version()).ok();
     let consent = match policy.consent {
         Consent::Ask if !download::interactive() => Consent::Refused,

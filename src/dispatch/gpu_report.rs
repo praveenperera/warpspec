@@ -205,9 +205,8 @@ fn device(cuda: Cuda) -> Result<String, Blocker> {
     }
     let platform = eligibility::platform(cuda);
     if platform == eligibility::Platform::Cuda
-        && let Some(arch) = std::env::var_os("WARPSPEC_ARCH").filter(|a| !a.is_empty())
+        && let Some(arch) = eligibility::arch_env()
     {
-        let arch = arch.to_string_lossy();
         return Err(Blocker::new(
             Kind::Device,
             format!("WARPSPEC_ARCH={arch} builds for that arch without looking for a GPU"),

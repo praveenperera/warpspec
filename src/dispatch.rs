@@ -369,16 +369,23 @@ fn before_decode(
     })
 }
 
-/// The run of a GPU that answered a check
+/// The run of a GPU that answered a check, or that was only built
 #[derive(Clone)]
 pub(crate) struct DeviceRun {
     pub(crate) backend: crate::device::Backend,
     /// The device's name
     pub(crate) name: String,
-    /// The search's own report of its buffers
-    pub(crate) search: serde_json::Value,
+    pub(crate) work: DeviceWork,
     /// Why NVRTC compiled the model in place of direct PTX, when it did
     pub(crate) instead_of_ptx: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum DeviceWork {
+    /// A search or walks, with the run's own report of its buffers
+    Ran(serde_json::Value),
+    /// Kernels that did not run, and where they are
+    Built(String),
 }
 
 #[derive(Clone)]

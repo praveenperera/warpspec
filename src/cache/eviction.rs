@@ -11,7 +11,7 @@ use super::{
     key::Key,
     lease::{ArtifactLease, ExclusiveLayout},
 };
-use crate::device::CudaCompiler;
+use crate::device::{Backend, CudaCompiler};
 use std::{
     collections::HashMap,
     fs,
@@ -147,15 +147,23 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
     scan_images(&EntryFile::Code.dir(root), false, &mut entries)?;
     scan_images(&CacheDir::under(root, "code"), true, &mut entries)?;
     for (dir, old) in [
-        (kernel_dir(root, CudaCompiler::DirectPtx), false),
+        (
+            kernel_dir(root, Backend::Cuda(CudaCompiler::DirectPtx)),
+            false,
+        ),
         (CacheDir::under(root, "ptx"), true),
-        (kernel_dir(root, CudaCompiler::Nvrtc), false),
+        (kernel_dir(root, Backend::Cuda(CudaCompiler::Nvrtc)), false),
         (CacheDir::under(root, "cuda"), true),
     ] {
         for (name, path) in files_in(&dir)? {
             if owned_kernel(&dir, &name) {
                 entries.extend(Entry::measured(path, Area::Code, old, Role::Whole)?);
             }
+        }
+    }
+    for (name, path) in files_in(&kernel_dir(root, Backend::Metal))? {
+        if let Some(role) = metal_role(&name) {
+            entries.extend(Entry::measured(path, Area::Code, false, role)?);
         }
     }
     scan_paired(root, EntryFile::Meta, &mut entries)?;
@@ -254,6 +262,22 @@ fn paired_role(dir: &CacheDir, file: EntryFile, name: &str) -> Option<Role> {
             (head == META_MAGIC).then_some(Role::MetaOf(key))
         }
         EntryFile::Warm => paired_code_key(&head_of(dir, name, WARM_HEADER_LEN)?).map(Role::WarmOf),
+    }
+}
+
+/// What the file `name` of the Metal area is: a binary archive, named by the hashes of its
+/// machine and its program, or one whose writer was killed. None when it is foreign
+fn metal_role(name: &str) -> Option<Role> {
+    let (archive, rest) = name.split_once(".metalarchive")?;
+    let (machine, program) = archive.split_once('-')?;
+    let hash =
+        |text: &str, len: usize| text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit());
+    if !(hash(machine, 16) && hash(program, 24)) {
+        return None;
+    }
+    match rest {
+        "" => Some(Role::Whole),
+        rest => rest.starts_with(".partial-").then_some(Role::Abandoned),
     }
 }
 

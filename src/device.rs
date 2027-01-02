@@ -18,6 +18,7 @@ use std::num::NonZeroU64;
 
 use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Check, Request, Search};
+use warpspec_cuda::Program;
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_lir::meta::{ChecksRefusal, ModelMeta, check_model_checks};
 use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady};
@@ -35,6 +36,9 @@ mod options;
 mod result;
 #[path = "device/sim.rs"]
 mod sim;
+#[allow(dead_code)]
+#[path = "device/toolchain.rs"]
+pub mod toolchain;
 
 #[allow(unused_imports)]
 pub use options::{MetalLimits, MetalSizes, SearchOptions, Spill, Visited};
@@ -42,6 +46,9 @@ pub use result::{
     DeviceExit, DeviceStop, Disagreement, Evidence, GraphSize, LevelProgress, PassEnd, live_stop,
     settle, settle_with,
 };
+
+#[allow(unused_imports)]
+pub use toolchain::{Arch, BuildFor};
 
 #[allow(unused_imports)]
 pub use sim::{WalkDecline, WalkMismatch, WalkRequest, settle_walks};
@@ -617,20 +624,16 @@ pub fn run_package(
     claim: Request,
     constraints: ConstraintNames,
     options: &SearchOptions,
-    toolchain: cuda::Toolchain<'_, impl cuda::KernelCache>,
+    toolchain: toolchain::Toolchain<'_, impl toolchain::KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let artifacts = Artifacts::lower(target, package)?;
     let run = artifacts.admit(target, package, claim, constraints, options)?;
     match &artifacts {
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        Artifacts::Metal(gpu) => {
-            let model = warpspec_metal::Model::from_runnable(gpu)
-                .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
-            match &run {
-                Run::Search(request) => metal::search(request, &model, options),
-                Run::Walks(request) => metal::walk(request, &model),
-            }
-        }
+        Artifacts::Metal(gpu) => metal::with_pipelines(gpu, toolchain, |model| match &run {
+            Run::Search(request) => metal::search(request, model, options),
+            Run::Walks(request) => metal::walk(request, model),
+        }),
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
         Artifacts::Metal(gpu) => match &run {
             Run::Search(request) => metal::run(request, Some(gpu)),
@@ -645,5 +648,52 @@ pub fn run_package(
             }
             Run::Walks(request) => cuda::walk(request, model, device, toolchain),
         },
+    }
+}
+
+/// What a build that ran nothing compiled
+#[derive(Clone, Debug)]
+pub enum Built {
+    Metal(metal::Built),
+    Cuda(cuda::Built),
+}
+
+/// Compiles the kernels [`run_package`] would run for this target, for `place` where CUDA
+/// compiles ahead of the GPU, and runs none of them
+pub fn build_package(
+    (target, place): (Backend, BuildFor),
+    package: &CompiledPackage,
+    claim: Request,
+    constraints: ConstraintNames,
+    options: &SearchOptions,
+    toolchain: toolchain::Toolchain<'_, impl toolchain::KernelCache>,
+) -> Result<Built, DeviceStop> {
+    let artifacts = Artifacts::lower(target, package)?;
+    let run = artifacts.admit(target, package, claim, constraints, options)?;
+    match &artifacts {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Artifacts::Metal(gpu) => metal::with_pipelines(gpu, toolchain, |model| match &run {
+            Run::Search(request) => metal::build_search(request, model, options),
+            Run::Walks(request) => metal::build_walks(request, model),
+        })
+        .map(Built::Metal),
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        Artifacts::Metal(_) => Err(DeviceStop::Device(metal::UNAVAILABLE.into())),
+        Artifacts::Ptx(model) | Artifacts::Nvrtc(_, model) => {
+            let (request, program) = match &run {
+                Run::Search(request) => {
+                    let device = match place {
+                        BuildFor::Device(device) => device,
+                        BuildFor::Arch(_) => 0,
+                    };
+                    options
+                        .cuda(device, request.claim().deadlock)
+                        .map_err(|why| DeviceStop::Options(Box::new(why)))?;
+                    (request, Program::Search)
+                }
+                Run::Walks(request) => (request.device(), Program::Simulate(request.rule())),
+            };
+            cuda::build_ahead(request, model, program, place, toolchain).map(Built::Cuda)
+        }
     }
 }

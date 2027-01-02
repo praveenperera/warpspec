@@ -3,15 +3,17 @@
 
 use crate::device::{
     cpu_blocker,
-    cuda::{KernelCache, Toolchain},
+    toolchain::{KernelCache, Toolchain},
 };
 use warpspec_cuda::nvrtc::Nvrtc;
 use warpspec_lir::gpu::Kind;
 
 pub fn installed<C: KernelCache>(cache: Option<C>) -> Toolchain<'static, C> {
     Toolchain {
-        nvrtc: &|device| {
-            Nvrtc::for_device(device).map_err(|e| Box::new(cpu_blocker(Kind::Device, e)))
+        nvrtc: &|arch| {
+            Nvrtc::load_for(&[], Some(arch.capability()))
+                .map(|loaded| loaded.nvrtc)
+                .map_err(|e| Box::new(cpu_blocker(Kind::Device, e)))
         },
         cache,
     }

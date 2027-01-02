@@ -187,15 +187,6 @@ pub fn load_first(
     }
 }
 
-/// The compute capability of `device` as NVRTC's targets name it, such as 120 for sm_120
-pub fn target_of(device: &crate::driver::Device) -> Result<u32, NvrtcError> {
-    let (major, minor) = device.compute_capability();
-    u32::try_from(major * 10 + minor).map_err(|_| NvrtcError::Call {
-        call: "cuDeviceGetAttribute",
-        status: "invalid compute capability".into(),
-    })
-}
-
 /// A loaded NVRTC
 pub struct Nvrtc {
     // dropped before the builtins it may call into
@@ -423,7 +414,11 @@ impl Nvrtc {
     /// Load an installed NVRTC and its builtins for the selected device, respecting
     /// an explicit library override even when it cannot serve that architecture
     pub fn for_device(device: &crate::driver::Device) -> Result<Self, NvrtcError> {
-        let cap = target_of(device)?;
+        let (major, minor) = device.compute_capability();
+        let cap = u32::try_from(major * 10 + minor).map_err(|_| NvrtcError::Call {
+            call: "cuDeviceGetAttribute",
+            status: "invalid compute capability".into(),
+        })?;
         let loaded = Self::load_for(&[], Some(cap))?;
         if !loaded.fits {
             let (major, minor) = loaded.nvrtc.version;
