@@ -1,9 +1,16 @@
-WORKING
+READY: bd59ad7120877ef47d93cc89238c011b931242f3
 Mode: 1 "permissionMode":"auto"
 
 # CLI losses
 
-Everything the owner asked for is done, up to message 6 ("part 2 of message 5"), and pushed to `cloud/cli-losses`. The base `simplify/local-reasoning` is not merged, as told. All messages are quoted at the end.
+**This commit can be merged.** The base `simplify/local-reasoning` and the other branches are not merged into it.
+
+- **It closes:** the brief, the `conform` task, the two smaller items, the retired interfaces, both parts of message 5, and message 6. No known wrong answer is left in this work.
+- **Checks:** clean so far, in the table "Checks of the finished work". The only failures are 8 tests that need the example corpus, which this machine lacks.
+- **Still running:** the rest of that table. I will push a new report when it ends.
+- **Not right tonight:** the losses 1, 2, 3, 5, 6, 7, 8 and 9 in "Losses for the owner to approve or reject". None is accepted. Each says why it stops.
+
+All messages are quoted at the end.
 
 ## New since the check of `5e7762be`
 
@@ -188,7 +195,25 @@ Other tests that went:
 
 ## Checks of the finished work
 
-Being run on `bd59ad7`. So far: formatting, clippy with `-D warnings` for the workspace, `xtask` and `crates/host`, `check-arch`, `check-internal-ids` and the IOUtils check are clean. `warpspec-interp`, `warpspec-sema` and `warpspec-tlc-value` pass but for the 8 tests that need the example corpus.
+At `bd59ad7`. "Running" means started or queued, with no failure so far.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `check-arch`, `check-internal-ids` | clean |
+| Clippy with `-D warnings`: workspace, `xtask`, `crates/host` | clean |
+| `iorecords.sh`, `FROM=0` and `FROM=400` | no WRONG, nothing lost |
+| `warpspec-sema`, `warpspec-tlc-value`, all tests | passed |
+| `warpspec-interp`, all tests | passed but for 8 in `community` (1), `parity` (3) and `scoped_corpus` (4), which need the example corpus |
+| `soundness_audit`: `interval_set_rep` 90, `tool_answers` 29, `tier0_values` 15, `conformance` 12 | passed |
+| `soundness_audit`: `intern_order` | 21 passed on the build before `cb2a152`. Running again, with one test more |
+| `soundness_audit`: `exit_codes`, `interacting_failures`, `after_run`, `gen_error_class`, `replay_raise`, `startup_effects`, `value_order`, `startup`, `print_order` | running |
+| `conform` 47, `cli_surface` 45, `dfid` 41, `schema` 26, `progress` 20, `alias` 19, `print_order` 15, `eval_errors` 11, `finalize_fixtures` 8, `effect_grants` 4, `forced_backends` 2 | passed |
+| `tier0`, `tier0_io`, `tlc`, `tool_frames`, `check`, `--bins`, all tests of `warpspec-gen` | running |
+| Speed before and after | running |
+
+**New tests fail without the fix.** Run against the binary of `5e7762be`, these fail: both new `conform` tests, `replay_raise::an_invariant_that_is_no_boolean..`, `startup::substituted_invariant..`, the `pruned` case of `interval_set_rep::mixed_boolean_value..`, and the four new or changed tests in `intern_order`.
+
+**How the rustc runners were built.** To save hours, the `cargo` that the tests call built those runners with `opt-level` 0 and reused compiled crates between tests. It is a script in my scratch directory, and nothing in the repository changed. The rustc backend's code is not touched by this work.
 
 ## Checks of the first 18 commits, at `5e7762be`
 
@@ -291,6 +316,10 @@ In order and in full. I was also told once that the worker process had restarted
 > Please restore all four with TLC's own rule for the shared names array: which operations sort it, when, and which records see it. Do not special-case these specs. If TLC's answer cannot be known for one of them, prove that from the Java code, and keep the stop. Afterwards run the check from FROM=0 and FROM=400, with no WRONG and nothing lost, and put the table in the report.
 >
 > Order: finish the invariant that is no Boolean first, then this. The base `origin/simplify/local-reasoning` has moved and conflicts with this branch in 8 files: do NOT merge it yet.
+
+### 8. Ship tonight (an automated message "from the root", 2 January)
+
+> From the root: the release owner wants code complete TONIGHT (January 2, US Central), integration first. Integration owners now merge the current tip of your branch early and resolve conflicts with the base and the other branches; do NOT merge the base or other branches yourself unless you are already half done with it. Please: (1) commit and push what is finished and right now, apart from what is not. (2) Put as the first line of REPORT.md on your report branch: READY: <full sha>, then what it closes, which checks ran, and what is still missing; repeat after each finished part. DONE: stays for the end. (3) Order: wrong answers, then lost answers many models share, then the rest; long sweeps and polish after the merge. First READY by 2:00 PM CT, last commits for tonight 9:00 PM CT. (4) The bar stays: no dropped test, no accepted loss, no wrong answer to make the date. If a part cannot be right tonight, say so in the report with the reason. (5) Run small affected tests first; rerun one failed test alone.
 
 ## Appendix: the probes
 
