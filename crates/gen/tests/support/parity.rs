@@ -1973,7 +1973,7 @@ fn verify_compiled_bfs(
 }
 
 /// Runs `test` on a stack of the size the checker's own thread compiles on
-pub fn on_checker_stack(test: impl FnOnce() + Send) {
+pub fn on_checker_stack<T: Send>(test: impl FnOnce() -> T + Send) -> T {
     let space = IdSpace::current();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -1981,6 +1981,6 @@ pub fn on_checker_stack(test: impl FnOnce() + Send) {
             .spawn_scoped(scope, move || space.enter(test))
             .expect("a thread for the test")
             .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    });
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
