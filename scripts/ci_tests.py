@@ -575,6 +575,7 @@ def validate():
     validate_callers(workflows)
     validate_release_paths(workflows)
     validate_kept(workflows)
+    validate_caches(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     releasing = (ROOT / "docs/releasing.md").read_text()
     validate_metal(ci_workflow, releasing, metal_sources())
@@ -830,6 +831,31 @@ def validate_release_paths(workflows: dict[str, str]) -> None:
     given = set(re.findall(r"^ +- \.github/workflows/(\S+)$", paths[1], re.M)) if paths else set()
     if missing := reached - given:
         fail(f"a pull request must start release.yml on a change to {', '.join(sorted(missing))}")
+
+
+SAVES_CACHE = (r"github\.event_name == 'pull_request' \|\| github\.ref == 'refs/heads/master'",
+               r"github\.ref == 'refs/heads/master'")
+
+
+def validate_caches(workflows: dict[str, str]) -> None:
+    """Only pull requests and master save a cache. GitHub keeps 10 GB for the repository, and what
+    another branch or a tag saves pushes out the caches every run starts from"""
+    allowed = "|".join(rf"(?:[^|]+ && )?\({c}\)|{c}" for c in SAVES_CACHE)
+    allowed += rf"|[^|]+ && {SAVES_CACHE[1]}"
+    for name, text in workflows.items():
+        for step in re.split(r"^ +- (?=\w+:)", text, flags=re.M):
+            used = re.search(r"^ *uses: (Swatinem/rust-cache|actions/cache(?:/save)?)@", step, re.M)
+            if not used:
+                continue
+            if used[1] == "actions/cache":
+                fail(f"{name} must restore and save in two steps, as actions/cache saves for every branch")
+            key = "save-if" if used[1] == "Swatinem/rust-cache" else "if"
+            given = re.search(rf"^ *{key}: (.+)$", step, re.M)
+            condition = re.sub(r"^\$\{\{ | \}\}$", "", given[1]) if given else ""
+            if not re.fullmatch(allowed, condition) and (key, condition) != ("save-if", "false"):
+                fail(f"{name} saves a cache for other branches than pull requests and master: "
+                     f"{used[1]} needs `{key}: ${{{{ github.event_name == 'pull_request' "
+                     "|| github.ref == 'refs/heads/master' }}`")
 
 
 def validate_kept(workflows: dict[str, str]) -> None:
