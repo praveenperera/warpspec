@@ -68,14 +68,35 @@ Today `Rep::Fun` holds `(u64, [value; keys])`. The `u64` says which keys are pre
   and stops only past TLC's limit.
 - A register that is full before TLC's limit is WarpSpec's typed stop, never TLC's error.
 
-## 7. Room for a set built at run time (row 16): next
-`MAX_UNROLL` (4,096) says how many members the compiler lists one by one. `produce` in `specialize/sets.rs` also uses it
-as the most members a run-time set may have room for, and `UNSIZED_ROOM` (64) is a second number for the same question.
-- **Owner:** a type `SetRoom` beside `produce`: `Proven(n)` where the shape bounds the members and the register budget
-  holds them, else `Guessed(n)`. Nothing else turns a shape into a capacity.
-- A guess starts at `UNSIZED_ROOM`, and a set that outgrows it is the typed stop of a guessed size, so the retry of
-  section 1 gives it more room. The budget for register parts is the ceiling.
-- `MAX_UNROLL` keeps its value and its one meaning.
+## 7. A product a bound walks (row 16): written
+Row 16 needed no room at all. `\E tup \in (0..a) \X (0..b) \X (0..c)` built the whole set first, with room for every combination
+the widths of `a`, `b` and `c` allow.
+- **Owner:** `BoundWalk` in `specialize/sets/binds.rs`. What a bound ranges over is a domain, or parts joined to one value
+  (`Joined`): a product or a record set. The loop has one bound for each part, the last fastest, which is TLC's order, and
+  joins one member at a time. `product_factors` and `record_factors` evaluate the parts once, for a walk and for a
+  set that has to be built.
+- TLC lists such a set before it walks it (runs at `-maxSetSize` 11, 35, 36, 60 and 143), so the run counts
+  the members and raises TLC's error past the limit (`charge_walk`), where no bound settles it first.
+- The `SetRoom` type proposed here earlier is not written. The sets that are really built and pass 4,096 entries
+  (`Cardinality` of a product of large counters, a map over one) are refused by v0.4.0 as well, so it would be new capability.
+
+## 8. Widths of a layout (`Near512`): next
+v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two rules differ, and both can push a model past 512:
+- **A width for each slot.** v0.4.0 gave each entry the width of its own bound. Here all entries share the widest.
+- **First fit, widest first.** v0.4.0 put every leaf of the state in the first word with room, widest leaves first. Here
+  leaves go in the order they are read, and one that would span two words leaves the rest of its word empty. 600 entries of
+  `<<a 32-bit integer, a Boolean>>` take 600 words here and 310 there.
+
+- **Owner:** `StateSchema::pack`, which already tries two orders and keeps the one with fewer words. It gets a third: each slot's own
+  width, every leaf placed first fit, widest first, as in v0.4.0. It is taken only where it saves a word, so other states
+  and their code stay as they are.
+- **Types.** `VarRepr::Seq` and `VarRepr::Function` keep the form all slots share, which the registers read, and hold the own forms of
+  their slots beside it (`own`). Only the placement and the state fields read those. `Parts::Listed` is a placement whose
+  leaves are not in a row.
+- **Own widths need settled bounds.** Where the analysis was cut off, or a CONSTRAINT lets a pruned successor differ, all slots
+  share one form, as today. Every store is checked against its slot, so a wrong width is the typed stop and never a wrapped value.
+- **Where the widths come from.** A function on `1..n` already has a shape for each position. A function on other keys has one shape for
+  all (`Shape::Fun`); it gets one for each key.
 
 ## States of more than 512 words
 Nothing here needs them: rows 9 and 10 need exactly 512 once the length is gone. The session that measures wider states

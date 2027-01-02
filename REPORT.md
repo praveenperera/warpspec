@@ -33,15 +33,16 @@ with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a vari
 members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
 `pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
 
-Pushed up to `99fef6b8`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
+Pushed up to `570ca77b`. Done: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
 (section 6), one length kept through an update, the bound of a part an update narrows, the
 conversion to a set that never has a member, large literals, functions over more than 64 keys, constant domains, and
-functions over many possible keys whose domain changes (rows 1 and 2).
+functions over many possible keys whose domain changes (rows 1 and 2), and products a bound walks (row 16). **Each of the 16
+rows gives TLC's exit code, counts and depth on forced `jit`.** The full table over all modes is still to be run on the last commit.
 
 The `warpspec-gen` suites ran on `1711d2a5` without its test row: every suite passed, `pipeline_parity` among them, except
 `misguess_context_operator_parity`. `%` of two known integers is exact now and the seeded mutation hits another hint, so
-its row names that hint, and it passes with no wrong answer among the mutations. The root, LIR, PTX and Cranelift suites
-are running on that commit. On `99fef6b8`: `warpspec-gen --lib`, clippy for that crate, `check-arch` and
+its row names that hint, and it passes with no wrong answer among the mutations. The ten root suites run on that commit
+passed. The LIR, PTX and Cranelift suites are running. On `99fef6b8`: `warpspec-gen --lib`, clippy for that crate, `check-arch` and
 `check-internal-ids` are clean, and `tests/wide_functions.rs` passes. Its other suites have not run yet.
 
 | Rows | State on forced `jit` |
@@ -51,7 +52,8 @@ are running on that commit. On `99fef6b8`: `warpspec-gen --lib`, clippy for that
 | 14, 15 | TLC's counts (82/25/9, 227/137/10), pushed |
 | 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, pushed |
 | 1, 2 | TLC's exit, counts, depth, trace length and property (32604/5566/13; exit 12, 24/24/3, `Calm`), pushed. Not yet run under `--compact` and `--spill` |
-| 16 | open, see `DESIGN.md` |
+| 16 | TLC's counts (376/305/23), on `jit` and the default check with `--compact`, pushed |
+| `Near512` (added later) | open: 540 words, v0.4.0 460. `DESIGN.md` section 8 |
 
 Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
 written as a product, a record set, a map, a filter, a union, a `LET` or a nested definition give TLC's counts on forced
