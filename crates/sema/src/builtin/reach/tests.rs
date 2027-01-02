@@ -1,6 +1,6 @@
 use super::*;
 use crate::evaluation::Startup;
-use crate::hir::{JavaNative, LetDef, LetGroup, LocalSlot, Reference, reachable};
+use crate::hir::{Around, JavaNative, LetDef, LetGroup, LocalSlot, Reference, reachable};
 use warpspec_syntax::lower::InstanceRole;
 
 fn id(i: usize) -> OpId {
