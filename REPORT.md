@@ -96,10 +96,12 @@ and a temporal one. One difference, older than this branch: forced `jit` stops o
 
 ## Forced `--cpu-backend jit` against v0.4.0
 
-These stop with exit 1 where v0.4.0 answered under the same flag. v0.4.0 handed such models to
-the interpreter even when `jit` was forced; v0.5.0 does not. The default (`auto`) and `interp`
-give TLC's answer for each. None is new on this branch: every one of these stopped at `85cc471a`
-too. **They need the owner's decision if forced `jit` counts as an interface to keep.**
+These stop with exit 1 where v0.4.0's compiled search answered under the same flag. The default
+(`auto`) and `interp` give TLC's answer for each. None comes from this session: 320 runs (160
+models that hold such sets or overflow, each as a check and with `--simulate`) were compared with
+a build of `f948f6c0`, the commit before the three unreported ones. No forced-`jit` answer was
+lost or changed, and 76 stops became TLC's answer. **The five rows below need the owner's decision
+if a forced `jit` must keep every answer v0.4.0 gave.**
 
 | Model | TLC and v0.4.0 | `auto` | forced `jit` |
 | --- | --- | --- | --- |
