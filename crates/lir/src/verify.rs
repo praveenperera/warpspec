@@ -577,11 +577,13 @@ impl Checker<'_> {
     /// only the metadata to schedule the search: a register write in the search or a draw
     /// serializes the workers (`one_worker`), and a print in the search is declared by
     /// `prints`; a read leaves the registers alone, so it needs only `runtime`. Init's writes
-    /// and prints, which `rt_start` replays before the workers start and only the host calls,
-    /// need neither
+    /// and prints, which `rt_start` replays and Init's walk makes before the workers start, need
+    /// neither
     fn runtime_covers(&self, f: HostFn) -> bool {
         let meta = &self.m.meta;
-        let start = self.f.name == RT_START;
+        let start = self.f.name == RT_START
+            || self.f.name.starts_with(INITIAL_STATES)
+            || self.f.name.starts_with(INITIAL_CONSTRAINT);
         meta.runtime
             && match f {
                 HostFn::Level | HostFn::ExpandBegin | HostFn::RegHas | HostFn::RegGet => true,
