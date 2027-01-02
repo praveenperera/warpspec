@@ -12,6 +12,8 @@ enum Compiled {
     Counts,
     /// The form TLC holds the set in is not known, so neither are its repeats
     UnknownForm,
+    /// Init knows the form in the arm each initial state takes, and Next does not
+    UnknownNextForm,
     /// No bound proves the listing fits TLC's limit
     UnknownSize,
     /// No bound known to Init proves the listing fits TLC's limit
@@ -19,7 +21,9 @@ enum Compiled {
     /// Init does not know the form, and Next has no bound that proves the listing fits
     UnknownInitForm,
 }
-use Compiled::{Counts, UnknownForm, UnknownInitForm, UnknownInitSize, UnknownSize};
+use Compiled::{
+    Counts, UnknownForm, UnknownInitForm, UnknownInitSize, UnknownNextForm, UnknownSize,
+};
 
 /// A set of the parameter `m`, with (distinct, generated) over `m` of 2 and 3 for the union of
 /// the set with itself, that union where `m` is 2 and the set alone where it is 3, and the
@@ -56,7 +60,11 @@ const MADE: [Made; 18] = [
         name: "Subset",
         set: "SUBSET {1, m}",
         member: "{}",
-        found: lazy(8, 12, 16, true),
+        found: [
+            Some((8, 16, Counts)),
+            Some((8, 12, UnknownNextForm)),
+            Some((8, 16, Counts)),
+        ],
     },
     Made {
         name: "TLCEval",
@@ -201,7 +209,7 @@ fn init_draws_each_member_as_often_as_tlc() {
             let case = case(made, context, &init, r"FALSE /\ UNCHANGED <<n, x, y>>");
             let counts = (distinct, generated, 1);
             let answer = match compiled {
-                Counts => Answer::Compiles(End::Pass, counts),
+                Counts | UnknownNextForm => Answer::Compiles(End::Pass, counts),
                 UnknownForm | UnknownInitForm => {
                     Answer::Declines(End::Pass, counts, Decline::Identity)
                 }
@@ -221,7 +229,9 @@ fn next_draws_each_member_as_often_as_tlc() {
             let counts = (distinct + 2, generated + 2, 2);
             let answer = match compiled {
                 Counts | UnknownInitSize => Answer::Compiles(End::Pass, counts),
-                UnknownForm => Answer::Stops(End::Pass, counts, Some(TrapReason::SetOrder)),
+                UnknownForm | UnknownNextForm => {
+                    Answer::Stops(End::Pass, counts, Some(TrapReason::SetOrder))
+                }
                 UnknownSize | UnknownInitForm => {
                     Answer::Stops(End::Pass, counts, Some(TrapReason::SetCharge))
                 }
