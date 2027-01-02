@@ -39,8 +39,8 @@ pub struct Options {
     /// Concurrent test processes (default: available CPUs)
     #[arg(long)]
     workers: Option<NonZeroUsize>,
-    /// Time limit for each test
-    #[arg(long, default_value = "300")]
+    /// Time limit for each test, above the 49 minutes the slowest one takes with rustc
+    #[arg(long, default_value = "3600")]
     test_timeout_secs: NonZeroU64,
     /// Write release evidence and per-shard diagnostics here
     #[arg(long)]
@@ -634,6 +634,36 @@ mod tests {
             engines: AuditEngines::EVERY,
         };
         assert!(suite.execute(dir.path(), "a::b").unwrap().is_none());
+    }
+
+    /// A stand-in for an audit test that hangs in a process it started, such as rustc
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_test_times_out_with_what_it_started() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("soundness_audit");
+        fs::write(&bin, "#!/bin/sh\nsleep 600 &\necho \"started $!\"\nwait\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let suite = Suite {
+            root: dir.path(),
+            bin: &bin,
+            filtered: 0,
+            timeout: Duration::from_secs(2),
+            engines: AuditEngines::EVERY,
+        };
+        let failure = suite.execute(dir.path(), "a::b").unwrap().unwrap();
+        assert!(failure.timed_out);
+        assert_eq!(failure.exit_code, None);
+        let (_, started) = failure.output.split_once("started ").unwrap();
+        let pid: libc::pid_t = started.lines().next().unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // SAFETY: signal 0 only asks whether the process exists
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "process {pid} outlived its test");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

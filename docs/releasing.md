@@ -56,7 +56,7 @@ done
 Alternatively, use the [audit runner](../xtask/README.md#run-soundness-audit-shards) to split the work across machines. For example, run all shards on one host with the following command.
 
 ```bash
-cargo xtask audit-shards --all --workers 60 --test-timeout-secs 900 --json-out "$inputs/audit.json"
+cargo xtask audit-shards --all --workers 60 --json-out "$inputs/audit.json"
 ```
 
 Check that `checkout.commit_sha` matches the candidate, `checkout.dirty` and `prebuilt` are false, and all reports agree on `total_tests` and `test_list_sha256`. Save each object in `soundness_audit.shards` as `$inputs/audit-<index>.json`, using indices 1 through 18 exactly once. The collector reads those individual files.
