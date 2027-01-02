@@ -1,5 +1,6 @@
 //! The SYMMETRY's permutations, and the least of a state's images under them
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -605,54 +606,104 @@ fn group(ps: Vec<Moves>, past_deadline: &dyn Fn() -> bool) -> R<Permutations> {
     Ok(Permutations::of(&all))
 }
 
+/// What `of` tells of each comparison TLC may fail on a variable of state `built` under `perms`,
+/// `None` where it differs between them. TLC compares an image a permutation makes with the
+/// least one before it, the variable's own value at first, and which comparison comes first
+/// depends on its own order of the variables and permutations
+pub(crate) fn failing_images<T: PartialEq>(
+    built: &[Value],
+    perms: &Permutations,
+    budget: Budget<'_>,
+    of: impl Fn(&Value, &Value, Budget<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut found = None;
+    for v in built.iter().filter(|v| perms.may_move(v)) {
+        let images = perms.iter().map(|p| permute(v, p, budget));
+        let images = images.collect::<R<Vec<_>>>().ok()?;
+        for (i, image) in images.iter().enumerate() {
+            let others = images.iter().enumerate().filter(|(j, _)| *j != i);
+            for least in std::iter::once(v).chain(others.map(|(_, x)| x)) {
+                budget.tick().ok()?;
+                if image.identical(least) || value::cmp(image, least, budget).is_ok() {
+                    continue;
+                }
+                let told = of(image, least, budget)?;
+                if found.as_ref().is_some_and(|f| *f != told) {
+                    return None;
+                }
+                found = Some(told);
+            }
+        }
+    }
+    found
+}
+
 /// `v` with each model value replaced as `p` maps it
 fn permute(v: &Value, p: Permutation<'_>, budget: Budget<'_>) -> R<Value> {
+    Ok(moved(v, p, budget)?.unwrap_or_else(|| v.clone()))
+}
+
+/// The value [`permute`] makes of `v`, `None` where no part of it changed. TLC's `permute`
+/// then gives `v` itself, which keeps the source it has, and a changed value has none
+fn moved(v: &Value, p: Permutation<'_>, budget: Budget<'_>) -> R<Option<Value>> {
     // a part without a model value is its own image, however large
     if !v.has_model() {
-        return Ok(v.clone());
+        return Ok(None);
     }
-    Ok(match v {
-        Value::Model(a) => p.image(a).cloned().unwrap_or_else(|| v.clone()),
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
-        Value::Set(xs) => Value::set(
-            budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?,
-            budget,
-            false,
-        )?,
+    let changed = Cell::new(false);
+    let part = |x: &Value| {
+        let image = moved(x, p, budget)?;
+        changed.set(changed.get() || image.is_some());
+        Ok(image.unwrap_or_else(|| x.clone()))
+    };
+    let image = match v {
+        Value::Model(a) => {
+            return Ok(p.image(a).filter(|image| *image != v).cloned());
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) => return Ok(None),
+        Value::Set(xs) => {
+            let xs = budget.try_collect(xs.iter().map(part))?;
+            if !changed.get() {
+                return Ok(None);
+            }
+            Value::set(xs, budget, false)?
+        }
         // a permutation keeps the form a function's domain was built in, as TLC's does
-        Value::Seq(xs, dom) => Value::Seq(
-            budget.items(budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?)?,
-            *dom,
-        ),
-        Value::Rec(fs, form) => Value::Rec(
-            budget.items(
-                budget.try_collect(
-                    fs.iter()
-                        .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?))),
-                )?,
-            )?,
-            *form,
-        ),
-        Value::Fun(kv, dom) => Value::fun(
-            budget.try_collect(
-                kv.iter()
-                    .map(|(k, x)| Ok((permute(k, p, budget)?, permute(x, p, budget)?))),
-            )?,
-            *dom,
-            budget,
-        )?,
+        Value::Seq(xs, dom) => {
+            let xs = budget.try_collect(xs.iter().map(part))?;
+            if !changed.get() {
+                return Ok(None);
+            }
+            Value::Seq(budget.items(xs)?, *dom)
+        }
+        Value::Rec(fs, form) => {
+            let fields = fs.iter().map(|(n, x)| Ok((n.clone(), part(x)?)));
+            let fields = budget.try_collect(fields)?;
+            if !changed.get() {
+                return Ok(None);
+            }
+            Value::Rec(budget.items(fields)?, *form)
+        }
+        Value::Fun(kv, dom) => {
+            let kv = budget.try_collect(kv.iter().map(|(k, x)| Ok((part(k)?, part(x)?))))?;
+            if !changed.get() {
+                return Ok(None);
+            }
+            Value::fun(kv, *dom, budget)?
+        }
         Value::LazyFun(id) => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             permute(&mat, p, budget)?
         }
         // an interval holds no model value, and a state keeps it as written
-        Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
+        Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => return Ok(None),
         // TLC permutes the set enumeration it lists any other set to
         Value::Lazy(_) => {
             let xs = fingerprint::listed_members(v, budget)?;
             permute(&Value::set_sorted(xs), p, budget)?
         }
-    })
+    };
+    Ok(Some(image.with_source(false)))
 }
 
 #[cfg(test)]

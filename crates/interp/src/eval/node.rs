@@ -244,7 +244,7 @@ impl<'p> Machine<'p> {
                 | BuiltinId::Domain
                 | BuiltinId::Subset),
                 args,
-            ) => self.builtin(*bi, args, env, cx).map(Value::at_source),
+            ) => self.operator_result(self.builtin(*bi, args, env, cx)?),
             ExprKind::Builtin(bi, args) => self.builtin(*bi, args, env, cx),
             ExprKind::And(xs) => {
                 for x in xs {
@@ -355,7 +355,7 @@ impl<'p> Machine<'p> {
                     vs.push(self.eval(x, env, cx)?);
                 }
                 // TLC's SetEnumerate allocates `new ValueVec(alen)` and never grows it
-                Value::enumeration(vs, budget)
+                Ok(self.literal(Value::enumeration(vs, budget)?))
             }
             ExprKind::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
@@ -368,7 +368,8 @@ impl<'p> Machine<'p> {
                 site.eval(self, set, None)
             }
             ExprKind::SetMap(body, binds) => {
-                Value::enumeration(self.images(body, binds, env, cx)?, self.budget())
+                let images = self.images(body, binds, env, cx)?;
+                Ok(self.literal(Value::enumeration(images, self.budget())?))
             }
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.function_domains(binds, env, cx)?;
@@ -400,11 +401,7 @@ impl<'p> Machine<'p> {
                     .iter()
                     .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                if self.in_diagnostic() && !self.untraced() && !self.in_fold() {
-                    Value::diagnostic_record(fs, self.budget())
-                } else {
-                    Value::written_record(fs, self.budget())
-                }
+                Ok(self.literal(Value::written_record(fs, self.budget())?))
             }
             ExprKind::RecordSet(fs) => {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
@@ -485,12 +482,13 @@ impl<'p> Machine<'p> {
                     ))
                 }
             }
-            ExprKind::Tuple(xs) => Value::seq(
-                xs.iter()
+            ExprKind::Tuple(xs) => {
+                let xs = xs
+                    .iter()
                     .map(|x| self.eval(x, env, cx))
-                    .collect::<R<Vec<_>>>()?,
-                self.budget(),
-            ),
+                    .collect::<R<Vec<_>>>()?;
+                Ok(self.literal(Value::seq(xs, self.budget())?))
+            }
             ExprKind::Product(xs) => {
                 // TLC checks that each factor is a set only when an operation inspects it
                 let ss = xs

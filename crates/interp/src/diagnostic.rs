@@ -1,16 +1,18 @@
 //! Expression frames belong to one diagnostic evaluation on one machine
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId, VarId};
 use warpspec_tlc_value::val::ValueSources;
 
 use crate::{
     CheckError,
+    check::{Permutations, failing_images},
     error::{Fault, R, TlcError},
     eval::{Ctx, Handle, Machine, St},
     load::SpecLoc,
-    value::{Lazy, LazyFilterId, LazyFunId, Origin, Value, tlc_prints},
+    value::{self, Budget, Lazy, LazyFilterId, LazyFunId, Origin, Value, tlc_prints},
 };
 
 /// A failure together with the frames active when it was raised
@@ -280,18 +282,56 @@ pub(crate) fn is_scalar(v: &Value) -> bool {
     )
 }
 
-/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records
-/// and sets it builds, but a function it builds never keeps one
+/// Whether neither `v` nor a part of it has a source
 fn holds_no_source(v: &Value) -> bool {
-    match v {
-        Value::Fun(kv, _) => kv
-            .iter()
-            .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
-        Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => {
-            false
+    v.sourced() == Some(false)
+        && match v {
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(holds_no_source),
+            Value::Rec(fs, _) => fs.iter().all(|(_, x)| holds_no_source(x)),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
+            Value::Lazy(_) | Value::LazyFun(_) => false,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         }
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+}
+
+/// Whether the error comparing `a` with `b` leaves through a value holding a source, `None`
+/// where that is unknown. TLC's `compareTo` raises through each receiver around the parts
+/// that do not compare, all of them parts of `a`
+pub(crate) fn compared_through_source(a: &Value, b: &Value, budget: Budget<'_>) -> Option<bool> {
+    if a.sourced()? {
+        return Some(true);
     }
+    if holds_no_source(a) {
+        return Some(false);
+    }
+    let parts: Vec<(&Value, &Value)> = match (a, b) {
+        (Value::Fun(xs, _), Value::Fun(ys, _)) if xs.len() == ys.len() => {
+            let pairs = || xs.iter().zip(ys.iter());
+            let keys = pairs().map(|(x, y)| (&x.0, &y.0));
+            keys.chain(pairs().map(|(x, y)| (&x.1, &y.1))).collect()
+        }
+        (Value::Seq(xs, _), Value::Seq(ys, _)) if xs.len() == ys.len() => {
+            xs.iter().zip(ys.iter()).collect()
+        }
+        (Value::Rec(xs, _), Value::Rec(ys, _))
+            if xs.iter().map(|x| &x.0).eq(ys.iter().map(|y| &y.0)) =>
+        {
+            let pairs = xs.iter().zip(ys.iter());
+            pairs.map(|(x, y)| (&x.1, &y.1)).collect()
+        }
+        _ => return None,
+    };
+    // the first two that differ decide the order, or fail
+    for (x, y) in parts {
+        match value::cmp(x, y, budget) {
+            Ok(Ordering::Equal) => {}
+            Ok(Ordering::Less | Ordering::Greater) => return None,
+            Err(_) => return compared_through_source(x, y, budget),
+        }
+    }
+    None
 }
 
 /// Whether TLC can print the value without normalizing a set or materializing a lazy value
@@ -396,6 +436,28 @@ impl Machine<'_> {
     /// Whether a diagnostic pass is running, where values hold their sources
     pub(crate) fn in_diagnostic(&self) -> bool {
         self.calls.pass.get().is_some()
+    }
+
+    /// `v`, which a tuple, record or set literal made now, with the source the pass gives it: a
+    /// definition computed as at startup gets none wherever the run is
+    pub(crate) fn literal(&self, v: Value) -> Value {
+        match self.gives_sources() {
+            true => v.with_source(true),
+            false => v,
+        }
+    }
+
+    /// `v`, which a set operator returned now, with the source the pass gives it
+    pub(crate) fn operator_result(&self, v: Value) -> R<Value> {
+        match self.gives_sources() {
+            true => v.at_source().with_operator_source(self.budget()),
+            false => Ok(v.at_source()),
+        }
+    }
+
+    /// Whether the call-stack tool evaluates now, outside what it computed at startup
+    fn gives_sources(&self) -> bool {
+        self.in_diagnostic() && !self.untraced() && !self.in_fold()
     }
 
     /// Whether TLC pushes no frame and gives the values it builds no source
@@ -515,14 +577,35 @@ impl Machine<'_> {
         true
     }
 
-    /// `fault`, raised comparing the permuted images of state `built` under SYMMETRY. TLC
+    /// `fault`, raised comparing the images of state `built` under the SYMMETRY's `perms`. TLC
     /// raises it through the innermost value holding a source, which a part a permutation
-    /// leaves as it is keeps, so an error is raised where it is only where no part of the
-    /// state can hold one
-    pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value]) -> Fault {
-        if self.calls.pass.get() == Some(DiagnosticPass::Init) && built.iter().all(holds_no_source)
-        {
-            self.raised_here(&fault);
+    /// leaves as it is keeps
+    pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value], perms: &Permutations) -> Fault {
+        if self.calls.pass.get() != Some(DiagnosticPass::Init) || !matches!(fault, Fault::Eval(_)) {
+            return fault;
+        }
+        // TLC computed these before the pass, whose values share them
+        let unsourced = &mut |x: &Value| {
+            if x.sourced().is_none() {
+                drop(x.clone().with_source(false));
+            }
+        };
+        for cache in &self.prog.caches {
+            if let Some(v) = cache.memo.borrow().value() {
+                v.each_listed_part(unsourced);
+            }
+        }
+        for v in &self.prog.consts {
+            v.each_listed_part(unsourced);
+        }
+        let through = match built.iter().all(holds_no_source) {
+            true => Some(false),
+            false => failing_images(built, perms, self.budget(), compared_through_source),
+        };
+        match through {
+            Some(true) => return fault.sourced(),
+            Some(false) => self.raised_here(&fault),
+            None => {}
         }
         fault
     }

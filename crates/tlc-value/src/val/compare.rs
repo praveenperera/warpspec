@@ -278,7 +278,7 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
 /// RecordValue converts the right operand before comparing sizes. Tuples and
 /// functions use their function graphs when tuple conversion fails
 fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
-    if let Value::Rec(fields, RecordForm::Record) = a {
+    if let Value::Rec(_, RecordForm::Record) = a {
         let converts = match b {
             Value::Rec(..) => true,
             Value::Seq(xs, dom) => xs.is_empty() && *dom != Dom::Interval,
@@ -289,7 +289,7 @@ fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
         };
         if !converts {
             let fault = clash(operation, a, b);
-            return Err(if fields.0.record_source().get() {
+            return Err(if a.sourced() == Some(true) {
                 fault.sourced()
             } else {
                 fault

@@ -59,8 +59,8 @@ struct Header {
     model: Cell<Flag>,
     /// Whether any part holds an unlisted lazy value or lazy function, once computed.
     needs_fp: Cell<Flag>,
-    // a record literal made by the call-stack tool can be a key deep inside a function
-    record_source: Cell<bool>,
+    // a literal the call-stack tool made can be a part deep inside a function
+    sourced: Cell<Flag>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -124,7 +124,7 @@ impl<T> List<T> {
                 len,
                 model: Cell::new(Flag::Unknown),
                 needs_fp: Cell::new(Flag::Unknown),
-                record_source: Cell::new(false),
+                sourced: Cell::new(Flag::Unknown),
             });
         }
         Some(ptr)
@@ -471,8 +471,18 @@ impl Hasher for Prehashed {
     }
 }
 impl<T> List<T> {
-    pub(crate) fn record_source(&self) -> &Cell<bool> {
-        &self.header().record_source
+    /// Whether the value TLC holds these parts in has a source, `None` where nothing told
+    pub(crate) fn sourced(&self) -> Option<bool> {
+        match self.header().sourced.get() {
+            Flag::Unknown => None,
+            Flag::No => Some(false),
+            Flag::Yes => Some(true),
+        }
+    }
+
+    pub(crate) fn set_sourced(&self, sourced: bool) {
+        let flag = if sourced { Flag::Yes } else { Flag::No };
+        self.header().sourced.set(flag);
     }
 
     /// The order TLC holds the parts in

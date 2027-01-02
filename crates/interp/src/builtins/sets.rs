@@ -144,7 +144,8 @@ impl<'p> Machine<'p> {
             return stdlib::cup(a, b, budget);
         }
         if is_empty_reducible(&a) {
-            return Ok(b);
+            // TLC returns the right operand itself, which then gets the union's source
+            return Ok(self.literal(b));
         }
         let ma = Members::of(&a, budget)?;
         let mb = Members::of(&b, budget)?;

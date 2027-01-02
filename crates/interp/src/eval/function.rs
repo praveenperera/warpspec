@@ -893,7 +893,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             let i = k.as_int()? as usize - 1;
             let mut v = budget.vec_of(xs)?;
             v[i] = new;
-            Value::Seq(xs.updated(v, budget)?, *dom)
+            Value::Seq(xs.updated(v, budget)?, *dom).with_source(false)
         }
         Value::Rec(fs, form) => {
             let Value::Str(a) = k else {
@@ -903,7 +903,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(fs.updated(v, budget)?, *form)
+            Value::Rec(fs.updated(v, budget)?, *form).with_source(false)
         }
         Value::Fun(kv, dom) => {
             let mut v = budget.vec_of(kv)?;

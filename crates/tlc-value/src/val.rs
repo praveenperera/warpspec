@@ -47,6 +47,7 @@ mod sort;
 mod tests;
 mod write;
 
+use crate::SetSource;
 use warpspec_sema::Atom;
 use warpspec_value::error::Fault;
 use warpspec_value::error::R;
@@ -403,14 +404,83 @@ impl Value {
         Value::insertion_record(fs, budget)
     }
 
-    /// Mark a fresh record literal built by TLC's diagnostic pass, including one
-    /// that a later function lookup will compare as a domain key
-    pub fn diagnostic_record(fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
-        let record = Self::written_record(fs, budget)?;
-        if let Self::Rec(fields, RecordForm::Record) = &record {
-            fields.0.record_source().set(true);
+    /// This value, just made, with whether TLC gives it a source. Its call-stack tool gives one
+    /// to each tuple, record and set a literal makes, which the value keeps as a part deep
+    /// inside another, and a module's Java or an `EXCEPT` makes one without
+    pub fn with_source(self, sourced: bool) -> Value {
+        match &self {
+            // empty parts may be shared
+            Self::Set(parts) | Self::Seq(parts, Dom::Tuple) if !parts.is_empty() => {
+                parts.0.set_sourced(sourced);
+            }
+            Self::Lazy(l) => {
+                if let Lazy::Unreduced(written, _, Origin::Enum) = &**l {
+                    written.0.set_sourced(sourced);
+                }
+            }
+            Self::Rec(fields, RecordForm::Record) => fields.0.set_sourced(sourced),
+            _ => {}
         }
-        Ok(record)
+        self
+    }
+
+    /// Whether TLC gives this value itself, not its parts, a source, `None` where that is
+    /// unknown. It gives none to a scalar or to a function it has built
+    pub fn sourced(&self) -> Option<bool> {
+        match self {
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::Fun(..) => {
+                Some(false)
+            }
+            Self::Set(parts) | Self::Seq(parts, Dom::Tuple) => parts.0.sourced(),
+            Self::Rec(fields, RecordForm::Record) => fields.0.sourced(),
+            Self::Seq(..) | Self::Rec(_, RecordForm::Function) => Some(false),
+            Self::Lazy(l) => match (l.source(), &**l) {
+                (SetSource::None, _) => Some(false),
+                (SetSource::Expression, Lazy::Unreduced(written, _, Origin::Enum)) => {
+                    written.0.sourced()
+                }
+                (SetSource::Expression, _) => None,
+            },
+            Self::LazyFun(_) => None,
+        }
+    }
+
+    /// The value a set operator returned, as the new set with a source of its own that TLC makes:
+    /// its members are copied where an operand may share them
+    pub fn with_operator_source(self, budget: Budget<'_>) -> R<Value> {
+        let set = match &self {
+            Self::Set(xs) => Self::Set(budget.items_of(xs)?),
+            Self::Lazy(l) => match &**l {
+                Lazy::Unreduced(written, Walk::Elements, Origin::Enum) => {
+                    Self::unreduced_walk(budget.items_of(written)?, false, Origin::Enum)
+                }
+                _ => self,
+            },
+            _ => self,
+        };
+        Ok(set.with_source(true))
+    }
+
+    /// Calls `f` on this value and each part of it that is already listed
+    pub fn each_listed_part(&self, f: &mut impl FnMut(&Value)) {
+        f(self);
+        match self {
+            Self::Set(xs) | Self::Seq(xs, _) => xs.iter().for_each(|x| x.each_listed_part(f)),
+            Self::Rec(fs, _) => fs.iter().for_each(|(_, x)| x.each_listed_part(f)),
+            Self::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
+                k.each_listed_part(f);
+                x.each_listed_part(f);
+            }),
+            Self::Lazy(l) => {
+                if let Lazy::Unreduced(written, _, Origin::Enum) = &**l {
+                    written.iter().for_each(|x| x.each_listed_part(f));
+                    if let Some(sorted) = l.sorted_literal() {
+                        f(&Self::set_sorted(sorted.clone()));
+                    }
+                }
+            }
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {}
+        }
     }
 
     /// Whether a value is a set, listed or not
