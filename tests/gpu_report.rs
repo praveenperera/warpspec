@@ -305,6 +305,115 @@ fn a_blocked_spec_lists_every_blocker_with_its_place() {
     assert_eq!(v["device"], no_device(), "{v}");
 }
 
+/// A flag has no place in the spec, and one blocker is counted in the singular
+#[test]
+fn one_blocker_is_counted_in_the_singular() {
+    let out = report(ELIGIBLE, &["--continue"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "GPU eligible: no ({BACKEND}): 1 blocker\n  \
+             - --continue searches on the CPU; the GPU searches stop at the first violation\n    \
+             to run on the GPU: drop --continue to stop at the first violation on the GPU\n{NO_DEVICE}"
+        )
+    );
+}
+
+/// Each builtin that keeps a model on the CPU is named with its place, why and what to remove,
+/// and asking for its Metal source writes no file
+#[test]
+fn the_report_names_each_builtin_that_keeps_a_model_off_the_gpu() {
+    let spec = "specs/regress/RuntimePrint.tla";
+    let v = report_json(spec, &["specs/regress/RuntimePrint.cfg"]);
+    let file = repo().join(spec).to_string_lossy().into_owned();
+    let blocker = |name: &str, line: u64| {
+        json!({
+            "kind": "cpu_only_builtin",
+            "subject": { "kind": "operator", "name": name },
+            "location": { "file": file, "line": line, "column": 12 },
+            "reason": format!(
+                "`{name}` is a CPU-only runtime builtin: it prints as states are explored, \
+                 which the {BACKEND} kernels do not"
+            ),
+            "hint": format!("remove the {name} calls"),
+        })
+    };
+    assert_eq!(
+        v["blockers"],
+        json!([blocker("PrintT", 7), blocker("Print", 10)]),
+        "{v}"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (rust, msl) = (dir.path().join("model.rs"), dir.path().join("model.metal"));
+    let out = warpspec(&["gen", spec, "specs/regress/RuntimePrint.cfg"])
+        .arg(&rust)
+        .arg("--emit-msl")
+        .arg(&msl)
+        .output()
+        .expect("run warpspec");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("no effects"), "{text}");
+    assert!(
+        !msl.exists() && !rust.exists(),
+        "a refused model was written"
+    );
+}
+
+/// A blocker's place is the module's own declaration or definition of the name, not the LET
+/// local or the proof's DEFINE of the same name before it
+#[test]
+fn a_blocker_names_the_top_level_declaration_and_definition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Places.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Places ----
+EXTENDS Naturals
+VARIABLES x,
+  box
+Inc(n) == n + 1
+Local == LET Seen == x
+         IN Seen >= 0
+THEOREM Holds == x = x
+  <1>1. DEFINE Seen == 1
+  <1> QED
+Seen == x = Inc(1)
+Init == x = 0 /\ box = <<0>>
+Next == /\ x < 2
+        /\ x' = Inc(x)
+        /\ box' = IF x = 0 THEN {box} ELSE [a |-> box]
+====
+",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Local\n_POSSIBLE Seen\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write the cfg");
+    let v = report_json(spec.to_str().expect("utf-8 path"), &[]);
+    let places: Vec<_> = v["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| {
+            let at = &b["location"];
+            (&b["subject"]["name"], &at["line"], &at["column"])
+        })
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (&json!("Seen"), &json!(11), &json!(1)),
+            (&json!("box"), &json!(4), &json!(3)),
+        ],
+        "{v}"
+    );
+}
+
 /// A spec that stops a check stops the report with the check's report and exit code
 #[test]
 fn a_spec_that_does_not_parse_keeps_the_checks_exit_code() {

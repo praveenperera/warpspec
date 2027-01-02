@@ -182,6 +182,28 @@ Next == UNCHANGED x
         &UNSETTLED,
     );
 
+    // the same cycle with its values' type stated in an invariant
+    let typed = |tla: &str, name: &str, typed: &str| {
+        let (_, body) = tla.split_once('\n').expect("a module header");
+        format!(
+            "---- MODULE {name} ----\n{}",
+            body.replace("Init ==\n", &format!("TypeOK == {typed}\nInit ==\n"))
+        )
+    };
+    check_matrix(
+        dir.path(),
+        "SymScalarTyped",
+        &typed(
+            scalar_tla,
+            "SymScalarTyped",
+            r"x \in [{p1, p2, p3} -> {u, FALSE, b_1}]",
+        ),
+        &format!("{scalar_cfg}INVARIANT TypeOK\n"),
+        &Tlc::InitEvaluation,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
     // 2. Equal-sized incomparable function domains (FALSE :> 1) vs (0 :> 1): TLC exits 75
     let eq_fun_tla = r#"---- MODULE SymEqLenFun ----
 EXTENDS Integers, TLC

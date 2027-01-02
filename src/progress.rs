@@ -642,6 +642,7 @@ fn clock(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::settings::{Setting, Settings, tests::env};
 
     fn bfs(depth: u64, generated: u64) -> Snapshot {
         Snapshot::Bfs {
@@ -704,6 +705,29 @@ mod tests {
         let sooner = Duration::from_millis(2);
         assert_eq!(short.wait(Some(sooner)), sooner);
         assert!(!short.wait(Some(Duration::ZERO)).is_zero());
+    }
+
+    #[test]
+    fn the_interval_variable_overrides_both_delays() {
+        let default = Cadence {
+            first: Duration::from_secs(3),
+            every: Duration::from_secs(60),
+        };
+        let asked = |given: Option<&str>| {
+            let set = given.map(|value| (Setting::ProgressInterval, value));
+            default.or_every(Settings::read(&env(set.as_slice())).progress_interval)
+        };
+        for ignored in [None, Some("nope"), Some("0"), Some("-1"), Some("1e300")] {
+            assert_eq!(asked(ignored), default, "{ignored:?}");
+        }
+        let half = Duration::from_millis(500);
+        assert_eq!(
+            asked(Some("0.5")),
+            Cadence {
+                first: half,
+                every: half
+            }
+        );
     }
 
     #[test]

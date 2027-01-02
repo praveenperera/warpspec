@@ -1343,6 +1343,20 @@ fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invarian
 }
 
 #[test]
+fn a_saved_build_runs_from_any_directory() {
+    let here = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(&here).unwrap();
+    let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
+    std::fs::write(&bin, "a build").unwrap();
+    reuse::save(&bin, commit('a'), &out).unwrap();
+    let relative = out.strip_prefix(&here).unwrap();
+    assert_eq!(
+        reuse::saved(relative, &commit('a')).unwrap(),
+        out.join("warpspec")
+    );
+}
+
+#[test]
 fn only_the_binary_built_from_the_commit_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));

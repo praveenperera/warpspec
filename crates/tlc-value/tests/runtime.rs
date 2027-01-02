@@ -1535,6 +1535,10 @@ fn module_argument_diagnostics_retain_tlc_operator_names() {
             "The second argument of JsonSerialize should be a sequence or record, but instead it is:\n3",
         ),
         (
+            formats::nd_json_file_text(&set(vec![Int(1)]), B).unwrap_err(),
+            "The second argument of ndJsonSerialize should be a sequence, but instead it is:\n{1}",
+        ),
+        (
             stdlib::set_to_seqs(&three, B).unwrap_err(),
             "Applying SetToSeqs to the following value,\nwhich is not a finite set:\n3",
         ),

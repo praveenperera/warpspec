@@ -240,6 +240,68 @@ fn a_continued_violation_is_aliased_as_tlc_aliases_it() {
     }
 }
 
+/// A continued violation and a random walk both show the ALIAS's fields in place of the
+/// variables, and the last state of a walk steps to itself
+#[test]
+fn continued_and_simulated_traces_are_aliased() {
+    for backend in harness::active_backends(&BACKENDS) {
+        let args = ["check", SPEC, &cfg("Derived"), "--cpu-backend", backend];
+        let v = json(&check(
+            &[&args[..], &["--cpu", "--continue", "--json"]].concat(),
+        ));
+        let first = &v["violations"][0]["trace"][0];
+        assert_eq!(first["vars"]["total"], 0, "{backend}: {v}");
+        assert!(first["vars"].get("secret").is_none(), "{backend}: {v}");
+
+        // seed 8 walks straight to the state that fails Small
+        let v = json(&check(
+            &[&args[..], &["--simulate", "--seed", "8", "--json"]].concat(),
+        ));
+        let rows: Vec<_> = (v["trace"].as_array().expect("a trace").iter())
+            .map(|s| (s["vars"]["total"].clone(), s["vars"]["next"].clone()))
+            .collect();
+        let want = [(0, 1), (1, 2), (2, 3), (3, 3)].map(|(a, b)| (a.into(), b.into()));
+        assert_eq!(rows, want, "{backend}: {v}");
+    }
+}
+
+/// A lasso that stutters keeps its last header below the ALIAS's rows
+#[test]
+fn a_stuttering_lasso_is_aliased_as_tlc_aliases_it() {
+    for backend in harness::active_backends(&BACKENDS) {
+        let args = ["check", "tests/specs/AliasStutter.tla", "--cpu"];
+        let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        assert_eq!(out.status.code(), Some(13), "{backend}: {}", stdout(&out));
+        // TLC faafd17, without the action's place
+        assert_eq!(
+            ours(&out),
+            "Error: Temporal property Reaches was violated.\n\n\
+             Error: The following behavior constitutes a counter-example:\n\n\
+             State 1: <Initial predicate>\n/\\ now = 0\n/\\ then = 1\n\n\
+             State 2: <Next>\n/\\ now = 1\n/\\ then = 1\n\n\
+             State 3: Stuttering",
+            "{backend}"
+        );
+    }
+}
+
+/// A `_format` that ends in two line breaks keeps both after every state, the last included
+#[test]
+fn a_format_ending_in_blank_lines_prints_as_tlc_prints_it() {
+    for backend in harness::active_backends(&BACKENDS) {
+        let args = ["check", "tests/specs/AliasBlank.tla", "--cpu"];
+        let out = check(&[&args[..], &["--cpu-backend", backend]].concat());
+        // TLC faafd17, without the action's place
+        assert!(
+            stdout(&out).contains(
+                "State 1: <Initial predicate>\nx=0\n\n\nState 2: <Next>\nx=1\n\n\n2 states generated"
+            ),
+            "{backend}: {}",
+            stdout(&out)
+        );
+    }
+}
+
 /// A random walk through a model with one successor per state is the shortest counterexample, so
 /// simulation prints the rows and fallbacks TLC prints
 #[test]

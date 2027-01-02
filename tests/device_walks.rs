@@ -705,7 +705,28 @@ fn a_walk_its_draws_contradict_stops_the_run() {
         ),
         "totals"
     );
-    let damages: [(Damage, Expected); 11] = [
+    /// Gives the failed walk and its record other error bits, with no invariant's code
+    fn fail_with(d: &mut Device, err: u64) {
+        (d.record.err, d.record.code) = (err as u32, 0);
+        let failed = d.out.failed.as_mut().unwrap();
+        (failed.err, failed.code) = (err, 0);
+    }
+    let damages: [(Damage, Expected); 15] = [
+        // no error bit, and a deadlock beside an invariant without a code
+        (
+            |d| fail_with(d, 0),
+            |m| matches!(m, WalkMismatch::Error { device: (0, 0), .. }),
+        ),
+        (
+            |d| fail_with(d, ERR_DEADLOCK | ERR_INVARIANT),
+            |m| matches!(m, WalkMismatch::Error { device: (_, 0), .. }),
+        ),
+        // a bit no kernel sets, which the replay's 32-bit record cannot hold
+        (|d| fail_with(d, 1 << 60), |m| m == WalkMismatch::Replay),
+        (
+            |d| fail_with(d, ERR_DEADLOCK | (1 << 60)),
+            |m| m == WalkMismatch::Replay,
+        ),
         (
             |d| d.out.totals.max_depth += 100,
             |m| m == WalkMismatch::Totals,

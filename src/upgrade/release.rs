@@ -323,6 +323,10 @@ mod tests {
             Target::WindowsX64.archive(&v),
             "warpspec-v0.5.0-rc.1-x86_64-pc-windows-msvc.zip"
         );
+        assert_eq!(
+            Target::MacArm64.archive(&v),
+            "warpspec-v0.5.0-rc.1-aarch64-apple-darwin.tar.gz"
+        );
         assert_eq!(Target::MacArm64.binary(), "warpspec");
         assert_eq!(Target::WindowsX64.binary(), "warpspec.exe");
     }

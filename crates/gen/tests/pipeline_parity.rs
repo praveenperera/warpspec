@@ -1210,24 +1210,28 @@ Inv == R(x)",
     });
 }
 
-/// A SUBSET family whose continuation forks, and 2^10 subsets of a state's set
+/// A SUBSET family whose continuation forks, over 2^5 and 2^10 subsets of a state's set
 #[test]
 fn a_subset_family_forks() {
-    case(
-        "FamilyFork",
-        r#"EXTENDS Naturals, FiniteSets
+    for (size, some, most, counts) in [(5, 2, 4, (33, 850, 2)), (10, 4, 7, (1025, 914_882, 2))] {
+        case(
+            &format!("FamilyFork{size}"),
+            &format!(
+                r#"EXTENDS Naturals, FiniteSets
 VARIABLES s, pc, rcvd
-Init == s = 1..5 /\ pc = "V0" /\ rcvd = {}
+Init == s = 1..{size} /\ pc = "V0" /\ rcvd = {{}}
 Step == /\ \E m \in SUBSET s : rcvd' = rcvd \cup m
-        /\ \/ (pc = "V0" /\ Cardinality(rcvd') >= 2 /\ pc' = "SE")
-           \/ (pc = "V0" /\ Cardinality(rcvd') >= 4 /\ pc' = "AC")
-           \/ (pc = "SE" /\ Cardinality(rcvd') >= 4 /\ pc' = "AC")
+        /\ \/ (pc = "V0" /\ Cardinality(rcvd') >= {some} /\ pc' = "SE")
+           \/ (pc = "V0" /\ Cardinality(rcvd') >= {most} /\ pc' = "AC")
+           \/ (pc = "SE" /\ Cardinality(rcvd') >= {most} /\ pc' = "AC")
            \/ (pc = "AC" /\ pc' = "AC")
 Next == (Step /\ UNCHANGED s) \/ UNCHANGED <<s, pc, rcvd>>
-TypeOK == s \subseteq 1..5 /\ pc \in {"V0", "SE", "AC"} /\ rcvd \subseteq 1..5"#,
-        "INVARIANT TypeOK",
-    )
-    .compiles(End::Pass, (33, 850, 2));
+TypeOK == s \subseteq 1..{size} /\ pc \in {{"V0", "SE", "AC"}} /\ rcvd \subseteq 1..{size}"#
+            ),
+            "INVARIANT TypeOK",
+        )
+        .compiles(End::Pass, counts);
+    }
 }
 
 /// A filter that ranges over subsets reads each whole subset, so an error on one stops TLC
@@ -1394,6 +1398,14 @@ fn regression_specs() {
         ("InvBoundKept", Answer::Compiles(End::Pass, (4, 5, 4))),
         ("InvBoundCon", Answer::Compiles(violated("Inv"), (1, 2, 1))),
         (
+            "InvBoundConPred",
+            Answer::Compiles(violated("Inv"), (1, 2, 1)),
+        ),
+        (
+            "InvBoundConViol",
+            Answer::Compiles(violated("Inv"), (3, 3, 3)),
+        ),
+        (
             "InvBoundSeen",
             Answer::Compiles(violated("TypeOK"), (2, 2, 2)),
         ),
@@ -1401,18 +1413,6 @@ fn regression_specs() {
     on_checker_stack(|| {
         each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
     });
-    for (cfg, answer) in [
-        (
-            "InvBoundConViol",
-            Answer::Compiles(violated("Inv"), (1, 2, 1)),
-        ),
-        (
-            "InvBoundConPred",
-            Answer::Compiles(violated("Inv"), (1, 2, 1)),
-        ),
-    ] {
-        Case::regress("InvBoundCon", cfg).gives(answer);
-    }
     Case::regress("ParamAssume", "ParamAssume").settles(End::Pass);
     Case::regress("ParamAssume", "ParamAssumeFalse").settles(End::AssumeFailed);
 }

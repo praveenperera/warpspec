@@ -954,7 +954,8 @@ struct OrbitCase {
 
 /// The flags that keep one state's five successors from fitting the CPU's compact search
 const CPU_TIGHT: &[&str] = &["--slots", "4"];
-/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table
+/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table and,
+/// under SYMMETRY, its candidate buffer
 #[cfg(all(target_os = "macos", feature = "metal"))]
 const GPU_TIGHT: Option<u64> = Some(2);
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -1229,8 +1230,13 @@ fn device_orbit_checks(dir: &Path) {
                     dir: dir.into(),
                     ram: 0,
                 });
-                if let Some(slots) = c.gpu {
-                    (opts.slots, opts.max_slots) = (slots, slots);
+                if let Some(states) = c.gpu {
+                    (opts.slots, opts.max_slots) = (states, states);
+                    // a level under SYMMETRY skips the level table, and the candidate buffer,
+                    // as long as the frontier, is what bounds it
+                    if model.meta().symmetry {
+                        (opts.frontier, opts.max_frontier) = (states, states);
+                    }
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
                 let out = search::run(&kernels, &opts);
@@ -6011,9 +6017,8 @@ fn nvrtc_names_a_target_it_does_not_support() {
     );
 }
 
-/// A violation the exhaustive CUDA search finds gets its counterexample trace from the
-/// zero-rustc CPU runner, with no cargo on PATH: the search's rerun lowers the model for the
-/// Cranelift JIT as a CPU check does
+/// The GPU rebuilds the counterexample of a violation its exhaustive search finds, the one the
+/// JIT prints, with no CPU runner and no cargo on PATH
 #[test]
 #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(target_os = "linux")]
@@ -6039,14 +6044,18 @@ fn a_cuda_violation_is_traced_without_cargo() {
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert!(v["trace"].as_array().is_some_and(|t| t.len() > 1), "{v}");
-    assert!(
-        v["notes"]
-            .to_string()
-            .contains("the CPU runner reconstructed its trace"),
-        "{v}"
-    );
+    assert!(v["cpu_backend"].is_null(), "{v}");
+    let jit = [
+        "check",
+        "tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ];
+    let cpu = json(&run(&jit));
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{v}");
+    assert_eq!(v["trace"], cpu["trace"], "{v}");
 }
 
 /// `warpspec check` of TracePruned with `backend`, and the exit code it gives
@@ -13127,6 +13136,16 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
         let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
         std::fs::create_dir_all(&spill).expect("spill dir");
+        // another process's spill directory, a user's file in one, a user's directory and one
+        // reached through a link are not this check's to remove
+        let outside = fresh_dir(&format!("inproc-spill-sig{sig}-outside"));
+        std::fs::create_dir_all(outside.join("warpspec-spill-1-99")).expect("a linked directory");
+        std::os::unix::fs::symlink(&outside, spill.join("link")).expect("a link");
+        for dir in ["warpspec-spill-1-17", "warpspec-spill-1-18", "keep"] {
+            std::fs::create_dir(spill.join(dir)).expect("another's directory");
+        }
+        let notes = spill.join("warpspec-spill-1-18/notes.txt");
+        std::fs::write(&notes, "keep").expect("a user's file");
         let mut cmd = warpspec(&[
             "check",
             "tests/specs/Slow.tla",
@@ -13170,12 +13189,19 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
         assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
         let status = child.wait().expect("wait for warpspec");
         assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
-        let left: Vec<_> = std::fs::read_dir(&spill)
+        let mut left: Vec<_> = std::fs::read_dir(&spill)
             .expect("spill dir")
             .flatten()
-            .map(|e| e.file_name())
+            .map(|e| e.file_name().into_string().expect("utf-8"))
             .collect();
-        assert!(left.is_empty(), "signal {sig} left {left:?}");
+        left.sort();
+        assert_eq!(
+            left,
+            ["keep", "link", "warpspec-spill-1-17", "warpspec-spill-1-18"],
+            "signal {sig}"
+        );
+        assert_eq!(std::fs::read_to_string(&notes).expect("the notes"), "keep");
+        assert!(outside.join("warpspec-spill-1-99").is_dir());
     }
 }
 
@@ -14611,6 +14637,11 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    let reason = v["tier0"]["reason"].as_str().expect("why it was declined");
+    assert!(
+        reason.contains("a function over more than 64 values"),
+        "{v}"
+    );
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
         let v = json(&out);
@@ -14618,6 +14649,7 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert_eq!(v["error"]["message"], reason, "{backend}: {v}");
     }
 }
 
@@ -15539,8 +15571,7 @@ mod runtime_builtins {
 
     /// Next reaches `x = 1`, which breaks Safe, only through the register an invariant wrote on
     /// a pruned successor. TLC fails to rebuild that step and prints a trace of `x = 0` alone,
-    /// where Safe holds, so it is no counterexample. The check must give both states, or stop
-    /// without any part of an answer
+    /// where Safe holds, so it is no counterexample. The check must give both states
     #[test]
     fn a_register_written_in_an_invariant_does_not_publish_a_partial_trace() {
         let spec = "tests/specs/RuntimeBoundInvariantSet.tla";
@@ -15548,25 +15579,15 @@ mod runtime_builtins {
 
         let out = run(&["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"]);
         let v = json(&out);
-        match out.status.code() {
-            Some(12) => {
-                assert_eq!(v["violation"]["property"], "Safe", "{v}");
-                let xs: Vec<&str> = v["trace"]
-                    .as_array()
-                    .expect("a trace")
-                    .iter()
-                    .map(|s| s["tla"]["x"].as_str().expect("x"))
-                    .collect();
-                assert_eq!(xs, ["0", "1"], "{v}");
-            }
-            Some(1) => {
-                assert_eq!(v["result"], "stopped", "{v}");
-                for part in ["stats", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {v}");
-                }
-            }
-            code => panic!("exit {code:?}: {v}"),
-        }
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| s["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, ["0", "1"], "{v}");
     }
 
     /// A model whose Next prints checks the invariants on a successor the CONSTRAINT prunes,

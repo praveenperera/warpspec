@@ -430,6 +430,10 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{cfg} {b} {extra:?}: {v}");
+                // the interpreter answers the passing and violated cfgs of a cold check itself
+                if b == AUTO_COLD && !matches!(want, Enabled::Error(..)) {
+                    assert_eq!(v["tier0"]["outcome"], "checked", "{at}");
+                }
                 match want {
                     Enabled::Ok(d, g, depth) => {
                         assert_eq!(out.status.code(), Some(0), "{at}");

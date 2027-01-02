@@ -1187,6 +1187,7 @@ fn utc(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use warpspec_interp::ActionCoverage;
 
     #[test]
     fn prints_run_times_as_tlc() {
@@ -1229,5 +1230,47 @@ mod tests {
                 "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled)."
             )
         );
+    }
+
+    /// The milliseconds a child of the test below prints its coverage for
+    const ELAPSED: &str = "WARPSPEC_TEST_COVERAGE_MILLISECONDS";
+
+    /// TLC words the end of the coverage statistics otherwise once a run passes five minutes
+    #[test]
+    fn coverage_emits_code_2777_after_five_minutes() {
+        if let Ok(elapsed) = std::env::var(ELAPSED) {
+            Stream::new(true).coverage(
+                &CoverageReport {
+                    actions: vec![ActionCoverage {
+                        action: "Init".into(),
+                        name: "Init".into(),
+                        location: None,
+                        distinct: 1,
+                        generated: 1,
+                    }],
+                    constraint_pruned: 0,
+                },
+                Duration::from_millis(elapsed.parse().unwrap()),
+            );
+            return;
+        }
+        let printed = |elapsed: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("report::render::tlc::tests::coverage_emits_code_2777_after_five_minutes")
+                .env(ELAPSED, elapsed)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{elapsed}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let short = "@!@!@STARTMSG 2202:0 @!@!@\nEnd of statistics.\n@!@!@ENDMSG 2202 @!@!@\n";
+        let long = "@!@!@STARTMSG 2777:0 @!@!@\nEnd of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).\n@!@!@ENDMSG 2777 @!@!@\n";
+        for (elapsed, said, unsaid) in [("300000", short, long), ("300001", long, short)] {
+            let text = printed(elapsed);
+            assert!(text.contains("<Init>: 1:1"), "{elapsed}: {text}");
+            assert!(text.contains(said), "{elapsed}: {text}");
+            assert!(!text.contains(unsaid), "{elapsed}: {text}");
+        }
     }
 }

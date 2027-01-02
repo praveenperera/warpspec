@@ -420,6 +420,17 @@ fn continue_keeps_the_violations_before_a_pruned_successors_error() {
                 serde_json::json!(["Inv"]),
                 "{at}"
             );
+            let found: Vec<_> = v["violations"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}"))
+                .iter()
+                .map(|f| (f["kind"].as_str().unwrap_or_default(), xs(f)))
+                .collect();
+            assert_eq!(
+                found,
+                [("invariant", vec![0, 1]), ("evaluation", vec![0, 1, 2])],
+                "{at}"
+            );
             let s = stopped(&v);
             assert_eq!([&s["generated"], &s["distinct"]], [3, 2], "{at}");
         }
@@ -437,6 +448,47 @@ fn continue_keeps_the_violations_before_a_pruned_successors_error() {
                 "{at}"
             );
         }
+    }
+}
+
+/// One state's first successor fails InvA and its second makes InvB raise. TLC `-continue`
+/// reports the violation with its trace, then the error with its own, and stops with exit 255
+/// at 3 generated, 3 distinct and 1 on the queue
+#[test]
+fn continue_keeps_a_violation_before_its_siblings_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(
+        dir.path(),
+        "KeptThenRaise",
+        "---- MODULE KeptThenRaise ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\\ (x' = 1 \\/ x' = 2)
+InvA == x # 1
+InvB == x = 2 => <<1>>[2] = 1
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANTS InvA InvB\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
+        let at = format!("{backend}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert_eq!(v["error"]["invariant"], "InvB", "{at}");
+        let found: Vec<_> = v["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{at}"))
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default(), xs(f)))
+            .collect();
+        assert_eq!(found, [("InvA", vec![0, 1]), ("InvB", vec![0, 2])], "{at}");
+        let s = stopped(&v);
+        assert_eq!(
+            [&s["generated"], &s["distinct"], &s["queue"]],
+            [3, 3, 1],
+            "{at}"
+        );
     }
 }
 

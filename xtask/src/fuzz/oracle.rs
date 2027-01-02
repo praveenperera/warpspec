@@ -2448,6 +2448,14 @@ mod tests {
             parse_warpspec(temporal, Some(13), rustc).outcome,
             Outcome::Fault
         );
+        let lasso = temporal.replace(
+            r#""property":"Prop"}"#,
+            r#""property":"Prop"},"lasso_trace":{"stem":[{"action":"Initial predicate","state":1,"tla":{"x":"0"}}],"cycle":[{"action":"Next","state":2,"tla":{"x":"1"}}],"back_to":{"action":"Stuttering","state":2}}"#,
+        );
+        assert_eq!(
+            parse_warpspec(&lasso, Some(13), rustc).outcome,
+            Outcome::Temporal("Prop".into())
+        );
         let other = init.replace(
             r#""exit_code":75,"#,
             r#""exit_code":75,"cpu_backend":"jit","#,

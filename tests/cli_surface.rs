@@ -119,6 +119,30 @@ fn continued_search_reports_shortest_traces() {
     }
 }
 
+/// A failure whose trace is longer than `--trace-limit` keeps its place and counts, and the
+/// report says why it shows no trace
+#[test]
+fn a_continued_failure_says_why_its_trace_is_left_out() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+        let args = ["--continue", "--trace-limit", "1", "--cpu-backend", backend];
+        let r = run(check(&dir).args(args), 12);
+        assert_eq!(r["stats"]["generated"], 4, "{r}");
+        assert_eq!(r["violations"][0]["name"], "Inv", "{r}");
+        assert_eq!(r["violations"][0]["depth"], 3, "{r}");
+        assert!(r["violations"][0]["trace"].is_null(), "{r}");
+        assert_eq!(
+            r["violations"][0]["trace_error"],
+            "trace exceeds --trace-limit"
+        );
+    }
+}
+
 #[test]
 fn continued_next_error_reuses_the_admitted_trace() {
     let dir = model();
@@ -2478,6 +2502,9 @@ fn restored_option_conflicts_limits_and_dfid() {
         &["--dfid", "3"][..],
         &["--checkpoint", "c"],
         &["--recover", "c"],
+        &["--coverage"],
+        &["--dump-dot", "g.dot"],
+        &["--dump-states", "s.dump"],
     ] {
         let mut args = vec!["--generate"];
         args.extend_from_slice(other);
@@ -2501,6 +2528,21 @@ fn restored_option_conflicts_limits_and_dfid() {
     assert_eq!(jit_env["cpu_backend"], "jit", "{jit_env}");
     assert_eq!(jit_env["stats"]["distinct"], 3, "{jit_env}");
     assert_eq!(jit_env["stats"]["generated"], 4, "{jit_env}");
+    for (variable, flag) in [
+        ("Interp", None),
+        ("tier0", None),
+        ("jit", Some("interp")),
+        ("bad", Some("interp")),
+    ] {
+        let mut command = check(&dir);
+        command.arg("--cpu").env("WARPSPEC_CPU_BACKEND", variable);
+        if let Some(flag) = flag {
+            command.args(["--cpu-backend", flag]);
+        }
+        let r = run(&mut command, 0);
+        assert_eq!(r["cpu_backend"], "interp", "{variable} {flag:?}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{variable} {flag:?}: {r}");
+    }
     let bad_env = run(check(&dir).arg("--cpu").env("WARPSPEC_CPU_BACKEND", "c"), 1);
     assert_eq!(bad_env["result"], "stopped", "{bad_env}");
     assert_eq!(bad_env["error"]["kind"], "usage", "{bad_env}");

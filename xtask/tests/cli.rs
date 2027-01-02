@@ -209,6 +209,47 @@ fn commit_checks_include_file_rules() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn gen_models_fails_on_a_model_whose_sources_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo();
+    for shared in ["crates", "model"] {
+        std::os::unix::fs::symlink(root.join(shared), tmp.path().join(shared)).unwrap();
+    }
+    let first = &GEN_MODELS[0];
+    let source = tmp.path().join("specs").join(first.dir);
+    fs::create_dir_all(&source).unwrap();
+    for file in fs::read_dir(root.join("specs").join(first.dir)).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            fs::copy(file.path(), source.join(file.file_name())).unwrap();
+        }
+    }
+    fs::write(
+        source.join(first.spec),
+        "---- MODULE Broken ----\nInit ==\n====\n",
+    )
+    .unwrap();
+
+    let out = tmp.path().join("out");
+    let output = xtask(&[
+        "--root",
+        tmp.path().to_str().unwrap(),
+        "gen",
+        "models",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout));
+    let err = text(&output.stderr);
+    assert!(
+        err.contains(&format!("{}: cannot resolve fixture sources", first.name)),
+        "{err}"
+    );
+    assert!(!out.exists(), "a refused run copied models");
+}
+
 #[test]
 fn gen_models_exports_only_the_verified_kernel_snapshots() {
     let tmp = tempfile::tempdir().unwrap();
@@ -224,6 +265,10 @@ fn gen_models_exports_only_the_verified_kernel_snapshots() {
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), GEN_MODELS.len());
+    assert_eq!(
+        text(&output.stdout),
+        format!("{} built-in model snapshots verified\n", GEN_MODELS.len())
+    );
     for model in GEN_MODELS {
         let name = format!("{}.rs", model.name);
         assert_eq!(

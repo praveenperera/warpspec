@@ -6927,6 +6927,22 @@ state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
 <<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, \
 <<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>}]\n\n====";
 
+const DUMPS_CYCLE_TLA: &str = "---- MODULE t ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t\
+[action |-> {<<<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
+[name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>>>, \
+<<<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>>>, \
+<<<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>, [name |-> \"Back\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 72, module |-> \"Dumps\"]], \
+<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>>>, \
+<<<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>>>, \
+<<<<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>>>, \
+<<<<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>, [name |-> \"Back\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 72, module |-> \"Dumps\"]], \
+<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>>>}, \
+state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, <<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, <<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>, <<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>, <<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>, <<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>}]\n\n====";
+
 #[test]
 fn dumps_states_traces_and_coverage_as_tlc_does() {
     let spec = repo().join(DIR).join("Dumps");
@@ -7192,6 +7208,67 @@ fn more_dump_runs(repo: &Path) -> [Vec<String>; 5] {
     ]
 }
 
+/// A trace dump holds values TLC's printed text makes ambiguous, a step called with values whose
+/// text holds commas, a cycle that stutters on the state a step reached, and a whole cycle as
+/// TLA+ text. Every expected text is TLC faafd17's, which writes a state's variables by name
+#[test]
+fn values_calls_and_cycles_dump_as_tlc_does() {
+    let dumped = |name: &str, exit: i32, args: &[&str]| -> (Value, String) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let spec = repo().join(DIR).join(name);
+        let args = [
+            args,
+            &["-dumpTrace", "json", "t.json", "-dumpTrace", "tla", "t.tla"],
+            &[spec.to_str().expect("a UTF-8 path")],
+        ]
+        .concat();
+        let out = tlc_in(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(exit), "{name}: {}", stdout(&out));
+        let read = |file| std::fs::read_to_string(dir.path().join(file)).expect("the dump");
+        let json = serde_json::from_str(&read("t.json")).expect("json");
+        (json, read("t.tla"))
+    };
+
+    let (values, _) = dumped("DumpValues", 12, &[]);
+    assert_eq!(
+        values["counterexample"]["state"][0][1]["v"],
+        serde_json::json!({
+            "neg": -3, "quote": "x\"y", "mv": "M", "set": [], "seq": [],
+            "nested": [[], [1, 2, 3]], "pair": {"p": 1, "q": [true, "a"]},
+            "ints": {"1": 1, "3": 3}, "tuples": {"<<1, 2>>": -1},
+            "mixed": {"a": 1, "b": 2}, "models": {"M": 2}, "named": ["M", "4B"],
+        }),
+        "{values}"
+    );
+
+    let (calls, _) = dumped("DumpCalls", 12, &[]);
+    let sent = &calls["counterexample"]["action"][0][1];
+    assert_eq!(sent["name"], "Send", "{calls}");
+    assert_eq!(sent["parameters"], serde_json::json!(["p", "t", "r", "f"]));
+    assert_eq!(
+        sent["context"],
+        serde_json::json!({
+            "p": "p1", "t": [0, "a,b"], "r": {"k": [1, 2]}, "f": {"1": 2, "3": 4},
+        }),
+        "{calls}"
+    );
+
+    let (stutter, _) = dumped("DumpStutter", 13, &[]);
+    let actions = stutter["counterexample"]["action"]
+        .as_array()
+        .expect("actions");
+    assert_eq!(actions.len(), 2, "{stutter}");
+    let [from, step, to] = &actions[1].as_array().expect("a step")[..] else {
+        panic!("{stutter}");
+    };
+    assert_eq!((&from[0], &to[0]), (&2.into(), &2.into()), "{stutter}");
+    assert_eq!(step["name"], "Step", "{stutter}");
+    assert_eq!(step["context"], serde_json::json!({"i": 1}), "{stutter}");
+
+    let (_, cycle) = dumped("Dumps", 13, &["-config", "DumpsLiveness.cfg"]);
+    assert_eq!(cycle, DUMPS_CYCLE_TLA);
+}
+
 #[test]
 fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
     let runs = more_dump_runs(&repo());
@@ -7434,6 +7511,116 @@ fn refuses_two_dumps_into_one_file() {
             .count(),
         0
     );
+}
+
+/// TLCEval and ToString under -maxSetSize 11: TLC keeps an interval or an enumeration of 12
+/// members as it is written, and lists a filter or an image, which is one member too many
+#[test]
+fn tlc_eval_and_to_string_refuse_sets_past_the_configured_bound() {
+    let written = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}";
+    let filter = r"{n \in 1..12 : n > 0}";
+    let image = r"{n * 2 : n \in 1..12}";
+    let mut cases = vec![
+        ("TLCEval(1..12) = 1..12".to_owned(), true),
+        (r#"ToString(1..12) = "1..12""#.to_owned(), true),
+        ("TLCEval(<<1..12>>) = <<1..12>>".to_owned(), true),
+        (r#"ToString(<<1..12>>) = "<<1..12>>""#.to_owned(), true),
+        (format!("TLCEval({written}) = 1..12"), true),
+        (format!("TLCEval(<<{written}>>) = <<1..12>>"), true),
+    ];
+    for set in [filter, image] {
+        for op in ["TLCEval", "ToString"] {
+            cases.push((format!("{op}({set}) = {op}({set})"), false));
+            cases.push((format!("{op}(<<{set}>>) = {op}(<<{set}>>)"), false));
+        }
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for (i, (assume, passes)) in cases.iter().enumerate() {
+        let name = format!("Bound{i}");
+        std::fs::write(
+            dir.path().join(format!("{name}.tla")),
+            format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nASSUME {assume}\n====\n"),
+        )
+        .expect("write the spec");
+        std::fs::write(dir.path().join(format!("{name}.cfg")), "").expect("write the cfg");
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &["-workers", "1", "-maxSetSize", "11", &name],
+            );
+            let text = stdout(&out);
+            let want = if *passes { 0 } else { 10 };
+            assert_eq!(
+                out.status.code(),
+                Some(want),
+                "{assume} ({backend}): {text}"
+            );
+            assert_eq!(
+                text.contains("Attempted to construct a set with too many elements (>11)."),
+                !passes,
+                "{assume} ({backend}): {text}"
+            );
+        }
+    }
+}
+
+/// The JIT decodes sets of integers, records, records of unlike fields and sets from the keys
+/// it packs, so the states it dumps are the ones the interpreter holds as values. TLC dumps
+/// the same states
+#[test]
+fn sparse_states_dump_alike_on_every_cpu_backend() {
+    for (spec, states) in [
+        ("SparseSet", 18_810),
+        ("SparseInts", 11_396),
+        ("SparseNested", 350),
+        ("SparseMem", 2_292),
+    ] {
+        let dumped = |backend: &str| {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let file = dir.path().join("states");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[
+                    "-workers",
+                    "1",
+                    "-dump",
+                    file.to_str().expect("a UTF-8 path"),
+                    &format!("specs/regress/{spec}"),
+                ],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{spec} {backend}: {}",
+                stdout(&out)
+            );
+            let text = std::fs::read_to_string(file.with_extension("dump")).expect("the dump");
+            let mut bodies: Vec<String> = text
+                .split("\n\n")
+                .filter_map(|state| state.trim().split_once('\n'))
+                .map(|(header, body)| {
+                    assert!(header.starts_with("State "), "{spec} {backend}: {header}");
+                    body.to_owned()
+                })
+                .collect();
+            bodies.sort_unstable();
+            bodies
+        };
+        let held = dumped("interp");
+        assert_eq!(held.len(), states, "{spec}");
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            assert!(dumped(backend) == held, "{spec} {backend}");
+        }
+        if spec == "SparseMem" {
+            assert!(
+                held.iter()
+                    .any(|s| s.contains("/\\ ss = {{1}}\n/\\ cur = {2}\n/\\ msgs = {[a |-> 1]}")),
+                "{held:?}"
+            );
+        }
+    }
 }
 
 /// TLC's warning for a SYMMETRY with temporal PROPERTIES, word for word

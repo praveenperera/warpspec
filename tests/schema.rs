@@ -1541,6 +1541,8 @@ fn interpreter_and_compiled_reports_match_the_schema() {
         "ok",
     );
     assert_eq!(pass["cpu_backend"], "interp", "{pass:#}");
+    assert_eq!(pass["tier0"]["outcome"], "checked", "{pass:#}");
+    assert!(pass["tier0"]["reason"].is_null(), "{pass:#}");
     assert_eq!(harness::counts(&pass).0, 20);
 
     let violated = check_tier0(
@@ -1551,7 +1553,20 @@ fn interpreter_and_compiled_reports_match_the_schema() {
         "violation",
     );
     assert_eq!(violated["cpu_backend"], "interp", "{violated:#}");
+    assert_eq!(violated["tier0"]["outcome"], "checked", "{violated:#}");
+    assert!(violated["tier0"]["reason"].is_null(), "{violated:#}");
     assert!(violated["trace"].as_array().is_some_and(|t| !t.is_empty()));
+
+    // past its limit of one state the compiled model takes over, and tier 0 says why
+    let promoted = check_tier0(
+        &v,
+        &["skills/warpspec/examples/Lock.tla", "--cpu"],
+        &[("WARPSPEC_TIER0_MAX_STATES", "1")],
+        0,
+        "ok",
+    );
+    assert_eq!(promoted["tier0"]["outcome"], "promoted", "{promoted:#}");
+    assert!(promoted["tier0"]["reason"].is_string(), "{promoted:#}");
 
     let compiled = check(
         &v,

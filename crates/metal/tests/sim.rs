@@ -95,6 +95,26 @@ fn a_run_without_a_failure_walks_every_behavior() {
     }
 }
 
+/// No behavior of EWD998 fails, and many end before the depth limit
+#[test]
+fn a_safe_model_walks_every_behavior() {
+    let model = lowered("ewd998_n3");
+    for (rule, states, steps) in [
+        (by_action(&model), 12_888, 9_688),
+        (StepRule::Successor, 25_945, 23_548),
+    ] {
+        let sim = Simulator::new(&model, rule).expect("the simulation kernels compile");
+        let o = opts(&model, 500, 100, 1);
+        let out = sim.run(&o).expect("the walks run");
+        assert_eq!(out.failed, None);
+        assert_eq!(out.totals.completed, 500);
+        assert_eq!(out.totals.generated + model.meta().init_generated, states);
+        assert_eq!((out.totals.steps, out.totals.max_depth), (steps, 100));
+        let small = sim.run(&Options { chunk: 33, ..o }).expect("the walks run");
+        assert_eq!(small.totals, out.totals);
+    }
+}
+
 #[test]
 fn deadlocks_and_overflows_stop_the_walk() {
     let model = lowered("trace_widedead");
