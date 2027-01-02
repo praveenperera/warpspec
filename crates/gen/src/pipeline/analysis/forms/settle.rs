@@ -233,7 +233,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                             .all(|b| self.settled_as(Asked::Unique, &b.set, frames, next)),
                     },
                     Asked::EmptyReduced => false,
-                    Asked::Computed | Asked::EnumSets | Asked::EnumMembers => true,
+                    Asked::Computed => true,
+                    // the domain may be an interval, but a key may hold one too
+                    Asked::EnumSets | Asked::EnumMembers => binds
+                        .iter()
+                        .all(|b| self.settled_parts(&b.set, frames, next)),
                     // eager construction uses the actual domain members. A later
                     // application can instead give the body an equal argument
                     Asked::Graph | Asked::WholeKey | Asked::Built => {
@@ -466,9 +470,13 @@ impl<'a> Forms<'a, '_> {
                 let keys = match self.asked {
                     Asked::EmptyReduced => false,
                     // each function in it is built on the distinct members of the domain
-                    Asked::Unique | Asked::FewRepeats => of(d),
-                    Asked::Computed | Asked::EnumSets | Asked::EnumMembers => true,
-                    Asked::Keyed | Asked::Built => of(d),
+                    Asked::Unique
+                    | Asked::FewRepeats
+                    | Asked::EnumSets
+                    | Asked::EnumMembers
+                    | Asked::Keyed
+                    | Asked::Built => of(d),
+                    Asked::Computed => true,
                     Asked::Graph | Asked::WholeKey => return true,
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
@@ -500,6 +508,11 @@ impl<'a> Forms<'a, '_> {
                     self.intersection_sources(a, b, frames, next).all(of)
                 }
                 (BuiltinId::SetMinus, [a, _]) => of(a),
+                (BuiltinId::Domain, [f])
+                    if matches!(self.asked, Asked::EnumSets | Asked::EnumMembers) =>
+                {
+                    self.settled(f, frames, next)
+                }
                 _ => self.settled(e, frames, next),
             },
             _ => self.settled(e, frames, next),

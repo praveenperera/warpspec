@@ -188,6 +188,20 @@ enum Transition {
     Plain,
 }
 
+/// The values no compiled search tells TLC's form of where it prints them
+const UNTOLD: [&str; 10] = [
+    "DOMAIN <<y, 2>>",
+    r"DOMAIN [i \in 1..2 |-> y]",
+    "{DOMAIN <<y, 2>>}",
+    "[r |-> 1..2, s |-> {1, 2}]",
+    r"[i \in 2..3 |-> IF i = 2 THEN 1..2 ELSE {1, 2}]",
+    "<<1..2, {1, 2}>>",
+    "{1..2, {1, 2}}",
+    "{{1, 2}, 1..2}",
+    r"{} \cup (1..2)",
+    r"[i \in {1..2} |-> y]",
+];
+
 #[test]
 fn interval_and_enumeration_matrix() {
     use Transition::*;
@@ -333,7 +347,7 @@ fn interval_and_enumeration_matrix() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut answers: BTreeMap<&str, usize> = BTreeMap::new();
-    for (step, expr, init, x, values) in cases {
+    for (step, expr, init, x, values) in &cases {
         let (inv, y) = match step {
             SetChange => ("x = {}", "y"),
             Advance | Plain => ("y = 0", "1"),
@@ -432,15 +446,13 @@ fn interval_and_enumeration_matrix() {
                 );
                 for backend in BACKENDS {
                     let out = check(dir, backend, &["--json"]);
-                    let declines = match step {
-                        Plain => None,
-                        SetChange => Some(Decline::PrintSet),
-                        Advance => Some(Decline::SetOrder),
-                    };
-                    if let Some(why) = declines
-                        && effects
-                        && matches!(backend, "jit" | "rustc")
-                    {
+                    if effects && UNTOLD.contains(expr) && matches!(backend, "jit" | "rustc") {
+                        // where no step changes y, `y = 0` always holds and the compiler meets
+                        // the print itself
+                        let why = match step {
+                            SetChange => Decline::PrintSet,
+                            Advance | Plain => Decline::SetOrder,
+                        };
                         stopped(&out, backend, why);
                         continue;
                     }
@@ -485,12 +497,12 @@ fn interval_and_enumeration_matrix() {
         }
     }
     let want = BACKENDS.into_iter().map(|backend| {
-        // a compiled backend answers only the cases without effects
-        let answered = if matches!(backend, "jit" | "rustc") {
-            46
+        let untold = if matches!(backend, "jit" | "rustc") {
+            2 * UNTOLD.len()
         } else {
-            92
+            0
         };
+        let answered = 4 * cases.len() - untold;
         (backend, answered)
     });
     assert_eq!(answers, want.collect());
@@ -793,7 +805,7 @@ fn direct_assignments_and_stored_forms() {
 
 #[test]
 fn text_can_determine_the_verdict_and_endpoints() {
-    for (expr, decline, code) in [("1..2", Some(Decline::PrintSet), 12), ("{1, 2}", None, 0)] {
+    for (expr, decline, code) in [("1..2", Some(Decline::SetOrder), 12), ("{1, 2}", None, 0)] {
         let body = format!(
             "Init == x = {{}} /\\ y = 0\nNext == y = 0 /\\ x' = {expr} /\\ y' = 1\nInv == y = 0 \\/ ToString(x) = \"{{1, 2}}\"\n{SHOW}"
         );
