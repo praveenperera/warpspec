@@ -9,7 +9,7 @@
 //!
 //! A joined variable no longer has the value the path statically gave it, so a later conjunct
 //! may be declined that is not declined in a copy. Only a program whose copies outgrow the
-//! compiler is written this way ([`Branches`])
+//! compiler is written this way ([`Written`])
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -18,18 +18,10 @@ use std::rc::Rc;
 use warpspec_sema::hir::{ExprId, VarId};
 
 use super::action::{Cont, one_path};
+use super::expansion::Written;
 use super::outcome::{Fails, Halt};
 use super::{Assignment, Binding, Mode, R, Spec, St, sorts, unsupported};
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Def, Sort, Stmt, TempId};
-
-/// How the rest of a path follows the branches of a conditional action
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Branches {
-    /// Once in each branch
-    Copied,
-    /// Once after them, where they join
-    Joined,
-}
 
 /// Where the paths of a branch that is being joined end
 pub(super) struct Arrivals<'a> {
@@ -136,9 +128,9 @@ impl<'a> Spec<'a> {
         then: impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> R<Action>,
         els: impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> R<Action>,
     ) -> R<Action> {
-        match self.join {
-            Branches::Copied => self.copies |= !k.short(),
-            Branches::Joined => {
+        match self.written {
+            Written::Copied => self.copies |= !k.short(),
+            Written::Once | Written::Shallow => {
                 if let Some((joined, row)) = self.join_branches(&c, site, k, st, &then, &els)? {
                     return self.leave_joined(joined, row, k, st.clone());
                 }

@@ -7,13 +7,23 @@ use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::{Action, CoreParts, needs_runtime};
 use super::super::schema::Layout;
 use super::super::types::{DeclineReason, LowerError};
-use super::join::Branches;
 use super::outcome::Halt;
 use super::{InitExpansion, MAX_UNROLL, Spec, Specialized, UNROLLS};
 
-/// Specializes the check with the rest of an action's path copied into the branches of its
-/// conditionals, and with joined branches only where no limit gives a copied program the
-/// compiler has room for
+/// What is written out of the code a program may write once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Written {
+    /// The rest of a path once in each branch of a conditional action
+    Copied,
+    /// The rest of a path once after the branches, where they join
+    Once,
+    /// As [`Self::Once`], with a recursion no argument of which shrinks unfolded only as far as
+    /// the values of its first call allow
+    Shallow,
+}
+
+/// Specializes the check with all code copied that may be, and with less only where no limit
+/// gives a program the compiler has room for
 pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -22,34 +32,48 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
 ) -> Result<T, ControlledError> {
-    let mut with = |limits, branches, more: &mut bool| {
-        let layout = layout.clone();
-        under_limits(
-            layout,
+    let mut less = Less::default();
+    let mut written = Written::Copied;
+    loop {
+        let made = under_limits(
+            layout.clone(),
             control,
-            limits,
-            (branches, more),
+            limits.clone().into_iter(),
+            (written, &mut less),
             &mut finish,
             &fits,
             &under,
-        )
-    };
-    let mut more = false;
-    match with(limits.clone().into_iter(), Branches::Copied, &mut more) {
-        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) if more => {
-            with(limits.into_iter(), Branches::Joined, &mut more)
-        }
-        made => made,
+        );
+        written = match (&made, written) {
+            (
+                Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))),
+                Written::Copied,
+            ) if less.once => Written::Once,
+            (
+                Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))),
+                Written::Copied | Written::Once,
+            ) if less.shallow => Written::Shallow,
+            _ => return made,
+        };
     }
 }
 
-/// Expand Init with its own unroll limit before trying smaller search expansions. `more` is set
-/// where joined branches would write less than `branches` does
+/// What would make a program that outgrew the compiler smaller
+#[derive(Default)]
+struct Less {
+    /// [`Written::Once`]
+    once: bool,
+    /// [`Written::Shallow`]
+    shallow: bool,
+}
+
+/// Expand Init with its own unroll limit before trying smaller search expansions. `less`
+/// takes what would make the program smaller than `written` does
 fn under_limits<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
     limits: impl Iterator<Item = usize>,
-    (branches, more): (Branches, &mut bool),
+    (written, less): (Written, &mut Less),
     mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
@@ -87,9 +111,10 @@ fn under_limits<'i, 's, T>(
                 Err(e) => return Err(e),
             }
         };
-        s.join = branches;
+        s.written = written;
         let parts = searched(&layout, &mut s, init, unroll);
-        *more |= s.copies;
+        less.once |= s.copies;
+        less.shallow |= s.deepens;
         if let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) =
             &parts
         {

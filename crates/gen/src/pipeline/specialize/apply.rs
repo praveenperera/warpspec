@@ -15,6 +15,7 @@ use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
 use super::env::{Bound, Callable, Env, lookup};
+use super::expansion::Written;
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
@@ -476,19 +477,23 @@ impl<'a> Spec<'a> {
 
     /// How many more calls the body `id` may make, entered now with the arguments in `env`
     fn next_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<Level> {
+        let counts_on = match plan {
+            RecursionPlan::General { .. } => self.written != Written::Shallow,
+            RecursionPlan::Shrinking { .. } | RecursionPlan::Loop(_) => false,
+        };
+        let outer = self.levels.iter().rev().find(|l| l.body == id);
+        if !counts_on && let Some(Some(left)) = outer.map(|l| l.left) {
+            return match left.checked_sub(1) {
+                Some(left) => Ok(Level::entered(id, Some(left))),
+                None => deep("a call past the levels a stored form bounds"),
+            };
+        }
         let slots = env.as_ref().map(|f| f.slots.clone()).unwrap_or_default();
         let param = match plan {
             RecursionPlan::Shrinking { param, .. }
             | RecursionPlan::Loop(LoopShape { param, .. }) => param,
             RecursionPlan::General { kept } => return self.repeated(plan, kept, id, slots, st),
         };
-        let outer = self.levels.iter().rev().find(|l| l.body == id);
-        if let Some(Some(left)) = outer.map(|l| l.left) {
-            return match left.checked_sub(1) {
-                Some(left) => Ok(Level::entered(id, Some(left))),
-                None => deep("a call past the levels a stored form bounds"),
-            };
-        }
         let left = match slots.into_iter().nth(param) {
             None => None,
             Some(slot) => match self.argument(slot, plan, st)? {
@@ -505,7 +510,9 @@ impl<'a> Spec<'a> {
     /// arguments no call around it has, so there are no more than the values the arguments of
     /// all of them may have. A value read from data, or one argument in the place of another,
     /// shows in the first few calls. What still grows after them, such as `n + 1`, would have
-    /// no end and counts no further
+    /// no end and counts no further. A body that calls itself more than once doubles at each
+    /// level, so a program that outgrows the compiler counts the values of the first call alone
+    /// ([`Written::Shallow`])
     fn repeated(
         &mut self,
         plan: RecursionPlan,
@@ -544,7 +551,11 @@ impl<'a> Spec<'a> {
             };
             seen.push(match (before, now) {
                 (before, _) if settled => before,
-                (Some(a), Some(b)) => Some(self.shapes.join(a, b)),
+                (Some(a), Some(b)) => {
+                    let all = self.shapes.join(a, b);
+                    self.deepens |= all != a;
+                    Some(all)
+                }
                 (a, b) => a.or(b),
             });
         }
@@ -552,6 +563,8 @@ impl<'a> Spec<'a> {
             .try_fold(1u64, |n, x| n.checked_mul(self.shapes.count(*x)?))
             .filter(|n| bounded && *n < u64::from(MAX_UNFOLD));
         match most.and_then(|n| u32::try_from(n).ok()) {
+            // not counted on, so the calls that reach a value the first has not are allowed for
+            Some(n) if n > 1 && self.written == Written::Shallow => Ok(Level::entered(id, Some(n))),
             Some(n) if counted || n > 1 => match n.checked_sub(calls + 1) {
                 Some(left) => Ok(Level {
                     body: id,

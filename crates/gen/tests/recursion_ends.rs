@@ -221,6 +221,41 @@ fn a_key_out_of_reach_builds_no_domain() {
     });
 }
 
+/// The calls of a body that makes two double at each level, and the values its arguments may
+/// have allow more levels than any run needs. The program that outgrows the compiler goes as
+/// deep as the first call allows
+#[test]
+fn a_body_that_calls_itself_twice_is_unfolded_less_deep() {
+    on_checker_stack(|| {
+        let spec = |name: &str, defs: &str, most: usize, value: &str| {
+            Case::new(
+                name,
+                &format!(
+                    "EXTENDS Integers\nVARIABLES n, y\n{defs}\nInit == n = 0 /\\ y = 0\n\
+                     Next == n < {most} /\\ n' = n + 1 /\\ y' = {value}"
+                ),
+                CFG,
+            )
+        };
+        spec(
+            "TwoCalls",
+            r"RECURSIVE F(_, _)
+F(a, b) == IF a = 0 THEN b ELSE IF b = 0 THEN F(a - 1, n % 3) ELSE F(a, b - 1)",
+            4,
+            "F(n % 3, n % 2)",
+        )
+        .compiles(End::Pass, (5, 5, 5));
+        spec(
+            "Ackermann",
+            r"RECURSIVE A(_, _)
+A(m, k) == IF m = 0 THEN k + 1 ELSE IF k = 0 THEN A(m - 1, 1) ELSE A(m - 1, A(m, k - 1))",
+            2,
+            "A(n, 1)",
+        )
+        .compiles(End::Pass, (3, 3, 3));
+    });
+}
+
 /// A sequence that is always empty has no key. A branch decided when the model is compiled
 /// that applies it is TLC's error, whatever the sort of the entries it never has
 #[test]

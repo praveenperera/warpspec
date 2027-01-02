@@ -358,10 +358,13 @@ pub(crate) struct Spec<'a> {
     phase: EffectPhase,
     /// The guards whose branches the walk has to go on from one by one
     branching: HashSet<ExprId>,
-    /// How the rest of a path follows the branches of a conditional action
-    join: join::Branches,
-    /// Whether a conditional copied the rest of a path that joined branches might write once
+    /// What is written out of the code a program may write once
+    written: expansion::Written,
+    /// Whether a conditional copied the rest of a path that [`expansion::Written::Once`] might
+    /// write once
     copies: bool,
+    /// Whether a recursion was unfolded past the calls the values of its first one allow
+    deepens: bool,
     /// The conditionals whose branches do not join
     unjoined: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
@@ -455,8 +458,9 @@ impl<'a> Spec<'a> {
             raising: Raising::Own,
             phase: EffectPhase::Init,
             branching: HashSet::new(),
-            join: join::Branches::Copied,
+            written: expansion::Written::Copied,
             copies: false,
+            deepens: false,
             unjoined: HashSet::new(),
             changing: false,
             in_method: false,
