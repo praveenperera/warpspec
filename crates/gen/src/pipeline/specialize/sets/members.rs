@@ -3,6 +3,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use warpspec_value::canon::method::ValueMethod;
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
@@ -396,11 +397,8 @@ impl<'a> Spec<'a> {
                 Ok(found)
             }
             SetVal::Any => Ok(self.bool(true)),
-            SetVal::Strings if varies(&x) => self.unless_model(&x.clone(), id, |sp| {
-                let label = "Attempted to check if a value that is no string is in STRING";
-                let _ = sp.of_kind(x, Sort::Str, (FaultCause::ModuleError, label.into()), id);
-                Ok(sp.bool(true))
-            }),
+            // a register of strings holds only those startup saw, so the run's store is asked
+            SetVal::Strings if varies(&x) => self.value_method(ValueMethod::InStrings, x, id),
             SetVal::Strings => match sorts::of(&x) {
                 Sort::Str => Ok(self.bool(true)),
                 Sort::Model => match model_member(&x, self.types.typed()) {

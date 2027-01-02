@@ -66,6 +66,22 @@ fn members_and_equality_answer() {
     }
 }
 
+/// A string the search makes is in `STRING` though startup never saw it. A value of another kind
+/// is an error, and a model value with no type is no member
+#[test]
+fn a_string_made_in_the_search_is_in_strings() {
+    let made = r#"IF x < 2 THEN "m" \o ToString(x + 70) ELSE "#;
+    for inv in [
+        format!("({made} U) \\in STRING \\/ x = 2"),
+        format!("({made} U) \\notin STRING \\/ x < 2"),
+        format!(r#"<<{made} "q">> \in Seq(STRING)"#),
+        format!(r#"[a |-> {made} "q"] \in [a : STRING]"#),
+    ] {
+        answers("Made", &inv, 0, (3, 3, 3));
+    }
+    answers("Kind", &format!("({made} 5) \\in STRING"), 76, (3, 3, 3));
+}
+
 /// TLC evaluates the invariant without an error in `x = 0` and fails in `x = 1`
 #[test]
 fn comparisons_tlc_refuses_fail() {

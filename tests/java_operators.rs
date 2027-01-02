@@ -498,3 +498,35 @@ fn a_sort_agrees_with_one_a_recursive_function_makes() {
         assert_eq!(counts(&v), (4665, 4665, 5), "{storage:?}: {v}");
     }
 }
+
+/// The text of a scalar the search computes is a string TLC may first see there. Two of those
+/// compare as equal or not, and are kept in states, tuples and functions
+#[test]
+fn to_string_of_a_scalar() {
+    check(
+        "TLC",
+        &[
+            (r#"ToString(x + 1000) # "1002""#, 12, (4, 4, 3)),
+            (r#"ToString(x - 7) \notin {"-6", "-4"}"#, 12, (2, 2, 2)),
+            (r#"<<ToString(x = 1)>> # <<"TRUE">>"#, 12, (2, 2, 2)),
+            (
+                r#"ToString(ToString(x + 500)) # "\"502\"""#,
+                12,
+                (4, 4, 3),
+            ),
+            (r#"(ToString(x + 500) :> x) # ("501" :> 1)"#, 12, (2, 2, 2)),
+            (
+                r#"ToString(x + 98) \o "" # "100" /\ Len(ToString(x + 98)) < 4"#,
+                12,
+                (4, 4, 3),
+            ),
+            (
+                r#"ToString(IF x = 1 THEN "t" ELSE x + 40) # "42""#,
+                12,
+                (4, 4, 3),
+            ),
+            (r#"ToString(x) = ToString(x + 1000 - 1000)"#, 0, (7, 15, 3)),
+            (r#"ToString(1000 \div (1 - x)) # "a""#, 255, (3, 2, 2)),
+        ],
+    );
+}

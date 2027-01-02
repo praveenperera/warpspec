@@ -872,13 +872,18 @@ impl<'a> Spec<'a> {
     // whole values
 
     /// `method` of the whole value `v`, in registers where the sort of `v` gives the result one
-    fn value_method(&mut self, method: ValueMethod, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(in crate::pipeline::specialize) fn value_method(
+        &mut self,
+        method: ValueMethod,
+        v: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         if let Some(known) = all_static(std::slice::from_ref(&v)) {
             let value = method.run::<_, OpError>(self.tree, &known[0]);
             return self.op(value, id).map(CoreVal::Static);
         }
         let to = match (method, sorts::of(&v)) {
-            (ValueMethod::StronglyConnected, _) => Sort::Bool,
+            (ValueMethod::StronglyConnected | ValueMethod::InStrings, _) => Sort::Bool,
             // no larger than the operand
             (ValueMethod::DyadicReduce, sort @ Sort::Record(_)) => sort,
             _ => Sort::Dynamic,

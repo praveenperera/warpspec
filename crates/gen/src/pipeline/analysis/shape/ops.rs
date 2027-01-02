@@ -493,7 +493,7 @@ impl<C: Claim> Shapes<'_, C> {
     /// What `method` gives for a value of the shape `x`
     pub(in crate::pipeline) fn method(&mut self, method: ValueMethod, x: ShapeId<C>) -> ShapeId<C> {
         match method {
-            ValueMethod::StronglyConnected => self.booleans(),
+            ValueMethod::StronglyConnected | ValueMethod::InStrings => self.booleans(),
             ValueMethod::SetToSeqs => {
                 let (elem, len) = (self.elem(x), self.most(x));
                 let order = self.add(Shape::Seq { elem, len });
@@ -522,7 +522,7 @@ impl<C: Claim> Shapes<'_, C> {
                 let part = self.add(Shape::Set { elem, card });
                 self.add(Shape::Set { elem: part, card })
             }
-            ValueMethod::DyadicReduce => Shapes::DYNAMIC,
+            ValueMethod::DyadicReduce | ValueMethod::ToString => Shapes::DYNAMIC,
         }
     }
 

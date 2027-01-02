@@ -1,11 +1,11 @@
-//! The CommunityModules operators TLC computes in Java from whole values, with no operator
+//! The library operators TLC computes in Java from whole values, with no operator
 //! argument to call back
 //!
 //! Each runs on any [`Build`] store, so a constant call and a run's arena share one
 //! definition. The checks a method makes of its operands before it computes are not here: the
 //! callers read them from the one table of Java calls (`warpspec_sema::overrides::call`)
 
-use super::ops::{OpErr, as_int_in, mem, record, seq, seq_elems_as, set, set_members};
+use super::ops::{OpErr, as_int_in, mem, mismatch, record, seq, seq_elems_as, set, set_members};
 use super::{
     Build, CheckError, ComparablePair, Decline, Node, OpErrorClass, OpFault, Store, to_tlc_string,
 };
@@ -27,16 +27,23 @@ pub enum ValueMethod {
     ConnectedComponents,
     /// `Graphs!IsStronglyConnected` of a graph record
     StronglyConnected,
+    /// `TLC!ToString` of a scalar. TLC writes a compound value by how it holds it, which no
+    /// [`Build`] store tells
+    ToString,
+    /// Membership in `STRING`, which fails on a value that is no string and no model value
+    InStrings,
 }
 
 impl ValueMethod {
     /// Every method, at its [`Self::index`]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::SetToSeqs,
         Self::LongestCommonPrefix,
         Self::DyadicReduce,
         Self::ConnectedComponents,
         Self::StronglyConnected,
+        Self::ToString,
+        Self::InStrings,
     ];
 
     /// Its place in [`Self::ALL`], which compiled code names it by
@@ -53,11 +60,12 @@ impl ValueMethod {
     /// declines where TLC raises one of another class
     pub const fn error_class(self) -> OpErrorClass {
         match self {
-            Self::LongestCommonPrefix => OpErrorClass::Module,
+            Self::LongestCommonPrefix | Self::InStrings => OpErrorClass::Module,
             Self::SetToSeqs
             | Self::DyadicReduce
             | Self::ConnectedComponents
-            | Self::StronglyConnected => OpErrorClass::Core,
+            | Self::StronglyConnected
+            | Self::ToString => OpErrorClass::Core,
         }
     }
 
@@ -73,6 +81,8 @@ impl ValueMethod {
             Self::DyadicReduce => reduce(s, v),
             Self::ConnectedComponents => components(s, v),
             Self::StronglyConnected => strongly_connected(s, v),
+            Self::ToString => scalar_text(s, v),
+            Self::InStrings => in_strings(s, v),
         };
         result.map_err(|e| match e {
             Raised::Tlc(f) if f.error_class() != self.error_class() => {
@@ -123,6 +133,34 @@ type Made<'s, S> = Result<<S as super::Read>::Child, Raised>;
 
 fn refused(why: String) -> Decline {
     Decline::Refused(Refusal::Unsupported(why))
+}
+
+/// The text TLC writes the scalar `v` as
+fn scalar_text<'s, S: Build + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Made<'s, S> {
+    match s.node(v) {
+        Node::Bool(_) | Node::Int(_) | Node::Model(_) | Node::Str(_) => {
+            Ok(s.make_str(&to_tlc_string(s, v))?)
+        }
+        Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => {
+            Err(refused("ToString of a value TLC may hold in several forms".into()).into())
+        }
+    }
+}
+
+fn in_strings<'s, S: Build + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Made<'s, S> {
+    match s.node(v) {
+        Node::Str(_) => Ok(s.make_bool(true)?),
+        Node::Model(m) if s.model_type(m).is_none() => Ok(s.make_bool(false)?),
+        Node::Model(_) => Err(refused("a typed model value tested for STRING".into()).into()),
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Set(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => {
+            Err(mismatch(s, OpErrorClass::Module, "\\in STRING", "a string", v).into())
+        }
+    }
 }
 
 /// Every order of the members of the set `v`, the orders of `{}` being `<<>>` alone

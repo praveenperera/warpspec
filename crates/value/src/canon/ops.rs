@@ -37,7 +37,7 @@ fn checked<E: From<OpFault> + From<Decline>>(e: CheckError) -> E {
     }
 }
 
-fn mismatch<'s, S: Read + ?Sized>(
+pub(super) fn mismatch<'s, S: Read + ?Sized>(
     s: &'s S,
     class: OpErrorClass,
     op: &'static str,
