@@ -1843,6 +1843,27 @@ class KeptSinceRelease(unittest.TestCase):
         self.rejected(ci.validate_release_paths, "kept-answers.yml, release.yml, soundness-audit.yml\n",
                       release=self.release.replace("    paths:\n", "    paths-ignore:\n"))
 
+    def test_only_pull_requests_and_master_save_a_cache(self):
+        ci.validate_caches(self.workflows)
+        saves = "github.event_name == 'pull_request' || github.ref == 'refs/heads/master'"
+        rust = "      - uses: Swatinem/rust-cache@v2\n        with:\n          shared-key: x\n"
+        save = "      - uses: actions/cache/save@v5\n"
+        for step in (rust + "          save-if: false\n",
+                     rust + f"          save-if: ${{{{ matrix.save && ({saves}) }}}}\n",
+                     save + "        if: always() && github.ref == 'refs/heads/master'\n",
+                     "      - uses: actions/cache/restore@v5\n"):
+            ci.validate_caches({"new.yml": step})
+        for step in (rust, save, rust + "          save-if: ${{ matrix.save }}\n",
+                     rust + "          # save-if: false\n",
+                     rust + f"          save-if: ${{{{ matrix.save && {saves} }}}}\n",
+                     save + "        if: github.event_name == 'push'\n",
+                     save + f"        if: always() || ({saves})\n",
+                     save + "        if: false || always() && github.ref == 'refs/heads/master'\n"):
+            with self.subTest(step):
+                self.rejected(ci.validate_caches, "new.yml saves a cache for other branches", new=step)
+        self.rejected(ci.validate_caches, "new.yml must restore and save in two steps",
+                      new="      - name: Keep it\n        uses: actions/cache@v5\n")
+
     def test_nightly_and_release_run_each_check(self):
         ci.validate_kept(self.workflows)
         for name in ("nightly-soundness", "release"):
