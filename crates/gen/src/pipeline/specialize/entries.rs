@@ -1182,13 +1182,27 @@ impl<'a> Spec<'a> {
         op: SetOp,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        let known = self.computed_val(st, expr, env, &base.value);
+        let kind = self.member_func_kind(st, expr, env);
+        self.narrow_listed(base, (known, kind), (target, acts), st, op, id)
+    }
+
+    /// [`Self::narrow_receiver`] for a `base` whose order TLC lists it in is `known`, and whose
+    /// members TLC holds as `kind` where they are functions
+    pub(super) fn narrow_listed(
+        &mut self,
+        base: Evaluated,
+        (known, kind): (bool, FuncKind),
+        (target, acts): (SetVal<'a>, bool),
+        st: &St<'a>,
+        op: SetOp,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         let shows = acts && !matches!(target, SetVal::Value(_));
         let walk = match shows {
             true => self.walked_entries(&base, id)?,
             false => None,
         };
-        let known = self.computed_val(st, expr, env, &base.value);
-        let kind = self.member_func_kind(st, expr, env);
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let result = self.order_free(known, id, |s| {
             s.filter_by_set_val(

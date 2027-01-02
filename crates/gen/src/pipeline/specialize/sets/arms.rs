@@ -1,13 +1,15 @@
-//! Membership in a set whose form a condition picks, alone or as an operand of a `\cup`
+//! Membership in a set whose form a condition picks, alone or as an operand of a `\cup`, `\cap`
+//! or `\`
 //!
 //! Each condition splits the walk, so every arm tests the member against sets whose forms are
 //! known. An operand runs once, all of the left one before any of the right one, as
-//! `Tool.evalAppl` evaluates both before it hands them to `\cup`
+//! `Tool.evalAppl` evaluates both before it combines them
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 
 use super::super::entries::{Evaluated, empty_set};
 use super::super::env::{Bound, Callable, Env, lookup, track_env};
+use super::super::value::mixed;
 use super::super::{Mode, R, Spec, St, sorts};
 use super::SetVal;
 use super::union::may_be_set;
@@ -114,6 +116,20 @@ impl<'a> Operand<'a> {
             set: SetVal::Sourced(Box::new(self.into_set())),
         }
     }
+}
+
+/// The operands of a `\cup`, `\cap` or `\`
+fn combination(e: &Expr) -> Option<(SetOp, &[Expr; 2])> {
+    let ExprKind::Builtin(builtin, args) = &e.kind else {
+        return None;
+    };
+    let op = match builtin {
+        BuiltinId::Union => SetOp::Union,
+        BuiltinId::Intersect => SetOp::Intersect,
+        BuiltinId::SetMinus => SetOp::Difference,
+        _ => return None,
+    };
+    Some((op, args.as_slice().try_into().ok()?))
 }
 
 impl<'a> Spec<'a> {
@@ -225,16 +241,72 @@ impl<'a> Spec<'a> {
                 sp.by_operand(arm, env, st, fresh, then)
             });
         }
-        let ExprKind::Builtin(BuiltinId::Union, args) = &e.kind else {
-            unreachable!("only names, conditions and unions pick a form")
+        let Some((op, [a, b])) = combination(e) else {
+            unreachable!("only names, conditions and combinations pick a form")
         };
         let id = Some(e.id());
-        self.by_operand(&args[0], env, st, false, &|s, left| {
-            s.by_operand(&args[1], env, st, false, &|s, right| {
-                let both = s.united(left.clone(), right, fresh, id)?;
+        self.by_operand(a, env, st, false, &|s, left| {
+            s.by_operand(b, env, st, false, &|s, right| {
+                let left = left.clone();
+                let both = match op {
+                    SetOp::Union => s.united(left, right, fresh, id)?,
+                    SetOp::Intersect | SetOp::Difference => {
+                        s.narrowed(op, [(left, a), (right, b)], (env, st), fresh, id)?
+                    }
+                };
                 then(s, both)
             })
         })
+    }
+
+    /// `left \cap right` or `left \ right` as TLC holds it. The first operand it computed at once
+    /// that may list the result does, testing each of its members against the other. Where there
+    /// is none, each test of a member asks both
+    fn narrowed(
+        &mut self,
+        op: SetOp,
+        [(left, a), (right, b)]: [(Operand<'a>, &'a Expr); 2],
+        (env, st): (&Env<'a>, &St<'a>),
+        fresh: bool,
+        id: Option<ExprId>,
+    ) -> R<Operand<'a>> {
+        let (listed, other) = match (left, right) {
+            (Operand::Listed { set, known }, right) => ((set, known, a), (right, b)),
+            (left @ Operand::Kept { lazy: true, .. }, Operand::Listed { set, known })
+                if op == SetOp::Intersect =>
+            {
+                ((set, known, b), (left, a))
+            }
+            (left, right)
+                if left.reduces() == Some(false)
+                    && (op == SetOp::Difference || right.reduces() == Some(false)) =>
+            {
+                let tests_subsets = left.tests_subsets() || right.tests_subsets();
+                let [left, right] = [left, right].map(|x| Box::new(x.into_set()));
+                let set = match op {
+                    SetOp::Intersect => SetVal::Intersect(left, right),
+                    SetOp::Union | SetOp::Difference => SetVal::Difference(left, right),
+                };
+                return Ok(Operand::Kept {
+                    set,
+                    lazy: true,
+                    tests_subsets,
+                }
+                .noted(fresh));
+            }
+            (Operand::Kept { .. }, _) => {
+                return mixed(
+                    id,
+                    "membership in a set whose lazy TLC form the syntax does not tell".into(),
+                );
+            }
+        };
+        let ((base, known, lists), (other, tested)) = (listed, other);
+        let kind = self.member_func_kind(st, lists, env);
+        let acts = !self.effects_of(tested, env).only_reads();
+        let target = (other.into_set(), acts);
+        let set = self.narrow_listed(base, (known, kind), target, st, op, id)?;
+        Ok(Operand::Listed { set, known })
     }
 
     fn evaluated_operand(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Operand<'a>> {
@@ -305,15 +377,21 @@ impl<'a> Spec<'a> {
             return false;
         };
         *visits = left;
-        if let Some(Named { body, env, .. }) = self.named(e, env, st) {
-            return self.picks_within(body, &env, st, visits);
+        if let Some(Named {
+            body, env: inner, ..
+        }) = self.named(e, env, st)
+        {
+            let told = |e, env| self.form(st, e, env).reduces().is_some();
+            return self.picks_within(body, &inner, st, visits)
+                || !told(e, env) && told(body, &inner);
         }
         match &e.kind {
             ExprKind::If(..) | ExprKind::Case(..) => self.form(st, e, env).reduces().is_none(),
-            ExprKind::Builtin(BuiltinId::Union, args) => {
-                args.iter().any(|x| self.picks_within(x, env, st, visits))
-            }
-            _ => false,
+            // one TLC computes at once tests no member itself
+            _ => combination(e).is_some_and(|(op, xs)| {
+                (op == SetOp::Union || self.form(st, e, env).reduces() != Some(true))
+                    && xs.iter().any(|x| self.picks_within(x, env, st, visits))
+            }),
         }
     }
 
