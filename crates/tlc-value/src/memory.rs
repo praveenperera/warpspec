@@ -1329,7 +1329,7 @@ mod tests {
     #[test]
     fn the_process_reads_what_it_holds() {
         let before = held().expect("/proc/self/statm gives the size and resident set");
-        assert!(before.resident > 0 && before.address_space >= before.resident);
+        assert!(before.resident > 0 && before.address_space >= Some(before.resident));
     }
 
     #[cfg(target_os = "linux")]
@@ -1339,14 +1339,13 @@ mod tests {
         let held = Held::from_statm(b"4413 2045 1729 1232 0 106 0\n", 4096).unwrap();
         assert_eq!(
             (held.address_space, held.resident),
-            (17652 * 1024, 8180 * 1024)
+            (Some(17652 * 1024), 8180 * 1024)
         );
         for line in [&b"4413 20"[..], b"4413\n", b"4413 x 1729\n", b"\n"] {
             assert!(Held::from_statm(line, 4096).is_none(), "{line:?}");
         }
     }
 
-    /// A limit no test process comes near
     /// Every system the releases run on tells what the process holds, in bytes: memory it
     /// allocates and writes shows in full
     #[test]
@@ -1409,6 +1408,7 @@ mod tests {
         assert_eq!(gate.stopped().as_deref(), Some(UNREADABLE));
     }
 
+    /// A limit no test process comes near
     const AMPLE: MemoryLimit = MemoryLimit {
         address_space: None,
         resident: Some(Growth {

@@ -451,6 +451,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             index: exit.index(),
             liveness: exit.liveness().cloned(),
             checkpoint: exit.checkpoint().cloned(),
+            peak_growth: None,
         };
         let (claim, registers, seen_states) = exit.into_parts();
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {

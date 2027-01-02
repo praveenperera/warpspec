@@ -449,6 +449,7 @@ mod tests {
             index: Some(VisitedIndex::Bitmap),
             liveness: None,
             checkpoint: Some(saved.clone()),
+            peak_growth: None,
         };
         let mut output = Output::default();
         output.start(Path::Compiled(Engine::Jit));

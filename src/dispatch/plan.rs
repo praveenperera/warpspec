@@ -9,9 +9,8 @@ use crate::request::settings::{GraphBudget, LiveSpillRam};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use warpspec_abi::CapacityKind;
 use warpspec_gen::pipeline::types::GenerationLimit;
-use warpspec_host::{Memory, MemorySnapshot};
+use warpspec_host::Memory;
 use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
 
 pub(super) enum Refusal {

@@ -2,7 +2,7 @@ use super::plan::{NeedsCompiled, test_support::may_interpret};
 use super::policy::{AfterDecline, FallbackDecision, Policy};
 use super::*;
 use crate::request::settings::Setting;
-use std::fs;
+use std::{fs, num::NonZeroU64};
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
 };
