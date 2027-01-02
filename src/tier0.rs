@@ -1132,7 +1132,7 @@ impl CompiledSnapshot {
         match result {
             Ok(Completion::Answer(answer, _)) => {
                 let declined = match path {
-                    Some(Path::Device(..) | Path::Compiled(_)) => None,
+                    Some(Path::Device(..) | Path::Compiled) => None,
                     Some(Path::InitialStates(why)) => Some(why.clone()),
                     Some(Path::Fallback(fallback)) => Some(fallback.why.clone()),
                     Some(Path::Interpreter) | None => Some("the interpreter answered".into()),

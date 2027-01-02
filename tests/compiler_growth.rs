@@ -1,8 +1,5 @@
 //! Check compiled size before and after optimization and through each target emitter
 
-#[path = "support/harness.rs"]
-mod harness;
-
 #[path = "support/capped.rs"]
 mod capped;
 #[path = "support/harness.rs"]
