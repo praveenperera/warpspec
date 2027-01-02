@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node, OpError, Tree};
 
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, DeclineRule};
 
 /// The most entries the image table of a compiled model holds, past which the interpreter
 /// checks it
@@ -34,8 +34,8 @@ pub(crate) struct Group {
     generators: Vec<usize>,
 }
 
-fn unsupported(why: impl Into<String>) -> DeclineReason {
-    DeclineReason::UnsupportedFeature { why: why.into() }
+fn symmetry_decline(why: impl Into<String>) -> DeclineReason {
+    DeclineRule::SymmetryUnsupported.with_detail(why)
 }
 
 fn identity(why: String) -> DeclineReason {
@@ -49,7 +49,7 @@ fn identity(why: String) -> DeclineReason {
 fn unbuilt(e: OpError) -> DeclineReason {
     match e {
         OpError::Tlc(f) => identity(format!("a SYMMETRY image TLC does not build: {f}")),
-        OpError::Decline(d) => unsupported(format!("a SYMMETRY image: {d}")),
+        OpError::Decline(d) => symmetry_decline(format!("a SYMMETRY image: {d}")),
         OpError::Stop(stop) => DeclineReason::ResourceLimit { expr: None, stop },
     }
 }
@@ -77,14 +77,16 @@ impl Group {
             }
         }
         if atoms.len() > usize::from(u16::MAX) {
-            return Err(unsupported("a SYMMETRY over more than 65535 model values"));
+            return Err(symmetry_decline(
+                "a SYMMETRY over more than 65535 model values",
+            ));
         }
         let mut members = Vec::with_capacity(input.permutations.len());
         for p in &input.permutations {
             let mut to: Vec<u16> = (0..atoms.len() as u16).collect();
             for (from, image) in &p.moves {
                 let (Node::Model(a), Node::Model(b)) = (from.node(), image.node()) else {
-                    return Err(unsupported(
+                    return Err(symmetry_decline(
                         "a SYMMETRY that permutes values other than model values",
                     ));
                 };
@@ -96,7 +98,7 @@ impl Group {
                     )));
                 }
                 let Some(&j) = at.get(image) else {
-                    return Err(unsupported(format!(
+                    return Err(symmetry_decline(format!(
                         "a SYMMETRY member that maps {from} outside its domain"
                     )));
                 };
@@ -104,7 +106,9 @@ impl Group {
             }
             let images: HashSet<u16> = to.iter().copied().collect();
             if images.len() != atoms.len() {
-                return Err(unsupported("a SYMMETRY member that is not a permutation"));
+                return Err(symmetry_decline(
+                    "a SYMMETRY member that is not a permutation",
+                ));
             }
             members.push(to.into_boxed_slice());
         }
@@ -225,7 +229,7 @@ impl Group {
     pub fn table(&self, universe: &[CanonValue], tree: &Tree) -> Result<Vec<u32>, DeclineReason> {
         let n = self.members.len().saturating_mul(universe.len());
         if n > MAX_TABLE {
-            return Err(unsupported(format!(
+            return Err(symmetry_decline(format!(
                 "a SYMMETRY of {} permutations of {} values, too large a table to compile",
                 self.members.len() + 1,
                 universe.len()
@@ -237,7 +241,7 @@ impl Group {
         for k in 0..self.members.len() {
             for v in universe {
                 let Some(&j) = at.get(&self.image(k, v, tree)?) else {
-                    return Err(unsupported(format!(
+                    return Err(symmetry_decline(format!(
                         "a SYMMETRY that maps {v} outside the values the state holds"
                     )));
                 };
@@ -251,7 +255,7 @@ impl Group {
 /// Members that generate all of `members`, which with the identity must be closed under
 /// composition: over anything less, two states of an orbit could have two least images
 fn generators(members: &[Member], atoms: usize) -> Result<Vec<usize>, DeclineReason> {
-    let not_closed = || unsupported("a SYMMETRY whose permutations are not closed");
+    let not_closed = || symmetry_decline("a SYMMETRY whose permutations are not closed");
     let identity: Member = (0..atoms as u16).collect();
     let all: HashSet<&Member> = members.iter().collect();
     if all.len() != members.len() || all.contains(&identity) {

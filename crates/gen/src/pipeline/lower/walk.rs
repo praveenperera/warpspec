@@ -235,9 +235,7 @@ impl Lowering<'_> {
 
     /// Declines a construct the walk cannot lower
     pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
-        Err(Stop::Decline(DeclineReason::UnsupportedFeature {
-            why: why.into(),
-        }))
+        Err(Stop::Decline(DeclineReason::unsupported(why)))
     }
 
     /// Declines an effect the walk cannot do as TLC does

@@ -6,6 +6,7 @@ pub use super::core_ir::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
     SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
 };
+pub use super::decline::DeclineRule;
 pub use super::input_key::feed_compiler_input;
 pub use super::options::{
     CompileOptions, CompilePlan, GenerationLimit, LimitSource, SuccessorSink,

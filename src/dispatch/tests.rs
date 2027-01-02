@@ -1091,9 +1091,7 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
         op: None,
         why: "print".into(),
     };
-    let feature = || DeclineReason::UnsupportedFeature {
-        why: "feature".into(),
-    };
+    let feature = || DeclineReason::unsupported("feature");
     let barred = NeedsCompiled::Storage;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),

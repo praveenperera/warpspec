@@ -159,9 +159,7 @@ pub(super) fn too_large<T>(what: &'static str, size: Option<usize>, expr: Option
 
 /// A construct this pass does not compile
 pub(super) fn unsupported<T>(why: impl Into<String>) -> R<T> {
-    Err(Halt::from(DeclineReason::UnsupportedFeature {
-        why: why.into(),
-    }))
+    Err(Halt::from(DeclineReason::unsupported(why)))
 }
 
 /// A startup value that did not admit as canonical, named by `slot`

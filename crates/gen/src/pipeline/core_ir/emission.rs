@@ -96,9 +96,7 @@ pub(crate) struct UnpackedGuard;
 
 impl From<UnpackedGuard> for super::DeclineReason {
     fn from(_: UnpackedGuard) -> Self {
-        Self::UnsupportedFeature {
-            why: "a universal guard product without a packed successor".into(),
-        }
+        Self::unsupported("a universal guard product without a packed successor")
     }
 }
 

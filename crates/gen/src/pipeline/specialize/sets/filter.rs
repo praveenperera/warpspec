@@ -84,9 +84,7 @@ impl fmt::Display for FilterDecline {
 
 impl From<FilterDecline> for Halt {
     fn from(why: FilterDecline) -> Self {
-        Halt::from(DeclineReason::UnsupportedFeature {
-            why: why.to_string(),
-        })
+        Halt::from(DeclineReason::unsupported(why.to_string()))
     }
 }
 

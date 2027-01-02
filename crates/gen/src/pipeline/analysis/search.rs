@@ -9,7 +9,7 @@ use warpspec_sema::startup::{
 use warpspec_value::canon::CanonValue;
 
 use super::temporal_plan;
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, DeclineRule};
 
 /// One lexical frame, with no deferred argument or failed admission left to interpret
 pub(in crate::pipeline) enum Capture<'a> {
@@ -131,14 +131,10 @@ fn atom_label(a: &TemporalAtom<'_>) -> String {
 impl<'a> PreparedPlan<'a> {
     pub fn prepare(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
         let Some(init) = &input.plan.init else {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "the specification states no initial predicate".into(),
-            });
+            return Err(DeclineRule::MissingInit.into_reason());
         };
         if input.plan.next.is_none() {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "the specification states no next-state action".into(),
-            });
+            return Err(DeclineRule::MissingNext.into_reason());
         }
         let checks = &input.checks;
         let (state, step) =
@@ -230,9 +226,10 @@ fn resolve_deferred<'a>(
             match binding {
                 CapturedBinding::Value(value) => values.push(value),
                 CapturedBinding::Deferred(kind) => {
-                    return Err(DeclineReason::UnsupportedFeature {
-                        why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
-                    });
+                    return Err(DeclineRule::DeferredCapture.with_detail(format!(
+                        "{} capture {depth}:{index} is a deferred {kind:?}",
+                        label()
+                    )));
                 }
             }
         }

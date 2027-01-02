@@ -384,9 +384,7 @@ type Temps = HashMap<TempId, CanonValue>;
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
 
 fn dynamic_init() -> DeclineReason {
-    DeclineReason::UnsupportedFeature {
-        why: "an Init value known only at run time".into(),
-    }
+    DeclineReason::unsupported("an Init value known only at run time")
 }
 
 fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
@@ -398,9 +396,9 @@ fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
 
 fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
     let Node::Bool(b) = value(p, v)?.node() else {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "an Init condition that is no Boolean".into(),
-        });
+        return Err(DeclineReason::unsupported(
+            "an Init condition that is no Boolean",
+        ));
     };
     Ok(b)
 }

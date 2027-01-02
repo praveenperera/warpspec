@@ -219,9 +219,9 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let walk = product.lockstep(names).map_err(|e| {
-            Halt::from(DeclineReason::UnsupportedFeature {
-                why: format!("a record-set test TLC cannot rank: {e:?}"),
-            })
+            Halt::from(DeclineReason::unsupported(format!(
+                "a record-set test TLC cannot rank: {e:?}"
+            )))
         })?;
         match walk {
             Lockstep::Lengths => Ok(self.bool(false)),

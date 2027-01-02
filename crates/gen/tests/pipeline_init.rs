@@ -169,7 +169,7 @@ fn package(c: &Case, target: CompileTarget) -> Result<CompiledPackage, LowerErro
 
 fn decline(r: Result<impl std::fmt::Debug, LowerError>) -> String {
     match r {
-        Err(LowerError::Declined(DeclineReason::UnsupportedFeature { why })) => why,
+        Err(LowerError::Declined(DeclineReason::UnsupportedFeature { why, .. })) => why,
         other => panic!("expected an unsupported feature, got {other:?}"),
     }
 }

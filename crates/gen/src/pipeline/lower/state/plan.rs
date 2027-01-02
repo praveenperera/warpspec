@@ -11,7 +11,7 @@ use super::coding::{EnumValues, bit, konst};
 use super::write::all_fit;
 use crate::pipeline::control::Polling;
 use crate::pipeline::schema::Placement;
-use crate::pipeline::types::{DeclineReason, VarRepr, Width};
+use crate::pipeline::types::{DeclineReason, DeclineRule, VarRepr, Width};
 
 pub(super) fn limit(var: VarId, why: impl Into<String>) -> DeclineReason {
     DeclineReason::LayoutLimit {
@@ -252,7 +252,9 @@ impl Field {
     pub(super) fn fits_rep(&self, rep: &Rep, u: &Universes) -> LR<bool> {
         match (self, rep) {
             (Field::Handle(_), r) if *r != Rep::Handle => {
-                Err(super::super::unsupported("interned storage for a packed register").into())
+                Err(DeclineRule::IncompatibleRegisterForm
+                    .with_detail("interned storage for a packed register")
+                    .into())
             }
             (Field::Handle(_), Rep::Handle)
             | (Field::Bool(_), Rep::Bool)

@@ -78,9 +78,9 @@ impl<'i, 's> Layout<'i, 's> {
     /// Why no search can run the layout, unless Init fails before it generates a state
     pub(super) fn no_state(&self) -> Option<DeclineReason> {
         let name = self.valueless.as_ref()?;
-        Some(DeclineReason::UnsupportedFeature {
-            why: format!("no state the search generates gives variable {name} a value"),
-        })
+        Some(DeclineReason::unsupported(format!(
+            "no state the search generates gives variable {name} a value"
+        )))
     }
 }
 
@@ -114,9 +114,9 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     let (program, hints) = facts.into_parts();
     let input = program.input();
     if input.program.vars.is_empty() {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "a check of no variables, from which TLC generates no initial state".into(),
-        });
+        return Err(DeclineReason::unsupported(
+            "a check of no variables, from which TLC generates no initial state",
+        ));
     }
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut valueless = None;
@@ -154,9 +154,9 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     }
     let view = match view.flatten() {
         Some(hint) if repr::holds_map(&hint.bounds) => {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "a VIEW of a function whose domain changes".into(),
-            });
+            return Err(DeclineReason::unsupported(
+                "a VIEW of a function whose domain changes",
+            ));
         }
         // the VIEW's value occupies one slot past the state's variables
         Some(hint) => {

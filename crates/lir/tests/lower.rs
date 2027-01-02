@@ -352,9 +352,8 @@ fn varying_domain_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
     let decline = gpu_module("varying_domain").expect_err("function with a varying domain");
     assert_eq!(
         decline,
-        DeclineReason::UnsupportedFeature {
-            why: "a GPU target: a function built a key at a time".into(),
-        }
+        warpspec_gen::pipeline::DeclineRule::GpuTargetRefusal
+            .with_detail("a GPU target: a function built a key at a time")
     );
     assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
 

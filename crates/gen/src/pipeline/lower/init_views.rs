@@ -8,15 +8,13 @@ use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::{CoreProgram, invariant_needs_runtime};
-use super::super::types::{DeclineReason, LayoutPlan};
+use super::super::types::{DeclineReason, DeclineRule, LayoutPlan};
 use super::entry::invariants_fn;
 use super::rep::Universes;
 use super::state::Field;
 use super::stop::{LR, LowerError, Stop, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role, ViewKey, ViewShape};
-use super::{
-    U32, arena, check_arena_sink, init, intern_spec, live, symmetry, unsupported, words_ty,
-};
+use super::{U32, arena, check_arena_sink, init, intern_spec, live, symmetry, words_ty};
 
 /// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
 /// schema gives it, or none without a VIEW
@@ -32,7 +30,9 @@ pub(in crate::pipeline) fn view_key<'m>(
         return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
             (Some(body), None, Some(_)) => Ok(Some(ViewKey { body, shape: None })),
-            _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
+            _ => Err(DeclineRule::IncompatibleRegisterForm
+                .with_detail("a VIEW the program and the layout do not both give")
+                .into()),
         };
     };
     let [v] = schema.vars.as_slice() else {
@@ -114,7 +114,7 @@ pub(in crate::pipeline) fn initial_views(
                         Some(trap) => format!("initial VIEW stopped: {trap}"),
                         None => "an unclassified initial VIEW failure".into(),
                     };
-                    return Err(unsupported(why).into());
+                    return Err(DeclineRule::InitViewTrap.with_detail(why).into());
                 }
             };
             let at = init.at[i];
@@ -257,7 +257,7 @@ pub(in crate::pipeline) fn initial_evidence(
             let state = p
                 .words
                 .clone()
-                .ok_or_else(|| unsupported("a pruned initial row outside the model's layout"))?;
+                .ok_or_else(|| DeclineRule::PrunedInitOutsideLayout.into_reason())?;
             meta.unkeyed_init
                 .push(UnkeyedInit::Pruned { at: p.at, state });
         }
@@ -282,11 +282,12 @@ pub(in crate::pipeline) fn initial_evidence(
                 let Some(raised) = f.fault.raised().filter(|&r| {
                     !gpu && init.generated != 0 && r != warpspec_abi::RaisedKind::Unknown
                 }) else {
-                    return Err(unsupported(format!(
-                        "an Init that stops with an error ({:?} at {}) after {} initial states",
-                        f.fault, f.label, f.after
-                    ))
-                    .into());
+                    return Err(DeclineRule::InitPartialFault
+                        .with_detail(format!(
+                            "an Init that stops with an error ({:?} at {}) after {} initial states",
+                            f.fault, f.label, f.after
+                        ))
+                        .into());
                 };
                 let candidate = matches!(f.stage, init::InitStage::Constraint { .. });
                 if u64::from(f.after) + u64::from(candidate) != init.generated {
@@ -305,11 +306,15 @@ pub(in crate::pipeline) fn initial_evidence(
                             return bug("initial constraint outside the active checks");
                         };
                         let Some(name) = predicate.name else {
-                            return Err(unsupported("a raising initial _POSSIBLE tracker").into());
+                            return Err(DeclineRule::InitPartialFault
+                                .with_detail("a raising initial _POSSIBLE tracker")
+                                .into());
                         };
                         let which = Check {
-                            index: u32::try_from(*index)
-                                .map_err(|_| unsupported("too many initial constraints"))?,
+                            index: u32::try_from(*index).map_err(|_| {
+                                DeclineRule::LoweringCapacityLimit
+                                    .with_detail("too many initial constraints")
+                            })?,
                             name: name
                                 .to_owned()
                                 .try_into()

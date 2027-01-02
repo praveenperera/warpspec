@@ -109,7 +109,10 @@ impl Fixture {
         );
         f.write(
             "crates/sema/src/startup.rs",
-            "pub enum EffectGrant { Denied, Runtime }\npub enum CompileTarget { Cpu(EffectGrant), Gpu }\n",
+            "pub enum EffectGrant { Denied, Runtime }\n\
+             pub enum CompileTarget { Cpu(EffectGrant), Gpu }\n\
+             pub enum ModelPurpose { VerdictReady, Probe }\n\
+             pub struct CompileRequest;\n",
         );
         f.write("crates/gen/src/pipeline/lower/walk/effect.rs", "");
         f.write("tests/soundness_audit/runtime_effects.rs", "");
@@ -243,7 +246,8 @@ impl Fixture {
             pub fn read(p: &str) -> String { eprintln!("reading {p}"); fs::read_to_string(p).unwrap() }
             "#,
         );
-        f.write("crates/interp/src/load.rs", "mod modules;\n");
+        f.write("crates/interp/src/load.rs", "mod modules;\nmod options;\n");
+        f.write("crates/interp/src/load/options.rs", "pub struct Options;\n");
         f.write(
             "crates/interp/src/load/modules.rs",
             "pub fn spec(p: &str) -> String { std::fs::read_to_string(p).unwrap() }\n",
@@ -302,8 +306,9 @@ impl Fixture {
         );
         f.write("src/report/draft.rs", "pub fn close_stop() {}\n");
         f.write("src/report/fallback.rs", "pub enum FallbackKind {}\n");
-        f.write("src/cache.rs", "mod lease;\n");
+        f.write("src/cache.rs", "mod lease;\nmod policy;\n");
         f.write("src/cache/lease.rs", "pub struct ArtifactLease;\n");
+        f.write("src/cache/policy.rs", "pub struct Limits;\n");
         f.write("src/tier0.rs", "pub struct Race;\n");
         f.write("crates/trace/src/lib.rs", "pub mod row;\npub mod search;\n");
         f.write("crates/trace/src/search.rs", "");
@@ -328,7 +333,17 @@ impl Fixture {
             "crates/abi/src/wire/stop.rs",
             "pub enum StopDisposition {}\npub enum StopTag {}\n",
         );
-        f.write("crates/abi/src/effect_gate.rs", "pub struct EffectGate;\n");
+        f.write(
+            "crates/abi/src/effect_gate.rs",
+            "pub struct EffectGate;\npub struct ProbeLedger;\n",
+        );
+        f.write("crates/syntax/src/lib.rs", "pub mod cfg;\n");
+        f.write("crates/syntax/src/cfg.rs", "pub struct Limits;\n");
+        f.append("crates/cuda/src/lib.rs", "pub mod search;");
+        f.write("crates/cuda/src/search.rs", "pub struct Options;\n");
+        f.append("crates/metal/src/lib.rs", "pub mod bfs;\npub mod compact;");
+        f.write("crates/metal/src/bfs.rs", "pub struct Options;\n");
+        f.write("crates/metal/src/compact.rs", "pub struct Options;\n");
         f.write(
             "crates/interp/src/startup/checks.rs",
             "pub struct ResolvedChecks;\n",
@@ -1604,7 +1619,10 @@ fn required_capabilities_fail_when_deleted_or_stripped() {
     let f = Fixture::clean();
     f.write(
         "crates/sema/src/startup.rs",
-        "pub enum EffectGrant { Denied }\npub enum CompileTarget { Cpu(EffectGrant), Gpu }\n",
+        "pub enum EffectGrant { Denied }\n\
+         pub enum CompileTarget { Cpu(EffectGrant), Gpu }\n\
+         pub enum ModelPurpose { VerdictReady, Probe }\n\
+         pub struct CompileRequest;\n",
     );
     assert_eq!(
         f.kinds(),
@@ -1936,6 +1954,10 @@ fn each_single_owner_pattern_fails_outside_its_owners_only() {
     for rule in SINGLE_OWNERS {
         let expected = only(RuleKind::SingleOwner { job: rule.job });
         for &pattern in rule.patterns {
+            let mut pattern_expected = expected.clone();
+            if matches!(pattern, Pattern::Path("env", "var" | "var_os")) {
+                pattern_expected.insert(RuleKind::UnownedEnvRead);
+            }
             let code = doing(pattern);
             let file = bystander(rule.scope);
             let f = Fixture::clean();
@@ -1943,7 +1965,7 @@ fn each_single_owner_pattern_fails_outside_its_owners_only() {
             let report = f.check(&clean_deps());
             assert_eq!(
                 report.kinds(),
-                expected,
+                pattern_expected,
                 "{} {pattern:?}: {report}",
                 rule.job
             );
@@ -2337,6 +2359,109 @@ fn each_line_keeps_its_own_reason() {
             .starts_with("`Slot` holds a staging context through Slot -> Cx:"),
         "{v}"
     );
+}
+
+#[test]
+fn unowned_env_reads_are_caught_outside_owner_modules() {
+    let f = Fixture::clean();
+    f.write(
+        "crates/gen/src/pipeline.rs",
+        r#"
+        pub struct Slot { pub label: String, pub body: crate::builder::Core }
+        pub struct Model { pub slots: Vec<Slot> }
+        pub struct VerifiedModel<P> { pub model: Model, pub purpose: P }
+        pub fn bad_var() -> Option<String> { std::env::var("WARPSPEC_ROGUE").ok() }
+        pub fn bad_var_os() -> Option<std::ffi::OsString> { std::env::var_os("WARPSPEC_ROGUE") }
+        "#,
+    );
+    let report = f.check(&clean_deps());
+    assert_eq!(report.kinds(), only(RuleKind::UnownedEnvRead), "{report}");
+    assert_eq!(report.violations().len(), 1);
+    assert_eq!(report.violations()[0].lines, vec![5, 6]);
+
+    // allowlisted single-owner env modules, comments, strings, and #[cfg(test)] stay clean
+    let f = Fixture::clean();
+    f.write(
+        "src/cache/policy.rs",
+        r#"
+        pub struct Limits;
+        pub fn from_env() -> Option<String> {
+            let _ = std::env::var_os("WARPSPEC_CACHE_MAX");
+            std::env::var("WARPSPEC_CACHE_MAX").ok()
+        }
+        "#,
+    );
+    f.write(
+        "crates/gen/src/pipeline.rs",
+        r#"
+        //! std::env::var("X") in a doc comment never matches
+        pub struct Slot { pub label: String, pub body: crate::builder::Core }
+        pub struct Model { pub slots: Vec<Slot> }
+        pub struct VerifiedModel<P> { pub model: Model, pub purpose: P }
+        pub const NOTE: &str = "std::env::var(\"X\") env::var_os(\"Y\")";
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_tests() {
+                let _ = std::env::var("X");
+                let _ = std::env::var_os("Y");
+            }
+        }
+        "#,
+    );
+    let report = f.check(&clean_deps());
+    assert!(report.is_clean(), "{report}");
+}
+
+#[test]
+fn forbidden_default_derive_on_policy_types_is_caught() {
+    for (file, type_name, source) in [
+        (
+            "crates/sema/src/startup.rs",
+            "CompileTarget",
+            "pub enum EffectGrant { Denied, Runtime }\n\
+             #[derive(Clone, Default)]\n\
+             pub enum CompileTarget { #[default] Gpu, Cpu(EffectGrant) }\n\
+             pub enum ModelPurpose { VerdictReady, Probe }\n\
+             pub struct CompileRequest;\n",
+        ),
+        (
+            "crates/abi/src/effect_gate.rs",
+            "EffectGate",
+            "#[derive(std::default::Default)]\n\
+             pub struct EffectGate;\n\
+             pub struct ProbeLedger;\n",
+        ),
+        (
+            "src/cache/policy.rs",
+            "Limits",
+            "#[derive(Debug, Default)]\n\
+             pub struct Limits;\n",
+        ),
+    ] {
+        let f = Fixture::clean();
+        f.write(file, source);
+        let report = f.check(&clean_deps());
+        assert_eq!(
+            report.kinds(),
+            only(RuleKind::ForbiddenDefaultDerive { type_name }),
+            "{file}::{type_name}: {report}"
+        );
+    }
+
+    // manual Default impls and removing derive(Default) stay clean
+    let f = Fixture::clean();
+    f.write(
+        "src/cache/policy.rs",
+        "pub struct Limits;\nimpl Default for Limits { fn default() -> Self { Self } }\n",
+    );
+    let report = f.check(&clean_deps());
+    assert!(report.is_clean(), "{report}");
+
+    // deleting a guarded policy type reports MissingSource instead of silently passing
+    let f = Fixture::clean();
+    f.write("src/cache/policy.rs", "pub struct RenamedLimits;\n");
+    let report = f.check(&clean_deps());
+    assert_eq!(report.kinds(), only(RuleKind::MissingSource), "{report}");
 }
 
 /// The checkout the compiler refactor starts from, with the legacy owners still in place

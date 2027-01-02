@@ -11,7 +11,6 @@ use super::capacity::{Rooms, Transfer};
 use super::flow::{collect_bounds, visit_program};
 use super::{
     CompoundKeys, Compounds, Kind, MAX_UNIVERSE, Rep, Universes, canonical, check_universe, index,
-    unsupported,
 };
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::visit::{Seen, Use};
@@ -21,7 +20,7 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::schema::{SetForm, Stored, StoredForm, StoredLayout};
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{DeclineReason, LayoutPlan, LowerError};
+use crate::pipeline::types::{DeclineReason, DeclineRule, LayoutPlan, LowerError};
 
 impl Universes {
     /// The scalars a represented set or function can hold: every string, model value and
@@ -302,10 +301,9 @@ impl Universes {
             .flat_map(variant_names)
         {
             if let Some(n) = tree.names().get(name) {
-                seen.push(
-                    tree.str(n)
-                        .map_err(|_| unsupported("unranked record key".into()))?,
-                );
+                seen.push(tree.str(n).map_err(|_| {
+                    DeclineRule::IncompatibleRegisterForm.with_detail("unranked record key")
+                })?);
             }
         }
         let needs_arena = (stored.vars().iter()).any(|v| sorts::has_dynamic(v.sort()))
@@ -317,10 +315,9 @@ impl Universes {
         if needs_arena {
             for key in fields {
                 if let Some(n) = tree.names().get(&key) {
-                    seen.push(
-                        tree.str(n)
-                            .map_err(|_| unsupported("unranked record key".into()))?,
-                    );
+                    seen.push(tree.str(n).map_err(|_| {
+                        DeclineRule::IncompatibleRegisterForm.with_detail("unranked record key")
+                    })?);
                 }
             }
         }
@@ -361,9 +358,13 @@ impl Universes {
             // the register conversion keeps model ranks and offsets string ranks
             let symbols: Vec<_> = u.models.iter().chain(&u.strs).cloned().collect();
             if canonical(symbols.clone(), tree)? != symbols {
-                return Err(unsupported("mixed symbols without a common order".into()).into());
+                return Err(DeclineRule::IncompatibleRegisterForm
+                    .with_detail("mixed symbols without a common order")
+                    .into());
             }
-            index(symbols.len()).map_err(|_| unsupported("too many scalar symbols".into()))?;
+            index(symbols.len()).map_err(|_| {
+                DeclineRule::LoweringCapacityLimit.with_detail("too many scalar symbols")
+            })?;
             u.symbols = symbols;
         }
         let mut domains = Vec::new();
@@ -539,8 +540,9 @@ impl Universes {
             }
             let rep = Rep::of(&sort, self)?;
             let id = UniverseId(u32::try_from(self.listed.len()).unwrap_or(u32::MAX));
-            let universe = Universe::new(id, sort, rep, values, self)
-                .map_err(|e| unsupported(format!("a listed universe: {e}")))?;
+            let universe = Universe::new(id, sort, rep, values, self).map_err(|e| {
+                DeclineRule::LoweringCapacityLimit.with_detail(format!("a listed universe: {e}"))
+            })?;
             self.listed.extend(universe);
         }
         Ok(())
@@ -694,9 +696,9 @@ pub(super) fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &
 pub(super) fn variant_domain(
     ranks: impl Iterator<Item = Option<u32>>,
 ) -> Result<(usize, Vec<u32>), DeclineReason> {
-    let mut ranks = ranks
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| unsupported("missing variant field rank".into()))?;
+    let mut ranks = ranks.collect::<Option<Vec<_>>>().ok_or_else(|| {
+        DeclineRule::IncompatibleRegisterForm.with_detail("missing variant field rank")
+    })?;
     ranks.sort_unstable();
     Ok((ranks.len(), ranks))
 }

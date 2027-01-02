@@ -269,9 +269,9 @@ impl Spec<'_> {
     /// TLC's error `cause` raised here, as the halt that ends the path
     pub(super) fn raise(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> Halt {
         match self.raising {
-            Raising::Entry => Halt::from(DeclineReason::UnsupportedFeature {
-                why: format!("a function entry that fails, which TLC may never build: {label}"),
-            }),
+            Raising::Entry => Halt::from(DeclineReason::unsupported(format!(
+                "a function entry that fails, which TLC may never build: {label}"
+            ))),
             Raising::Unordered => Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
                 expr,

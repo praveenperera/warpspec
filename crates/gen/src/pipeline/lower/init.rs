@@ -24,7 +24,7 @@ use super::rep::Universes;
 use super::state::Field;
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::core_ir::{InitAction, InitDecision, InitEvent, VerifiedProgram};
-use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
+use crate::pipeline::types::{DeclineReason, DeclineRule, FaultSite, FaultSiteId};
 
 /// Init's states, packed, with how many TLC generates and how the walk ended
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,9 +234,8 @@ impl Packer<'_> {
     /// The state `vals` packed, or why the layout does not hold it
     fn pack(&self, vals: &[CanonValue]) -> Result<Result<Vec<u64>, String>, DeclineReason> {
         if vals.len() != self.fields.len() {
-            return Err(super::unsupported(
-                "an initial state of another number of variables than the layout's",
-            ));
+            return Err(DeclineRule::IncompatibleRegisterForm
+                .with_detail("an initial state of another number of variables than the layout's"));
         }
         let mut words = vec![0u64; self.out.state_words];
         for (f, v) in self.fields.iter().zip(vals) {

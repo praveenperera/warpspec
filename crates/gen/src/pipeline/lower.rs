@@ -71,16 +71,12 @@ use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
 use super::core_ir::{VerifiedCore, prunes};
 use super::types::{
-    Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
-    ModelPurpose, VarRepr,
+    Budget, CompiledArtifact, CompiledPackage, DeclineReason, DeclineRule, GenerationLimit,
+    LayoutPlan, ModelPurpose, VarRepr,
 };
 
 pub use self::stop::LowerError;
 pub(super) use self::weight::Weight;
-
-fn unsupported(why: impl Into<String>) -> DeclineReason {
-    DeclineReason::UnsupportedFeature { why: why.into() }
-}
 
 fn words_ty(n: u64) -> Ty {
     Ty::Array(Box::new(Ty::Int(Int::U64)), n)
@@ -132,7 +128,7 @@ pub(super) fn lower_under(
             CompiledArtifact::Verdict(m) => emit_rust(m),
             CompiledArtifact::Probe(m) => emit_rust(m),
         }
-        .map_err(|why| unsupported(why.to_string()))?;
+        .map_err(|why| DeclineRule::LoweringCapacityLimit.with_detail(why.to_string()))?;
         stop::budget(
             Budget::CodeBytes,
             source.len(),
@@ -218,7 +214,9 @@ fn prepare_layout(
         .into());
     }
     if layout.schema.vars.is_empty() {
-        return Err(unsupported("a state of no variables").into());
+        return Err(DeclineRule::IncompatibleRegisterForm
+            .with_detail("a state of no variables")
+            .into());
     }
     if layout.schema.vars.len() != program.vars {
         return Err(LowerError::Internal(format!(
@@ -447,7 +445,7 @@ fn intern_spec(
     use warpspec_value::canon::{Node, Read, Reader};
     let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
         Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
-        _ => Err(unsupported("SYMMETRY over typed or non-model values")),
+        _ => Err(DeclineRule::SymmetryTypedModelIntern.into_reason()),
     };
     for permutation in &input.permutations {
         spec.perms.push(
@@ -478,12 +476,12 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
             }
             .into())
         }
-        warpspec_intern::Unanswered::Declined(d) => {
-            Err(unsupported(format!("{what} hit an arena decline: {d}")).into())
-        }
-        warpspec_intern::Unanswered::Stopped(s) => {
-            Err(unsupported(format!("{what} hit an arena limit: {s}")).into())
-        }
+        warpspec_intern::Unanswered::Declined(d) => Err(DeclineRule::LoweringCapacityLimit
+            .with_detail(format!("{what} hit an arena decline: {d}"))
+            .into()),
+        warpspec_intern::Unanswered::Stopped(s) => Err(DeclineRule::LoweringCapacityLimit
+            .with_detail(format!("{what} hit an arena limit: {s}"))
+            .into()),
     }
 }
 

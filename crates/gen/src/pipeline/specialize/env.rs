@@ -188,9 +188,9 @@ impl<'a> LazyArgument<'a> {
 
     pub(super) fn uncertain<T>() -> super::R<T> {
         Err(super::Halt::Decline(Decline::check(
-            super::DeclineReason::UnsupportedFeature {
-                why: "an action argument evaluated as a value on only some paths".into(),
-            },
+            super::DeclineReason::unsupported(
+                "an action argument evaluated as a value on only some paths",
+            ),
         )))
     }
 }

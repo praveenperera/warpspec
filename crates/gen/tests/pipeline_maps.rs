@@ -7,7 +7,7 @@ use warpspec_cranelift::{CompiledModel, StateBuf, bfs};
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     lower::LowerError,
-    types::{DeclineReason, VarRepr},
+    types::{DeclineReason, DeclineRule, VarRepr},
 };
 use warpspec_trace::{Val, layout::DecodeError};
 
@@ -201,9 +201,7 @@ Inv == {inv}"
     let built = sets(r"DOMAIN [i \in x |-> 1] = x");
     assert_eq!(
         declined(&built, "INVARIANT Inv\n", GPU),
-        DeclineReason::UnsupportedFeature {
-            why: "a GPU target: a function built a key at a time".into()
-        }
+        DeclineRule::GpuTargetRefusal.with_detail("a GPU target: a function built a key at a time")
     );
     compile(&built, "INVARIANT Inv\n", CPU).unwrap();
     let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
@@ -221,7 +219,10 @@ Next == f' = [f EXCEPT ![{key}] = 1 - @]"
     compile(&pairs, "", CPU).unwrap();
     assert!(matches!(
         declined(&pairs, "", GPU),
-        DeclineReason::UnsupportedFeature { why } if why.starts_with("a function on values of sort")
+        DeclineReason::UnsupportedFeature {
+            rule: Some(DeclineRule::UnsupportedFunctionDomainSort),
+            why,
+        } if why.starts_with("a function on values of sort")
     ));
 }
 
@@ -240,9 +241,7 @@ V == {v}"
     for held in ["f", "<<x, f>>", "[at |-> f]"] {
         assert_eq!(
             declined(&view(held), "VIEW V\n", CPU),
-            DeclineReason::UnsupportedFeature {
-                why: "a VIEW of a function whose domain changes".into()
-            },
+            DeclineReason::unsupported("a VIEW of a function whose domain changes"),
             "{held}"
         );
     }

@@ -24,6 +24,7 @@ use warpspec_value::error::ResourceStop;
 pub use warpspec_abi::TrapReason;
 
 use super::core_ir::{CoreVal, FaultSiteId};
+use super::decline::DeclineRule;
 use super::options::{GenerationLimit, LimitSource};
 
 /// A proved storage need beyond the room the caller permitted
@@ -141,7 +142,10 @@ pub enum DeclineReason {
         limit: u64,
     },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
-    UnsupportedFeature { why: String },
+    UnsupportedFeature {
+        rule: Option<DeclineRule>,
+        why: String,
+    },
     /// A GPU's liveness pass cannot make the temporal checks of a module the CPU searches run
     DeviceLiveness(ChecksRefusal),
     /// A temporal PROPERTY under both a VIEW and a SYMMETRY, which no compiled search checks,
@@ -151,6 +155,37 @@ pub enum DeclineReason {
 }
 
 impl DeclineReason {
+    /// Construct an unregistered [`DeclineReason::UnsupportedFeature`]
+    pub fn unsupported(why: impl Into<String>) -> Self {
+        Self::UnsupportedFeature {
+            rule: None,
+            why: why.into(),
+        }
+    }
+
+    /// The typed [`DeclineRule`] for this decline, when emitted from a registered rule
+    pub fn decline_rule(&self) -> Option<DeclineRule> {
+        match self {
+            Self::UnsupportedFeature { rule, .. } => *rule,
+            Self::Expansion(_)
+            | Self::Budget { .. }
+            | Self::InitialEvaluation
+            | Self::IntegerWidth
+            | Self::StateArithmetic
+            | Self::Encoding { .. }
+            | Self::IdentitySensitive { .. }
+            | Self::StartupAdmission { .. }
+            | Self::UnsupportedEffect { .. }
+            | Self::UnboundedRecursion { .. }
+            | Self::InternedHandle { .. }
+            | Self::LayoutLimit { .. }
+            | Self::ResourceLimit { .. }
+            | Self::UnboundedSet { .. }
+            | Self::DeviceLiveness(_)
+            | Self::UncompiledTemporal { .. } => None,
+        }
+    }
+
     /// The source expression the decline is about, where it names one
     pub fn expr(&self) -> Option<ExprId> {
         match self {
@@ -233,7 +268,7 @@ impl fmt::Display for DeclineReason {
                     "set size: no bound proves a set build stays within TLC's limit of {limit}"
                 )
             }
-            Self::UnsupportedFeature { why } => write!(f, "unsupported feature: {why}"),
+            Self::UnsupportedFeature { why, .. } => write!(f, "unsupported feature: {why}"),
             Self::DeviceLiveness(refusal) => write!(f, "{refusal}"),
             Self::UncompiledTemporal { name } => write!(
                 f,
@@ -360,7 +395,7 @@ impl Decline {
                 why,
             },
             TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
-                DeclineReason::UnsupportedFeature { why }
+                DeclineReason::unsupported(why)
             }
         };
         Self::path_at(trap, expr, reason)
@@ -391,7 +426,7 @@ impl Decline {
             return Err(self);
         };
         let label = match self.reason {
-            DeclineReason::UnsupportedFeature { why }
+            DeclineReason::UnsupportedFeature { why, .. }
             | DeclineReason::LayoutLimit { why, .. }
             | DeclineReason::IdentitySensitive { why, .. } => why,
             reason @ (DeclineReason::Expansion(_)
@@ -578,9 +613,7 @@ mod tests {
 
     #[test]
     fn widening_to_the_check_keeps_the_first_cause() {
-        let cause = DeclineReason::UnsupportedFeature {
-            why: "first".into(),
-        };
+        let cause = DeclineReason::unsupported("first");
         let decline = Decline::path(TrapReason::UnsupportedBuiltin, cause.clone());
         let whole = decline.for_whole_check();
         assert!(!whole.needs_order());

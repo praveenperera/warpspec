@@ -48,9 +48,7 @@ fn unplanned(b: BuiltinId, id: Option<ExprId>) -> Halt {
     Halt::Decline(Decline::path_at(
         TrapReason::UnsupportedBuiltin,
         id,
-        DeclineReason::UnsupportedFeature {
-            why: unplanned_builtin(b),
-        },
+        DeclineReason::unsupported(unplanned_builtin(b)),
     ))
 }
 
@@ -696,7 +694,7 @@ fn unsupported_builtin<T>(why: &str, id: Option<ExprId>) -> R<T> {
     Err(Halt::Decline(Decline::path_at(
         TrapReason::UnsupportedBuiltin,
         id,
-        DeclineReason::UnsupportedFeature { why: why.into() },
+        DeclineReason::unsupported(why),
     )))
 }
 

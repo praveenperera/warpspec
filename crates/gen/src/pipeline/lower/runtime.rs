@@ -9,9 +9,9 @@ use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 use super::super::core_ir::{
     CoreProgram, Effect, InitAction, Stmt, each_search_stmt, needs_runtime,
 };
-use super::super::types::DeclineReason;
+use super::super::types::{DeclineReason, DeclineRule};
+use super::init;
 use super::walk::write_text;
-use super::{init, unsupported};
 
 /// What the program does with the checker's runtime: Init's effects `rt_start` does again,
 /// each at its place in Init's order, and how the search must run
@@ -114,7 +114,9 @@ pub(in crate::pipeline) fn runtime_plan(
                 if cut == last {
                     Ok(warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS)
                 } else {
-                    u32::try_from(cut).map_err(|_| unsupported("too many effects in Next"))
+                    u32::try_from(cut).map_err(|_| {
+                        DeclineRule::LoweringCapacityLimit.with_detail("too many effects in Next")
+                    })
                 }
             })
             .collect::<Result<_, _>>()?

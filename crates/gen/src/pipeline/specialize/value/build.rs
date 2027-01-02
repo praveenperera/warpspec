@@ -350,7 +350,10 @@ impl<'a> Spec<'a> {
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
+            return Err(super::Halt::from(
+                crate::pipeline::types::DeclineRule::GpuTargetRefusal
+                    .with_detail("a GPU target: a function built a key at a time"),
+            ));
         }
         let id = Some(at);
         let shape = self.shape(&domain);
@@ -430,7 +433,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let entry = sorts::function(dom.clone(), sorts::of(&v));
         if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
+            return Err(super::Halt::from(
+                crate::pipeline::types::DeclineRule::GpuTargetRefusal
+                    .with_detail("a GPU target: a function built a key at a time"),
+            ));
         }
         let sort = sorts::join(&sorts::of(&f), &entry);
         let (f, v) = if !sorts::has_dynamic(&sort) {

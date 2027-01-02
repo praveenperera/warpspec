@@ -84,6 +84,13 @@ pub enum RuleKind {
         /// The capability or suite name
         name: &'static str,
     },
+    /// Production code reads `std::env::var` or `std::env::var_os` outside [`ENV_VAR_OWNERS`]
+    UnownedEnvRead,
+    /// A soundness, dispatch, or admission policy type derives `Default` silently
+    ForbiddenDefaultDerive {
+        /// The struct or enum name
+        type_name: &'static str,
+    },
     /// A source root or module file a rule reads is missing or unreadable
     MissingSource,
     /// A source file a rule reads does not parse as Rust

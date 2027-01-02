@@ -55,6 +55,7 @@ mod decisions;
 mod deps;
 mod generator;
 mod owners;
+mod policy;
 mod reachable;
 mod report;
 mod rules;
@@ -73,6 +74,7 @@ use color_eyre::eyre::Result;
 use deps::{WorkspaceDeps, check_edges, check_layers};
 use generator::check_gen;
 use owners::{check_retired, check_single_owners};
+use policy::{check_env_owners, check_forbidden_defaults};
 use reachable::check_reachable;
 use report::{ArchReport, Found};
 
@@ -93,6 +95,8 @@ fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchRep
     check_reachable(root, &mut found);
     check_test_binaries(root, &mut found);
     check_capabilities(root, &mut found);
+    check_env_owners(root, &mut found);
+    check_forbidden_defaults(root, &mut found);
     found.into_report()
 }
 

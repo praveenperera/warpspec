@@ -1099,3 +1099,210 @@ pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
         decisions: STOP_DECISIONS,
     },
 ];
+
+/// A production module allowed to read process environment variables directly
+#[derive(Clone, Copy, Debug)]
+pub struct EnvVarOwner {
+    /// Relative path to the owning production source file
+    pub file: &'static str,
+    /// Why this module is the single owner for its environment variables
+    pub why: &'static str,
+}
+
+/// Production modules allowed to call `std::env::var` or `std::env::var_os` directly
+pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
+    EnvVarOwner {
+        file: "crates/cuda/src/driver/api.rs",
+        why: "owns WARPSPEC_LIBCUDA for CUDA driver library lookup",
+    },
+    EnvVarOwner {
+        file: "crates/cuda/src/nvrtc.rs",
+        why: "owns WARPSPEC_NVRTC and CUDA/Python NVRTC discovery environment variables",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/checkpoint.rs",
+        why: "owns WARPSPEC_PAUSE_AT_DEPTH for checkpoint pause-depth injection",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/lib.rs",
+        why: "owns EXIT_REQUEST_ENV and EXIT_MODEL_ENV for standalone runner handoff",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/liveness.rs",
+        why: "owns WARPSPEC_LIVE_SPILL_RAM and platform cache/temp paths for liveness spill",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/progress.rs",
+        why: "owns the host progress-reporting toggle environment variable",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/simulate.rs",
+        why: "owns the simulation generator mode environment toggle",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/storage.rs",
+        why: "owns WARPSPEC_LIVE_SPILL_RAM for storage admission budgeting",
+    },
+    EnvVarOwner {
+        file: "crates/interp/src/host.rs",
+        why: "owns live host adapter PATH and TLA+ IOEnv lookups",
+    },
+    EnvVarOwner {
+        file: "src/cache.rs",
+        why: "owns cache directory resolution including XDG_CACHE_HOME",
+    },
+    EnvVarOwner {
+        file: "src/cache/policy.rs",
+        why: "owns cache eviction limit environment parsing",
+    },
+    EnvVarOwner {
+        file: "src/commands/cache.rs",
+        why: "owns WARPSPEC_CACHE_MAX parsing for the cache CLI subcommand",
+    },
+    EnvVarOwner {
+        file: "src/conform.rs",
+        why: "owns conformance-harness TLC environment forwarding",
+    },
+    EnvVarOwner {
+        file: "src/device/eligibility.rs",
+        why: "owns WARPSPEC_NO_GPU for GPU eligibility gating",
+    },
+    EnvVarOwner {
+        file: "src/dispatch/gpu_report.rs",
+        why: "owns WARPSPEC_ARCH for GPU architecture reporting",
+    },
+    EnvVarOwner {
+        file: "src/download.rs",
+        why: "owns CI environment detection for non-interactive downloads",
+    },
+    EnvVarOwner {
+        file: "src/java.rs",
+        why: "owns Java runtime discovery environment variables",
+    },
+    EnvVarOwner {
+        file: "src/progress.rs",
+        why: "owns the CLI progress interval override environment variable",
+    },
+    EnvVarOwner {
+        file: "src/report/render/tlc.rs",
+        why: "owns TLC_STOP_TAG_ENV for TLC-format stop tag rendering",
+    },
+    EnvVarOwner {
+        file: "src/request.rs",
+        why: "owns CLI request and temporary-flag environment variable parsing",
+    },
+    EnvVarOwner {
+        file: "src/runner/rustc.rs",
+        why: "owns CARGO lookup when launching the standalone rustc runner",
+    },
+    EnvVarOwner {
+        file: "src/sany.rs",
+        why: "owns TLA_PATH lookup for SANY module resolution",
+    },
+    EnvVarOwner {
+        file: "src/tier0.rs",
+        why: "owns tier-0 compilation deadline and backend plan environment overrides",
+    },
+    EnvVarOwner {
+        file: "src/tlc.rs",
+        why: "owns TLC subprocess environment forwarding",
+    },
+    EnvVarOwner {
+        file: "src/upgrade/owner.rs",
+        why: "owns PATH, PATHEXT, CARGO_HOME, CARGO_INSTALL_ROOT, NIX_STORE_DIR, and HOME/USERPROFILE for install ownership checks",
+    },
+    EnvVarOwner {
+        file: "src/upgrade/release.rs",
+        why: "owns release API/download overrides and SystemRoot for self-upgrade",
+    },
+];
+
+/// A soundness, dispatch, or admission policy type that must not silently `#[derive(Default)]`
+#[derive(Clone, Copy, Debug)]
+pub struct ForbiddenDefault {
+    /// Relative path to the file defining the type
+    pub file: &'static str,
+    /// Struct or enum name
+    pub type_name: &'static str,
+    /// Why a derived default would weaken soundness, dispatch, or admission contracts
+    pub why: &'static str,
+}
+
+/// Policy types whose callers must choose values explicitly rather than rely on `#[derive(Default)]`
+pub const FORBIDDEN_DEFAULT_DERIVES: &[ForbiddenDefault] = &[
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "CompileTarget",
+        why: "callers must choose CPU vs GPU execution explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "EffectGrant",
+        why: "callers must choose whether runtime effects are denied or granted explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "ModelPurpose",
+        why: "verdict-ready models and speculative probes must never be confused by a default",
+    },
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "CompileRequest",
+        why: "a compilation request must state both purpose and target explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/abi/src/effect_gate.rs",
+        type_name: "EffectGate",
+        why: "effect authority must be minted explicitly per check",
+    },
+    ForbiddenDefault {
+        file: "crates/abi/src/effect_gate.rs",
+        type_name: "ProbeLedger",
+        why: "speculative effect ledgers must be opened explicitly",
+    },
+    ForbiddenDefault {
+        file: "src/dispatch/policy.rs",
+        type_name: "Policy",
+        why: "fallback and engine-selection policy must be chosen explicitly",
+    },
+    ForbiddenDefault {
+        file: "src/report/fallback.rs",
+        type_name: "FallbackKind",
+        why: "every fallback must record a concrete cause rather than a default variant",
+    },
+    ForbiddenDefault {
+        file: "crates/host/src/storage.rs",
+        type_name: "ResolvedStorage",
+        why: "storage admission budgets must be resolved explicitly from host limits",
+    },
+    ForbiddenDefault {
+        file: "crates/interp/src/load/options.rs",
+        type_name: "Options",
+        why: "interpreter load options own explicit semantic defaults rather than a silent derive",
+    },
+    ForbiddenDefault {
+        file: "crates/syntax/src/cfg.rs",
+        type_name: "Limits",
+        why: "config parsing bounds must be constructed explicitly to match TLC",
+    },
+    ForbiddenDefault {
+        file: "src/cache/policy.rs",
+        type_name: "Limits",
+        why: "cache eviction limits must be configured explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/cuda/src/search.rs",
+        type_name: "Options",
+        why: "CUDA search options must specify device and table sizing explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/metal/src/bfs.rs",
+        type_name: "Options",
+        why: "Metal BFS options must specify visited-table sizing explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/metal/src/compact.rs",
+        type_name: "Options",
+        why: "Metal compact search options must specify bucket sizing explicitly",
+    },
+];

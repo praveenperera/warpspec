@@ -35,6 +35,7 @@ mod admission;
 pub mod analysis;
 pub mod control;
 pub mod core_ir;
+pub mod decline;
 mod input_key;
 pub mod lower;
 mod options;
@@ -50,9 +51,9 @@ pub mod types;
 pub use survey::{GpuRefusal, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
-    CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant, FaultSite,
-    FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause, Sort,
-    StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
+    CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, DeclineRule,
+    EffectGrant, FaultSite, FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform,
+    SiteCause, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
 };
 
 use std::rc::Rc;
@@ -119,9 +120,9 @@ fn package(
         |(_, weight), (_, least)| weight.under(*least),
     )?;
     if weight.heavy() {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "a function too large to compile in the memory a check may take".into(),
-        }
+        return Err(DeclineReason::unsupported(
+            "a function too large to compile in the memory a check may take",
+        )
         .into());
     }
     Ok(package)

@@ -14,6 +14,7 @@ use super::mix;
 use super::rep::{Rep, index};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, u64v};
+use crate::pipeline::types::DeclineRule;
 
 const BOOL: u64 = 0x9e37_79b9_7f4a_7c15;
 const INT: u64 = 0x6a09_e667_f3bc_c908;
@@ -279,7 +280,9 @@ impl super::walk::ViewShape<'_> {
         let found = b.let_val("known", V::bool(false))?;
         for value in values {
             let Some(key) = self.rep.konst(value, u)? else {
-                return Err(super::unsupported("an unrepresentable interned VIEW value").into());
+                return Err(DeclineRule::IncompatibleRegisterForm
+                    .with_detail("an unrepresentable interned VIEW value")
+                    .into());
             };
             let same = super::compare::eq(b, &self.rep, x, &key, u)?;
             carry(|held| {
