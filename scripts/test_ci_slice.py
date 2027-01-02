@@ -153,7 +153,7 @@ class Repository(unittest.TestCase):
 
     def commit(self):
         self.git("add", ".")
-        self.git("-c", "user.name=Praveen Perera", "-c", "user.email=praveen@avencera.com",
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                  "commit", "--no-gpg-sign", "-qm", "Add files")
 
     def git(self, *args):

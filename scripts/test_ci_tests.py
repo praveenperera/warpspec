@@ -151,7 +151,7 @@ class FastLocal(unittest.TestCase):
             for name in ("staged", "unstaged", "changed"):
                 (ci.ROOT / name).write_text("before")
             ci.git("add", ".")
-            commit = ("-c", "user.name=Praveen Perera", "-c", "user.email=praveen@avencera.com",
+            commit = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                       "commit", "--no-gpg-sign", "-qm")
             ci.git(*commit, "Add inputs")
             base = ci.head_commit()
