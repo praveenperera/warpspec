@@ -2788,3 +2788,73 @@ Next == x = 0 /\ x' = 1 /\ (\A b \in ({a \in x : TRUE} \ {1}) : TRUE) /\ y' = y"
         want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// A value of any kind is asked whether it is a sequence of a set. TLC reports one that is
+    /// no sequence, and answers for a model value
+    a_member_of_seq_of_any_kind, agrees;
+    string => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = "ab")
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \in Seq({1, 2, 5})"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"\"ab\""}"#]),
+    },
+    integer => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = 4)
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \in Seq({1, 2, 5})"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"4"}"#]),
+    },
+    set => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = {1})
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \in Seq({1, 2, 5})"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    model_value => Case {
+        body: r#"CONSTANT mv
+VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = mv)
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (y \in Seq({1, 2, 5}) \/ x = 1)"#,
+        cfg: "CONSTANT mv = mv",
+        want: Want::Passes((4, 4, 3)),
+    },
+    function => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = [i \in {2} |-> 1])
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \in Seq({1, 2, 5})"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"(2 :> 1)"}"#]),
+    },
+    run => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = [i \in 1..3 |-> i] \/ y = [a |-> 1])
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (y \in Seq({1, 2, 5}) \/ x > 0 \/ y = y)"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (5, 5, 2), &[r#"{"x":"0","y":"[a |-> 1]"}"#]),
+    },
+    record => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = <<>> \/ y = [a |-> 1])
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \notin Seq({1, 5})"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (4, 4, 2), &[r#"{"x":"0","y":"[a |-> 1]"}"#]),
+    },
+    naturals => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = TRUE)
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (y \in Seq(Nat) /\ x < 5)"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"TRUE"}"#]),
+    },
+    nested => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = <<1, 2>> \/ y = [a |-> 1])
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \in Seq(Seq(Nat))"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"<<1, 2>>"}"#]),
+    },
+}

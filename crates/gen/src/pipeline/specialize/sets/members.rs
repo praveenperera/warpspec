@@ -492,11 +492,15 @@ impl<'a> Spec<'a> {
                     return Ok(ok);
                 }
                 if varies(&x) && sorts::of(&x) == Sort::Dynamic {
-                    if matches!(**base, SetVal::Nat) && !self.types.typed() {
-                        return self.on_arena_or_trap(ArenaOp::InNatSeq, [x], id);
+                    // TLC answers for a model value, and what it holds tells only of an untyped
+                    // one. A set that tests its members wraps the error of a module only where TLC
+                    // computed the set in this step, which the sort does not tell
+                    let untyped = !self.types.typed() && self.models.is_some();
+                    if !untyped || self.raising == Raising::Sourced {
+                        return self
+                            .raising(self.raising.entry(), |s| s.whole_seq(x, base, st, id));
                     }
-                    // a model value or string is no sequence, which TLC answers in ways of its own
-                    return self.raising(self.raising.entry(), |s| s.whole_seq(x, base, st, id));
+                    return self.unless_model(&x.clone(), id, |s| s.whole_seq(x, base, st, id));
                 }
                 let sort = sorts::of(&x);
                 if sort == Sort::Model {
@@ -847,7 +851,11 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let (lo, hi) = (self.int(1)?, self.length(&x, id)?);
+        let hi = self.sequence_len(&x, Reads::Tuple, "Seq membership", id)?;
+        if matches!(base, SetVal::Nat) && !self.types.typed() {
+            return self.on_arena_or_trap(ArenaOp::InNatSeq, [x], id);
+        }
+        let lo = self.int(1)?;
         self.every(Domain::Interval { lo, hi }, |s, i| {
             let v = s.apply(x.clone(), i, id)?;
             s.member(v, base, FuncKind::Unknown, st, id)
