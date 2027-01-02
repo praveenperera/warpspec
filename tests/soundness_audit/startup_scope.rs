@@ -1755,19 +1755,16 @@ fn draws_registers_and_paths_match_tlc() {
 
     let drawstate_body = format!("{hops}\nInit == x = C\nNext == x' = C\nInv == x = Q");
     let dir = tempfile::tempdir().expect("temp dir");
-    write_spec(
+    let (spec, conf) = write_spec(
         dir.path(),
         "Main",
         &format!("---- MODULE Main ----\n{drawstate_body}\n====\n"),
         &format!("CONSTANT C <- R\n{behavior}"),
     );
     for backend in ["interp", AUTO_COLD, "jit"] {
-        let (code, text) = tlc(dir.path(), backend, &["-seed", "1", "Main"]);
-        assert_eq!(code, Some(0), "drawstate on {backend}: {text}");
-        assert!(
-            text.contains("2 states generated, 1 distinct states found"),
-            "drawstate on {backend}: {text}"
-        );
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "drawstate on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "drawstate on {backend}: {v}");
     }
 
     for backend in ["interp", AUTO_COLD, "jit"] {
