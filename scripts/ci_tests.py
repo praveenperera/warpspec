@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
+from ci_slice import Edit, Slice, Suite, Tests, read_edit, slice_of
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -1413,49 +1414,100 @@ def snapshot(base: str) -> tuple[set[str], str]:
     return committed | dirty, digest.hexdigest()
 
 
-@dataclass(frozen=True)
-class CargoTarget:
-    root: Path
-    flags: tuple[str, ...]
-
-    @property
-    def suite(self) -> str | None:
-        return self.flags[1] if self.flags[0] == "--test" else None
-
-
-def cargo_target(path: Path) -> CargoTarget | None:
-    parts = path.parts
-    if not parts or path.suffix == ".md":
-        return None
-    if parts[0] == "crates" and len(parts) >= 3:
-        root = Path(*parts[:2])
-    elif parts[0] == "xtask":
-        root = Path("xtask/fetch-corpus" if parts[1:2] == ("fetch-corpus",) else "xtask")
-    elif parts[0] in {"src", "tests", "build.rs", "Cargo.toml", "Cargo.lock"}:
-        root = Path(".")
+def target_args(target: Target) -> tuple[str, ...]:
+    """What cargo builds for one test target"""
+    package = workspace_at(ROOT).packages[target.package]
+    if target.suite:
+        which = ("--test", target.suite)
     else:
+        which = ("--lib",) if package.library else ("--bins",)
+    args = ("--locked", "--manifest-path", f"{package.root}Cargo.toml", "-p", package.name, *which)
+    if package.name == HOST:
+        args += ("--features", "dynamic,lean" if target.suite == "model_abi" else "lean")
+    return args
+
+
+def target_owner(target: Target) -> str:
+    package = workspace_at(ROOT).packages[target.package]
+    if target.suite:
+        return f"{package.root}tests/{target.suite}"
+    return package.root.rstrip("/") or "src/"
+
+
+def needs_gpu(target: Target) -> bool:
+    return target.package in {"warpspec-metal", "warpspec-cuda"} or target.suite in GPU_ONLY_SUITES
+
+
+def edited_target(path: str) -> Target | None:
+    """The test target that holds the source `path` itself"""
+    workspace = workspace_at(ROOT)
+    package = workspace.owner(path)
+    if package is None or path.endswith(".md"):
         return None
-    relative = path.relative_to(root).parts
-    if relative[:1] == ("tests",) and len(relative) >= 2:
-        suite = Path(relative[1]).stem
-        if (ROOT / root / "tests" / f"{suite}.rs").is_file():
-            return CargoTarget(root, ("--test", suite))
-    binary = relative[:2] in {("src", "main.rs"), ("src", "bin")}
-    if binary or not (ROOT / root / "src/lib.rs").is_file():
-        return CargoTarget(root, ("--bins",))
-    return CargoTarget(root, ("--lib",))
+    if path.startswith(package.root + "tests/"):
+        return next(iter(workspace.suites(package, path)), None)
+    return Target(package.name, None)
 
 
-def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> Iterator[Check]:
-    import tomllib
+def slice_checks(paths: set[str], edits: Mapping[str, Edit] | None) -> Iterator[Check]:
+    """The tests `paths` reach by name, then the whole targets that were edited"""
+    prof = tuple(profile_args())
+    edited = {target for path in paths if (target := edited_target(path))}
+    found = slice_of(workspace_at(ROOT), edits) if edits else None
+    parts: tuple[Tests | Suite, ...]
+    match found:
+        case Slice():
+            parts = found.parts
+        case Everything(reason=reason):
+            print(f"slice: everything, because {reason}. Here only the edited targets run",
+                  file=sys.stderr)
+            parts = ()
+        case None:
+            parts = ()
+    held = {part.target for part in parts}
+    parts += tuple(Suite(target, "edited") for target in sorted(edited - held, key=target_owner))
+    left = []
+    for part in sorted(parts, key=lambda p: (isinstance(p, Suite), target_owner(p.target)
+                                             if p.target.package != ACTION else "")):
+        target = part.target
+        if target.package == ACTION or needs_gpu(target):
+            continue
+        owner = target_owner(target)
+        match part:
+            case Tests(names=names, reason=reason):
+                yield Check("slice", f"{owner} ({reason})", (
+                    "cargo", "test", *prof, *target_args(target), "--", "--exact", *names))
+            case Suite(reason=reason) if target not in edited:
+                left.append((target.package, reason, target.suite or "unit tests"))
+            case Suite() if target == Target(CLI, "soundness_audit"):
+                modules = {Path(p).parts[2].removesuffix(".rs") for p in paths
+                           if p.startswith("tests/soundness_audit/")}
+                shared = modules & {"support", "fixtures"}
+                if modules := modules - shared:
+                    yield Check("audit", owner, ("python3", "scripts/ci_tests.py", "audit-modules",
+                                                 *sorted(modules)))
+                if shared or not modules:
+                    yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
+            case Suite(reason=reason):
+                yield Check("test", f"{owner} (whole: {reason})",
+                            ("cargo", "test", *prof, *target_args(target)))
+    for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
+        names = [name for _, _, name in held]
+        print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)
 
+
+def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
+           edits: Mapping[str, Edit] | None = None) -> Iterator[Check]:
     if any(p.startswith("scripts/") for p in paths):
         yield Check("scripts", "scripts/", ("python3", "-m", "unittest", "discover", "-s", "scripts"))
     workflows = sorted(p for p in paths if p.startswith(".github/workflows/")
                        and p.endswith((".yml", ".yaml")) and (ROOT / p).is_file())
     if workflows:
         yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
+    yield from slice_checks(paths, edits)
     prof = tuple(profile_args())
+    if paths and (claim := combined_claim(workspace_at(ROOT), paths)):
+        yield from ratchet_checks(claim)
     xtask_cmd = (
         ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--")
         if prof
@@ -1466,56 +1518,10 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
                                                  "--include-untracked"))
     if base and any(p.endswith((".rs", "Cargo.toml")) or p.startswith(KEPT_TESTS_DATA) for p in paths):
         yield Check("kept-tests", "xtask/", (*xtask_cmd, "verify", "kept-tests", "check", "--base", base))
-    targets: dict[CargoTarget, list[Path]] = {}
-    for name in sorted(paths):
-        path = Path(name)
-        if target := cargo_target(path):
-            targets.setdefault(target, []).append(path)
-    for target, files in targets.items():
-        manifest = target.root / "Cargo.toml"
-        if not (ROOT / manifest).is_file():
-            continue
-        try:
-            package = tomllib.loads((ROOT / manifest).read_text())["package"]["name"]
-        except (ValueError, KeyError, TypeError):
-            yield Check("manifest", str(manifest), ("cargo", "metadata", "--locked", "--no-deps",
-                                                    "--format-version", "1", "--manifest-path", str(manifest)))
-            continue
-        args = ("--locked", "--manifest-path", str(manifest), "-p", package, *target.flags)
-        if package == "warpspec-host":
-            features = "dynamic,lean" if target.suite == "model_abi" else "lean"
-            args += ("--features", features)
-        owner = str(target.root) if target.root != Path(".") else "src/"
-        if target.suite:
-            owner = str(target.root / "tests" / target.suite)
-        if not quick:
-            yield Check("clippy", owner, ("cargo", "clippy", *args, "--", "-D", "warnings"))
-        if package == "warpspec" and target.suite == "soundness_audit":
-            modules = {Path(p.parts[2]).stem for p in files if len(p.parts) >= 3}
-            modules -= {"support", "fixtures"}
-            if modules:
-                yield Check("audit", owner, ("python3", "scripts/ci_tests.py", "audit-modules",
-                                              *sorted(modules)))
-            if not modules or any(len(p.parts) == 2 or p.parts[2] in {"support.rs", "fixtures"}
-                                  for p in files):
-                yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
-            continue
-        if package in {"warpspec-metal", "warpspec-cuda"} or target.suite in GPU_ONLY_SUITES:
-            continue
-        filters = ()
-        if target.flags == ("--lib",):
-            if package == "warpspec-gen":
-                specialize = all("specialize" in p.parts or p.name == "specialize.rs" for p in files)
-                filters = ("pipeline::specialize::" if specialize else "pipeline::",)
-            elif package == "warpspec-interp":
-                filters = ("eval::", "closure")
-        elif package == "warpspec" and target.suite == "check":
-            filters = ("--exact", "orbit_liveness_flag_is_unknown")
-        elif package == "warpspec" and target.suite == "tlc":
-            filters = ("--exact", "a_cfg_tlc_cannot_read_stops_it_before_sany")
-        yield Check("test", owner, ("cargo", "test", *prof, *args, "--", *filters))
-    if paths and (claim := combined_claim(workspace_at(ROOT), paths)):
-        yield from ratchet_checks(claim)
+    if not quick:
+        for target in sorted({t for p in paths if (t := edited_target(p))}, key=target_owner):
+            yield Check("clippy", target_owner(target),
+                        ("cargo", "clippy", *target_args(target), "--", "-D", "warnings"))
 
 
 def run_checks(checks: list[Check]) -> bool:
@@ -1526,12 +1532,17 @@ def run_checks(checks: list[Check]) -> bool:
         try:
             if check.command[:2] == ("python3", "scripts/ci_tests.py"):
                 dispatch(list(check.command[2:]))
-            elif check.name == "test" and check.command[-1] != "--":
+            elif check.name in {"slice", "test"}:
                 status, summaries = libtest_results(check.command)
                 if status:
                     raise subprocess.CalledProcessError(status, check.command)
-                if not any(passed for passed, _, _, _ in summaries):
+                count = sum(passed for passed, _, _, _ in summaries)
+                if not count:
                     fail(f"no tests passed for {check.owner}")
+                if "--exact" in check.command:
+                    names = check.command[check.command.index("--exact") + 1:]
+                    if count != len(names):
+                        fail(f"{count} of the {len(names)} tests selected in {check.owner} ran")
             else:
                 subprocess.run(check.command, cwd=ROOT, check=True)
         except subprocess.CalledProcessError as error:
@@ -1581,7 +1592,9 @@ def fast_local(argv: list[str]) -> None:
     changed, tree = snapshot(options.base)
     paths = set(options.paths) if options.paths else changed
     preflight = Check("preflight", "scripts/ci_tests.py", ("python3", "scripts/ci_tests.py", "validate"))
-    checks = list(impact(paths, base=options.base if not options.paths else None, quick=options.quick))
+    edits = {path: read_edit(ROOT, options.base, path) for path in sorted(paths)}
+    checks = list(impact(paths, base=options.base if not options.paths else None,
+                         quick=options.quick, edits=edits))
     if options.dry_run:
         for check in [preflight, *checks]:
             print(f"{check.owner}  {shlex.join(check.command)}")
@@ -1595,7 +1608,7 @@ def fast_local(argv: list[str]) -> None:
         stamp.unlink(missing_ok=True)
         valid = run_checks([preflight])
         if not valid:
-            checks = [c for c in checks if c.name not in {"test", "audit", "fast-audit",
+            checks = [c for c in checks if c.name not in {"slice", "test", "audit", "fast-audit",
                                                           "gpu-ratchet", "metamorphic-ratchet"}]
         if not run_checks(checks) or not valid:
             sys.exit(1)

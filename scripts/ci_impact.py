@@ -297,6 +297,22 @@ class Workspace:
             found = {m for m in found if m.included}
         return found
 
+    @cache
+    def extending(self, path: str) -> frozenset[str]:
+        """The specs beside `path` that load it, directly or through each other"""
+        if not path.endswith(".tla"):
+            return frozenset()
+        folder = (self.root / path).parent
+        found, stack = {path}, [path]
+        texts = {p.relative_to(self.root).as_posix(): p.read_text(errors="replace")
+                 for p in folder.glob("*.tla")} if folder.is_dir() else {}
+        while stack:
+            stem = re.compile(rf"\b{re.escape(PurePosixPath(stack.pop()).stem)}\b")
+            more = {p for p, text in texts.items() if p not in found and stem.search(text)}
+            found |= more
+            stack += more
+        return frozenset(found - {path})
+
     def own_targets(self, package: Package) -> frozenset[Target]:
         return frozenset({Target(package.name, None),
                           *(Target(package.name, suite) for suite in package.suites)})
@@ -348,7 +364,7 @@ class Workspace:
                          frozenset(self.packages))
         whole: set[Target] = {Target(ACTION, None)} if path.startswith(ACTION_INPUTS) else set()
         linked: set[str] = set()
-        for mention in self.readers(path):
+        for mention in self.readers(path).union(*map(self.readers, self.extending(path))):
             claim = self.read_by(mention)
             whole |= claim.whole
             linked |= claim.linked

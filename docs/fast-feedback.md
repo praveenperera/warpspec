@@ -26,9 +26,15 @@ Architecture and internal-ID checks always apply. A changed Rust file, manifest 
 table of recorded answers runs `cargo xtask verify kept-tests`, which compares the last
 commit with `--base` and fails on a deleted, disabled or weakened test. Changes under
 `scripts/` run the Python suite. Changed workflows run actionlint. Rust changes select Clippy
-and tests for the owning Cargo target. Generator and interpreter edits select
-pipeline or evaluation regressions. Edits to an audit module select that module,
-including nested files. GPU suites get compile checks locally.
+for the owning Cargo target.
+
+`scripts/ci_slice.py` selects the tests from the changed lines. An edited test selects itself.
+An edited helper, constant or type of a suite selects every test that reaches its name, and an
+edited spec the tests that name it or list its folder. A change it cannot place, such as one to
+a macro, a `use`, an attribute or an impl, selects the whole suite and prints the reason. So does
+a source that does not parse. An edited library selects all its unit tests, and the output names
+the suites left to CI. A run that executes fewer tests than it selected fails. GPU suites get
+compile checks locally.
 
 A cold build or an expensive module can exceed the target. Checks run in a
 private build directory. A successful run records the Git snapshot, working

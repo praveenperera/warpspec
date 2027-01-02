@@ -26,13 +26,32 @@ def binary(suite: str, names: list[str]) -> ci.TestBinary:
 
 
 class FastLocal(unittest.TestCase):
-    def test_empty_regression_filter_is_a_failure(self):
-        checks = list(ci.impact({"tests/check.rs"}))
-        with patch.object(ci, "libtest_results", return_value=(0, [(0, 0, 0, 211)])) as run, \
-                redirect_stderr(io.StringIO()) as log, patch.dict(os.environ, GITHUB_ACTIONS="false"):
-            self.assertFalse(ci.run_checks([checks[-1]]))
-        self.assertIn("no tests passed for tests/check", log.getvalue())
-        self.assertIn("--exact", run.call_args.args[0])
+    def test_a_slice_that_runs_too_few_tests_is_a_failure(self):
+        text = (ci.ROOT / "tests/check.rs").read_text()
+        line = text[:text.index("fn spill_to_files_keeps_tlc_counts")].count("\n") + 5
+        edit = ci.Edit(text, frozenset({line}), frozenset({line}))
+        [check] = [c for c in ci.impact({"tests/check.rs"}, edits={"tests/check.rs": edit})
+                   if c.name == "slice"]
+        self.assertEqual(check.command[-2:], ("--exact", "spill_to_files_keeps_tlc_counts"))
+        two = ci.Check("slice", "tests/check", (*check.command, "another"))
+        for broken, summary, message in [
+            (check, (0, 0, 0, 254), "no tests passed for tests/check"),
+            (check, (0, 0, 1, 253), "no tests passed for tests/check"),
+            (two, (1, 0, 0, 253), "1 of the 2 tests selected in tests/check ran"),
+        ]:
+            with patch.object(ci, "libtest_results", return_value=(0, [summary])), \
+                    redirect_stderr(io.StringIO()) as log, \
+                    patch.dict(os.environ, GITHUB_ACTIONS="false"):
+                self.assertFalse(ci.run_checks([broken]))
+            self.assertIn(message, log.getvalue())
+
+    def test_no_check_runs_a_fixed_test_in_place_of_the_edited_ones(self):
+        for path in ("tests/check.rs", "tests/tlc.rs", "crates/gen/src/pipeline/specialize.rs",
+                     "crates/interp/src/eval/closures.rs"):
+            with redirect_stderr(io.StringIO()):
+                tests = [c.command for c in ci.impact({path}) if c.name == "test"]
+            self.assertEqual(len(tests), 1, path)
+            self.assertNotIn("--", tests[0], path)
 
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
@@ -40,14 +59,18 @@ class FastLocal(unittest.TestCase):
             "crates/interp/src/eval/closures.rs", "tests/soundness_audit/lazy_apply/stored.rs",
             "crates/host/tests/chaos.rs", "tests/soundness_audit/membership.rs", "scripts/check.py",
         }))
-        self.assertEqual([c.name for c in checks[:3]], ["scripts", "check-arch", "check-internal-ids"])
+        names = [c.name for c in checks]
+        self.assertEqual(names[0], "scripts")
+        # a test that can fail answers before the repository rules and clippy
+        self.assertLess(max(i for i, n in enumerate(names) if n in {"test", "audit"}),
+                        min(i for i, n in enumerate(names) if n in {"check-arch", "clippy"}))
         self.assertEqual([c.owner for c in checks if c.name == "clippy"],
                          ["crates/gen", "crates/host/tests/chaos", "crates/interp", "tests/soundness_audit"])
         tests = [c.command for c in checks if c.name == "test"]
         self.assertEqual([cmd[cmd.index("-p") + 1:] for cmd in tests], [
-            ("warpspec-gen", "--lib", "--", "pipeline::specialize::"),
-            ("warpspec-host", "--test", "chaos", "--features", "lean", "--"),
-            ("warpspec-interp", "--lib", "--", "eval::", "closure"),
+            ("warpspec-gen", "--lib"),
+            ("warpspec-host", "--test", "chaos", "--features", "lean"),
+            ("warpspec-interp", "--lib"),
         ])
         self.assertEqual([c.command[2:] for c in checks if c.name == "audit"],
                          [("audit-modules", "lazy_apply", "membership")])
