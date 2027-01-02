@@ -86,7 +86,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(0, 1),
-            Decline::Receiver(r"\cap"),
+            Decline::MemberOrder,
         ),
         // a kept successor is fingerprinted, which raises
         (
@@ -120,7 +120,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Raises("init_evaluation"),
-            Decline::Receiver(r"\cap"),
+            Decline::MemberOrder,
         ),
         // the invariant fails on the pruned successor, which TLC cannot rebuild for the trace: it
         // prints the initial state and stops there
@@ -201,7 +201,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             next("x' = x + 1 /\\ "),
             "",
             Some((1, 2)),
-            Decline::Receiver(r"\cap"),
+            Decline::MemberOrder,
         ),
         (
             "PrunedConst",
@@ -222,7 +222,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             next("x' = x + 1 /\\ "),
             "INVARIANT TypeOK",
             None,
-            Decline::Receiver(r"\cap"),
+            Decline::MemberOrder,
         ),
     ];
     for (name, defs, cfg, passes, decline) in cases {
@@ -365,7 +365,7 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
     );
-    let why = Some(Decline::Receiver(r"\cap"));
+    let why = Some(Decline::MemberOrder);
     check_lazy(
         &inc_tla,
         &inc_cfg,
@@ -409,8 +409,8 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
         let why = match name {
-            "ShortCircuitMem" | "BuiltEmptyRight" | "NestedUnenumerable" => None,
-            _ => Some(Decline::SetOrder),
+            "EmptyFactorProduct" | "EmptyDomainFuncSet" => Some(Decline::SetOrder),
+            _ => None,
         };
         check_lazy(
             &tla,
@@ -455,10 +455,6 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             }
             let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
             let what = format!("DelayedNested mode {i} {backend}: {v}");
-            if forced(backend) || !mode.is_empty() {
-                assert_declined(&what, code, &v, Decline::SetOrder);
-                continue;
-            }
             assert_eq!(code, Some(0), "{what}");
             assert_eq!(counts(&v), (129, 129, 129), "{what}");
         }
@@ -633,7 +629,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
         let (tla, cfg) = write_spec(dir.path(), &name, &spec(&name, &defs), UNION_PRUNED);
         let kname = format!("InitKept{set}");
         let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), UNION_KEPT);
-        let why = Some(Decline::Receiver(r"\cap"));
+        let why = Some(Decline::MemberOrder);
         check_lazy(
             &tla,
             &cfg,
@@ -772,7 +768,7 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                 let what = format!("{name} {backend} {mode:?}: {v}");
                 let why = match name {
                     "FingerprintCount" => Some(Decline::SetOrder),
-                    "FingerprintFirst" => Some(Decline::Receiver(r"\cap")),
+                    "FingerprintFirst" => Some(Decline::MemberOrder),
                     _ => None,
                 };
                 if let Some(why) = why
