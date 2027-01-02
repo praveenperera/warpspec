@@ -984,9 +984,72 @@ pub(super) const ROW_DECISIONS: &[Decision] = &[
     decision("RowStop", "crates/host/src/search/row.rs"),
 ];
 
+/// A product capability or mandatory regression suite that must not be silently deleted
+#[derive(Clone, Copy, Debug)]
+pub struct CapabilityRequirement {
+    /// Short stable name for the report
+    pub name: &'static str,
+    /// Relative path to the file that defines the capability or regression suite
+    pub file: &'static str,
+    /// Optional `(EnumName, VariantName)` that must be defined in `file`
+    pub enum_variant: Option<(&'static str, &'static str)>,
+    /// Why removing it without an explicit architecture decision is forbidden
+    pub why: &'static str,
+}
+
+/// Capabilities and mandatory regression suites guarded by `check-arch`
+pub const REQUIRED_CAPABILITIES: &[CapabilityRequirement] = &[
+    CapabilityRequirement {
+        name: "compiled-effects-grant",
+        file: "crates/sema/src/startup.rs",
+        enum_variant: Some(("EffectGrant", "Runtime")),
+        why: "compiled models retain the runtime effect grant for TLC prints and registers",
+    },
+    CapabilityRequirement {
+        name: "gpu-compile-target",
+        file: "crates/sema/src/startup.rs",
+        enum_variant: Some(("CompileTarget", "Gpu")),
+        why: "GPU compilation is a first-class compile target",
+    },
+    CapabilityRequirement {
+        name: "compiled-effects-lowering",
+        file: "crates/gen/src/pipeline/lower/walk/effect.rs",
+        enum_variant: None,
+        why: "compiled effect lowering must not be deleted silently",
+    },
+    CapabilityRequirement {
+        name: "runtime-effects-audit",
+        file: "tests/soundness_audit/runtime_effects.rs",
+        enum_variant: None,
+        why: "runtime effect soundness coverage must not be deleted silently",
+    },
+    CapabilityRequirement {
+        name: "duplicate-init-suite",
+        file: "tests/duplicate_init.rs",
+        enum_variant: None,
+        why: "duplicate initial-state effect coverage must not be deleted silently",
+    },
+    CapabilityRequirement {
+        name: "widen-suite",
+        file: "tests/widen.rs",
+        enum_variant: None,
+        why: "layout widening coverage must not be deleted silently",
+    },
+];
+
+/// Capability and target types whose matches must name every variant
+pub(super) const CAPABILITY_DECISIONS: &[Decision] = &[
+    decision("EffectGrant", "crates/sema/src/startup.rs"),
+    decision("CompileTarget", "crates/sema/src/startup.rs"),
+];
+
 /// Host search has a different `Cause`, and a replay equality test selects neither a verdict
 /// nor a failure order, so each surface names only the types its modules decide with
 pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
+    DecisionSurface {
+        modules: &["src", "crates/gen/src"],
+        decisions: CAPABILITY_DECISIONS,
+    },
     DecisionSurface {
         modules: &["xtask/src"],
         decisions: COMPLETION_DECISIONS,

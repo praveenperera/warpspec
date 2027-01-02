@@ -108,6 +108,14 @@ impl Fixture {
             "#,
         );
         f.write(
+            "crates/sema/src/startup.rs",
+            "pub enum EffectGrant { Denied, Runtime }\npub enum CompileTarget { Cpu(EffectGrant), Gpu }\n",
+        );
+        f.write("crates/gen/src/pipeline/lower/walk/effect.rs", "");
+        f.write("tests/soundness_audit/runtime_effects.rs", "");
+        f.write("tests/duplicate_init.rs", "");
+        f.write("tests/widen.rs", "");
+        f.write(
             "crates/gen/src/builder.rs",
             r#"
             pub mod temp;
@@ -1013,7 +1021,10 @@ fn unparsable_or_missing_generator_sources_fail() {
 
     let f = Fixture::clean();
     fs::remove_dir_all(f.root().join("crates/gen")).unwrap();
-    assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+    assert!(f.kinds().contains(&RuleKind::MissingSource));
+    assert!(f.kinds().contains(&RuleKind::MissingCapability {
+        name: "compiled-effects-lowering",
+    }));
 }
 
 fn optional(ways: &[OptionalBinary]) -> BTreeSet<RuleKind> {
@@ -1187,7 +1198,17 @@ fn required_binaries_and_other_optional_tools_pass() {
 fn missing_or_unparsable_tests_fail() {
     let f = Fixture::clean();
     fs::remove_dir_all(f.root().join("tests")).unwrap();
-    assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+    let kinds = f.kinds();
+    assert!(kinds.contains(&RuleKind::MissingSource));
+    assert!(kinds.contains(&RuleKind::MissingCapability {
+        name: "runtime-effects-audit",
+    }));
+    assert!(kinds.contains(&RuleKind::MissingCapability {
+        name: "duplicate-init-suite",
+    }));
+    assert!(kinds.contains(&RuleKind::MissingCapability {
+        name: "widen-suite",
+    }));
 
     let f = Fixture::clean();
     f.write("crates/gen/tests/broken.rs", "fn t( {");
@@ -1570,11 +1591,36 @@ fn decision_file(module: &str) -> String {
     match module {
         "src" => "src/interp.rs".into(),
         "crates" => "crates/intern/src/arena.rs".into(),
+        "crates/gen/src" => "crates/gen/src/pipeline.rs".into(),
         "xtask/src" => "xtask/src/bench.rs".into(),
         "crates/host/src" => "crates/host/src/search.rs".into(),
         _ if module.ends_with("/src") => format!("{module}/run.rs"),
         _ => format!("{module}.rs"),
     }
+}
+
+#[test]
+fn required_capabilities_fail_when_deleted_or_stripped() {
+    let f = Fixture::clean();
+    f.write(
+        "crates/sema/src/startup.rs",
+        "pub enum EffectGrant { Denied }\npub enum CompileTarget { Cpu(EffectGrant), Gpu }\n",
+    );
+    assert_eq!(
+        f.kinds(),
+        only(RuleKind::MissingCapability {
+            name: "compiled-effects-grant",
+        })
+    );
+
+    let f = Fixture::clean();
+    fs::remove_file(f.root().join("tests/soundness_audit/runtime_effects.rs")).unwrap();
+    assert_eq!(
+        f.kinds(),
+        only(RuleKind::MissingCapability {
+            name: "runtime-effects-audit",
+        })
+    );
 }
 
 #[test]

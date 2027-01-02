@@ -58,7 +58,8 @@ use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, EffectGrant, ModelPurpose, Sort,
+    BitOp, Bounds, CompileOptions, CompilePlan, CompileTarget, DeclineReason, EffectGrant,
+    ModelPurpose, Sort,
 };
 
 impl Sort {
@@ -908,12 +909,13 @@ fn admission(
 
 /// Declines effects the target cannot perform
 fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
-    let target = program.input.request.target();
-    let why = match (target.is_gpu(), target.effects()) {
-        _ if !program.effects.reached().any() => return Ok(()),
-        (true, _) => "a GPU target performs no print, register or random effect",
-        (false, EffectGrant::Denied) => "the compilation is granted no effects",
-        (false, EffectGrant::Runtime) => return Ok(()),
+    if !program.effects.reached().any() {
+        return Ok(());
+    }
+    let why = match program.input.request.target() {
+        CompileTarget::Gpu => "a GPU target performs no print, register or random effect",
+        CompileTarget::Cpu(EffectGrant::Denied) => "the compilation is granted no effects",
+        CompileTarget::Cpu(EffectGrant::Runtime) => return Ok(()),
     };
     let ops = &program.input.program.ops;
     Err(DeclineReason::UnsupportedEffect {

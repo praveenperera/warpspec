@@ -79,6 +79,11 @@ pub enum RuleKind {
     },
     /// An integration test can pass without the binary it is meant to run
     OptionalTestBinary(OptionalBinary),
+    /// A required product capability or mandatory regression suite is missing
+    MissingCapability {
+        /// The capability or suite name
+        name: &'static str,
+    },
     /// A source root or module file a rule reads is missing or unreadable
     MissingSource,
     /// A source file a rule reads does not parse as Rust

@@ -49,6 +49,7 @@
 
 mod backends;
 mod binaries;
+mod capabilities;
 mod citations;
 mod decisions;
 mod deps;
@@ -66,6 +67,7 @@ use std::process::ExitCode;
 
 use backends::check_backends;
 use binaries::check_test_binaries;
+use capabilities::check_capabilities;
 use citations::navigation;
 use color_eyre::eyre::Result;
 use deps::{WorkspaceDeps, check_edges, check_layers};
@@ -90,6 +92,7 @@ fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchRep
     check_single_owners(root, &mut found);
     check_reachable(root, &mut found);
     check_test_binaries(root, &mut found);
+    check_capabilities(root, &mut found);
     found.into_report()
 }
 
