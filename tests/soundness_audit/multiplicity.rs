@@ -938,7 +938,7 @@ fn an_evaluated_argument_guards_the_action_only_once() {
     let dir = tempfile::tempdir().unwrap();
     let cache = ["--cache-dir", arg(dir.path())].map(String::from);
     // run JIT before the second automatic check to supply a cached image
-    let backends = [AUTO_COLD, "jit", "auto", "rustc", "interp"];
+    let backends = crate::harness::active_backends(&[AUTO_COLD, "jit", "auto", "rustc", "interp"]);
     for (name, body, alternative, generated) in [
         ("LazyCount", r"(d = TRUE) /\ d", "x >= 0", Some(4)),
         (
@@ -974,7 +974,7 @@ Next == x < 3 /\ P(x >= 0 \/ {alternative})
             &model,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in backends {
+        for &backend in &backends {
             let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
             let at = format!("{name} on {backend}");
             if let Some(generated) = generated {
@@ -1011,7 +1011,7 @@ Next == x < 3 /\ P(x >= 0 \/ x >= 0)
 Inv == x # 2
 ====";
     let (tla, cfg) = write_spec(dir.path(), "LazyViolation", model, CFG);
-    for backend in backends {
+    for &backend in &backends {
         let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
         assert_eq!(code, Some(12), "{backend}: {v}");
         assert_eq!(v["result"], "violation", "{backend}: {v}");

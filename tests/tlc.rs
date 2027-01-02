@@ -3768,7 +3768,10 @@ fn a_continued_check_refuses_a_trace_dump() {
 }
 
 /// The CPU backends the regressions against TLC run on
-const BACKENDS: [&str; 2] = ["jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc"],
+    fast: &["jit"],
+};
 
 /// `warpspec tlc` with `args` on the CPU backend `backend`, run in `dir`
 fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
@@ -7283,7 +7286,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
                 &repo(),
                 &["-tool", "-workers", "1", "-maxSetSize", "2", spec_path],
             );
-            if BACKENDS.contains(&backend)
+            if BACKENDS.all.contains(&backend)
                 && let Some(reason) = decline
             {
                 assert_tool_decline(&out, reason);
@@ -7392,7 +7395,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 &repo(),
                 &["-tool", "-workers", "1", "-maxSetSize", "11", spec_path],
             );
-            if BACKENDS.contains(&backend)
+            if BACKENDS.all.contains(&backend)
                 && let Some(reason) = decline
             {
                 assert_tool_decline(&out, reason);
@@ -7449,7 +7452,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
             dir.path(),
             &["-tool", "-workers", "1", "-maxSetSize", "11", "M"],
         );
-        if BACKENDS.contains(&backend) {
+        if BACKENDS.all.contains(&backend) {
             assert_tool_decline(
                 &out,
                 "set size: building 16 entries may pass TLC's limit of 11",
@@ -7962,7 +7965,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["State 2", "[Seen |->"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // Init's disjunction after x is assigned is one Boolean, not two initial states
     Agree {
@@ -7976,7 +7979,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &[],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     Agree {
         files: &["IniNested.tla", "IniNested.cfg"],
@@ -7989,7 +7992,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &[],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // x = 1 breaks the action property before x = 2 breaks the invariant
     Agree {
@@ -8003,7 +8006,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["Invariant I"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the CONSTRAINT's pruned x = 1 counts as generated before x = 2 breaks I
     Agree {
@@ -8016,7 +8019,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &[],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // Div's error comes after Big's x = 2 in an action TLC does not rebuild the trace from
     Agree {
@@ -8030,7 +8033,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &[],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // Snapshot is read at startup, before the ASSUME rewrites value.json
     Agree {
@@ -8043,7 +8046,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &[],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the option module's P, not the root's false P or the constant it overrides
     Agree {
@@ -8058,7 +8061,7 @@ const AGREE: &[Agree] = &[
         says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
         lacks: &["Postcondition"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     Agree {
         files: &["PostScope.tla", "PostScope.cfg", "PostScopeOps.tla"],
@@ -8068,7 +8071,7 @@ const AGREE: &[Agree] = &[
         says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
         lacks: &["Postcondition"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the option module's ASSUMEs are not checked; its constant P is computed at startup
     // and evaluated again after the run
@@ -8084,7 +8087,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["\"assumed\""],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the option module does not see the root's names, nor the root the option module's,
     // and it cannot extend the root
@@ -8096,7 +8099,7 @@ const AGREE: &[Agree] = &[
         says: &["Unknown operator: `x'."],
         lacks: &["states generated"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     Agree {
         files: &["PostLeak.tla", "PostLeak.cfg", "PostLeakOps.tla"],
@@ -8106,7 +8109,7 @@ const AGREE: &[Agree] = &[
         says: &["Unknown operator: `Helper'."],
         lacks: &["states generated"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     Agree {
         files: &["PostApart.tla", "PostApart.cfg", "PostApartCycle.tla"],
@@ -8116,7 +8119,7 @@ const AGREE: &[Agree] = &[
         says: &["ircular dependency among .tla files; dependency cycle is:"],
         lacks: &["states generated"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the print goes after the bytes JsonSerialize wrote through the same open file
     Agree {
@@ -8127,7 +8130,7 @@ const AGREE: &[Agree] = &[
         says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
         lacks: &[],
         leaves: Some(("user.json", "2\n]")),
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // Next keeps x = 1 and builds x = 2 for the CONSTRAINT to prune before its Assert fails,
     // then x = 3 after it: TLC counts x = 2 and not x = 3, and the error's trace ends at x = 0
@@ -8142,7 +8145,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["State 2", "[Witness |->"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the CONSTRAINT's Assert fails on the x = 1 Next built, which TLC counts as generated and
     // ends its trace at, before the _POSSIBLE predicate's own Assert reads the step
@@ -8157,7 +8160,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["action possible", "State 3"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the same for the ACTION_CONSTRAINT's Assert on the step to x = 1
     Agree {
@@ -8171,7 +8174,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["action possible", "State 3"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // x = 1 fails Inv before x = 2's state CONSTRAINT raises Assert: TLC skips CONSTRAINT
     // while rebuilding the trace, prints x = 0 -> x = 1, runs POSTCONDITION, and exits 12
@@ -8186,7 +8189,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["unexpected exception", "rebuilding the trace"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the same when the later error is in ACTION_CONSTRAINT
     Agree {
@@ -8200,7 +8203,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["unexpected exception", "rebuilding the trace"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // state CONSTRAINT overflows on x = 1 (2147483647+1); Next from x = 1 would overflow
     // 2147483647*2, which TLC never reaches
@@ -8215,7 +8218,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["2147483647*2"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the same for ACTION_CONSTRAINT overflowing on x = 0 -> x' = 1
     Agree {
@@ -8236,7 +8239,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["2147483647*2"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // state CONSTRAINT overflows with a safe Next that has no overflow of its own
     Agree {
@@ -8250,7 +8253,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["Evaluating Next failed"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // ACTION_CONSTRAINT overflows with a safe Next that has no overflow of its own
     Agree {
@@ -8268,7 +8271,7 @@ const AGREE: &[Agree] = &[
         ],
         lacks: &["Evaluating Next failed"],
         leaves: None,
-        backends: &BACKENDS,
+        backends: BACKENDS.all,
     },
     // the VIEW reads the startup snapshot, not the file the ASSUME replaced
     Agree {
@@ -8446,7 +8449,7 @@ fn a_simulation_s_walk_counts_are_not_tlcs() {
             let work = workdir(c.files);
             let args = [&["-workers", "1"][..], c.args].concat();
             let out = tlc_on(backend, work.path(), &args);
-            if BACKENDS.contains(&backend) {
+            if BACKENDS.all.contains(&backend) {
                 assert_walk_declined(&out, &args);
             } else {
                 let text = stdout(&out);

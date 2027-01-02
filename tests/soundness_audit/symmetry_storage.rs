@@ -640,7 +640,7 @@ Inv == {predicate}
             Guard::Receiver => &[AUTO_COLD, "interp", "jit", "rustc"],
             Guard::Eager | Guard::CompiledStop => &["jit", "rustc"],
         };
-        for &backend in backends {
+        for backend in crate::harness::active_backends(backends) {
             let spill = dir.path().join(format!("{name}-{backend}"));
             for options in [
                 vec![],

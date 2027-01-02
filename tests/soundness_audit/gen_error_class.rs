@@ -29,7 +29,10 @@ const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
 
 /// Every backend, the compiled searches asked for by name first, so a test checks that they
 /// decline before it checks an answer the report may not hold in full
-pub(crate) const EVERY_BACKEND: [&str; 4] = ["jit", "rustc", AUTO_COLD, "interp"];
+pub(crate) const EVERY_BACKEND: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", AUTO_COLD, "interp"],
+    fast: &["jit", AUTO_COLD, "interp"],
+};
 
 /// Why a compiled search asked for by name declines a model whose answer TLC takes from Java
 /// internals, or from the order it explores states in, which the interpreter alone follows
