@@ -10,7 +10,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
