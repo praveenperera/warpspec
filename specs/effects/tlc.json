@@ -38,6 +38,15 @@
       "<<\"after\", 3, 3, 3>>"
     ]
   },
+  "PossibleCounts": {
+    "exit": 0, "counts": [5, 13, 3],
+    "trace": [],
+    "prints": [
+      "<<\"four\", 4>>",
+      "<<\"four\", 4>>",
+      "[Small |-> 7, Wraps |-> 1, Big |-> 2]"
+    ]
+  },
   "PostconditionReadsRegister": {
     "exit": 0, "counts": [4, 4, 4],
     "trace": [],
@@ -248,6 +257,50 @@
       ]
     }
   },
+  "PrintComputedValue": {
+    "exit": 0, "counts": [4, 4, 4],
+    "trace": [],
+    "prints": [
+      "\"\"",
+      "\"<<0, {0, 7}>>\"",
+      "{2}",
+      "<<Nat, 0>>",
+      "{<<0>>, <<9>>}",
+      "{<<1, 2>>, <<2, 1>>}",
+      "<<0, 2, 3>>",
+      "{}",
+      "\"x=1\"",
+      "\"<<1, {1, 7}>>\"",
+      "<<1>>",
+      "<<Nat, 1>>",
+      "{<<1>>, <<9>>}",
+      "{<<1, 2>>, <<2, 1>>}",
+      "<<1, 2, 3>>",
+      "{0}",
+      "\"x=2\"",
+      "\"<<2, {2, 7}>>\"",
+      "{2}",
+      "<<Nat, 2>>",
+      "{<<2>>, <<9>>}",
+      "{<<1, 2>>, <<2, 1>>}",
+      "<<2, 2, 3>>",
+      "{0, 1}",
+      "\"x=3\""
+    ]
+  },
+  "PrintEnabledUnstored": {
+    "exit": 0, "counts": [4, 5, 3],
+    "trace": [],
+    "prints": [
+      "<<\"init\", 0, TRUE>>",
+      "<<\"judge\", 0, TRUE>>",
+      "<<\"init\", 1, FALSE>>",
+      "<<\"judge\", 1, TRUE>>",
+      "<<\"judge\", 1, TRUE>>",
+      "<<\"judge\", 2, FALSE>>",
+      "<<\"judge\", 3, FALSE>>"
+    ]
+  },
   "PrintEveryPlace": {
     "exit": 12, "counts": [5, 8, 3],
     "trace": [
@@ -361,6 +414,18 @@
         "<<\"alias\", 3>>"
       ]
     }
+  },
+  "PrintInAppliedEntry": {
+    "exit": 0, "counts": [3, 3, 3],
+    "trace": [],
+    "prints": [
+      "0",
+      "0",
+      "<<0, 0>>",
+      "<<0, 0>>",
+      "<<1, 0>>",
+      "<<1, 0>>"
+    ]
   },
   "PrintInArgument": {
     "exit": 0, "counts": [2, 3, 2],
@@ -836,6 +901,16 @@
         "\"p\""
       ]
     }
+  },
+  "PrintRunSetting": {
+    "exit": 0, "counts": [3, 3, 3],
+    "trace": [],
+    "prints": [
+      "\"bfs\"",
+      "<<0, FALSE>>",
+      "\"bfs\"",
+      "<<1, FALSE>>"
+    ]
   },
   "PrintThenWiden": {
     "exit": 0, "counts": [101, 101, 101],
