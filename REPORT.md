@@ -10,8 +10,8 @@ The branch starts at `0fa0f783`, the last commit of `cloud/default-losses`. The 
 | `0932bed0` Recover a VIEW's trace through unlisted sets | pushed, being checked here |
 | `47cdbe7c` Require a forced overflow stop only when fixed | pushed, being checked here |
 | `ffabdf15` Refuse a safety path that violates nothing | pushed, being checked here |
-| Item 2: a hidden counter that grows (`CountedLogs`) | open |
-| Item 3: forced `jit` on `GrowingLogs` and `CountedLogs` | open |
+| Item 2: a hidden counter that grows (`CountedLogs`) | done in `99b90652`: exit 13, 3 generated, 2 distinct, as TLC |
+| Item 3: forced `jit` on `GrowingLogs` and `CountedLogs` | answers in exact and `--spill`, tests running, commit follows |
 | `IOExec(..) = [..]` | open |
 | Final checks on the whole branch | open |
 
