@@ -634,7 +634,15 @@ fn emitted_rust_host_arena_visitor_and_features() {
         )?;
         let eq_res = b.let_val(
             "eqr",
-            StagedVal::arena(ArenaFn::Eq, vec![h_bool.get(), h_int.get().field(0)?])?,
+            StagedVal::arena(
+                ArenaFn::Eq,
+                // any class TLC may hold the two in
+                vec![
+                    h_bool.get(),
+                    h_int.get().field(0)?,
+                    StagedVal::u32(u32::MAX),
+                ],
+            )?,
         )?;
         b.host_stmt(HostFn::VisitInt, vec![x.get().into_val()])?;
         b.host_stmt(HostFn::VisitBool, vec![eq_res.get().field(0)?])?;
@@ -682,7 +690,7 @@ mod rt {{
 mod gm {{
     pub fn boolean(b: bool) -> u32 {{ u32::from(b) }}
     pub fn int(i: i64) -> (u32, bool) {{ (i as u32, true) }}
-    pub fn eq(a: u32, b: u32) -> (bool, bool) {{ (a == b, true) }}
+    pub fn eq(a: u32, b: u32, _held: u32) -> (bool, bool) {{ (a == b, true) }}
 }}
 mod visit {{
     pub fn visit_int(_v: i64) {{}}

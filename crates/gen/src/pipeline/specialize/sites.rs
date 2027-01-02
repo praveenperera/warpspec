@@ -4,7 +4,7 @@ use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{OpError, OpErrorClass, OpFault};
 
-use super::super::admission::{Admission, Guard, PathTrap};
+use super::super::admission::{Admission, Decline, Guard, PathTrap};
 use super::super::core_ir::SiteCause;
 use super::super::types::{CoreVal, DeclineReason, FaultSiteId, TrapReason};
 use super::outcome::{Fails, Halt, decline};
@@ -30,6 +30,9 @@ pub(super) enum Raising {
     /// In a walk of a set TLC may list in another order, where which member fails first, or
     /// whether TLC reaches one that does, is not known: the run stops without an answer
     Unordered,
+    /// In a set TLC keeps as written and may never list, where nothing says whether it lists
+    /// it: the run stops without an answer
+    Unlisted,
     /// In a VIEW, which TLC evaluates to fingerprint a state: a function built there has no
     /// source to wrap with, so an error in an entry keeps its class
     Fingerprint,
@@ -51,6 +54,7 @@ impl Raising {
             | Self::Sourced
             | Self::Entry
             | Self::Unordered
+            | Self::Unlisted
             | Self::Fingerprint
             | Self::FingerprintDemoted => self,
         }
@@ -63,7 +67,7 @@ impl Raising {
             Self::Own | Self::Liveness | Self::Demoted => Self::Demoted,
             Self::Sourced => Self::Sourced,
             Self::Fingerprint | Self::FingerprintDemoted => Self::FingerprintDemoted,
-            Self::Entry | Self::Unordered => self,
+            Self::Entry | Self::Unordered | Self::Unlisted => self,
         }
     }
 
@@ -71,7 +75,22 @@ impl Raising {
     pub(super) fn entry(self) -> Self {
         match self {
             Self::Own | Self::Liveness | Self::Demoted | Self::Sourced | Self::Entry => Self::Entry,
-            Self::Unordered | Self::Fingerprint | Self::FingerprintDemoted => self,
+            Self::Unordered | Self::Unlisted | Self::Fingerprint | Self::FingerprintDemoted => self,
+        }
+    }
+
+    /// Inside a set TLC keeps as written
+    pub(super) fn unlisted(self) -> Self {
+        match self.entry() {
+            Self::Entry => Self::Unlisted,
+            Self::Own
+            | Self::Liveness
+            | Self::Demoted
+            | Self::Sourced
+            | Self::Unordered
+            | Self::Unlisted
+            | Self::Fingerprint
+            | Self::FingerprintDemoted => self,
         }
     }
 
@@ -87,9 +106,9 @@ impl Raising {
                 | Self::Sourced
                 | Self::Fingerprint
                 | Self::FingerprintDemoted => {
-                    matches!(needed, Self::Entry | Self::Unordered)
+                    matches!(needed, Self::Entry | Self::Unordered | Self::Unlisted)
                 }
-                Self::Entry | Self::Unordered => false,
+                Self::Entry | Self::Unordered | Self::Unlisted => false,
             }
     }
 }
@@ -198,6 +217,7 @@ impl<'a> Spec<'a> {
         match self.raising {
             Raising::Entry => self.trap(TrapReason::Unsupported, label, expr),
             Raising::Unordered => self.trap(TrapReason::SetOrder, label, expr),
+            Raising::Unlisted => self.trap(TrapReason::MixedKinds, label, expr),
             Raising::Demoted | Raising::Sourced | Raising::FingerprintDemoted => {
                 let cause = match cause {
                     FaultCause::UndefinedIdent if self.raising == Raising::Sourced => {
@@ -288,6 +308,14 @@ impl Spec<'_> {
                      tell: {label}"
                 ),
             }),
+            Raising::Unlisted => Halt::Decline(Decline::path(
+                TrapReason::MixedKinds,
+                DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr,
+                    why: format!("a set that fails once listed, which TLC may never do: {label}"),
+                },
+            )),
             Raising::Own
             | Raising::Liveness
             | Raising::Demoted

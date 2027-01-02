@@ -6,7 +6,7 @@ use warpspec_value::canon::{CanonValue, Held, Node, OpError, ops};
 
 use super::super::env::{Bound, Env, Source};
 use super::super::varying::varies;
-use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
+use super::super::{Halt, R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, disjoint_value_class, mixed};
@@ -93,7 +93,19 @@ impl<'a> Spec<'a> {
             }
             Some(self.set_val(&b.set, &c.env, st)?)
         };
-        let mut fv = self.value(f, env, st)?;
+        let mut fv = match self.value(f, env, st) {
+            Err(Halt::Decline(unlisted)) => {
+                if let (Some(domain), Some((path, _))) = (&domain, ups.first())
+                    && let PathEl::Idx(args) = &path[0]
+                {
+                    // TLC asks the domain about the key before it lists the function
+                    let key = self.key(args, env, st, id)?.value;
+                    self.member(key, domain, FuncKind::Unknown, st, id)?;
+                }
+                return Err(Halt::Decline(unlisted));
+            }
+            f => f?,
+        };
         let mut prior_keys = Vec::new();
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it

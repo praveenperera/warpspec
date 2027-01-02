@@ -137,6 +137,9 @@ impl<'a> Spec<'a> {
             _ if self.raising == Raising::Entry => {
                 "an effect in a function entry, which TLC may never build"
             }
+            _ if self.raising == Raising::Unlisted => {
+                "an effect in a set TLC keeps as written, which it may never list"
+            }
             _ if self.raising == Raising::Unordered => {
                 "an effect in a walk of a set whose order the syntax does not tell"
             }

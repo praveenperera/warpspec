@@ -122,7 +122,7 @@ impl<'a> Spec<'a> {
     pub(super) fn described_raising(&self) -> super::Raising {
         match self.listing {
             true => self.raising,
-            false => self.raising.entry(),
+            false => self.raising.unlisted(),
         }
     }
 

@@ -668,7 +668,8 @@ impl<'a> Spec<'a> {
     ) -> A {
         match self.target(lhs, env, &st)? {
             Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.value(rhs, env, &st)?;
+                // TLC lists what a state holds only once the constraints have let it through
+                let x = self.stored_value(rhs, env, &st)?;
                 let binding = self.binding(Given::Value, rhs, env, &st);
                 self.assign(v, x, &binding, k, st)
             }
