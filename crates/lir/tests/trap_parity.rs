@@ -1,7 +1,8 @@
 //! An index out of range, a zero divisor and `MIN / -1` stop every backend where Rust panics,
-//! and nowhere else: the interpreter, `rust_emit` through rustc, and CUDA C++ and MSL built for
-//! the host under UBSan and ASan. `crates/cranelift/tests/trap_parity.rs` and
-//! `crates/ptx/src/tests/trap_parity.rs` run the same catalog
+//! and nowhere else: the interpreter, `rust_emit` through rustc, and CUDA C++ and MSL, which set
+//! a flag instead of stopping, built for the host under UBSan and ASan.
+//! `crates/cranelift/tests/trap_parity.rs` and `crates/ptx/src/tests/trap_parity.rs` run the same
+//! catalog
 
 #[cfg(unix)]
 #[path = "../../cranelift/tests/support/ir.rs"]
@@ -10,6 +11,9 @@ pub mod fixtures;
 mod harness;
 #[path = "support/trap_cases.rs"]
 mod trap_cases;
+#[cfg(unix)]
+#[path = "support/trap_order.rs"]
+mod trap_order;
 #[cfg(unix)]
 #[path = "support/trapped_key.rs"]
 mod trapped_key;
@@ -171,68 +175,40 @@ mod cxx {
         String::from_utf8(run.stdout).unwrap()
     }
 
-    /// The module as NVRTC gets it, built for the host
-    fn cuda(m: &Module) -> String {
-        let code = emit(&harness::gpu(m), Dialect::Cuda).expect("CUDA C++");
+    /// The module as its GPU compiler gets it, built for the host. Both name their words `ws_u32`
+    /// and `ws_u64`
+    fn source(m: &Module, d: Dialect) -> String {
+        if d == Dialect::Msl {
+            return harness::host_source(m, d) + "\ntypedef uint ws_u32;\ntypedef ulong ws_u64;\n";
+        }
+        let code = emit(&harness::gpu(m), d).expect("CUDA C++");
         let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cuda/cu/prelude.cuh");
         format!(
-            "#include <cstdio>\n#include <csignal>\n#include <sys/wait.h>\n#include <unistd.h>\n#define WS_HOST\n{}#include \"{}\"\n{code}\n",
-            program_head(m.meta.words as usize, Dialect::Cuda),
+            "#include <cstdio>\n#define WS_HOST\n{}#include \"{}\"\n{code}\n",
+            program_head(m.meta.words as usize, d),
             prelude.display()
         )
     }
 
-    /// Runs `body` in a child, and prints `trap` where it traps: a sanitizer's finding exits
-    /// with another code
-    const TRAPS: &str = "
-static void on_trap(int) { _exit(42); }
-template <typename F> static void traps(F body) {
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid == 0) {
-        signal(SIGILL, on_trap);
-        signal(SIGTRAP, on_trap);
-        body();
-        fflush(stdout);
-        _exit(0);
-    }
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 42) {
-        printf(\"trap\\n\");
-    } else if (st != 0) {
-        printf(\"status %d\\n\", st);
-    }
-}
-";
+    const DIALECTS: [(Dialect, &str); 2] = [(Dialect::Cuda, "cuda"), (Dialect::Msl, "msl")];
 
     #[test]
-    fn cuda_traps_where_rust_does() {
+    fn kernels_set_their_trap_flag_where_rust_panics() {
         let (raw, calls) = (trap_cases::module(), trap_cases::calls());
-        for (tag, m) in [("cuda", raw.clone()), ("cuda-optimized", optimize(&raw))] {
-            let mut tu = cuda(&m) + TRAPS;
-            tu.push_str("struct Call { ws_u64 (*f)(ws_u64, ws_u64); ws_u64 a, b; };\nint main() {\n    static const Call calls[] = {\n");
-            for c in &calls {
-                writeln!(tu, "        {{m_{}, {}ull, {}ull}},", c.func, c.a, c.b).unwrap();
+        for (d, name) in DIALECTS {
+            for (form, m) in [("raw", raw.clone()), ("optimized", optimize(&raw))] {
+                let tag = format!("{name}-{form}");
+                let mut tu = source(&m, d);
+                tu.push_str("\nstruct Call { ws_u64 (*f)(ws_u64, ws_u64, ws_u32&); ws_u64 a, b; };\nint main() {\n    static const Call calls[] = {\n");
+                for c in &calls {
+                    writeln!(tu, "        {{m_{}, {}ull, {}ull}},", c.func, c.a, c.b).unwrap();
+                }
+                tu.push_str("    };\n    for (const Call& c : calls) {\n        ws_u32 ws_trap = 0u;\n        unsigned long long v = c.f(c.a, c.b, ws_trap);\n        if (ws_trap != 0u) { printf(\"trap\\n\"); } else { printf(\"%llu\\n\", v); }\n    }\n    return 0;\n}\n");
+                check(&tag, &calls, &parse(&sanitized(&tag, &tu)));
             }
-            tu.push_str("    };\n    for (const Call& c : calls) {\n        traps([&] { printf(\"%llu\\n\", (unsigned long long)c.f(c.a, c.b)); });\n    }\n    return 0;\n}\n");
-            check(tag, &calls, &parse(&sanitized(tag, &tu)));
         }
     }
 
-    #[test]
-    fn msl_sets_its_trap_flag_where_rust_panics() {
-        let (raw, calls) = (trap_cases::module(), trap_cases::calls());
-        for (tag, m) in [("msl", raw.clone()), ("msl-optimized", optimize(&raw))] {
-            let mut tu = harness::host_source(&m, Dialect::Msl);
-            tu.push_str("\nstruct Call { ulong (*f)(ulong, ulong, uint&); ulong a, b; };\nint main() {\n    static const Call calls[] = {\n");
-            for c in &calls {
-                writeln!(tu, "        {{m_{}, {}ul, {}ul}},", c.func, c.a, c.b).unwrap();
-            }
-            tu.push_str("    };\n    for (const Call& c : calls) {\n        uint ws_trap = 0u;\n        ulong v = c.f(c.a, c.b, ws_trap);\n        if (ws_trap != 0u) { printf(\"trap\\n\"); } else { printf(\"%lu\\n\", v); }\n    }\n    return 0;\n}\n");
-            check(tag, &calls, &parse(&sanitized(tag, &tu)));
-        }
-    }
     const U32: Ty = Ty::Int(Int::U32);
     const U64: Ty = Ty::Int(Int::U64);
 
@@ -276,36 +252,31 @@ template <typename F> static void traps(F body) {
         m.finish().unwrap()
     }
 
-    /// MSL has no trap, so each function a kernel calls answers a trap with a code the host
+    /// A kernel has no trap to end it, so each function it calls answers a trap with a code the host
     /// refuses, and a state no trap touches gets the answer it always had
     #[test]
-    fn msl_entry_points_refuse_a_state_that_traps() {
-        let mut tu = harness::host_source(&trapping_hooks(), Dialect::Msl);
-        tu.push_str(
-            "
+    fn entry_points_refuse_a_state_that_traps() {
+        const MAIN: &str = "
 struct Sink {
     unsigned ovf = 0;
     void generated() {}
     void overflow() { ovf++; }
-    void emit(const State& s) { printf(\"%lu,\", s[0]); }
+    void emit(const State& s) { printf(\"%llu,\", (unsigned long long)s[0]); }
 };
 int main() {
-    for (ulong x = 0; x < 6; x++) {
+    for (ws_u64 x = 0; x < 6; x++) {
         State s{{x}};
         Sink k;
         printf(\" \");
-        uint n = successors(s, k);
-        uint inv = invariants_hold(s);
-        ulong key = 0;
+        ws_u32 n = successors(s, k);
+        ws_u32 inv = invariants_hold(s);
+        ws_u64 key = 0;
         bool keyed = fingerprint(s, key);
-        printf(\" n=%u ovf=%u inv=%u keyed=%d key=%lu\\n\", n, k.ovf, inv, keyed, keyed ? key : 0ul);
+        printf(\" n=%u ovf=%u inv=%u keyed=%d key=%llu\\n\", n, k.ovf, inv, keyed, keyed ? (unsigned long long)key : 0ull);
     }
     return 0;
 }
-",
-        );
-        let out = sanitized("msl-hooks", &tu);
-        let lines: Vec<&str> = out.lines().collect();
+";
         let refused = warpspec_abi::INV_OVERFLOW;
         let want = [
             " 10,0, n=2 ovf=0 inv=0 keyed=1 key=0".to_string(),
@@ -315,32 +286,63 @@ int main() {
             " 10,20, n=2 ovf=0 inv=0 keyed=1 key=60".into(),
             " 10,15, n=2 ovf=0 inv=1 keyed=1 key=30".into(),
         ];
-        assert_eq!(lines, want);
+        for (d, name) in DIALECTS {
+            let tu = source(&trapping_hooks(), d) + MAIN;
+            let out = sanitized(&format!("{name}-hooks"), &tu);
+            assert_eq!(out.lines().collect::<Vec<_>>(), want, "{name}");
+        }
     }
 
-    /// Runs metal/msl's kernels, one thread at a time, on the model whose second state has no
-    /// key and whose first holds the key a stand-in for it would take
-    fn trapped_key_kernels(tag: &str, live: bool, kernels: &[&str], main: &str) -> String {
-        let model = harness::host_source(&trapped_key::module(live), Dialect::Msl);
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut tu = model;
+    /// Runs the kernels `included` from metal/msl or cuda/cu after `head`, one thread at a time
+    fn kernels_of(
+        m: &Module,
+        tag: &str,
+        d: Dialect,
+        head: &str,
+        included: &[&str],
+        main: &str,
+    ) -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (shim, kernels) = match d {
+            Dialect::Msl => ("msl_kernels.h", "../metal/msl"),
+            Dialect::Cuda => ("cuda_kernels.h", "../cuda/cu"),
+        };
+        let mut tu = source(m, d);
         writeln!(
             tu,
-            "#include \"{}\"",
-            root.join("tests/host/msl_kernels.h").display()
+            "#include \"{}\"\n{head}",
+            root.join("tests/host").join(shim).display()
         )
         .unwrap();
-        for name in kernels {
-            tu += &std::fs::read_to_string(root.join("../metal/msl").join(name)).unwrap();
+        for name in included {
+            tu += &std::fs::read_to_string(root.join(kernels).join(name)).unwrap();
         }
-        writeln!(
-            tu,
-            "static const ulong COLLIDING = {}ul;",
-            trapped_key::COLLIDING_KEY
-        )
-        .unwrap();
         tu.push_str(main);
         sanitized(tag, &tu)
+    }
+
+    /// `kernels_of` the model whose second state has no key and whose first holds the key a
+    /// stand-in for it would take
+    fn trapped_key_kernels(
+        tag: &str,
+        d: Dialect,
+        live: bool,
+        head: &str,
+        included: &[&str],
+        main: &str,
+    ) -> String {
+        let colliding = format!(
+            "{head}static const ws_u64 COLLIDING = {}ull;\n",
+            trapped_key::COLLIDING_KEY
+        );
+        kernels_of(
+            &trapped_key::module(live),
+            tag,
+            d,
+            &colliding,
+            included,
+            main,
+        )
     }
 
     /// The plain and ordered searches stop with the encoding error at the state without a key,
@@ -349,7 +351,9 @@ int main() {
     fn msl_searches_stop_at_a_state_without_a_key() {
         let out = trapped_key_kernels(
             "msl-key-bfs",
+            Dialect::Msl,
             false,
+            "",
             &["bfs.metal"],
             "
 int main() {
@@ -392,7 +396,9 @@ int main() {
     fn msl_compact_searches_stop_at_a_state_without_a_key() {
         let out = trapped_key_kernels(
             "msl-key-compact",
+            Dialect::Msl,
             false,
+            "",
             &["bfs.metal", "compact.metal"],
             "
 int main() {
@@ -424,7 +430,9 @@ int main() {
     fn msl_liveness_recording_stops_at_a_state_without_a_key() {
         let out = trapped_key_kernels(
             "msl-key-live",
+            Dialect::Msl,
             true,
+            "",
             &["bfs.metal", "live.metal"],
             "
 int main() {
@@ -462,7 +470,9 @@ int main() {
     fn msl_traces_mark_a_state_without_a_key() {
         let out = trapped_key_kernels(
             "msl-key-trace",
+            Dialect::Msl,
             false,
+            "",
             &["trace.metal"],
             "
 int main() {
@@ -491,9 +501,222 @@ int main() {
         );
     }
 
+    /// Runs cuda/cu/bfs.cuh on the same model, with its parallel or its ordered seed
+    fn cuda_key_kernels(name: &str, ordered: bool, main: &str) -> String {
+        trapped_key_kernels(
+            &format!("cuda-key-{name}-{ordered}"),
+            Dialect::Cuda,
+            false,
+            &format!("#define WS_ORDERED_SEED {}\n", u32::from(ordered)),
+            &["bfs.cuh"],
+            main,
+        )
+    }
+
+    /// CUDA's searches stop as Metal's do: the seed keeps Init's state, and the level that
+    /// reaches the state without a key records the encoding error and keeps nothing
+    #[test]
+    fn cuda_searches_stop_at_a_state_without_a_key() {
+        const MAIN: &str = "
+int main() {
+    const ws_u64 cap = 1024ull;
+    std::vector<ws_u64> cur{0ull}, next(4), table(cap), stats(WS_ST_WORDS);
+    ws_u64 len = 0;
+    ws_seed(cur.data(), 1, next.data(), &len, 4, table.data(), cap, stats.data(), 0, 0);
+    printf(\"seed err=%llu added=%llu held=%d\\n\", stats[WS_ST_ERR], stats[WS_ST_ADDED], table[ws_slot_of(COLLIDING, cap)] == COLLIDING);
+    len = 0;
+    ws_expand(cur.data(), 1, next.data(), &len, 4, table.data(), cap, stats.data(), 0, 0);
+    printf(\"expand err=%llu added=%llu next=%llu\\n\", stats[WS_ST_ERR], stats[WS_ST_ADDED], len);
+#if WS_ORDERED_SEED
+    std::vector<ws_u64> cand(4), cand_fp(4), cand_key(4);
+    ws_u64 cands = 0;
+    stats.assign(WS_ST_WORDS, 0);
+    ws_expand_sym(cur.data(), 0, 1, cand.data(), cand_fp.data(), cand_key.data(), &cands, 4, table.data(), cap, stats.data(), 0);
+    printf(\"ordered err=%llu candidates=%llu\\n\", stats[WS_ST_ERR], cands);
+#endif
+    return 0;
+}
+";
+        let encoding = warpspec_abi::ERR_ENCODING;
+        let plain = format!("seed err=0 added=1 held=1\nexpand err={encoding} added=1 next=0\n");
+        assert_eq!(cuda_key_kernels("bfs", false, MAIN), plain);
+        assert_eq!(
+            cuda_key_kernels("bfs", true, MAIN),
+            format!("{plain}ordered err={encoding} candidates=0\n")
+        );
+    }
+
+    /// The compact and spilled searches' kernels record the encoding error and keep neither the
+    /// state nor a key for it
+    #[test]
+    fn cuda_compact_searches_stop_at_a_state_without_a_key() {
+        let out = cuda_key_kernels(
+            "compact",
+            true,
+            "
+int main() {
+    const ws_u64 nb = 16ull, unwritten = 7ull;
+    std::vector<ws_u64> cur{0ull}, bad{1ull}, next(4), set(nb * WS_CSET_WORDS), stats(WS_ST_WORDS);
+    ws_u64 len = 0;
+    ws_filter(bad.data(), 1, next.data(), &len, 4, set.data(), nb, stats.data());
+    printf(\"filter err=%llu misses=%llu\\n\", stats[WS_ST_ERR], len);
+    stats.assign(WS_ST_WORDS, 0);
+    ws_vinsert(bad.data(), 1, set.data(), nb, stats.data());
+    ws_u64 held = 0;
+    for (ws_u64 w : set) { held |= w; }
+    printf(\"insert err=%llu lost=%llu held=%d\\n\", stats[WS_ST_ERR], stats[WS_SET_LOST], held != 0);
+    stats.assign(WS_ST_WORDS, 0);
+    std::vector<ws_u64> cand(4), cand_fp(4), cand_key(4);
+    ws_u64 cands = 0;
+    ws_expand_sym(cur.data(), 0, 1, cand.data(), cand_fp.data(), cand_key.data(), &cands, 4, set.data(), nb, stats.data(), WS_FLAG_CSET);
+    printf(\"ordered err=%llu candidates=%llu\\n\", stats[WS_ST_ERR], cands);
+    stats.assign(WS_ST_WORDS, 0);
+    ws_u64 fp = unwritten;
+    ws_fingerprints(cur.data(), 1, &fp, stats.data());
+    printf(\"keyed err=%llu right=%d\\n\", stats[WS_ST_ERR], fp == COLLIDING);
+    fp = unwritten;
+    ws_fingerprints(bad.data(), 1, &fp, stats.data());
+    printf(\"unkeyed err=%llu written=%d\\n\", stats[WS_ST_ERR], fp != unwritten);
+    return 0;
+}
+",
+        );
+        let encoding = warpspec_abi::ERR_ENCODING;
+        assert_eq!(
+            out,
+            format!(
+                "filter err={encoding} misses=0\ninsert err={encoding} lost=0 held=0\nordered err={encoding} candidates=0\nkeyed err=0 right=1\nunkeyed err={encoding} written=0\n"
+            )
+        );
+    }
+
+    /// CUDA's counterexample kernels give the state the code the host refuses
+    #[test]
+    fn cuda_traces_mark_a_state_without_a_key() {
+        let out = cuda_key_kernels(
+            "trace",
+            false,
+            "
+int main() {
+    std::vector<ws_u64> cur{0ull}, first{0ull}, words(4), fp(4), site(4), cursor(4), pit(4), init{1ull};
+    std::vector<ws_u32> code(4), slot(4), copy(4), outcome(4), inv(4), pcode(4), pslot(4), pafter(4);
+    ws_tr_emit(cur.data(), 1, first.data(), words.data(), fp.data(), code.data(), slot.data(), first.data(), pcode.data(), pslot.data(), pafter.data(), pit.data());
+    printf(\"emit word=%llu code=%u\\n\", words[0], code[0]);
+    ws_tr_ordered(cur.data(), 1, first.data(), slot.data(), copy.data(), outcome.data(), code.data(), site.data(), cursor.data(), words.data(), fp.data(), inv.data());
+    printf(\"ordered kept=%d code=%u\\n\", outcome[0] == TRACED_KEPT, inv[0]);
+    ws_u32 eval = 0;
+    ws_tr_eval(init.data(), 1, fp.data(), &eval);
+    printf(\"eval code=%u\\n\", eval);
+    return 0;
+}
+",
+        );
+        let refused = warpspec_abi::INV_OVERFLOW;
+        assert_eq!(
+            out,
+            format!(
+                "emit word=1 code={refused}\nordered kept=1 code={refused}\neval code={refused}\n"
+            )
+        );
+    }
+
+    /// Two ends in one level, in either order: the search stops with every one's bit, never
+    /// passing, and the ordered records say of each state what it came to, so the host takes the
+    /// first as TLC does. A state that violates an invariant before another traps is a violation
+    #[test]
+    fn a_trap_hides_no_violation_and_passes_for_none() {
+        use trap_order::{End, LEVELS, parent};
+        const MSL: &str = "
+int main() {
+    const uint k = 18u;
+    for (ulong parent : PARENTS) {
+        std::vector<ulong> cur{parent}, next(4), first{0ul}, words(4), fp(4), site(4), cursor(4);
+        std::vector<uint> ctl(WS_CTL_WORDS), code(4), slot(4), copy(4), outcome(4), inv(4);
+        std::vector<atomic_uint> table(2ul << k), stats(WS_ST_WORDS), len(1);
+        Args a{1ul, 4ul, k, 0u, 0u, 0u};
+        ctl[WS_CTL_N] = 1u;
+        ws_expand(cur.data(), next.data(), len.data(), table.data(), stats.data(), a, ctl.data(), 0u);
+        TrArgs t{1ul};
+        ws_tr_ordered(cur.data(), first.data(), slot.data(), copy.data(), outcome.data(), code.data(), site.data(), cursor.data(), words.data(), fp.data(), inv.data(), t, 0u);
+        printf(\"%u %u %u %u\\n\", stats[WS_ST_ERR].v, stats[WS_ST_INV].v, inv[0], inv[1]);
+    }
+    std::vector<ulong> cur{NO_STEP}, next(4), sites(1);
+    std::vector<uint> ctl(WS_CTL_WORDS), kids(1), generated(1), over(1), pruned(1);
+    std::vector<atomic_uint> table(2ul << k), stats(WS_ST_WORDS), len(1);
+    Args a{1ul, 4ul, k, 0u, 0u, 0u};
+    ctl[WS_CTL_N] = 1u;
+    ws_expand(cur.data(), next.data(), len.data(), table.data(), stats.data(), a, ctl.data(), 0u);
+    TrArgs t{1ul};
+    ws_tr_count(cur.data(), kids.data(), generated.data(), over.data(), sites.data(), pruned.data(), t, 0u);
+    printf(\"%u %u %u\\n\", stats[WS_ST_ERR].v, len[0].v, generated[0]);
+    return 0;
+}
+";
+        const CUDA: &str = "
+int main() {
+    const ws_u64 cap = 1024ull;
+    for (ws_u64 parent : PARENTS) {
+        std::vector<ws_u64> cur{parent}, next(4), first{0ull}, words(4), fp(4), site(4), cursor(4), table(cap), stats(WS_ST_WORDS);
+        std::vector<ws_u32> code(4), slot(4), copy(4), outcome(4), inv(4);
+        ws_u64 len = 0;
+        ws_expand(cur.data(), 1, next.data(), &len, 4, table.data(), cap, stats.data(), 0, 0);
+        ws_tr_ordered(cur.data(), 1, first.data(), slot.data(), copy.data(), outcome.data(), code.data(), site.data(), cursor.data(), words.data(), fp.data(), inv.data());
+        printf(\"%llu %llu %u %u\\n\", stats[WS_ST_ERR], stats[WS_ST_INV], inv[0], inv[1]);
+    }
+    std::vector<ws_u64> cur{NO_STEP}, next(4), sites(1), table(cap), stats(WS_ST_WORDS);
+    std::vector<ws_u32> kids(1), generated(1), over(1), pruned(1);
+    ws_u64 len = 0;
+    ws_expand(cur.data(), 1, next.data(), &len, 4, table.data(), cap, stats.data(), 0, 0);
+    ws_tr_count(cur.data(), 1, kids.data(), generated.data(), over.data(), sites.data(), pruned.data());
+    printf(\"%llu %llu %u\\n\", stats[WS_ST_ERR], len, generated[0]);
+    return 0;
+}
+";
+        let parents = LEVELS.map(|p| format!("{}ull", parent(p)));
+        let parents = format!(
+            "static const ws_u64 NO_STEP = {}ull, PARENTS[] = {{{}}};\n",
+            trap_order::NO_STEP,
+            parents.join(", ")
+        );
+        let m = trap_order::module(parent(LEVELS[0]));
+        for (d, tag, head, included, main) in [
+            (
+                Dialect::Msl,
+                "msl-order",
+                "",
+                &["bfs.metal", "trace.metal"][..],
+                MSL,
+            ),
+            (
+                Dialect::Cuda,
+                "cuda-order",
+                "#define WS_ORDERED_SEED 0\n",
+                &["bfs.cuh"],
+                CUDA,
+            ),
+        ] {
+            let out = kernels_of(&m, tag, d, &format!("{head}{parents}"), included, main);
+            let (levels, step) = out.trim_end().rsplit_once('\n').expect("a last line");
+            let (encoding, saturated) = (warpspec_abi::ERR_ENCODING, warpspec_abi::SATURATED);
+            assert_eq!(step, format!("{encoding} 0 {saturated}"), "{tag}: no step");
+            assert_eq!(levels.lines().count(), LEVELS.len(), "{tag}");
+            for (line, pair) in levels.lines().zip(LEVELS) {
+                let (err, code) = End::level(pair);
+                let key = match code {
+                    0 => 0,
+                    code => warpspec_abi::kernel::INV_KEY_TOP - code,
+                };
+                let [a, b] = pair.map(End::code);
+                let host = if a == 0 { b } else { a };
+                assert_eq!(host, End::first(pair).code(), "{tag}: {pair:?}");
+                assert_eq!(line, format!("{err} {key} {a} {b}"), "{tag}: {pair:?}");
+            }
+        }
+    }
+
     /// A trace walk that traps gives the count the host refuses to lay out
     #[test]
-    fn msl_trace_walks_saturate_on_a_trap() {
+    fn trace_walks_saturate_on_a_trap() {
         let mut m = fixtures::slot();
         m.func("build", U32, false, |f| {
             let s = f.param("s", state(), Pass::Ref)?;
@@ -506,32 +729,33 @@ int main() {
             ))
         })
         .unwrap();
-        let mut tu = harness::host_source(&m.finish().unwrap(), Dialect::Msl);
-        tu.push_str(
-            "
+        let m = m.finish().unwrap();
+        const MAIN: &str = "
 struct Sink {
-    ulong kept = 0;
-    bool trace_kept(uint, uint, const State& t) { kept = t[0]; return false; }
+    unsigned long long kept = 0;
+    bool trace_kept(ws_u32, ws_u32, const State& t) { kept = t[0]; return false; }
     template <typename... A> bool trace_overflow(A...) { return false; }
     template <typename... A> bool trace_pruned(A...) { return false; }
 };
 int main() {
-    for (ulong x = 0; x < 3; x++) {
+    for (ws_u64 x = 0; x < 3; x++) {
         State s{{x}};
         Sink k;
-        uint n = traced_successors(s, k);
-        printf(\"%u %lu\\n\", n, n == 1u ? k.kept : 0ul);
+        ws_u32 n = traced_successors(s, k);
+        printf(\"%u %llu\\n\", n, n == 1u ? k.kept : 0ull);
     }
     return 0;
 }
-",
-        );
-        assert_eq!(sanitized("msl-trace", &tu), "1 0\n4294967295 0\n1 60\n");
+";
+        for (d, name) in DIALECTS {
+            let out = sanitized(&format!("{name}-trace"), &(source(&m, d) + MAIN));
+            assert_eq!(out, "1 0\n4294967295 0\n1 60\n", "{name}");
+        }
     }
 
     /// A liveness atom that traps gives the one code the host never reads as an atom's error
     #[test]
-    fn msl_liveness_atoms_report_a_trap() {
+    fn liveness_atoms_report_a_trap() {
         let word = |k| Expr {
             ty: U64,
             kind: ExprKind::Int(k),
@@ -554,25 +778,30 @@ int main() {
                 .stmts
                 .insert(0, Stmt::Expr(Expr { ty: U64, kind: q }));
         }
-        let mut tu = harness::host_source(&m, Dialect::Msl);
-        tu.push_str(
-            "
+        const MAIN: &str = "
 int main() {
-    for (ulong x = 0; x < 2; x++) {
+    for (ws_u64 x = 0; x < 2; x++) {
         State s{{x}}, t{{x + 1}};
-        array<ulong, LIVE_SW> sb{};
-        array<ulong, LIVE_EW> eb{};
-        uint a = live_state(s, true, sb), b = live_step(s, t, true, eb);
-        printf(\"%u %u %lu\\n\", a, b, a == 0u ? eb[0] : 0ul);
+        WORDS<ws_u64, LIVE_SW> sb{};
+        WORDS<ws_u64, LIVE_EW> eb{};
+        ws_u32 a = live_state(s, true, sb), b = live_step(s, t, true, eb);
+        printf(\"%u %u %llu\\n\", a, b, a == 0u ? (unsigned long long)eb[0] : 0ull);
     }
     return 0;
 }
-",
-        );
+";
         let trapped = warpspec_lir::meta::LIVE_TRAPPED;
-        assert_eq!(
-            sanitized("msl-live", &tu),
-            format!("{trapped} {trapped} 0\n0 0 1\n")
-        );
+        for (d, name) in DIALECTS {
+            let words = match d {
+                Dialect::Msl => "array",
+                Dialect::Cuda => "ws_array",
+            };
+            let tu = format!("{}#define WORDS {words}\n{MAIN}", source(&m, d));
+            assert_eq!(
+                sanitized(&format!("{name}-live"), &tu),
+                format!("{trapped} {trapped} 0\n0 0 1\n"),
+                "{name}"
+            );
+        }
     }
 }

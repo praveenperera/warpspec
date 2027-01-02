@@ -19,8 +19,8 @@
 //!
 //! What traps in the other backends (an index out of range, a zero divisor, `MIN / -1`, code
 //! that cannot be reached) is undefined in C++, so it goes through a checked helper
-//! (`c/guard.rs`) unless a literal operand rules it out. The helper traps the kernel in CUDA and
-//! the process in a host build. MSL has no trap, so there every function takes the flag
+//! (`c/guard.rs`) unless a literal operand rules it out. MSL has no trap, and CUDA's would
+//! end the launch with everything the search found before it, so every function takes the flag
 //! `ws_trap`, which a failed check sets. From then on no loop goes round again and nothing
 //! reaches the sink, and the exported functions return codes no host takes for an answer:
 //! `successors` reports an encoding overflow, the trace walks a saturated count,

@@ -431,7 +431,7 @@ fn every_model_compiles_as_host_cpp() {
                         let code = emit(&GpuModule::try_from(m.clone()).ok()?, d).ok()?;
                         let key = match d {
                             Dialect::Msl => "ulong key; fingerprint(s, key)",
-                            Dialect::Cuda => "auto key = fingerprint(s)",
+                            Dialect::Cuda => "ws_u64 key; fingerprint(s, key)",
                         };
                         let tu = format!(
                             "{}{code}\ntemplate <typename T> struct ws_probe_sink {{ void generated() {{}} void overflow() {{}} void emit(const T&) {{}} }};\nint main() {{ State s{{}}; ws_probe_sink<State> k; {key}; return (int)(successors(s, k) + invariants_hold(s) + key + CHECK_DEADLOCK); }}\n",

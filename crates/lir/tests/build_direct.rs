@@ -446,14 +446,14 @@ fn wide_carrier_ops_match_a_native_reference_across_backends() {
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
             program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         for &(seed, s) in &inputs {
             for n in CARRIER_WORDS {
                 cpp.push_str(&format!(
-                    "    printf(\"c{n} %016llx\\n\", (unsigned long long)m_carrier_{n}({seed}ull, {s}u));\n"
+                    "    printf(\"c{n} %016llx\\n\", (unsigned long long)m_carrier_{n}({seed}ull, {s}u, ws_trap));\n"
                 ));
             }
         }
@@ -1273,7 +1273,7 @@ fn main() {{
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
             program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
@@ -1286,28 +1286,28 @@ fn main() {{
         };
         for &x in &xs {
             cpp.push_str(&format!(
-                "    printf(\"classify %08x\\n\", (unsigned)m_classify({}));\n",
+                "    printf(\"classify %08x\\n\", (unsigned)m_classify({}, ws_trap));\n",
                 i32_lit(x)
             ));
         }
         for &k in &ks {
             cpp.push_str(&format!(
-                "    printf(\"effects %016llx\\n\", (unsigned long long)m_effects({k}u));\n"
+                "    printf(\"effects %016llx\\n\", (unsigned long long)m_effects({k}u, ws_trap));\n"
             ));
         }
         for &g in &gs {
             cpp.push_str(&format!(
-                "    printf(\"guarded %08x\\n\", (unsigned)m_guarded({g}u));\n"
+                "    printf(\"guarded %08x\\n\", (unsigned)m_guarded({g}u, ws_trap));\n"
             ));
         }
         for &f in &fs {
             cpp.push_str(&format!(
-                "    printf(\"find %016llx\\n\", (unsigned long long)m_find({f}ull));\n"
+                "    printf(\"find %016llx\\n\", (unsigned long long)m_find({f}ull, ws_trap));\n"
             ));
         }
         for &(lo, hi) in &ranges {
             cpp.push_str(&format!(
-                "    printf(\"sum %016llx\\n\", (unsigned long long)m_sum_even((short){lo}, (short){hi}));\n"
+                "    printf(\"sum %016llx\\n\", (unsigned long long)m_sum_even((short){lo}, (short){hi}, ws_trap));\n"
             ));
         }
         cpp.push_str("    return 0;\n}\n");
@@ -1589,13 +1589,13 @@ fn main() {{
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
             program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         for k in ORDER_KS {
             cpp.push_str(&format!(
-                "    printf(\"order %016llx %016llx\\n\", (unsigned long long)m_order_trace({k}ull), (unsigned long long)m_order_hash({k}ull));\n"
+                "    printf(\"order %016llx %016llx\\n\", (unsigned long long)m_order_trace({k}ull, ws_trap), (unsigned long long)m_order_hash({k}ull, ws_trap));\n"
             ));
         }
         cpp.push_str("    return 0;\n}\n");
@@ -2063,7 +2063,7 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
         }
         rust.push_str(&format!("println!(\"{{}}\",m::{name}());\n"));
         cpp.push_str(&format!(
-            "printf(\"%llu\\n\",(unsigned long long)m_{name}(TRAP));\n"
+            "printf(\"%llu\\n\",(unsigned long long)m_{name}(ws_trap));\n"
         ));
         want.push(expected.to_string());
     }
@@ -2077,13 +2077,8 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
     );
     #[cfg(unix)]
     for (dialect, tag) in [(Dialect::Cuda, "cuda"), (Dialect::Msl, "msl")] {
-        // MSL's functions take the flag a failed check sets
-        let trap = match dialect {
-            Dialect::Msl => "static uint ws_trap = 0u;\n#define TRAP ws_trap\n",
-            Dialect::Cuda => "#define TRAP\n",
-        };
         let head = harness::host_source(&m, dialect);
-        let src = format!("{head}\n{trap}{cpp}return TRAP + 0;\n}}");
+        let src = format!("{head}\nstatic unsigned ws_trap = 0u;\n{cpp}return (int)ws_trap;\n}}");
         assert_eq!(harness::compile_and_run_cpp(&dir, tag, &src), want, "{tag}");
     }
     let _ = std::fs::remove_dir_all(dir);

@@ -605,6 +605,33 @@ bool fingerprint(thread const State& st, thread ulong& key) {
         assert_eq!(results, [Candidate::Trapped(vec![1])]);
     }
 
+    /// A level that holds a trap and a violation ends at the first of them in the order TLC
+    /// checks successors, as `tests/cuda_matrix.rs` checks on CUDA
+    #[test]
+    fn metal_keeps_the_order_of_a_trap_and_a_violation() {
+        use crate::test_support::trap_order::{End, LEVELS};
+        use warpspec_trace::{Candidate, OrderedEnd, reconstruct_ordered};
+
+        for pair in LEVELS {
+            let model = crate::test_support::trap_level(pair);
+            let out =
+                run(admit(&model), &Options::fixed(MIN_SLOTS_LOG2, 64)).expect("the search runs");
+            let stop = out.stop.expect("neither a trap nor a violation passes");
+            assert_eq!((stop.err, stop.inv), End::level(pair), "{pair:?}");
+
+            let mut tracer = crate::trace::Tracer::new(admit(&model)).expect("the trace kernels");
+            let path = reconstruct_ordered(&mut tracer, 100).expect("the ordered replay");
+            assert_eq!(path.end, OrderedEnd::Successor, "{pair:?}");
+            let last = path.edges().last().expect("a step").result.clone();
+            let end = End::first(pair);
+            let violated =
+                matches!(&last, Candidate::Kept { state, code: 1, .. } if *state == [end.state()]);
+            let trapped = last == Candidate::Trapped(vec![end.state()]);
+            let want = (end.code() == 1, end.code() != 1);
+            assert_eq!((violated, trapped), want, "{pair:?}: {last:?}");
+        }
+    }
+
     #[test]
     fn a_full_metal_table_still_reports_a_deadlock() {
         let gpu = Gpu::new().expect("a Metal device");

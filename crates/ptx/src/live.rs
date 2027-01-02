@@ -41,8 +41,8 @@ use warpspec_lir::ir::{self, Int, Module, Pass, Ty};
 use warpspec_lir::meta::LiveMeta;
 
 use crate::Target;
-use crate::isa::{Class, Module as Ptx};
-use crate::kernels::{ERR_TABLE_FULL, FINGERPRINT_FN, INVARIANTS_FN, Kernels};
+use crate::isa::Module as Ptx;
+use crate::kernels::{ERR_TABLE_FULL, Kernels};
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R};
 use product::Prod;
 use record::{Rec, insert_fn, resolve};
@@ -220,10 +220,8 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
         ew: live.step_words() as u64,
     };
     let mut funcs = vec![
-        rec.k
-            .state_fn(&mut data, FINGERPRINT_FN, "fingerprint", Class::B64)?,
-        rec.k
-            .state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
+        rec.k.fingerprint_fn(&mut data)?,
+        rec.k.invariants_fn(&mut data)?,
         insert_fn(),
         rec.atoms_fn(&mut data)?,
         rec.step_fn(&mut data)?,

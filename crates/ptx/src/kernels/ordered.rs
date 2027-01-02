@@ -11,11 +11,11 @@ use crate::kernels::frame::{
     store_state, stride_loop, tid, update,
 };
 use crate::kernels::key::Key;
-use crate::kernels::model::{invariant_code, state_val};
+use crate::kernels::model::invariant_code;
 use crate::kernels::table::{contains, insert, publish_full};
 use crate::kernels::tally::Failures;
 use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels};
-use crate::lower::{DataSet, PrunedCodes, R, Sink, Val, translate};
+use crate::lower::{DataSet, PrunedCodes, R, Sink};
 
 /// Sink for deterministic SYMMETRY/VIEW span expansion (`ws_expand_sym`): probes the read-only
 /// visited set (FpTable or CSet) and writes non-visited candidates with `(parent << 32) | ord`
@@ -48,8 +48,8 @@ impl Sink for SymSink {
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
         let w = state.len() as u64;
         update(b, Op2::Add, It::U64, self.gen_in, 1);
-        let key = Key::of(b, &state);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
+        let key = Key::of(b, &state, missing);
         let emit_cand = b.label();
         let no_probe = b.setp(Cmp::Eq, It::U64, self.cap_or_nb, 0);
         b.branch(no_probe, true, emit_cand);
@@ -95,6 +95,9 @@ impl Sink for SymSink {
         b.goto(done);
         b.place(over);
         self.fail.add(b, ERR_FRONTIER_FULL);
+        b.goto(done);
+        b.place(missing);
+        self.fail.add(b, ERR_ENCODING);
         b.place(done);
     }
 
@@ -181,18 +184,7 @@ impl Kernels<'_, '_> {
         let src_idx = b.op2(Op2::Add, It::U64, base_in, i);
         let a = entry_addr(&mut b, cur, src_idx, self.w);
         let s = load_state(&mut b, a, self.w);
-        let f = self.cx.func("successors")?;
-        let count = translate(
-            self.cx,
-            data,
-            &mut b,
-            f,
-            vec![state_val(&s)],
-            Some(&sink as &dyn Sink),
-        )?;
-        let Val::S(count) = count else {
-            return Err("successors returns no count".into());
-        };
+        let count = self.successors(data, &mut b, &s, &sink)?;
         sink.fail.deadlock(&mut b, count, check);
         next_index(&mut b, i, top);
         b.place(done);

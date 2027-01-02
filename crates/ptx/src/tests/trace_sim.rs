@@ -7,7 +7,7 @@ use super::*;
 use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_abi::walk::{MAX_DEVICE_RETRIES, Rng, StepRule, visiting_order};
 use warpspec_abi::{BuildOutcome, TracedBuild, pack_build};
-use warpspec_abi::{NO_SITE, TRUNCATED_SITE};
+use warpspec_abi::{NO_SITE, SATURATED, TRUNCATED_SITE};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_lir::{VerifiedModule, VerifyError};
 
@@ -40,15 +40,12 @@ fn pruned_checks_fold_into_the_search() {
     assert!(m.meta.checks.pruned_codes().is_some() && crate::emit(&gpu(&m), target).is_ok());
     let p = ptx(&m);
     let levels = ptx_search(&m, &p, 400, 0, u64::MAX);
-    let (st, _) = levels.last().and_then(Clone::clone).expect("a last level");
+    let (st, _) = levels.last().expect("a last level");
     assert_eq!(st[3], ERR_INVARIANT, "{levels:?}");
     assert_eq!(st[4], 0xffff_ffff - 1, "Inv is code 1");
     // the search lowered without the checks passes the same states
     let clean = ptx_search(&dropped, &ptx(&dropped), 400, 0, u64::MAX);
-    assert!(
-        clean.iter().flatten().all(|(st, _)| st[3] == 0),
-        "{clean:?}"
-    );
+    assert!(clean.iter().all(|(st, _)| st[3] == 0), "{clean:?}");
 
     let mut compared = 0;
     for (name, m, _) in trace_models().filter(|(_, m, _)| m.meta.checks.pruned_codes().is_some()) {
@@ -355,22 +352,31 @@ fn module_without_build_view_checks(m: &Module) -> Option<Module> {
 }
 
 /// The three trace kernels on state `s` alone, each launched as the host does: count, then
-/// emit from offsets that leave a gap before the state's records
+/// emit from offsets that leave a gap before the state's records; `None` where a walk, a key or
+/// an invariant trapped, which the host refuses
 fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
     let mut mc = Machine::new(p);
     let cur = mc.mem.buffer(w);
     mc.mem.write_words(cur, s);
     let (fp, code) = (mc.mem.buffer(1), mc.mem.buffer(1));
-    sim(mc.launch("ws_tr_eval", &[cur, 1, fp, code], 1))?;
+    mc.launch("ws_tr_eval", &[cur, 1, fp, code], 1)
+        .expect("the kernel runs");
     let (fp, code) = (mc.mem.words(fp, 1)[0], u32s(&mc, code, 1)[0]);
+    if code == INV_OVERFLOW {
+        return None;
+    }
     let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
     let site = mc.mem.buffer(1);
-    sim(mc.launch(
+    mc.launch(
         "ws_tr_count",
         &[cur, 1, counts[0], counts[1], counts[2], site, counts[3]],
         1,
-    ))?;
+    )
+    .expect("the kernel runs");
     let [kids, generated, over, npruned] = [0, 1, 2, 3].map(|k| u32s(&mc, counts[k], 1)[0] as u64);
+    if generated == u64::from(SATURATED) {
+        return None;
+    }
     let site = mc.mem.words(site, 1)[0];
     // records go from index 2 on, so an offset the kernel ignores would show
     let (at, pat) = (2u64, 3u64);
@@ -391,19 +397,23 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
         mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn * famw),
     );
-    sim(mc.launch(
+    mc.launch(
         "ws_tr_emit",
         &[
             cur, 1, first, out, fps, codes, slots, pfirst, pcode, pslot, pafter, pit,
         ],
         1,
-    ))?;
+    )
+    .expect("the kernel runs");
     let states = mc.mem.words(out, n * w);
     let (fps, codes, slots) = (
         mc.mem.words(fps, n),
         u32s(&mc, codes, n),
         u32s(&mc, slots, n),
     );
+    if codes[at as usize..].contains(&INV_OVERFLOW) {
+        return None;
+    }
     let kept = (at..n)
         .map(|i| {
             let i = i as usize;
@@ -570,6 +580,7 @@ fn build_program<P: Purpose>(m: &Verified<P>) -> Ptx {
         cursor.leaves(&mut params);
         args.push(cursor);
     }
+    let trapped = body.label();
     let (result, outputs) = crate::lower::translate_out(
         &cx,
         &mut data,
@@ -577,6 +588,7 @@ fn build_program<P: Purpose>(m: &Verified<P>) -> Ptx {
         cx.func("build").unwrap(),
         args,
         None,
+        trapped,
     )
     .unwrap();
     let mut rets = Vec::new();
@@ -906,7 +918,7 @@ fn arithmetic_limit_stops_the_trace_and_search() {
     }
     let levels = ptx_search(&m, &p, 4, 0, u64::MAX);
     assert_eq!(levels, interp_search(&m, &it, 4, false));
-    let (stats, _) = levels.last().and_then(Clone::clone).unwrap();
+    let (stats, _) = levels.last().unwrap();
     assert_eq!(stats[3], ERR_ENCODING);
 }
 
@@ -1340,7 +1352,7 @@ fn trace_count_saturates_kept_successors_past_a_u32() {
         &m.meta.init,
     );
     let (n, builds) = interp_builds(&it, &m.meta.init).unwrap();
-    assert_eq!(n, warpspec_abi::SATURATED);
+    assert_eq!(n, SATURATED);
     assert_eq!(builds.0.iter().map(|b| b.1).collect::<Vec<_>>(), counts);
     let p = ptx(&m);
     let mut mc = Machine::new(&p);
@@ -1349,11 +1361,11 @@ fn trace_count_saturates_kept_successors_past_a_u32() {
     mc.mem.write_words(cur, &m.meta.init);
     let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
     let site = mc.mem.buffer(1);
-    sim(mc.launch(
+    mc.launch(
         "ws_tr_count",
         &[cur, 1, counts[0], counts[1], counts[2], site, counts[3]],
         1,
-    ))
+    )
     .expect("no trap");
     let got = [0, 1, 2, 3].map(|k| u32s(&mc, counts[k], 1)[0]);
     // kids, generated, over, npruned
@@ -1960,12 +1972,12 @@ fn ptx_run(m: &Module, p: &Ptx, traces: u64, depth: u64, seed: u64, dl: bool, ch
         let n = chunk.min(traces - base);
         mc.mem.write_words(stop, &[u64::MAX]);
         let args = [init, n_init, seed, base, n, cur, walks];
-        sim(mc.launch("ws_sim_start", &args, n)).expect("the start runs");
+        mc.launch("ws_sim_start", &args, n).expect("the start runs");
         for launch in 0.. {
             assert!(launch <= depth.div_ceil(SEG), "walks still running");
             mc.mem.zero(alive, 1);
             let args = [cur, walks, n, depth, SEG, u64::from(dl), stop, alive, 0];
-            sim(mc.launch("ws_sim_walk", &args, n)).expect("the walks run");
+            mc.launch("ws_sim_walk", &args, n).expect("the walks run");
             if mc.mem.words(alive, 1)[0] == 0 {
                 break;
             }
@@ -2006,7 +2018,8 @@ fn ptx_replay(
     let n_init = m.meta.init.len() as u64 / w;
     let (path, out) = (mc.mem.buffer((depth + 1) * w), mc.mem.buffer(WALK));
     let args = [init, n_init, seed, id, depth, u64::from(dl), path, out];
-    sim(mc.launch("ws_sim_replay", &args, 1)).expect("the replay runs");
+    mc.launch("ws_sim_replay", &args, 1)
+        .expect("the replay runs");
     let e = walk_of(&mc.mem.words(out, WALK));
     let states = mc.mem.words(path, (e.steps + 1) * w);
     (e, states.chunks(w as usize).map(<[u64]>::to_vec).collect())
@@ -2098,7 +2111,7 @@ fn simulation_matches_the_interpreter() {
     let mut mc = Machine::new(&p);
     let (buf, codes) = (mc.mem.buffer(init.len() as u64), mc.mem.buffer(n));
     mc.mem.write_words(buf, &init);
-    sim(mc.launch("ws_sim_init", &[buf, n, codes], n)).expect("runs");
+    mc.launch("ws_sim_init", &[buf, n, codes], n).expect("runs");
     let want: Vec<u64> = init
         .chunks(m.meta.words as usize)
         .map(|s| scalar(&interp_call(&it, "invariants_hold", s, None).expect("a code")))
@@ -2147,7 +2160,8 @@ fn init_order_resolves_earliest_failing_initial_state() {
         mc.mem.write_words(cur, &meta.init);
         let fp = mc.mem.buffer(n.max(1));
         let code = mc.mem.buffer(n.div_ceil(2).max(1));
-        sim(mc.launch("ws_tr_eval", &[cur, n, fp, code], n)).expect("ws_tr_eval runs");
+        mc.launch("ws_tr_eval", &[cur, n, fp, code], n)
+            .expect("ws_tr_eval runs");
         let fps = mc.mem.words(fp, n);
         let codes = u32s(&mc, code, n);
         (meta, fps, codes)
@@ -2330,9 +2344,13 @@ fn interp_builds(it: &Interp, s: &[u64]) -> Option<(u32, Builds)> {
 }
 
 /// The interpreter's ordered walk from `s`: what it returns and its records, one per copy;
-/// `None` where a call panics, and no records where they pass [`ORDERED_RECORDS`]
+/// `None` where a call panics or the count saturates, which the host refuses alike, and no
+/// records where they pass [`ORDERED_RECORDS`]
 fn interp_ordered(it: &Interp, s: &[u64]) -> Option<(u32, Option<Vec<OrderedRec>>)> {
     let (n, builds) = interp_builds(it, s)?;
+    if n == SATURATED {
+        return None;
+    }
     if u64::from(n) > ORDERED_RECORDS {
         return Some((n, None));
     }
@@ -2370,12 +2388,16 @@ fn ptx_ordered(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<(u32, Option<Vec
     mc.mem.write_words(cur, s);
     let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
     let site = mc.mem.buffer(1);
-    sim(mc.launch(
+    mc.launch(
         "ws_tr_count",
         &[cur, 1, counts[0], counts[1], counts[2], site, counts[3]],
         1,
-    ))?;
+    )
+    .expect("the kernel runs");
     let generated = u32s(&mc, counts[1], 1)[0];
+    if generated == SATURATED {
+        return None;
+    }
     if u64::from(generated) > ORDERED_RECORDS {
         return Some((generated, None));
     }
@@ -2397,13 +2419,14 @@ fn ptx_ordered(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<(u32, Option<Vec
         mc.mem.buffer(n * w),
         mc.mem.buffer(n),
     );
-    sim(mc.launch(
+    mc.launch(
         "ws_tr_ordered",
         &[
             cur, 1, first, slot, copy, outcome, code, site, cursor, words, key, inv,
         ],
         1,
-    ))?;
+    )
+    .expect("the kernel runs");
     let (slots, copies, outcomes, codes, invs) = (
         u32s(&mc, slot, n),
         u32s(&mc, copy, n),
@@ -2417,6 +2440,9 @@ fn ptx_ordered(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<(u32, Option<Vec
         mc.mem.words(words, n * w),
         mc.mem.words(key, n),
     );
+    if invs[at as usize..].contains(&INV_OVERFLOW) {
+        return None;
+    }
     let (w, famw) = (w as usize, famw as usize);
     let records = (at as usize..n as usize)
         .map(|i| OrderedRec {
@@ -2796,11 +2822,11 @@ fn fixture_boundary_pruned_buffers_and_full_table() {
     assert_eq!(
         levels,
         [
-            Some(([0, 1, 1, 0, 0], m.meta.init.clone())),
-            Some((
+            ([0, 1, 1, 0, 0], m.meta.init.clone()),
+            (
                 [2, 2, 1, ERR_TABLE_FULL | ERR_INVARIANT, 0xffff_fffe],
                 vec![]
-            ))
+            )
         ]
     );
     let mut mc = Machine::new(&p);

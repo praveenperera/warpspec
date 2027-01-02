@@ -31,9 +31,9 @@
 //! Where each part lives:
 //!
 //! - `key.rs`: [`Key`], a state's key. Probes and inserts take one, and only a state, or a place
-//!   that holds a key, gives one
-//! - `model.rs`: the model's device functions. Every kernel gets a state's invariant code from
-//!   [`invariant_code`]
+//!   that holds a key, gives one, so a kernel says what it does with a state whose key trapped
+//! - `model.rs`: the model's device functions and what a trap in each gives. Every kernel gets a
+//!   state's invariant code from [`invariant_code`]
 //! - `tally.rs`: what a thread counts and which failures it met, and how each failure sets its
 //!   error bit ([`Tally`])
 //! - `table.rs`: the table of keys, the dense bitmap and `ws_rehash`
@@ -54,13 +54,13 @@ mod tally;
 use warpspec_lir::{GpuModule, Purpose, opt};
 
 use crate::Target;
-use crate::isa::{Class, Module as Ptx};
+use crate::isa::Module as Ptx;
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R};
 pub(crate) use frame::{
     Param, entry, entry_addr, func, func_n, kernel_params, load_state, mov, params, ret_with,
     shfl64, store_state, tid, update,
 };
-pub(crate) use key::Key;
+pub(crate) use key::{Key, key_and_code};
 pub(crate) use level::BfsSink;
 pub(crate) use model::{entry_points, invariant_code, state_val};
 pub(crate) use table::{MAX_PROBE, poll_full, publish_full, slot_of};
@@ -87,8 +87,8 @@ pub(crate) fn module<P: Purpose>(model: &GpuModule<P>, target: Target) -> R<Ptx>
         pruned: PrunedCodes::of(&m.meta),
     };
     let mut funcs = vec![
-        k.state_fn(&mut data, FINGERPRINT_FN, "fingerprint", Class::B64)?,
-        k.state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
+        k.fingerprint_fn(&mut data)?,
+        k.invariants_fn(&mut data)?,
         k.cset_has_fn(),
         k.cset_add_fn(),
         if ordered_seed {

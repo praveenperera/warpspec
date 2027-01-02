@@ -65,16 +65,19 @@ Evaluating a state's fingerprint can trap. Such a state must not be looked up,
 inserted or taken for a repeat, on any backend.
 
 1. Each kernel language has one function that asks the model for a key: `ws_key`
-   and `ws_key_and_code` in `crates/metal/msl/prelude.metal`, `ws_key` in
-   `crates/cuda/cu/bfs.cuh`, and `Key::of` in `crates/ptx/src/kernels/key.rs`,
-   whose type is all a PTX probe or insert accepts. Metal has no trap, so its
-   helpers return no key and set the encoding error. On CUDA the trap ends the
-   launch before the helper returns.
+   and `ws_key_and_code` in `crates/metal/msl/prelude.metal` and in
+   `crates/cuda/cu/bfs.cuh`, and `Key::of` and `key_and_code` in
+   `crates/ptx/src/kernels/key.rs`. `Key` is all a PTX probe or insert accepts.
+   A trap in the model's code never ends a launch: every backend gives no key
+   and sets the encoding error.
 2. This crate reads the encoding error as a stop. After the initial states it
    asks each one for its key and code again, and `ModelMeta::first_init_failure`
-   refuses a trapped one rather than pass over it.
+   refuses a trapped one rather than pass over it. In a later level the table
+   and the parents are intact, so the stop keeps the steps to the parent of the
+   state.
 3. The tests are `crates/gpu/src/mock/bfs/keys.rs` here,
    `crates/lir/tests/trap_parity.rs` for Metal and CUDA C++, and
+   `crates/ptx/src/tests/trapped_state.rs` and
    `crates/ptx/src/tests/trap_parity.rs` for PTX.
 
 ## Tests

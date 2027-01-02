@@ -10,13 +10,16 @@
 //! Integers keep Rust's release semantics: arithmetic wraps, an 8- or 16-bit result is
 //! normalized back into its 32-bit register, shift amounts are masked to the width (PTX clamps
 //! them), and what a release build panics on (a zero divisor, `MIN / -1`, an index out of
-//! bounds) traps, as does code Rust would not reach. A 128-bit integer is a pair of 64-bit
+//! bounds) goes to the label the kernel gave for it, as does code Rust would not reach. A 128-bit integer is a pair of 64-bit
 //! registers ([`wide`](crate::wide)). A bool is a predicate. Control flow maps
 //! one to one onto labels and branches; after a jump the body drops what follows up to the
 //! next label, so an expression may diverge part way
 //!
 //! [`translate`] inlines a function at the end of a kernel's body, and [`translate_out`] also
-//! returns what it left in its `&mut` parameters. Where each part lives:
+//! returns what it left in its `&mut` parameters. Nothing ends a launch: each takes the label a
+//! trap goes to, where the kernel records that the state has no answer and keeps what its earlier
+//! levels found ([`Body::on_trap`]). A device function returns a trap flag after its value, and
+//! its caller goes to its own label on it. Where each part lives:
 //!
 //! - `layout.rs`: the register class, size, offsets and bytes of each type
 //! - `value.rs`: values in registers, and as words across a device call
@@ -40,7 +43,7 @@ use std::collections::{BTreeSet, HashMap};
 use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count};
 use warpspec_lir::ir::{Const, Func, Module, Pass, Ty};
 
-use crate::isa::{Body, Data, Function, Inst, Kind, Sym};
+use crate::isa::{Body, Class, Data, Function, Inst, Kind, Src, Sym};
 use crate::wide::{self, Helper};
 use layout::{const_bytes, size_align};
 use place::{Loc, Vars};
@@ -151,8 +154,19 @@ impl DataSet {
                 args.push(unpack(&mut body, t, &mut words.iter().copied())?);
                 params.extend(words);
             }
-            let v = translate(cx, self, &mut body, f, args, None)?;
-            let rets = pack(&mut body, &v);
+            let trapped = body.label();
+            let v = translate(cx, self, &mut body, f, args, None, trapped)?;
+            let mut rets = pack(&mut body, &v);
+            rets.push(body.imm(Class::B64, 0));
+            body.push(Inst::Ret);
+            body.place(trapped);
+            for (k, &ret) in rets.iter().enumerate() {
+                let flag = k + 1 == rets.len();
+                body.push(Inst::Mov {
+                    d: ret,
+                    a: Src::Imm(flag.into()),
+                });
+            }
             body.push(Inst::Ret);
             functions.push(Function {
                 name: format!("ws_lir_{index}"),
@@ -210,7 +224,8 @@ struct Frame<'m> {
 
 /// Translates `f` into `b`, with its parameters bound to `args` (a
 /// reference parameter reads the value's registers, which the caller must not change while
-/// it runs) and, for a function that takes the sink, `sink`; gives its return value
+/// it runs) and, for a function that takes the sink, `sink`; gives its return value. Where Rust
+/// panics it goes to the label `trap`, which the caller places
 pub(crate) fn translate<'m>(
     cx: &ModuleCx<'m>,
     data: &mut DataSet,
@@ -218,8 +233,9 @@ pub(crate) fn translate<'m>(
     f: &'m Func,
     args: Vec<Val>,
     sink: Option<&dyn Sink>,
+    trap: u32,
 ) -> R<Val> {
-    translate_out(cx, data, b, f, args, sink.map(Output::Successors)).map(|(v, _)| v)
+    translate_out(cx, data, b, f, args, sink.map(Output::Successors), trap).map(|(v, _)| v)
 }
 
 /// [`translate`], also giving the value each `&mut` parameter holds when `f` returns, in
@@ -231,6 +247,7 @@ pub(crate) fn translate_out<'m>(
     f: &'m Func,
     args: Vec<Val>,
     sink: Option<Output<'_>>,
+    trap: u32,
 ) -> R<(Val, Vec<Val>)> {
     let mut t = Tr {
         cx,
@@ -238,6 +255,7 @@ pub(crate) fn translate_out<'m>(
         b,
         frames: Vec::new(),
         sink,
+        trap,
     };
     t.entry(f, args).map_err(|e| format!("{}: {e}", f.name))
 }
@@ -248,6 +266,8 @@ struct Tr<'a, 'm> {
     b: &'a mut Body,
     frames: Vec<Frame<'m>>,
     sink: Option<Output<'a>>,
+    /// Where a trap goes
+    trap: u32,
 }
 
 impl<'m> Tr<'_, 'm> {
@@ -336,7 +356,7 @@ impl<'m> Tr<'_, 'm> {
             let ret = self.frame().ret;
             self.b.goto(ret);
         } else {
-            self.b.push(Inst::Trap);
+            self.b.goto(self.trap);
         }
     }
 

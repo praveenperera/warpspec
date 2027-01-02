@@ -163,7 +163,7 @@ impl<'m> Tr<'_, 'm> {
                 self.frame_mut().labels.remove(&label.0);
                 r?;
                 // every path that does not diverge exits
-                self.b.push(Inst::Trap);
+                self.b.goto(self.trap);
                 self.b.place(exit);
                 self.read(&vars, &e.ty)
             }

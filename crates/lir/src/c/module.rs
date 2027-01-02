@@ -25,7 +25,6 @@ pub(super) fn emit_text(
         tuples: Vec::new(),
         emits_pruned: false,
         guards: BTreeSet::new(),
-        trapping: HashSet::new(),
     };
     let mut consts = String::new();
     for c in &m.consts {
@@ -96,15 +95,6 @@ pub(super) fn emit_text(
     if d == Dialect::Msl {
         out.push_str(&word_equality());
     }
-    if d == Dialect::Cuda && !e.trapping.is_empty() {
-        // __trap stops the kernel as PTX's `trap` does, and the driver call that waits for it
-        // fails
-        writeln!(
-            out,
-            "WS_FN void {TRAP}() {{\n#ifdef __CUDACC__\n    __trap();\n#else\n    __builtin_trap();\n#endif\n}}"
-        )
-        .unwrap();
-    }
     for g in &e.guards {
         out.push_str(&g.define(d)?);
     }
@@ -136,16 +126,12 @@ pub(super) fn emit_text(
     let live_trapped = format!("return {LIVE_TRAPPED:#x}u;");
     for &entry in entries {
         let name = entry.name();
-        // MSL's wrappers own the trap flag and turn it into the entry point's own refusal
-        let wrap = |out: &mut String, ret: &str, params: &str, args: &str, trapped: &str| match d {
-            Dialect::Cuda => writeln!(
+        // the wrappers own the trap flag and turn it into the entry point's own refusal
+        let wrap = |out: &mut String, ret: &str, params: &str, args: &str, trapped: &str| {
+            writeln!(
                 out,
-                "{f} {ret} {name}({params}) {{ return m_{name}({args}); }}"
-            ),
-            Dialect::Msl => writeln!(
-                out,
-                "{f} {ret} {name}({params}) {{\n    uint {TRAP} = 0u;\n    {ret} ws_ret = m_{name}({args}, {TRAP});\n    if ({TRAP} != 0u) {{ {trapped} }}\n    return ws_ret;\n}}"
-            ),
+                "{f} {ret} {name}({params}) {{\n    {u32_} {TRAP} = 0u;\n    {ret} ws_ret = m_{name}({args}, {TRAP});\n    if ({TRAP} != 0u) {{ {trapped} }}\n    return ws_ret;\n}}"
+            )
         };
         match entry {
             EntryPoint::Successors | EntryPoint::Trace | EntryPoint::Ordered => {
@@ -166,15 +152,12 @@ pub(super) fn emit_text(
             }
             EntryPoint::Fingerprint => {
                 let key = d.int(FINGERPRINT)?;
-                match d {
-                    Dialect::Cuda => wrap(&mut out, key, &format!("{t}const State& s"), "s", ""),
-                    // false once the key trapped: every key is a state's, so none can stand for
-                    // a trap, and a caller has to stop before it looks one up
-                    Dialect::Msl => writeln!(
-                        out,
-                        "{f} bool {name}({t}const State& s, {t}{key}& key) {{\n    uint {TRAP} = 0u;\n    key = m_{name}(s, {TRAP});\n    return {TRAP} == 0u;\n}}"
-                    ),
-                }
+                // false once the key trapped: every key is a state's, so none can stand for a
+                // trap, and a caller has to stop before it looks one up
+                writeln!(
+                    out,
+                    "{f} bool {name}({t}const State& s, {t}{key}& key) {{\n    {u32_} {TRAP} = 0u;\n    key = m_{name}(s, {TRAP});\n    return {TRAP} == 0u;\n}}"
+                )
                 .unwrap();
             }
             EntryPoint::LiveState | EntryPoint::LiveStep => {
@@ -291,8 +274,6 @@ pub(super) struct Emitter {
     tuples: Vec<Vec<Ty>>,
     /// The checked helpers the bodies call
     pub(super) guards: BTreeSet<Guard>,
-    /// The functions whose own body can trap
-    pub(super) trapping: HashSet<String>,
 }
 
 impl Emitter {
@@ -388,7 +369,7 @@ impl Emitter {
         if f.sink {
             ps.push(format!("{th}S& {SINK}"));
         }
-        ps.extend(self.d.trap_param());
+        ps.push(self.d.trap_param());
         let tmpl = if f.sink { "template <typename S> " } else { "" };
         Ok(format!(
             "{tmpl}{} {} m_{}({})",

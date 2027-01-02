@@ -12,7 +12,7 @@ use crate::kernels::frame::{
 };
 use crate::kernels::key::Key;
 use crate::kernels::table::slot_of;
-use crate::kernels::{ERR_FRONTIER_FULL, ERR_SET_FULL, Kernels};
+use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_SET_FULL, Kernels};
 
 const CSET_HAS_FN: &str = "ws_cset_has";
 
@@ -109,7 +109,8 @@ fn cset_add(b: &mut Body, set: Reg, nb: Reg, key: Key) -> Reg {
 }
 
 impl Kernels<'_, '_> {
-    /// `ws_filter`: appends each candidate the compact set lacks to `next`
+    /// `ws_filter`: appends each candidate the compact set lacks to `next`, and records in
+    /// `stats` one whose key trapped
     pub(super) fn filter(&self) -> Function {
         let mut b = Body::default();
         kernel_params!(b, names;
@@ -121,12 +122,12 @@ impl Kernels<'_, '_> {
         let added = b.imm(Class::B64, 0);
         let err = b.imm(Class::B64, 0);
         let t = tid(&mut b);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
         let out = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(out, true, done);
         let a = entry_addr(&mut b, cand, t, self.w);
         let s = load_state(&mut b, a, self.w);
-        let key = Key::of(&mut b, &s);
+        let key = Key::of(&mut b, &s, missing);
         let seen = cset_has(&mut b, set, nb, key);
         b.branch(seen, true, done);
         set_to(&mut b, added, 1);
@@ -147,6 +148,9 @@ impl Kernels<'_, '_> {
         b.goto(done);
         b.place(over);
         set_to(&mut b, err, ERR_FRONTIER_FULL);
+        b.goto(done);
+        b.place(missing);
+        set_to(&mut b, err, ERR_ENCODING);
         b.place(done);
         flush(&mut b, stats, [zero, zero2, added, err]);
         b.push(Inst::Ret);
@@ -164,16 +168,19 @@ impl Kernels<'_, '_> {
         let zero2 = b.imm(Class::B64, 0);
         let err = b.imm(Class::B64, 0);
         let t = tid(&mut b);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
         let out = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(out, true, done);
         let a = entry_addr(&mut b, cur, t, self.w);
         let s = load_state(&mut b, a, self.w);
-        let key = Key::of(&mut b, &s);
+        let key = Key::of(&mut b, &s, missing);
         let added = cset_add(&mut b, set, nb, key);
         b.branch(added, true, done);
         set_to(&mut b, lost, 1);
         set_to(&mut b, err, ERR_SET_FULL);
+        b.goto(done);
+        b.place(missing);
+        set_to(&mut b, err, ERR_ENCODING);
         b.place(done);
         flush(&mut b, stats, [lost, zero, zero2, err]);
         b.push(Inst::Ret);

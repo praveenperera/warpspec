@@ -16,11 +16,11 @@ use crate::kernels::frame::{
     store_state, stride_loop, tid, update,
 };
 use crate::kernels::key::Key;
-use crate::kernels::model::{invariant_code, state_val};
+use crate::kernels::model::invariant_code;
 use crate::kernels::table::{dense_insert, insert, publish_full};
 use crate::kernels::tally::{Failures, Tally};
 use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels};
-use crate::lower::{DataSet, PrunedCodes, R, Sink, Val, translate};
+use crate::lower::{DataSet, PrunedCodes, R, Sink};
 
 /// The sink of a seed or expand kernel, bfs.cuh's DevSink: what the emit function takes
 /// before the state (table, slots, next frontier, its length and capacity, the launch's error
@@ -56,7 +56,7 @@ impl BfsSink {
         let done = b.label();
         b.branch(stopped, true, done);
 
-        let (full, added) = (b.label(), b.label());
+        let (full, added, missing) = (b.label(), b.label(), b.label());
         if let [word] = state[..] {
             // a one-word state under FLAG_DENSE sets its own bit, as bfs.cuh's ws_dense_insert
             let hashed = b.label();
@@ -66,7 +66,7 @@ impl BfsSink {
             dense_insert(b, table, cap, word, done, added, full);
             b.place(hashed);
         }
-        let key = Key::of(b, &state);
+        let key = Key::of(b, &state, missing);
 
         // insert, as bfs.cuh's ws_insert; a duplicate jumps straight to `done`
         insert(b, table, cap, key, Some(err_word), done, added, full);
@@ -103,6 +103,9 @@ impl BfsSink {
         b.goto(done);
         b.place(over);
         self.tally.fail.add(b, ERR_FRONTIER_FULL);
+        b.goto(done);
+        b.place(missing);
+        self.tally.fail.add(b, ERR_ENCODING);
         b.place(done);
     }
 
@@ -268,18 +271,7 @@ impl Kernels<'_, '_> {
         sink.adopt_full(&mut b, err_word);
         let a = entry_addr(&mut b, cur, i, self.w);
         let s = load_state(&mut b, a, self.w);
-        let f = self.cx.func("successors")?;
-        let count = translate(
-            self.cx,
-            data,
-            &mut b,
-            f,
-            vec![state_val(&s)],
-            Some(&sink as &dyn Sink),
-        )?;
-        let Val::S(count) = count else {
-            return Err("successors returns no count".into());
-        };
+        let count = self.successors(data, &mut b, &s, &sink)?;
         sink.tally.fail.deadlock(&mut b, count, check);
         next_index(&mut b, i, top);
         b.place(done);
@@ -374,20 +366,32 @@ impl Kernels<'_, '_> {
         entry("ws_check", &names, b)
     }
 
-    /// `ws_fingerprints`: each state's fingerprint, for a host that keeps the visited set
-    /// itself (--spill)
+    /// `ws_fingerprints(states, n, out, stats)`: each state's fingerprint, for a host that keeps
+    /// the visited set itself (--spill). A state whose key trapped sets [`ERR_ENCODING`] in
+    /// stats' error bits and writes none
     pub(super) fn fingerprints(&self) -> Function {
         let mut b = Body::default();
         kernel_params!(b, names;
-            Global(states), Raw(n), Global(out),
+            Global(states), Raw(n), Global(out), Global(stats),
         );
         let t = tid(&mut b);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
         let past = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(past, true, done);
         let a = entry_addr(&mut b, states, t, self.w);
         let s = load_state(&mut b, a, self.w);
-        Key::of(&mut b, &s).store(&mut b, out, t);
+        Key::of(&mut b, &s, missing).store(&mut b, out, t);
+        b.goto(done);
+        b.place(missing);
+        let seen = b.reg(Class::B64);
+        b.push(Inst::Atom {
+            op: Atom::Or,
+            d: seen,
+            a: stats,
+            off: ST_ERR.offset() as i64,
+            b: Src::Imm(ERR_ENCODING),
+            c: None,
+        });
         b.place(done);
         b.push(Inst::Ret);
         entry("ws_fingerprints", &names, b)

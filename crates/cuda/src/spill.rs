@@ -6,7 +6,7 @@ use std::time::Instant;
 use eyre::{Result, bail};
 use serde_json::json;
 use warpspec_abi::kernel::cuda::{SET_WORDS, ST_WORDS};
-use warpspec_gpu::abi::{ERR_SET_FULL, ERR_TABLE_FULL};
+use warpspec_gpu::abi::{ERR_ENCODING, ERR_SET_FULL, ERR_TABLE_FULL};
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use warpspec_lir::admission::{Admitted, Compact};
 use warpspec_store::spill::{Config, Faults, Misses, decode};
@@ -154,7 +154,13 @@ impl SpillDevice for CudaSpill<'_> {
         if let Some(seen) = &sym.seed_seen {
             // `ws_seed` wrote candidates in exact Init order; preserve that order instead
             // of scrambling via parallel `ws_filter`.
-            self.gpu.fingerprints(&self.cand, n_cand, &self.fps)?;
+            self.fstats.zero()?;
+            self.gpu
+                .fingerprints(&self.cand, n_cand, &self.fps, &self.fstats)?;
+            span.err |= read_set_stats(&self.fstats)?.err;
+            if span.err & ERR_ENCODING != 0 {
+                return Ok(span);
+            }
             let cand_words = self.cand.download_prefix(k * w)?;
             let cand_fps = self.fps.download_prefix(k)?;
             for (i, &fp) in cand_fps.iter().enumerate() {
@@ -212,7 +218,9 @@ impl SpillDevice for CudaSpill<'_> {
         )?;
         let n_miss = self.miss_len.download_prefix(1)?[0];
         self.check(read_set_stats(&self.fstats)?.err)?;
-        self.gpu.fingerprints(&self.miss, n_miss, &self.fps)?;
+        self.gpu
+            .fingerprints(&self.miss, n_miss, &self.fps, &self.fstats)?;
+        self.check(read_set_stats(&self.fstats)?.err)?;
         let (at, k) = (out.words.len(), n_miss as usize);
         out.words.resize(at + k * w, 0);
         self.miss.download(&mut out.words[at..])?;

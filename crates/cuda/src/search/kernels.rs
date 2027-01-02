@@ -441,15 +441,31 @@ impl Gpu {
         .map_err(drv_err)
     }
 
-    pub(crate) fn fingerprints(&self, states: &Buffer, n: u64, out: &Buffer) -> R<()> {
-        fits("ws_fingerprints", &[(states, n, self.w), (out, n, 1)])?;
+    /// Writes each state's fingerprint to `out`, and sets [`warpspec_gpu::abi::ERR_ENCODING`] in `stats` for one
+    /// whose key trapped
+    pub(crate) fn fingerprints(
+        &self,
+        states: &Buffer,
+        n: u64,
+        out: &Buffer,
+        stats: &Buffer,
+    ) -> R<()> {
+        fits(
+            "ws_fingerprints",
+            &[(states, n, self.w), (out, n, 1), (stats, 1, SET_WORDS)],
+        )?;
         // SAFETY: arguments match ws_fingerprints and passed `fits`
         unsafe {
             self.dev.launch(
                 &self.fns.fingerprints,
                 grid(n),
                 BLOCK,
-                &[Arg::Buf(states), Arg::U64(n), Arg::Buf(out)],
+                &[
+                    Arg::Buf(states),
+                    Arg::U64(n),
+                    Arg::Buf(out),
+                    Arg::Buf(stats),
+                ],
             )
         }
         .map_err(drv_err)

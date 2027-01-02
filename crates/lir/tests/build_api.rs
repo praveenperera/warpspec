@@ -884,7 +884,7 @@ fn main() {{
         let c_code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{c_code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{c_code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
             program_head(1, Dialect::Cuda),
             host_dir.join("cuda_prelude.h").display()
         );
@@ -900,12 +900,12 @@ fn main() {{
                 format!("{b}ll")
             };
             cpp.push_str(&format!(
-                "    printf(\"arith %016llx\\n\", (unsigned long long)m_arith_all({a_lit}, {b_lit}));\n"
+                "    printf(\"arith %016llx\\n\", (unsigned long long)m_arith_all({a_lit}, {b_lit}, ws_trap));\n"
             ));
         }
         for &s in &control_inputs {
             cpp.push_str(&format!(
-                "    printf(\"ctrl %08x\\n\", (unsigned)m_control_all({s}u));\n"
+                "    printf(\"ctrl %08x\\n\", (unsigned)m_control_all({s}u, ws_trap));\n"
             ));
         }
         for &(o, c, a, b) in &abi_inputs {
@@ -2427,10 +2427,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     for d in [Dialect::Msl, Dialect::Cuda] {
         let code = emit(&harness::gpu(&ok_mod), d).expect("emit succeeds");
         assert!(!code.contains("[&]"), "{d:?} emitted lambda:\n{code}");
-        let call = match d {
-            Dialect::Msl => "m_bump(acc, ws_trap);",
-            Dialect::Cuda => "m_bump(acc);",
-        };
+        let call = "m_bump(acc, ws_trap);";
         assert!(code.contains(call), "{d:?} missed unit exit call:\n{code}");
     }
 }

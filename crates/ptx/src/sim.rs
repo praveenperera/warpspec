@@ -28,8 +28,8 @@ use crate::isa::{
     Sreg, Sym,
 };
 use crate::kernels::{
-    INVARIANTS_FN, Kernels, entry, entry_addr, entry_points, func_n, invariant_code, kernel_params,
-    load_state, mov, shfl64, store_state, tid, update,
+    Kernels, entry, entry_addr, entry_points, func_n, invariant_code, kernel_params, load_state,
+    mov, shfl64, store_state, tid, update,
 };
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, TraceArgs, TraceSink};
 
@@ -61,7 +61,7 @@ pub(crate) fn module(m: &Module, rule: StepRule, target: Target) -> R<Ptx> {
         pruned: PrunedCodes::of(&m.meta),
     };
     let funcs = vec![
-        k.state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
+        k.invariants_fn(&mut data)?,
         below_fn(),
         step_fn(&k, rule, &m.meta.tlc_action_ids, &mut data)?,
         start(w),

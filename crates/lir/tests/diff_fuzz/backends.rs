@@ -414,13 +414,9 @@ pub fn c_family(
                 _ => format!("({})ws_arg(r[{}], r[{}])", c_int(d, *p), 2 * j, 2 * j + 1),
             })
             .collect();
-        // no case may trap: CUDA's trap kills the build, and MSL's sets the flag
-        let trapped = if d == Dialect::Msl {
-            args.push("ws_trap".into());
-            "            if (ws_trap != 0u) { return 1; }\n"
-        } else {
-            ""
-        };
+        // no case may trap
+        args.push("ws_trap".into());
+        let trapped = "            if (ws_trap != 0u) { return 1; }\n";
         writeln!(
             drv,
             "    {{\n        static const unsigned long long rows[][{w}] = {{{rows}}};\n        for (unsigned k = 0; k < sizeof rows / sizeof rows[0]; k++) {{\n            const unsigned long long* r = rows[k];\n            (void)r;\n            ws_put({ci}u, k, m_{name}({args}));\n{trapped}        }}\n    }}",
@@ -436,9 +432,10 @@ pub fn c_family(
         // a 128-bit result prints its halves, a signed one's already its sign-extended bits
         drv.insert_str(
             0,
-            "\nstatic void ws_put(unsigned c, unsigned k, ws_u128 v) {\n    printf(\"%u %u %016llx%016llx\\n\", c, k, (unsigned long long)v.hi, (unsigned long long)v.lo);\n}\nstatic void ws_put(unsigned c, unsigned k, ws_i128 v) { ws_put(c, k, ws_u128_of(v)); }\nstatic uint ws_trap = 0u;\n",
+            "\nstatic void ws_put(unsigned c, unsigned k, ws_u128 v) {\n    printf(\"%u %u %016llx%016llx\\n\", c, k, (unsigned long long)v.hi, (unsigned long long)v.lo);\n}\nstatic void ws_put(unsigned c, unsigned k, ws_i128 v) { ws_put(c, k, ws_u128_of(v)); }\n",
         );
     }
+    drv.insert_str(0, "\nstatic unsigned ws_trap = 0u;\n");
     let tu = format!("{}{code}\n{drv}", c_head(d, m.meta.words));
     let name = match d {
         Dialect::Msl => "cases-msl",

@@ -69,13 +69,14 @@ template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
 
 WS_FN ws_u32 invariants_hold(const State& s) { return s[0] + s[1] <= 6 ? 0u : 1u; }
 
-WS_FN ws_u64 fingerprint(const State& s) {
+WS_FN bool fingerprint(const State& s, ws_u64& key) {
     ws_u64 h = 0x9e3779b97f4a7c15ull;
     for (ws_u32 i = 0; i < WS_W; i++) {
         h = (h ^ s[i]) * 0xff51afd7ed558ccdull;
         h ^= h >> 33;
     }
-    return h == 0 ? 1 : h;
+    key = h == 0 ? 1 : h;
+    return true;
 }
 "#;
 

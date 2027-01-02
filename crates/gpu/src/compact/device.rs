@@ -237,6 +237,10 @@ pub fn run_device_compact<D: CompactDevice>(
             });
         }
         let f = dev.vinsert(n_next)?;
+        let unread = f.err & !ERR_SET_FULL;
+        if unread != 0 {
+            return Err(D::stopped_error(meta.stop_message(&Stop::new(unread, 0))));
+        }
         if f.err & ERR_SET_FULL != 0 {
             // In non-symmetry mode `f.added` tracks cumulative distinct states across filter calls;
             // in symmetry mode we track `distinct` directly on the host.
