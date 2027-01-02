@@ -44,6 +44,8 @@ pub(crate) enum Decline {
     /// It prints, or reads or writes TLC's registers, where the search evaluates an expression as
     /// often as it likes
     EffectInCheck,
+    /// `--compact` checks the invariants of states whose VIEW it has seen
+    CompactView,
     /// An action's `\A` over a set known only at run time has effects, which TLC makes for the
     /// first member and then from the last to the second
     EffectInForAll,
@@ -71,6 +73,7 @@ impl Decline {
                 "an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED"
                     .to_string()
             }
+            Self::CompactView => "--compact under the cfg's VIEW is not supported".to_string(),
             Self::EffectInForAll => {
                 "an effect in a walk of a set whose order the syntax does not tell".to_string()
             }

@@ -75,8 +75,9 @@ enum Instead {
     Prints(&'static [&'static str]),
 }
 
-fn instead(name: &str, workers: u32) -> Option<Instead> {
+fn instead(name: &str, workers: u32, compact: bool) -> Option<Instead> {
     match name {
+        "PrintEveryPlace" if compact => Some(Instead::Declines(Decline::CompactView)),
         "PrintInEnabled" | "PrintInFairness" | "PrintEveryPlace" => {
             Some(Instead::Declines(Decline::EffectInCheck))
         }
@@ -113,6 +114,7 @@ fn answers_as_tlc(args: &[&str]) {
         [.., "--threads", n] => n.parse().expect("a number of threads"),
         _ => 1,
     };
+    let compact = args.contains(&"--compact");
     for (name, mut tlc) in recorded() {
         let (code, mut v) = report(&mut tier0(&arguments(&files(&name), args)));
         let at = format!("{name} {args:?}");
@@ -121,7 +123,7 @@ fn answers_as_tlc(args: &[&str]) {
             v["prints"] = value!(without_trace_views(&prints));
             tlc.prints = without_trace_views(&tlc.prints);
         }
-        match instead(&name, workers).filter(|_| named) {
+        match instead(&name, workers, compact).filter(|_| named) {
             Some(Instead::Declines(why)) => why.assert(&at, code, &v),
             Some(Instead::NoTotals) => {
                 assert_eq!(
