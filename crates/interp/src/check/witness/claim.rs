@@ -216,6 +216,10 @@ pub(crate) type GraphReports = (
     Option<crate::diag::DumpReport>,
 );
 
+/// A successor past the one the search stopped at which repeats a state it does not name, by its
+/// place among the successors, in the words of the claim
+type LaterRepeat = (u64, Vec<u64>);
+
 /// Where the coverage and the state dump of a claimed search come from
 pub(crate) enum GraphEvidence {
     /// The search stopped in Init or on an error on a state it did not keep for its orbit, which
@@ -226,9 +230,11 @@ pub(crate) enum GraphEvidence {
     Logged {
         totals: ClosingTotals,
         last: LastStep,
+        later: Vec<LaterRepeat>,
     },
-    /// Written from that log
-    Written(GraphReports),
+    /// Read from that log, whose Init generated as many states. What the replay of the error
+    /// the search stopped at writes again is still to come
+    Read(Box<crate::diag::Graph>, u64),
 }
 
 /// The states a dump writes of a compiled search, which keeps the members of a set alone
@@ -269,7 +275,28 @@ impl GraphEvidence {
         Ok(Self::Logged {
             totals: claim.unverified_totals(),
             last,
+            later: Self::unnamed(claim)?,
         })
+    }
+
+    /// The successors a replay of the error the search stopped at goes on to, whose states the
+    /// claim leaves unnamed
+    fn unnamed(claim: &claim::ExitClaim) -> R<Vec<LaterRepeat>> {
+        use claim::{ExpansionFault, Standing, SuccessorCheck};
+        let Terminal::Expansion {
+            source,
+            failure: ExpansionFault::Check(SuccessorCheck::Unclassified { later, .. }),
+            ..
+        } = Terminal::of(claim.outcome())?
+        else {
+            return Ok(Vec::new());
+        };
+        let first = source.last_row()?.emissions.len() as u64;
+        let repeats = (first..).zip(later).filter_map(|(at, t)| match t.standing {
+            Standing::Visited {} => Some((at, t.state.clone())),
+            Standing::Repeats { .. } | Standing::New {} | Standing::Pruned {} => None,
+        });
+        Ok(repeats.collect())
     }
 
     /// Writes what the run that `started` asked for from the `log` of the search, in states of
@@ -282,7 +309,12 @@ impl GraphEvidence {
         words: usize,
         decode: impl Fn(&[u64]) -> R<Vec<Value>>,
     ) -> R<()> {
-        let Self::Logged { totals, last } = *self else {
+        let Self::Logged {
+            totals,
+            last,
+            ref later,
+        } = *self
+        else {
             return Ok(());
         };
         let plan = started.plan.as_ref();
@@ -302,6 +334,24 @@ impl GraphEvidence {
         check(logged.matches(totals, stopped), || {
             WitnessMismatch::GraphTotalsMismatch { logged, totals }
         })?;
+        let keyed = m.prog.plan.view.is_some() || !started.perms.is_empty();
+        if m.prog.draws_graph() && keyed && !later.is_empty() {
+            let decode = &decode;
+            let logged = Logged { log, words, decode };
+            let states = (later.iter())
+                .map(|(_, words)| Ok(List::from(decode(words)?)))
+                .collect::<R<Vec<_>>>()?;
+            let (perms, level) = (&started.perms, graph.reached());
+            let found = m.unobserved(|| steps::reached(m, perms, &logged, &states, level))?;
+            for ((at, _), id) in later.iter().zip(found) {
+                let id = id.ok_or_else(|| {
+                    Fault::Internal("the log of a state graph lacks a repeated state".into())
+                })?;
+                for state in logged.numbered(m, &[id])? {
+                    graph.stands(m, *at, &state)?;
+                }
+            }
+        }
         if m.prog.coverage && init_may_reject(m.prog, started.init) {
             steps::rejected(m, started.init)?;
         }
@@ -315,15 +365,16 @@ impl GraphEvidence {
                 last,
             )?;
         }
-        *self = Self::Written(graph.finish(m.prog, initial)?);
+        *self = Self::Read(Box::new(graph), initial);
         Ok(())
     }
 
-    /// The reports of a run that asks for them as `prog` says, None where the confirming run
-    /// makes them
-    pub(crate) fn reports(self, prog: &crate::load::Program) -> R<Option<GraphReports>> {
+    /// The reports of the run `m` made once it has recovered any failure, None where the
+    /// confirming run makes them
+    pub(crate) fn reports(self, m: &Machine<'_>) -> R<Option<GraphReports>> {
+        let prog = m.prog;
         match self {
-            Self::Written(reports) => Ok(Some(reports)),
+            Self::Read(graph, initial) => graph.finish(m, initial).map(Some),
             Self::Repeated => Ok(None),
             Self::Logged { .. } if !prog.coverage && prog.dump.is_none() => Ok(Some((None, None))),
             Self::Logged { .. } => Err(Fault::Internal(

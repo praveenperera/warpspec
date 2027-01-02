@@ -6,7 +6,7 @@ use warpspec_abi::trace_recovery::WorkerObservers;
 use warpspec_sema::hir::Expr;
 
 use crate::action::{NextFault, Sink, Succ, action_states, enumerate_init, generation_result};
-use crate::check::failure::recovery;
+use crate::check::failure::{At, recovery};
 use crate::check::recovery::path::{HeldComparison, compare_held_state};
 use crate::check::recovery::{Step, recovered_fault};
 use crate::check::search::Search;
@@ -18,7 +18,7 @@ use crate::eval::Machine;
 use crate::finalize::LassoStates;
 use crate::fingerprint::kept_tuple;
 use crate::list::List;
-use crate::regenerated::Rebuilt;
+use crate::regenerated::{Rebuilt, Rewritten};
 use crate::value::Value;
 
 /// A temporal counterexample as TLC's liveness printer recovers it
@@ -55,6 +55,24 @@ impl<E: Evidence> Search<'_, '_, E> {
 }
 
 impl<E: Evidence> Search<'_, '_, E> {
+    /// Counts and writes to a graph the successors of kept state `i` once more, for TLC's
+    /// replay of an error its liveness step raised there: the whole expansion, as Next did not
+    /// raise
+    pub(in crate::check) fn regenerate_expansion(&self, i: u32) -> R<()> {
+        let m = self.m;
+        if m.prog.draws_graph() {
+            m.output.regenerated.write(m, Rewritten::Row)?;
+        }
+        if !m.prog.coverage {
+            return Ok(());
+        }
+        let path = self.path(&At::Kept(i));
+        let states: Vec<_> = path.iter().map(|step| step.0.clone()).collect();
+        let taken = m.unobserved(|| step(m, &states, &mut |_| Ok(false)));
+        *m.search.trace_prefix.borrow_mut() = None;
+        taken?.map(drop).map_err(|f| recovered_fault(f.fault))
+    }
+
     /// Takes the step from the end of `path` to its successor `to` again, as TLC does after the
     /// path to print a state it then cannot (`Tool.getState`): with what Next prints and writes,
     /// every action through the one that gives a state equal to `to`, or all where none does

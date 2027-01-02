@@ -932,7 +932,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 graph,
             )) => {
                 let (coverage, dump) = graph
-                    .reports(prog)
+                    .reports(&self.m)
                     .map_err(|f| after_startup(&self.m, stop(f)))?
                     .ok_or_else(|| Stop::Fault("a passing search that stopped in Init".into()))?;
                 self.m.output.prints.enter(PrintPhase::Search);
@@ -959,16 +959,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 )))
             }
             SearchInput::Compiled((BoundEvidence::Witness(w), graph)) => {
-                let logged = graph
-                    .reports(prog)
-                    .map_err(|f| after_startup(&self.m, stop(f)))?;
-                run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(|answer| {
-                    answer.map(
+                let answer = run(*self.phase.started, finalizing, SearchInput::Compiled(w));
+                // the recovery of a failure writes to the dump after the search
+                let logged = graph.reports(&self.m).map_err(stop);
+                answer.and_then(|answer| {
+                    let logged = logged?;
+                    Ok(answer.map(
                         |((verdict, stats, trace, symmetry, coverage, dump), ending)| {
                             let (coverage, dump) = logged.unwrap_or((coverage, dump));
                             ((verdict, stats, trace, symmetry, coverage, dump), ending)
                         },
-                    )
+                    ))
                 })
             }
             // only TLC's graph of orbits tells where its search meets the error, or whether it
