@@ -145,6 +145,18 @@ impl<'a> Answer<'a> {
         Self::new(end, Some(totals), trace)
     }
 
+    /// Whether an initial state fails, before TLC evaluates Next
+    fn fails_initially(&self) -> bool {
+        match self.end {
+            End::Passed => false,
+            End::Violated(_) => self.totals.is_none(),
+            End::Error(_, kind, invariant) => {
+                let first_level = self.totals.is_none_or(|(_, _, depth)| depth <= 1);
+                kind == "init_evaluation" || (invariant.is_some() && first_level)
+            }
+        }
+    }
+
     /// The same answer with `prints` in TLC's order, where it otherwise prints nothing
     pub fn printing(self, prints: &'a [&'a str]) -> Self {
         Answer { prints, ..self }
@@ -249,6 +261,56 @@ pub fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
     assert_declined_after(at, code, v, why, &[]);
 }
 
+/// Whether the compiler stopped at an expression it cannot tell TLC's handling of, which the
+/// initial states may already meet, so the interpreter checks them
+pub(crate) fn leaves_initial_open(v: &Value) -> bool {
+    let reason = v["compile"]["reason"].as_str();
+    match v["compile"]["outcome"].as_str() {
+        Some("declined") => matches!(reason, Some("identity_sensitive" | "unsupported_feature")),
+        Some("trapped" | "unsupported" | "unsettled") => true,
+        _ => false,
+    }
+}
+
+/// Whether a forced compiled run that declines must give TLC's `want` all the same, since an
+/// initial state fails and the interpreter finds that failure. Asserts every part of it, and
+/// that the decline came from the runner or from generation as `by_runner` says
+pub(crate) fn initial_failure_answered(
+    at: &str,
+    code: Option<i32>,
+    v: &Value,
+    by_runner: bool,
+    want: &Answer,
+) -> bool {
+    if !(want.fails_initially() && leaves_initial_open(v)) {
+        return false;
+    }
+    assert_answer(at, code, v, want);
+    assert!(v["cpu_backend"].is_null(), "no search ran: {at}: {v}");
+    let declined = v["compile"]["outcome"] == "declined";
+    assert_eq!(declined, !by_runner, "{at}: {v}");
+    true
+}
+
+/// Asserts a forced compiled run that declines for `why` stops with no part of an answer, or
+/// gives TLC's `want` where [`initial_failure_answered`] says it must
+pub fn assert_declined_from(at: &str, code: Option<i32>, v: &Value, why: Decline, want: &Answer) {
+    let by_runner = matches!(
+        why,
+        Decline::Runner(_) | Decline::RuntimeSort | Decline::RuntimeReceiver(_) | Decline::SetOrder
+    );
+    if !initial_failure_answered(at, code, v, by_runner, want) {
+        return assert_declined(at, code, v, why);
+    }
+    // the decline is not the error here, so the report names it beside the answer
+    let named = |note: &Value| {
+        let note = note.as_str().unwrap_or_default();
+        why.phrases().iter().all(|phrase| note.contains(phrase))
+    };
+    let notes = v["notes"].as_array().expect("notes");
+    assert!(notes.iter().any(named), "{at}: {why:?}: {v}");
+}
+
 /// A refusal retains exactly the output of completed startup evaluations
 pub(crate) fn assert_declined_after(
     at: &str,
@@ -296,7 +358,7 @@ pub fn assert_verdict_declined(what: &str, tla: &str, cfg: &str, why: Decline, w
         for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
             let at = format!("{what} on {mode}");
             if forces_compiled(backend) {
-                assert_declined(&at, code, &v, why);
+                assert_declined_from(&at, code, &v, why, &want);
             } else {
                 assert_answer(&at, code, &v, &want);
             }
@@ -321,7 +383,7 @@ pub fn check_all_modes_declined(
             assert_answer(at, code, v, &want);
             answered = Some(v.clone());
         } else {
-            assert_declined(at, code, v, why);
+            assert_declined_from(at, code, v, why, &want);
         }
     });
     let (spec, conf) = write_spec(dir, name, tla, cfg);
