@@ -162,8 +162,10 @@ SHARDED_PARTS = {
 }
 
 # cross_product names a test for each backend, and its rustc cells took 10 of the suite's 13
-# minutes. They do nothing without TEST_RUSTC, and the job that sets it leaves out the cells of
-# the others. Its tests named for no backend go through several, so both jobs run them
+# minutes. They would pass without comparing anything when TEST_RUSTC is off, so they run only in
+# the job that sets it, which leaves out the cells of the others. Its tests named for no backend go
+# through several, so both jobs run them
+RUSTC_CELLS = "_on_rustc"
 OTHER_CELLS = ("_on_jit", "_on_auto_cold")
 
 # The parts that build nothing of the workspace themselves: they wait for build-linux and run its
@@ -1282,18 +1284,20 @@ def warpspec_targets(suites: list[str]) -> list[str]:
 def run_suites(attempt: Callable[..., bool], suites: list[str], extra: list[str],
                **options: dict[str, str]) -> None:
     """Whole suites of warpspec, from the prebuilt binaries where there are any"""
-    def arguments(suite: str) -> list[str]:
+    def arguments(group: list[str]) -> list[str]:
         named = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
-        return [*extra, *(["--test-threads=1"] if suite in SERIAL_CLI and not named else [])]
+        idle = "cross_product" in group and os.environ.get(TEST_RUSTC) != "1"
+        return [*extra, *(["--test-threads=1"] if SERIAL_CLI & {*group} and not named else []),
+                *(["--skip", RUSTC_CELLS] if idle else [])]
 
     built = [binary for suite in suites if (binary := prebuilt(suite))]
     if built:
         for suite, binary in zip(suites, built, strict=True):
-            attempt(binary, *arguments(suite), run=run_binary, **options)
+            attempt(binary, *arguments([suite]), run=run_binary, **options)
         return
     together = [suite for suite in suites if suite not in SERIAL_CLI]
     for group in filter(None, [together, *([s] for s in suites if s in SERIAL_CLI)]):
-        args = arguments(group[0])
+        args = arguments(group)
         attempt("test", "--locked", "--no-fail-fast", *profile_args(), *warpspec_targets(group),
                 *(["--", *args] if args else []), **options)
 

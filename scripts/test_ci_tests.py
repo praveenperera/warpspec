@@ -21,7 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ci_impact
 import ci_slice
@@ -1133,6 +1133,20 @@ class RustcComparison(unittest.TestCase):
                        'const CALL: &str = r#"harness::test_rustc_enabled() "#;\n'):
             self.assertEqual(self.gated_with(source), frozenset(), source)
 
+    def test_the_cells_of_one_backend_run_where_they_compare_something(self):
+        source = (ci.ROOT / "tests/cross_product.rs").read_text()
+        cells = re.findall(r"^    (\w+): &\w+, [\w\"]+;$", source, re.M)
+        rustc = [name for name in cells if name.endswith(ci.RUSTC_CELLS)]
+        self.assertEqual((len(cells), len(rustc)), (12, 4))
+        self.assertEqual(ci.shard_names("rustc-cross_product", cells), rustc)
+        for value, skipped in (("", True), ("1", False)):
+            attempt = Mock()
+            with patch.dict(os.environ, {ci.TEST_RUSTC: value}), \
+                    patch.object(ci, "prebuilt", return_value=None):
+                ci.run_suites(attempt, ["upgrade", "cross_product"], [])
+            arguments = attempt.call_args.args
+            self.assertEqual(arguments[-2:] == ("--skip", ci.RUSTC_CELLS), skipped, arguments)
+
     def test_every_reader_has_a_job_that_turns_the_comparison_on(self):
         ci.validate_rustc(self.workspace, self.workflows)
         for job in ci.linux_matrix(soundness_only=True):
@@ -2086,6 +2100,7 @@ class TimingWeightedShards(unittest.TestCase):
             built = {"warpspec": "target/ci-test/warpspec",
                      "suites": {"check": "target/ci-test/deps/check-123"}}
             suites = built["suites"] | {"alias": "target/ci-test/deps/alias-1",
+                                        "cross_product": "target/ci-test/deps/alias-1",
                                         "cache_eviction": "target/ci-test/deps/alias-1"}
             (exe.parent / "alias-1").write_text(f'#!/bin/sh\necho "$@" >> {root}/ran\nexit 3\n')
             (exe.parent / "alias-1").chmod(0o755)
@@ -2095,10 +2110,11 @@ class TimingWeightedShards(unittest.TestCase):
                     patch.dict(os.environ, WARPSPEC_PREBUILT_MANIFEST=str(manifest)), \
                     redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError), \
                     ci.every_command() as attempt:
-                ci.run_suites(attempt, ["alias", "cache_eviction"], ["--quiet"])
+                ci.run_suites(attempt, ["alias", "cross_product", "cache_eviction"], ["--quiet"])
             cargo.assert_not_called()
             # a suite runs after one that failed, and where it has to, one test at a time
-            self.assertEqual((root / "ran").read_text(), "--quiet\n--quiet --test-threads=1\n")
+            self.assertEqual((root / "ran").read_text(),
+                             "--quiet\n--quiet --skip _on_rustc\n--quiet --test-threads=1\n")
             self.assertTrue((root / "target/tmp").is_dir())
             for commit in ({}, {"commit_sha": "b" * 40}):
                 manifest.write_text(json.dumps(built | commit))
