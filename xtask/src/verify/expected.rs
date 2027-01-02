@@ -98,6 +98,7 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             ViewLiveness,
         ),
         ("CappedLogs", IntegrationTest, ViewLiveness),
+        ("CappedCount", IntegrationTest, ViewLiveness),
         ("CrossedPath", IntegrationTest, ViewLiveness),
         (
             "specs/regress/SymEdges.cfg",

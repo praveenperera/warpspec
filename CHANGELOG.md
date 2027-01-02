@@ -47,7 +47,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Checks and TLC parity
 
 - A cfg set with more entries than `-maxSetSize` allows, or a declared constant's cfg set whose members TLC cannot compare, exits 255 at startup, as in TLC. Repeats written in a cfg set or an `INSTANCE ... WITH` count toward the limit wherever TLC keeps them. The size error comes before any later cfg error and every error in the spec, including a syntax error.
-- With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict, unless the cycle only makes logs grow behind a prefix that nothing in the model can measure.
+- With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict, unless the cycle only makes logs grow behind a prefix, or moves numbers by a fixed amount, and nothing in the model can measure how far.
 - `UNCHANGED` across substitutions, such as `UNCHANGED I!vars` with `I == INSTANCE L WITH v <- x`, follows TLC's evaluation order, inside `ENABLED` too.
 - `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state.
 - Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`.

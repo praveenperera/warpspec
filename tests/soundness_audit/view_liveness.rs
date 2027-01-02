@@ -518,7 +518,8 @@ fn logs_that_grow_behind_a_view_violate_as_tlc_reports() {
 /// is wrong where the leader stops at 200 entries: the follower catches up for good. TLC
 /// itself passes that model without the VIEW, here with 5 entries: exit 0, 11 generated, 11
 /// distinct, depth 11. It is wrong too where the property asks for more than 200 entries. A
-/// CONSTRAINT on the length, and another variable that changes, prove nothing either
+/// CONSTRAINT on the length proves nothing either. `CountedLogs` counts the entries beside the
+/// logs, and its property compares the count with a length, which grows alike
 #[test]
 fn a_growing_log_repeats_only_where_nothing_reads_its_length() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -549,14 +550,18 @@ Settles == {settles}
         write_spec(dir.path(), name, &module, &cfg)
     };
     let view = "VIEW Ahead\n";
-    let (tla, cfg) = spec("GrowingLogs", "TRUE", "n", level, view);
-    for (backend, extra) in [
-        ("interp", &[][..]),
-        ("interp", &["--no-trace"]),
-        (AUTO_COLD, &[]),
+    let growing = spec("GrowingLogs", "TRUE", "n", level, view);
+    let even = "<>[](logs[1] = logs[2] /\\ n = Len(logs[2]))";
+    let counted = spec("CountedLogs", "TRUE", "(n + 1)", even, view);
+    for ((tla, cfg), backend, extra, second) in [
+        (&growing, "interp", &[][..], "0"),
+        (&growing, "interp", &["--no-trace"], "0"),
+        (&growing, AUTO_COLD, &[], "0"),
+        (&counted, "interp", &[], "1"),
+        (&counted, AUTO_COLD, &[], "1"),
     ] {
-        let at = format!("GrowingLogs {backend} {extra:?}");
-        let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+        let at = format!("{} {backend} {extra:?}", tla.display());
+        let (code, v) = check_untimed(tla, cfg, backend, extra);
         assert_eq!(code, Some(13), "{at}: {v}");
         assert_eq!(v["violation"]["property"], "Settles", "{at}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
@@ -570,9 +575,10 @@ Settles == {settles}
             .as_array()
             .expect("a cycle")
             .iter()
-            .map(|s| s["tla"]["logs"].as_str().expect("the logs"))
+            .map(|s| ["logs", "n"].map(|var| s["tla"][var].as_str().expect("a value")))
             .collect();
-        assert_eq!(cycle, ["<<<<>>, <<>>>>", "<<<<TRUE>>, <<>>>>"], "{at}: {v}");
+        let states = [["<<<<>>, <<>>>>", "0"], ["<<<<TRUE>>, <<>>>>", second]];
+        assert_eq!(cycle, states, "{at}: {v}");
         let back = serde_json::json!({"state": 1, "action": "Follow"});
         assert_eq!(lasso["back_to"], back, "{at}: {v}");
     }
@@ -583,21 +589,132 @@ Settles == {settles}
     let asked = spec("AskedLogs", "TRUE", "n", long, view);
     let pruned = format!("{view}CONSTRAINT Short\n");
     let pruned = spec("PrunedLogs", "TRUE", "n", level, &pruned);
-    let counted = spec("CountedLogs", "TRUE", "(n + 1)", level, view);
     for backend in ["interp", "jit", AUTO_COLD] {
         let (code, v) = check_untimed(&few.0, &few.1, backend, &[]);
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (11, 11, 11), "{backend}: {v}");
         // the interpreter owns the proof, and the compiled backends widen an open log for long
         // before they refuse
-        let open: &[_] = if backend == "interp" {
-            &[&asked, &counted]
-        } else {
-            &[]
-        };
+        let open: &[_] = if backend == "interp" { &[&asked] } else { &[] };
         for (tla, cfg) in [&capped, &pruned].into_iter().chain(open.iter().copied()) {
             let (code, v) = check_untimed(tla, cfg, backend, &[]);
             let at = format!("{} {backend}", tla.display());
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            for field in ["stats", "violation", "trace", "lasso_trace"] {
+                assert!(v[field].is_null(), "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// Numbers that count behind a VIEW never return to a value. TLC `-workers 1` exits 13 on each of
+/// these models with 3 states generated, 2 distinct, depth 2, and prints the loop from `x = 0`
+/// to `x = 1` and back.
+///
+/// Where no guard and no property can tell how large they are, the trip repeats for ever and TLC
+/// is right. Numbers that move alike keep how they compare, `n` with `m` or `2 * n` with an `m`
+/// that moves twice as fast. Where one is compared with a fixed number, or with one that moves
+/// by another step, a later trip can go another way, and the first 64 of these do not show it.
+/// TLC is wrong on all of these: `x` stays 0 for good once a guard fails, and the property that
+/// asks for more than 200 holds from the 201st trip. With the limits at 5 trips and no VIEW TLC
+/// itself passes, here on the first: exit 0, 11 generated, 11 distinct, depth 11
+#[test]
+fn a_hidden_count_repeats_only_where_nothing_reads_its_size() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = |name: &str, guard: &str, n: &str, m: &str, settles: &str, cfg: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers
+VARIABLES x, n, m
+vars == <<x, n, m>>
+Init == x = 0 /\ n = 0 /\ m = 0
+Up == x = 0 /\ {guard} /\ x' = 1 /\ n' = {n} /\ m' = {m}
+Down == x = 1 /\ x' = 0 /\ UNCHANGED <<n, m>>
+Next == Up \/ Down
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+V == x
+Settles == {settles}
+====
+"
+        );
+        let cfg = format!("SPECIFICATION Spec\nPROPERTY Settles\nCHECK_DEADLOCK FALSE\n{cfg}");
+        write_spec(dir.path(), name, &module, &cfg)
+    };
+    let (view, rest) = ("VIEW V\n", "<>[](x = 0)");
+    let (one, two) = ("n + 1", "m + 2");
+    for (name, guard, n, m, settles, moved) in [
+        ("Count", "TRUE", one, "m", rest, [1, 0]),
+        ("CountBack", "TRUE", "n - 3", "m", rest, [-3, 0]),
+        ("CountApart", "TRUE", one, two, rest, [1, 2]),
+        (
+            "CountAlike",
+            "n - m < 200",
+            one,
+            "m + 1",
+            "<>[](x = 0 /\\ n = m)",
+            [1, 1],
+        ),
+        (
+            "CountTwice",
+            "m <= 2 * n",
+            one,
+            two,
+            "<>[](x = 0 /\\ m - n - n = 0)",
+            [1, 2],
+        ),
+        (
+            "CountAgainst",
+            "-n = m",
+            one,
+            "m - 1",
+            "<>[](x = 0 /\\ n + m = 0)",
+            [1, -1],
+        ),
+    ] {
+        let (tla, cfg) = spec(name, guard, n, m, settles, view);
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check_untimed(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}");
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Settles", "{at}: {v}");
+            assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
+            let lasso = &v["lasso_trace"];
+            assert_eq!(lasso["stem"], serde_json::json!([]), "{at}: {v}");
+            let held = |s: &Value| ["x", "n", "m"].map(|var| s["vars"][var].as_i64());
+            let cycle = lasso["cycle"].as_array().expect("a cycle");
+            let cycle: Vec<_> = cycle.iter().map(held).collect();
+            let [n, m] = moved;
+            assert_eq!(
+                cycle,
+                [[0, 0, 0], [1, n, m]].map(|s| s.map(Some)),
+                "{at}: {v}"
+            );
+            assert_eq!(lasso["back_to"]["state"], 1, "{at}: {v}");
+            assert_eq!(lasso["back_to"]["action"], "Down", "{at}: {v}");
+        }
+    }
+
+    let (tla, cfg) = spec("FewCounts", "n < 5", one, "m", rest, "");
+    for backend in ["interp", "jit", AUTO_COLD] {
+        let (code, v) = check_untimed(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (11, 11, 11), "{backend}: {v}");
+    }
+    for (name, guard, m, settles) in [
+        ("CappedCount", "n < 200", "m", rest),
+        ("SkippedCount", "n # 200", "m", rest),
+        ("CappedSum", "n - m < 200", "m - 1", rest),
+        ("CrossedGuard", "m < n + 200", two, rest),
+        ("AskedCount", "TRUE", "m", "<>[](n > 200)"),
+        ("RoundCount", "TRUE", "m", "[]<>(n % 200 = 199)"),
+        ("CrossedCounts", "TRUE", two, "<>[](m > n + 200)"),
+    ] {
+        let (tla, cfg) = spec(name, guard, one, m, settles, view);
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check_untimed(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}");
             assert_eq!(code, Some(1), "{at}: {v}");
             assert_eq!(v["result"], "stopped", "{at}: {v}");
             assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");

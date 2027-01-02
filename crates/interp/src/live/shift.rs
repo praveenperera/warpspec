@@ -1,22 +1,39 @@
 //! When a cycle of views whose states only grow goes on for ever
 //!
-//! Under a VIEW a cycle can close in the view alone. Logs that share a growing prefix, which the
-//! VIEW drops, never meet a state again, and a trip that ran once, or 64 times, proves no next
-//! one: a guard may read how long the logs are. This module proves the next trip.
+//! Under a VIEW a cycle can close in the view alone. Logs that share a growing prefix, or a
+//! number that counts, which the VIEW drops, never meet a state again, and a trip that ran once,
+//! or 64 times, proves no next one: a guard may read how long the logs are or how large the
+//! number is. This module proves the next trip.
 //!
-//! Write `P ++ s` for the state `s` with the sequence `P` before each of its logs, the variables
-//! that hold a sequence, or a function whose values are all sequences, and that the trip
-//! changed. The trip went from `P ++ w` to `P ++ u ++ w`: it put `u` behind the prefix and left
-//! the rest. [`Rules::kind`] gives an expression a [`Kind`] only where its value under `P ++ s`
-//! follows from its value under `s` in the same way for every `P`, errors included. Where Next's
-//! actions and every atom of the liveness checks have the kind of a value `P` does not change,
-//! Next has the step `P ++ s` to `P ++ t` for one `P` only if it has it for every `P`, with the
-//! same atoms. So the trip from `w` leads to `u ++ w`, the same trip from there to `u ++ u ++ w`,
-//! and so on, and every trip has the atoms of the one that was checked
+//! A trip led from a state `w` to another of its view. It may have changed two kinds of
+//! variable, and nothing else. It put the same entries `u` behind one prefix `P` that all the
+//! logs it changed share and left the rest of each: a log is a variable that holds a sequence,
+//! or a value of a function whose values are all sequences. And it moved some integers, each
+//! counter `v` by an amount `d(v)` of its own. Write `w + k` for the state with `u` put behind
+//! `P` another `k` times and every counter `v` moved by another `k * d(v)`, so the trip went
+//! from `w` to `w + 1`. [`Rules::kind`] gives an expression a [`Kind`] only where its value on
+//! the step from `s + k` to `t + k` follows from its value on the step from `s` to `t` in the
+//! same way for every `k`, errors included. Where Next's actions and every atom of the liveness
+//! checks have the kind of a value `k` does not change, Next steps from `s + k` to `t + k` for
+//! one `k` only if it does for every `k`, with the same atoms. So the trip from `w` to `w + 1`
+//! leads on from there to `w + 2`, and so on, and every trip has the atoms of the one that was
+//! checked
 //!
 //! An expression with no kind proves nothing, so the check is refused. `Len(log) < 300` has
-//! none: it compares a length with a number that does not grow. Nor does a trip under a
-//! CONSTRAINT or ACTION_CONSTRAINT prove anything, as the replay runs Next without them
+//! none: it compares a length with a number that does not grow. Nor has `n < 300` or `n % 2`
+//! for a counter `n`. Two numbers that move by the same amount on each trip keep their
+//! difference, so how they compare is fixed: two counters of one step, a counter that takes one
+//! more on each trip and the length of a log that takes one more entry, or `2 * n` and `m`
+//! where `m` moves twice as fast. Two that move by different amounts may pass each other on a
+//! later trip, so how they compare has no kind. Nor does a trip under a CONSTRAINT or
+//! ACTION_CONSTRAINT prove anything, as the replay runs Next without them
+//!
+//! The numbers are TLA+'s integers, which have no end. TLC stops with an error where one leaves
+//! 32 bits, and WarpSpec where one leaves its own range, and so a later trip may not be one
+//! either could run. Neither runs it: both report the first trip, and the behavior that
+//! violates the property is one of the model whatever number a checker can hold. An overflow
+//! would be an end of the checker, never a step the model refuses. Only the arithmetic of this
+//! proof must fit, and where it does not there is no kind
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -32,16 +49,17 @@ use warpspec_tableau::frontend::AtomKind;
 /// Expressions one proof may read, as it reads an operator's body again at each call
 const FUEL: u32 = 1 << 20;
 
-/// How a value depends on the prefix `P` before each log
+/// How a value depends on the number of trips `k` behind a state
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     /// It does not. The number it is, where it is a literal
     Fixed(Option<i64>),
-    /// `Len(P) + k`, with the least `k` known for it
-    Length(Option<i64>),
-    /// `P` before a sequence `P` does not change
+    /// An integer that each trip moves by `step`, which is not 0. Where it is known to be at
+    /// least `n` past the length of `P`, `past` is that `n`, and `step` what `P` grows by
+    Moving { step: i64, past: Option<i64> },
+    /// `P` before a sequence that does not change
     Log,
-    /// A function whose domain `P` does not change and whose values are all [`Self::Log`]
+    /// A function whose domain does not change and whose values are all [`Self::Log`]
     Logs,
 }
 
@@ -52,31 +70,57 @@ impl Kind {
         matches!(self, Self::Fixed(_))
     }
 
-    /// Whether `self` and `other` change with `P` alike, so `P` cannot change how two such
+    /// An integer that moves by `step`, or is fixed where that is 0
+    fn moving(step: i64) -> Self {
+        match step {
+            0 => Self::Fixed(None),
+            step => Self::Moving { step, past: None },
+        }
+    }
+
+    /// Whether each trip changes `self` and `other` alike, so that none changes how two such
     /// values compare
     fn alike(self, other: Self) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+        match (self, other) {
+            (Self::Moving { step: a, .. }, Self::Moving { step: b, .. }) => a == b,
+            (a, b) => std::mem::discriminant(&a) == std::mem::discriminant(&b),
+        }
     }
 
     /// The kind of a value that is one of the two
     fn either(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Fixed(a), Self::Fixed(b)) => Some(Self::Fixed(a.filter(|_| a == b))),
-            (Self::Length(a), Self::Length(b)) => {
-                Some(Self::Length(a.zip(b).map(|(a, b)| a.min(b))))
+            (
+                Self::Moving { step, past: a },
+                Self::Moving {
+                    step: other,
+                    past: b,
+                },
+            ) => {
+                let past = a.zip(b).map(|(a, b)| a.min(b));
+                (step == other).then_some(Self::Moving { step, past })
             }
             (a, b) => a.alike(b).then_some(a),
         }
     }
 }
 
+/// What a trip did to each variable
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Trip {
+    vars: Vec<Kind>,
+    /// Entries it put behind the prefix of every log it changed, 0 where it changed none
+    entries: i64,
+}
+
 /// The proof that a trip around a cycle of views can be taken again and again
 pub(super) struct Growth<'a, 'p> {
     m: &'a Machine<'p>,
     g: &'a Recorder<'p>,
-    /// Whether the model is [`uniform`] for the kinds last asked about, which the trips of one
-    /// walk share
-    typed: RefCell<Option<(Vec<Kind>, bool)>>,
+    /// Whether the model is [`uniform`] over the trip last asked about, as the trips of one walk
+    /// mostly do the same
+    typed: RefCell<Option<(Trip, bool)>>,
 }
 
 impl<'a, 'p> Growth<'a, 'p> {
@@ -88,24 +132,24 @@ impl<'a, 'p> Growth<'a, 'p> {
         }
     }
 
-    /// Whether the trip from `s` to `t`, two states of one view, repeats for ever: it put the
-    /// same values behind one prefix of every log it changed, and neither Next nor an atom of
-    /// the checks can tell how long that prefix is
+    /// Whether the trip from `s` to `t`, two states of one view, repeats for ever: it only put
+    /// the same values behind one prefix of every log it changed and moved some integers, and
+    /// neither Next nor an atom of the checks can tell how often that happened before
     pub(super) fn repeats(&self, s: &[Value], t: &[Value]) -> bool {
         // TLC's replay, which the trip is, steps through states a constraint prunes
         let constraints = self.m.constraints();
         if constraints.prunes_states() || constraints.prunes_steps() {
             return false;
         }
-        let Some(vars) = grown(s, t) else {
+        let Some(trip) = grown(s, t) else {
             return false;
         };
         let mut typed = self.typed.borrow_mut();
         match &*typed {
-            Some((known, answer)) if *known == vars => *answer,
+            Some((known, answer)) if *known == trip => *answer,
             _ => {
-                let answer = uniform(self.m, self.g, vars.clone());
-                *typed = Some((vars, answer));
+                let answer = uniform(self.m, self.g, &trip);
+                *typed = Some((trip, answer));
                 answer
             }
         }
@@ -120,14 +164,18 @@ fn sequence(v: &Value) -> Option<&[Value]> {
     }
 }
 
-/// The kind of each variable over the trip from `s` to `t`, or None where the trip did more than
-/// put the same values behind one prefix of every log it changed
-fn grown(s: &[Value], t: &[Value]) -> Option<Vec<Kind>> {
+/// What the trip from `s` to `t` did, or None where it did nothing, or more than move integers
+/// and put the same values behind one prefix of every log it changed
+fn grown(s: &[Value], t: &[Value]) -> Option<Trip> {
     let mut kinds = Vec::with_capacity(s.len());
     let mut logs: Vec<(&[Value], &[Value])> = Vec::new();
     for (a, b) in s.iter().zip(t) {
         if a == b {
             kinds.push(Kind::Fixed(None));
+            continue;
+        }
+        if let (Value::Int(a), Value::Int(b)) = (a, b) {
+            kinds.push(Kind::moving(b.checked_sub(*a)?));
             continue;
         }
         let before = logs.len();
@@ -169,7 +217,13 @@ fn grown(s: &[Value], t: &[Value]) -> Option<Vec<Kind>> {
         }
         kinds.push(Kind::Logs);
     }
-    let (&(first, last), rest) = logs.split_first()?;
+    let Some((&(first, last), rest)) = logs.split_first() else {
+        let moved = kinds.iter().any(|kind| !kind.is_fixed());
+        return moved.then_some(Trip {
+            vars: kinds,
+            entries: 0,
+        });
+    };
     let more = last.len().checked_sub(first.len())?;
     let prefix = rest.iter().fold(first.len(), |n, (a, _)| {
         let shared = a.iter().zip(first).take_while(|(x, y)| x == y).count();
@@ -182,19 +236,22 @@ fn grown(s: &[Value], t: &[Value]) -> Option<Vec<Kind>> {
             && b[..prefix + more] == *put
             && b[prefix + more..] == a[prefix..]
     };
-    logs.iter().all(grew).then_some(kinds)
+    logs.iter().all(grew).then_some(Trip {
+        vars: kinds,
+        entries: i64::try_from(more).ok()?,
+    })
 }
 
-/// Whether neither an action of Next nor an atom of `g`'s checks depends on the prefix, where
-/// the variables are of the kinds `vars`
-fn uniform<'p>(m: &Machine<'p>, g: &Recorder<'p>, vars: Vec<Kind>) -> bool {
+/// Whether neither an action of Next nor an atom of `g`'s checks depends on how often `trip` was
+/// taken
+fn uniform<'p>(m: &Machine<'p>, g: &Recorder<'p>, trip: &Trip) -> bool {
     let Ok(actions) = m.next_actions() else {
         return false;
     };
     let uses = &m.prog.uses;
     let rules = Rules {
         m,
-        vars,
+        trip,
         fuel: Cell::new(FUEL),
     };
     // what an effect or a register gives can differ on the next trip
@@ -242,7 +299,7 @@ fn push<'p>(scope: &Scope<'p>, slots: Vec<Slot<'p>>) -> Scope<'p> {
 struct Rules<'a, 'p> {
     m: &'a Machine<'p>,
     /// The kind of each variable, in the state a step leaves and in the one it reaches
-    vars: Vec<Kind>,
+    trip: &'a Trip,
     fuel: Cell<u32>,
 }
 
@@ -274,7 +331,7 @@ impl<'p> Rules<'_, 'p> {
             ExprKind::Lit(Literal::Str(_) | Literal::Bool(_)) | ExprKind::Const(_) => FIXED,
             ExprKind::Local(slot) => self.local(*slot, &[], scope),
             ExprKind::Label(e) | ExprKind::Prime(e) => kind(e),
-            ExprKind::Var(v) | ExprKind::Primed(v) => self.vars.get(v.index()).copied(),
+            ExprKind::Var(v) | ExprKind::Primed(v) => self.trip.vars.get(v.index()).copied(),
             ExprKind::Call(id, args) => {
                 let op = &self.m.prog.hir.ops[*id];
                 // startup keeps one value of it, whatever the state
@@ -338,7 +395,7 @@ impl<'p> Rules<'_, 'p> {
             ExprKind::FuncCons(binds, body) => match self.kind(body, &self.bind(binds, scope)?)? {
                 Kind::Fixed(_) => FIXED,
                 Kind::Log => Some(Kind::Logs),
-                Kind::Length(_) | Kind::Logs => None,
+                Kind::Moving { .. } | Kind::Logs => None,
             },
             ExprKind::Record(fields) | ExprKind::RecordSet(fields) => {
                 self.fixed(fields.iter().map(|(_, e)| e), scope)
@@ -347,7 +404,7 @@ impl<'p> Rules<'_, 'p> {
                 let (whole, entry) = match kind(f)? {
                     Kind::Fixed(_) => (Kind::Fixed(None), Kind::Fixed(None)),
                     Kind::Logs => (Kind::Logs, Kind::Log),
-                    Kind::Length(_) | Kind::Log => return None,
+                    Kind::Moving { .. } | Kind::Log => return None,
                 };
                 for (path, e) in updates {
                     // an update inside a log reads the log by its position
@@ -372,7 +429,7 @@ impl<'p> Rules<'_, 'p> {
                 match kind(f)? {
                     Kind::Fixed(_) => FIXED,
                     Kind::Logs => Some(Kind::Log),
-                    Kind::Length(_) | Kind::Log => None,
+                    Kind::Moving { .. } | Kind::Log => None,
                 }
             }
             ExprKind::Unchanged(e) => self.changes(e, scope),
@@ -415,8 +472,8 @@ impl<'p> Rules<'_, 'p> {
         }
     }
 
-    /// The scope of a body under `binds`, whose sets read the scope outside and hold values `P`
-    /// does not change
+    /// The scope of a body under `binds`, whose sets read the scope outside and hold values no
+    /// trip changes
     fn bind(&self, binds: &'p [Bind], scope: &Scope<'p>) -> Option<Scope<'p>> {
         self.fixed(binds.iter().map(|b| &b.set), scope)?;
         Some(binds.iter().fold(scope.clone(), |scope, b| {
@@ -445,30 +502,61 @@ impl<'p> Rules<'_, 'p> {
         }
     }
 
-    /// The kind of a built-in operator's value. One that reads a log has a rule here, and the
-    /// value of any other follows from its arguments alone
+    /// The kind of a built-in operator's value. One that reads a log or a number that moves has a
+    /// rule here, and the value of any other follows from its arguments alone
     fn builtin(&self, id: BuiltinId, args: &'p [Expr], scope: &Scope<'p>) -> Option<Kind> {
         use BuiltinId as B;
-        use Kind::{Fixed, Length, Log};
+        use Kind::{Fixed, Log, Moving};
         let kinds = args
             .iter()
             .map(|a| self.kind(a, scope))
             .collect::<Option<Vec<_>>>()?;
+        let entries = self.trip.entries;
         let sum =
-            |least: Option<i64>, n: Option<i64>| least.zip(n).and_then(|(a, b)| a.checked_add(b));
+            |past: Option<i64>, n: Option<i64>| past.zip(n).and_then(|(a, b)| a.checked_add(b));
         match (id, kinds.as_slice()) {
             (_, all) if all.iter().all(|k| k.is_fixed()) => FIXED,
-            (B::Len, [Log]) => Some(Length(Some(0))),
+            (B::Len, [Log]) => Some(Moving {
+                step: entries,
+                past: Some(0),
+            }),
             (B::Concat | B::Append, [Log, Fixed(_)]) => Some(Log),
-            // from past the prefix
-            (B::SubSeq, [Log, Length(Some(1..)), Length(_)]) => FIXED,
-            // all of the prefix
-            (B::SubSeq, [Log, Fixed(Some(1)), Length(Some(0..))]) => Some(Log),
-            (B::Plus, &[Length(k), Fixed(n)] | &[Fixed(n), Length(k)]) => Some(Length(sum(k, n))),
-            (B::Minus, &[Length(k), Fixed(n)]) => {
-                Some(Length(sum(k, n.and_then(i64::checked_neg))))
+            // from past the prefix, to an end that moves with it
+            (B::SubSeq, [Log, Moving { past, .. }, Moving { step, .. }])
+                if past.is_some_and(|n| n >= 1) && *step == entries =>
+            {
+                FIXED
             }
-            (B::Minus | B::Lt | B::Gt | B::Le | B::Ge, [Length(_), Length(_)]) => FIXED,
+            // all of the prefix
+            (B::SubSeq, [Log, Fixed(Some(1)), Moving { past, .. }])
+                if past.is_some_and(|n| n >= 0) =>
+            {
+                Some(Log)
+            }
+            (B::Plus, &[Moving { step, past }, Fixed(n)] | &[Fixed(n), Moving { step, past }]) => {
+                let past = sum(past, n);
+                Some(Moving { step, past })
+            }
+            (B::Plus, &[Moving { step: a, .. }, Moving { step: b, .. }]) => {
+                a.checked_add(b).map(Kind::moving)
+            }
+            (B::Minus, &[Moving { step, past }, Fixed(n)]) => {
+                let past = sum(past, n.and_then(i64::checked_neg));
+                Some(Moving { step, past })
+            }
+            (B::Minus, &[Moving { step: a, .. }, Moving { step: b, .. }]) => {
+                a.checked_sub(b).map(Kind::moving)
+            }
+            (B::Minus, &[Fixed(_), Moving { step, .. }]) | (B::Neg, &[Moving { step, .. }]) => {
+                step.checked_neg().map(Kind::moving)
+            }
+            (
+                B::Times,
+                &[Moving { step, .. }, Fixed(Some(n))] | &[Fixed(Some(n)), Moving { step, .. }],
+            ) => step.checked_mul(n).map(Kind::moving),
+            (B::Lt | B::Gt | B::Le | B::Ge, &[a @ Moving { .. }, b @ Moving { .. }]) => {
+                a.alike(b).then_some(Fixed(None))
+            }
             (B::Java(JavaNative::IsPrefix), [Log, Log]) => FIXED,
             _ => None,
         }
@@ -498,12 +586,36 @@ mod tests {
         // 1 2 before both logs, and the trip put 3 there
         let s = [logs(&[&[1, 2, 9], &[1, 2]]), n.clone()];
         let t = [logs(&[&[1, 2, 3, 9], &[1, 2, 3]]), n.clone()];
-        let kinds = vec![Kind::Logs, Kind::Fixed(None)];
-        assert_eq!(grown(&s, &t), Some(kinds));
+        let vars = vec![Kind::Logs, Kind::Fixed(None)];
+        assert_eq!(grown(&s, &t), Some(Trip { vars, entries: 1 }));
         let (s, t) = ([log(&[1, 9])], [log(&[1, 2, 1, 9])]);
         assert_eq!(grown(&s, &t), None, "the whole log is the prefix");
-        let (s, t) = ([log(&[1])], [log(&[1, 2])]);
-        assert_eq!(grown(&s, &t), Some(vec![Kind::Log]));
+        let (s, t) = ([log(&[1])], [log(&[1, 2, 2])]);
+        let vars = vec![Kind::Log];
+        assert_eq!(grown(&s, &t), Some(Trip { vars, entries: 2 }));
+    }
+
+    #[test]
+    fn a_trip_moves_each_integer_by_an_amount_of_its_own() {
+        let moving = |step| Kind::Moving { step, past: None };
+        let ints = |xs: [i64; 3]| xs.map(Value::Int);
+        let trip = |vars: [Kind; 3], entries| {
+            let vars = vars.to_vec();
+            Some(Trip { vars, entries })
+        };
+        let (s, t) = (ints([0, 5, 9]), ints([1, 3, 9]));
+        let vars = [moving(1), moving(-2), Kind::Fixed(None)];
+        assert_eq!(grown(&s, &t), trip(vars, 0));
+        let s = [Value::Int(4), log(&[1]), Value::Int(0)];
+        let t = [Value::Int(6), log(&[1, 2]), Value::Int(1)];
+        let vars = [moving(2), Kind::Log, moving(1)];
+        assert_eq!(grown(&s, &t), trip(vars, 1));
+        // one that leaves the range of a step is no trip, and neither is one beside a change of
+        // another kind
+        let far = ints([0, i64::MIN, 0]);
+        assert_eq!(grown(&far, &ints([1, i64::MAX, 0])), None);
+        let word = |b| [Value::Int(0), Value::Bool(b)];
+        assert_eq!(grown(&word(false), &word(true)), None);
     }
 
     #[test]
@@ -527,6 +639,6 @@ mod tests {
             grown(std::slice::from_ref(&s), std::slice::from_ref(&s)),
             None
         );
-        assert_eq!(grown(&[Value::Int(1)], &[Value::Int(2)]), None);
+        assert_eq!(grown(&[Value::Int(1)], &[log(&[1])]), None);
     }
 }
