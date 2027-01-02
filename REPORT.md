@@ -1,5 +1,7 @@
-READY: e2e8918b837c9cd89e22eb33af7b542bea9adc1f
+BLOCKED: do not merge, a wrong answer was found
 Mode: 1 auto
+
+**Do not merge this branch yet, and if it is merged, hold the result.** `tests/view_identity.rs` shows two wrong answers that the branch adds, on `jit` and so on the default check. Under `VIEW x`, with `y = {Q \in SUBSET {1, 2} : Q = {}}` in the state, `{"a"} \notin y` passes. TLC exits 76, as it compares `{"a"}` with members the filter hides. The same with `{1} \in y` for `y = {Q \in SUBSET {"a"} : Q = {}} \cup SUBSET {1}`. The base refused both. I am fixing the rule now.
 
 # When it matters whether TLC has built a value yet
 
@@ -93,7 +95,7 @@ Only tests, the changelog and the architecture page changed after `969453b2e`, t
 | --- | --- | --- |
 | The 33 rows on five modes against TLC | `a5e86a3a2` | 23 same, 1 another valid trace, 9 stop |
 | All 2,168 configurations of the checkout on forced `jit`, base against tip | `a5e86a3a2` | **0 lost**, 29 answered that stopped. One more looked different: ViewSnapshot reads a file that its first run writes, and both give TLC's answer |
-| The same 2,168 against v0.4.0's forced `jit` | `a5e86a3a2` | 62 answers differ from v0.4.0. Each compared with TLC: no wrong answer. What v0.4.0 answered and the tip stops on is other briefs' work (prints and registers, mixed kinds, intervals and functions too large, Java methods) apart from the rows above and `PermsOfRuntime` below |
+| The same 2,168 against v0.4.0's forced `jit` | `a5e86a3a2` | 62 answers differ from v0.4.0, and none is wrong: 59 equal TLC's; CommunityIO and ViewSnapshot depend on files an earlier run leaves; for `symbol_user_synonym_rhs` TLC itself gives 0, or 12 under `-tool`, and `tests/tlc.rs` pins both. What v0.4.0 answered and the tip stops on is other briefs' work (prints and registers, mixed kinds, intervals and functions too large, Java methods) apart from the rows above and `PermsOfRuntime` below |
 | Compile time and peak memory, same sweep, models both answer | `a5e86a3a2` | CPU time 273.1 s against 274.7 s. Largest growth of one model 0.3 s (GameOfLife, 2.6 to 2.9 s in a debug build). Peak heap of five models equal within 1 MB. Plain RSS showed a flat +6 MB, which a fresh copy of the base binary shows as well |
 | clippy `-D warnings` for the workspace, all targets | `a5e86a3a2` | pass |
 | `cargo fmt --check`, `check-arch`, `check-internal-ids`, `ci_tests.py validate` | tip | pass |
