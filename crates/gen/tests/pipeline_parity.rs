@@ -911,7 +911,11 @@ Next == UNCHANGED x"
         Some((0, 1, 1)),
         None,
     );
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(End::Refused, None, None);
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(
+        End::InitError,
+        Some((0, 2, 1)),
+        None,
+    );
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
