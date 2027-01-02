@@ -77,10 +77,8 @@ fn assert_stop_after(
     }
 }
 
-/// A forced compiled backend refuses, before searching, a continued check whose search has
-/// runtime effects; automatic selection gives it to the interpreter
-const EFFECTS_REFUSED: &str =
-    "continued checks with properties or runtime effects require the interpreter";
+/// Why a compiled search leaves `TLCSet("exit", b)` to the interpreter, before it searches
+const EXIT_REFUSED: &str = "unsupported effect: the named TLC register \"exit\"";
 
 /// Whether `run` forces a compiled backend
 fn compiled(run: Run) -> bool {
@@ -198,7 +196,7 @@ fn an_overflow_beside_a_runtime_effect_never_hides_it() {
         ) {
             let at = format!("{next} on {run:?}: {v}");
             if compiled(run) {
-                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
+                assert_stop(&at, code, &v, "generation", EXIT_REFUSED, false);
                 continue;
             }
             assert_eq!(totals(&at, &v), expected, "{at}");
@@ -292,7 +290,7 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{flags:?} on {run:?}: {v}");
             if compiled(run) {
-                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
+                assert_stop(&at, code, &v, "generation", EXIT_REFUSED, false);
                 continue;
             }
             assert_eq!(code, Some(11), "{at}");
@@ -444,7 +442,7 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
                     assert_unsupported(&at, code, &v, "generation");
                 }
                 _ if compiled(run) => {
-                    assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
+                    assert_stop(&at, code, &v, "generation", EXIT_REFUSED, false);
                 }
                 _ if deadlock => {
                     assert_eq!(code, Some(11), "{at}");
@@ -864,10 +862,6 @@ fn a_continued_search_stops_where_tlc_does() {
         for (run, code, v) in check_every_run(c.tla, c.cfg, &[], &["--continue", "--threads", "1"])
         {
             let at = format!("{} on {run:?}: {v}", c.what);
-            if compiled(run) && !c.prints.is_empty() {
-                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
-                continue;
-            }
             assert_eq!(code, Some(c.exit), "{at}");
             assert_eq!(v["result"], c.result, "{at}");
             assert_eq!(totals(&at, &v), c.totals, "{at}");
@@ -904,19 +898,8 @@ fn a_continued_deadlock_after_an_error_reads_as_tlc_reports_it() {
             "--threads",
             "1",
         ]);
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        if matches!(backend, "jit" | "rustc") {
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-        }
+        let text = String::from_utf8_lossy(&out.stdout);
         let at = format!("{backend}: {text}");
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert!(text.contains(EFFECTS_REFUSED), "{at}");
-            for answer in ["Assert", "Deadlock", "x = 0", "\"n\""] {
-                assert!(!text.contains(answer), "{answer}: {at}");
-            }
-            continue;
-        }
         assert_eq!(out.status.code(), Some(11), "{at}");
         assert!(!text.contains("Error: Error:"), "{at}");
         assert_eq!(text.matches("Assert evaluated to FALSE").count(), 1, "{at}");
@@ -1609,13 +1592,6 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
     for backend in ["interp", "jit", "rustc", AUTO_COLD] {
         let (code, text) = tlc(print_dir.path(), backend, &["-continue", "M"]);
         let at = format!("PrintT before overflow {backend}: {text}");
-        // a forced compiled backend refuses the print before the search
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{at}");
-            assert!(text.contains(EFFECTS_REFUSED), "{at}");
-            assert!(!text.contains("STEP") && !text.contains("POST"), "{at}");
-            continue;
-        }
         assert_eq!(code, Some(11), "{at}");
         assert_eq!(text.matches("<<\"STEP\", 1>>").count(), 1, "{at}");
         let mut from = 0;
@@ -1670,11 +1646,6 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
         }
         let (code, text) = tlc(lazy_dir.path(), backend, &["-continue", "M"]);
         let at = format!("Lazy PrintT before overflow continue {backend}: {text}");
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{at}");
-            assert!(text.contains(EFFECTS_REFUSED), "{at}");
-            continue;
-        }
         assert_eq!(code, Some(11), "{at}");
         assert!(!text.contains("Overflow when computing"), "{at}");
         let mut from = 0;

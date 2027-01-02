@@ -16,9 +16,6 @@ const INIT_BATCH: Decline = Decline::Runner("incomplete Init batch");
 const INIT_WALK: Decline = Decline::Generation(
     "compiled walks require safety checks and a complete initial vector without VIEW",
 );
-const EFFECT_WALK: Decline = Decline::Generation(
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
-);
 
 /// Every search mode TLC's verdict must hold in, with `SPILL` for the spill directory
 const MODES: [&[&str]; 6] = [
@@ -212,10 +209,6 @@ fn an_initial_violation_stops_before_later_prints() {
             }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitEarlyPrint", &tla, cfg, b, mode);
-            if forced(b) && mode.contains(&"--simulate") {
-                assert_declined(&at, code, &v, EFFECT_WALK);
-                continue;
-            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             let prints: &[&str] = if mode.contains(&"--simulate") {
@@ -230,17 +223,6 @@ fn an_initial_violation_stops_before_later_prints() {
         }
         let at = format!("{b} --continue");
         let (code, v) = check("InitEarlyPrint", &tla, cfg, b, &["--continue"]);
-        if forced(b) {
-            assert_declined(
-                &at,
-                code,
-                &v,
-                Decline::Generation(
-                    "continued checks with properties or runtime effects require the interpreter",
-                ),
-            );
-            continue;
-        }
         assert_eq!(code, Some(75), "{at}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
         assert_eq!(counts(&v), (2, 3, 1), "{at}: {v}");
@@ -263,10 +245,6 @@ fn simulation_checks_an_initial_state_before_its_constraint() {
     for b in EVERY_BACKEND {
         let at = format!("{b} --simulate");
         let (code, v) = check("InitSimOrder", tla, cfg, b, MODES[5]);
-        if forced(b) {
-            assert_walk_declined(b, code, &v, EFFECT_WALK);
-            continue;
-        }
         assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
         assert_eq!(code, Some(12), "{at}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
@@ -298,10 +276,6 @@ Inv == x # 1
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check("SimPrune", tla, cfg, b, MODES[5]);
-        if forced(b) {
-            assert_unsupported(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(xs(&v), [1], "{b}: {v}");
@@ -324,10 +298,6 @@ Next == PrintT(TLCGet(1)) /\ UNCHANGED x
 ====";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) = check("DupWrite", tla, "INIT Init\nNEXT Next\n", b, &[]);
-        if matches!(b, "jit" | "rustc") {
-            assert_unsupported(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(v["result"], "ok", "{b}: {v}");
         assert_eq!(counts(&v), (1, 3, 1), "{b}: {v}");

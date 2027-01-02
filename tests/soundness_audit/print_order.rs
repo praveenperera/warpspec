@@ -258,36 +258,29 @@ Small == x # 1
                 args.extend_from_slice(extra);
                 let out = run(&args);
                 let v = json(&out);
-                if !forces_compiled(b) || extra.is_empty() {
-                    // the stopping run is TLC's (2026.11.28, -workers 1): the print on x = 0 and
-                    // First on the pruned x = 1, or a pass printing each. `--continue` is TLC's:
-                    // each initial state's prints, except where First fails before Later on
-                    // KeptPrintAfterPrunedFail's x = 1, with 5 generated, 2 distinct, depth 1,
-                    // and exit 12 where an invariant failed, as `check --continue` reports it
-                    let all: &[&str] =
-                        &["<<\"later\", 0>>", "<<\"later\", 1>>", "<<\"later\", 2>>"];
-                    let (exit, printed): (i32, &[&str]) = match (name, extra.is_empty()) {
-                        ("PrunedPrintPass", _) => (0, all),
-                        (_, true) => (12, &all[..1]),
-                        ("KeptPrintAfterPrunedFail", false) => (12, &[all[0], all[2]]),
-                        (_, false) => (12, all),
-                    };
-                    assert_eq!(out.status.code(), Some(exit), "{name} {b} {extra:?}: {v}");
-                    assert_eq!(prints(&v), printed, "{name} {b} {extra:?}: {v}");
-                    if exit == 0 || !extra.is_empty() {
-                        assert_eq!(counts(&v), (2, 5, 1), "{name} {b} {extra:?}: {v}");
-                    }
-                    if exit != 0 {
-                        assert_eq!(
-                            v["violation"]["property"], "First",
-                            "{name} {b} {extra:?}: {v}"
-                        );
-                    }
-                    continue;
+                // the stopping run is TLC's (2026.11.28, -workers 1): the print on x = 0 and
+                // First on the pruned x = 1, or a pass printing each. `--continue` is TLC's:
+                // each initial state's prints, except where First fails before Later on
+                // KeptPrintAfterPrunedFail's x = 1, with 5 generated, 2 distinct, depth 1,
+                // and exit 12 where an invariant failed, as `check --continue` reports it
+                let all: &[&str] = &["<<\"later\", 0>>", "<<\"later\", 1>>", "<<\"later\", 2>>"];
+                let (exit, printed): (i32, &[&str]) = match (name, extra.is_empty()) {
+                    ("PrunedPrintPass", _) => (0, all),
+                    (_, true) => (12, &all[..1]),
+                    ("KeptPrintAfterPrunedFail", false) => (12, &[all[0], all[2]]),
+                    (_, false) => (12, all),
+                };
+                assert_eq!(out.status.code(), Some(exit), "{name} {b} {extra:?}: {v}");
+                assert_eq!(prints(&v), printed, "{name} {b} {extra:?}: {v}");
+                if exit == 0 || !extra.is_empty() {
+                    assert_eq!(counts(&v), (2, 5, 1), "{name} {b} {extra:?}: {v}");
                 }
-                let why =
-                    Decline::Generation("continued checks with properties or runtime effects");
-                assert_declined(&format!("{name} {b} {extra:?}"), out.status.code(), &v, why);
+                if exit != 0 {
+                    assert_eq!(
+                        v["violation"]["property"], "First",
+                        "{name} {b} {extra:?}: {v}"
+                    );
+                }
             }
         }
     }
@@ -310,11 +303,10 @@ Early == PrintT(<<\"inv\", x, y>>) /\\ (x # 1 \\/ y # 1)
 
 /// TLC (2026.11.28, `-workers 1`) stops on Early at (1, 1), the first successor it checks,
 /// with exit 12, having printed the initial states' invariants and the first Fan. The compact
-/// set and the spill tier check a level's successors once it is expanded, which would print
-/// the second Fan first and stop on Late, so on one worker they refuse a printing model, on
-/// request as at the memory budget
+/// set and the spill tier check a level's successors once it is expanded, except those of a
+/// state that prints, which would otherwise print the second Fan first and stop on Late
 #[test]
-fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
+fn compact_and_spill_check_a_printing_state_s_successors_one_at_a_time() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     std::fs::create_dir_all(&spill).expect("spill dir");
@@ -723,12 +715,6 @@ Next == /\\ PrintT(<<\"exp\", x>>)
             args.extend_from_slice(extra);
             let out = run(&args);
             let v = json(&out);
-            if forces_compiled(b) && !extra.is_empty() {
-                let why =
-                    Decline::Generation("continued checks with properties or runtime effects");
-                assert_declined(b, out.status.code(), &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{b} {extra:?}: {v}");
             assert_eq!(
                 prints(&v),

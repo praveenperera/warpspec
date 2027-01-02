@@ -122,7 +122,7 @@ const GENERATE: Option<Decline> = Some(Decline::Runner(
     "generation where a failed build leaves the choices incomplete",
 ));
 const WALK: Option<Decline> = Some(Decline::Generation(
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+    "this walk requires the interpreter for random or host values, properties or seeded draws",
 ));
 const NO_CONTINUE: &str = "--continue does not check PROPERTIES as TLC's -continue does";
 const PROPERTY: [Option<Decline>; 5] = [

@@ -260,12 +260,6 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     ("LateError", "simulate") if forced(b) => Some(Decline::Generation(
                         "compiled walks require safety checks and a complete initial vector without VIEW",
                     )),
-                    ("LateCut", "simulate") if forced(b) => Some(Decline::Generation(
-                        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
-                    )),
-                    ("LateCut", "continue") if forced(b) => Some(Decline::Generation(
-                        "continued checks with properties or runtime effects require the interpreter",
-                    )),
                     _ => None,
                 };
                 if let Some(why) = decline {

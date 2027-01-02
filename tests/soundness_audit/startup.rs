@@ -891,7 +891,7 @@ const EFFECTFUL_ARGUMENT: &str =
     "unsupported effect: an argument with effects, which TLC evaluates at each use";
 const EFFECTFUL_COMPOSITION: &str = "unsupported effect: effects during action composition";
 const INTERPRETED_WALK: &str =
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    "this walk requires the interpreter for random or host values, properties or seeded draws";
 
 #[test]
 fn init_arguments_share_cached_values_with_callbacks_and_composition() {

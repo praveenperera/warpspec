@@ -7,7 +7,7 @@
 //! Every step TLC recovers by fingerprint is now checked, and a recovery whose outcome is
 //! not known is refused
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline};
 use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, tlc, write_spec};
 
@@ -232,8 +232,6 @@ fn the_matching_action_sets_the_limit_of_recovery() {
 
 /// The backends `warpspec tlc -continue` and `check --continue` run a case on
 const CONTINUE: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
-const CONTINUED_EFFECTS: &str =
-    "continued checks with properties or runtime effects require the interpreter";
 
 /// The replay reaches a false invariant but does not replace the original error's path
 #[test]
@@ -1022,16 +1020,6 @@ fn the_last_step_s_rebuild_reads_its_level_and_repeats_prints() {
     );
     for b in CONTINUE {
         let (code, text) = tlc(d, b, &["-continue", level]);
-        if forced(b) {
-            for (code, text) in [(code, text), tlc(d, b, &["-continue", prints])] {
-                assert_eq!(code, Some(1), "{b}: {text}");
-                assert!(
-                    text.contains(CONTINUED_EFFECTS) && !text.contains("states generated"),
-                    "{b}: {text}"
-                );
-            }
-            continue;
-        }
         assert_eq!(code, Some(0), "{level} on {b}: {text}");
         assert!(
             text.contains("Error: Invariant Inv is violated.")
@@ -1939,10 +1927,6 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
-            if forced(backend) {
-                crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
-                continue;
-            }
             assert_eq!(code, Some(14), "{kind} {backend}: {v}");
             let prints = steps.map(|x| format!(r#"<<"n", {x}>>"#));
             assert_eq!(v["prints"], serde_json::json!(prints), "{v}");
@@ -2005,10 +1989,6 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
         }
         for backend in ["jit", "rustc", "interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
-            if forced(backend) {
-                crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
-                continue;
-            }
             assert_eq!(code, Some(exit), "{backend}: {v}");
             assert_eq!(v["prints"], serde_json::json!(repeated), "{backend}: {v}");
         }

@@ -16,6 +16,9 @@ use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::AUTO_COLD;
 use crate::support::{check, write_spec};
 
+/// Why a compiled search leaves `TLCSet("exit", b)` to the interpreter
+const EXIT_REGISTER: &str = "unsupported effect: the named TLC register \"exit\"";
+
 /// The cases both forced compiled backends must answer, so a new refusal cannot hide behind
 /// [`compiled_stop`]. A backend that learns another case only adds to this list
 const COMPILED: &[&str] = &[
@@ -1585,7 +1588,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
                     &at,
                     out.status.code(),
                     &v,
-                    Decline::Generation("continued checks with properties or runtime effects"),
+                    Decline::Generation(EXIT_REGISTER),
                 );
                 for field in [
                     "compiled_bfs",
@@ -1709,8 +1712,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
             assert_eq!(code, Some(1), "{next} {inv} {backend}: {v}");
             assert_eq!(v["result"], "stopped", "{next} {inv} {backend}: {v}");
             assert_eq!(
-                v["error"]["message"],
-                "continued checks with properties or runtime effects require the interpreter",
+                v["error"]["message"], EXIT_REGISTER,
                 "{next} {inv} {backend}: {v}"
             );
             assert!(v["compiled_bfs"].is_null(), "{next} {inv} {backend}: {v}");
@@ -1865,12 +1867,7 @@ Start == x # 0 \/ TLCSet("exit", TRUE)
             let (code, v) = check(&p, &c, backend, extra);
             let at = format!("{next} {inv} {backend}");
             if compiled && (next != "Next" || inv != "Late") {
-                assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Decline::Generation("continued checks with properties or runtime effects"),
-                );
+                assert_declined(&at, code, &v, Decline::Generation(EXIT_REGISTER));
                 for field in [
                     "runner",
                     "violations",

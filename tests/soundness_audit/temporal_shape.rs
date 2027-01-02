@@ -965,7 +965,7 @@ Prop == {prop}
 }
 
 const INTERPRETED_WALK: Decline = Decline::Generation(
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+    "this walk requires the interpreter for random or host values, properties or seeded draws",
 );
 const NO_PLAN: Decline =
     Decline::Generation("the temporal property Prop, which startup gave no liveness plan");

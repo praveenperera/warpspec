@@ -14,17 +14,11 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND};
 use crate::harness::{
     AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
 };
 use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
-
-const CONTINUED_EFFECTS: CompiledDecline =
-    CompiledDecline::Generation("continued checks with properties or runtime effects");
-const SIMULATION_EFFECTS: CompiledDecline =
-    CompiledDecline::Generation("this walk requires the interpreter for TLC runtime operations");
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
 fn check(
@@ -707,16 +701,12 @@ Inv == x # 0
             b,
             &["--continue"],
         );
-        if forced(b) {
-            assert_declined(b, code, &v, CONTINUED_EFFECTS);
-        } else {
-            assert_eq!(code, Some(12), "{b}: {v}");
-            assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
-            assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
-            assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
-            assert_eq!(xs(&v), vec![0], "{b}: {v}");
-            assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
-        }
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
+        assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
+        assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
+        assert_eq!(xs(&v), vec![0], "{b}: {v}");
+        assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
 
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
@@ -735,18 +725,6 @@ Inv == x # 0
             .output()
             .expect("run warpspec tlc");
         let text = stdout(&out);
-        if forced(b) {
-            assert_eq!(out.status.code(), Some(1), "{b}: {text}");
-            assert!(
-                text.contains("continued checks with properties or runtime effects"),
-                "{text}"
-            );
-            assert!(
-                !text.contains("states generated") && !text.contains("\"second\""),
-                "{text}"
-            );
-            continue;
-        }
         assert_eq!(out.status.code(), Some(0), "{b} tlc:\n{text}");
         assert!(
             text.contains("4 states generated, 1 distinct states found, 0 states left on queue."),
@@ -846,10 +824,6 @@ Inv == PrintT(<<\"inv\", x>>)
             ("SimPrint", print_tla, print_cfg, vec!["<<\"inv\", 0>>"; 3]),
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b, &sim);
-            if left_to_interpreter(name, (b, &sim), true, code, &v) {
-                assert_declined(b, code, &v, SIMULATION_EFFECTS);
-                continue;
-            }
             assert_eq!(code, Some(0), "{name} {b}: {v}");
             assert_eq!(v["result"], "ok", "{name} {b}: {v}");
             assert_eq!(v["simulation"]["states_generated"], 3, "{name} {b}: {v}");
@@ -1157,10 +1131,6 @@ Inv == IF x = 0 THEN
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimDuplicate", tla, cfg, b, &SIM_ONE);
-        if left_to_interpreter("SimDuplicate", (b, &SIM_ONE), true, code, &v) {
-            assert_declined(b, code, &v, SIMULATION_EFFECTS);
-            continue;
-        }
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(xs(&v), vec![0], "{b}: {v}");
@@ -1343,10 +1313,6 @@ Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
     for b in EVERY_BACKEND {
         let extra = ["--continue", "--slots", "4"];
         let (code, v) = check(dir.path(), "ContinueFull", tla, cfg, b, &extra);
-        if forced(b) {
-            assert_declined(b, code, &v, CONTINUED_EFFECTS);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "{b}: {v}");
         assert_eq!(prints(&v), want, "{b}: {v}");
@@ -1453,10 +1419,6 @@ Next == UNCHANGED x
     for b in EVERY_BACKEND {
         for extra in [&["--slots", "4"][..], &["--continue", "--slots", "4"][..]] {
             let (code, v) = check(dir.path(), "PlainInitFullInv", inv_tla, inv_cfg, b, extra);
-            if forced(b) && extra.contains(&"--continue") {
-                assert_declined(b, code, &v, CONTINUED_EFFECTS);
-                continue;
-            }
             assert_eq!(code, Some(1), "inv {b} {extra:?}: {v}");
             assert_eq!(v["error"]["kind"], "capacity", "inv {b} {extra:?}: {v}");
             assert_eq!(prints(&v), want, "inv {b} {extra:?}: {v}");

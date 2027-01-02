@@ -3788,7 +3788,7 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
 fn assert_walk_declined(out: &Output, args: &[&str]) {
     let text = stdout(out);
     let reason =
-        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+        "this walk requires the interpreter for random or host values, properties or seeded draws";
     assert_eq!(out.status.code(), Some(1), "{text}");
     if args.contains(&"-tool") {
         let f = frames(&text);
