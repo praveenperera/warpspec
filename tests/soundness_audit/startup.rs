@@ -1124,12 +1124,7 @@ Inv == x < 1"#,
                         // composition instead counts only its final successor
                         let Some(counts) = dfid else {
                             let reason = "DFID Init replay: TLC cannot access worker registers before the DFID worker starts";
-                            let why = if b == "interp" {
-                                Stop::Runner(reason)
-                            } else {
-                                Stop::Generation(reason)
-                            };
-                            audit::assert_declined(&at, code, &v, why);
+                            audit::assert_declined(&at, code, &v, Stop::Runner(reason));
                             continue;
                         };
                         counts

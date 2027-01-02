@@ -497,9 +497,7 @@ impl Machine<'_> {
             && self.search.queue.get() != Queue::Absent
             && self.registers.after_init.borrow().is_none()
         {
-            return Err(self.dfid_method_error(
-                "TLC cannot access worker registers before the DFID worker starts",
-            ));
+            return Err(self.dfid_method_error(warpspec_abi::effect::NO_DFID_WORKER));
         }
         Ok(())
     }

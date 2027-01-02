@@ -216,10 +216,21 @@ enum Authority {
     Owner(Owner),
 }
 
+/// The TLC worker that holds the registers
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RegisterWorker {
+    #[default]
+    Running,
+    /// TLC's `-dfid` creates it only once it has checked the initial states, and raises where one
+    /// of them needs it before
+    Absent { needed: bool },
+}
+
 /// What the one thread that runs a search in TLC's order holds
 #[derive(Default)]
 struct Owner {
     registers: RegisterFile,
+    worker: RegisterWorker,
     /// The registers startup left before Init, where the model says which of its start's effects
     /// are startup's
     startup: Option<RegisterFile>,
@@ -254,6 +265,7 @@ impl Owner {
     fn rehearsal(&self) -> Self {
         Self {
             registers: self.registers.clone(),
+            worker: self.worker,
             startup: self.startup.clone(),
             start: self.start.clone(),
             init: Arc::clone(&self.init),
@@ -270,7 +282,15 @@ impl Owner {
         }
     }
 
+    /// Notes that an evaluation used a register
+    fn needs_worker(&mut self) {
+        if let RegisterWorker::Absent { needed } = &mut self.worker {
+            *needed = true;
+        }
+    }
+
     fn set(&mut self, fx: u64, i: i64, v: i64) {
+        self.needs_worker();
         let before = self.registers.insert(i, v);
         self.writes.wrote(i, before);
         if let Some(ahead) = &mut self.ahead {
@@ -309,6 +329,7 @@ impl Owner {
             }
             Effect::Set(i, v) => {
                 if mute != Mute::All {
+                    self.needs_worker();
                     self.registers.insert(i, v);
                 }
             }
@@ -432,6 +453,17 @@ fn muted() -> Mute {
 /// the model's start replays what Init set, no line printed and effects unmuted
 pub fn begin() {
     THREAD.set(Thread { authority: Authority::Owner(Owner::default()), ..Thread::default() });
+}
+
+/// Says that the worker holding the registers does not run until [`start_worker`]
+pub(crate) fn without_worker() {
+    with_owner(|o| o.worker = RegisterWorker::Absent { needed: false });
+}
+
+/// Starts the worker that holds the registers, and gives whether anything needed it before
+#[must_use]
+pub(crate) fn start_worker() -> bool {
+    with_owner(|o| matches!(std::mem::take(&mut o.worker), RegisterWorker::Absent { needed: true }))
 }
 
 /// Ends this thread's search, leaving it no authority, and gives what the search proposes
@@ -848,6 +880,7 @@ impl Thread {
     /// Register `i` now, as the search itself reads it
     fn observe(&mut self, fx: u64, i: i64) -> Option<i64> {
         if let Authority::Owner(owner) = &mut self.authority {
+            owner.needs_worker();
             if let Some(ahead) = &mut owner.ahead {
                 ahead.uses(By::of(fx), i, Use::Read);
             }
@@ -1747,6 +1780,28 @@ mod tests {
         replay_from_start();
         assert_eq!(snapshot(), RegisterFile::from([(1, 10), (2, 11)]));
         assert_eq!(finish().unwrap().prints, initial(lines(&["1"])));
+    }
+
+    #[test]
+    fn a_register_used_before_its_worker_runs_is_told_once() {
+        let _runtime = runtime_alone();
+        fn start() {
+            print(1, 1);
+            reg_set(true, CHECK_EFFECT | 2, 0, 1, 5);
+        }
+        let used = |use_register: fn()| {
+            without_worker();
+            use_register();
+            start_worker()
+        };
+        record_start(start, Some(0));
+        assert!(!used(start_init_own), "Init only prints");
+        assert!(used(start_rest), "the CONSTRAINT writes");
+        assert!(used(|| _ = reg_has(0, 0, 9)));
+        assert!(used(|| _ = reg_set(true, 0, 0, 1, 7)));
+        assert!(!used(|| _ = reg_set(false, 0, 0, 1, 8)));
+        reg_set(true, 0, 0, 1, 9);
+        assert!(!start_worker());
     }
 
     #[test]

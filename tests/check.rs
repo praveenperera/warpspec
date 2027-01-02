@@ -561,13 +561,24 @@ fn a_view_run_spills_with_tlcs_counts() {
 fn a_printing_model_is_never_spilled_out_of_order() {
     // spilling expands a batch before checking its new states' invariants, which would print
     // Next's PrintT calls ahead of Inv's PrintT calls
-    let v = declined_then_answered(
-        "tests/specs/SpillPrint.tla",
-        ("generation", "unsupported effect: "),
-        0,
-        (5, 5, 3),
-    );
-    assert_eq!(v["prints"].as_array().map(Vec::len), Some(7), "{v}");
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let spec = "tests/specs/SpillPrint.tla";
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (5, 5, 3), "{backend}: {v}");
+        let printed = [
+            ("check", 0),
+            ("check", 1),
+            ("check", 2),
+            ("expand", 1),
+            ("check", 3),
+            ("expand", 2),
+            ("check", 4),
+        ]
+        .map(|(at, x)| format!("<<\"{at}\", {x}>>"));
+        assert_eq!(v["prints"], serde_json::json!(printed), "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -702,14 +713,29 @@ fn continued_search_keeps_a_pruned_assertion_failure() {
 fn a_register_writers_successor_is_checked_as_next_generates_it() {
     // x = 17 sets the register Inv reads on x = 16, so Inv is false only where x = 16 is
     // checked before Next goes on, which TLC does and a table with no room for it would not
-    let v = declined_then_answered(
-        "tests/specs/RegisterRoom.tla",
-        ("generation", "unsupported effect: "),
-        12,
-        (17, 17, 2),
-    );
-    assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    assert_eq!(v["trace"][1]["vars"]["x"], 16, "{v}");
+    let check = |backend: &str, extra: &[&str]| {
+        let spec = "tests/specs/RegisterRoom.tla";
+        let out = run(&[
+            &["check", spec, "--cpu", "--cpu-backend", backend, "--json"],
+            extra,
+        ]
+        .concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend} {extra:?}: {v}");
+        v
+    };
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let v = check(backend, &[]);
+        assert_eq!(counts(&v), (17, 17, 2), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 16, "{backend}: {v}");
+
+        // TLC -continue finds the same state and goes on through Next's other successors
+        let v = check(backend, &["--continue"]);
+        assert_eq!(counts(&v), (21, 21, 2), "{backend}: {v}");
+        assert_eq!(v["violations"][0]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 16, "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -9530,7 +9556,6 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
         ("InternLazyDomain", unsupported),
         ("InternNewNames", unsupported),
         ("InternSkippedNames", unsupported),
-        ("InternLoopEffects", ("generation", "unsupported effect: ")),
         (
             "SetMapCard",
             (
@@ -14542,31 +14567,38 @@ mod runtime_builtins {
         );
     }
 
-    /// A model only whose Init calls TLCSet still writes the registers: the generator keeps it
-    /// off the GPU, the searches that would check it out of TLC's order, or resume it without
-    /// its registers, refuse it, and it runs on one worker, which the report says
+    /// A model only whose Init calls TLCSet still writes the registers: a search that would
+    /// resume it without its registers refuses it, and so does `--dfid`, whose Init TLC cannot
+    /// evaluate. Any other runs on one worker, which the report says
     #[test]
     fn an_init_only_tlcset_still_marks_a_register_writer() {
         let dir = tempfile::tempdir().expect("temp dir");
         let ck = dir.path().join("ck");
         let ck = ck.to_str().expect("utf-8 path");
-        for (extra, want) in [
-            (&["--compact", "4096"][..], "unsupported effect: "),
-            (
-                &["--dfid", "10"][..],
-                "TLC cannot access worker registers before the DFID worker starts",
-            ),
-            (&["--recover", ck][..], "unsupported effect: "),
-        ] {
-            let (out, v) = check("RuntimeInitSet", &[&["--cpu"][..], extra].concat());
-            assert_stopped(&format!("{extra:?}"), &out, &v, ("generation", want));
-            assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
-        }
+        // TLC's -dfid has no worker to hold the register while it checks Init
+        let (out, v) = check("RuntimeInitSet", &["--cpu", "--dfid", "10"]);
+        let why = "TLC cannot access worker registers before the DFID worker starts";
+        assert_stopped("--dfid", &out, &v, ("runner", why));
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
 
-        let (out, v) = check("RuntimeInitSet", &["--cpu", "--threads", "4"]);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(counts(&v), (3, 3, 3), "{v}");
-        assert_eq!(v["threads"], 1, "{v}");
+        let save = ["check", "specs/regress/RuntimeInitSet.tla", "--cpu"];
+        let save = [&save[..], &["--checkpoint", ck, "--json"]].concat();
+        let paused = warpspec(&save)
+            .env("TLAGPU_PAUSE_AT_DEPTH", "2")
+            .output()
+            .expect("run warpspec");
+        assert_eq!(paused.status.code(), Some(3), "{}", json(&paused));
+        let (out, v) = check("RuntimeInitSet", &["--cpu", "--recover", ck]);
+        let why = "a checkpoint does not save TLC's registers";
+        assert_stopped("--recover", &out, &v, ("runner", why));
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+
+        for extra in [&["--threads", "4"][..], &["--compact", "4096"]] {
+            let (out, v) = check("RuntimeInitSet", &[&["--cpu"], extra].concat());
+            assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{extra:?}: {v}");
+            assert_eq!(v["workers_ran"], 1, "{extra:?}: {v}");
+        }
     }
 
     /// A register that only Init sets keeps the model off the GPU: the finalizers need it, and

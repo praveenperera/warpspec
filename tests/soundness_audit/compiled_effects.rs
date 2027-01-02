@@ -549,6 +549,69 @@ Con == PrintT(<<"con", x>>)
     }
 }
 
+/// TLC's -dfid creates the worker that holds the registers only once it has checked the initial
+/// states, so a register Init, the CONSTRAINT or an invariant uses by then raises a
+/// NullPointerException. One no initial state uses answers: TLC 2026.12.01 -dfid 10 exits 0 on
+/// `AfterInit`, with 6 generated and 3 distinct
+#[test]
+fn a_register_used_before_the_depth_first_worker_starts_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, init, next, checks) in [
+        (
+            "InInit",
+            "TLCSet(1, 5)",
+            "TRUE",
+            "Inv == x < 9\nCon == TRUE",
+        ),
+        (
+            "InConstraint",
+            "TRUE",
+            "TRUE",
+            "Inv == x < 9\nCon == TLCSet(1, x)",
+        ),
+        (
+            "InInvariant",
+            "TRUE",
+            "TRUE",
+            "Inv == TLCSet(1, x)\nCon == TRUE",
+        ),
+        (
+            "AfterInit",
+            "TRUE",
+            "TLCSet(1, x)",
+            "Inv == x = 0 \\/ TLCGet(1) < 9\nCon == TRUE",
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+             Init == x = 0 /\\ {init}\nNext == x < 2 /\\ {next} /\\ x' = x + 1\n{checks}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
+        let (spec, cfg) = write_spec(dir.path(), name, &spec, cfg);
+        for backend in ["interp", "auto", AUTO_COLD, "jit", "rustc"] {
+            let args = ["--dfid", "10"].map(String::from);
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
+            let at = format!("{name} {backend}");
+            if name == "AfterInit" {
+                Answer::new(0, (3, 6, 3))
+                    .depth_first()
+                    .assert(&at, code, &v);
+                continue;
+            }
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            let why = "TLC cannot access worker registers before the DFID worker starts";
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(why)),
+                "{at}: {v}"
+            );
+        }
+    }
+}
+
 /// A temporal PROPERTY checked beside a Next that prints: Next raises on a later state, the
 /// PROPERTY raises on one, or a behavior breaks it. TLC prints again as it builds the behavior
 /// again, and as it looks for the cycle

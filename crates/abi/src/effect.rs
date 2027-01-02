@@ -39,6 +39,11 @@ impl From<EffectEvent> for DeniedEffect {
 /// itself stays below it
 pub const CHECK_EFFECT: u64 = 1 << 32;
 
+/// Why no engine uses a register under `-dfid` before the search expands a state: TLC creates the
+/// worker that holds the registers only once it has checked the initial states, and raises a
+/// `NullPointerException` where one of them needs it
+pub const NO_DFID_WORKER: &str = "TLC cannot access worker registers before the DFID worker starts";
+
 /// Where one of Init's recorded effects falls: Init's own evaluation, or a CONSTRAINT on an
 /// initial state, each at its place in Init's order, which stays below [`CHECK_EFFECT`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

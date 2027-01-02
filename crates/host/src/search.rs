@@ -30,6 +30,7 @@ use std::num::NonZeroUsize;
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
+use warpspec_abi::effect::NO_DFID_WORKER;
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
@@ -267,7 +268,14 @@ fn begin<P: Spec>(
     if max_set_size.is_some_and(|most| meta.init_generated > most) {
         return Ok(refusal("depth-first initial states exceed max-set-size", Progress::Unavailable));
     }
-    rt_begin::<P>(1, if batch { InitEffects::InitFirst } else { InitEffects::InOrder })?;
+    let init_effects = if mode == CheckMode::Dfid {
+        InitEffects::BeforeWorker
+    } else if batch {
+        InitEffects::InitFirst
+    } else {
+        InitEffects::InOrder
+    };
+    rt_begin::<P>(1, init_effects)?;
     if let Some(ck) = &mut seen.checkpoint
         && replays_registers::<P>()
     {
@@ -289,7 +297,11 @@ fn begin<P: Spec>(
     let mut roots = roots::Occurrences::default();
     let mut lineage = lineage::Lineage::new(storage.lineage_spill().as_ref())?;
     let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut roots };
-    if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut())? {
+    let stopped = init::admit(init_target, request, evidence, &mut rows, live.as_mut())?;
+    if meta.runtime.is_some() && crate::rt::start_worker() {
+        return refused(crate::HostStop::unsupported(format!("DFID Init replay: {NO_DFID_WORKER}")).into());
+    }
+    if let Some(exit) = stopped {
         return Ok(exit);
     }
     if meta.runtime.is_some() {

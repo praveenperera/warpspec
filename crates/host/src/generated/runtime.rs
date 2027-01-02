@@ -37,9 +37,12 @@ pub(crate) enum InitEffects {
     /// rest and records the registers once Init is checked
     InOrder,
     /// Init's own before the search, and the CONSTRAINT's on each initial state as the search
-    /// checks that state, which does the rest once Init is checked, as TLC's `-dfid` and
-    /// `-simulate` compute all of Init before they check a state
+    /// checks that state, which does the rest once Init is checked, as TLC's `-simulate`
+    /// computes all of Init before it checks a state
     InitFirst,
+    /// As [`Self::InitFirst`], while no worker holds registers yet, as under TLC's `-dfid`
+    /// ([`crate::rt::start_worker`])
+    BeforeWorker,
 }
 
 /// Readies the checker's runtime (`crate::rt`) for a model that calls it, before its search:
@@ -56,6 +59,10 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
     match fx {
         InitEffects::InOrder => {}
         InitEffects::InitFirst => crate::rt::start_init_own(),
+        InitEffects::BeforeWorker => {
+            crate::rt::without_worker();
+            crate::rt::start_init_own();
+        }
         InitEffects::Upfront => {
             crate::rt::start_rest();
             crate::rt::started();
