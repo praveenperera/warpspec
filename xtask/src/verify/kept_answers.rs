@@ -100,6 +100,10 @@ pub struct CheckArgs {
     /// Save what the build answered
     #[arg(long)]
     evidence: Option<PathBuf>,
+    /// Check only this case or option list; repeatable. `judge` and `open-losses` take its evidence
+    /// in place of what an older row was run for
+    #[arg(long)]
+    case: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -278,7 +282,10 @@ fn runs_in(
 }
 
 fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
-    let shipped = shipped(root)?;
+    let mut shipped = shipped(root)?;
+    if !args.case.is_empty() {
+        shipped.record = shipped.record.named(&args.case)?;
+    }
     args.run.shard().ensure_cases(&shipped.record)?;
     let head = revision(root)?;
     let commit = args.commit.clone().unwrap_or_else(|| head.clone());

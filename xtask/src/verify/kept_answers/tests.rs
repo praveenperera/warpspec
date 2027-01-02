@@ -1379,6 +1379,16 @@ fn a_case_may_ask_tlc_a_model_that_says_the_same() {
 }
 
 #[test]
+fn a_check_of_named_cases_has_those_and_no_others() {
+    let named = |name: &str| record().named(&[name.to_owned()]);
+    let case = named("Case").unwrap();
+    assert_eq!((case.rows.len(), case.options.len()), (1, 0));
+    let list = named("tlc-metadir").unwrap();
+    assert_eq!((list.rows.len(), list.options.len()), (0, 1));
+    assert!(named("Other").is_err(), "a check of nothing would pass");
+}
+
+#[test]
 fn a_build_in_a_relative_directory_runs_from_any_other() {
     let here = std::env::current_dir().unwrap();
     let dir = tempfile::tempdir_in(&here).unwrap();

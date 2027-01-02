@@ -577,6 +577,18 @@ impl Record {
         self
     }
 
+    /// Only the cases and option lists with these names, which must be there
+    pub fn named(self, names: &[String]) -> Result<Self> {
+        let mut wanted = BTreeSet::new();
+        for name in names {
+            let id = CaseId::try_from(name.clone()).map_err(|why| eyre!(why))?;
+            let known = self.rows.contains_key(&id) || self.options.contains_key(&id);
+            ensure!(known, "the record has no {id}");
+            wanted.insert(id);
+        }
+        Ok(self.only(|id| wanted.contains(id)))
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;

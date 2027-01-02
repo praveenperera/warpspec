@@ -601,6 +601,7 @@ must still work.
 cargo xtask verify kept-answers check                # build this checkout and judge it
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
+cargo xtask verify kept-answers check --case ID      # only this case; repeatable
 cargo xtask verify kept-answers build --out DIR      # build this checkout for check --build DIR
 cargo xtask verify kept-answers judge FILE...        # judge what check --evidence FILE saved
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
