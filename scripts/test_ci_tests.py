@@ -10,6 +10,7 @@ import sys
 import tomllib
 import unittest
 import tempfile
+import textwrap
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -407,6 +408,7 @@ class Preflight(unittest.TestCase):
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
             ("length == 15", "length == 14"),
+            ('"macos": "run_macos"', '"macos": "run_host"'),
             ("fail-fast: false", "fail-fast: true"),
             ("check metal:: -- --test-threads 2", "check metal:: -- --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
@@ -417,6 +419,43 @@ class Preflight(unittest.TestCase):
         ]:
             with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.validate_workflow(workflow.replace(old, new, 1))
+
+    def test_a_planned_job_cannot_be_skipped_and_one_left_out_may(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        required = workflow.split("\n  ci-required:\n")[1]
+        script = textwrap.dedent(required.split("        run: |\n")[1])
+        jobs = re.search(r"needs: \[(.+)\]", required)[1].split(", ")
+        planned = dict(re.findall(r'"([\w-]+)": "(run_\w+)"', script))
+        self.assertEqual(len(planned), 8)
+
+        def passes(ran, scope="focused", modules="[]", **results):
+            """Whether the gate passes when the plan asks for the flags in `ran`"""
+            needs = {job: {"result": "success" if planned.get(job) in {None, *ran} else "skipped",
+                           "outputs": {}} for job in jobs}
+            needs["test-plan"]["outputs"] = {flag: str(flag in ran).lower() for flag in planned.values()}
+            needs["audit-plan"]["outputs"] = {"modules": modules}
+            for job, result in results.items():
+                needs[job.replace("_", "-")]["result"] = result
+            with tempfile.NamedTemporaryFile() as summary:
+                return subprocess.run(
+                    ["bash", "-ec", script], capture_output=True,
+                    env=dict(os.environ, RESULTS=json.dumps(needs), GITHUB_STEP_SUMMARY=summary.name,
+                             ALLOW_FOCUSED_SKIP=str(scope == "focused").lower())).returncode == 0
+
+        every = set(planned.values())
+        self.assertTrue(passes(every, scope="full"))
+        self.assertFalse(passes(every - {"run_build_linux"}, scope="full"))
+        # documentation builds nothing
+        self.assertTrue(passes(set()))
+        self.assertTrue(passes({"run_build_linux", "run_tests_prebuilt"}))
+        for job, flag in planned.items():
+            self.assertFalse(passes(every, **{job: "skipped"}), job)
+            self.assertFalse(passes(every, **{job: "failure"}), job)
+            self.assertFalse(passes(every - {flag}, **{job: "cancelled"}), job)
+        self.assertFalse(passes(set(), quick_gate="skipped"))
+        # tests and audit modules that lose the build they run on
+        self.assertFalse(passes({"run_tests_prebuilt"}, tests_prebuilt="skipped"))
+        self.assertFalse(passes(set(), modules='["membership"]'))
 
     def test_pr_plan_focuses_routine_prs_and_keeps_full_batch_complete(self):
         full = ci.pr_plan({"docs/readme.md"}, full_batch=True)

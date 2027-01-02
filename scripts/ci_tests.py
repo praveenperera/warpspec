@@ -321,13 +321,17 @@ def validate_workflow(source):
         fail("ci-required must always check every job for success")
     if "ALLOW_FOCUSED_SKIP" in required:
         always_required = sorted(
-            ["preflight", "choose-runner", "quick-gate", "lint", "test-plan", "audit-plan", "soundness"]
+            ["preflight", "choose-runner", "quick-gate", "failed-last", "lint", "test-plan", "audit-plan"]
         )
         for name in always_required:
             if f'"{name}"' not in required:
                 fail(f"ci-required focused PR check must always require {name}")
         if f"length == {len(expected)} and (" not in required:
             fail(f"ci-required focused PR check must verify length == {len(expected)}")
+        for name in expected - set(always_required):
+            flag = re.search(r"needs\.test-plan\.outputs\.(run_\w+) == 'true'", jobs[name])
+            if not flag or f'"{name}": "{flag[1]}"' not in required:
+                fail(f"ci-required must compare {name} with what the plan asked for")
         if 'all(.[]; .result == "success" or .result == "skipped")' not in required:
             fail("ci-required focused PR check must reject failed or cancelled jobs")
 

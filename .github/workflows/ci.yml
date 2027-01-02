@@ -299,7 +299,8 @@ jobs:
         run: cargo run --locked --manifest-path xtask/Cargo.toml -- package-check
 
   build-linux:
-    needs: [preflight, choose-runner]
+    if: needs.test-plan.outputs.run_build_linux == 'true'
+    needs: [preflight, choose-runner, test-plan]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
     timeout-minutes: 30
     steps:
@@ -536,7 +537,8 @@ jobs:
           python3 scripts/ci_tests.py audit-matrix "$RUNNER_TEMP/modules" >> "$GITHUB_OUTPUT"
 
   soundness:
-    needs: [preflight, choose-runner, quick-gate, lint, audit-plan, build-linux]
+    if: needs.test-plan.outputs.run_build_linux == 'true'
+    needs: [preflight, test-plan, choose-runner, quick-gate, lint, audit-plan, build-linux]
     name: soundness (${{ matrix.shard }})
     strategy:
       fail-fast: false
@@ -867,7 +869,18 @@ jobs:
         run: |
           if [ "$ALLOW_FOCUSED_SKIP" = "true" ]; then
             echo 'Focused plan: only the jobs this change can fail. Before merging, run the full batch: add the full-ci label, then push the final commit or reopen the pull request.' >> "$GITHUB_STEP_SUMMARY"
-            jq -e 'length == 15 and (["preflight","choose-runner","quick-gate","failed-last","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
+            # a job ran if the plan asked for it, and was left out only if it did not
+            jq -e --argjson r "$RESULTS" '
+              length == 15 and (["preflight","choose-runner","quick-gate","failed-last","lint","test-plan","audit-plan"] | all(.[]; $r[.].result == "success"))
+              and all(.[]; .result == "success" or .result == "skipped")
+              and (.["test-plan"].outputs as $plan
+                | {"build-linux": "run_build_linux", "soundness": "run_build_linux", "tests": "run_tests",
+                   "tests-prebuilt": "run_tests_prebuilt", "host": "run_host", "macos": "run_macos",
+                   "windows": "run_windows", "action": "run_action"}
+                | to_entries
+                | all(.[]; $r[.key].result == (if $plan[.value] == "true" then "success" else "skipped" end)))
+              # the audit modules run on the binaries of build-linux
+              and (.["audit-plan"].outputs.modules == "[]" or .["build-linux"].result == "success")' <<< "$RESULTS"
           else
             echo 'Full batch: every job has to pass.' >> "$GITHUB_STEP_SUMMARY"
             jq -e 'length == 15 and all(.[]; .result == "success")' <<< "$RESULTS"
