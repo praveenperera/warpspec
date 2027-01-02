@@ -228,7 +228,7 @@ impl<'p> Machine<'p> {
     /// made, once its operands have raised the errors TLC meets first
     fn admit_builtin(&self, bi: BuiltinId, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<()> {
         let (replay, at) = match (bi.facts().replay(), self.effects()) {
-            (_, Effects::Run)
+            (_, Effects::Run | Effects::Deferred(Deferral::Recount))
             | (Replay::Direct | Replay::Native, _)
             | (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => return Ok(()),
             (replay, Effects::Deferred(at)) => (replay, at),

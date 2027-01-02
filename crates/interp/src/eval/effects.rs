@@ -32,6 +32,9 @@ pub enum Deferral {
     /// A liveness atom or a constant part of a temporal formula, which TLC evaluates as it
     /// builds the behavior graph and its tableau, at times the interpreter does not follow
     Liveness,
+    /// A walk made for what it counts alone, which puts back the prints, registers and random
+    /// numbers it changes, so only what reaches the host is refused
+    Recount,
     /// The search over every state that checks the temporal PROPERTIES under a SYMMETRY once
     /// the search by orbits is done, which TLC never makes
     Unreduced,
@@ -51,6 +54,7 @@ impl Deferral {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
             Deferral::Verification | Deferral::FixedRegisters => "compiled witness verification",
+            Deferral::Recount => "a walk that only counts what TLC generates again",
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
@@ -90,7 +94,9 @@ impl Machine<'_> {
     /// stricter reason
     pub(crate) fn defer(&self, why: Deferral) -> EffectScope<'_> {
         let effects = match self.effects.get() {
-            Effects::Run | Effects::Deferred(Deferral::FixedRegisters) => Effects::Deferred(why),
+            Effects::Run | Effects::Deferred(Deferral::FixedRegisters | Deferral::Recount) => {
+                Effects::Deferred(why)
+            }
             outer @ Effects::Deferred(_) => outer,
         };
         EffectScope::enter(&self.effects, effects)

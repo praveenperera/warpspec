@@ -400,7 +400,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     }
 }
 
-enum HeldComparison {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldComparison {
     Equal,
     Different,
     Incomparable,
@@ -408,7 +409,7 @@ enum HeldComparison {
 
 /// Tool.getState compares in variable order and skips candidates that raise
 /// TLCRuntimeException during equality.
-fn compare_held_state(
+pub(super) fn compare_held_state(
     held: &List<Value>,
     candidate: &List<Value>,
     budget: Budget<'_>,

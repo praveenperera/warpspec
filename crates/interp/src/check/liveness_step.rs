@@ -388,10 +388,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let Some(newest) = self.nodes.as_slice().last() else {
             return Ok(());
         };
-        let states = self.nodes.as_slice().iter().map(|node| &*node.state);
+        let states = self.nodes.as_slice();
         let m = self.m;
         m.output.regenerated.of_orbits(OrbitWalk::Numbered, || {
-            graph.walked(m, plan, states, newest.level, root)
+            graph.walked(m, plan, states, |node| &node.state, newest.level, root)
         })
     }
 
