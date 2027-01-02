@@ -44,6 +44,14 @@ const IMPORTS_GV: &str = " imports";
 /// and is picked with selects
 const PICK_LIMIT: u64 = 16;
 
+/// The most scalars of a value held in variables. A larger one stays in memory from its making
+/// to its use, since the register allocator's time grows with the square of the values live at
+/// once. This is what the widest state of a few sets takes, and far below a set's thousands
+const VARIABLES: u64 = 64;
+
+/// Bytes one turn of a copying loop moves
+const COPY_STEP: u32 = 32;
+
 /// The trap for code Rust would have rejected or that cannot run
 fn unreachable_trap() -> TrapCode {
     TrapCode::user(1).expect("a user trap code")
@@ -182,7 +190,14 @@ impl<'m> ModuleCx<'m> {
 enum Val {
     S(Value),
     Agg(Vec<Val>),
+    /// A value of a [`wide`] type, in a temporary of its own that nothing else writes
+    Mem(Mem),
     Unit,
+}
+
+/// Whether a value of this type is held in memory and never in variables
+fn wide(t: &Ty) -> bool {
+    leaf_count(t) > VARIABLES
 }
 
 impl Val {
@@ -200,12 +215,14 @@ impl Val {
         }
     }
 
-    fn leaves(&self, out: &mut Vec<Value>) {
+    fn leaves(&self, out: &mut Vec<Value>) -> R<()> {
         match self {
             Val::S(v) => out.push(*v),
-            Val::Agg(p) => p.iter().for_each(|v| v.leaves(out)),
+            Val::Agg(p) => p.iter().try_for_each(|v| v.leaves(out))?,
+            Val::Mem(_) => return Err("the scalars of a value in memory".into()),
             Val::Unit => {}
         }
+        Ok(())
     }
 }
 
@@ -233,6 +250,15 @@ struct Mem {
 }
 
 impl Mem {
+    fn slot(slot: ir::StackSlot) -> Self {
+        Self {
+            base: Base::Slot(slot),
+            dynoff: None,
+            off: 0,
+            flags: MemFlagsData::trusted(),
+        }
+    }
+
     fn pointer(v: Value) -> Self {
         Self {
             base: Base::Ptr(v),
@@ -278,6 +304,16 @@ enum Src<'m> {
     Val(Val),
 }
 
+impl Src<'_> {
+    /// The same, a value in memory as the place it is at
+    fn placed(self) -> Self {
+        match self {
+            Self::Val(Val::Mem(m)) => Self::Loc(Loc::Mem(m)),
+            src => src,
+        }
+    }
+}
+
 /// One function being translated, the exported one or one inlined into it
 struct Frame<'m> {
     f: &'m Func,
@@ -285,11 +321,29 @@ struct Frame<'m> {
     locals: Vec<Option<Loc>>,
     /// Per local, whether it names a place behind a shared reference, which nothing may write
     shared: Vec<bool>,
-    labels: HashMap<u32, (ir::Block, Option<Vars>)>,
+    labels: HashMap<u32, (ir::Block, Option<Loc>)>,
     /// (continue, break) of each enclosing loop
     loops: Vec<(ir::Block, ir::Block)>,
     ret: ir::Block,
-    ret_vars: Option<Vars>,
+    result: Option<Loc>,
+    /// The stack slots of its locals, free once it ends
+    slots: Vec<Room>,
+}
+
+/// A stack slot with its size and alignment
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    size: u32,
+    align: u32,
+    slot: ir::StackSlot,
+}
+
+/// The stack slots of values in memory. A statement's temporaries are free once it ends, since
+/// a value never outlives the statement that made it
+#[derive(Default)]
+struct Temps {
+    used: Vec<Room>,
+    free: Vec<Room>,
 }
 
 struct Tr<'a, 'b> {
@@ -308,6 +362,7 @@ struct Tr<'a, 'b> {
     gvs: HashMap<String, ir::GlobalValue>,
     grow_sig: Option<ir::SigRef>,
     i128_sig: Option<ir::SigRef>,
+    temps: Temps,
 }
 
 /// The host passes a context for model entries. Private calls pass the import table
@@ -368,6 +423,7 @@ pub(crate) fn translate<'a>(
         gvs: HashMap::new(),
         grow_sig: None,
         i128_sig: None,
+        temps: Temps::default(),
     };
     t.entry(f, abi)?;
     t.b.seal_all_blocks();
@@ -391,8 +447,16 @@ impl<'a> Tr<'a, '_> {
         }
         .to_vec();
         let ret = self.b.create_block();
-        let ret_vars = self.declare_ret(&f.ret)?;
-        self.push_frame(f, ret, ret_vars.clone())?;
+        let out = (abi == Entry::Internal && indirect(&f.ret))
+            .then(|| params.last().copied().ok_or("missing result pointer"))
+            .transpose()?
+            .map(Mem::pointer);
+        let result = match out {
+            // no argument names the caller's place for the result
+            Some(out) if wide(&f.ret) => Some(Loc::Mem(out)),
+            _ => self.declare_ret(&f.ret)?,
+        };
+        self.push_frame(f, ret, result.clone())?;
         for (p, &v) in f.params.iter().zip(&params) {
             let ty = self.local_ty(p.local)?;
             let by_pointer = match abi {
@@ -420,15 +484,16 @@ impl<'a> Tr<'a, '_> {
         self.frames.pop();
         self.open_if_reached(ret);
         if self.live {
-            match &ret_vars {
-                Some(v) => {
-                    let val = self.read_vars(v);
+            match &result {
+                Some(Loc::Mem(_)) if out.is_some() => {
+                    self.b.ins().return_(&[]);
+                }
+                Some(loc) => {
+                    let val = self.taken(loc);
                     let mut leaves = Vec::new();
-                    if abi == Entry::Internal && indirect(&f.ret) {
-                        let out = *params.last().ok_or("missing result pointer")?;
-                        self.store(Mem::pointer(out), &f.ret, val)?;
-                    } else {
-                        val.leaves(&mut leaves);
+                    match out {
+                        Some(out) => self.store(out, &f.ret, val)?,
+                        None => val.leaves(&mut leaves)?,
                     }
                     self.b.ins().return_(&leaves);
                 }
@@ -444,7 +509,7 @@ impl<'a> Tr<'a, '_> {
         Ok(())
     }
 
-    fn push_frame(&mut self, f: &'a Func, ret: ir::Block, ret_vars: Option<Vars>) -> R<()> {
+    fn push_frame(&mut self, f: &'a Func, ret: ir::Block, result: Option<Loc>) -> R<()> {
         let mem = self
             .cx
             .mem
@@ -458,7 +523,8 @@ impl<'a> Tr<'a, '_> {
             labels: HashMap::new(),
             loops: Vec::new(),
             ret,
-            ret_vars,
+            result,
+            slots: Vec::new(),
         });
         Ok(())
     }
@@ -505,11 +571,27 @@ impl<'a> Tr<'a, '_> {
         Ok(())
     }
 
-    fn declare_ret(&mut self, t: &Ty) -> R<Option<Vars>> {
+    fn declare_ret(&mut self, t: &Ty) -> R<Option<Loc>> {
         Ok(match t {
             Ty::Unit => None,
-            t => Some(self.declare(t)?),
+            t => Some(self.merged(t)?),
         })
+    }
+
+    /// Where several paths each leave a `t` for the code they meet at
+    fn merged(&mut self, t: &Ty) -> R<Loc> {
+        Ok(match wide(t) {
+            true => Loc::Mem(self.temp(t)?),
+            false => Loc::Vars(self.declare(t)?),
+        })
+    }
+
+    /// The value the paths left in `loc`, a place of [`Self::merged`] nothing writes again
+    fn taken(&mut self, loc: &Loc) -> Val {
+        match loc {
+            Loc::Vars(vars) => self.read_vars(vars),
+            Loc::Mem(m) => Val::Mem(*m),
+        }
     }
 
     // ---- blocks and reachability
@@ -591,19 +673,26 @@ impl<'a> Tr<'a, '_> {
         })
     }
 
-    fn slot(&mut self, t: &Ty) -> R<Mem> {
+    /// Room for a `t` until the caller frees it
+    fn room(&mut self, t: &Ty) -> R<Room> {
         let (size, align) = size_align(t)?;
+        let free = &mut self.temps.free;
+        if let Some(i) = (free.iter()).position(|r| r.size == size && r.align == align) {
+            return Ok(free.swap_remove(i));
+        }
         let slot = self.b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             size.max(1),
             align.trailing_zeros() as u8,
         ));
-        Ok(Mem {
-            base: Base::Slot(slot),
-            dynoff: None,
-            off: 0,
-            flags: MemFlagsData::trusted(),
-        })
+        Ok(Room { size, align, slot })
+    }
+
+    /// A temporary for a `t` until the statement being translated ends
+    fn temp(&mut self, t: &Ty) -> R<Mem> {
+        let room = self.room(t)?;
+        self.temps.used.push(room);
+        Ok(Mem::slot(room.slot))
     }
 
     /// The storage of local `l` of the current frame, made on its first declaration
@@ -613,8 +702,10 @@ impl<'a> Tr<'a, '_> {
             return Ok(loc.clone());
         }
         let in_mem = self.frame().mem[i] && scalar_type(t).is_none() && leaf_count(t) > 0;
-        let loc = if in_mem {
-            Loc::Mem(self.slot(t)?)
+        let loc = if in_mem || wide(t) {
+            let room = self.room(t)?;
+            self.frame_mut().slots.push(room);
+            Loc::Mem(Mem::slot(room.slot))
         } else {
             Loc::Vars(self.declare(t)?)
         };
@@ -697,7 +788,26 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
+    /// The address of `m` itself, its constant offset added
+    fn pointer(&mut self, m: &Mem) -> Value {
+        let at = self.addr(m);
+        match m.off {
+            0 => at,
+            off => self.b.ins().iadd_imm_s(at, i64::from(off)),
+        }
+    }
+
     fn load(&mut self, m: Mem, t: &Ty) -> R<Val> {
+        if wide(t) {
+            let to = self.temp(t)?;
+            self.copy(to, m, t)?;
+            return Ok(Val::Mem(to));
+        }
+        self.scalars(m, t)
+    }
+
+    /// The `t` at `m` with each of its scalars in a variable
+    fn scalars(&mut self, m: Mem, t: &Ty) -> R<Val> {
         Ok(match t {
             Ty::Bool | Ty::Int(_) => {
                 let ty = scalar_type(t).unwrap();
@@ -714,14 +824,14 @@ impl<'a> Tr<'a, '_> {
                 let (stride, _) = size_align(e)?;
                 let mut parts = Vec::new();
                 for k in 0..*n {
-                    parts.push(self.load(m.at(u64::from(stride) * k)?, e)?);
+                    parts.push(self.scalars(m.at(u64::from(stride) * k)?, e)?);
                 }
                 Val::Agg(parts)
             }
             Ty::Tuple(ts) => {
                 let mut parts = Vec::new();
                 for (j, t) in ts.iter().enumerate() {
-                    parts.push(self.load(m.at(u64::from(field_offset(ts, j)?))?, t)?);
+                    parts.push(self.scalars(m.at(u64::from(field_offset(ts, j)?))?, t)?);
                 }
                 Val::Agg(parts)
             }
@@ -743,6 +853,7 @@ impl<'a> Tr<'a, '_> {
                 Ok(())
             }
             (Ty::Unit, _) => Ok(()),
+            (t, Val::Mem(from)) => self.copy(m, from, t),
             (Ty::Array(e, n), Val::Agg(parts)) if parts.len() as u64 == *n => {
                 let (stride, _) = size_align(e)?;
                 for (k, p) in parts.into_iter().enumerate() {
@@ -760,9 +871,8 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
-    /// Evaluates `e` into the new local at `m`, which `e` cannot name. Each part is stored before
-    /// the next is evaluated: the register allocator's time grows with the square of the
-    /// scalars live at once, and a literal can have thousands
+    /// Evaluates `e` into `m`, a place `e` cannot name. Each part is stored before the next is
+    /// evaluated, so no more than [`VARIABLES`] scalars of it are live at once
     fn init(&mut self, m: Mem, t: &Ty, e: &'a Expr) -> R<()> {
         match (&e.kind, t) {
             (ExprKind::Array(parts), Ty::Array(elem, n)) if parts.len() as u64 == *n => {
@@ -781,17 +891,50 @@ impl<'a> Tr<'a, '_> {
             (
                 ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::Index(..) | ExprKind::Field(..),
                 Ty::Array(..) | Ty::Tuple(_),
-            ) => match self.expr_src(e)? {
-                Some(Src::Loc(Loc::Mem(from))) => self.copy(m, from, t),
-                Some(src) => {
-                    let v = self.read_src(src, &e.ty)?;
-                    self.store(m, t, v)
+            ) => {
+                let src = match self.expr_src(e)? {
+                    Some(src) => src,
+                    None => self.part_src(e)?,
+                };
+                match src {
+                    Src::Loc(Loc::Mem(from)) => self.copy(m, from, t),
+                    Src::Const { name, off, .. } if wide(t) => {
+                        let from = self.const_mem(name, off)?;
+                        self.copy(m, from, t)
+                    }
+                    src => {
+                        let v = self.read_src(src, t)?;
+                        self.store(m, t, v)
+                    }
                 }
-                None => {
-                    let v = self.eval(e)?;
-                    self.store(m, t, v)
+            }
+            (ExprKind::Cast(x), _) if wide(t) && x.ty == *t => self.init(m, t, x),
+            (ExprKind::Call { func, args, .. }, _) if wide(t) => {
+                self.call(func, args, Some(m)).map(drop)
+            }
+            (ExprKind::Fill(x), Ty::Array(elem, n)) if wide(t) => self.fill(m, elem, *n, x),
+            (ExprKind::Select(c, a, b), _) if wide(t) => {
+                let c = self.eval_scalar(c)?;
+                let (yes, no, merge) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                if !self.live {
+                    return Ok(());
                 }
-            },
+                self.branch(c, yes, no);
+                for (blk, x) in [(yes, a), (no, b)] {
+                    self.open(blk);
+                    self.init(m, t, x)?;
+                    self.goto(merge);
+                }
+                self.open_if_reached(merge);
+                Ok(())
+            }
+            (ExprKind::Block { label, body }, _) if wide(t) => {
+                self.labeled(label.0, Loc::Mem(m), body)
+            }
             _ => {
                 let v = self.eval(e)?;
                 self.store(m, t, v)
@@ -799,8 +942,78 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
-    /// Copies a `t` between two places that do not overlap, one scalar at a time
+    /// Runs `body`, whose every path leaves its value in `to` by an exit to `label`
+    fn labeled(&mut self, label: u32, to: Loc, body: &'a LBlock) -> R<()> {
+        let exit = self.b.create_block();
+        (self.frame_mut().labels).insert(label, (exit, Some(to)));
+        let r = self.block(body);
+        self.frame_mut().labels.remove(&label);
+        r?;
+        // every path that does not diverge exits
+        self.trap();
+        self.open_if_reached(exit);
+        Ok(())
+    }
+
+    /// Stores `x`, evaluated once, in each of the `n` elements at `m`
+    fn fill(&mut self, m: Mem, elem: &Ty, n: u64, x: &'a Expr) -> R<()> {
+        let (stride, _) = size_align(elem)?;
+        let stride = u64::from(stride);
+        let v = self.eval(x)?;
+        self.counted(0, n * stride, stride, |tr, at| {
+            let to = tr.moved(m, at);
+            tr.store(to, elem, v.clone())
+        })
+    }
+
+    /// Runs `body` for each `step`th number from `from` to below `to`
+    fn counted(
+        &mut self,
+        from: u64,
+        to: u64,
+        step: u64,
+        body: impl FnOnce(&mut Self, Value) -> R<()>,
+    ) -> R<()> {
+        if !self.live || from >= to {
+            return Ok(());
+        }
+        let number = |n: u64| i64::try_from(n).map_err(|_| "a place beyond 2 GiB");
+        let (to, step) = (number(to)?, number(step)?);
+        let (head, done) = (self.b.create_block(), self.b.create_block());
+        let at = self.b.append_block_param(head, types::I64);
+        let first = self.b.ins().iconst(types::I64, number(from)?);
+        self.b.ins().jump(head, &[first.into()]);
+        self.terminate();
+        self.switch_to(head);
+        body(self, at)?;
+        let next = self.b.ins().iadd_imm_s(at, step);
+        let more = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, next, to);
+        self.b.ins().brif(more, head, &[next.into()], done, &[]);
+        self.terminate();
+        self.b.seal_block(head);
+        self.open(done);
+        Ok(())
+    }
+
+    /// The place `by` bytes past `m`
+    fn moved(&mut self, m: Mem, by: Value) -> Mem {
+        let dynoff = match m.dynoff {
+            Some(o) => self.b.ins().iadd(o, by),
+            None => by,
+        };
+        Mem {
+            dynoff: Some(dynoff),
+            // a computed address is valid only behind what guards it
+            flags: m.flags.with_can_move(false),
+            ..m
+        }
+    }
+
+    /// Copies a `t` between two places that are the same or do not overlap
     fn copy(&mut self, to: Mem, from: Mem, t: &Ty) -> R<()> {
+        if wide(t) {
+            return self.copy_bytes(to, from, size_align(t)?.0);
+        }
         match t {
             Ty::Array(elem, n) => {
                 let (stride, _) = size_align(elem)?;
@@ -822,6 +1035,30 @@ impl<'a> Tr<'a, '_> {
                 self.store(to, t, v)
             }
         }
+    }
+
+    fn copy_bytes(&mut self, to: Mem, from: Mem, size: u32) -> R<()> {
+        let loops = size / COPY_STEP * COPY_STEP;
+        self.counted(0, loops.into(), COPY_STEP.into(), |tr, at| {
+            let (to, from) = (tr.moved(to, at), tr.moved(from, at));
+            let (to_at, from_at) = (tr.addr(&to), tr.addr(&from));
+            for k in (0..COPY_STEP as i32).step_by(8) {
+                let word = (tr.b.ins()).load(types::I64, from.flags, from_at, from.off + k);
+                tr.b.ins().store(to.flags, word, to_at, to.off + k);
+            }
+            Ok(())
+        })?;
+        let mut at = loops;
+        for ty in [types::I64, types::I32, types::I16, types::I8] {
+            while size - at >= ty.bytes() {
+                let (to, from) = (to.at(at.into())?, from.at(at.into())?);
+                let (to_at, from_at) = (self.addr(&to), self.addr(&from));
+                let part = self.b.ins().load(ty, from.flags, from_at, from.off);
+                self.b.ins().store(to.flags, part, to_at, to.off);
+                at += ty.bytes();
+            }
+        }
+        Ok(())
     }
 
     /// A constant's read-only data, `off` bytes in
@@ -903,6 +1140,14 @@ impl<'a> Tr<'a, '_> {
     }
 
     fn stmt(&mut self, s: &'a Stmt) -> R<()> {
+        let held = self.temps.used.len();
+        let r = self.statement(s);
+        let freed = self.temps.used.drain(held..);
+        self.temps.free.extend(freed);
+        r
+    }
+
+    fn statement(&mut self, s: &'a Stmt) -> R<()> {
         match s {
             Stmt::Let { local, init } => {
                 let t = self.local_ty(*local)?;
@@ -941,7 +1186,19 @@ impl<'a> Tr<'a, '_> {
             }
             Stmt::Assign { place, value } => {
                 self.writable(place)?;
-                let v = self.eval(value)?;
+                let v = match value.kind {
+                    // one place read whole needs no temporary on its way to another
+                    ExprKind::Local(_) | ExprKind::Index(..) | ExprKind::Field(..)
+                        if wide(&value.ty) =>
+                    {
+                        match self.expr_src(value)? {
+                            Some(Src::Loc(Loc::Mem(from))) => Val::Mem(from),
+                            Some(src) => self.read_src(src, &value.ty)?,
+                            None => self.eval(value)?,
+                        }
+                    }
+                    _ => self.eval(value)?,
+                };
                 let (loc, t) = self.place(place)?;
                 self.write(&loc, &t, v)?;
             }
@@ -1017,15 +1274,11 @@ impl<'a> Tr<'a, '_> {
             Stmt::Return(v) => {
                 match v {
                     Some(v) => {
-                        let val = self.eval(v)?;
-                        let vars = self
-                            .frame()
-                            .ret_vars
-                            .clone()
+                        let to = (self.frame().result.clone())
                             .ok_or("a value returned from a unit function")?;
-                        self.write_vars(&vars, val)?;
+                        self.leave(&to, v)?;
                     }
-                    None if self.frame().ret_vars.is_some() => {
+                    None if self.frame().result.is_some() => {
                         return Err("a return without the function's value".into());
                     }
                     None => {}
@@ -1050,10 +1303,7 @@ impl<'a> Tr<'a, '_> {
                     .cloned()
                     .ok_or_else(|| format!("an exit to label {} outside it", label.0))?;
                 match (value, vars) {
-                    (Some(v), Some(vars)) => {
-                        let val = self.eval(v)?;
-                        self.write_vars(&vars, val)?;
-                    }
+                    (Some(v), Some(to)) => self.leave(&to, v)?,
                     (None, None) => {}
                     (Some(v), None) => {
                         // a statement block's exit with a unit value
@@ -1067,6 +1317,17 @@ impl<'a> Tr<'a, '_> {
             Stmt::Switch { scrutinee, arms } => self.switch(scrutinee, arms)?,
         }
         Ok(())
+    }
+
+    /// Leaves `v` in `to`, which no expression names, for the code several paths meet at
+    fn leave(&mut self, to: &Loc, v: &'a Expr) -> R<()> {
+        match to {
+            Loc::Mem(m) => self.init(*m, &v.ty, v),
+            Loc::Vars(vars) => {
+                let v = self.eval(v)?;
+                self.write_vars(vars, v)
+            }
+        }
     }
 
     fn switch(&mut self, scrutinee: &'a Expr, arms: &'a [warpspec_lir::ir::Arm]) -> R<()> {
@@ -1198,6 +1459,7 @@ impl<'a> Tr<'a, '_> {
     fn index_src(&mut self, s: Src<'a>, et: &Ty, n: u64, i: &'a Expr, write: bool) -> R<Src<'a>> {
         let (stride, _) = size_align(et)?;
         let stride = u64::from(stride);
+        let s = s.placed();
         if let ExprKind::Int(c) = i.kind {
             let k = match u64::try_from(c).ok().filter(|&k| k < n) {
                 Some(k) => k,
@@ -1251,16 +1513,7 @@ impl<'a> Tr<'a, '_> {
 
     fn offset(&mut self, m: Mem, idx: Value, stride: u64) -> Mem {
         let d = self.b.ins().imul_imm_u(idx, stride as i64);
-        let dynoff = match m.dynoff {
-            Some(o) => self.b.ins().iadd(o, d),
-            None => d,
-        };
-        Mem {
-            dynoff: Some(dynoff),
-            // A computed address is valid only after its bounds check.
-            flags: m.flags.with_can_move(false),
-            ..m
-        }
+        self.moved(m, d)
     }
 
     /// Element `idx` of the array value `val`: picked with selects when small, else read back
@@ -1285,7 +1538,7 @@ impl<'a> Tr<'a, '_> {
             }
             return Ok(Src::Val(res));
         }
-        let m = self.slot(arr)?;
+        let m = self.temp(arr)?;
         self.store(m, arr, val)?;
         Ok(Src::Loc(Loc::Mem(self.offset(m, idx, stride))))
     }
@@ -1294,7 +1547,7 @@ impl<'a> Tr<'a, '_> {
         if j >= ts.len() {
             return Err("a field out of range".into());
         }
-        Ok(match s {
+        Ok(match s.placed() {
             Src::Loc(Loc::Vars(Vars::Node(ch))) => Src::Loc(Loc::Vars(ch[j].clone())),
             Src::Loc(Loc::Mem(m)) => Src::Loc(Loc::Mem(m.at(u64::from(field_offset(ts, j)?))?)),
             Src::Const {
@@ -1351,6 +1604,10 @@ impl<'a> Tr<'a, '_> {
     fn read_src(&mut self, s: Src<'a>, t: &Ty) -> R<Val> {
         match s {
             Src::Loc(l) => self.read(&l, t),
+            Src::Const { name, off, .. } if wide(t) => {
+                let from = self.const_mem(name, off)?;
+                self.load(from, t)
+            }
             Src::Const { val, .. } => self.const_val(val, t),
             Src::Val(v) => Ok(v),
         }
@@ -1362,7 +1619,31 @@ impl<'a> Tr<'a, '_> {
         self.eval(e)?.s()
     }
 
+    /// The part an index or a field reads of a value that is not a place
+    fn part_src(&mut self, e: &'a Expr) -> R<Src<'a>> {
+        match &e.kind {
+            ExprKind::Index(a, i) => {
+                let v = self.eval(a)?;
+                let (et, n) = a.ty.array().ok_or("an index into a non-array")?;
+                self.index_src(Src::Val(v), et, n, i, false)
+            }
+            ExprKind::Field(b, j) => {
+                let v = self.eval(b)?;
+                let Ty::Tuple(ts) = &b.ty else {
+                    return Err("a field of a non-tuple".into());
+                };
+                self.field_src(Src::Val(v), ts, *j as usize)
+            }
+            _ => unreachable!("locals and constants are places"),
+        }
+    }
+
     fn eval(&mut self, e: &'a Expr) -> R<Val> {
+        if wide(&e.ty) {
+            let m = self.temp(&e.ty)?;
+            self.init(m, &e.ty, e)?;
+            return Ok(Val::Mem(m));
+        }
         match &e.kind {
             ExprKind::Int(v) => {
                 let i = e.ty.int().ok_or("an integer literal of no integer type")?;
@@ -1370,25 +1651,11 @@ impl<'a> Tr<'a, '_> {
             }
             ExprKind::Bool(b) => Ok(Val::S(self.bool_const(*b))),
             ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::Index(..) | ExprKind::Field(..) => {
-                if let Some(s) = self.expr_src(e)? {
-                    return self.read_src(s, &e.ty);
-                }
-                match &e.kind {
-                    ExprKind::Index(a, i) => {
-                        let v = self.eval(a)?;
-                        let (et, n) = a.ty.array().ok_or("an index into a non-array")?;
-                        let s = self.index_src(Src::Val(v), et, n, i, false)?;
-                        self.read_src(s, &e.ty)
-                    }
-                    ExprKind::Field(b, j) => {
-                        let v = self.eval(b)?;
-                        Ok(v.parts()?
-                            .get(*j as usize)
-                            .ok_or("a field out of range")?
-                            .clone())
-                    }
-                    _ => unreachable!("locals and constants are places"),
-                }
+                let src = match self.expr_src(e)? {
+                    Some(src) => src,
+                    None => self.part_src(e)?,
+                };
+                self.read_src(src, &e.ty)
             }
             ExprKind::Unary(op, x) => {
                 let v = self.eval_scalar(x)?;
@@ -1425,7 +1692,7 @@ impl<'a> Tr<'a, '_> {
                     v
                 }))
             }
-            ExprKind::Call { func, args, .. } => self.call(func, args),
+            ExprKind::Call { func, args, .. } => self.call(func, args, None),
             ExprKind::Host(f, args) => self.host(*f, args),
             ExprKind::Arena(f, args) => self.arena(*f, args),
             ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
@@ -1475,16 +1742,7 @@ impl<'a> Tr<'a, '_> {
             }
             ExprKind::Block { label, body } => {
                 let vars = self.declare(&e.ty)?;
-                let exit = self.b.create_block();
-                self.frame_mut()
-                    .labels
-                    .insert(label.0, (exit, Some(vars.clone())));
-                let r = self.block(body);
-                self.frame_mut().labels.remove(&label.0);
-                r?;
-                // every path that does not diverge exits
-                self.trap();
-                self.open_if_reached(exit);
+                self.labeled(label.0, Loc::Vars(vars.clone()), body)?;
                 Ok(self.read_vars(&vars))
             }
         }
@@ -1509,8 +1767,8 @@ impl<'a> Tr<'a, '_> {
             return self.short_circuit(op == BinOp::And, l, r).map(Val::S);
         }
         if op.is_cmp() && scalar_type(&l.ty).is_none() {
-            let x = self.eval(l)?;
-            let y = self.eval(r)?;
+            let x = self.spread(l)?;
+            let y = self.spread(r)?;
             return self.compare_agg(op, &l.ty, &x, &y).map(Val::S);
         }
         let x = self.eval_scalar(l)?;
@@ -1583,10 +1841,18 @@ impl<'a> Tr<'a, '_> {
 
     /// `l op r` on aggregates of type `t`: equality leaf by leaf, order lexicographic, as
     /// Rust compares arrays and tuples
+    /// The value of `e` with each of its scalars in a variable, whatever their number
+    fn spread(&mut self, e: &'a Expr) -> R<Val> {
+        match self.eval(e)? {
+            Val::Mem(m) => self.scalars(m, &e.ty),
+            v => Ok(v),
+        }
+    }
+
     fn compare_agg(&mut self, op: BinOp, t: &Ty, l: &Val, r: &Val) -> R<Value> {
         let (mut xs, mut ys, mut ints) = (Vec::new(), Vec::new(), Vec::new());
-        l.leaves(&mut xs);
-        r.leaves(&mut ys);
+        l.leaves(&mut xs)?;
+        r.leaves(&mut ys)?;
         leaf_ints(t, &mut ints);
         if xs.len() != ys.len() || xs.len() != ints.len() {
             return Err("a comparison of values of different shapes".into());
@@ -1928,7 +2194,8 @@ impl<'a> Tr<'a, '_> {
         })
     }
 
-    fn call(&mut self, func: &str, args: &'a [Arg]) -> R<Val> {
+    /// The result of a call, left in `to` where it is a [`wide`] one and the caller has a place
+    fn call(&mut self, func: &str, args: &'a [Arg], to: Option<Mem>) -> R<Val> {
         let f: &'a Func = self
             .cx
             .funcs
@@ -1974,15 +2241,22 @@ impl<'a> Tr<'a, '_> {
             });
         }
         if outlined {
-            return self.outlined(f, bound);
+            return self.outlined(f, bound, to);
         }
         let ret = self.b.create_block();
-        let ret_vars = self.declare_ret(&f.ret)?;
-        self.push_frame(f, ret, ret_vars.clone())?;
+        let result = match to {
+            Some(m) => Some(Loc::Mem(m)),
+            None => self.declare_ret(&f.ret)?,
+        };
+        self.push_frame(f, ret, result.clone())?;
         let r = (|| -> R<()> {
             for (p, b) in f.params.iter().zip(bound) {
                 let t = self.local_ty(p.local)?;
                 match b {
+                    // the temporary is the call's own, as a parameter is
+                    Bound::Val(Val::Mem(m)) => {
+                        self.frame_mut().locals[p.local.0 as usize] = Some(Loc::Mem(m));
+                    }
                     Bound::Val(v) => {
                         let loc = self.new_local(p.local, t)?;
                         self.write(&loc, t, v)?;
@@ -1993,16 +2267,17 @@ impl<'a> Tr<'a, '_> {
             self.block(&f.body)?;
             self.fall_off(f)
         })();
-        self.frames.pop();
+        let ended = self.frames.pop();
+        (self.temps.free).extend(ended.into_iter().flat_map(|frame| frame.slots));
         r.map_err(|e| format!("{func}: {e}"))?;
         self.open_if_reached(ret);
-        Ok(match &ret_vars {
-            Some(v) => self.read_vars(v),
+        Ok(match &result {
+            Some(loc) => self.taken(loc),
             None => Val::Unit,
         })
     }
 
-    fn outlined(&mut self, f: &'a Func, args: Vec<Bound>) -> R<Val> {
+    fn outlined(&mut self, f: &'a Func, args: Vec<Bound>, to: Option<Mem>) -> R<Val> {
         let mut vals = vec![self.import_table()];
         for (arg, p) in args.into_iter().zip(&f.params) {
             let ty = &f.locals[p.local.0 as usize].ty;
@@ -2010,27 +2285,33 @@ impl<'a> Tr<'a, '_> {
                 Bound::Val(v) => v,
                 // shared places outlive the call and need no per-frame aggregate copy
                 Bound::Loc(Loc::Mem(m)) if p.pass == Pass::Ref && indirect(ty) => {
-                    let base = self.addr(&m);
-                    vals.push(self.b.ins().iadd_imm_s(base, i64::from(m.off)));
+                    let at = self.pointer(&m);
+                    vals.push(at);
                     continue;
                 }
                 Bound::Loc(loc) => self.read(&loc, ty)?,
             };
-            vals.push(if register_type(ty).is_none() {
-                let slot = self.slot(ty)?;
-                self.store(slot, ty, v)?;
-                self.addr(&slot)
-            } else {
-                v.s()?
+            vals.push(match v {
+                Val::Mem(m) => self.pointer(&m),
+                v if register_type(ty).is_none() => {
+                    let m = self.temp(ty)?;
+                    self.store(m, ty, v)?;
+                    self.addr(&m)
+                }
+                v => v.s()?,
             });
         }
         if f.sink {
             vals.push(self.sink.ok_or("missing sink for internal call")?);
         }
         let result = if indirect(&f.ret) {
-            let slot = self.slot(&f.ret)?;
-            vals.push(self.addr(&slot));
-            Some(slot)
+            let m = match to {
+                Some(m) => m,
+                None => self.temp(&f.ret)?,
+            };
+            let at = self.pointer(&m);
+            vals.push(at);
+            Some(m)
         } else {
             None
         };
@@ -2044,7 +2325,8 @@ impl<'a> Tr<'a, '_> {
         });
         let call = self.b.ins().call(callee, &vals);
         match result {
-            Some(slot) => self.load(slot, &f.ret),
+            Some(m) if wide(&f.ret) => Ok(Val::Mem(m)),
+            Some(m) => self.load(m, &f.ret),
             None if f.ret == Ty::Unit => Ok(Val::Unit),
             None => Ok(Val::S(self.b.inst_results(call)[0])),
         }
@@ -2062,9 +2344,16 @@ impl<'a> Tr<'a, '_> {
             let v = self.eval(x)?;
             match &x.ty {
                 Ty::Array(..) => {
-                    let m = self.slot(&x.ty)?;
-                    self.store(m, &x.ty, v)?;
-                    vals.push(self.addr(&m));
+                    let m = match v {
+                        Val::Mem(m) => m,
+                        v => {
+                            let m = self.temp(&x.ty)?;
+                            self.store(m, &x.ty, v)?;
+                            m
+                        }
+                    };
+                    let at = self.pointer(&m);
+                    vals.push(at);
                     sig.params.push(AbiParam::new(types::I64));
                 }
                 t => {
@@ -2134,19 +2423,14 @@ impl<'a> Tr<'a, '_> {
             }
             SinkCall::Emit(x) => {
                 let v = self.eval(x)?;
-                let mut words = Vec::new();
-                v.leaves(&mut words);
-                if words
-                    .iter()
-                    .any(|w| self.b.func.dfg.value_type(*w) != types::I64)
-                {
-                    return Err("an emitted state that is not u64 words".into());
-                }
+                let words = match &x.ty {
+                    Ty::Array(word, n) if **word == Ty::Int(Int::U64) => *n,
+                    _ => return Err("an emitted state that is not u64 words".into()),
+                };
                 // the sink's buffer holds states of exactly the model's width
-                if words.len() != self.cx.words {
+                if words != self.cx.words as u64 {
                     return Err(format!(
-                        "an emitted state of {} words in a model of {}",
-                        words.len(),
+                        "an emitted state of {words} words in a model of {}",
                         self.cx.words
                     ));
                 }
@@ -2197,11 +2481,9 @@ impl<'a> Tr<'a, '_> {
                 self.terminate();
                 self.open(put);
                 let states = self.b.ins().load(types::I64, fl, sink, sink_layout::STATES);
-                let off = self.b.ins().imul_imm_u(offset, 8 * words.len() as i64);
+                let off = self.b.ins().imul_imm_u(offset, 8 * words as i64);
                 let at = self.b.ins().iadd(states, off);
-                for (k, w) in words.iter().enumerate() {
-                    self.b.ins().store(fl, *w, at, 8 * k as i32);
-                }
+                self.store(Mem::pointer(at), &x.ty, v)?;
                 let len1 = self.b.ins().iadd_imm_s(offset, 1);
                 self.b.ins().store(fl, len1, sink, sink_layout::LEN);
                 // TLC checks each successor as Next generates it, before the next one prints

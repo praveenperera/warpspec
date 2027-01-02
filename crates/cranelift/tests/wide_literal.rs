@@ -4,8 +4,6 @@
 #[path = "support/ir.rs"]
 pub mod ir;
 
-use std::time::Duration;
-
 use warpspec_cranelift::{CompiledModel, StateBuf};
 use warpspec_lir::{
     build::StagedVal as V,
@@ -77,6 +75,6 @@ fn a_literal_local_compiles_in_linear_time() {
             .min()
             .unwrap()
     };
-    let (small, large): (Duration, Duration) = (least(500), least(4_000));
+    let (small, large) = (least(500), least(4_000));
     assert!(large < 24 * small, "{small:?} for 500, {large:?} for 4,000");
 }
