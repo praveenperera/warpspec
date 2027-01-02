@@ -155,6 +155,28 @@ fn a_compiler_is_told_what_startup_built_of_a_function() {
     }
 }
 
+/// A function nothing reads is not built, and a check answers as TLC does whether it reads one
+/// or not
+#[test]
+fn an_unread_function_changes_no_answer() {
+    let text = r"EXTENDS Naturals, Bags, TLC
+VARIABLE n
+K == {2, 1}
+Kept == [k \in DOMAIN SetToBag(K) |-> k]
+Unread == {[k \in DOMAIN f |-> k] : f \in {<<3>>, <<4>>}}
+ReadsKept == {[k \in DOMAIN f |-> k] : f \in {Kept}}
+ReadsUnread == {[k \in DOMAIN f |-> 1] : f \in Unread}
+Init == n = 0
+Next == n' = (n + 1) % 3
+Inv == Kept[1] = 1 /\ n < 3
+Uses == Unread = {<<1>>}";
+    for (tag, invariants) in [("apart", "Inv"), ("used", "Inv Uses")] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+        let dir = Dir::new(&format!("unread_{tag}"), &[("M", text)], &cfg);
+        assert_eq!(counts(dir.check()), (3, 4), "{tag}");
+    }
+}
+
 /// A replacement runs at startup in the replaced definition's place only where startup computes
 /// it, so a writer that reads the state writes as the search uses it
 #[test]
