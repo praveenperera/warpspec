@@ -636,11 +636,10 @@ impl<'a> Spec<'a> {
 /// for the message of an error
 fn stores_argument(b: BuiltinId, at: usize) -> bool {
     use BuiltinId as B;
-    match b {
-        B::IsFiniteSet | B::ColonGt => true,
-        B::Append | B::Assert | B::TlcSet => at == 1,
-        _ => false,
-    }
+    matches!(
+        (b, at),
+        (B::IsFiniteSet | B::ColonGt, _) | (B::Append | B::Assert | B::TlcSet, 1)
+    )
 }
 
 /// How many arguments built-in `b` takes, none for one this pass never computes

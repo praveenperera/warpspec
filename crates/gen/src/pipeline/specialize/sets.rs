@@ -265,6 +265,9 @@ impl SetVal<'_> {
 /// The field sets of a record set in their names' rank order
 type SetVals<'a> = RankedFields<SetVal<'a>>;
 
+/// What lists a set
+type Listing<'a, 'b> = Box<dyn FnOnce(&mut Spec<'a>) -> R<CoreVal> + 'b>;
+
 impl<'a> Spec<'a> {
     /// `v` as a domain TLC can enumerate, its error for one it cannot
     pub(super) fn enumerable(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
@@ -407,7 +410,7 @@ impl<'a> Spec<'a> {
         &mut self,
         mut parts: std::collections::VecDeque<CoreVal>,
         id: Option<ExprId>,
-        build: Box<dyn FnOnce(&mut Self) -> R<CoreVal> + '_>,
+        build: Listing<'a, '_>,
     ) -> R<CoreVal> {
         let Some(part) = parts.pop_front() else {
             return build(self);

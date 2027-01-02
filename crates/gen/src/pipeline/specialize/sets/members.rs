@@ -182,9 +182,10 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<CoreVal> {
         // a listed set without members, which the value is never compared with, may hide here
-        let compared = match &s.kind {
-            ExprKind::SetEnum(items) => !items.is_empty(),
-            _ => self.form(st, s, env).reduces() == Some(false),
+        let compared = if let ExprKind::SetEnum(items) = &s.kind {
+            !items.is_empty()
+        } else {
+            self.form(st, s, env).reduces() == Some(false)
         };
         let xv = match compared {
             true => self.value(x, env, st)?,

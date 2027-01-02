@@ -761,10 +761,10 @@ impl InternArena {
     /// The set a program lists as `xs`. It sorted them knowing which classes it builds and the
     /// order they were written in, which their sorts tell here only where they join
     pub(crate) fn intern_listed(&self, xs: Vec<Handle>) -> Rt<Handle> {
-        match self.join(&mut xs.iter().copied())? {
-            true => self.intern_set(xs),
-            false => Ok(CheckedSet::sorted(self, xs)?.build()?),
+        if self.join(&mut xs.iter().copied())? {
+            return self.intern_set(xs);
         }
+        Ok(CheckedSet::sorted(self, xs)?.build()?)
     }
 
     /// The set a program holds as `xs`, which it knows TLC fails to sort
@@ -777,15 +777,13 @@ impl InternArena {
 
     /// The function a program lists as `kv`, as [`Self::intern_listed`] takes a set
     pub(crate) fn intern_graph(&self, kv: Vec<(Handle, Handle)>) -> Rt<Handle> {
-        match self.join(&mut kv.iter().map(|(k, _)| *k))? {
-            true => self.intern_func(kv),
-            false => {
-                for &(_, x) in &kv {
-                    self.checked(x)?;
-                }
-                Ok(CheckedGraph::sorted(self, kv)?.build()?)
-            }
+        if self.join(&mut kv.iter().map(|(k, _)| *k))? {
+            return self.intern_func(kv);
         }
+        for &(_, x) in &kv {
+            self.checked(x)?;
+        }
+        Ok(CheckedGraph::sorted(self, kv)?.build()?)
     }
 
     /// Whether the sorts of `xs` join
