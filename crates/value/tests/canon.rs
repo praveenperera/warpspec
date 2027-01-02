@@ -763,6 +763,41 @@ fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
     }
 }
 
+/// TLC compares two sets of one size member by member and ends at the first two that differ. An
+/// untyped model value differs from any other value, and two scalars of one kind never fail
+#[test]
+fn sets_of_one_size_differ_at_their_first_unshared_member() {
+    let t = tree();
+    let v = V(&t);
+    let one = |x: CanonValue| v.seq(vec![x]);
+    let mixed = [
+        v.set(vec![v.model("m"), one(v.int(1))]),
+        v.set(vec![v.model("n"), v.int(2)]),
+    ];
+    let tuples = v.set(vec![one(v.model("m")), one(v.int(1))]);
+    let scalars = v.set(vec![v.model("m"), v.int(1)]);
+    for (x, y) in [(&mixed[0], &mixed[1]), (&tuples, &scalars)] {
+        assert_eq!(t.eq(x, y), Ok(false));
+        assert_eq!(t.eq(y, x), Ok(false));
+    }
+    // the shared model value settles nothing, and the next two members are of two kinds
+    let shared = v.set(vec![v.model("m"), v.int(2)]);
+    assert!(matches!(
+        t.eq(&mixed[0], &shared),
+        Err(CheckError::Tlc(OpFault::KindClash { .. }))
+    ));
+    // sets of two sizes may be products or powersets, which TLC compares by their parts, and a
+    // typed model value's comparison depends on its letter
+    let larger = v.set(vec![v.int(1), v.int(2), v.model("m")]);
+    let typed = v.set(vec![v.model("a_1"), v.model("a_2")]);
+    for other in [&larger, &typed] {
+        assert!(matches!(
+            t.eq(&tuples, other),
+            Err(CheckError::Decline(Decline::Incomparable { .. }))
+        ));
+    }
+}
+
 #[test]
 fn interval_keyed_functions_decline_against_untyped_model_keys() {
     let t = tree();

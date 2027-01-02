@@ -250,7 +250,8 @@ pub fn cmp<'s, S: Store + ?Sized>(
 
 /// TLC's equality (`=`) on `a` and `b`: TLC's error where their kinds clash, such as
 /// `1 = "a"`, and declined where the pair is otherwise not proven comparable, such as a record
-/// and a tuple, which TLC fails on only as the record's comparison
+/// and a tuple, which TLC fails on only as the record's comparison. Two sets of one size differ
+/// where the first members they do not share do, whatever kinds come after them
 pub fn eq<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
@@ -259,7 +260,35 @@ pub fn eq<'s, S: Store + ?Sized>(
     if s.same(a, b) && s.owns(a) {
         return Ok(true);
     }
-    Ok(ComparablePair::new(s, "check equality of", a, b)?.eq())
+    match ComparablePair::new(s, "check equality of", a, b) {
+        Ok(pair) => Ok(pair.eq()),
+        Err(CheckError::Decline(Decline::Incomparable { .. })) if told_apart(s, a, b) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the first members the sets `a` and `b` of one size do not share are unequal to TLC
+/// whichever is the receiver: an untyped model value and any other value, or two scalars of one
+/// kind. TLC compares two products, powersets or sets of functions by their parts instead, but
+/// no such set holds a scalar
+fn told_apart<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> bool {
+    let (Node::Set(xs), Node::Set(ys)) = (s.node(a), s.node(b)) else {
+        return false;
+    };
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let apart = (xs.iter().zip(ys))
+        .map(|(x, y)| (s.child(x), s.child(y)))
+        .find(|(x, y)| !s.identical(*x, *y));
+    let Some((x, y)) = apart else {
+        return false;
+    };
+    let (x, y) = (s.sort(x), s.sort(y));
+    match (x, y) {
+        (SortId::UNTYPED_MODEL, _) | (_, SortId::UNTYPED_MODEL) => true,
+        _ => x == y && matches!(x, SortId::BOOL | SortId::INT | SortId::STR),
+    }
 }
 
 /// The order of kinds this module falls back to on a pair no proof reaches, so the order stays
