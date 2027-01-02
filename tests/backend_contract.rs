@@ -4,6 +4,9 @@
 mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
+#[allow(dead_code)]
+#[path = "../crates/reference/src/rustc/mod.rs"]
+mod rustc;
 use serde_json::{Value, json};
 use std::{fs, process::Command, sync::LazyLock};
 use warpspec_abi::wire::claim::{
@@ -712,8 +715,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert_ne!(request.execution, again.execution);
         assert_eq!(request.startup, again.startup);
         assert_eq!(
-            runner::rustc::prepare(&package, &request).unwrap().label(),
-            runner::rustc::prepare(&package, &again).unwrap().label()
+            rustc::prepare(&package, &request).unwrap().label(),
+            rustc::prepare(&package, &again).unwrap().label()
         );
         assert!(
             ready
@@ -752,8 +755,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert!(ready.packed_request(&bound, &passing).is_err());
         assert!(matches!(runner::jit::JitRun::new(&passing, &request),
             Err(runner::jit::JitError::Refused(_))));
-        assert!(matches!(runner::rustc::prepare(&passing, &request),
-            Err(runner::rustc::Refused::Request(_))));
+        assert!(matches!(rustc::prepare(&passing, &request),
+            Err(rustc::Refused::Request(_))));
         let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search_with(&Default::default()).unwrap();
         assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionStop(e))
             if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));

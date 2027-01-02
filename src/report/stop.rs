@@ -5,7 +5,6 @@
 use super::render::Unread;
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
-use crate::runner::rustc::NoCargo;
 use std::process::ExitCode;
 use warpspec_abi::{
     stop::StopKind,
@@ -135,20 +134,6 @@ pub(super) fn fault(
     let tag = StopTag::Reason(StopDisposition::Fault);
     let error = error.to_string();
     publish(output, tag, &error, None, startup, StopCause::Other)
-}
-
-/// A rustc runner that cannot be compiled for want of cargo
-pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
-    let tag = StopTag::Kind(StopKind::Build);
-    let hint = Some(NoCargo::HINT);
-    publish(
-        output,
-        tag,
-        &NoCargo.to_string(),
-        hint,
-        startup,
-        StopCause::Other,
-    )
 }
 
 /// The message of a check the interpreter cannot take over for `reason`, once the compiled

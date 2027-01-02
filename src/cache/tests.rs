@@ -75,21 +75,85 @@ fn a_cache_file_names_a_key_in_one_spelling_only() {
     assert_eq!(named(&format!("{}.wscode", &key[1..])), None);
 }
 
+/// Writes what a release before 0.5.0 kept for its rustc runners: a runner, a build directory of
+/// `bytes`, and 0.4.0's runtime sources
+fn retired(root: &std::path::Path, bytes: u64) -> [std::path::PathBuf; 3] {
+    use entry::EntryTree::{Runner, Runtime, Target};
+    [
+        (Runner, "a".repeat(20), 100),
+        (Target, "b".repeat(16), bytes),
+        (Runtime, "b".repeat(16), 100),
+    ]
+    .map(|(tree, name, bytes)| {
+        let own = tree.entry(root, &name);
+        own.dir.create_dir().unwrap();
+        let dir = own.dir.path();
+        std::fs::write(dir.join(own.marker.file), &own.marker.text).unwrap();
+        let held = std::fs::File::create(dir.join("held")).unwrap();
+        held.set_len(bytes).unwrap();
+        dir
+    })
+}
+
+fn code_image(root: &std::path::Path, key: char) -> std::path::PathBuf {
+    let dir = EntryFile::Code.dir(root);
+    dir.ensure_dir().unwrap();
+    let path = dir
+        .path()
+        .join(format!("{}.wscode", key.to_string().repeat(64)));
+    std::fs::write(&path, [0; 100]).unwrap();
+    path
+}
+
 #[test]
-fn only_a_limit_the_user_set_counts_shared_build_directories() {
-    let dir = tempfile::tempdir().unwrap();
-    let own = entry::EntryTree::Target.entry(dir.path(), &"b".repeat(64));
-    own.dir.create_dir().unwrap();
-    std::fs::write(own.dir.path().join(own.marker.file), &own.marker.text).unwrap();
-    let object = std::fs::File::create(own.dir.path().join("object")).unwrap();
-    object.set_len((128 << 20) + 1).unwrap();
-    let trim = |limit| {
+fn the_default_limit_removes_what_old_releases_built_before_any_image() {
+    let trim = |bytes| {
+        let dir = tempfile::tempdir().unwrap();
+        let image = code_image(dir.path(), 'c');
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(&image).unwrap();
+        file.set_modified(old).unwrap();
+        // the old release wrote last, so age alone would remove the image first
+        let retired = retired(dir.path(), bytes);
         let layout = SharedLayout::hold(dir.path()).unwrap();
-        Limits::new(limit, None).trim(layout.release());
-        own.dir.path().exists()
+        Limits::new(None, None).trim(layout.release());
+        assert!(image.exists());
+        retired.map(|dir| dir.exists())
     };
-    assert!(trim(None));
-    assert!(!trim(Some(DEFAULT_LIMIT)));
+    assert_eq!(trim(1 << 20), [true; 3]);
+    assert!(!trim(128 << 20)[1]);
+}
+
+#[test]
+fn cleaning_removes_what_old_releases_built_except_a_runner_in_use() {
+    use eviction::{Limit, Removal};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let retired = retired(root, 1000);
+    // the lock a 0.5.0 preview's check holds on the runner it runs
+    let lease = warpspec_cachefile::CacheDir::root(&retired[0])
+        .lock_shared(".warpspec-lease")
+        .unwrap();
+    let clean = |removal: Removal<'_>| {
+        let trimmed = eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal).unwrap();
+        (trimmed.entries, trimmed.leased)
+    };
+    assert_eq!(clean(Removal::DryRun), (2, 1));
+    let alone = || ExclusiveLayout::try_hold(root).unwrap();
+    assert_eq!(clean(Removal::Under(&alone())), (2, 1));
+    assert_eq!(
+        retired.each_ref().map(|dir| dir.exists()),
+        [true, false, false]
+    );
+    drop(lease);
+    assert_eq!(clean(Removal::Under(&alone())), (1, 0));
+    assert!(!retired[0].exists());
+
+    // a directory without the marker is not warpspec's, whatever its name
+    let foreign = root.join("v1/models").join("a".repeat(20));
+    std::fs::create_dir_all(&foreign).unwrap();
+    assert_eq!(clean(Removal::Under(&alone())), (0, 0));
+    assert!(foreign.exists());
 }
 
 #[test]
@@ -282,7 +346,7 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
                     EffectGrant::Denied,
                 )))
                 .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
             assert!(!key.has_cached_image(CompileOptions::default()));
@@ -353,7 +417,7 @@ fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
                     EffectGrant::Denied,
                 )))
                 .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
             let key_hex = key.key().to_string();
@@ -466,7 +530,7 @@ Inv == x # 1
                     EffectGrant::Denied,
                 )))
                 .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
             let key_hex = key.key().to_string();
@@ -676,7 +740,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                     EffectGrant::Denied,
                 )))
                 .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let module = package.lir().expect("verdict LIR");
             let input_key = store.input_key(ready.source_deps(), &input, plan).unwrap();

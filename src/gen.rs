@@ -1,7 +1,7 @@
 use crate::{
     cache,
     commands::generate::{Gen, Target},
-    dispatch::{COMPILED_EFFECTS, Engine},
+    dispatch::{COMPILED_EFFECTS, cpu_plan},
 };
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::json;
@@ -127,15 +127,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         let (target, plan) = if gpu {
             (CompileTarget::Gpu, CompilePlan::from(flags))
         } else {
-            let engine = if targets.contains(&Target::Wscode) {
-                Engine::Jit
-            } else {
-                Engine::Rustc
-            };
-            (
-                CompileTarget::Cpu(COMPILED_EFFECTS),
-                engine.compilation(flags),
-            )
+            (CompileTarget::Cpu(COMPILED_EFFECTS), cpu_plan(flags))
         };
         let input = snap
             .compiler_input(CompileRequest::verdict(target))

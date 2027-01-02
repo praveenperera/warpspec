@@ -7,6 +7,7 @@ mod conform;
 pub mod device;
 mod dispatch;
 mod download;
+mod engine;
 #[path = "gen.rs"]
 mod generate;
 mod install;

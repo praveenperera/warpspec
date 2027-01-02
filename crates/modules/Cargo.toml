@@ -5,10 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# build.rs reports this package's source directory, from which the warpspec CLI's build script
-# embeds the bundled modules the generator reads from disk
-links = "warpspec_modules"
-build = "build.rs"
 
 [lints]
 workspace = true

@@ -272,7 +272,7 @@ impl Text<'_> {
                 match self.0.path.as_ref().map(|started| &started.path) {
                     Some(Path::Device(_, name)) => name.as_str(),
                     Some(
-                        Path::Compiled(_)
+                        Path::Compiled
                         | Path::Interpreter
                         | Path::Fallback(_)
                         | Path::InitialStates(_),

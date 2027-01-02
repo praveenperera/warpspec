@@ -164,11 +164,12 @@ pub fn program_for<S: AsRef<str>>(args: &[S]) -> &'static Path {
     program(named_backend(args).unwrap_or("auto"))
 }
 
-/// Moves `cmd` to the program that checks on `backend`. A `Command` cannot name another
-/// program, nor show its standard streams or hooks, so a test sets those after the backend
+/// Moves `cmd` from `warpspec` to the program that checks on `backend`. A `Command` cannot name
+/// another program, nor show its standard streams or hooks, so a test sets those after the
+/// backend. One that starts a shell or another wrapper names its [`program`] itself
 fn run_on(cmd: &mut Command, backend: &str) {
     let program = program(backend);
-    if cmd.get_program() == program {
+    if cmd.get_program() == program || cmd.get_program() != env!("CARGO_BIN_EXE_warpspec") {
         return;
     }
     let mut moved = Command::new(program);

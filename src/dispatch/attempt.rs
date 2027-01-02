@@ -6,13 +6,13 @@ use super::policy::{
 };
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
-    InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, tier0,
+    CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engines, ExecModel,
+    InvariantOverflow, Prepared, Ran, Run, Source, TraceWalks, TrapStage, before_decode, cpu_plan,
+    invariant_overflow, prepare_cached_jit, stats_at, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
-    report,
+    engine, report,
     request::Cpu,
     runner::{dfid, storage::Table as Keys},
 };
@@ -92,10 +92,6 @@ pub(super) fn execute<'a>(
 }
 
 impl<'a, 'run> Attempt<'a, 'run> {
-    fn engine(&self) -> Engine {
-        self.policy.engine()
-    }
-
     fn decline(self, cause: Fallback) -> Outcome {
         self.policy
             .decline(self.ready, cause, self.engines.tier0, self.output)
@@ -130,24 +126,25 @@ impl<'a, 'run> Attempt<'a, 'run> {
     }
 
     fn generate(mut self, snap: &Arc<StartupSnapshot>, input: &CompilerInput<'_>) -> Outcome {
-        let engine = self.engine();
         let opts = self.opts;
-        let compilation = engine.compilation(opts);
+        let compilation = cpu_plan(opts);
         let cache_key = match std::mem::replace(&mut self.engines.cpu_key, CacheKey::Uncomputed) {
             CacheKey::Computed(key) => key,
-            CacheKey::Uncomputed => engine.input_key(self.engines.cache, &self.ready, input, opts),
+            CacheKey::Uncomputed => engine::input_key(self.engines.cache, &self.ready, input, opts),
         };
         let tier0 = &mut *self.engines.tier0;
         let output = &mut *self.output;
-        match engine.warm(cache_key.as_ref(), input, opts) {
+        let warm = cache_key
+            .as_ref()
+            .map_or(WarmLookup::Miss, |key| key.warm_jit(input, opts));
+        match warm {
             WarmLookup::Hit(warm) => {
                 tier0.give_up();
                 output.generated_cached(&warm.model);
                 return self.launch(snap, input, cache_key, Source::Cached(warm));
             }
             WarmLookup::Miss
-                if matches!(engine, Engine::Jit)
-                    && tier0.is_running()
+                if tier0.is_running()
                     && cache_key
                         .as_ref()
                         .is_some_and(|key| key.has_cached_image(opts)) =>
@@ -228,7 +225,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
         match stop {
             Run::Declined(why) => self.decline(Fallback::runner(why)),
             Run::Failed(why) => Err(Stop::Fault(why)),
-            Run::NoCargo => Ok(report::Completion::NoCargo),
         }
     }
 
@@ -239,7 +235,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
         cache_key: Option<InputKey<'_>>,
         source: Source,
     ) -> Outcome {
-        let engine = self.engine();
         if source.has_view() && self.ready.prove_unused::<interp::SeenStates>().is_none() {
             return self.decline(Fallback::new(
                 FallbackKind::Declined(Decline::ViewMembership),
@@ -257,7 +252,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 .map_err(|e| Stop::Unsupported(e.to_string()))?,
             None => request,
         };
-        let warm_code_key = engine.image(cache_key.as_ref());
+        let warm_code_key = cache_key.as_ref().map(|key| key.key().clone());
         let mut storage = options.storage.clone();
         if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
             storage.slots = None;
@@ -273,7 +268,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     warm.code,
                     &request,
                     snap,
-                    engine.compilation(self.opts),
+                    cpu_plan(self.opts),
                 );
                 let prepared = match prepared {
                     Ok(p) => p,
@@ -284,22 +279,18 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 }
                 (
                     ExecModel::Cached(Box::new(warm.model)),
-                    run(prepared, &storage, cache, None, output),
+                    prepared.run(&storage, cache, None, output),
                 )
             }
             Source::Generated(package) => {
                 let keyed = cache_key.and_then(|key| key.bind(input, &package));
-                let warm = match engine {
-                    Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
-                    Engine::Rustc => None,
-                };
+                let warm = keyed.as_ref().and_then(crate::cache::Keyed::cached);
                 if warm.is_some() {
                     tier0.give_up();
                 } else if let Some(settled) = tier0.cold(output) {
                     return settled;
                 }
-                let prepared = match prepare(
-                    engine,
+                let prepared = match Prepared::of(
                     &package,
                     &request,
                     warm,
@@ -313,7 +304,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 if let Some(settled) = tier0.before_search(output) {
                     return settled;
                 }
-                let ran = run(prepared, &storage, cache, keyed.as_ref(), output);
+                let ran = prepared.run(&storage, cache, keyed.as_ref(), output);
                 drop(keyed);
                 (ExecModel::Compiled(package), ran)
             }
@@ -388,7 +379,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
             self.output.hint = Some("Increase --slots or use a growing table");
         }
-        let reason = claim_decline(self.engine(), reason, self.output)?;
+        let reason = claim_decline(reason, self.output)?;
         self.decline(reason)
     }
 
@@ -435,9 +426,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             ExecModel::Cached(_) => {
                 #[cfg(test)]
                 super::test_support::record(&super::test_support::current_counter());
-                let mut package = self
-                    .engine()
-                    .compilation(self.opts)
+                let mut package = cpu_plan(self.opts)
                     .compile(search.input)
                     .map_err(|e| Stop::Fault(format!("compile model for overflow trace: {e:?}")))?;
                 package.install_arena(arena).map_err(Stop::Fault)?;
@@ -448,7 +437,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
     }
 
     fn verify(self, search: Search<'run, '_>, exit: HostExit) -> Outcome {
-        let engine = self.engine();
         let ready = &self.ready;
         let input = search.input;
         let exec_model = &search.model;
@@ -484,7 +472,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             (other, _) => {
                 return Err(Stop::Fault(format!(
                     "the {} runner changed registers it may not: {other:?}",
-                    engine.name()
+                    engine::RUNNER
                 )));
             }
         };
@@ -501,7 +489,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             (None, other) => {
                 return Err(Stop::Fault(format!(
                     "the {} runner kept no seen states: {other:?}",
-                    engine.name()
+                    engine::RUNNER
                 )));
             }
         };

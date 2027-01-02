@@ -7,6 +7,16 @@
 
 use std::process::ExitCode;
 
+mod config;
+mod engine;
+// tests that build a package by hand mount this too, and use the rest of it
+#[allow(dead_code)]
+mod rustc;
+mod sources;
+mod store;
+
+// the product's JIT and its code cache stay unused behind the rustc engine
+#[allow(dead_code)]
 #[path = "../../../src"]
 pub mod product {
     pub(crate) mod atomic;

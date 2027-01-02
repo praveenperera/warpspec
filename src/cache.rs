@@ -10,9 +10,7 @@
 //! 3. `StagedEntry` holds complete files no reader can see, and is consumed by publishing them
 //! 4. `Released` is the hold given up again, and is consumed by the trim that follows a write
 //!
-//! A runner is leased as well while it runs, which takes a `CompleteRunner`, found or published
-//! whole. Removing entries takes an [`lease::ExclusiveLayout`], which no live reader or writer
-//! allows, and [`eviction`] skips a leased entry
+//! Removing entries takes an [`lease::ExclusiveLayout`], which no live reader or writer allows
 //!
 //! What a failure leaves, by where it happens:
 //!
@@ -26,7 +24,7 @@
 //! - a cache that cannot keep metadata, a warm startup or a trim still answers the check, which
 //!   only loses speed
 //!
-//! A change here reaches the JIT, rustc and CUDA backends through [`Store`], `gen --target
+//! A change here reaches the JIT and CUDA backends through [`Store`], `gen --target
 //! wscode` through [`image()`] and `warpspec cache` through [`eviction`]. `tests/cache_eviction.rs`,
 //! `tests/code_cache.rs` and `tests/cache_doctor.rs` check it from outside
 //!
@@ -35,7 +33,10 @@
 //! - `lookup` finds entries by key, `model` rebuilds a checkable model from a pair of them
 //! - `image`, `meta` and `startup` own `.wscode`, `.wsmeta` and `.wswarm` entries, `frame` their
 //!   checksummed encoding
-//! - `runner` owns rustc runners and the directory they are built in, `kernel` the CUDA kernels
+//! - `kernel` owns the CUDA kernels
+//!
+//! Releases before 0.5.0 also kept the runners rustc built, and the directory they were built
+//! in. Nothing reads those entries now, but [`eviction`] still counts them and removes them
 
 mod entry;
 pub(crate) mod eviction;
@@ -48,13 +49,11 @@ mod lookup;
 mod meta;
 mod model;
 mod policy;
-mod runner;
 mod startup;
 
 pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
 pub(crate) use model::{CachedModel, WarmJit};
 pub(crate) use policy::{DEFAULT_LIMIT, Limits};
-pub(crate) use runner::RunnerDir;
 pub(crate) use startup::{LoadedWarmStartup, WarmStartupMeta, load_warm_startup};
 
 use crate::{
@@ -178,12 +177,6 @@ impl Store {
     /// Whether the `.wscode` directory already exists under this cache root
     pub(crate) fn has_code_dir(&self) -> bool {
         EntryFile::Code.dir(&self.root).path().is_dir()
-    }
-
-    /// Whether rustc runners and their shared build directory may be kept: a cache limit of
-    /// 0 keeps nothing under the cache directory
-    pub(crate) fn keeps_runners(&self) -> bool {
-        self.limits.enabled()
     }
 
     /// Persists a lazily compiled `traced` image into the existing cached `.wscode` entry under

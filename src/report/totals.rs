@@ -73,7 +73,7 @@ pub(super) fn write(out: &mut Value, output: &Output, verdict: &Verdict, s: &Sta
     }
     let totals = at_stop(s);
     match output.path.as_ref().map(|p| &p.path) {
-        Some(Path::Compiled(_) | Path::Device(..)) => {
+        Some(Path::Compiled | Path::Device(..)) => {
             // the runner's record of the same stop, beside its index and liveness counts
             out["runner"]["stopped_bfs"] = totals.clone();
             out["compiled_bfs"] = totals;

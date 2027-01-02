@@ -2,14 +2,15 @@
 //!
 //! [`scan`] lists only what a marker, header or key name proves is warpspec's, and [`trim`]
 //! removes from that list. Removing takes the layout to itself, so every entry it sees is either
-//! published or abandoned by a process that was killed, and it skips a runner that is leased
+//! published or abandoned by a process that was killed. Runners a release before 0.5.0 built, and
+//! what it built them from, go before anything a check still reads, except one such a release runs
 
 use super::{
     entry::{EntryFile, EntryTree},
     frame::{META_MAGIC, WARM_HEADER_LEN, paired_code_key},
     kernel::kernel_dir,
     key::Key,
-    lease::{ArtifactLease, ExclusiveLayout},
+    lease::{ExclusiveLayout, is_leased},
 };
 use crate::device::CudaCompiler;
 use std::{
@@ -44,6 +45,8 @@ pub(super) enum Role {
     WarmOf(Key),
     /// A staged file whose writer was killed before publishing it
     Abandoned,
+    /// What a release before 0.5.0 kept for its rustc runners
+    Retired,
 }
 
 pub(crate) struct Entry {
@@ -67,7 +70,9 @@ impl Entry {
         };
         let key = match &role {
             Role::Image(key) => Some(key.clone()),
-            Role::Whole | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => None,
+            Role::Whole | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned | Role::Retired => {
+                None
+            }
         };
         Ok(Some(Self {
             path,
@@ -84,14 +89,14 @@ impl Entry {
     pub(super) fn is_jit(&self) -> bool {
         match self.role {
             Role::Image(_) | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => true,
-            Role::Whole => false,
+            Role::Whole | Role::Retired => false,
         }
     }
 
     /// Removes the entry unless a program in it may be running. The only way an entry is removed
     fn reclaim(&self, removal: Removal<'_>) -> io::Result<Reclaimed> {
         let leased = match self.area {
-            Area::Models => ArtifactLease::is_held(&CacheDir::root(&self.path))?,
+            Area::Models => is_leased(&CacheDir::root(&self.path))?,
             Area::Code | Area::Target | Area::Nvrtc => false,
         };
         if leased {
@@ -140,6 +145,7 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
         ("targets", EntryTree::Target, true),
         ("v1/target", EntryTree::Target, false),
         ("target", EntryTree::Target, true),
+        (EntryTree::Runtime.dir(), EntryTree::Runtime, false),
         (EntryTree::Nvrtc.dir(), EntryTree::Nvrtc, false),
     ] {
         scan_trees(&CacheDir::under(root, dir), tree, old, &mut entries)?;
@@ -173,14 +179,14 @@ fn scan_trees(
     old: bool,
     entries: &mut Vec<Entry>,
 ) -> io::Result<()> {
-    let area = match tree {
-        EntryTree::Runner => Area::Models,
-        EntryTree::Target => Area::Target,
-        EntryTree::Nvrtc => Area::Nvrtc,
+    let (area, role) = match tree {
+        EntryTree::Runner => (Area::Models, Role::Retired),
+        EntryTree::Target | EntryTree::Runtime => (Area::Target, Role::Retired),
+        EntryTree::Nvrtc => (Area::Nvrtc, Role::Whole),
     };
     for (name, path, kind) in items_in(dir)? {
         if kind.is_dir() && tree.owns(&name, &CacheDir::root(&path)) {
-            entries.extend(Entry::measured(path, area, old, Role::Whole)?);
+            entries.extend(Entry::measured(path, area, old, role.clone())?);
         }
     }
     Ok(())
@@ -329,10 +335,10 @@ pub(crate) struct Trimmed {
 /// Removes those of `entries` that `limit` does not keep, in this order:
 ///
 /// 1. files abandoned before they were published, whatever the limit
-/// 2. `.wswarm` and `.wsmeta` files whose `.wscode` is gone, oldest first
+/// 2. what nothing reads, oldest first: `.wswarm` and `.wsmeta` files whose `.wscode` is gone,
+///    and the runners, build directories and runtime sources of a release before 0.5.0
 /// 3. the rest, least recently used first. A live `.wswarm` and then `.wsmeta` go right before
-///    their own `.wscode`, so a tight limit drops them and keeps the image, while stale models
-///    and runners still go before a fresh image and all that belongs to it
+///    their own `.wscode`, so a tight limit drops them and keeps the image
 ///
 /// Removing a `.wscode` removes what belongs to it too, leaving no orphan
 pub(crate) fn trim(entries: Vec<Entry>, limit: Limit, removal: Removal<'_>) -> io::Result<Trimmed> {
@@ -426,6 +432,7 @@ impl<'l> Eviction<'l> {
 fn eviction_order(entry: &Entry, images: &HashMap<Key, SystemTime>) -> (u8, SystemTime, u8) {
     let (image, rank) = match &entry.role {
         Role::Abandoned => return (0, entry.used, 0),
+        Role::Retired => return (1, entry.used, 0),
         Role::Whole | Role::Image(_) => return (2, entry.used, 2),
         Role::WarmOf(key) => (key, 0),
         Role::MetaOf(key) => (key, 1),

@@ -1,7 +1,7 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
-    deadline_from_gpu, execute, interpret, tier0,
+    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Fallback, MayInterpret, Path, deadline_from_gpu,
+    execute, interpret, tier0,
 };
 use crate::{
     device::{
@@ -247,7 +247,7 @@ impl Route {
             Selection::Cpu(cpu) => Self::Cpu(cpu),
             // an explicit non-auto --cpu-backend selects that CPU engine directly
             Selection::Automatic {
-                cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
+                cpu: cpu @ (Cpu::Interp | Cpu::Jit),
                 ..
             } => Self::Cpu(cpu),
             Selection::Automatic {
@@ -554,7 +554,7 @@ fn check_warm_cpu_image<'a>(
     let Ok(input) = snap.compiler_input(CPU_REQUEST) else {
         return false;
     };
-    let key = Engine::Jit.input_key(engines.cache, ready, &input, opts);
+    let key = crate::engine::input_key(engines.cache, ready, &input, opts);
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm

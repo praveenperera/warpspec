@@ -1,15 +1,12 @@
 [package]
 name = "warpspec-host"
-description = "The CPU search drivers warpspec builds each generated model's runner against"
-# spelled out rather than inherited: this crate builds outside the warpspec workspace, from the
-# copy `warpspec check` writes under its cache
+description = "The CPU search drivers warpspec runs each compiled model through"
+# spelled out rather than inherited: this crate builds outside the warpspec workspace, where
+# crates/reference builds it beside one generated model
 version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"
-# build.rs reports this package's source directory, from which the warpspec CLI's build script
-# embeds these sources for the runners it builds
-links = "warpspec_host"
 build = "build.rs"
 # the tests and their fixtures serve only this repository
 include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/include/*.h", "/src/**/*.rs"]
@@ -36,11 +33,11 @@ path = "src/main.rs"
 # --lib), at the cost of compiling the CPU drivers once per state width
 dynamic = ["dep:libloading"]
 # the runner compiles the models listed in the file TLA_SWEEP_MODELS names (a batch of corpus
-# models for cargo xtask verify sweep-check, or warpspec check's one model) instead of the
+# models for cargo xtask verify sweep-check, or the reference's one model) instead of the
 # repository's model/gen/, which build.rs finds only in a warpspec checkout
 sweep = []
 # leaves out gen-*-bfs --inline, the ablation that compiles every action a second time;
-# warpspec check builds its CPU runners with it
+# crates/reference builds its runners with it
 lean = []
 
 # the hash-bound model snapshots (model/gen) carry attributes under this cfg, which no build sets

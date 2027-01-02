@@ -6,15 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-# the product's own build script: the same sources name this build
-build = "../../build.rs"
-
 [lints]
 workspace = true
 
 [[bin]]
 name = "warpspec-reference"
 path = "src/main.rs"
+# tests/units.rs holds the unit tests
+test = false
 
 [features]
 default = ["metal"]
@@ -29,7 +28,8 @@ color-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-# reads the files a cargo config includes, whose flags key the runner cache
+# reads the files a cargo config includes, whose flags key the runner store, and the product's
+# install records
 toml = "1"
 # the CPU drivers, run in-process over models compiled without rustc (src/runner/jit.rs); the
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
@@ -40,7 +40,7 @@ warpspec-cachefile = { workspace = true }
 warpspec-gen = { workspace = true }
 warpspec-gpu = { workspace = true }
 warpspec-cuda = { workspace = true }
-# the generated model file the standalone rustc runner builds (src/runner/rustc.rs)
+# the model file a runner is built from (src/rustc)
 warpspec-lir = { workspace = true, features = ["runner"] }
 # reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before
 # the spec, as TLC does, when the spec is missing
@@ -52,12 +52,9 @@ warpspec-modules = { workspace = true }
 warpspec-interp = { workspace = true }
 warpspec-trace = { workspace = true }
 warpspec-intern = { workspace = true }
-# the memory probe, and the compact set and spill tier the runners build against, which
-# build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
+# the memory probe, and the spill tier's limits
 warpspec-store = { workspace = true }
-warpspec-tableau = { workspace = true }
-# the canonical value core warpspec-intern builds on, which build.rs embeds from this direct
-# dependency's sources (DEP_WARPSPEC_VALUE_ROOT)
+# the canonical value core warpspec-intern builds on
 warpspec-value = { workspace = true }
 # `warpspec pcal`: the PlusCal translator
 warpspec-pcal = { workspace = true }
@@ -81,9 +78,6 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 warpspec-metal = { workspace = true, optional = true }
 
-# names the embedded runtime by its hash at build time (build.rs)
+# names this build's sources by their hash (build.rs)
 [build-dependencies]
 sha2 = "0.10"
-# reads the runtime packages' manifests and host's Cargo.lock when it embeds them from
-# packaged crates
-toml = "1"

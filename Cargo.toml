@@ -7,7 +7,7 @@
 # warpspec-pcal translates PlusCal.
 # warpspec-reference checks specs with rustc's build of a model, for differential tests. It is
 # never published, and no other package depends on it.
-# crates/host stays standalone because `warpspec check` builds it against each generated model.
+# crates/host stays standalone because crates/reference builds it against each generated model.
 # xtask is a separate developer tool. `cargo xtask publish-order` prints the crates.io publish order.
 [workspace]
 resolver = "3"
@@ -67,7 +67,7 @@ repository = "https://github.com/praveenperera/warpspec"
 
 # The published crates, each with the exact version pin `cargo package` and crates.io need on
 # a path dependency. `node npm/scripts/npm.mjs version` moves every pin with [workspace.package],
-# and with the crates that spell out their own version because `warpspec check` builds them
+# and with the crates that spell out their own version because crates/host builds with them
 # outside this workspace (warpspec-abi, warpspec-host, warpspec-intern, warpspec-store and
 # warpspec-trace)
 [workspace.dependencies]
@@ -171,7 +171,7 @@ color-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-# reads the files a cargo config includes, whose flags key the runner cache
+# reads cargo's config and install records, which say how warpspec was installed
 toml = "1"
 # the CPU drivers, run in-process over models compiled without rustc (src/runner/jit.rs); the
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
@@ -182,7 +182,7 @@ warpspec-cachefile = { workspace = true }
 warpspec-gen = { workspace = true }
 warpspec-gpu = { workspace = true }
 warpspec-cuda = { workspace = true }
-# the generated model file the standalone rustc runner builds (src/runner/rustc.rs)
+# the model file `warpspec gen --target rust` writes
 warpspec-lir = { workspace = true, features = ["runner"] }
 # reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before
 # the spec, as TLC does, when the spec is missing
@@ -194,17 +194,14 @@ warpspec-modules = { workspace = true }
 warpspec-interp = { workspace = true }
 warpspec-trace = { workspace = true }
 warpspec-intern = { workspace = true }
-# the memory probe, and the compact set and spill tier the runners build against, which
-# build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
+# the memory probe, and the spill tier's limits
 warpspec-store = { workspace = true }
-warpspec-tableau = { workspace = true }
-# the canonical value core warpspec-intern builds on, which build.rs embeds from this direct
-# dependency's sources (DEP_WARPSPEC_VALUE_ROOT)
+# the canonical value core warpspec-intern builds on
 warpspec-value = { workspace = true }
 # `warpspec pcal`: the PlusCal translator
 warpspec-pcal = { workspace = true }
 
-# passing Ctrl-C and SIGTERM to a checkpointing runner, which pauses on them
+# the signals and process groups of the children a check starts (src/proc.rs)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -223,12 +220,9 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 warpspec-metal = { workspace = true, optional = true }
 
-# names the embedded runtime by its hash at build time (build.rs)
+# names this build's sources by their hash (build.rs)
 [build-dependencies]
 sha2 = "0.10"
-# reads the runtime packages' manifests and host's Cargo.lock when it embeds them from
-# packaged crates
-toml = "1"
 
 [dev-dependencies]
 warpspec-gen = { workspace = true, features = ["fixtures"] }

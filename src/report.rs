@@ -55,8 +55,6 @@ pub(crate) enum Completion {
     /// The search was saved here before it ended
     Paused(CheckpointReport),
     RunnerFault(String),
-    /// The rustc runner cannot be compiled for want of cargo
-    NoCargo,
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
     Encoding {
@@ -348,7 +346,7 @@ impl Output {
             )
             | (
                 Some(Started {
-                    path: Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_),
+                    path: Path::Compiled | Path::Device(..) | Path::InitialStates(_),
                     ..
                 })
                 | None,
@@ -499,8 +497,7 @@ impl Output {
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
             Cpu::Interp => "interp",
-            Cpu::Jit => "jit",
-            Cpu::Rustc => "rustc",
+            Cpu::Jit => crate::engine::NAME,
         };
         let requested = match r.backend {
             Backend::Automatic { cpu, .. } => format!("auto (CPU: {})", cpu_name(cpu)),
@@ -567,7 +564,6 @@ impl Output {
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
-            Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
             }

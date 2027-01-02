@@ -1,11 +1,10 @@
-//! Reports this package's source directory (`DEP_WARPSPEC_ABI_ROOT`) and source hash
-//! (`DEP_WARPSPEC_ABI_SOURCES`) to direct dependents: the warpspec CLI embeds these sources for
-//! the runners it builds, and `warpspec-ptx` folds the hash into its PTX cache key
+//! Reports this package's source hash to direct dependents as `DEP_WARPSPEC_ABI_SOURCES`, which
+//! `warpspec-ptx` folds into its PTX cache key
 //!
 //! The hash covers every source file, so any edit here, `check_order.rs`'s rules included,
-//! rebuilds every cached runner and PTX module once. The runners compile `check_order.rs` in,
-//! so they must; the PTX modules do not, and a change to the check order alone costs them one
-//! needless rebuild, which keeps the key a plain hash of the directory
+//! rebuilds every cached PTX module once. The PTX modules do not compile `check_order.rs` in, and
+//! a change to the check order alone costs them one needless rebuild, which keeps the key a
+//! plain hash of the directory
 
 use std::path::{Path, PathBuf};
 
@@ -34,7 +33,6 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn main() {
     let root = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::metadata=root={root}");
 
     let manifest = PathBuf::from(&root);
     let src = manifest.join("src");

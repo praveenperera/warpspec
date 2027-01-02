@@ -23,8 +23,8 @@
 //! compiled pass in its place
 //!
 //! A warm check whose code cache already holds the model's `.wscode` image gives the probe up
-//! before compilation starts and runs the cached image directly (or on a usable GPU), as do
-//! `--cpu-backend jit` and `rustc`, which start no probe; `--cpu-backend interp` runs the
+//! before compilation starts and runs the cached image directly (or on a usable GPU), as does
+//! `--cpu-backend jit`, which starts no probe; `--cpu-backend interp` runs the
 //! interpreter alone. Only a plain breadth-first check starts one: `--continue`, `--dfid`,
 //! random walks, checkpoints, dumps, coverage, user-requested compile budgets (`--max-temps`,
 //! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`,
@@ -53,7 +53,7 @@ use crate::dispatch::plan::MayInterpret;
 use crate::dispatch::{CheckEffects, Path};
 use crate::report::{self, CompileDeadline, Completion, Fallback, Outrun};
 use crate::request::{Backend, Cpu, Request};
-use crate::runner::runtime::Probe;
+use crate::runner::probe::Probe;
 
 /// The variable that turns tier 0 off (`off`, `0`, `false` or `no`)
 pub(crate) const ENV: &str = "WARPSPEC_TIER0";
@@ -124,9 +124,9 @@ impl Plan {
         // only an automatic choice of CPU engine may hand the check to tier 0
         match backend {
             Backend::Cpu(Cpu::Auto) | Backend::Automatic { cpu: Cpu::Auto, .. } => {}
-            Backend::Cpu(Cpu::Jit | Cpu::Rustc | Cpu::Interp)
+            Backend::Cpu(Cpu::Jit | Cpu::Interp)
             | Backend::Automatic {
-                cpu: Cpu::Jit | Cpu::Rustc | Cpu::Interp,
+                cpu: Cpu::Jit | Cpu::Interp,
                 ..
             }
             | Backend::Gpu { .. } => return None,
@@ -690,7 +690,7 @@ mod tests {
             ),
             racing
         );
-        for explicit in [Cpu::Jit, Cpu::Rustc, Cpu::Interp] {
+        for explicit in [Cpu::Jit, Cpu::Interp] {
             assert_eq!(plan(Backend::Cpu(explicit), &[]), None);
             let automatic = Backend::Automatic {
                 cpu: explicit,

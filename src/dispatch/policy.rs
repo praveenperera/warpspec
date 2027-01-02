@@ -3,8 +3,8 @@
 //! A [`Policy`] joins the CPU engine asked for with what the options admit. Once an attempt
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
-use super::{COMPILE_DEADLINE_REASON, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu};
+use super::{COMPILE_DEADLINE_REASON, ClaimStop, Path, TrapStage, tier0};
+use crate::{engine, progress, report, request::Cpu};
 use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
 use warpspec_abi::TrapClass;
@@ -128,8 +128,8 @@ pub(super) enum Policy {
     PreferJit(MayInterpret),
     /// The JIT, whose place the interpreter would take if an option did not bar it
     CompiledOnly(NeedsCompiled),
-    /// This engine or no answer
-    Require(Engine),
+    /// The JIT or no answer
+    Require,
 }
 
 /// Who answers a check whose compiled attempt gave no answer
@@ -153,7 +153,7 @@ pub(super) enum AfterDecline {
 }
 
 impl Policy {
-    /// What `cpu` asks of the compiled engines under options that leave `interpreter`, none
+    /// What `cpu` asks of the compiled engine under options that leave `interpreter`, none
     /// where the interpreter alone searches
     pub(super) fn of(cpu: Cpu, interpreter: Result<MayInterpret, NeedsCompiled>) -> Option<Self> {
         match cpu {
@@ -162,15 +162,7 @@ impl Policy {
                 Ok(may) => Self::PreferJit(may),
                 Err(barred) => Self::CompiledOnly(barred),
             }),
-            Cpu::Jit => Some(Self::Require(Engine::Jit)),
-            Cpu::Rustc => Some(Self::Require(Engine::Rustc)),
-        }
-    }
-
-    pub(super) fn engine(self) -> Engine {
-        match self {
-            Self::PreferJit(_) | Self::CompiledOnly(_) => Engine::Jit,
-            Self::Require(engine) => engine,
+            Cpu::Jit => Some(Self::Require),
         }
     }
 
@@ -179,7 +171,7 @@ impl Policy {
     pub(super) fn may_interpret(self) -> Option<MayInterpret> {
         match self {
             Self::PreferJit(may) => Some(may),
-            Self::CompiledOnly(_) | Self::Require(_) => None,
+            Self::CompiledOnly(_) | Self::Require => None,
         }
     }
 
@@ -201,7 +193,7 @@ impl Policy {
                 | FallbackKind::Budget
                 | FallbackKind::Limit => fallback.into_forced(),
             }),
-            Self::Require(_) => FallbackDecision::Stop(fallback.into_forced()),
+            Self::Require => FallbackDecision::Stop(fallback.into_forced()),
         }
     }
 
@@ -223,7 +215,7 @@ impl Policy {
                 // Init itself fails, so nothing is left for the compiler to have answered
                 Self::PreferJit(may) => return AfterDecline::FallBack(may, None),
                 Self::CompiledOnly(barred) => Some(barred.why().into()),
-                Self::Require(_) => Some(fallback.why.clone()),
+                Self::Require => Some(fallback.why.clone()),
             },
             DeclineReason::UnsupportedEffect { .. } | DeclineReason::UnsupportedFeature { .. } => {
                 reads_registers.then(|| fallback.why.clone())
@@ -233,7 +225,7 @@ impl Policy {
             }
             DeclineReason::ResourceLimit { stop, .. } => match self {
                 Self::PreferJit(_) => None,
-                Self::CompiledOnly(_) | Self::Require(_) => {
+                Self::CompiledOnly(_) | Self::Require => {
                     return AfterDecline::Stop(Err(Stop::Limit(stop.to_string())));
                 }
             },
@@ -338,7 +330,6 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 }
 
 pub(super) fn claim_decline(
-    engine: Engine,
     reason: &ClaimStop,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
@@ -353,7 +344,7 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsupported, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            format!("the {} runner stopped: {}", engine.name(), reason.as_str()),
+            format!("the {} runner stopped: {}", engine::RUNNER, reason.as_str()),
         ),
         ClaimStop::Unsettled {
             reason,
@@ -374,9 +365,9 @@ pub(super) fn claim_decline(
             match reason {
                 Some(trap) => format!(
                     "a value left the {} runner's encoding ({trap})",
-                    engine.name()
+                    engine::RUNNER
                 ),
-                None => format!("a value left the {} runner's encoding", engine.name()),
+                None => format!("a value left the {} runner's encoding", engine::RUNNER),
             },
         ),
     };

@@ -14,32 +14,16 @@ pub(crate) const DEFAULT_LIMIT: CacheLimit = CacheLimit::Bytes(128 << 20);
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     total: CacheLimit,
-    counted: TrimScope,
     /// What code images and all that belongs to them may take of `total`
     code: CacheLimit,
 }
 
-/// What the total limit counts and an automatic trim may remove
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrimScope {
-    /// Under the default limit: code and runners. A shared build directory alone can pass that
-    /// limit, and removing it would make every later rustc build start over
-    Entries,
-    /// Under a limit the user set: the shared build directories too
-    EntriesAndBuilds,
-}
-
-impl TrimScope {
-    fn counts(self, area: Area) -> bool {
-        match area {
-            Area::Models | Area::Code => true,
-            Area::Target => match self {
-                Self::Entries => false,
-                Self::EntriesAndBuilds => true,
-            },
-            // installed by the user, and removed only by name
-            Area::Nvrtc => false,
-        }
+/// Whether the total limit counts `area`, and an automatic trim may remove it
+fn counts(area: Area) -> bool {
+    match area {
+        Area::Models | Area::Code | Area::Target => true,
+        // installed by the user, and removed only by name
+        Area::Nvrtc => false,
     }
 }
 
@@ -56,13 +40,8 @@ pub(super) fn configured(cache: &Cache) -> Option<(Option<PathBuf>, Limits)> {
 
 impl Limits {
     pub(super) fn new(limit: Option<CacheLimit>, code: Option<CacheLimit>) -> Self {
-        let (total, counted) = match limit {
-            None => (DEFAULT_LIMIT, TrimScope::Entries),
-            Some(limit) => (limit, TrimScope::EntriesAndBuilds),
-        };
         Self {
-            total,
-            counted,
+            total: limit.unwrap_or(DEFAULT_LIMIT),
             code: code.unwrap_or(CacheLimit::Unlimited),
         }
     }
@@ -106,7 +85,7 @@ impl Limits {
             return;
         };
         trim_to(&layout, self.code, eviction::Entry::is_jit);
-        trim_to(&layout, self.total, |e| self.counted.counts(e.area));
+        trim_to(&layout, self.total, |e| counts(e.area));
     }
 }
 
