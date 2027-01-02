@@ -9,7 +9,9 @@ use super::{
     Resolver, SiteBinding, Target,
 };
 use crate::binding::Meaning;
-use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
+use crate::hir::{
+    ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, StandardOperators, VarId,
+};
 use crate::order::Interner;
 
 /// Only the source of an application keeps the operand a cfg value discards
@@ -677,5 +679,32 @@ fn resolved_references_record_entry_and_synthetic_args() {
             entry: Entry::Direct,
             synthetic_args: 0,
         })
+    );
+}
+
+/// A name no definition has reads a standard operator only where the spec installed it
+#[test]
+fn a_standard_operator_resolves_only_where_the_spec_installed_it() {
+    use crate::hir::BuiltinId;
+    let d = defined("M", "---- MODULE M ----\nG == Any\n====\n", "G");
+    let refs = References::default();
+    let without = Namespace {
+        standard: StandardOperators::with_methods([]),
+        ..Namespace::default()
+    };
+    let body = Resolver::new(&without.globals(&refs))
+        .def(&d)
+        .expect("G resolves");
+    assert!(matches!(body.kind, ExprKind::Unsupported(_)), "{body:?}");
+    let with = Namespace {
+        standard: StandardOperators::with_methods([crate::overrides::JavaOverride::Any]),
+        ..Namespace::default()
+    };
+    let body = Resolver::new(&with.globals(&refs))
+        .def(&d)
+        .expect("G resolves");
+    assert!(
+        matches!(body.kind, ExprKind::Builtin(BuiltinId::Any, _)),
+        "{body:?}"
     );
 }

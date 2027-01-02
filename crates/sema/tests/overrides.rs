@@ -305,3 +305,68 @@ fn external_changes_are_never_classified_as_pure_or_read_only() {
         assert_eq!(id.operator().effect, effect, "{id:?}");
     }
 }
+
+#[test]
+fn every_standard_method_has_a_builtin_of_its_arity() {
+    use warpspec_sema::hir::{BuiltinId, StandardOperators};
+    for &id in Java::ALL {
+        let op = id.operator();
+        let builtin = BuiltinId::of_method(id);
+        assert_eq!(
+            builtin.is_some(),
+            id.standard() || id == Java::Strings,
+            "{id:?}"
+        );
+        if let Some((bi, arity)) = builtin {
+            assert_eq!(arity, op.arity, "{id:?}");
+            if spelling(op.name).is_none() {
+                assert_eq!(BuiltinId::named(op.name), Some((bi, arity)), "{id:?}");
+                assert_eq!(
+                    BuiltinId::of_standard(op.module, op.name),
+                    Some((bi, arity))
+                );
+                assert_eq!(BuiltinId::of_standard("Mine", op.name), None);
+            }
+        }
+    }
+    let none = StandardOperators::with_methods([Java::TlcFp]);
+    assert_eq!(none.get("Any"), None);
+    assert_eq!(none.get("TLCFP"), None);
+    assert_eq!(
+        none.get("BOOLEAN").map(|op| op.builtin),
+        Some(BuiltinId::Boolean)
+    );
+    assert_eq!(
+        none.get("STRING").and_then(|op| op.method),
+        Some(Java::Strings)
+    );
+    let both = StandardOperators::with_methods([Java::Nat, Java::IntNat]);
+    assert_eq!(both.get("Nat").and_then(|op| op.method), Some(Java::IntNat));
+}
+
+#[test]
+fn annotated_methods_install_after_class_methods_in_index_order() {
+    use warpspec_sema::overrides::installed_method;
+    assert!(Java::Len.install_order(9) < Java::TlcGet.install_order(0));
+    assert!(Java::Nat.install_order(0) < Java::IntNat.install_order(1));
+    assert!(Java::TlcGet.install_order(5) < Java::TlcEval.install_order(0));
+    assert!(Java::TraceState.install_order(5) < Java::JsonState.install_order(0));
+    assert!(
+        Java::AreConnectedIn.install_order(5) < Java::UndirectedAreConnectedIn.install_order(0)
+    );
+    for &id in Java::ALL.iter().filter(|id| id.direct()) {
+        let op = id.operator();
+        assert_eq!(installed_method(op.module, op.name, op.arity), Some(id));
+        assert_eq!(installed_method("Mine", op.name, op.arity), None);
+        assert!(
+            id.install_order(0).0 <= 22,
+            "{id:?} has no place in the index"
+        );
+        assert!(
+            id.method_value()
+                .is_some_and(|v| v.starts_with("<Java Method: public static ")),
+            "{id:?}"
+        );
+    }
+    assert_eq!(installed_method("Combinatorics", "factorial", 0), None);
+}

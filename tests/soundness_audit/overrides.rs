@@ -1808,3 +1808,264 @@ fn a_definition_keeps_the_repeats_its_cfg_value_writes() {
         }
     }
 }
+
+/// Asserts TLC, where its jar is at hand, exits `exit` on the spec `name` in `dir` and prints
+/// `shown`
+fn live_tlc_gives(dir: &std::path::Path, name: &str, flags: &[&str], exit: i32, shown: &str) {
+    let Some(classpath) = crate::support::live_tlc::with_community() else {
+        return;
+    };
+    let meta = tempfile::tempdir().expect("temp dir");
+    let out = std::process::Command::new("java")
+        .current_dir(dir)
+        .arg("-cp")
+        .arg(classpath)
+        .args(["tlc2.TLC", "-workers", "1", "-metadir"])
+        .arg(meta.path())
+        .args(flags)
+        .arg(name)
+        .output()
+        .expect("run TLC");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(exit), "{name} {flags:?}: {text}");
+    assert!(text.contains(shown), "{name} {flags:?}: {text}");
+}
+
+/// Asserts every backend gives `want` on module `name`, with the message `message` where one
+/// is given
+fn assert_checked_as(
+    dir: &std::path::Path,
+    name: &str,
+    body: &str,
+    cfg: &str,
+    flags: &[&str],
+    want: Verdict,
+    message: Option<&str>,
+) {
+    let tla = format!("---- MODULE {name} ----\n{body}\n====\n");
+    let (spec, conf) = crate::support::write_spec(dir, name, &tla, cfg);
+    let flags: Vec<String> = flags.iter().map(|f| (*f).to_owned()).collect();
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &flags);
+        let at = format!("{name} {flags:?} on {backend}: {cfg}");
+        crate::support::assert_run(&at, code, &v, want);
+        if let Some(message) = message {
+            assert_eq!(v["error"]["message"], message, "{at}: {v}");
+        }
+    }
+}
+
+/// TLC loads no `_TLCTrace` under `-continue`, `-noGenerateSpecTE` or for a `*_TTrace*` spec,
+/// so a cfg field naming the spec's own `Any` or `JavaTime` reads that definition (TLC
+/// 2026.11, exit 0, 2 distinct, 4 generated) and a `<-` naming `Nat` is undefined (exit 151).
+/// By default, and wherever the spec extends `TLC`, the field reads the Java method (exit
+/// 151). `warpspec check` once loaded `_TLCTrace` under `--continue` and for such a spec too
+#[test]
+fn a_check_without_tlcs_trace_modules_reads_the_specs_own_definition() {
+    const STATES: &str = "VARIABLE x\nInit == x \\in 0..1\nNext == x' = 1 - x";
+    const COUNTS: &str = "4 states generated, 2 distinct states found";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = dir.path();
+    for name in ["Any", "JavaTime"] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {name}\n");
+        let own = format!("EXTENDS Naturals\n{STATES}\n{name} == x < 30");
+        let imported = format!("EXTENDS Naturals, TLC\n{STATES}");
+        let method = format!(
+            "The invariant of {name} is equal to <Java Method: public static tlc2.value.impl.Value tlc2.module.TLC.{name}()>"
+        );
+        for (root, tlc, check) in [
+            ("M", &["-continue"][..], &["--continue"][..]),
+            ("M_TTrace_1", &[][..], &[][..]),
+        ] {
+            assert_checked_as(dir, root, &own, &cfg, check, Verdict::Ok(2, 4), None);
+            live_tlc_gives(dir, root, tlc, 0, COUNTS);
+            let refused = Verdict::Error(151);
+            assert_checked_as(dir, root, &imported, &cfg, check, refused, Some(&method));
+            live_tlc_gives(dir, root, tlc, 151, &method);
+        }
+        let refused = Verdict::Error(151);
+        assert_checked_as(dir, "M", &own, &cfg, &[], refused, Some(&method));
+        live_tlc_gives(dir, "M", &[], 151, &method);
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
+            let (code, text) = crate::support::tlc(dir, backend, &["-noGenerateSpecTE", "M"]);
+            assert_eq!(code, Some(0), "{name} on {backend}: {text}");
+            assert!(text.contains(COUNTS), "{name} on {backend}: {text}");
+        }
+        live_tlc_gives(dir, "M", &["-noGenerateSpecTE"], 0, COUNTS);
+    }
+
+    let failing = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nAny == x = 0";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Any\n";
+    let violated = Verdict::Violated(12, "Any");
+    assert_checked_as(dir, "M_TTrace_1", failing, cfg, &[], violated, None);
+    live_tlc_gives(dir, "M_TTrace_1", &[], 12, "Invariant Any is violated.");
+
+    let one = "VARIABLE x\nInit == x = 0\nNext == x' = x";
+    let replaced = format!("{one}\nCONSTANT K(_)\nLen(s) == 7\nInv == x = 0 /\\ K(1) = 7");
+    let cfg = format!("{CFG}CONSTANT K <- Len\n");
+    let passed = Verdict::Ok(1, 2);
+    assert_checked_as(dir, "M", &replaced, &cfg, &["--continue"], passed, None);
+    live_tlc_gives(
+        dir,
+        "M",
+        &["-continue"],
+        0,
+        "2 states generated, 1 distinct states found",
+    );
+
+    let undefined = format!("{one}\nCONSTANT K\nInv == K = K");
+    let cfg = format!("{CFG}CONSTANT K <- Nat\n");
+    let message = "The configuration file substitutes for K with the undefined identifier Nat.";
+    let refused = Verdict::Error(151);
+    assert_checked_as(
+        dir,
+        "M_TTrace_1",
+        &undefined,
+        &cfg,
+        &[],
+        refused,
+        Some(message),
+    );
+    live_tlc_gives(dir, "M_TTrace_1", &[], 151, message);
+}
+
+/// TLC installs the annotated Java methods in the order of the override index, whatever order
+/// the spec loads their modules in, so the root table's `AreConnectedIn` is
+/// `UndirectedGraphs`' beside `Graphs`' either way (TLC 2026.11: exit 0, 1 distinct, 2
+/// generated; negated, exit 12). warpspec once kept the method of the module loaded last
+#[test]
+fn the_override_index_decides_between_two_methods_of_one_name() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = dir.path();
+    let graph = "[node |-> {1,2}, edge |-> {{1,2}}]";
+    let cfg = format!("{CFG}CONSTANT F <- AreConnectedIn\n");
+    let method = "The constraint of SimplePath is equal to <Java Method: public static tlc2.value.impl.Value tlc2.overrides.UndirectedGraphs.simplePath(tlc2.value.impl.Value)>";
+    for (first, second) in [
+        ("UndirectedGraphs", "Graphs"),
+        ("Graphs", "UndirectedGraphs"),
+    ] {
+        let root = |f: &str, inv: &str| {
+            format!(
+                "B == INSTANCE {first}\nA == INSTANCE {second}\nVARIABLE x\nInit == x = 0\n\
+                 Next == x' = x\nF(a,b,c) == {f}\nInv == x = 0 /\\ {inv}F(2,1,{graph})"
+            )
+        };
+        let holds = root("FALSE", "");
+        assert_checked_as(dir, "M", &holds, &cfg, &[], Verdict::Ok(1, 2), None);
+        live_tlc_gives(
+            dir,
+            "M",
+            &[],
+            0,
+            "2 states generated, 1 distinct states found",
+        );
+        let fails = root("TRUE", "~");
+        let violated = Verdict::Violated(12, "Inv");
+        assert_checked_as(dir, "M", &fails, &cfg, &[], violated, None);
+        live_tlc_gives(dir, "M", &[], 12, "Invariant Inv is violated");
+        let named = "INIT Init\nNEXT Next\nCONSTRAINT SimplePath\n";
+        let refused = Verdict::Error(151);
+        assert_checked_as(dir, "M", &holds, named, &[], refused, Some(method));
+        live_tlc_gives(dir, "M", &[], 151, method);
+    }
+}
+
+/// A user module that repeats the text of a definition TLC computes in Java keeps its own
+/// text: `G` of `U` beside `TLCExt` enumerates `Int` (TLC 2026.11, exit 75, 1 generated).
+/// warpspec once ran `TLCExt`'s method for it and passed; it now refuses the two as distinct
+/// declarations. The same text in two user modules, one module reached twice, and a repeat
+/// nothing reads still answer
+#[test]
+fn a_repeated_text_beside_a_java_method_is_another_declaration() {
+    let module = |name: &str, body: &str| format!("---- MODULE {name} ----\n{body}\n====\n");
+    let root = |extends: &str, inv: &str| {
+        module(
+            "M",
+            &format!("EXTENDS {extends}\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {inv}"),
+        )
+    };
+    let twin = module(
+        "U",
+        "EXTENDS Integers\nTLCFP(var) == CHOOSE i \\in Int: TRUE\nG(a) == TLCFP(a)",
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let read = root("TLCExt, U", "G(x) = G(x)");
+    std::fs::write(dir.path().join("U.tla"), &twin).expect("write a module");
+    crate::support::write_spec(dir.path(), "M", &read, CFG);
+    live_tlc_gives(
+        dir.path(),
+        "M",
+        &[],
+        75,
+        "1 states generated, 1 distinct states found",
+    );
+    let others = [("U", twin.as_str())];
+    assert_refused_everywhere("a read twin of TLCFP", &read, CFG, &others);
+    const COUNTS: &str = "2 states generated, 1 distinct states found";
+    let passes = |what: &str, spec: &str, others: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (name, text) in others {
+            std::fs::write(dir.path().join(format!("{name}.tla")), text).expect("write a module");
+        }
+        crate::support::write_spec(dir.path(), "M", spec, CFG);
+        live_tlc_gives(dir.path(), "M", &[], 0, COUNTS);
+        assert_tlc_or_stop(what, spec, CFG, others, Answer::Ok(1, 2));
+    };
+    passes(
+        "an unread twin of TLCFP",
+        &root("TLCExt, U", "x = 0"),
+        &others,
+    );
+
+    let text = "IsInjective(f) == \\A a,b \\in DOMAIN f : f[a] = f[b] => a = b\n\
+                G(a) == IsInjective(a)";
+    let (u, v) = (module("U", text), module("V", text));
+    passes(
+        "one text in two user modules",
+        &root("U, V", "x = 0 /\\ G(<<1, 2>>)"),
+        &[("U", &u), ("V", &v)],
+    );
+    let again = module("V", "EXTENDS Functions\nG(a) == IsInjective(a)");
+    passes(
+        "Functions reached twice",
+        &root(
+            "Functions, V",
+            "x = 0 /\\ G(<<1, 2>>) /\\ IsInjective(<<1>>)",
+        ),
+        &[("V", &again)],
+    );
+}
+
+/// A cfg field naming an annotated Java method reports the signature TLC prints (TLC
+/// 2026.11, exit 151)
+#[test]
+fn an_annotated_java_method_is_shown_by_its_signature() {
+    for (module, name, method) in [
+        (
+            "SequencesExt",
+            "SetToSeq",
+            "tlc2.value.impl.Value tlc2.overrides.SequencesExt.SetToSeq(tlc2.value.impl.Value)",
+        ),
+        (
+            "TLCExt",
+            "TLCNoOp",
+            "tlc2.value.impl.Value tlc2.module.TLCExt.tlcNoOp(tlc2.value.impl.Value)",
+        ),
+        (
+            "Functions",
+            "IsInjective",
+            "tlc2.value.impl.BoolValue tlc2.overrides.Functions.IsInjective(tlc2.value.impl.Value)",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS {module}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {name}\n");
+        let message =
+            format!("The invariant of {name} is equal to <Java Method: public static {method}>");
+        let dir = tempfile::tempdir().expect("temp dir");
+        crate::support::write_spec(dir.path(), "M", &tla, &cfg);
+        live_tlc_gives(dir.path(), "M", &[], 151, &message);
+        assert_config_errors(&tla, &[(cfg, message)]);
+    }
+}

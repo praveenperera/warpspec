@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- `warpspec check --continue` and checks of `*_TTrace*` specs no longer load TLC's `_TLCTrace` module, as TLC does not. A cfg entry naming a definition of the spec's own called `Any`, `Len` or another operator of `TLC`, `TLCExt`, `Sequences` or `Naturals` reads that definition there, where it used to read TLC's Java method.
+- When two loaded modules have Java methods of one name, such as `AreConnectedIn` of `Graphs` and `UndirectedGraphs`, a cfg entry naming it reads the one TLC's override index installs last, whatever order the spec loads the modules in.
+- A user module that repeats the text of a definition TLC computes in Java no longer runs that Java method. A check that reads both declarations stops with exit 1.
+- A cfg error about a Java method of `TLCExt`, `TLCGet`, `TLCEval` or a CommunityModules operator prints the method's signature as TLC does.
+
 ## [0.5.0] - 2027-01-01
 
 This release replaces the compiler. Every compiled backend now runs the same typed, verified intermediate code, so more specs compile. The interpreter follows TLC's evaluation order in many more cases, and a check that cannot establish an answer stops instead of guessing.
