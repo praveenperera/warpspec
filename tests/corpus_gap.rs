@@ -1,5 +1,6 @@
 //! Interpreter checks for the corpus models that use module-scoped overrides,
-//! local definitions, graph layout or a trace read during startup
+//! local definitions, graph layout or a trace read during startup, and compiled checks of
+//! the models whose branches and recursion the compiler must not copy
 
 use std::path::Path;
 
@@ -143,6 +144,67 @@ fn missing_trace_fails_the_first_assumption_that_reads_n() {
     assert!(r.trace.is_none());
 }
 
+/// The exit code and the report of a check of `tla` on the CPU backend `backend`
+fn checked(tla: &Path, cfg: &Path, backend: &str) -> (Option<i32>, serde_json::Value) {
+    let cache = tempfile::tempdir().expect("cache dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["check"])
+        .arg(tla)
+        .arg(cfg)
+        .args([
+            "--cpu",
+            "--json",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "4",
+        ])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_CACHE_DIR")
+        .output()
+        .expect("run warpspec");
+    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{backend}: {e}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), v)
+}
+
+/// A comparison of two sequences that recurses to their end, and successors and invariants
+/// that branch on overlapping ranges of a buffer, fit the compiler's limit
+#[test]
+fn recursion_and_branches_compile_within_the_limit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/examples/specifications");
+    if !root.is_dir() {
+        eprintln!("skipped: no corpus/examples checkout");
+        return;
+    }
+    for (tla, cfg, counts) in [
+        (
+            "LeastCircularSubstring/MCLeastCircularSubstring.tla",
+            "LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg",
+            [8_681, 8_554, 95],
+        ),
+        (
+            "braf/BufferedRandomAccessFile.tla",
+            "braf/BufferedRandomAccessFile.cfg",
+            [128_581, 3_316, 10],
+        ),
+    ] {
+        let (code, v) = checked(&root.join(tla), &root.join(cfg), "jit");
+        assert_eq!(code, Some(0), "{tla}: {v}");
+        assert_eq!(v["result"], "ok", "{tla}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{tla}: {v}");
+        let met = ["generated", "distinct", "depth"].map(|n| v["stats"][n].as_u64());
+        assert_eq!(met, counts.map(Some), "{tla}: {v}");
+    }
+}
+
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -158,33 +220,8 @@ fn bakery_answers_on_every_cpu_backend() {
     let tla = path.with_extension("tla");
     let cfg = path.with_extension("cfg");
     for backend in ["jit", "auto", "interp"] {
-        let cache = tempfile::tempdir().expect("cache dir");
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args(["check"])
-            .arg(&tla)
-            .arg(&cfg)
-            .args([
-                "--cpu",
-                "--json",
-                "--cpu-backend",
-                backend,
-                "--threads",
-                "4",
-            ])
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .env_remove("WARPSPEC_TIER0")
-            .env_remove("WARPSPEC_CACHE_DIR")
-            .output()
-            .expect("run warpspec");
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{backend}: {e}: stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )
-        });
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        let (code, v) = checked(&tla, &cfg, backend);
+        assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");
         if backend == "auto" {
             assert!(
