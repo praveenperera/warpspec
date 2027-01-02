@@ -30,8 +30,8 @@ use warpspec_sema::startup::CompilerInput;
 
 use self::decision::Unplaced;
 pub use self::decision::{LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, StateSchema};
-pub(super) use self::guess::site_of;
 pub use self::guess::{Guess, Guesses};
+pub(super) use self::guess::{ROW_SITE, site_of};
 pub use self::placement::{Placement, Position};
 pub use self::repr::OPEN_LEN;
 pub(crate) use self::sort::INT_SET;

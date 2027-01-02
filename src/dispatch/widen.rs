@@ -98,6 +98,9 @@ impl Widening {
         mut compile: impl FnMut(CompileOptions) -> Result<Result<T, DeclineReason>, Stop>,
     ) -> Result<Option<T>, Stop> {
         let Outgrown { site, trap } = outgrown;
+        if site.is_some_and(|site| !guesses.layout_decides(site)) {
+            return Ok(None);
+        }
         let named = site.and_then(|site| guesses.at(site));
         let cause = match named {
             Some(guess) => Cause::Variable(guess.clone()),
@@ -248,6 +251,7 @@ fn at_limit(now: CompileOptions, guess: &Guess) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use warpspec_abi::wire::claim::Path;
 
     fn int() -> Guess {
         Guess {
@@ -301,6 +305,36 @@ mod tests {
             steps.push(sizes(&now));
         }
         steps
+    }
+
+    #[test]
+    fn only_a_value_past_the_layout_starts_a_wider_search() {
+        let encoding = |reason| ClaimStop::Encoding {
+            site: NonZeroU64::new(1).unwrap(),
+            reason,
+            stage: None,
+        };
+        assert!(Outgrown::of(&encoding(None)).is_some());
+        for reason in TrapReason::ALL {
+            let wider = match reason {
+                TrapReason::OutsideUniverse | TrapReason::Capacity | TrapReason::IntervalRoom => {
+                    true
+                }
+                TrapReason::Unsupported
+                | TrapReason::SetOrder
+                | TrapReason::SetCharge
+                | TrapReason::MixedKinds
+                | TrapReason::RecursionDepth
+                | TrapReason::UnsupportedBuiltin => false,
+            };
+            let outgrown = Outgrown::of(&encoding(Some(reason)));
+            assert_eq!(outgrown.is_some(), wider, "{reason:?}");
+        }
+        let path: Path = serde_json::from_value(serde_json::json!({
+            "initial": {"state": [0], "ordinal": 0}, "steps": []
+        }))
+        .unwrap();
+        assert!(Outgrown::of(&ClaimStop::Fork { path }).is_none());
     }
 
     #[test]

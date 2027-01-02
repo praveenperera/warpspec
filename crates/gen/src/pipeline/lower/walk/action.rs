@@ -22,6 +22,7 @@ use super::iterate::Witnesses;
 use super::{Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
+use crate::pipeline::schema::ROW_SITE;
 use crate::pipeline::types::Sort;
 
 /// A slot has exactly one consumer. Measurement always has a meter,
@@ -427,13 +428,11 @@ impl<'m> Ctx<'m> {
         if let Delivery::Measure(meter) = self.delivery()?.0 {
             return Ok(b.ret(meter.measured(Measurement::Full))?);
         }
-        self.fail_kind(
-            b,
-            FaultKind::new(
-                FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
-                FaultStage::Next,
-            ),
-        )
+        let kind = FaultKind::new(
+            FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
+            FaultStage::Next,
+        );
+        self.fail_at(b, kind, ROW_SITE)
     }
 
     pub(super) fn charge(

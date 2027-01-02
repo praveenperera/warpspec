@@ -732,3 +732,103 @@ fn a_continued_search_finds_violations_on_both_sides_of_an_overflow() {
     assert_eq!(names(&v), names(&interp));
     assert_eq!(counts(&v), counts(&interp));
 }
+
+/// In the last level one successor outgrows a layout that held the levels before it, and another
+/// breaks an invariant
+fn same_level(dir: &Path, name: &str, order: [&str; 2], invariants: &str) -> PathBuf {
+    let [first, second] = order;
+    let body = format!(
+        r"VARIABLES x, n
+Init == x = 1 /\ n = 0
+Next == /\ n < 9 /\ n' = n + 1
+        /\ IF n < 8 THEN x' = x * 3 ELSE x' = {first} \/ x' = {second}
+Far == x /= 2624400
+Near == x /= 2"
+    );
+    let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\nCHECK_DEADLOCK FALSE\n");
+    write(dir, name, &body, &cfg)
+}
+
+/// A value past the layout may break an invariant TLC reports before the one the first search
+/// found in that level
+#[test]
+fn an_overflow_beside_a_violation_is_settled_by_the_wider_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let (far, near) = ("x * 400", "x - 6559");
+    for (name, order, invariants, totals, property, steps) in [
+        ("FarFirst", [far, near], "Near Far", (10, 10, 10), "Far", 3),
+        ("FarOnly", [far, near], "Near", (11, 11, 10), "Near", 3),
+        ("FarLast", [near, far], "Far", (11, 11, 10), "Far", 3),
+        // TLC stops before it computes the value that does not fit
+        (
+            "NearFirst",
+            [near, far],
+            "Far Near",
+            (10, 10, 10),
+            "Near",
+            2,
+        ),
+    ] {
+        let spec = same_level(dir.path(), name, order, invariants);
+        let spill = dir.path().join(name);
+        let spill = ["--compact", "16", "--spill", spill.to_str().unwrap()];
+        for flags in [
+            &["--threads", "1"][..],
+            &["--threads", "8"],
+            &["--compact", "16"],
+            &spill,
+        ] {
+            let flags = [&["--cpu-backend", "jit"], flags].concat();
+            let v = report(&spec, &flags, 12);
+            assert_eq!(counts(&v), totals, "{name} {flags:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], property,
+                "{name} {flags:?}: {v}"
+            );
+            assert_eq!(v["trace"].as_array().unwrap().len(), 10, "{v}");
+            assert_eq!(rooms(&v).len(), steps + 1, "{name} {flags:?}: {v}");
+        }
+        let fixed = [
+            "--cpu-backend",
+            "jit",
+            "--int-bits",
+            "20",
+            "--no-auto-widen",
+        ];
+        let v = report(&spec, &fixed, if steps == 3 { 1 } else { 12 });
+        if steps == 3 {
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+            assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
+        }
+    }
+    // -continue goes on past each violation, to the same states in any order
+    for (name, order) in [("Both", [far, near]), ("BothSwapped", [near, far])] {
+        let spec = same_level(dir.path(), name, order, "Far Near");
+        let v = report(&spec, &["--cpu-backend", "jit", "--continue"], 12);
+        assert_eq!(counts(&v), (11, 11, 10), "{v}");
+        let mut found: Vec<_> = (v["violations"].as_array().unwrap().iter())
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, ["Far", "Near"], "{v}");
+        assert_eq!(rooms(&v).len(), 4, "{v}");
+    }
+}
+
+/// The successors a continued search keeps of one state are counted, and no layout keeps more
+#[test]
+fn a_full_row_of_successors_starts_no_wider_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r"VARIABLES x, n
+Init == x = 1 /\ n = 0
+Next == /\ n < 9
+        /\ \E a \in 1..1024 : a > n
+        /\ \E b \in 1..1024 : b > n
+        /\ \E c \in 1..1024 : c > n
+        /\ n' = n + 1 /\ x' = x * 3
+Inv == TRUE";
+    let spec = write(dir.path(), "FullRow", body, PLAIN);
+    let v = report(&spec, &["--cpu-backend", "jit", "--continue"], 1);
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert!(v["auto_widen"].is_null(), "{v}");
+}

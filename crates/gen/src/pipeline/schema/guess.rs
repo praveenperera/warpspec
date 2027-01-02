@@ -81,6 +81,11 @@ impl Guesses {
         }
     }
 
+    /// Whether a wider layout could hold what stopped a run at `site`
+    pub fn layout_decides(&self, site: NonZeroU64) -> bool {
+        site.get() != ROW_SITE
+    }
+
     /// Every guess of the layout, for a value whose variable the run did not name
     pub fn all(&self) -> Guess {
         (self.vars.iter().chain(&self.view)).fold(Guess::default(), Guess::or)
@@ -102,3 +107,7 @@ impl LayoutPlan {
 pub(in crate::pipeline) fn site_of(var: VarId) -> u64 {
     var.index() as u64 + 1
 }
+
+/// The site a run leaves where one state has more successors than a search keeps at once. They
+/// are counted, not packed, so no layout keeps more
+pub(in crate::pipeline) const ROW_SITE: u64 = u32::MAX as u64;
