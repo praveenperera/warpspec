@@ -222,38 +222,29 @@ impl StagedVal {
         })
     }
 
-    pub fn bit_not(self) -> BuildResult<Self> {
+    fn unary_int(self, op: UnOp, context: &'static str) -> BuildResult<Self> {
         let Some(i) = self.expr.ty.int() else {
             return Err(BuildError::TypeMismatch {
-                context: "UnOp::BitNot",
+                context,
                 expected: "integer".into(),
                 found: self.expr.ty,
             });
         };
         Ok(Self {
             expr: Expr {
-                kind: ExprKind::Unary(UnOp::BitNot, Box::new(self.expr)),
+                kind: ExprKind::Unary(op, Box::new(self.expr)),
                 ty: Ty::Int(i),
             },
             owner: self.owner,
         })
     }
 
+    pub fn bit_not(self) -> BuildResult<Self> {
+        self.unary_int(UnOp::BitNot, "UnOp::BitNot")
+    }
+
     pub fn wrapping_neg(self) -> BuildResult<Self> {
-        let Some(i) = self.expr.ty.int() else {
-            return Err(BuildError::TypeMismatch {
-                context: "UnOp::Neg",
-                expected: "integer".into(),
-                found: self.expr.ty,
-            });
-        };
-        Ok(Self {
-            expr: Expr {
-                kind: ExprKind::Unary(UnOp::Neg, Box::new(self.expr)),
-                ty: Ty::Int(i),
-            },
-            owner: self.owner,
-        })
+        self.unary_int(UnOp::Neg, "UnOp::Neg")
     }
 
     pub fn binary(self, op: BinOp, rhs: StagedVal) -> BuildResult<Self> {
@@ -547,22 +538,7 @@ impl StagedVal {
 
     /// Indexes an array expression by a `u64` index.
     pub fn index(self, idx: StagedVal) -> BuildResult<Self> {
-        let Some((elem_ty, len)) = self.expr.ty.array() else {
-            return Err(BuildError::TypeMismatch {
-                context: "array index base",
-                expected: "Array".into(),
-                found: self.expr.ty,
-            });
-        };
-        if idx.expr.ty != Ty::Int(Int::U64) {
-            return Err(BuildError::TypeMismatch {
-                context: "array index",
-                expected: "Int(U64)".into(),
-                found: idx.expr.ty,
-            });
-        }
-        check_literal_index(&idx.expr, len)?;
-        let elem_ty = elem_ty.clone();
+        let elem_ty = check_array_index(&self.expr.ty, &idx, "array index base", "array index")?;
         let owner = self.owner.merge(idx.owner);
         Ok(Self {
             expr: Expr {
@@ -575,20 +551,7 @@ impl StagedVal {
 
     /// Projects field `index` of a tuple expression.
     pub fn field(self, index: u32) -> BuildResult<Self> {
-        let Some(fields) = self.expr.ty.tuple() else {
-            return Err(BuildError::TypeMismatch {
-                context: "tuple field base",
-                expected: "Tuple".into(),
-                found: self.expr.ty,
-            });
-        };
-        let Some(field_ty) = fields.get(index as usize) else {
-            return Err(BuildError::FieldOutOfBounds {
-                index,
-                len: fields.len(),
-            });
-        };
-        let field_ty = field_ty.clone();
+        let field_ty = check_tuple_field(&self.expr.ty, index, "tuple field base")?;
         Ok(Self {
             expr: Expr {
                 kind: ExprKind::Field(Box::new(self.expr), index),
@@ -601,27 +564,15 @@ impl StagedVal {
     /// Constructs a checked call to a runtime/visitor [`HostFn`].
     pub fn host(f: HostFn, args: Vec<StagedVal>) -> BuildResult<Self> {
         let (param_tys, ret_ty) = f.sig();
-        if args.len() != param_tys.len() {
-            return Err(BuildError::ArityMismatch {
-                context: format!("HostFn::{}", f.name()),
-                expected: param_tys.len(),
-                found: args.len(),
-            });
-        }
-        let mut owner = ValOwner::NONE;
-        for (a, expected) in args.iter().zip(&param_tys) {
-            if &a.expr.ty != expected {
-                return Err(BuildError::TypeMismatch {
-                    context: "host call argument",
-                    expected: format!("{expected:?}"),
-                    found: a.expr.ty.clone(),
-                });
-            }
-            owner = owner.merge(a.owner);
-        }
+        let (exprs, owner) = check_call_args(
+            || format!("HostFn::{}", f.name()),
+            "host call argument",
+            &param_tys,
+            args,
+        )?;
         Ok(Self {
             expr: Expr {
-                kind: ExprKind::Host(f, args.into_iter().map(|a| a.expr).collect()),
+                kind: ExprKind::Host(f, exprs),
                 ty: ret_ty,
             },
             owner,
@@ -631,27 +582,15 @@ impl StagedVal {
     /// Constructs a checked call into the interned-value arena ([`ArenaFn`]).
     pub fn arena(f: ArenaFn, args: Vec<StagedVal>) -> BuildResult<Self> {
         let (param_tys, ret_ty) = f.sig();
-        if args.len() != param_tys.len() {
-            return Err(BuildError::ArityMismatch {
-                context: format!("ArenaFn::{}", f.name()),
-                expected: param_tys.len(),
-                found: args.len(),
-            });
-        }
-        let mut owner = ValOwner::NONE;
-        for (a, expected) in args.iter().zip(&param_tys) {
-            if &a.expr.ty != expected {
-                return Err(BuildError::TypeMismatch {
-                    context: "arena call argument",
-                    expected: format!("{expected:?}"),
-                    found: a.expr.ty.clone(),
-                });
-            }
-            owner = owner.merge(a.owner);
-        }
+        let (exprs, owner) = check_call_args(
+            || format!("ArenaFn::{}", f.name()),
+            "arena call argument",
+            &param_tys,
+            args,
+        )?;
         Ok(Self {
             expr: Expr {
-                kind: ExprKind::Arena(f, args.into_iter().map(|a| a.expr).collect()),
+                kind: ExprKind::Arena(f, exprs),
                 ty: ret_ty,
             },
             owner,
@@ -784,22 +723,7 @@ impl StagedPlace {
 
     /// Projects an array element place `self[idx]`.
     pub fn index(self, idx: StagedVal) -> BuildResult<Self> {
-        let Some((elem_ty, len)) = self.ty.array() else {
-            return Err(BuildError::TypeMismatch {
-                context: "place index base",
-                expected: "Array".into(),
-                found: self.ty,
-            });
-        };
-        if idx.expr.ty != Ty::Int(Int::U64) {
-            return Err(BuildError::TypeMismatch {
-                context: "place index",
-                expected: "Int(U64)".into(),
-                found: idx.expr.ty,
-            });
-        }
-        check_literal_index(&idx.expr, len)?;
-        let elem_ty = elem_ty.clone();
+        let elem_ty = check_array_index(&self.ty, &idx, "place index base", "place index")?;
         let read = Expr {
             kind: ExprKind::Index(Box::new(self.read), Box::new(idx.expr.clone())),
             ty: elem_ty.clone(),
@@ -817,20 +741,7 @@ impl StagedPlace {
 
     /// Projects a tuple field place `self.index`.
     pub fn field(self, index: u32) -> BuildResult<Self> {
-        let Some(fields) = self.ty.tuple() else {
-            return Err(BuildError::TypeMismatch {
-                context: "place field base",
-                expected: "Tuple".into(),
-                found: self.ty,
-            });
-        };
-        let Some(field_ty) = fields.get(index as usize) else {
-            return Err(BuildError::FieldOutOfBounds {
-                index,
-                len: fields.len(),
-            });
-        };
-        let field_ty = field_ty.clone();
+        let field_ty = check_tuple_field(&self.ty, index, "place field base")?;
         let read = Expr {
             kind: ExprKind::Field(Box::new(self.read), index),
             ty: field_ty.clone(),
@@ -936,6 +847,80 @@ fn check_literal_index(idx: &Expr, len: u64) -> BuildResult<()> {
     }
 }
 
+/// Validates array indexing (`base[idx]`) and returns the element type.
+fn check_array_index(
+    base_ty: &Ty,
+    idx: &StagedVal,
+    base_context: &'static str,
+    index_context: &'static str,
+) -> BuildResult<Ty> {
+    let Some((elem_ty, len)) = base_ty.array() else {
+        return Err(BuildError::TypeMismatch {
+            context: base_context,
+            expected: "Array".into(),
+            found: base_ty.clone(),
+        });
+    };
+    if idx.expr.ty != Ty::Int(Int::U64) {
+        return Err(BuildError::TypeMismatch {
+            context: index_context,
+            expected: "Int(U64)".into(),
+            found: idx.expr.ty.clone(),
+        });
+    }
+    check_literal_index(&idx.expr, len)?;
+    Ok(elem_ty.clone())
+}
+
+/// Validates tuple field projection (`base.index`) and returns the field type.
+fn check_tuple_field(base_ty: &Ty, index: u32, base_context: &'static str) -> BuildResult<Ty> {
+    let Some(fields) = base_ty.tuple() else {
+        return Err(BuildError::TypeMismatch {
+            context: base_context,
+            expected: "Tuple".into(),
+            found: base_ty.clone(),
+        });
+    };
+    let Some(field_ty) = fields.get(index as usize) else {
+        return Err(BuildError::FieldOutOfBounds {
+            index,
+            len: fields.len(),
+        });
+    };
+    Ok(field_ty.clone())
+}
+
+/// Validates the arity and argument types of a fixed-signature call ([`HostFn`] or [`ArenaFn`])
+/// and merges argument owners.
+fn check_call_args(
+    arity_context: impl FnOnce() -> String,
+    arg_context: &'static str,
+    param_tys: &[Ty],
+    args: Vec<StagedVal>,
+) -> BuildResult<(Vec<Expr>, ValOwner)> {
+    if args.len() != param_tys.len() {
+        return Err(BuildError::ArityMismatch {
+            context: arity_context(),
+            expected: param_tys.len(),
+            found: args.len(),
+        });
+    }
+    let mut owner = ValOwner::NONE;
+    let mut exprs = Vec::with_capacity(args.len());
+    for (a, expected) in args.into_iter().zip(param_tys) {
+        if &a.expr.ty != expected {
+            return Err(BuildError::TypeMismatch {
+                context: arg_context,
+                expected: format!("{expected:?}"),
+                found: a.expr.ty,
+            });
+        }
+        owner = owner.merge(a.owner);
+        exprs.push(a.expr);
+    }
+    Ok((exprs, owner))
+}
+
 /// Whether `e` reads only locals, constants and literals through field and literal-index
 /// projections, so reading it again gives the same value and has no effect
 pub(super) fn is_pure_path(e: &Expr) -> bool {
@@ -959,4 +944,139 @@ fn expr_has_local(e: &Expr) -> bool {
         ),
         Node::Block(_) => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::ModuleBuilder;
+    use crate::ir::Pass;
+
+    #[test]
+    fn shared_staged_checks_preserve_exact_error_contexts() {
+        assert_eq!(
+            StagedVal::bool(true).bit_not().unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "UnOp::BitNot",
+                expected: "integer".into(),
+                found: Ty::Bool,
+            }
+        );
+        assert_eq!(
+            StagedVal::bool(true).wrapping_neg().unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "UnOp::Neg",
+                expected: "integer".into(),
+                found: Ty::Bool,
+            }
+        );
+
+        assert_eq!(
+            StagedVal::host(HostFn::RegGet, vec![StagedVal::u64(0)]).unwrap_err(),
+            BuildError::ArityMismatch {
+                context: "HostFn::reg_get".into(),
+                expected: 2,
+                found: 1,
+            }
+        );
+        assert_eq!(
+            StagedVal::host(
+                HostFn::RegGet,
+                vec![StagedVal::bool(true), StagedVal::i64(0)]
+            )
+            .unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "host call argument",
+                expected: format!("{:?}", Ty::Int(Int::U64)),
+                found: Ty::Bool,
+            }
+        );
+        assert_eq!(
+            StagedVal::arena(ArenaFn::Eq, vec![StagedVal::u64(0)]).unwrap_err(),
+            BuildError::ArityMismatch {
+                context: "ArenaFn::eq".into(),
+                expected: 2,
+                found: 1,
+            }
+        );
+        assert_eq!(
+            StagedVal::arena(ArenaFn::Eq, vec![StagedVal::bool(true), StagedVal::u32(0)])
+                .unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "arena call argument",
+                expected: format!("{:?}", Ty::Int(Int::U32)),
+                found: Ty::Bool,
+            }
+        );
+
+        assert_eq!(
+            StagedVal::u64(0).index(StagedVal::u64(0)).unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "array index base",
+                expected: "Array".into(),
+                found: Ty::Int(Int::U64),
+            }
+        );
+        assert_eq!(
+            StagedVal::fill(StagedVal::u64(0), 2)
+                .index(StagedVal::u32(0))
+                .unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "array index",
+                expected: "Int(U64)".into(),
+                found: Ty::Int(Int::U32),
+            }
+        );
+        assert_eq!(
+            StagedVal::u64(0).field(0).unwrap_err(),
+            BuildError::TypeMismatch {
+                context: "tuple field base",
+                expected: "Tuple".into(),
+                found: Ty::Int(Int::U64),
+            }
+        );
+        assert_eq!(
+            StagedVal::tuple(vec![StagedVal::u64(0)])
+                .field(1)
+                .unwrap_err(),
+            BuildError::FieldOutOfBounds { index: 1, len: 1 }
+        );
+
+        let mut m = ModuleBuilder::new();
+        m.func("places", Ty::Unit, false, |f| {
+            let scalar = f.param("s", Ty::Int(Int::U64), Pass::Value)?;
+            let arr = f.param("a", Ty::Array(Box::new(Ty::Int(Int::U64)), 2), Pass::Value)?;
+            let tup = f.param("t", Ty::Tuple(vec![Ty::Int(Int::U64)]), Pass::Value)?;
+            assert_eq!(
+                scalar.place().index(StagedVal::u64(0)).unwrap_err(),
+                BuildError::TypeMismatch {
+                    context: "place index base",
+                    expected: "Array".into(),
+                    found: Ty::Int(Int::U64),
+                }
+            );
+            assert_eq!(
+                arr.place().index(StagedVal::u32(0)).unwrap_err(),
+                BuildError::TypeMismatch {
+                    context: "place index",
+                    expected: "Int(U64)".into(),
+                    found: Ty::Int(Int::U32),
+                }
+            );
+            assert_eq!(
+                scalar.place().field(0).unwrap_err(),
+                BuildError::TypeMismatch {
+                    context: "place field base",
+                    expected: "Tuple".into(),
+                    found: Ty::Int(Int::U64),
+                }
+            );
+            assert_eq!(
+                tup.place().field(1).unwrap_err(),
+                BuildError::FieldOutOfBounds { index: 1, len: 1 }
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
 }
