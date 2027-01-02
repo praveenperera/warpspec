@@ -547,12 +547,8 @@ impl Stream {
                 format_args!("<{}>: {}:{}", a.placed(), a.distinct, a.generated),
             );
         }
-        // `CostModelCreator` words the end otherwise after more than five minutes
-        if elapsed > Duration::from_secs(300) {
-            self.emit(2777, 0, "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).");
-        } else {
-            self.emit(2202, 0, "End of statistics.");
-        }
+        let (code, text) = coverage_end(elapsed);
+        self.emit(code, 0, text);
     }
     fn liveness_checked(self) {
         self.emit(
@@ -954,8 +950,8 @@ impl Tlc<'_> {
             2186,
             0,
             format_args!(
-                "Finished in {}ms at ({})",
-                self.0.started.elapsed().as_millis(),
+                "Finished in {} at ({})",
+                run_time(self.0.started.elapsed(), self.stream().framed()),
                 now()
             ),
         );
@@ -1101,6 +1097,35 @@ impl Tlc<'_> {
     }
 }
 
+/// How TLC ends its coverage statistics, which `CostModelCreator` words otherwise past the
+/// first five minutes, counted in whole milliseconds
+fn coverage_end(elapsed: Duration) -> (u16, &'static str) {
+    if elapsed.as_millis() > 300_000 {
+        (
+            2777,
+            "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).",
+        )
+    } else {
+        (2202, "End of statistics.")
+    }
+}
+
+/// A run's time: in milliseconds under `-tool`, as TLC gives it there, and otherwise as TLC
+/// prints it for people, `07s`, `01min 02s` or `01h 02min 03s`. TLC prints `00s` for a run
+/// shorter than a second and leaves the seconds of one past an hour out
+fn run_time(elapsed: Duration, tool: bool) -> String {
+    let millis = elapsed.as_millis();
+    if tool || millis < 1000 {
+        return format!("{millis}ms");
+    }
+    let s = millis / 1000;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s:02}s"),
+        (0, m, s) => format!("{m:02}min {s:02}s"),
+        (h, m, s) => format!("{h:02}h {m:02}min {s:02}s"),
+    }
+}
+
 fn now() -> String {
     let (y, mo, d, h, mi, s) = civil(SystemTime::now());
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
@@ -1149,4 +1174,52 @@ fn utc(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
     let y = yoe + era * 400 + i64::from(m <= 2);
     let (h, mi, s) = (rem / 3600, rem / 60 % 60, rem % 60);
     (y, m, d, h as u32, mi as u32, s as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prints_run_times_as_tlc() {
+        for (millis, text) in [
+            (205, "205ms"),
+            (7_400, "07s"),
+            (62_000, "01min 02s"),
+            (3_723_000, "01h 02min 03s"),
+            (90_000_000, "25h 00min 00s"),
+        ] {
+            let elapsed = Duration::from_millis(millis);
+            assert_eq!(run_time(elapsed, false), text);
+            assert_eq!(run_time(elapsed, true), format!("{millis}ms"));
+        }
+    }
+
+    #[test]
+    fn utc_dates_follow_the_calendar() {
+        for (secs, date) in [
+            (0, (1970, 1, 1, 0, 0, 0)),
+            (951_782_400, (2000, 2, 29, 0, 0, 0)),
+            (1_796_310_083, (2026, 12, 3, 15, 1, 23)),
+        ] {
+            assert_eq!(
+                utc(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                date
+            );
+        }
+    }
+
+    /// `CostModelCreator` compares the run's whole milliseconds
+    #[test]
+    fn coverage_ends_with_tlcs_note_after_five_minutes() {
+        let at = |micros| coverage_end(Duration::from_micros(micros));
+        assert_eq!(at(300_000_999), (2202, "End of statistics."));
+        assert_eq!(
+            at(300_001_000),
+            (
+                2777,
+                "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled)."
+            )
+        );
+    }
 }
