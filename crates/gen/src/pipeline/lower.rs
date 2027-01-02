@@ -45,7 +45,9 @@ mod view;
 mod walk;
 mod weight;
 
-use entry::{batch_fits, fingerprints, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
+use entry::{
+    batch_fits, fingerprints, initial_fns, invariants_fn, mix, slot_fn, slot_parts, successors_fn,
+};
 use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
@@ -55,6 +57,7 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedCodes};
 use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
@@ -384,7 +387,16 @@ fn build_raw(
     } else {
         PrunedChecks::Dropped
     };
-    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
+    // a probe may leave out an active check, which its module records so that no verdict
+    // reader takes it; the analysis declined a verdict's compile of such a check already
+    let configured = match uncompiled_checks(input) {
+        Ok(()) => ConfiguredChecks::Compiled,
+        Err(d) => match request.purpose() {
+            ModelPurpose::Probe => ConfiguredChecks::LeftOut,
+            ModelPurpose::VerdictReady => return Err(d.into()),
+        },
+    };
+    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned, configured)?;
     m.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
         &decoder,
         m.intern.as_ref(),
@@ -405,15 +417,6 @@ fn build_raw(
     {
         m.meta.dense_key_bits = plan.schema.total_bits.bits();
     }
-    // a probe may leave out an active check, which its module records so that no verdict
-    // reader takes it; the analysis declined a verdict's compile of such a check already
-    m.meta.dropped_checks = match uncompiled_checks(input) {
-        Ok(()) => false,
-        Err(d) => match request.purpose() {
-            ModelPurpose::Probe => true,
-            ModelPurpose::VerdictReady => return Err(d.into()),
-        },
-    };
     Ok((verified(m, request.purpose())?, decoder))
 }
 
@@ -490,6 +493,34 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
     }
 }
 
+/// Whether every INVARIANT and PROPERTY of the cfg has code
+#[derive(Clone, Copy)]
+enum ConfiguredChecks {
+    Compiled,
+    LeftOut,
+}
+
+/// Which of the checks TLC makes the module lowered from these holds
+fn coverage(pruned: &PrunedChecks, configured: ConfiguredChecks) -> CheckCoverage {
+    let lowered = match pruned {
+        PrunedChecks::None => Some(warpspec_lir::PrunedChecks::NotNeeded),
+        PrunedChecks::Kept { init } => Some(warpspec_lir::PrunedChecks::Lowered(
+            PrunedCodes::canonical(init.iter().map(|p| p.code).collect()),
+        )),
+        PrunedChecks::Dropped => None,
+    };
+    match (configured, lowered) {
+        (ConfiguredChecks::Compiled, Some(pruned)) => CheckCoverage::Complete(pruned),
+        (ConfiguredChecks::Compiled, None) => CheckCoverage::Incomplete(MissingChecks::Pruned),
+        (ConfiguredChecks::LeftOut, Some(pruned)) => {
+            CheckCoverage::Incomplete(MissingChecks::Configured(pruned))
+        }
+        (ConfiguredChecks::LeftOut, None) => {
+            CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned)
+        }
+    }
+}
+
 fn module(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -497,6 +528,7 @@ fn module(
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
+    configured: ConfiguredChecks,
 ) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
     let input = core.layout().input();
     let layout = core.layout().plan();
@@ -522,7 +554,8 @@ fn module(
         input.request.target().is_gpu(),
     );
     let decoder = decode::layout(l, &layout.schema, &actions)?;
-    let pruned_checks = *pruned != PrunedChecks::None;
+    let coverage = coverage(pruned, configured);
+    let pruned_checks = coverage.needs_pruned_checks();
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
     let Ok(slots) = u32::try_from(actions.len()) else {
@@ -538,7 +571,7 @@ fn module(
         );
     }
     let masks = u64::from(slots.div_ceil(64));
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, coverage);
     out.set_init(words, init.words.clone(), init.generated)
         .set_check_deadlock(input.config.run.deadlock)
         .set_invariants(
@@ -558,14 +591,12 @@ fn module(
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
             })
             .collect();
-        meta.pruned_checks = pruned_checks;
         if !init.pruned.is_empty() {
             // the places of the kept states, then of the pruned ones that fail a check
             let failing: &[FailingInit] = match pruned {
                 PrunedChecks::Kept { init } => init,
                 PrunedChecks::None | PrunedChecks::Dropped => &[],
             };
-            meta.init_pruned = failing.iter().map(|p| p.code).collect();
             meta.init_at = init
                 .at
                 .iter()
@@ -592,11 +623,6 @@ fn module(
             meta.one_worker = rt.one_worker;
             meta.prints = rt.prints;
             meta.recovery = Some(rt.recovery.clone());
-        }
-        if checking {
-            meta.pruned_lowered = true;
-            meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
-            meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
         }
     }
     out.add_abi_model_consts()?;
@@ -694,6 +720,11 @@ fn module(
     let sink = checking.then_some(edge_checks);
     successors_fn(&mut out, l, &actions, words, sink, rt.is_some(), batch)?;
     fingerprints(&mut out, l, words, layout)?;
+    if let Ok(initial) = &program.initial
+        && !input.request.target().is_gpu()
+    {
+        initial_fns(&mut out, l, initial, words)?;
+    }
     if let Some(program) = &program.live {
         let schedule = temporal_plan(input).map(|p| p.schedule);
         live::build(&mut out, l, program, schedule, words)?;

@@ -1,5 +1,6 @@
 //! One-word entry points for tests of the native calling convention
 
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::{
     build::{ModuleBuilder, StagedVal as V},
     ir::{Int, Pass, Ty},
@@ -7,7 +8,7 @@ use warpspec_lir::{
 
 /// Common model functions for tests that supply their own successor code
 pub fn base() -> ModuleBuilder {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.set_init(1, vec![0], 1);
     m.func("fingerprint", Ty::Int(Int::U64), false, |f| {
         let s = f.param("s", state(), Pass::Ref)?;
@@ -77,7 +78,7 @@ pub fn slot() -> ModuleBuilder {
 /// Exercise the two atom entry points independently of source-level temporal lowering
 pub fn live_increment() -> warpspec_lir::VerifiedModule {
     use warpspec_lir::ir::{Live, Liveness, Table};
-    let mut atoms = ModuleBuilder::new();
+    let mut atoms = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     for name in ["live_state", "live_step"] {
         atoms
             .func(name, Ty::Int(Int::U32), false, |f| {

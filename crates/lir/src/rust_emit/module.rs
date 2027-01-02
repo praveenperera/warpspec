@@ -10,14 +10,14 @@ use super::liveness::emit_live_module;
 use super::metadata::emit_meta_consts;
 use super::pruned::{pruned_decoders, pruned_trace_module};
 use super::scope::Scope;
+use super::sink;
 use super::{EmittedFeatures, EmittedRust, PrunedTraceMode, R, RustOptions};
 use crate::build::{
     const_val_matches_ty, func_has_sink_pruned, is_reserved_meta_item, is_valid_ident,
     validate_meta_consts,
 };
-use crate::ir::{
-    Block, ExprKind, Int, Liveness, Module, Pass, PrunedTrace, SinkCall, SinkProtocol, Ty,
-};
+use crate::coverage::MissingChecks;
+use crate::ir::{Block, ExprKind, Int, Liveness, Module, Pass, PrunedTrace, SinkCall, Ty};
 use crate::walk::Walk;
 
 /// Maps a liveness IR function name (`live_state`, etc.) to its name inside `pub mod live`.
@@ -34,8 +34,11 @@ pub(super) fn live_fn_name(name: &str) -> &str {
 }
 
 pub(super) fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
-    if m.meta.dropped_checks {
-        return Err(crate::VerifyError::DroppedChecks.to_string());
+    match m.meta.checks.verdict() {
+        Ok(_) | Err(MissingChecks::Pruned) => {}
+        Err(MissingChecks::Configured(_) | MissingChecks::ConfiguredAndPruned) => {
+            return Err(crate::VerifyError::DroppedChecks.to_string());
+        }
     }
     if !is_valid_module_path(&opts.host_module) {
         return Err(format!("invalid host_module path `{}`", opts.host_module));
@@ -89,21 +92,20 @@ pub(super) fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                 .strip_prefix("pruned_")
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
     });
-    if (any_sink_pruned || any_pruned_slot) && !(m.meta.pruned_checks && m.meta.pruned_lowered) {
-        return Err(
-            "module contains sink.pruned(...) or pruned/pruned_<k> helpers without meta.pruned_checks && meta.pruned_lowered; emitted Rust would flip pruned checks on re-lowering"
-                .into(),
-        );
-    }
-    if m.meta.pruned_checks && m.meta.pruned_lowered {
-        let has_pruned_marker =
-            !m.meta.init_pruned.is_empty() || any_sink_pruned || any_pruned_slot;
-        if !has_pruned_marker {
+    match m.meta.checks.pruned_codes() {
+        None if any_sink_pruned || any_pruned_slot => {
             return Err(
-                "meta.pruned_checks is true, but the module has no INIT_PRUNED, pruned_<k>, or sink.pruned(...) calls; emitted Rust would lose pruned_checks metadata on re-lowering"
+                "module contains sink.pruned(...) or pruned/pruned_<k> helpers without lowered checks on pruned states; emitted Rust would flip pruned checks on re-lowering"
                     .into(),
             );
         }
+        Some(codes) if codes.init.is_empty() && !any_sink_pruned && !any_pruned_slot => {
+            return Err(
+                "the module has checks on pruned states, but no INIT_PRUNED, pruned_<k>, or sink.pruned(...) calls; emitted Rust would lose them on re-lowering"
+                    .into(),
+            );
+        }
+        None | Some(_) => {}
     }
 
     // Index function signatures (params' Pass modes) so call sites know & / &mut / value.
@@ -224,11 +226,10 @@ pub(super) fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     let mut fns_out = String::new();
     let mut sink_state_words: Option<u64> = None;
     for f in &m.funcs {
-        let trace_sink = f.sink && crate::verify::sink_protocol(&f.name) == SinkProtocol::Trace;
-        if f.sink && !trace_sink {
-            features.uses_sink = true;
+        let protocol = crate::verify::sink_protocol(&f.name);
+        if f.sink {
+            features.sinks.insert(protocol);
         }
-        features.uses_trace_sink |= trace_sink;
         if sink_state_words.is_none() {
             sink_state_words = find_sink_emit_words(&f.body);
         }
@@ -243,7 +244,7 @@ pub(super) fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             opts,
             &mut features,
         )?;
-        fe.trace_sink = trace_sink;
+        fe.sink_protocol = protocol;
         fe.inline = inline[f.name.as_str()];
         fe.emit(&mut fns_out)
             .map_err(|e| format!("{}: {e}", f.name))?;
@@ -335,27 +336,18 @@ pub(super) fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     if let Some(w) = state_words
-        && (opts.emit_meta_consts
-            || (opts.emit_sink_trait && (features.uses_sink || features.uses_trace_sink)))
+        && (opts.emit_meta_consts || (opts.emit_sink_trait && !features.sinks.is_empty()))
     {
         writeln!(out, "pub type State = [u64; {w}];").unwrap();
     }
 
-    if opts.emit_sink_trait && features.uses_sink {
-        if state_words.is_none() {
-            return Err("a function takes a sink, but no State width is defined".into());
+    if opts.emit_sink_trait {
+        for &protocol in &features.sinks {
+            if state_words.is_none() {
+                return Err("a function takes a sink, but no State width is defined".into());
+            }
+            out.push_str(sink::trait_source(protocol));
         }
-        out.push_str(
-            "\npub trait Sink {\n    const PRUNED: bool = true;\n    fn generated(&mut self);\n    fn emit(&mut self, s: &State);\n    fn overflow(&mut self);\n    fn pruned(&mut self, code: u32);\n}\n\n",
-        );
-    }
-    if opts.emit_sink_trait && features.uses_trace_sink {
-        if state_words.is_none() {
-            return Err("a trace walk takes a sink, but no State width is defined".into());
-        }
-        out.push_str(
-            "\npub trait TraceSink {\n    fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;\n    fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;\n    fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;\n    fn trace_build(&mut self, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: &[u64], state: &State) -> bool;\n}\n\n",
-        );
     }
 
     if opts.emit_meta_consts && m.meta.words > 0 {
@@ -403,7 +395,7 @@ fn is_valid_module_path(path: &str) -> bool {
 fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
     let mut result = Ok(());
     Walk::Reachable.expressions(b, |e| {
-        if let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
+        if let ExprKind::Sink(SinkCall::Emit(s) | SinkCall::Initial(s)) = &e.kind
             && !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == expected)
             && result.is_ok()
         {
@@ -420,7 +412,7 @@ fn find_sink_emit_words(b: &Block) -> Option<u64> {
     let mut words = None;
     Walk::Reachable.expressions(b, |e| {
         if words.is_none()
-            && let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
+            && let ExprKind::Sink(SinkCall::Emit(s) | SinkCall::Initial(s)) = &e.kind
         {
             words = s.ty.array().map(|(_, n)| n);
         }

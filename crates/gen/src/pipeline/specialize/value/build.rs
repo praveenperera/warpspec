@@ -19,7 +19,7 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -754,11 +754,9 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State | EffectPhase::Step => {
-                super::super::MAX_UNROLL
-            }
+        let most = match self.regs {
+            Some(_) => INIT_LISTED,
+            None => super::super::MAX_UNROLL,
         };
         let rows = ops::product_rows(factors, most, what);
         let rows = self.op(rows, id)?;
@@ -889,7 +887,7 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
 }
 
 /// The set `domain` is when its members are known at compile time
-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
+pub(in crate::pipeline::specialize) fn static_domain(domain: &Domain) -> Option<CanonValue> {
     match domain {
         Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
         Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,

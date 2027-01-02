@@ -11,6 +11,7 @@ pub mod ir;
 use std::fmt;
 
 use warpspec_cranelift::{CompiledModel, TracedModel, compile_functions};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::ir::{Arg, Expr, ExprKind, Func, Int, Local, Module, Stmt, Ty};
 use warpspec_lir::{VerifiedModule, VerifyError, verify, verify_probe};
 
@@ -131,7 +132,7 @@ fn well_formed_functions_compile_and_run() {
 fn reference_argument_of_another_type_is_refused() {
     // g reads its parameter as a 4-word array while call_ref passes a 2-word one, which the
     // builder never writes, so the 4-word g comes from a builder of its own
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     b.func("g", Ty::Int(Int::U64), false, |f| {
         let a = f.param("a", u64_array(4), Pass::Ref)?;
         f.body().ret(a.get().index(V::u64(0))?)

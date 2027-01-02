@@ -254,7 +254,7 @@ mod tests {
         use warpspec_lir::ir::{Int, LocalDecl, Pass, Ty};
 
         let scalar = Ty::Int(Int::U64);
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
         builder
             .func("select", scalar.clone(), false, |f| {
                 let index = f.param("index", scalar.clone(), Pass::Value)?;

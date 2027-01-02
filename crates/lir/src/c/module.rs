@@ -115,10 +115,12 @@ pub(super) fn emit_text(
     let (u32_, u64_) = (d.int(Int::U32)?, d.int(Int::U64)?);
     writeln!(out, "{k} bool CHECK_DEADLOCK = {};", m.meta.check_deadlock).unwrap();
     // how the kernels' sinks read a code `sink.pruned` takes, 0 for a model with no such code
+    let (property, truncated) =
+        (m.meta.checks.pruned_codes()).map_or((0, 0), |codes| (codes.property, codes.truncated));
     writeln!(
         out,
         "{k} {u32_} PRUNED_PROPERTY = {}u;\n{k} {u32_} PRUNED_TRUNCATED = {}u;",
-        m.meta.pruned_property, m.meta.pruned_truncated
+        property, truncated
     )
     .unwrap();
     // the outcomes of a complete build in the ordered walk's events: the kept one the

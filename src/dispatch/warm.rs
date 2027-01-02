@@ -78,7 +78,7 @@ pub(super) fn try_run(
         return WarmRun::Fallthrough(Box::new(output));
     };
     let LoadedWarmStartup { warm, jit } = loaded;
-    if jit.model.meta.runtime.is_some() || jit.model.meta.dropped_checks {
+    if jit.model.meta.runtime.is_some() || jit.model.meta.checks.verdict().is_err() {
         return WarmRun::Fallthrough(Box::new(output));
     }
     // interned-arena BFS always runs row 0 via ordered_builds (needing a traced image or lazy

@@ -508,7 +508,7 @@ mod compiled_slots {
 
     // the mask deliberately omits both actions: a runtime walk must still visit them in order
     fn fixture() -> VerifiedModule {
-        let mut m = ModuleBuilder::new();
+        let mut m = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
         m.set_init(1, vec![0], 1);
         m.meta_mut().runtime = true;
         m.meta_mut().prints = true;

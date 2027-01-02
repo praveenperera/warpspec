@@ -354,7 +354,7 @@ fn atom_text(v: &CanonValue) -> String {
 }
 
 /// The decoders of the model's pruned states: `init` gives the values of each pruned initial
-/// state in `meta.init_pruned`'s order. A model calling the checker's runtime has none, as
+/// state in `PrunedCodes::init`'s order. A model calling the checker's runtime has none, as
 /// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
     out: &mut ModuleBuilder,

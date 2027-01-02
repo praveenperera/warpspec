@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use warpspec_gen::pipeline::DeclineReason;
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
 use warpspec_lir::{GpuModule, ProbeModule, Purpose, VerdictReady, Verified, verify};
@@ -74,6 +75,18 @@ fn interp(m: &Module) -> Interp<'_> {
 /// tests compare them with the interpreter of the unoptimized module
 fn ptx<P: Purpose>(m: &Verified<P>) -> Ptx {
     crate::kernels::module(&gpu(m), Target::new(89).expect("sm_89")).expect("the kernels")
+}
+
+/// The codes of a pruned successor its slot cut short and of a failed property, 0 where `meta`
+/// has no checks on pruned states
+fn pruned_flags(meta: &warpspec_lir::ir::Meta) -> (u32, u32) {
+    (meta.checks.pruned_codes()).map_or((0, 0), |codes| (codes.truncated, codes.property))
+}
+
+fn lowered_pruned_checks() -> CheckCoverage {
+    CheckCoverage::Complete(warpspec_lir::PrunedChecks::Lowered(
+        warpspec_lir::PrunedCodes::canonical(Vec::new()),
+    ))
 }
 
 fn state(s: &[u64]) -> Value {
@@ -432,7 +445,7 @@ fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Opt
                 st[3] |= ERR_ENCODING;
             }
             // a pruned successor's failure, as host/src/generated.rs PrunedFail folds it
-            let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
+            let (trunc, prop) = pruned_flags(&m.meta);
             for c in rec.pruned {
                 if trunc != 0 && c == trunc {
                     st[3] |= ERR_ENCODING;
@@ -1066,7 +1079,7 @@ fn wide_integer_model() -> warpspec_lir::VerifiedModule {
         ir::{Int, Pass, Ty},
     };
     let mut raw = warpspec_gen::fixtures::width(2).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let u = Ty::Int(Int::U64);
     let state_ty = Ty::Array(Box::new(u.clone()), 2);
     b.func("fingerprint", u, false, |f| {
@@ -1452,7 +1465,7 @@ fn traps() -> warpspec_lir::VerifiedModule {
         build::{ModuleBuilder, StagedVal as V},
         ir::{Int, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let ty = Ty::Int(Int::U64);
     for name in [
         "dead_oob",
@@ -1562,7 +1575,7 @@ fn every_liveness_module_emits() {
         let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
             continue;
         };
-        if m.meta.pruned_checks {
+        if m.meta.checks.needs_pruned_checks() {
             continue;
         }
         if m.meta.symmetry {
@@ -2144,7 +2157,7 @@ fn recursive_calls_must_fit_the_device_abi() {
             V::fill(V::u8(0), 65537),
         ),
     ] {
-        let mut m = ModuleBuilder::new();
+        let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         m.func("down", u.clone(), false, |f| {
             let a = f.param("a", ty, pass)?;
             let n = f.param("n", u.clone(), Pass::Value)?;

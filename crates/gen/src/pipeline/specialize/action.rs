@@ -44,7 +44,7 @@ use super::{
     WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, EffectPhase, FoldSource,
     Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
@@ -56,11 +56,22 @@ const LOOPED: usize = 256;
 type A = R<Action>;
 
 /// One alternative, none, or a choice between several in order
-fn choose(mut alts: Vec<Action>) -> Action {
+pub(super) fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),
         _ => Action::Choose(alts),
+    }
+}
+
+/// Whether every run of `a` ends in an error, so nothing after it runs
+fn raises(a: &Action) -> bool {
+    match a {
+        Action::Raise(_) => true,
+        Action::Do(_, next) => raises(next),
+        Action::If { then, els, .. } => raises(then) && raises(els),
+        Action::Choose(alts) => alts.last().is_some_and(raises),
+        Action::Disabled | Action::Found | Action::Generate(_) | Action::ForEach { .. } => false,
     }
 }
 
@@ -412,7 +423,11 @@ impl<'a> Spec<'a> {
     }
 
     /// Runs `f` where an action reads `levels`
-    fn at_levels<T>(&mut self, levels: Option<ActionLevels>, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn at_levels<T>(
+        &mut self,
+        levels: Option<ActionLevels>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let before = std::mem::replace(&mut self.action_levels, levels);
         let r = f(self);
         self.action_levels = before;
@@ -1252,8 +1267,14 @@ impl<'a> Spec<'a> {
             Stream::Concat(parts) => {
                 let [first, second] = *parts;
                 let a = self.region(|sp| sp.assign_in(v, first, binding, k.clone(), st.clone()))?;
+                if raises(&a) {
+                    return Ok(a);
+                }
                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
+            }
+            Stream::Walked(Members::Static(ms)) if self.runs_init(&st) => {
+                self.each_listed(&ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()))
             }
             Stream::Walked(Members::Static(ms)) => {
                 if st.mode == Mode::Init
@@ -1291,21 +1312,55 @@ impl<'a> Spec<'a> {
             Stream::Walked(Members::Dynamic(set)) => {
                 self.assign_looped(set, |s, x| s.assign(v, x, binding, k, st))
             }
-            Stream::Tested(Members::Static(ms), tests) => {
-                if ms.len() > MAX_UNROLL {
-                    return too_large("an assignment's members", Some(ms.len()), None);
-                }
-                let mut alts = Vec::with_capacity(ms.len());
+            Stream::Walked(Members::Apart(set)) => self.each(&set, None, &|s, x| {
+                s.assign(v, x, binding, k.clone(), st.clone())
+            }),
+            Stream::Tested(ms, tests) => self.assign_kept(v, ms, &tests, binding, k, st),
+        }
+    }
+
+    /// `x' \in S` for the members of a lazy S that pass `tests`. Each member's path runs them
+    /// in turn, so the paths before it have run by then, and none follows one that fails
+    fn assign_kept(
+        &mut self,
+        v: VarId,
+        ms: Members<'a>,
+        tests: &[Test<'a>],
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match ms {
+            Members::Static(ms) if self.runs_init(&st) && ms.len() > self.unroll => self
+                .each_listed(&ms, &|s, x| {
+                    s.assign_passing(v, x, tests, binding, k.clone(), st.clone())
+                }),
+            Members::Apart(set) => self.each(&set, None, &|s, x| {
+                s.assign_passing(v, x, tests, binding, k.clone(), st.clone())
+            }),
+            Members::Static(ms) => {
+                let mut alts = Vec::new();
                 for m in ms {
-                    alts.push(self.region(|s| {
+                    let a = self.region(|s| {
                         let x = CoreVal::Static(m);
-                        s.assign_tested((v, x), &tests, binding, k.clone(), st.clone())
-                    })?);
+                        s.assign_passing(v, x, tests, binding, k.clone(), st.clone())
+                    })?;
+                    if matches!(a, Action::Disabled) {
+                        continue;
+                    }
+                    let last = raises(&a);
+                    alts.push(a);
+                    if last {
+                        break;
+                    }
+                    if alts.len() > MAX_UNROLL {
+                        return too_large("an assignment's members", Some(alts.len()), None);
+                    }
                 }
                 Ok(choose(alts))
             }
-            Stream::Tested(Members::Dynamic(set), tests) => {
-                self.assign_looped(set, |s, x| s.assign_tested((v, x), &tests, binding, k, st))
+            Members::Dynamic(set) => {
+                self.assign_looped(set, |s, x| s.assign_passing(v, x, tests, binding, k, st))
             }
         }
     }
@@ -1323,23 +1378,33 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// `x' = x` where every test admits `x`, each run only while none before it refused
-    fn assign_tested(
+    /// Gives `v` the value `x` where `x` passes `tests`, each run only while none before it
+    /// refused
+    fn assign_passing(
         &mut self,
-        (v, x): (VarId, CoreVal),
+        v: VarId,
+        x: CoreVal,
         tests: &[Test<'a>],
         binding: &Binding<'a>,
         k: Rc<Cont<'a>>,
-        mut st: St<'a>,
+        st: St<'a>,
     ) -> A {
-        let mut ok = self.bool(true);
-        for test in tests {
-            ok = self.short(true, ok, |s| {
-                s.keeps(x.clone(), &test.keep, &st, Some(test.site))
-            })?;
+        let Some((test, rest)) = tests.split_first() else {
+            return self.assign(v, x, binding, k, st);
+        };
+        let kept = self.keeps(x.clone(), test, &st)?;
+        match static_bool(&kept) {
+            Some(true) => self.assign_passing(v, x, rest, binding, k, st),
+            Some(false) => Ok(Action::Disabled),
+            None => {
+                let passes = self.branch(|s| s.assign_passing(v, x, rest, binding, k, st))?;
+                Ok(Action::If {
+                    cond: kept,
+                    then: Box::new(passes),
+                    els: Box::new(Action::Disabled),
+                })
+            }
         }
-        st.primed[v.index()] = Some(binding.bind(x, self.frames.loops));
-        self.guarded(ok, k, st)
     }
 
     /// The initial states that give `v` each of `ms`, as one region the walk of Init runs per
@@ -1395,12 +1460,28 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let domains = if st.mode.action() {
             self.bind_domains(binds, env, &st, id)?
+        } else if self.runs_init(&st) {
+            match self.attempt(|s| s.bind_domains(binds, env, &st, id)) {
+                Err(Halt::Decline(whole)) => {
+                    let walked = self.attempt(|s| {
+                        s.each_context(binds, env, &st, id, &|s, members| {
+                            let benv = s.bind_members(binds, members, env, id)?;
+                            s.act(body, &benv, k.clone(), st.clone())
+                        })
+                    });
+                    return match walked {
+                        Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                        walked => walked,
+                    };
+                }
+                domains => domains?,
+            }
         } else {
             // Init runs over listed members alone
-            let sets = self.bind_sets(binds, env, &st, id)?;
+            let sets = self.listed_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
-        let statics = if st.mode.action() {
+        let statics = if self.loops_over_sets(&st) {
             self.unrolled(&domains)
         } else {
             static_domains(&domains)
@@ -1460,11 +1541,11 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let domains = if st.mode.action() {
+        let domains = if self.loops_over_sets(&st) {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
-            (self.bind_sets(binds, env, &st, id)?.into_iter())
+            (self.listed_sets(binds, env, &st, id)?.into_iter())
                 .map(Domain::Set)
                 .collect()
         };
@@ -1586,7 +1667,7 @@ impl<'a> Spec<'a> {
         st: St<'a>,
         id: Option<ExprId>,
     ) -> A {
-        if !st.mode.action() {
+        if !self.loops_over_sets(&st) {
             return unsupported(
                 DeclineRule::RuntimeOperand,
                 "a universal action over a set known only at run time in Init",
@@ -1845,6 +1926,7 @@ impl<'a> Spec<'a> {
                 site,
             }));
         }
+        let judged = !self.runs_init(&st);
         let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
         self.open();
         // a register holds the value as the variable's stored form does
@@ -1859,11 +1941,12 @@ impl<'a> Spec<'a> {
             .collect();
         let stmts = self.close();
         let checks = &self.input.checks;
-        let mut cs: Vec<(ActiveConstraint<'a>, FaultStage, Mode)> = checks
-            .constraints
-            .iter()
-            .map(|c| (*c, FaultStage::Constraint, Mode::Candidate))
-            .collect();
+        let mut cs: Vec<(ActiveConstraint<'a>, FaultStage, Mode)> = if judged {
+            self.constraints()
+        } else {
+            // the walk hands over each state as Init reaches it, and the run judges it then
+            Vec::new()
+        };
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next
@@ -1900,7 +1983,7 @@ impl<'a> Spec<'a> {
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(
+    pub(super) fn judge(
         &mut self,
         cs: &[(ActiveConstraint<'a>, FaultStage, Mode)],
         state: &[CoreVal],

@@ -11,6 +11,9 @@
 //!   union puts its reducible side first (repeats included) or keeps written order; a lazy
 //!   `\cap`, `\` or filter enumerates the set it narrows, repeats included, keeping the members
 //!   its test admits; a quantifier ranges over the normalized set
+//! - TLC tests a member of a lazy set as it reaches it, once the members before it are states.
+//!   Where some test fails or needs the run, the stream carries the test
+//!   ([`Stream::Tested`]) and each member's own path runs it
 //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
 //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
 //!   so a range or a field set with effects runs once. A record set walks the candidate's
@@ -27,6 +30,7 @@ mod masks;
 mod members;
 mod stream;
 mod structure;
+mod walk;
 
 use crate::pipeline::DeclineRule;
 use filter::union;

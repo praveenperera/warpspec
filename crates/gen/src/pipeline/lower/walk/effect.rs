@@ -136,8 +136,8 @@ fn name_of(key: &CanonValue) -> Option<String> {
 impl Ctx<'_> {
     /// What the runtime knows the print, register write or register read at `site` by: its number,
     /// marked with [`CHECK_EFFECT`] in a constraint, and its place in the loops around it where a
-    /// slot walk does it, and zeros in an invariant or a PROPERTY of a step, which the runtime does
-    /// each time the search checks it
+    /// slot walk does it, and zeros in an invariant, a PROPERTY of a step, Init or a CONSTRAINT
+    /// on an initial state, which the runtime does each time it is evaluated
     fn effect_name(&self, b: &mut BlockBuilder<'_, '_>, site: &EffectSite) -> LR<[StagedVal; 2]> {
         let in_slot = matches!(
             self.role,
@@ -152,6 +152,12 @@ impl Ctx<'_> {
                 Ok([u64v(0), u64v(0)])
             }
             (EffectPhase::Step, None) if !matches!(self.role, Role::Slot(_)) => {
+                Ok([u64v(0), u64v(0)])
+            }
+            (EffectPhase::Init, None) if matches!(self.role, Role::Slot(Delivery::Initial)) => {
+                Ok([u64v(0), u64v(0)])
+            }
+            (EffectPhase::InitCheck, None) if matches!(self.role, Role::InitialConstraint(_)) => {
                 Ok([u64v(0), u64v(0)])
             }
             (

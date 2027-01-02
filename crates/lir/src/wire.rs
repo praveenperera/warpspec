@@ -10,7 +10,11 @@ use crate::traced;
 use crate::verify::VerifiedModule;
 
 /// Both the IR types and their serialized representation define compatibility
-const IR_SOURCE: &str = concat!(include_str!("ir.rs"), include_str!("wire.rs"));
+const IR_SOURCE: &str = concat!(
+    include_str!("ir.rs"),
+    include_str!("coverage.rs"),
+    include_str!("wire.rs")
+);
 
 /// What names this build's IR: FNV-1a over the IR's source, as 16 hex digits
 pub fn format() -> String {
@@ -60,6 +64,7 @@ enum WireLive<T, S> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct In {
     format: String,
     source: String,
@@ -67,11 +72,14 @@ struct In {
     funcs: Vec<Func>,
     meta: Meta,
     live: WireLive<LiveIn, String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pruned_trace: Option<Result<PrunedTrace, String>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     intern: Option<Intern>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LiveIn {
     state_atoms: u64,
     step_atoms: u64,
@@ -210,11 +218,14 @@ pub fn read_gpu(path: &std::path::Path) -> Result<VerifiedModule, String> {
 mod tests {
     use super::{from_str, to_string};
     use crate::build::ModuleBuilder;
+    use crate::coverage::CheckCoverage;
     use crate::ir::InitStop;
 
     #[test]
     fn unknown_metadata_is_rejected() {
-        let module = ModuleBuilder::new().finish().unwrap();
+        let module = ModuleBuilder::new(CheckCoverage::UNPRUNED)
+            .finish()
+            .unwrap();
         let mut value: serde_json::Value =
             serde_json::from_str(&to_string(&module, "model").unwrap()).unwrap();
         value["meta"]["droped_checks"] = true.into();
@@ -222,25 +233,43 @@ mod tests {
     }
 
     #[test]
-    fn missing_check_policy_is_not_a_verdict() {
-        let module = ModuleBuilder::new().finish().unwrap();
-        let mut value: serde_json::Value =
+    fn every_metadata_field_is_required() {
+        let module = ModuleBuilder::new(CheckCoverage::UNPRUNED)
+            .finish()
+            .unwrap();
+        let value: serde_json::Value =
             serde_json::from_str(&to_string(&module, "model").unwrap()).unwrap();
-        assert_eq!(
-            value["meta"]
-                .as_object_mut()
-                .unwrap()
-                .remove("dropped_checks"),
-            Some(false.into())
-        );
-        assert!(from_str(&value.to_string(), "model").is_err());
+        assert!(from_str(&value.to_string(), "model").is_ok());
+        let fields = |v: &serde_json::Value| -> Vec<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        for field in fields(&value["meta"]) {
+            let mut without = value.clone();
+            without["meta"].as_object_mut().unwrap().remove(&field);
+            let why = from_str(&without.to_string(), "model").unwrap_err();
+            assert!(
+                why.contains(&format!("missing field `{field}`")),
+                "{field}: {why}"
+            );
+        }
+        for field in fields(&value) {
+            let mut without = value.clone();
+            without.as_object_mut().unwrap().remove(&field);
+            let why = from_str(&without.to_string(), "model").unwrap_err();
+            assert!(
+                why.contains(&format!("missing field `{field}`")),
+                "{field}: {why}"
+            );
+        }
     }
 
     #[test]
     fn empty_messages_cannot_hide_initial_stops() {
         assert!(InitStop::eval("").is_err());
         assert!(InitStop::constraint("").is_err());
-        let module = ModuleBuilder::new().finish().unwrap();
+        let module = ModuleBuilder::new(CheckCoverage::UNPRUNED)
+            .finish()
+            .unwrap();
         let text = to_string(&module, "model").unwrap();
         assert_eq!(from_str(&text, "model").unwrap().meta.init_stop, None);
         let mut input: serde_json::Value = serde_json::from_str(&text).unwrap();

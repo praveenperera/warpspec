@@ -160,12 +160,15 @@ impl<'a> Spec<'a> {
         Ok(())
     }
 
-    /// Writes an ordered effect where the walk stands. One inside a run-time loop of Init has no
-    /// place in Init's order, where a read there needs none
+    /// Writes an ordered effect where the walk stands. One inside a run-time loop of an Init that
+    /// is listed has no place in Init's order, where a read there needs none. A run's own walk of
+    /// Init does each effect as it reaches it, in a loop or not
     pub(super) fn effect(&mut self, effect: Effect, mode: Mode) -> R<()> {
         self.require_effects()?;
         self.effect_gate(mode)?;
-        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) && self.frames.loops > 0
+        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
+            && self.regs.is_some()
+            && self.frames.loops > 0
         {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -314,7 +317,8 @@ impl<'a> Spec<'a> {
             };
         }
         let left = self.init_left.get(&reg).copied();
-        if left == Some(LeftByInit::Other) {
+        let walks_init = matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck);
+        if left == Some(LeftByInit::Other) && !walks_init {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
@@ -333,12 +337,22 @@ impl<'a> Spec<'a> {
                 .registers
                 .iter()
                 .any(|(key, _)| run_register(key) == Some(reg)),
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => left.is_some(),
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
+                left == Some(LeftByInit::Integer)
+            }
         };
         if !set_before {
             let site = self.effect_site();
             let set = self.b.register_set(reg, site);
-            self.check(set, FaultCause::EvalError, unset(), id)?;
+            match left {
+                Some(LeftByInit::Other) => {
+                    let label = format!("TLCGet({reg:?}) of the value startup left, no integer");
+                    self.trap_unless(set, TrapReason::Unsupported, &label, id)?;
+                }
+                Some(LeftByInit::Integer) | None => {
+                    self.check(set, FaultCause::EvalError, unset(), id)?;
+                }
+            }
         }
         let site = self.effect_site();
         Ok(self.b.read_register(reg, site))
@@ -558,7 +572,7 @@ impl<'a> Spec<'a> {
             (None, _) if sorts::of(&value) != Sort::Int => {
                 return Err(Halt::from(DeclineReason::UnsupportedEffect {
                     op: None,
-                    why: "TLCSet in Next of a value that is no integer".into(),
+                    why: "TLCSet of a value that is no integer as the run reaches it".into(),
                 }));
             }
             (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, mode)?,

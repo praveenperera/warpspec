@@ -164,6 +164,8 @@ impl VerifiedProgram {
 enum Region {
     InitBody,
     InitJudge(Option<usize>),
+    /// The CONSTRAINTs on an initial state read back from its words
+    StoredInitJudge(Option<usize>),
     NextBody,
     NextJudge,
     Invariant,
@@ -179,7 +181,7 @@ impl Region {
     fn phase(self) -> EffectPhase {
         match self {
             Region::InitBody => EffectPhase::Init,
-            Region::InitJudge(_) => EffectPhase::InitCheck,
+            Region::InitJudge(_) | Region::StoredInitJudge(_) => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
             Region::Invariant | Region::State | Region::Edge => EffectPhase::State,
             Region::Property => EffectPhase::Step,
@@ -194,7 +196,9 @@ impl Region {
             | Region::State
             | Region::Edge
             | Region::Property => stage == FaultStage::Next,
-            Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
+            Region::InitJudge(index) | Region::StoredInitJudge(index) => {
+                index.is_some() && stage == FaultStage::Constraint
+            }
             Region::NextJudge => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
             }
@@ -204,7 +208,8 @@ impl Region {
     fn reads_state(self) -> bool {
         match self {
             Region::InitBody | Region::InitJudge(_) => false,
-            Region::NextBody
+            Region::StoredInitJudge(_)
+            | Region::NextBody
             | Region::NextJudge
             | Region::Invariant
             | Region::State
@@ -216,6 +221,7 @@ impl Region {
     fn judge(self) -> Region {
         match self {
             Region::InitBody | Region::InitJudge(_) => Region::InitJudge(None),
+            Region::StoredInitJudge(_) => Region::StoredInitJudge(None),
             Region::NextBody
             | Region::NextJudge
             | Region::Invariant
@@ -288,6 +294,10 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         ));
     }
     v.scoped(|v| v.action(&p.init, Region::InitBody))?;
+    if let Ok(initial) = &p.initial {
+        v.scoped(|v| v.action(&initial.walk, Region::InitBody))?;
+        v.scoped(|v| v.judge(&initial.judge, Region::StoredInitJudge(None)))?;
+    }
     let mut effect_cuts = Vec::with_capacity(p.next.len());
     for slot in &p.next {
         v.slot_effects = v.effects.len();
@@ -666,11 +676,17 @@ impl<'p> Verifier<'p> {
     /// Whether a statement of `r` may call the checker's runtime
     fn calls_runtime(&self, r: Region) -> V {
         match r {
-            Region::InitBody | Region::InitJudge(_) | Region::Invariant if self.searching => {
+            Region::InitBody
+            | Region::InitJudge(_)
+            | Region::StoredInitJudge(_)
+            | Region::Invariant
+                if self.searching =>
+            {
                 Err(CoreVerifyError::StateEffect)
             }
             Region::InitBody
             | Region::InitJudge(_)
+            | Region::StoredInitJudge(_)
             | Region::NextBody
             | Region::NextJudge
             | Region::Invariant
@@ -1284,11 +1300,24 @@ impl<'p> Verifier<'p> {
     fn judge(&mut self, j: &'p Judge, r: Region) -> V {
         match j {
             Judge::Constraint { index, check } => {
-                if !matches!(r, Region::InitJudge(previous) if previous.is_none_or(|p| p < *index))
-                {
-                    return Err(CoreVerifyError::CheckPlan(*index));
-                }
-                self.judge(check, Region::InitJudge(Some(*index)))
+                let inner = match r {
+                    Region::InitJudge(before) if before.is_none_or(|p| p < *index) => {
+                        Region::InitJudge(Some(*index))
+                    }
+                    Region::StoredInitJudge(before) if before.is_none_or(|p| p < *index) => {
+                        Region::StoredInitJudge(Some(*index))
+                    }
+                    Region::InitBody
+                    | Region::InitJudge(_)
+                    | Region::StoredInitJudge(_)
+                    | Region::NextBody
+                    | Region::NextJudge
+                    | Region::Invariant
+                    | Region::State
+                    | Region::Edge
+                    | Region::Property => return Err(CoreVerifyError::CheckPlan(*index)),
+                };
+                self.judge(check, inner)
             }
             Judge::Keep | Judge::Prune => Ok(()),
             Judge::Raise(site) => self.site(*site, r),

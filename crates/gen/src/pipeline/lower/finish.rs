@@ -113,7 +113,8 @@ fn gpu_checks<P: warpspec_lir::Purpose>(
     let meta = warpspec_lir::ModelMeta::new("model", m, live);
     if P::VERDICT {
         warpspec_lir::meta::check_model_checks(&meta).map_err(|refusal| match refusal {
-            ChecksRefusal::MissingLiveness(_)
+            ChecksRefusal::NoLiveness
+            | ChecksRefusal::UnsupportedLiveness(_)
             | ChecksRefusal::PrunedLiveness
             | ChecksRefusal::SymmetryLiveness
             | ChecksRefusal::ViewLiveness

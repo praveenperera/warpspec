@@ -134,32 +134,12 @@ pub(super) fn agrees(
             "the IR's SYMMETRY and its metadata's disagree",
         ));
     }
-    match pruned {
-        None => {
-            if ir.pruned_checks {
-                return Err(Blocker::construct(
-                    warpspec_ptx::BACKEND,
-                    "the IR checks pruned states, but the metadata reports none",
-                ));
-            }
-        }
-        Some(codes) => {
-            if !ir.pruned_checks || !ir.pruned_lowered {
-                return Err(Blocker::construct(
-                    warpspec_ptx::BACKEND,
-                    "the metadata requires pruned-state checks, but the IR does not carry them",
-                ));
-            }
-            if ir.pruned_property != codes.property
-                || ir.pruned_truncated != codes.truncated
-                || ir.init_pruned != codes.init
-            {
-                return Err(Blocker::construct(
-                    warpspec_ptx::BACKEND,
-                    "the IR's pruned-state codes and its metadata's disagree",
-                ));
-            }
-        }
+    // what the metadata's own admission found, which says every check is there
+    if ir.checks.verdict().map(|checks| checks.codes()) != Ok(pruned) {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the IR's checks on pruned states and its metadata's disagree",
+        ));
     }
     if ir.dense_key_bits != meta.dense_key_bits {
         return Err(Blocker::construct(
