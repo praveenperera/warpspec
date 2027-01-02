@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use warpspec_abi::check_order::live::{self, AtomAt};
+
 use super::{AtomError, AtomPhase, InitPropCheck};
 use crate::ir::{Func, Int, Live, Pass, Ty};
 
@@ -221,6 +223,21 @@ impl LiveMeta {
     /// u64 words of step atom bits per edge, one at least
     pub fn step_words(&self) -> usize {
         (self.step_atoms as usize).div_ceil(64).max(1)
+    }
+
+    /// [`Self::solutions`] as TLC's check order reads them
+    pub fn ordered_solutions(&self) -> impl Iterator<Item = live::Solution<'_, Vec<u32>>> {
+        self.solutions.iter().map(|s| live::Solution {
+            action: &s.action,
+            state: &s.state,
+            init_nodes: s.init_nodes,
+            nodes: &s.nodes,
+        })
+    }
+
+    /// When TLC first evaluates the state atom of `code`, as [`live::atom_at`] says
+    pub fn atom_at(&self, code: u32, initial: bool, bit: impl Fn(u32) -> bool) -> Option<AtomAt> {
+        live::atom_at(self.ordered_solutions(), &self.init, code, initial, bit)
     }
 
     /// Whether every index in the tables is in range: a name per atom, fairness and property

@@ -19,7 +19,8 @@
 //! whose first raise, or under `-dfid` its first failed check, can replace the error's exit
 //! code ([`later_invariant_error_exit`]), and
 //! which TLC skips where its liveness step on that state raises ([`KeepCallStack`]), leaving
-//! the code the error recorded ([`DoNextError::recorded_exit`]).
+//! the code the error recorded ([`DoNextError::recorded_exit`]). [`live`] gives where TLC
+//! evaluates the PROPERTIES' atoms among these checks.
 //!
 //! The latch and diagnostic replay rules describe TLC compatibility output only.
 //! A compiled exit claim uses the check order, not those overrides. A fatal check
@@ -30,6 +31,8 @@ use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
     DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_pruned_code,
 };
+
+pub mod live;
 
 /// Which graph can establish a temporal verdict
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -967,10 +970,7 @@ pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> I
         if err != 0 && a + 1 >= err {
             return InitPropCheck::Error(err);
         }
-        let holds = bits
-            .get((a / 64) as usize)
-            .is_some_and(|w| (w >> (a % 64)) & 1 != 0);
-        if !holds {
+        if !live::atom_holds(bits, a) {
             return InitPropCheck::Violated(k);
         }
     }

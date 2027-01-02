@@ -2,6 +2,8 @@
 //! a visitor and the arena behind its interned states
 
 use super::*;
+pub use warpspec_abi::check_order::live::AtomAt;
+use warpspec_abi::check_order::live;
 
 /// Refuses liveness PROPERTIES under both a VIEW and a SYMMETRY. Under a VIEW the graph's
 /// nodes are views, each the first state found with it, as TLC's are; under SYMMETRY too the
@@ -450,36 +452,6 @@ pub struct LiveMeta {
 /// initial, each node an ordered slice of state literals `atom << 1 | positive`
 pub type LiveSolution = (&'static [u32], &'static [u32], usize, &'static [&'static [u32]]);
 
-/// When TLC first evaluates a state atom on a state, which places an error evaluating it among
-/// the search's other failures
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AtomAt {
-    /// As TLC finds the state, the atom a tableau's (LiveCheck.addInitState and the tableau
-    /// nodes' consistency in addNextState): on an initial state before its invariants, and on
-    /// a successor once its source state's successors and their checks are done
-    Found,
-    /// On an initial state, as a PROPERTY's initial predicate, after its invariants
-    Initial,
-    /// As TLC expands the state, once its successors and their checks are done
-    /// (OrderOfSolution.checkState and checkAction in LiveCheck.addNextState)
-    Expanded,
-}
-
-/// Whether walking `node`'s ordered state literals `atom << 1 | positive` reaches `atom`
-/// before any earlier literal evaluates false according to `bit` (`TBGraphNode.isConsistent`)
-pub fn node_reaches(node: &[u32], atom: u32, bit: &impl Fn(u32) -> bool) -> bool {
-    for &lit in node {
-        let a = lit >> 1;
-        if a == atom {
-            return true;
-        }
-        if bit(a) != (lit & 1 != 0) {
-            return false;
-        }
-    }
-    false
-}
-
 impl LiveMeta {
     /// Whether the PROPERTIES need TLC's liveness checker, not only checks on the initial
     /// states and on each step. A request's `liveness` states the same of its model
@@ -497,19 +469,15 @@ impl LiveMeta {
     /// code, on an initial state (`initial`) or another, given `bit` reading the atoms
     /// evaluated before it; `None` for no error
     pub fn atom_at(&self, code: u32, initial: bool, bit: impl Fn(u32) -> bool) -> Option<AtomAt> {
-        let a = code.checked_sub(1)?;
-        let in_tableau = self.solutions.iter().any(|&(_, _, init_nodes, nodes)| {
-            let slice = if initial { &nodes[..init_nodes.min(nodes.len())] } else { nodes };
-            slice.iter().any(|node| node_reaches(node, a, &bit))
-        });
-        Some(if in_tableau {
-            AtomAt::Found
-        } else if initial && self.init.iter().any(|&(_, k)| k == a) {
-            AtomAt::Initial
-        } else {
-            AtomAt::Expanded
-        })
+        let solutions = self.solutions.iter().map(solution);
+        live::atom_at(solutions, self.init, code, initial, bit)
     }
+}
+
+/// `listed` as [`live`] reads it
+pub(crate) fn solution(listed: &LiveSolution) -> live::Solution<'static, &'static [u32]> {
+    let &(action, state, init_nodes, nodes) = listed;
+    live::Solution { action, state, init_nodes, nodes }
 }
 
 /// A liveness check as a generated model lists it: the property, the tableau's nodes as

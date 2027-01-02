@@ -20,12 +20,12 @@ pub use warpspec_abi::check_order::{
     ViolatedCheck, check_init_props, is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::live::{NextStates, PropCheck, RaisedOn, StepRaised, first_failed_prop};
 
 use crate::generated::{
     ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, GenSink, INIT_SUFFIX,
     InitError, InitStop, InvFailure, OverflowAction, Raised, Spec, check,
-    counted_build, exploring_again, first_failure, node_reaches, overflow_build,
-    parse_inv_failure,
+    counted_build, exploring_again, first_failure, overflow_build, parse_inv_failure, solution,
 };
 use crate::init_order::replay as replay_init;
 use crate::trace::PrunedChecks;
@@ -116,17 +116,11 @@ pub fn eval_init_props<P: Spec>(s: &P::St, bits: &mut [u64]) -> InitPropCheck {
     let live = &P::meta().live;
     bits.fill(0);
     match P::live_init(s, bits) {
-        Some(err) => {
-            for (k, &(_, a)) in live.init.iter().enumerate() {
-                if err == a + 1 {
-                    return InitPropCheck::Error(err);
-                }
-                if (bits[a as usize / 64] >> (a % 64)) & 1 == 0 {
-                    return InitPropCheck::Violated(k);
-                }
-            }
-            InitPropCheck::Holds
-        }
+        Some(err) => match first_failed_prop(live.init, err, bits) {
+            PropCheck::Holds => InitPropCheck::Holds,
+            PropCheck::Violated(k) => InitPropCheck::Violated(k),
+            PropCheck::Raised(_) => InitPropCheck::Error(err),
+        },
         None => {
             bits.fill(0);
             let err = P::live_state(s, true, bits);
@@ -206,15 +200,11 @@ impl ActionFail {
     /// error, so this is the one TLC reports.
     #[inline]
     pub(crate) fn first<P: Spec>(e: u32, bits: &[u64]) -> Option<Self> {
-        P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
-            if e == a + 1 {
-                Some(Self::Error(k))
-            } else if (bits[a as usize / 64] >> (a % 64)) & 1 == 0 {
-                Some(Self::Violated(k))
-            } else {
-                None
-            }
-        })
+        match first_failed_prop(P::meta().live.action, e, bits) {
+            PropCheck::Holds => None,
+            PropCheck::Violated(k) => Some(Self::Violated(k)),
+            PropCheck::Raised(k) => Some(Self::Error(k)),
+        }
     }
 
     /// The failure of a step to a pruned successor whose check failed with `code`, when that
@@ -508,6 +498,67 @@ pub(crate) enum NextStateOutcome<St, T> {
     Early(T),
 }
 
+/// The atoms of one liveness step, a next state's evaluated only once a tableau reads it
+struct StepAtoms<'a, P: Spec> {
+    source: u32,
+    steps: Vec<u32>,
+    next: &'a [P::St],
+    states: Vec<Option<(u32, Vec<u64>)>>,
+}
+
+impl<'a, P: Spec> StepAtoms<'a, P> {
+    fn new(s0: &P::St, s0_init: bool, next: &'a [P::St]) -> Self {
+        let live = &P::meta().live;
+        let source = P::live_state(s0, s0_init, &mut vec![0; live.state_atoms.div_ceil(64).max(1)]);
+        let mut bits = vec![0; live.step_atoms.div_ceil(64).max(1)];
+        let steps = next
+            .iter()
+            .map(|s1| {
+                bits.fill(0);
+                P::live_step(s0, s1, false, &mut bits)
+            })
+            .collect();
+        Self { source, steps, next, states: vec![None; next.len()] }
+    }
+
+    fn raised(&self, s0: &P::St, StepRaised { code, on }: StepRaised) -> AtomRaised<P::St> {
+        let on = match on {
+            RaisedOn::Source => AtomOn::State(*s0),
+            RaisedOn::Step(i) => AtomOn::Step(*s0, self.next[i]),
+            RaisedOn::State(i) => AtomOn::State(self.next[i]),
+        };
+        AtomRaised { code, on }
+    }
+}
+
+impl<P: Spec> NextStates for StepAtoms<'_, P> {
+    fn count(&self) -> usize {
+        self.next.len()
+    }
+
+    fn source(&mut self) -> u32 {
+        self.source
+    }
+
+    fn step(&mut self, i: usize) -> u32 {
+        self.steps[i]
+    }
+
+    fn state(&mut self, i: usize) -> (u32, &[u64]) {
+        let (next, live) = (&self.next[i], &P::meta().live);
+        let (code, bits) = self.states[i].get_or_insert_with(|| {
+            let mut bits = vec![0; live.state_atoms.div_ceil(64).max(1)];
+            let code = if P::meta().view && live.tableau.is_some() {
+                P::live_tableau(next, &mut bits)
+            } else {
+                P::live_state(next, false, &mut bits)
+            };
+            (code, bits)
+        });
+        (*code, bits)
+    }
+}
+
 /// Walks TLC's `LiveCheck.addNextState` solution loop (`for i in 0..checker.length`) for
 /// parent `s0` and `next_states` (its distinct kept successors in generation order, plus `s0`
 /// if not already among them): for each solution `si`, checks `checkAction`, `checkState`, and
@@ -522,72 +573,10 @@ pub(crate) fn walk_next_state_solutions<P: Spec, T>(
     if live.solutions.is_empty() {
         return Ok(NextStateOutcome::Ok);
     }
-    let sw = live.state_atoms.div_ceil(64).max(1);
-    let ew = live.step_atoms.div_ceil(64).max(1);
-    let mut s0_bits = vec![0u64; sw];
-    let s0_err = P::live_state(s0, s0_init, &mut s0_bits);
-    let mut step_errs = Vec::with_capacity(next_states.len());
-    let mut ebits = vec![0u64; ew];
-    for s1 in next_states {
-        ebits.fill(0);
-        step_errs.push(P::live_step(s0, s1, false, &mut ebits));
-    }
-    let mut st_evals: Vec<Option<(u32, Vec<u64>)>> = vec![None; next_states.len()];
-
-    for (si, &(action, state, _, nodes)) in live.solutions.iter().enumerate() {
-        // 1. oos.checkAction across each s1 in next_states
-        if !action.is_empty() {
-            for (s1, &step_err) in next_states.iter().zip(&step_errs) {
-                for &entry in action {
-                    let atom = entry >> 1;
-                    if entry & 1 == 0 {
-                        if s0_err == atom + 1 {
-                            return Ok(NextStateOutcome::Atom(AtomRaised {
-                                code: s0_err,
-                                on: AtomOn::State(*s0),
-                            }));
-                        }
-                    } else if step_err == atom + 1 {
-                        return Ok(NextStateOutcome::Atom(AtomRaised {
-                            code: step_err,
-                            on: AtomOn::Step(*s0, *s1),
-                        }));
-                    }
-                }
-            }
-        }
-        // 2. oos.checkState on s0
-        for &atom in state {
-            if s0_err == atom + 1 {
-                return Ok(NextStateOutcome::Atom(AtomRaised {
-                    code: s0_err,
-                    on: AtomOn::State(*s0),
-                }));
-            }
-        }
-        // 3. TableauLiveChecker.addNextState: every tableau node across every s1 in
-        // next_states, short-circuiting each node at its first false literal
-        for &node in nodes {
-            for sidx in 0..next_states.len() {
-                let (e, bits) = st_evals[sidx].get_or_insert_with(|| {
-                    let mut bits = vec![0u64; sw];
-                    let e = if P::meta().view && live.tableau.is_some() {
-                        P::live_tableau(&next_states[sidx], &mut bits)
-                    } else {
-                        P::live_state(&next_states[sidx], false, &mut bits)
-                    };
-                    (e, bits)
-                });
-                if *e != 0 {
-                    let bit = |a: u32| (bits[a as usize / 64] >> (a % 64)) & 1 != 0;
-                    if node_reaches(node, *e - 1, &bit) {
-                        return Ok(NextStateOutcome::Atom(AtomRaised {
-                            code: *e,
-                            on: AtomOn::State(next_states[sidx]),
-                        }));
-                    }
-                }
-            }
+    let mut atoms = StepAtoms::<P>::new(s0, s0_init, next_states);
+    for (si, listed) in live.solutions.iter().enumerate() {
+        if let Some(raised) = solution(listed).first_raised(&mut atoms) {
+            return Ok(NextStateOutcome::Atom(atoms.raised(s0, raised)));
         }
         if let Some(early) = after_solution(si)? {
             return Ok(NextStateOutcome::Early(early));
