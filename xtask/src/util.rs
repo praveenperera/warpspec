@@ -189,8 +189,7 @@ pub(crate) fn capture_parts(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if limit.is_some() {
-        // its own process group, so a timeout also stops what it started, such as rustc
-        cmd.process_group(0);
+        supervise(cmd);
     }
 
     let mut child = spawn(cmd)?;
@@ -216,7 +215,7 @@ pub fn capture_merged(
     let (rx, tx) = io::pipe()?;
     cmd.stdin(Stdio::null()).stdout(tx.try_clone()?).stderr(tx);
     if limit.is_some() {
-        cmd.process_group(0);
+        supervise(cmd);
     }
 
     let child = spawn(cmd)?;
@@ -230,6 +229,30 @@ pub fn capture_merged(
         Waited::Done(status) => Waited::Done((status, text)),
         Waited::TimedOut => Waited::TimedOut,
     })
+}
+
+/// Gives `cmd` its own process group, so a timeout also stops what it started, such as rustc, and
+/// on Linux ends it with this process. The signal handler cannot do that after a SIGKILL, or for a
+/// child it meets before its group is registered
+fn supervise(cmd: &mut Command) {
+    cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: the closure calls only async-signal-safe functions between fork and exec
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // the parent ended first
+                if libc::getppid() as u32 != parent {
+                    libc::raise(libc::SIGKILL);
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 /// Runs `cmd` with no limit and its output captured apart

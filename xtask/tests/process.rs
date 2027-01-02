@@ -1,7 +1,7 @@
 //! Child processes run under a time limit
 
 use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use xtask::util::{Waited, capture, capture_merged};
@@ -44,52 +44,71 @@ fn the_limit_covers_what_the_child_left_holding_its_pipes() {
     }
 }
 
-#[test]
-fn a_signal_to_xtask_kills_its_limited_children() {
-    // a limited child runs in its own process group, which the terminal's Ctrl-C misses
+/// Starts this binary's test `name` again, which runs `script` under a limit, and gives the
+/// process whose id the script writes to `$1`. Without a result, this is that inner run
+fn started(name: &str, script: &str) -> Option<(Child, libc::pid_t)> {
     const INNER: &str = "XTASK_SIGNALED_PIDFILE";
     if let Some(pidfile) = std::env::var_os(INNER) {
-        // the run of this test the outer one signals: a limited child holding a sleep
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
-            .arg(pidfile);
+        cmd.args(["-c", script, "sh"]).arg(pidfile);
         let _ = capture(&mut cmd, Some(Duration::from_secs(60)));
-        return;
+        return None;
     }
     let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("sleep.pid");
-    let mut inner = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_signal_to_xtask_kills_its_limited_children"])
+    let pidfile = dir.path().join("child.pid");
+    let inner = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
         .env(INNER, &pidfile)
         .spawn()
         .unwrap();
     let start = Instant::now();
-    let sleeper: libc::pid_t = loop {
-        if let Some(pid) = std::fs::read_to_string(&pidfile)
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-        {
-            break pid;
+    loop {
+        let written = std::fs::read_to_string(&pidfile);
+        if let Some(pid) = written.ok().and_then(|t| t.trim().parse().ok()) {
+            return Some((inner, pid));
         }
         assert!(
             start.elapsed() < Duration::from_secs(20),
-            "no sleep started"
+            "no child started"
         );
         std::thread::sleep(Duration::from_millis(20));
-    };
+    }
+}
+
+/// Sends `signal` to the process that runs `child`, and fails if `child` stays
+fn child_ends_with(mut inner: Child, signal: libc::c_int, child: libc::pid_t) {
     // SAFETY: a signal to the child this test started
-    unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGINT) };
+    unsafe { libc::kill(inner.id() as libc::pid_t, signal) };
     let status = inner.wait().unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
-    // the sleep was killed with its group rather than left running; init reaps it
+    assert_eq!(status.signal(), Some(signal), "{status:?}");
+    // init reaps it
     let start = Instant::now();
     // SAFETY: kill(2) with signal 0 only asks whether the process exists
-    while unsafe { libc::kill(sleeper, 0) } == 0 {
+    while unsafe { libc::kill(child, 0) } == 0 {
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "sleep {sleeper} outlived the signal"
+            "{child} outlived the signal"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_signal_to_xtask_kills_its_limited_children() {
+    // a limited child runs in its own process group, which the terminal's Ctrl-C misses
+    let holding_a_sleep = "sleep 60 & echo $! > \"$1\"; wait";
+    let test = "a_signal_to_xtask_kills_its_limited_children";
+    if let Some((inner, sleep)) = started(test, holding_a_sleep) {
+        child_ends_with(inner, libc::SIGINT, sleep);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limited_child_ends_with_an_xtask_that_could_not_stop_it() {
+    let test = "a_limited_child_ends_with_an_xtask_that_could_not_stop_it";
+    if let Some((inner, child)) = started(test, "echo $$ > \"$1\"; exec sleep 60") {
+        child_ends_with(inner, libc::SIGKILL, child);
     }
 }
 
