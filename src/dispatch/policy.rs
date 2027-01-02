@@ -310,8 +310,16 @@ impl Policy {
         output: &mut report::Output,
     ) -> Outcome {
         output.record_fallback(fallback.kind);
+        let opened = leaves_initial_open(fallback.kind).then(|| fallback.why.clone());
         match self.decide(fallback) {
-            FallbackDecision::Stop(stop) => stop,
+            FallbackDecision::Stop(stop) => match opened {
+                Some(why) => match initial_failure(ready, why, output) {
+                    Ok(Some(failed)) => Ok(failed),
+                    Ok(None) | Err(Stop::Unsupported(_)) => stop,
+                    Err(stop) => Err(stop),
+                },
+                None => stop,
+            },
             FallbackDecision::Interpret(may, fallback) => {
                 take_over(ready, may, fallback, tier0, output)
             }
@@ -387,6 +395,51 @@ pub(super) fn claim_decline(
     Ok(Fallback::new(kind, why))
 }
 
+/// Whether a compiled run that gave no answer for `kind` may have met, in an initial state, what
+/// the compiler cannot tell of TLC. The interpreter can: it fails there as TLC does, and no
+/// successor is generated, so the engine the options ask for is not replaced. A run that
+/// reached Next has passed every initial state
+fn leaves_initial_open(kind: FallbackKind) -> bool {
+    match kind {
+        FallbackKind::Trapped(reason, stage) => {
+            let untold = match reason.class() {
+                TrapClass::Unsupported | TrapClass::Unsettled => true,
+                TrapClass::Encoding => false,
+            };
+            untold
+                && match stage {
+                    None
+                    | Some(TrapStage::Constraint | TrapStage::Invariant | TrapStage::Property) => {
+                        true
+                    }
+                    Some(TrapStage::Next | TrapStage::ActionConstraint) => false,
+                }
+        }
+        FallbackKind::Unsupported | FallbackKind::Unsettled => true,
+        FallbackKind::Routed(_)
+        | FallbackKind::Declined(_)
+        | FallbackKind::Encoding(_)
+        | FallbackKind::Limit
+        | FallbackKind::Budget => false,
+    }
+}
+
+/// The initial states' failure, which the interpreter finds where no engine it may use searched
+/// for `why`, or none where they all pass
+fn initial_failure(
+    ready: ReadyRun<'_, LiveEffects>,
+    why: String,
+    output: &mut report::Output,
+) -> Result<Option<Completion>, Stop> {
+    let started = Instant::now();
+    let Some((run, exit)) = ready.initial_only()? else {
+        return Ok(None);
+    };
+    let report = run.finish(exit)?;
+    output.ran(Path::InitialStates(why), started);
+    Ok(Some(Completion::finished(report)))
+}
+
 /// Checks the initial states with the interpreter once the compiler declined the spec for `why`,
 /// which stands where they all pass
 pub(super) fn initial_only(
@@ -394,13 +447,8 @@ pub(super) fn initial_only(
     why: String,
     output: &mut report::Output,
 ) -> Outcome {
-    let started = Instant::now();
-    match ready.initial_only() {
-        Ok(Some((run, exit))) => {
-            let report = run.finish(exit)?;
-            output.ran(Path::InitialStates(why), started);
-            Ok(Completion::finished(report))
-        }
+    match initial_failure(ready, why.clone(), output) {
+        Ok(Some(failed)) => Ok(failed),
         Ok(None) => Ok(Completion::declined(why)),
         Err(stop) => neither(why, stop),
     }
